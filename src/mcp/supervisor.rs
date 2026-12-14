@@ -1,13 +1,11 @@
-//! Local-server supervision: start on first use, reap what a dead product left behind, and stop
-//! every child on shutdown or before a self-update.
+//! Local-server supervision: start on first use, reap what a dead run left behind, stop every child
+//! on shutdown or before a self-update.
 //!
-//! A record file under `<storage root>/mcp/` names each started child by pid and process start
-//! time. The pid alone proves nothing — it is reused across a reboot — so a record whose start
-//! time no longer matches is dropped without signalling anything. This is the same adoption
-//! contract the Telegram Bot API child uses.
+//! A record file under `<storage root>/mcp/` names each child by pid and start time. The pid alone
+//! proves nothing — it is reused across a reboot — so a mismatched record is dropped without
+//! signalling.
 //!
-//! Sanitation never treats these processes as garbage: they are the product's own supervised
-//! children, not leftovers of a workspace artifact.
+//! Sanitation never treats these as garbage: they are the product's own supervised children.
 
 use std::path::PathBuf;
 
@@ -15,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::store;
 
-/// The record a started local server leaves so the next start can find it.
+/// A started server's pid and process start time.
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     pid: u32,
@@ -33,7 +31,6 @@ fn record_path(name: &str) -> Option<PathBuf> {
     Some(record_dir()?.join(format!("{}.json", super::safe_name(name))))
 }
 
-/// Record a just-started local server.
 pub(crate) fn write_record(name: &str, pid: u32) {
     let Some(path) = record_path(name) else {
         return;
@@ -46,17 +43,14 @@ pub(crate) fn write_record(name: &str, pid: u32) {
     }
 }
 
-/// Forget a stopped local server's record.
 pub(crate) fn clear_record(name: &str) {
     if let Some(path) = record_path(name) {
         let _ = std::fs::remove_file(path);
     }
 }
 
-/// The supervisor's boot work: reap what a previous run left, reset the states a restart
-/// invalidates, then publish the first status snapshot and keep it current for the rest of the run.
-/// Stopping the children is the closing path's job ([`stop_for_exit`], called from the binary's
-/// shutdown and before a self-update), so this never waits on them.
+/// Boot work: reap what a previous run left, reset what a restart invalidates, then keep the status
+/// snapshot current; stopping children is the closing path's job.
 pub async fn run_supervisor() {
     reap_orphans();
     if let Err(error) = store::store().reset_after_restart().await {
@@ -65,26 +59,22 @@ pub async fn run_supervisor() {
     super::watch_store().await;
 }
 
-/// Stop every local server on the closing path. The next boot's `reset_after_restart` turns the
-/// records back to `not started`.
+/// Stop every local server on the closing path.
 pub async fn stop_for_exit() {
     super::client::stop_all(false).await;
 }
 
-/// Stop every local server before a self-update and record that nothing holds them, so a process
-/// that survives a failed exec does not keep claiming a connection.
+/// Stop every local server before a self-update, recording that nothing holds them.
 pub async fn stop_for_update() {
     super::client::stop_all(true).await;
 }
 
-/// Kill the local servers a previous run started and did not stop.
 fn reap_orphans() {
     if let Some(dir) = record_dir() {
         reap_orphans_in(&dir);
     }
 }
 
-/// Reap every record in `dir` whose process is still the one it names.
 fn reap_orphans_in(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -140,9 +130,7 @@ mod tests {
 
     use super::*;
 
-    /// The one place that signals a recorded process: a record whose start time still matches
-    /// reaps its process, and one that does not signals nothing — a pid is reused, so the start
-    /// time is the only evidence that the process is the one the record names.
+    /// A matching start time reaps; a mismatched one signals nothing.
     #[test]
     fn a_verified_record_reaps_and_a_mismatched_one_does_not() {
         let dir = tempfile::TempDir::new().expect("a temp dir");

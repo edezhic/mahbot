@@ -1,23 +1,20 @@
 //! The optional `place` argument of the two dispatch tools (`analyze` and `send`): a holder that
-//! declares it — the admin Assistant, and a custom role whose grants rebuild the tool — can point
-//! a round at a chosen directory instead of its own workspace.
+//! declares it can point a round at a chosen directory instead of its own workspace.
 //!
 //! Resolution is exact and every refusal is explicit — a place that resolves to nothing usable
 //! never falls back to the caller's own workspace. A value is either a managed workspace named
-//! exactly (case-sensitively) or an absolute existing directory; an absolute path that IS a
-//! managed workspace is that workspace, with its identity and stored context.
+//! exactly (case-sensitively) or an absolute existing directory.
 //!
-//! The resolved directory becomes the round's EXECUTION workspace (the sub-agents' root, context
-//! and search key) while its durable delivery key stays the caller's own workspace name
-//! (`jobs.workspace_name`), so the result lands in the conversation that asked.
+//! The resolved directory becomes the round's EXECUTION workspace while its durable delivery key
+//! stays the caller's own workspace name (`jobs.workspace_name`), so the result lands in the
+//! conversation that asked.
 //!
 //! A worker round additionally refuses a managed workspace, anything inside one, the filesystem
 //! root and the product's own data directory: a ticket-less worker must never write into a tree
 //! whose workspace pipeline owns it. Guardrails, not a security boundary — the shell is unchanged.
 //!
-//! A chain step that names no folder of its own inherits the one the nearest earlier step named,
-//! and [`resolve_inherited`] is the same rule with the refusals addressed to that step — the folder
-//! was never written there, so it is never refused over how the earlier step spelled it.
+//! A chain step that names no folder inherits the nearest earlier step's, with the refusals
+//! addressed to that step: the folder was never written there.
 
 use crate::Workspace;
 use anyhow::{Context as _, Result, bail};
@@ -25,35 +22,28 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
 
-/// Which delegation tool is resolving a place — the two differ in what they refuse.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum DelegationKind {
-    /// The read-only analyst round: a managed workspace and a plain directory.
+    /// The read-only analyst round.
     Analyze,
-    /// The worker round: refuses managed workspaces (and anything inside one).
+    /// Refuses managed workspaces, and anything inside one.
     Worker,
 }
 
-/// The managed workspace occupying exactly `dir` — "this path IS that workspace".
 fn managed_at(managed: &[Workspace], dir: &Path) -> Option<Workspace> {
     managed.iter().find(|ws| dir == ws.as_path()).cloned()
 }
 
-/// Who addressed a folder to the resolver: the caller in its own `place`, or a chain step that
-/// names none and inherits the earlier step's folder. The checks are the same; only the refusal
-/// differs, because an inherited folder was never written on that step.
+/// Who addressed a folder to the resolver; the checks are the same and only the refusal differs.
 #[derive(Clone, Copy)]
 pub(crate) enum Provenance<'a> {
     /// The caller named it in its own `place`.
     Named,
-    /// A chain step inherits it: where the step stands in its chain (`at`) and what it runs as
-    /// (`runs`), so the refusal can say which step and how to make it start.
+    /// Where the step stands (`at`) and what it runs as (`runs`), so the refusal can name it.
     Inherited { at: (usize, usize), runs: &'a str },
 }
 
 impl Provenance<'_> {
-    /// The refusal an inherited folder gets, when this is one: the step, the folder and why that
-    /// step cannot work there, ending in the way out.
     fn inherited(self, folder: &str, why: &str) -> Option<anyhow::Error> {
         let Self::Inherited {
             at: (index, total),
@@ -70,22 +60,16 @@ impl Provenance<'_> {
     }
 }
 
-/// One refused place: the folder, the caller's own subject for it, why, and the caller's way out.
 /// Written once so the caller's voice and an inherited folder's cannot drift apart.
 struct Refusal<'a> {
-    /// The folder as the caller wrote it, which the inherited voice names.
     folder: &'a str,
-    /// What the caller's own refusal names as its subject — `place "<raw>"` or `place path "<raw>"`.
     subject: String,
-    /// The reason, as it reads after the subject or after the folder: `is the filesystem root`.
+    /// The reason as it reads after the subject or folder: `is the filesystem root`.
     why: String,
-    /// The way out for a caller that named the place itself; an inherited folder's way out is the
-    /// chain's own ([`Provenance::inherited`]).
     hint: &'static str,
 }
 
 impl Refusal<'_> {
-    /// The refusal in the voice of whoever addressed the folder.
     fn say(self, provenance: Provenance<'_>) -> anyhow::Error {
         if let Some(refusal) = provenance.inherited(self.folder, &self.why) {
             return refusal;
@@ -94,8 +78,7 @@ impl Refusal<'_> {
     }
 }
 
-/// Resolve a `place` that must address a managed workspace — by its exact name, or the directory
-/// that is it.
+/// The managed workspace `raw` names, by its exact name or by the directory that is it.
 pub(crate) async fn resolve_managed_workspace(raw: &str) -> Result<Workspace> {
     let raw = raw.trim();
     if !raw.is_empty() {
@@ -119,7 +102,6 @@ fn refuse_not_managed(raw: &str) -> anyhow::Error {
     )
 }
 
-/// Resolve the optional `place` argument into the workspace the round runs in.
 pub(crate) async fn resolve(kind: DelegationKind, args: &Value) -> Result<Option<Workspace>> {
     let raw = super::get_opt_str_strict(args, "place")?.map(str::trim);
     let Some(raw) = raw.filter(|s| !s.is_empty()) else {
@@ -128,9 +110,9 @@ pub(crate) async fn resolve(kind: DelegationKind, args: &Value) -> Result<Option
     resolve_place(kind, raw, Provenance::Named).await.map(Some)
 }
 
-/// Resolve the folder a chain step inherits, by the rule a worker's own `place` gets, with every
-/// refusal naming the step instead of a `place` it never wrote. A folder handed on by name becomes
-/// the directory it names first, so one folder spelled either way gets one answer.
+/// A folder handed on by name becomes the directory it names first, so one folder spelled either
+/// way gets one answer. It is resolved by the rule a worker's own `place` gets, and every refusal
+/// names the step instead of a `place` it never wrote.
 pub(crate) async fn resolve_inherited(
     address: &str,
     provenance: Provenance<'_>,
@@ -141,14 +123,11 @@ pub(crate) async fn resolve_inherited(
     resolve_place(DelegationKind::Worker, &workspace.path, provenance).await
 }
 
-/// Resolve one `place` value — a caller's own, or a folder a chain step inherited — into the
-/// workspace the round runs in.
 async fn resolve_place(
     kind: DelegationKind,
     raw: &str,
     provenance: Provenance<'_>,
 ) -> Result<Workspace> {
-    // A value that is not an absolute path can only be a managed workspace name.
     let expanded = crate::util::expand_tilde(raw);
     if !expanded.is_absolute() {
         let Some(ws) = crate::workspace::get_by_name(raw).await? else {
@@ -178,14 +157,13 @@ async fn resolve_place(
         }
         return Ok(dir_workspace(&dir));
     }
-    // The analyst may be pointed at a managed workspace: it then carries that workspace's context.
+    // The analyst may be pointed at a managed workspace, and then carries its context.
     match exact {
         Some(ws) => Ok(ws),
         None => Ok(dir_workspace(&dir)),
     }
 }
 
-/// The execution workspace for a directory recorded on a round that already resolved one.
 pub(crate) async fn workspace_at_dir(dir: &str) -> Result<Workspace> {
     let path = Path::new(dir);
     let (_, is_dir) = path_state(path);
@@ -199,7 +177,6 @@ pub(crate) async fn workspace_at_dir(dir: &str) -> Result<Workspace> {
     }
 }
 
-/// Every stored `workspaces` row — nothing else in the product looks at these.
 async fn stored_workspaces() -> Result<Vec<Workspace>> {
     crate::workspace::store()
         .list()
@@ -207,7 +184,6 @@ async fn stored_workspaces() -> Result<Vec<Workspace>> {
         .context("list managed workspaces")
 }
 
-/// Canonicalize an existing directory place, refusing the filesystem root.
 fn canonical_dir(raw: &str, expanded: &Path, provenance: Provenance<'_>) -> Result<PathBuf> {
     let (exists, is_dir) = path_state(expanded);
     if !exists {
@@ -223,7 +199,6 @@ fn canonical_dir(raw: &str, expanded: &Path, provenance: Provenance<'_>) -> Resu
     Ok(canonical)
 }
 
-/// A place path's metadata, off the async worker pool (`with_block_in_place`).
 fn path_state(path: &Path) -> (bool, bool) {
     crate::util::with_block_in_place(|| (path.exists(), path.is_dir()))
 }
@@ -255,12 +230,9 @@ fn refuse_root(raw: &str) -> Refusal<'_> {
     }
 }
 
-/// The product's own data directory when `dir` lies inside it OUTSIDE the personal workspaces —
-/// a personal workspace directory is a legitimate place, the `userspaces` container itself is not.
-///
-/// The storage root is only the containment base: it is derived as the personal root's parent, so
-/// the rule lives in one place ([`crate::users::userspaces_root`]). It is spelled canonically
-/// like `dir`, independently of whether the personal root itself exists yet.
+/// The product's own data directory when `dir` lies inside it OUTSIDE the personal workspaces — the
+/// `userspaces` container itself is not a legitimate place. The storage root is derived as the
+/// personal root's parent, so the rule lives in one place ([`crate::users::userspaces_root`]).
 fn data_dir(dir: &Path) -> Option<PathBuf> {
     let personal = crate::stored_workspace_path(&crate::users::userspaces_root());
     let root = crate::stored_workspace_path(personal.parent()?);
@@ -270,15 +242,9 @@ fn data_dir(dir: &Path) -> Option<PathBuf> {
     crate::util::is_within(dir, &root).then_some(root)
 }
 
-/// Drop the search engine a delegated round created for its synthetic `dir-…` workspace: its
-/// lifetime is bounded by the run that served it, exactly like a research run root — a one-off
-/// directory must never keep a picker and a file watcher alive forever. A round in a managed
-/// workspace's folder uses that workspace's engine and is left alone.
-///
-/// Accepted trade-off: two rounds placed in the same directory share one `dir-…` name, so
-/// releasing while another is still running only costs it a picker re-scan — never a wrong
-/// result. A round cut by drain keeps its engine for the resume that reuses it; a cancel of that
-/// round releases it ([`release_placed_engine`]).
+/// Its lifetime is bounded by the run that served it: a one-off directory must never keep a picker
+/// and a file watcher alive forever. Two rounds in one directory share a `dir-…` name, so releasing
+/// early only costs a picker re-scan; a round cut by drain keeps its engine for the resume.
 pub(crate) fn release_exec_engine(exec: &Workspace) {
     if !exec.name.starts_with(DIR_WORKSPACE_PREFIX)
         || !crate::workspace_index::registry_initialized()
@@ -288,28 +254,21 @@ pub(crate) fn release_exec_engine(exec: &Workspace) {
     crate::workspace_index::remove_engine(&exec.name);
 }
 
-/// Release the search engine a round placed in `dir` created, named by the directory alone: the
-/// synthetic name is a pure function of the canonical path, so this reaches the engine even when
-/// the directory is gone — the state a cancel leaves. A managed workspace's engine is not
-/// touched: the derivation only ever names a `dir-…` workspace.
+/// The synthetic name is a pure function of the canonical path, so this reaches the engine even
+/// when the directory is gone. A managed workspace's engine is not touched.
 pub(crate) fn release_placed_engine(dir: &str) {
     let canonical = crate::stored_workspace_path(Path::new(dir));
     release_exec_engine(&dir_workspace(&canonical));
 }
 
-/// The name prefix of a directory-scoped synthetic workspace — impossible in a managed
-/// workspace name.
+/// The prefix of a synthetic directory workspace, impossible in a managed workspace name.
 const DIR_WORKSPACE_PREFIX: &str = "dir-";
 
-/// A directory-scoped execution workspace for a delegation round placed in a folder:
 /// `dir-<basename>-<hash of the canonical path>`. The embedded `-` is impossible in a managed
-/// workspace name (`validate_name` allows only letters and underscores), so a name-keyed surface
-/// — the per-workspace search index above all — can never hand this directory a managed
-/// workspace's state, and the path hash keeps two directories apart. Deterministic, so a resumed
-/// round re-derives the same agent/session/search identity.
-///
-/// The short key is only ever an in-memory execution identity, bounded by the round that created
-/// it — never a durable launch address.
+/// workspace name (`validate_name` allows only letters and underscores), so a name-keyed surface —
+/// the search index above all — can never hand this directory a managed workspace's state; the path
+/// hash keeps two directories apart. Deterministic, so a resumed round re-derives the same
+/// identity, and the short key is only an in-memory identity, never a durable launch address.
 fn dir_workspace(canonical: &Path) -> Workspace {
     let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
     let hash = crate::util::hex_string(&digest[..6]);
@@ -340,7 +299,6 @@ fn refuse_unresolvable(kind: DelegationKind, raw: &str) -> anyhow::Error {
     }
 }
 
-/// The way out shared by the two managed-workspace refusals.
 const THROUGH_THE_BOARD: &str = "work in a managed workspace goes through that workspace's board \
      and its Manager, never through this tool; pass an absolute path to a directory outside the \
      managed workspaces";
@@ -378,12 +336,10 @@ mod tests {
     use crate::util::test::{create_test_workspace, init_management_test_stores, test_root};
     use serde_json::json;
 
-    /// Canonicalize a real path the way [`resolve`] and `stored_workspace_path` do.
     fn canon(path: &Path) -> PathBuf {
         crate::util::strip_verbatim_prefix(&std::fs::canonicalize(path).unwrap())
     }
 
-    /// Add a workspace the way production rows are stored: the canonical directory, named.
     async fn add_managed_workspace(dir: &Path, name: &str) -> String {
         let stored = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
         create_test_workspace(&stored, name).await;
@@ -406,8 +362,6 @@ mod tests {
             "{not_managed}"
         );
 
-        // The worker's variant must not send the caller down the managed-name
-        // form it always refuses.
         let worker_not_managed = resolve(DelegationKind::Worker, &json!({ "place": "no_such_ws" }))
             .await
             .expect_err("a workspace name that is not managed, for the worker")
@@ -492,9 +446,6 @@ mod tests {
         assert!(err.starts_with("usage:"), "{err}");
         assert!(err.contains("data directory"), "{err}");
 
-        // The `userspaces` container itself is NOT a personal workspace — a
-        // ticket-less worker there could write sibling folders next to every
-        // account's personal workspace.
         let container = test_root().join("userspaces");
         std::fs::create_dir_all(&container).unwrap();
         let err = resolve(
@@ -519,7 +470,6 @@ mod tests {
         assert!(ws.name.starts_with("dir-"), "got {}", ws.name);
     }
 
-    /// The provenance an inherited folder's refusal carries in these tests.
     fn inherited() -> Provenance<'static> {
         Provenance::Inherited {
             at: (2, 3),
@@ -527,8 +477,6 @@ mod tests {
         }
     }
 
-    /// A folder that is gone, the root, the product's own data directory or a tree inside a managed
-    /// workspace is refused for a step that would inherit it, exactly as for a caller that named it.
     #[tokio::test]
     async fn an_inherited_folder_a_worker_cannot_work_in_is_refused() {
         init_management_test_stores().await;

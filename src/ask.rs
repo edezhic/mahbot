@@ -1,18 +1,13 @@
 //! `mahbot ask`: one conversation, one answer, from the command line.
 //!
-//! The caller supplies the turns — each a role and either literal text or a file the product's own
-//! reader reads — and the model's answer comes back. There is no session, no agent, no tool and no
-//! transcript: the request is the turns, in the order given, and one call through the product's
-//! ordinary retry ladder ([`crate::retry::agent_chat`]) on the worker model slot — with the
-//! product's bounded continuation when a reply carries only reasoning. An optional schema turns the
-//! finished answer into JSON by the same separate extraction call a handover makes
-//! ([`crate::extract`]), but here a failed extraction is a failure rather than a forward of the
-//! prose.
-//!
-//! This is the INSTANCE side — the work the running product does for the `ask` front end
-//! ([`crate::cli::run_ask`]). It is not a tool: no role's toolset holds it, and the command line is
-//! the only way in. The front end judges the command line's own syntax; everything here is the
-//! product's judgement.
+//! The caller supplies the turns — a role and either literal text or a file the product's reader
+//! reads, sent in the order given — and the answer comes back: no session, no agent, no tool, no
+//! transcript, just one call through the retry ladder ([`crate::retry::agent_chat`]) on the worker
+//! model slot, with the bounded continuation when a reply carries only reasoning. An optional
+//! schema turns the answer into JSON by the separate extraction call a handover makes
+//! ([`crate::extract`]), and a failed extraction is a failure here rather than a forward of the
+//! prose. This is the INSTANCE side for the `ask` front end ([`crate::cli::run_ask`]): not a tool,
+//! so the command line is the only way in.
 
 use serde_json::Value;
 
@@ -25,16 +20,14 @@ use crate::{ChatMessage, ChatRole, Role, Workspace};
 /// serves it on its own branch, before the toolset is consulted.
 pub(crate) const OPERATION: &str = "ask";
 
-/// The roles a turn may carry, with the message role each names. `tool` is a message role but never
-/// a turn's: the caller supplies the conversation, and a tool result is not part of one.
+/// The roles a turn may carry; `tool` is a message role but never a turn's.
 pub(crate) const TURN_ROLES: &[(&str, ChatRole)] = &[
     ("system", ChatRole::System),
     ("user", ChatRole::User),
     ("assistant", ChatRole::Assistant),
 ];
 
-/// The arguments the front end sends and this module reads: the turns in order, and an optional
-/// schema the finished answer is extracted into.
+/// The turns in order, and an optional schema the answer is extracted into.
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct AskArgs {
     pub(crate) turns: Vec<AskTurn>,
@@ -42,8 +35,7 @@ pub(crate) struct AskArgs {
     pub(crate) extract: Option<String>,
 }
 
-/// One turn as the front end sends it: a role, and exactly one of its literal text and the file it
-/// names.
+/// A role, and exactly one of its literal text and the file it names.
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct AskTurn {
     pub(crate) role: String,
@@ -53,26 +45,21 @@ pub(crate) struct AskTurn {
     pub(crate) file: Option<String>,
 }
 
-/// The request-wide picture limit: the product's own, and here a REFUSAL rather than the retirement
-/// the ordinary path applies, because silently dropping a picture the caller named is the one thing
-/// this command must not do.
+/// The product's own picture limit, here a REFUSAL: silently dropping a picture the caller named is
+/// the one thing this command must not do.
 const MAX_PICTURES: usize = crate::session::SUMMARIZATION_IMAGE_COUNT;
 
-/// What one `ask` produced, before the command line's own vocabulary is applied to it.
 pub(crate) enum Answer {
-    /// The model's answer, or the document its answer was extracted into.
+    /// The model's answer, or the document it was extracted into.
     Done(String),
-    /// The model stopped at its output limit: the text is printed, and the cut is reported beside
-    /// it — never presented as the whole answer.
+    /// The model stopped at its output limit: the text is printed and the cut reported beside it.
     Cut(String),
-    /// The product's own `usage:` refusal of the schema, printed the way a handover prints it.
+    /// The product's own `usage:` refusal of the schema.
     Refused(String),
-    /// The reason nothing could be answered: the caller's diagnostic stream, and nothing on its
-    /// answer stream.
+    /// The reason nothing could be answered: the diagnostic stream, nothing on the answer stream.
     Failed(String),
 }
 
-/// One turn's content as the front end sent it.
 enum Body {
     Text(String),
     File(String),
@@ -91,10 +78,8 @@ pub(crate) fn turn_role(name: &str) -> Option<ChatRole> {
         .map(|(_, role)| *role)
 }
 
-/// Carry one `ask` out in the running product. Every expected failure is an [`Answer::Failed`] —
-/// the reason on the caller's diagnostic stream, nothing on its answer stream. The one exception is
-/// the schema's own refusal: it is [`Answer::Refused`] because it is the product's `usage:`
-/// sentence, printed on the answer stream the way a handover prints it.
+/// Carry one `ask` out. Every expected failure is an [`Answer::Failed`], except the schema's own
+/// refusal, [`Answer::Refused`].
 pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> {
     let AskArgs { turns, extract } = match serde_json::from_value::<AskArgs>(args.clone()) {
         Ok(args) => args,
@@ -120,8 +105,7 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
         Err(reason) => return Ok(Answer::Failed(reason)),
     };
 
-    // The worker model slot, with no command-line way to another; the ordinary retry ladder and
-    // per-attempt idle timeout are the product's own.
+    // The worker model slot, with no command-line way to another.
     let mut request = crate::agent::chat_request(Role::Worker, None, messages);
     let mut selection =
         crate::providers::selection::ProviderSelection::resolve(&request.model, None);
@@ -144,9 +128,7 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
             "the model returned no text — an empty answer is a failure".to_string(),
         ));
     }
-    // A cut answer is never presented as complete: without a schema the text is printed and the
-    // cut reported beside it; with one it cannot be a document, so it is a failure rather than
-    // prose in the JSON's place.
+    // A cut answer is never presented as complete: with a schema it is a failure.
     let cut = response.finish_reason.as_deref() == Some("length");
 
     let Some(extract) = extract else {
@@ -169,8 +151,8 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
         conversation: None,
         parent: None,
     };
-    // The extraction is STRICT here, unlike a handover's: a caller that asked for JSON must be
-    // told it did not get it, never handed the prose in its place.
+    // The extraction is STRICT here, unlike a handover's: a caller that asked for JSON must be told
+    // it did not get it.
     match crate::extract::transform(&extract, &step, &answer).await {
         Ok(json) => Ok(Answer::Done(json)),
         Err(e) => Ok(Answer::Failed(format!(
@@ -179,9 +161,8 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
     }
 }
 
-/// The answer to the conversation: the call, and — when the reply carries only reasoning — the
-/// bounded continuation the agent loop makes, so a thinking-only stop is never read as an empty
-/// answer. The empty-answer failure stands only when the continuation is empty too.
+/// The answer: the call, and — for a reasoning-only reply — the bounded continuation the agent loop
+/// makes.
 async fn answer_of(
     request: &mut crate::ChatRequest,
     selection: &mut crate::providers::selection::ProviderSelection,
@@ -190,8 +171,8 @@ async fn answer_of(
     if !crate::agent::is_reasoning_only_stop(&response) {
         return Ok(response);
     }
-    // The agent loop's own continuation: the thinking turn replayed as the assistant's (empty)
-    // content, the product's own nudge, and the continuation policy as the bound.
+    // The agent loop's own continuation: the thinking turn replayed as empty content, plus the
+    // nudge.
     let nudge = crate::prompt::load_prompt("resume_unfinished_turn.md")
         .trim()
         .to_string();
@@ -211,13 +192,11 @@ async fn answer_of(
             break;
         }
     }
-    // Still no answer: the caller's own empty-answer failure speaks for it.
     Ok(response)
 }
 
-/// One call through the product's own retry ladder, with its reason when the attempts ran out. The
-/// selection's current provider is pinned onto the request first, so a provider a previous call
-/// moved to is carried into this one — the ladder only ever moves its own copy of the request.
+/// One call through the retry ladder; the selection's current provider is pinned onto the request
+/// first.
 async fn chat(
     request: &mut crate::ChatRequest,
     selection: &mut crate::providers::selection::ProviderSelection,
@@ -229,8 +208,7 @@ async fn chat(
         .map_err(|exhausted| format!("the model request did not go through: {}", exhausted.detail))
 }
 
-/// The conversation's messages, in the order given: every file turn read, every picture accounted
-/// for. One scratch area and one browser session serve the whole conversation.
+/// The messages in order: every file turn read, every picture accounted for.
 async fn messages_of(ws: &Workspace, turns: &[Turn]) -> Result<Vec<ChatMessage>, String> {
     let reader = read_files::TurnReader::new();
     let messages = messages_in(ws, turns, &reader).await;
@@ -238,10 +216,9 @@ async fn messages_of(ws: &Workspace, turns: &[Turn]) -> Result<Vec<ChatMessage>,
     messages
 }
 
-/// The messages themselves. A picture reaches the model as a picture only in a user turn — the
-/// message layer cannot attach one to a system or assistant turn, and sending the raw data as
-/// prose is worse than refusing. The product's own picture count is taken as the turns are read,
-/// so a conversation over the limit stops before the rest of its files are.
+/// A picture reaches the model as a picture only in a user turn — the message layer cannot attach
+/// one to a system turn, and raw data as prose is worse than refusing. The picture count is taken
+/// as turns are read.
 async fn messages_in(
     ws: &Workspace,
     turns: &[Turn],
@@ -263,8 +240,6 @@ async fn messages_in(
                 turn.role
             ));
         }
-        // The rule the product's own request builders apply, so the two cannot disagree about
-        // what the same conversation carries.
         pictures += crate::session::image_cap::count(std::slice::from_ref(&message));
         if pictures > MAX_PICTURES {
             return Err(format!(
@@ -277,8 +252,8 @@ async fn messages_in(
     Ok(messages)
 }
 
-/// One turn's content: its literal text, or the reading of its file with every picture the reading
-/// yields appended as the marker the message layer promotes.
+/// Its literal text, or its file's reading with every picture appended as the marker the message
+/// layer promotes.
 async fn content_of(
     turn: &Turn,
     ws: &Workspace,
@@ -303,8 +278,7 @@ async fn content_of(
         content.push_str("[IMAGE:");
         content.push_str(&picture.data_uri);
         content.push(']');
-        // A video's frame grid names the frames it holds; the note is what keeps that mapping with
-        // the picture.
+        // A video's frame grid names its frames; the note keeps that mapping with the picture.
         if let Some(note) = &picture.note {
             content.push('\n');
             content.push_str(note);
@@ -313,8 +287,7 @@ async fn content_of(
     Ok(content)
 }
 
-/// The turns a call carries, in order. The front end validates them; a malformed set reaching here
-/// is the product refusing it, never a panic.
+/// The turns a call carries, in order; a malformed set reaching here is refused, never a panic.
 fn turns_of(turns: Vec<AskTurn>) -> Result<Vec<Turn>, String> {
     if turns.is_empty() {
         return Err("the request carries no turns, so nothing was sent".to_string());
@@ -346,7 +319,6 @@ mod tests {
         crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME)
     }
 
-    /// One turn, as the front end writes it.
     fn turn(role: &str, content: &str) -> AskTurn {
         AskTurn {
             role: role.to_string(),
@@ -355,7 +327,6 @@ mod tests {
         }
     }
 
-    /// A turn naming a file, as the front end resolves it.
     fn file_turn(role: &str, path: &std::path::Path) -> AskTurn {
         AskTurn {
             role: role.to_string(),
@@ -364,7 +335,6 @@ mod tests {
         }
     }
 
-    /// The arguments as the front end sends them: the turns, and a schema when one is given.
     fn args_with(turns: Vec<AskTurn>, extract: Option<&str>) -> Value {
         serde_json::to_value(AskArgs {
             turns,
@@ -377,7 +347,6 @@ mod tests {
         args_with(turns, None)
     }
 
-    /// A fake provider whose script is `texts`, in call order.
     fn provider(
         texts: &[(&str, Option<&str>)],
     ) -> (
@@ -393,7 +362,6 @@ mod tests {
         (fake, guard)
     }
 
-    /// The text an answer carries, and which of its four shapes it is.
     fn shape(answer: &Answer) -> (&'static str, &str) {
         match answer {
             Answer::Done(text) => ("done", text),
@@ -403,7 +371,6 @@ mod tests {
         }
     }
 
-    /// The turns reach the model in the order given, each with its own role.
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn the_turns_reach_the_model_in_the_order_given() {
@@ -437,9 +404,7 @@ mod tests {
         assert_eq!(sent.matches("role: User").count(), 2, "{sent}");
     }
 
-    /// A reply that carries only reasoning is continued the way the agent loop continues one — the
-    /// thinking turn replayed with the product's nudge — and the continuation's answer is the
-    /// answer.
+    /// A reasoning-only reply is continued the way the agent loop continues one.
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_reasoning_only_reply_is_continued() {
@@ -485,8 +450,7 @@ mod tests {
         );
     }
 
-    /// A picture reaches the model only in a user turn; one in a system turn is the product's
-    /// refusal — a file-derived one and a literal marker alike.
+    /// A picture reaches the model only in a user turn; one in a system turn is refused.
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_picture_outside_a_user_turn_is_refused() {

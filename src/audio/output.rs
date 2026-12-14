@@ -1,28 +1,19 @@
 //! The machine's audio output: one shared device and mixer, the flag that says the product is
 //! speaking, and the state machine that brings a lost device back.
 //!
-//! Every sound the product makes goes through this one device: a spoken phrase
-//! ([`crate::speech::synth`]) and the wake-word recording cues ([`crate::audio::cue`]) each take a
+//! Every sound goes through this one device: a spoken phrase and the wake-word cues each take a
 //! player from the shared mixer, so the two mix rather than fight over the output. The device is
-//! opened at start when the owner has speech output on
-//! ([`crate::audio::open_speech_output_if_enabled`]), by the speech switch, and by the wake word
-//! before a recording starts ([`warm_up`]) — never by a spoken phrase, which is refused while no
-//! device is open.
+//! opened at start, by the speech switch, and by the wake word before a recording — never by a
+//! spoken phrase, which is refused while no device is open.
 //!
-//! A device that goes away after the open is reported by the stream's own error callback, which is
-//! the only way the product learns of it: nothing enumerates devices or compares names. The report
-//! marks the device lost — which is what [`audio_output_ready`] answers and
-//! [`audio_output_unplayable`] explains — and arms the re-open ladder ([`crate::audio::reopen`]),
-//! which [`run_output_recovery`] climbs while the owner wants sound. A route change the audio layer
-//! follows by itself (cpal's `DeviceChanged`, the stream rerouted in place) is not a loss, so
-//! nothing latches and there is nothing to re-open. The sink itself is dropped by the next open or
-//! by the recovery loop, never by the callback: that runs on the audio thread the drop would join.
+//! A device lost after the open is reported by the stream's own error callback, the only way the
+//! product learns of it: the report marks it lost and arms the re-open ladder, which
+//! [`run_output_recovery`] climbs while the owner wants sound. The sink is dropped by the next open
+//! or by the recovery loop, never by the callback: that runs on the audio thread the drop would
+//! join.
 //!
-//! The speaking flag is what the voice pipeline's echo gate reads: while a spoken phrase plays
-//! — and for [`SPEAKING_TAIL`] after it — the pipeline drops microphone audio instead of
-//! hearing the product itself. The gate is purely time-based and reads nothing but that flag, so
-//! it makes no assumption about the device's rate: the device is opened with its own default
-//! config, and 44.1 kHz is only the builder's fallback when the host names no rate.
+//! The speaking flag is what the voice pipeline's echo gate reads: while a phrase plays — and for
+//! [`SPEAKING_TAIL`] after it — the pipeline drops microphone audio.
 
 use crate::audio::reopen::Reopen;
 use crate::util::UnwrapPoison;
@@ -31,65 +22,47 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-/// The first re-open after a loss, and every later one while the device stays away; the ladder's
-/// promise is in [`crate::audio::reopen`].
 const FIRST: Duration = Duration::from_secs(2);
 const INTERVAL: Duration = Duration::from_secs(3);
 
-/// How long after playback ends the flag stays raised, so room acoustics and the output
-/// buffers cannot reach the microphone.
+/// How long after playback ends the flag stays raised, so room acoustics and the output buffers
+/// cannot reach the microphone.
 pub(crate) const SPEAKING_TAIL: Duration = Duration::from_millis(300);
 
-/// The open device and the mixer every player is created from. rodio splits the two: the sink
-/// owns the host stream, and the mixer is a cheap `Arc`-cloned handle to it. Both are
-/// `Send + Sync`, so a future bump that re-introduces a non-`Send` type fails at the `static`.
+/// The open device and the mixer every player is created from; both are `Send + Sync`.
 struct Output {
     _sink: rodio::MixerDeviceSink,
     mixer: rodio::mixer::Mixer,
 }
 
-/// What the product knows about the machine's output device: the one answer the settings row, the
-/// speech path and the re-open ladder all read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceState {
-    /// Never opened: no device has been asked for yet.
     Uninit,
-    /// Open, and the stream has not reported it gone.
     Ready,
-    /// Gone — the stream reported it, or an open failed. The ladder retries it while the owner
-    /// wants sound.
+    /// Gone — the stream reported it, or an open failed; the ladder retries while the owner wants
+    /// sound.
     Lost {
         cause: LossCause,
-        /// Whether an open has been attempted since the loss. A fresh loss may be attempted by the
-        /// cue about to play; one whose attempts keep failing belongs to the recovery ladder, so a
-        /// session start never adds an attempt to its cadence.
+        /// Whether an open has been attempted since the loss: a fresh loss may be attempted by the
+        /// cue about to play, a failing one belongs to the ladder.
         attempted: bool,
     },
 }
 
-/// Why the device is lost; the two are told apart because the row names them differently — a
-/// device that is not there and one the OS refuses to open have different fixes.
+/// Why the device is lost; the row names the two differently, because they have different fixes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LossCause {
-    /// The device went away, or no device could be opened.
     Unavailable,
-    /// The OS refused access to the audio device.
     Refused,
 }
 
-/// Why nothing can be played out of the machine's output right now: the reason behind
-/// [`audio_output_ready`]'s answer, in the words each surface reports it by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unplayable {
-    /// Nothing has been opened yet: nothing is known about the machine's output, so nothing is
-    /// claimed about it.
     Unopened,
-    /// The device is gone, for the reason given.
     Lost(LossCause),
 }
 
 impl Unplayable {
-    /// The settings row's words; an unopened device says nothing.
     pub(crate) const fn row_text(self) -> Option<&'static str> {
         match self {
             Self::Unopened => None,
@@ -99,18 +72,16 @@ impl Unplayable {
     }
 }
 
-/// The device and what the product believes about it, in one place so a reader cannot see half of
-/// it. A transition reaches [`READY`] through [`with_device`], never from here: a `Device` built
-/// anywhere else — as a test does — touches no global.
+/// The device and what the product believes about it. A transition reaches [`READY`] through
+/// [`with_device`], never from here.
 struct Device {
-    /// The open sink and mixer; `None` while the device is not open, and after a loss until the
-    /// next open replaces it.
+    /// The open sink and mixer; `None` before the first open and after a lost sink is dropped.
     output: Option<Output>,
     state: DeviceState,
     ladder: Reopen,
     /// The identity of the stream behind `output` — 0 while there is none — and the newest stream a
     /// loss was reported for. A report from a replaced stream is a straggler; one from a stream
-    /// still being opened is remembered, so the open that follows it cannot adopt a dead sink.
+    /// still being opened is remembered, so the open that follows cannot adopt a dead sink.
     stream: u64,
     lost_stream: u64,
 }
@@ -130,13 +101,11 @@ impl Device {
         self.state == DeviceState::Ready
     }
 
-    /// Whether a device the product opened has gone away. False before the first open: nothing is
-    /// known about the machine's output yet, so nothing is claimed.
+    /// Whether a device the product opened has gone away. False before the first open.
     fn lost(&self) -> bool {
         matches!(self.state, DeviceState::Lost { .. })
     }
 
-    /// Why nothing can be played, or `None` while a device is open.
     fn unplayable(&self) -> Option<Unplayable> {
         match self.state {
             DeviceState::Ready => None,
@@ -146,7 +115,7 @@ impl Device {
     }
 
     /// Record a device that is not available; returns whether this is the transition, so the log
-    /// carries the loss once rather than once per attempt.
+    /// carries the loss once.
     fn note_lost(&mut self, cause: LossCause) -> bool {
         let transition = !self.lost();
         self.state = DeviceState::Lost {
@@ -157,7 +126,6 @@ impl Device {
         transition
     }
 
-    /// Whether the OS refused access: the one loss a retry cannot fix.
     fn refused(&self) -> bool {
         matches!(
             self.state,
@@ -168,10 +136,8 @@ impl Device {
         )
     }
 
-    /// Record an open that failed: the loss stands, and the one attempt a cue may take itself is
-    /// spent. A refusal ends the ladder — only the owner can grant access, so an attempt would only
-    /// repeat the answer — exactly as the microphone's ladder answers the same failure; every other
-    /// failure keeps it climbing.
+    /// Record an open that failed: the loss stands and the cue's one attempt is spent. A refusal
+    /// ends the ladder — only the owner can grant access — exactly as the microphone's ladder does.
     fn note_attempt_failed(&mut self, cause: LossCause) -> bool {
         let transition = !self.lost();
         self.state = DeviceState::Lost {
@@ -186,10 +152,9 @@ impl Device {
         transition
     }
 
-    /// Record a loss the stream with this identity reported: the same as [`Self::note_lost`], but a
-    /// report from a stream the product has already replaced is dropped, and so is a repeat of one
-    /// already recorded — a host that keeps reporting a dead stream must not keep pushing the next
-    /// attempt out.
+    /// Record a loss the stream with this identity reported: a report from a stream already
+    /// replaced is dropped, and so is a repeat, so a host that keeps reporting a dead stream cannot
+    /// push the next attempt out.
     fn note_stream_lost(&mut self, stream: u64) -> bool {
         if stream < self.stream || self.lost_stream >= stream {
             return false;
@@ -198,8 +163,7 @@ impl Device {
         self.note_lost(LossCause::Unavailable)
     }
 
-    /// Record a device that opened: the ladder has what it was waiting for. Returns whether this is
-    /// the transition, so the recovery line is written once and outside the lock.
+    /// Record a device that opened; the return says whether this is the transition, logged once.
     fn note_open(&mut self) -> bool {
         let transition = self.lost();
         self.state = DeviceState::Ready;
@@ -207,9 +171,8 @@ impl Device {
         transition
     }
 
-    /// Whether a cue about to play should open the device itself: it has never been opened, or a
-    /// loss has not had its attempt yet, so the start cue is not the one casualty of the first
-    /// seconds after the loss.
+    /// Whether a cue about to play should open the device itself: never opened, or the loss has not
+    /// had its attempt yet.
     fn opens_before_recording(&self) -> bool {
         match self.state {
             DeviceState::Uninit => true,
@@ -219,8 +182,7 @@ impl Device {
     }
 
     /// The sink of a device that is not ready, for the caller to drop outside this lock: dropping
-    /// it joins the audio thread, so it must never happen here or in the stream's callback. A
-    /// ready device's sink is never handed out.
+    /// it joins the audio thread.
     fn take_dead(&mut self) -> Option<Output> {
         if self.ready() {
             None
@@ -230,11 +192,9 @@ impl Device {
     }
 
     /// Whether the device should be re-opened now; `wanted` is the owner's switches. Any output
-    /// that is not open while sound is wanted — one that was never opened as much as one that went
-    /// away — takes the ladder here, and only the ladder: a device nobody has opened stays
-    /// unopened, because nothing is known about it until an open fails or a stream reports it gone.
-    /// A device nobody wants is not retried, and one the OS refuses is not either; a switch turned
-    /// back on takes the ladder up again, so a loss that outlived it needs no fresh one.
+    /// that is not open while sound is wanted takes the ladder here, and only the ladder: a device
+    /// nobody has opened stays unopened, and one the OS refuses is not retried either. A switch
+    /// turned back on takes the ladder up again, so a loss that outlived it needs no fresh one.
     fn recovery_due(&mut self, wanted: bool) -> bool {
         if !wanted {
             self.ladder.clear();
@@ -248,22 +208,18 @@ impl Device {
 }
 
 static DEVICE: Mutex<Device> = Mutex::new(Device::new());
-/// [`DeviceState::Ready`] without the lock: the playback loop polls it twenty times a second and
-/// [`ensure_audio_output`] short-circuits on it, and [`DEVICE`] is the same lock the audio thread's
-/// error callback takes. [`DEVICE`] stays the authority; [`with_device`] is the one thing that
-/// writes this.
+/// [`DeviceState::Ready`] without the lock: the playback loop polls it twenty times a second, and
+/// [`DEVICE`] is the lock the audio thread's error callback takes.
 static READY: AtomicBool = AtomicBool::new(false);
 /// Serializes device opens — the recovery loop, the wake-word warm-up and the speech switch can all
-/// reach one at once — so a costly host call is never raced.
+/// reach one at once.
 static OPEN_LOCK: Mutex<()> = Mutex::new(());
-/// Identifies each stream the product builds, so a loss report can be traced to the stream it came
-/// from.
+/// Identifies each stream the product builds, so a loss report can be traced to its stream.
 static STREAM: AtomicU64 = AtomicU64::new(0);
 
 /// Take the device, run one step on it, and publish its readiness to [`READY`] while the guard is
-/// still held: a store made after the lock is released could land after a loss recorded in between,
-/// leaving the flag claiming a device the state has already lost. The step runs under the lock, so
-/// it must not block or reach for [`DEVICE`] again.
+/// still held: a store made after the release could land after a loss recorded in between, leaving
+/// the flag claiming a device the state has lost. The step must not block or reach for [`DEVICE`].
 fn with_device<T>(step: impl FnOnce(&mut Device) -> T) -> T {
     let mut device = DEVICE.lock().unwrap_poison();
     let answer = step(&mut device);
@@ -271,11 +227,10 @@ fn with_device<T>(step: impl FnOnce(&mut Device) -> T) -> T {
     answer
 }
 
-/// The phrases playing right now, plus the ones still inside their tail.
 static SPEAKING: AtomicUsize = AtomicUsize::new(0);
 
-/// Raise the speaking flag for one phrase; it falls when the guard drops. A counter rather
-/// than a boolean, so overlapping phrases keep the flag up until the last one is over.
+/// Raise the speaking flag for one phrase; it falls when the guard drops. A counter, so overlapping
+/// phrases keep the flag up until the last one is over.
 pub(crate) struct Speaking(());
 
 impl Speaking {
@@ -291,62 +246,50 @@ impl Drop for Speaking {
     }
 }
 
-/// Whether the product is speaking right now, or within [`SPEAKING_TAIL`] of the last phrase.
-/// The voice pipeline's echo gate reads this on every platform.
 pub(crate) fn is_speaking() -> bool {
     SPEAKING.load(Ordering::Acquire) > 0
 }
 
-/// Whether an output device is open and the stream has not reported it gone: the speech path's
-/// answer, and it does not depend on the speech engine. Read from [`READY`], so polling it costs
-/// no lock.
+/// Whether an output device is open and the stream has not reported it gone; read from [`READY`],
+/// so polling costs no lock.
 pub(crate) fn audio_output_ready() -> bool {
     READY.load(Ordering::Acquire)
 }
 
-/// Why nothing can be played out of the output device; `None` while a device is open.
 pub(crate) fn audio_output_unplayable() -> Option<Unplayable> {
     DEVICE.lock().unwrap_poison().unplayable()
 }
 
 /// Open the OS audio output device on demand (idempotent, best-effort). Both halves block on host
-/// threads — the open itself, and the drop of the sink a loss left behind, which joins the audio
-/// thread the stream's own callback runs on — so a caller that must not block (the recovery loop,
-/// the speech switch) runs it on a blocking thread.
+/// threads — the open, and the drop of a dead sink — so a caller that must not block runs it on a
+/// blocking thread.
 pub(crate) fn ensure_audio_output() {
     if audio_output_ready() {
         return;
     }
     let _guard = OPEN_LOCK.lock().unwrap_poison();
-    // Re-check inside the guard: another thread may have won the race already.
     if audio_output_ready() {
         return;
     }
-    // A host without the audio library has no device to open and no library call to make: the
-    // answer is the same whether this is the first attempt or the tenth, so nothing is retried.
-    // The settings row and the read-back report the missing library themselves.
+    // A host without the audio library has no device to open: the answer is the same on every
+    // attempt, so nothing is retried.
     if !crate::audio::library_available() {
         return;
     }
-    // The sink a loss left behind is taken under the lock and dropped outside it: its drop joins
-    // the audio thread the stream's own callback runs on.
     let dead = DEVICE.lock().unwrap_poison().take_dead();
     drop(dead);
     let stream = STREAM.fetch_add(1, Ordering::AcqRel) + 1;
     match open_device(stream) {
         Ok(mut sink) => {
-            // The product logs the loss and the recovery itself; the library's stderr line on
-            // every deliberate drop would only be noise around them.
+            // The product logs the loss and the recovery itself; the library's stderr line would be
+            // noise.
             sink.log_on_drop(false);
             let mixer = sink.mixer().clone();
             let output = Output { _sink: sink, mixer };
             // The check and the adopt are one critical section: a loss reported between them would
-            // be overwritten, and every later report from that stream is ignored as a straggler —
-            // a dead sink would stay reported ready until the product restarted.
+            // be overwritten, and a dead sink would stay reported ready.
             let (rejected, recovered) = with_device(|device| {
                 if device.lost_stream >= stream {
-                    // The stream reported itself gone while it was being built: the callback has
-                    // already recorded the loss, and the ladder keeps the re-open.
                     device.note_attempt_failed(LossCause::Unavailable);
                     (Some(output), false)
                 } else {
@@ -355,8 +298,6 @@ pub(crate) fn ensure_audio_output() {
                     (None, device.note_open())
                 }
             });
-            // The rejected sink goes outside the lock: dropping it joins the audio thread the
-            // callback runs on.
             drop(rejected);
             if recovered {
                 info!("Audio output recovered — spoken replies and the wake-word cues play again");
@@ -364,18 +305,15 @@ pub(crate) fn ensure_audio_output() {
         }
         Err(e) => {
             // A refusal is a decision, not a transient: it ends the ladder exactly as the
-            // microphone's does, and only the owner's next attempt (the speech switch) re-opens.
+            // microphone's does.
             note_open_failed(&e);
         }
     }
 }
 
 /// Open the device before a recording starts, so the cue that opens the session does not pay a cold
-/// open on the detection path. A device that was never opened is opened here; so is one whose loss
-/// has not had its attempt yet, so the start cue is not lost to the ladder's first window. Once
-/// attempts are failing they are the ladder's, and a session start adds none. The call blocks — the
-/// open, and the drop of a dead sink riding with it ([`ensure_audio_output`]) — as the microphone
-/// open beside it does: the pipeline's own loop does its device work inline.
+/// open on the detection path. Once attempts are failing they are the ladder's, and a session start
+/// adds none.
 pub(crate) fn warm_up() {
     let open = DEVICE.lock().unwrap_poison().opens_before_recording();
     if open {
@@ -383,8 +321,7 @@ pub(crate) fn warm_up() {
     }
 }
 
-/// The shared mixer, for playback that is not a spoken phrase. `None` until the device has
-/// been opened, and while it is lost.
+/// The shared mixer, for playback that is not a spoken phrase; `None` while no device is open.
 pub(crate) fn mixer() -> Option<rodio::mixer::Mixer> {
     let device = DEVICE.lock().unwrap_poison();
     if !device.ready() {
@@ -396,22 +333,17 @@ pub(crate) fn mixer() -> Option<rodio::mixer::Mixer> {
 /// The background task that brings a lost output device back: one tick a second, and the ladder
 /// behind it keeps the attempts to one per few seconds.
 ///
-/// This loop is the guarantee, not a net under the other openers: while sound is wanted it opens
-/// an output that is not open, whether it went away or was never opened at all. Nothing is
-/// attempted while neither speech nor the wake word is on, nor for a device the OS refuses — only
-/// the owner can grant that — nor on a host with no audio library, and nothing is logged per
-/// attempt: the loss and the recovery are written once each. Switching off stops the next attempt,
-/// never one already running: an open is a blocking host call with nothing to interrupt it, and the
-/// device it opened is kept like any other — switching off never closes one — so it can still be
-/// adopted and write the recovery. Nothing retries after it until a switch is on again.
+/// This loop is the guarantee, not a net under the other openers: while sound is wanted it opens an
+/// output that is not open, whether it went away or was never opened at all. Nothing is attempted
+/// while neither speech nor the wake word is on, nor for a device the OS refuses, nor without the
+/// audio library, and nothing is logged per attempt. Switching off stops the next attempt, never
+/// one already running: the open is a blocking host call, and the device it opened is kept like any
+/// other, so switching off never closes one.
 pub async fn run_output_recovery() {
     loop {
         if !crate::shutdown::sleep_or_shutdown_or_drain(crate::audio::TICK).await {
             return;
         }
-        // The decision is cheap and stays here; only the work that blocks goes to a blocking thread
-        // — dropping the dead sink joins the audio thread, and an open is a host call that blocks.
-        // Most ticks have neither and never leave this one.
         let wanted = recovery_wanted();
         let (due, dead) = with_device(|device| (device.recovery_due(wanted), device.take_dead()));
         if !due && dead.is_none() {
@@ -421,7 +353,6 @@ pub async fn run_output_recovery() {
             // The dead sink goes even with sound switched off: nothing else would drop it, and the
             // callback that reported the loss must not.
             drop(dead);
-            // Re-read here, so a switch turned off during the hop stops this attempt too.
             if due && recovery_wanted() {
                 ensure_audio_output();
             }
@@ -431,17 +362,13 @@ pub async fn run_output_recovery() {
 }
 
 /// Whether the recovery loop should open the output at all: the owner wants sound, on a host that
-/// has the audio library to open a device with. A host without it has nothing to retry — the answer
-/// would be the same every second — so the ladder stays unarmed and the row reports the missing
-/// library itself.
+/// has the audio library.
 fn recovery_wanted() -> bool {
     sound_wanted() && crate::audio::no_audio_on_host().is_none()
 }
 
-/// Whether the owner has asked for sound at all: spoken replies, or the wake word whose recording
-/// cues share this device. The wake word's own answer decides — the pipeline's switch off or an
-/// enrolment this build cannot score both mean it plays no cue, so its wish alone must not keep
-/// re-opening a device nobody plays through.
+/// Whether the owner has asked for sound at all: spoken replies, or the wake word whose cues share
+/// this device. The wake word's own answer decides.
 fn sound_wanted() -> bool {
     crate::speech::synth::is_config_enabled() || crate::audio::voice::wake_word_enabled()
 }
@@ -458,8 +385,8 @@ fn note_open_failed(err: &rodio::DeviceSinkError) {
     }
 }
 
-/// Whether the open failed because the OS refused access, rather than because no device is there:
-/// the row says which, because the two have different fixes.
+/// Whether the open failed because the OS refused access rather than because no device is there:
+/// the two have different fixes.
 fn refused_access(err: &rodio::DeviceSinkError) -> bool {
     use rodio::DeviceSinkError as OpenError;
     let source = match err {
@@ -472,7 +399,6 @@ fn refused_access(err: &rodio::DeviceSinkError) -> bool {
     source.kind() == cpal::ErrorKind::PermissionDenied
 }
 
-/// The one line a loss writes.
 fn warn_lost(reason: impl std::fmt::Display) {
     warn!("Audio output unavailable — spoken replies and the wake-word cues stay silent: {reason}");
 }
@@ -484,8 +410,8 @@ fn warn_lost(reason: impl std::fmt::Display) {
 )]
 fn stream_error(stream: u64, err: cpal::Error) {
     if !crate::audio::is_device_loss(err.kind()) {
-        // An underrun or a device busy for a moment recovers by itself, and some hosts report one
-        // per buffer: the log carries the loss, never the noise around it.
+        // An underrun or a momentarily busy device recovers by itself, and some hosts report one
+        // per buffer: the log carries the loss, never the noise.
         debug!("Audio output stream error: {err}");
         return;
     }
@@ -495,9 +421,8 @@ fn stream_error(stream: u64, err: cpal::Error) {
 }
 
 /// Open the default output device with this module's error callback, falling back the way the
-/// library's own `open_default_sink` does — another configuration of the same device, then another
-/// device — so a host whose default configuration cannot be built still plays. The ladder is
-/// repeated rather than called because the callback has to be this module's.
+/// library's own `open_default_sink` does. The ladder is repeated rather than called because the
+/// callback has to be this module's.
 fn open_device(stream: u64) -> Result<rodio::MixerDeviceSink, rodio::DeviceSinkError> {
     use cpal::traits::{DeviceTrait as _, HostTrait as _};
 
@@ -532,7 +457,6 @@ fn open_device(stream: u64) -> Result<rodio::MixerDeviceSink, rodio::DeviceSinkE
 mod tests {
     use super::*;
 
-    /// Puts the wake word's pipeline switch back when the test ends, a failed assertion included.
     struct VoiceSwitch(bool);
 
     impl Drop for VoiceSwitch {
@@ -542,8 +466,7 @@ mod tests {
     }
 
     /// A reported loss is what the row and the speech path read: the device stops being ready, the
-    /// row's own answer says it is gone, and the ladder takes the re-open, while the transition —
-    /// the one line the log carries — is reported once.
+    /// row says it is gone, the ladder takes the re-open.
     #[test]
     fn a_reported_loss_arms_the_ladder_and_is_logged_once() {
         let mut device = Device::new();
@@ -594,9 +517,8 @@ mod tests {
         );
     }
 
-    /// A cue about to play opens a device that was never opened, and one whose loss has not had its
-    /// attempt yet — the start cue is not lost to the ladder's first window. Once attempts are
-    /// failing they are the ladder's, so a session start adds none.
+    /// A cue about to play opens a device never opened, and one whose loss has not had its attempt
+    /// yet.
     #[test]
     fn a_fresh_loss_may_be_attempted_by_a_cue_about_to_play() {
         let mut device = Device::new();
@@ -624,9 +546,6 @@ mod tests {
         );
     }
 
-    /// The switches are the owner's: a device nobody wants is not retried, and nothing is left
-    /// armed behind the off switch. A switch turned back on takes the ladder up again, so a loss
-    /// that outlived the off switch does not need a fresh one.
     #[test]
     fn a_device_nobody_wants_is_not_retried() {
         let mut device = Device::new();
@@ -648,11 +567,8 @@ mod tests {
         assert!(!device.ladder.armed(), "and arms nothing");
     }
 
-    /// The recovery loop is the guarantee, not a net for one state: an output that has never been
-    /// opened is armed for the loop while sound is wanted, so nothing depends on boot, the switch or
-    /// a cue happening to arrive first — and it is armed without being called a loss, because
-    /// nothing is known about a device nobody has opened. (The open itself is a host call, so the
-    /// attempt is the loop's and not this test's.)
+    /// The recovery loop is the guarantee, not a net for one state: an output that was never opened
+    /// is opened as surely as one that went away.
     #[test]
     fn an_output_that_was_never_opened_is_armed_for_the_loop() {
         let mut device = Device::new();
@@ -670,10 +586,8 @@ mod tests {
         );
     }
 
-    /// What keeps the recovery loop alive: spoken replies, or a wake word that can really record —
-    /// the pipeline's own answer, so a switch it has turned off and an unusable enrolment both
-    /// count as no cue. With every switch off nothing is retried, which is what "switch speech off"
-    /// has to mean.
+    /// What keeps the recovery loop alive: spoken replies, or a wake word that plays cues through
+    /// this device.
     #[test]
     #[serial_test::serial(speech, voice)]
     fn sound_is_wanted_while_a_switch_that_can_act_is_on() {

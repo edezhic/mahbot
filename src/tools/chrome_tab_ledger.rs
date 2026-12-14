@@ -1,30 +1,19 @@
-//! Which browser tabs one agent run has open, in what order the run last addressed them, and which
-//! of them the tab cap closed.
+//! Which browser tabs one agent run has open, in what order it last addressed them, and which the
+//! tab cap closed.
 //!
-//! The `chrome` tool keeps at most [`MAX_AGENT_TABS`] tabs per run, one logical `tab` name each,
-//! and the cap is enforced from this record rather than from the browser, because the browser is
-//! not always reachable: an unreached call must not create a tab, and a tab the cap closed must
-//! stay refused until a call that really reached the browser mints the page under that name again.
+//! At most [`MAX_AGENT_TABS`] per run, enforced here rather than by the browser, which is not
+//! always reachable: an unreached call must not create a tab, and a tab the cap closed stays
+//! refused until a reached call mints it again.
 //!
-//! The module is the record alone — pure state plus one durable JSON file, no browser call. A
-//! caller feeds it what it learned (`reached`, the close's own outcome) and reads back what to do
-//! ([`note_addressed`] picks a victim, [`take_eviction`] re-checks that pick before the close,
-//! [`settle_eviction`] records what the close came to); `crate::tools::chrome_release` drives the
-//! boot prune and the run-release deletion.
+//! Pure state plus one durable JSON file, written after every mutation (compact, tmp+rename) so a
+//! resumed run finds its tabs. Recency is per address, so the least-recently ADDRESSED tab, not the
+//! oldest, is the one the cap closes. Failure is fail-open throughout: no storage root means
+//! in-memory only, and an unreadable or unparsable file counts as empty.
 //!
-//! One entry per tab namespace (`agent-tab-<12 hex>-`, minted by
-//! `chrome::run_session_namespace`; the key is opaque here). Each carries the addressed tabs with
-//! the recency sequence of the call that last addressed them — so the least-recently
-//! ADDRESSED tab, not the oldest created, is the one the cap closes — and whether the cap
-//! closed it.
-//!
-//! Only a call the browser answered for moves the record: an appearance for an unknown name, an
-//! address (recency) for an open one, a revival for a closed one. A call that left no page moves
-//! nothing, however the caller reports it.
-//!
-//! The record is written after every mutation (compact JSON, tmp+rename), so a run resumed after a
-//! self-update or restart finds its tabs. Failure is fail-open throughout: no storage root means
-//! in-memory only, and an unreadable or unparsable file counts as empty rather than fatal.
+//! The module is the record alone — no browser call. A caller feeds it what it learned (`reached`,
+//! the close's own outcome) and reads back what to do: [`note_addressed`] picks a victim,
+//! [`take_eviction`] re-checks that pick before the close, [`settle_eviction`] records the outcome;
+//! `crate::tools::chrome_release` drives the boot prune and run-release deletion.
 
 use crate::util::UnwrapPoison;
 use serde::{Deserialize, Serialize};
@@ -35,8 +24,7 @@ use tracing::warn;
 
 pub(crate) const MAX_AGENT_TABS: usize = 5;
 
-/// At the storage root. A file rather than a DB row because it must survive a restart and be
-/// written incrementally; it is small and written whole on every mutation.
+/// At the storage root: a file, not a DB row, because it must survive a restart.
 const TAB_LEDGER_FILE_NAME: &str = "chrome-agent-tabs.json";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -48,8 +36,7 @@ struct NamespaceRecord {
 }
 
 impl NamespaceRecord {
-    /// A larger value per addressed call, so the smallest open value is the least recently
-    /// addressed tab.
+    /// Larger per call, so the smallest open value is the least recently addressed.
     fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
@@ -59,26 +46,23 @@ impl NamespaceRecord {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct TabEntry {
     name: String,
-    /// Recency sequence of the call that last addressed this tab.
+    /// Recency of the call that last addressed this tab.
     #[serde(default)]
     seq: u64,
-    /// Addressing a closed tab is an error until a reached call revives it.
+    /// Addressing it errors until a reached call revives it.
     #[serde(default)]
     closed: bool,
-    /// The cap picked it but the browser has not confirmed it gone. Never serialized — after a
-    /// restart an unconfirmed eviction is only a tab that may still be open.
+    /// Picked by the cap, not yet confirmed gone. Never serialized.
     #[serde(skip)]
     evicting: bool,
 }
 
-/// The whole record: one entry per namespace, ordered by namespace so the file's bytes are stable.
+/// One entry per namespace, ordered so the file's bytes are stable.
 type Namespaces = BTreeMap<String, NamespaceRecord>;
 
 #[derive(Default)]
 struct LedgerState {
-    /// The path the record was loaded from (`None` = in-memory only). A newly resolved store
-    /// — the configured path changing, or a test seam installing its own dir — forces a
-    /// reload, so one store's tabs are never carried under another's.
+    /// Where the record was loaded from (`None` = in-memory only); a moved store reloads.
     loaded_path: Option<PathBuf>,
     namespaces: Namespaces,
 }
@@ -93,9 +77,8 @@ impl LedgerState {
         self.loaded_path = path;
     }
 
-    /// Write the whole record out (compact JSON, atomic tmp+rename). Fail-open: an in-memory-only
-    /// store or a failed write leaves whatever was there, and a serialization failure never
-    /// publishes an empty payload over a live file.
+    /// Write the record out (compact JSON, tmp+rename). Fail-open: an in-memory-only store or a
+    /// failed write leaves what was there, and a serialization failure publishes nothing.
     fn persist(&self) {
         let Some(path) = store_path() else {
             return;
@@ -113,7 +96,7 @@ impl LedgerState {
     }
 }
 
-/// A missing, unreadable or unparsable file counts as empty (fail-open).
+/// A missing, unreadable or unparsable file counts as empty.
 fn read_ledger(path: &Path) -> Namespaces {
     let json = match std::fs::read_to_string(path) {
         Ok(json) => json,
@@ -132,14 +115,14 @@ fn read_ledger(path: &Path) -> Namespaces {
     }
 }
 
-/// Loaded lazily on first access, reloaded whenever the configured store moves.
+/// Loaded lazily; reloaded when the store moves.
 static LEDGER: OnceLock<Mutex<LedgerState>> = OnceLock::new();
 
 fn ledger_state() -> &'static Mutex<LedgerState> {
     LEDGER.get_or_init(|| Mutex::new(LedgerState::default()))
 }
 
-/// The store the record lives in: the configured storage root, or whatever a test asked for.
+/// The configured storage root, or whatever a test asked for.
 fn store_path() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(store) = test_store() {
@@ -150,17 +133,15 @@ fn store_path() -> Option<PathBuf> {
         .map(|root| root.join(TAB_LEDGER_FILE_NAME))
 }
 
-/// The name, plus the recency sequence the tab had when picked — the pick's identity, which lets
-/// [`take_eviction`] and [`settle_eviction`] tell a stale pick (addressed again since) from theirs.
+/// The pick's identity: name and the recency it had, so a stale pick is detectable.
 #[derive(Clone, Debug)]
 pub(crate) struct Eviction {
     pub(crate) name: String,
     pub(crate) seq: u64,
 }
 
-/// `reached` says the browser really answered for the page (the caller decides it): only then does
-/// the call count — as an appearance, an address or a revival. Returns the tab to close when this
-/// call put the record over the cap; it stays counted open until `settle_eviction` says otherwise.
+/// `reached` says the browser really answered, so only then does the call count. Returns the tab to
+/// close when the cap is crossed.
 #[must_use]
 pub(crate) fn note_addressed(namespace: &str, tab: &str, reached: bool) -> Option<Eviction> {
     let mut state = ledger_state().lock().unwrap_poison();
@@ -172,36 +153,31 @@ pub(crate) fn note_addressed(namespace: &str, tab: &str, reached: bool) -> Optio
     victim
 }
 
-/// The victim the cap picked (if any) and whether the record changed, i.e. must be persisted.
+/// The victim the cap picked, and whether the record must be persisted.
 fn record_addressed(
     namespaces: &mut Namespaces,
     namespace: &str,
     tab: &str,
     reached: bool,
 ) -> (Option<Eviction>, bool) {
-    // A call the browser never answered for left no page: no namespace, no tab, no recency, no
-    // revival — it can neither mint a phantom tab nor keep a real one off the cap by looking
-    // recent.
+    // An unreached call left no page: no tab, no recency, no revival.
     if !reached {
         return (None, false);
     }
     let record = namespaces.entry(namespace.to_string()).or_default();
     if let Some(index) = record.tabs.iter().position(|entry| entry.name == tab) {
-        // Present: the browser answered for this tab, so the call is an address — it takes the
-        // newest recency, which is what keeps the tab the run works with off the cap's list — and
-        // a revival for a tab the cap closed (an `open` minting the page under this name again).
+        // Present: an address takes the newest recency, and revives a tab the cap closed.
         let revived = record.tabs[index].closed;
         record.tabs[index].closed = false;
         record.tabs[index].seq = record.next_seq();
-        // An address to an open tab leaves the count where it was, so only a revival can have
-        // crossed the cap.
+        // An address to an open tab leaves the count, so only a revival can cross the cap.
         return if revived {
             (choose_eviction(record, tab), true)
         } else {
             (None, true)
         };
     }
-    // Absent: the browser answered for this name, so its page is a tab of the run's.
+    // Absent: the browser answered for this name, so it is a tab of the run's.
     let seq = record.next_seq();
     record.tabs.push(TabEntry {
         name: tab.to_string(),
@@ -211,9 +187,7 @@ fn record_addressed(
     (choose_eviction(record, tab), true)
 }
 
-/// After an appearance or revival the cap may be crossed: pick the least-recently-addressed
-/// open tab — not the one just addressed, not one already eviction-in-flight — mark it in
-/// flight and return it. `None` within the cap, or when every other tab is being evicted.
+/// Pick the least-recently-addressed open tab, mark it in flight, and return it.
 fn choose_eviction(record: &mut NamespaceRecord, current: &str) -> Option<Eviction> {
     let open = record.tabs.iter().filter(|entry| !entry.closed).count();
     if open <= MAX_AGENT_TABS {
@@ -231,7 +205,7 @@ fn choose_eviction(record: &mut NamespaceRecord, current: &str) -> Option<Evicti
     })
 }
 
-/// Addressing a closed tab is an error until an `open` with an address mints the page again.
+/// Addressing a closed tab errors until an `open` mints the page again.
 #[must_use]
 pub(crate) fn is_closed(namespace: &str, tab: &str) -> bool {
     let mut state = ledger_state().lock().unwrap_poison();
@@ -243,9 +217,7 @@ pub(crate) fn is_closed(namespace: &str, tab: &str) -> bool {
         .is_some_and(|entry| entry.closed)
 }
 
-/// `false` when the run addressed the tab since it was picked (its recency moved on): the eviction
-/// is dropped rather than run under the call that just came back to it, leaving the record over the
-/// cap for the next appearance to pick again.
+/// `false` when the run addressed the tab since it was picked: the eviction is dropped.
 pub(crate) fn take_eviction(namespace: &str, eviction: &Eviction) -> bool {
     let mut state = ledger_state().lock().unwrap_poison();
     state.ensure_loaded();
@@ -264,9 +236,7 @@ pub(crate) fn take_eviction(namespace: &str, eviction: &Eviction) -> bool {
     false
 }
 
-/// `gone` (the browser confirmed the tab is gone) marks it closed, unless the run addressed it
-/// since the pick — the close raced a call, and a page minted since must not be counted away.
-/// `!gone` only clears the in-flight mark, so the next over-cap appearance picks it again.
+/// `gone` marks it closed, unless the run addressed it since the pick; `!gone` clears the mark.
 pub(crate) fn settle_eviction(namespace: &str, eviction: &Eviction, gone: bool) {
     let mut state = ledger_state().lock().unwrap_poison();
     state.ensure_loaded();
@@ -280,7 +250,7 @@ pub(crate) fn settle_eviction(namespace: &str, eviction: &Eviction, gone: bool) 
             return;
         };
         let closed_now = gone && entry.seq == eviction.seq && !entry.closed;
-        // The in-flight mark is never serialized, so clearing it needs no write.
+        // Not serialized, so clearing the mark needs no write.
         entry.evicting = false;
         if closed_now {
             entry.closed = true;
@@ -292,7 +262,7 @@ pub(crate) fn settle_eviction(namespace: &str, eviction: &Eviction, gone: bool) 
     }
 }
 
-/// Drop the whole record of one namespace (its tabs are gone — the run-end release concluded).
+/// Drop one namespace's record: the run-end release concluded.
 pub(crate) fn forget_namespace(namespace: &str) {
     let mut state = ledger_state().lock().unwrap_poison();
     state.ensure_loaded();
@@ -301,8 +271,7 @@ pub(crate) fn forget_namespace(namespace: &str) {
     }
 }
 
-/// Drop every record `protected` does not claim (called once at boot: a namespace no live run, no
-/// held release record and no resumable job claims is past its tabs).
+/// Drop every record `protected` does not claim (boot prune).
 pub(crate) fn prune(protected: impl Fn(&str) -> bool) {
     let mut state = ledger_state().lock().unwrap_poison();
     state.ensure_loaded();
@@ -316,14 +285,13 @@ pub(crate) fn prune(protected: impl Fn(&str) -> bool) {
 #[cfg(test)]
 static TEST_STORE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// `None` means it resolves from the configured root. A test's store is always a file; the
-/// in-memory-only case is the production one, where no root resolves.
+/// `None` resolves from the configured root; a test's store is always a file.
 #[cfg(test)]
 fn test_store() -> Option<PathBuf> {
     TEST_STORE.lock().unwrap_poison().clone()
 }
 
-/// Returns the previous seam value so an RAII guard can restore it on drop, panics included.
+/// Returns the previous value, for a guard to restore on drop.
 #[cfg(test)]
 fn swap_store(store: PathBuf) -> Option<PathBuf> {
     TEST_STORE.lock().unwrap_poison().replace(store)
@@ -334,16 +302,13 @@ fn restore_store(previous: Option<PathBuf>) {
     *TEST_STORE.lock().unwrap_poison() = previous;
 }
 
-/// Throw the in-memory record away without writing, so the next access reloads from the file —
-/// how a test simulates a restart.
+/// Drop the in-memory record without writing, so the next access reloads.
 #[cfg(test)]
 fn reset_state() {
     *ledger_state().lock().unwrap_poison() = LedgerState::default();
 }
 
-/// A private record store for a test: restores the previous store and resets the in-memory record
-/// on drop, panics included, so no test touches the shared root's record or leaks state. A test
-/// holding this must carry `#[serial_test::serial(chrome_tabs)]`.
+/// A private record store for a test; the holder needs `serial(chrome_tabs)`.
 #[cfg(test)]
 pub(crate) struct TestLedgerGuard {
     path: PathBuf,
@@ -383,8 +348,7 @@ impl TestLedgerGuard {
 #[cfg(test)]
 impl Drop for TestLedgerGuard {
     fn drop(&mut self) {
-        // Reset before restoring the store, so nothing from the temp store can be written to the
-        // real one by a later access.
+        // Reset before restoring, so nothing from the temp store reaches the real one.
         reset_state();
         restore_store(self.previous.take());
     }
@@ -400,7 +364,7 @@ mod tests {
         state.namespaces.clone()
     }
 
-    /// Fill a fresh namespace to the cap with `a..e`; no cap is crossed on the way.
+    /// Fill a fresh namespace to the cap with `a..e`.
     fn fill_to_cap(namespace: &str) {
         for tab in ["a", "b", "c", "d", "e"] {
             assert!(
@@ -457,7 +421,7 @@ mod tests {
         );
     }
 
-    /// A pick the run has since addressed again is stale: the tab stays open.
+    /// A pick the run addressed again is stale: the tab stays open.
     #[test]
     #[serial_test::serial(chrome_tabs)]
     fn a_settle_for_a_pick_the_run_addressed_again_is_ignored() {
@@ -491,8 +455,8 @@ mod tests {
             !take_eviction(ns, &victim),
             "the run went back to the tab: the close is dropped"
         );
-        // The dropped pick must not leave the tab marked eviction-in-flight, or it could never be
-        // picked again.
+        // A dropped pick must not leave the tab marked in flight, or it could never be picked
+        // again.
         assert_eq!(
             note_addressed(ns, "g", true).map(|eviction| eviction.name),
             Some("b".to_string())
@@ -513,7 +477,7 @@ mod tests {
         assert!(note_addressed(ns, "a", false).is_none());
         assert!(is_closed(ns, "a"));
 
-        // The revival crosses the cap, so a victim comes back; settle it to keep the fixture tidy.
+        // The revival crosses the cap, so settle the victim.
         let revictim = note_addressed(ns, "a", true);
         assert!(!is_closed(ns, "a"), "a reached call brings the name back");
         if let Some(name) = revictim {

@@ -1,33 +1,13 @@
-//! The deep-analysis arm of [`AnalyzeTool`](super::analyze::AnalyzeTool) (its `deep`
-//! depth): the multi-round research orchestrator.
+//! The `deep` depth of [`AnalyzeTool`](super::analyze::AnalyzeTool): the multi-round research
+//! orchestrator.
 //!
-//! Round 0 decomposes the question (two independent plans merged by id-based coverage), round 1
-//! runs an analyst per sub-question (high-risk items get a decorrelated second angle), then
-//! conditional gap rounds of shrinking width. A worker-in-loop prototype pass runs before the
-//! first gap round and after every progress round that refreshes a non-empty gap list, gated by
-//! budget, deadline, shutdown/cancel and `WORKER_MIN_REMAINING`; skips are fail-open markers.
+//! Round 0 decomposes the question, round 1 runs an analyst per sub-question, then conditional gap
+//! rounds follow, with a worker prototype pass before the first gap round and after every progress
+//! round. Stopping is artifact-based — coverage completion, answerability abstention, a hard
+//! analyst-spawn cap — plus budget, deadline, shutdown and cancel, never self-assessment.
 //!
-//! The plan is sized to what the run can carry, not to what the decomposers proposed: the merge is
-//! told the plan's slot allowance, a plan that still comes out too wide is fitted by merging
-//! neighbouring directions (never by dropping one), and round 1 dispatches only the prefix the
-//! plan's allowance carries — never the reserve the rest of the run needs (one gap ladder plus the
-//! verification pass). A plan wider than the allowance is therefore still worked instead of
-//! refusing the round.
-//!
-//! Stopping is artifact-based (coverage completion, answerability abstention, a hard
-//! analyst-spawn cap — never self-assessment) plus budget exhaustion, deadline expiry, shutdown
-//! and manual cancel. One wall-clock deadline (`round_timeout`, default 3h) bounds every phase's
-//! waits; the budget counts analysts spawned, not coordination calls, and is never refunded.
-//! Exactly one envelope reaches the caller, and every run ends with an answer — a total
-//! decomposition failure included: the synthesized one when a synthesis attempt came in clean and
-//! within its size ceiling, otherwise one built from what the run did establish, naming the
-//! questions it could not settle (the plan directions it never examined, at that granularity). The
-//! answer is compact (10–20 KB) and produced at that size, never cut down afterwards; the product
-//! appends the compact open-questions section and the reference to the detail file, so both are
-//! part of the enforced ceiling. The full findings, sources, verification, worker-round output, any
-//! undelivered synthesis and the run bookkeeping are delivered next to it in that detail file. The
-//! wrap-up stage recovers deadline-aborted analysts by replaying their dispatch-time params (the
-//! KV-cache prefix).
+//! Every run ends with one answer envelope — synthesized when an attempt came in clean and within
+//! the ceiling, otherwise built from what the run established.
 
 use crate::agent::message_router::{AgentJob, MessageKind};
 use crate::agent::{chat_request, role_tool_specs, run_default_agent};
@@ -50,59 +30,36 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Hard cap on research analysts spawned per run — decomposers, round-1
-/// researchers, gap-round researchers and verification analysts all count;
-/// coordination calls do not. Enforced at reservation time, never refunded.
+/// Hard cap on analysts spawned per run (decomposers, researchers, verifiers); never refunded.
 const RESEARCH_MAX_ANALYSTS: usize = 30;
-/// Round-0 decomposition fan-out (two independent plans).
 const DECOMPOSE_FAN_OUT: usize = 2;
 /// Gap-round dispatch widths — the ladder a plan must leave room for.
 const GAP_ROUND_WIDTHS: &[usize] = &[4, 3, 2];
-/// The answer's size target and ceiling. The answer is produced at this size, never cut down
-/// afterwards: everything the run collected lives in the detail file next to it. The target is a
-/// prompt instruction plus one re-ask when an answer comes in below it — a run with thin evidence
-/// legitimately answers briefly, and padding it would contradict "built from what it established".
-/// The ceiling is structural and covers the whole delivered answer: the text, the compact
-/// open-questions section the product appends and the closing reference to the detail file are all
-/// reserved out of it, so a long storage-root path can never push the answer past it. (The delivery
-/// envelope wraps the answer in its own fixed framing — the tag and the job id — which is protocol,
-/// not answer.)
+/// The answer's size target and ceiling, covering the whole delivered answer; the rest lives in the
+/// detail file.
 const ANSWER_MIN_BYTES: usize = 10 * 1024;
 const ANSWER_MAX_BYTES: usize = 20 * 1024;
-/// How many claims / open questions the product-built answer names before deferring to the detail
-/// file — the fallback answer is compact for the same reason the synthesized one is.
+/// How many claims the product-built answer names before deferring to the detail file.
 const ANSWER_LIST_CAP: usize = 25;
-/// How many open questions the answer names before deferring the rest to the detail file. Tighter
-/// than [`ANSWER_LIST_CAP`]: this section is appended to every answer, so its worst case is part of
-/// the answer's fixed overhead.
+/// How many open questions the answer names — tighter than [`ANSWER_LIST_CAP`] (fixed overhead).
 const ANSWER_OPEN_CAP: usize = 10;
-/// Byte cap on one product-built answer line: a single over-long finding must not crowd the rest
-/// of the list out (and must never leave a section showing only a count).
+/// Byte cap on one product-built answer line, so one long finding cannot crowd the list out.
 const ANSWER_LINE_MAX_BYTES: usize = 400;
-/// Explicit marker when the orchestrator cannot determine the remaining gaps.
 const GAP_EXTRACTION_FAILED: &str = "gap extraction failed — remaining gaps unknown";
-/// Explicit marker when the plan merge fails — the run falls back to all valid plans concatenated,
-/// fitted to the allowance like any other plan (no decomposer's directions are lost).
+/// The merge failed — every valid plan is concatenated and fitted, so no direction is lost.
 const PLAN_MERGE_FAILED: &str =
     "plan merge failed — using all valid decomposition plans, fitted to the run's allowance";
-/// Explicit marker when the annotation pass exhausts its retries — claims are novel.
 const CLAIM_ANNOTATION_FAILED: &str = "claim annotation failed — all new claims treated as novel";
-/// Explicit marker when the confirm pass fails — every mutating verdict is weak.
 const CONFIRM_FAILED: &str =
     "annotation link confirmation failed — mutating links treated as weak/unconfirmed";
-/// Explicit marker when a checkpoint lost the plan: nothing can be dispatched, so the run reports
-/// what it established and names the question itself among what stayed open.
+/// A lost plan: nothing can be dispatched, so the question itself is named among what stayed open.
 const PLAN_LOST_MARKER: &str = "the plan was lost from the checkpoint — the answer is built from the \
                                  evidence gathered so far";
-/// Minimum remaining round time for a worker round to start (a worker run is
-/// not interrupted — starting one with less left would eat the subsequent
-/// gap rounds).
+/// Minimum round time left for a worker round to start (a worker run is not interrupted).
 const WORKER_MIN_REMAINING: Duration = Duration::from_mins(30);
-/// Default bound on the wrap-up stage (env `MAHBOT_WRAP_UP_TIMEOUT_SECS`, distinct from
-/// the round deadline `MAHBOT_ROUND_TIMEOUT_SECS`), counted from its own start.
+/// Default wrap-up bound (env `MAHBOT_WRAP_UP_TIMEOUT_SECS`), from its own start.
 const DEFAULT_WRAP_UP_TIMEOUT_SECS: u64 = 5 * 60;
 
-/// Resume pointer for a durable research run: the stage enum, plus implicit Done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 enum ResearchStage {
@@ -110,16 +67,13 @@ enum ResearchStage {
     Decompose,
     Round1,
     GapRounds,
-    /// Legacy checkpoint value from before the Verification collapse —
-    /// synthesis runs before the verification pass, so old "verification"
-    /// blobs resume at synthesis (a load error would silently restart).
+    /// Legacy checkpoint value from before the Verification collapse: resumes at synthesis.
     #[serde(alias = "verification")]
     Synthesis,
 }
 
-/// The research_jobs.state blob: ONE JSON column with what is needed to resume a run at
-/// the checkpointed stage. RunStats is NOT stored (see RunStats pin) — the resumed
-/// detail file's "Run Summary" undercounts the pre-crash segment and says so.
+/// The `research_jobs.state` blob. RunStats is NOT stored, so a resumed summary undercounts the
+/// pre-crash segment and says so.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ResearchState {
     stage: ResearchStage,
@@ -130,45 +84,34 @@ struct ResearchState {
     markers: Vec<String>,
     gap_outcome: GapRoundsOutcome,
     budget_spent: usize,
-    /// Gap-loop resume pointer / cumulative completed-round count: incremented pre-dispatch,
-    /// persisted at every per-round checkpoint, restored on resume as the continuation key.
-    /// Distinct from the per-invocation [`GapRoundsOutcome::rounds_dispatched`].
+    /// Gap-loop resume pointer, persisted at every per-round checkpoint; distinct from
+    /// [`GapRoundsOutcome::rounds_dispatched`].
     round_index: usize,
     verification: Vec<VerificationResult>,
-    /// Raw shell commands (UNFILTERED — no zone classification) from completed rounds'
-    /// sessions, collected incrementally at dispatch so long runs don't lose early sessions
-    /// to the transient TTL. NOT persisted (a ~10 MiB blob rewritten every round) — the
-    /// run-folder dump is the durable artifact.
+    /// Raw shell commands (unfiltered) from completed rounds, collected incrementally so a long run
+    /// does not lose early sessions to the TTL.
     #[serde(skip)]
     commands: Vec<String>,
-    /// Seen-command set for O(1) dedup during collection (a `Vec::contains` scan per command
-    /// would be O(n²)). Rebuilt from the dump file on boot resume; not persisted.
+    /// Seen-command set for O(1) dedup (a `Vec::contains` per command would be O(n²)); rebuilt from
+    /// the dump on resume.
     #[serde(skip)]
     seen_commands: std::collections::HashSet<String>,
-    /// Gap-loop round keys after which a worker round already ran (0 = the
-    /// pre-loop worker, k = after gap round k). Boot resume never re-runs a
-    /// completed worker round (no duplicate prototypes / LLM spend).
+    /// Gap rounds after which a worker round already ran (0 = pre-loop); never re-run on resume.
     #[serde(default)]
     worker_rounds_done: Vec<usize>,
-    /// Indices of the plan directions round 1 examined — dispatched with an analyst response. The
-    /// answer's open questions are derived from the plan against this list (a direction the run
-    /// never examined is named, at that granularity). A gap round's narrower follow-up does not add
-    /// a direction: it answers part of a direction, so the direction stays open. A checkpoint
-    /// written before this list existed has it empty: every direction is then named open, because
-    /// the run cannot prove one was examined and hiding an unexamined direction is the failure the
-    /// answer must never make.
+    /// Indices of the plan directions round 1 examined. An old checkpoint has this empty: every
+    /// direction is then named open — hiding an unexamined direction is the failure the answer
+    /// must never make. A gap round's follow-up does not add one: it answers part of a direction,
+    /// so the direction stays open.
     #[serde(default)]
     examined: Vec<usize>,
-    /// Worker-round reports ("what was tested in practice") — detail-file material, never part of
-    /// the answer. Not in the blob (like `commands`): a worker response can be large and the blob is
-    /// rewritten at every round checkpoint, so the run folder holds them and `load` re-seeds from
-    /// there.
+    /// Worker-round reports (detail-file material, never the answer). Not in the blob: a response
+    /// can be large, so the run folder holds them.
     #[serde(skip)]
     worker_reports: Vec<String>,
 }
 
 impl ResearchState {
-    /// Load the persisted state for a job (or a fresh default).
     async fn load(job_id: &str) -> Self {
         let row = crate::session::store()
             .conn
@@ -183,8 +126,8 @@ impl ResearchState {
         let Some(json) = row else {
             return Self::default();
         };
-        // state='{}' is the spawn-time seed — never a valid ResearchState, so
-        // treat it as a silent fresh run rather than corruption.
+        // state='{}' is the spawn-time seed — never a valid state, so it is a silent fresh run, not
+        // corruption.
         if json.trim().is_empty() || json == "{}" {
             return Self::default();
         }
@@ -204,10 +147,8 @@ impl ResearchState {
         }
     }
 
-    /// Checkpoint the state blob + jobs updated_at in ONE transaction (both rows live in the
-    /// consolidated domain database), so a crash can't advance research_jobs.state without the jobs
-    /// touch. retry_count is deliberately untouched — the boot scan's bump must survive
-    /// checkpoints.
+    /// Checkpoint the state blob + jobs updated_at in ONE transaction, so a crash can't advance one
+    /// without the other. retry_count is untouched — the boot scan's bump must survive.
     async fn save(&self, job_id: &str) {
         let json = serde_json::to_string(self).unwrap_or_default();
         let now = crate::db::now();
@@ -246,10 +187,8 @@ impl ResearchState {
         }
     }
 
-    /// Collect the given agents' raw shell commands from their persisted sessions right after
-    /// each round (a run longer than the session TTL loses early sessions, so collection must
-    /// be incremental). UNFILTERED: the full history goes to the run-folder dump and the
-    /// Sanitation cleanup agent does the attribution.
+    /// Collect the agents' raw shell commands after each round (a longer run loses early sessions
+    /// to the TTL). UNFILTERED — the Sanitation agent attributes them.
     async fn capture_round(&mut self, job_id: &str, agent_ids: &[String], run_root: &Path) {
         let fresh = crate::research_cleanup::collect_agent_shell_commands(agent_ids).await;
         for cmd in fresh {
@@ -261,9 +200,6 @@ impl ResearchState {
             &mut self.commands,
             crate::research_cleanup::COMMAND_DUMP_CAP_BYTES,
         );
-        // Rebuild the seen-set from the capped list: commands evicted by the
-        // cap must be re-admittable when a later round re-issues them, and the
-        // set stays bounded by the cap instead of growing without limit.
         self.seen_commands = self.commands.iter().cloned().collect();
         crate::research_cleanup::write_command_dump(run_root, job_id, &self.commands).await;
     }
@@ -273,26 +209,20 @@ impl ResearchState {
 struct SubQuestion {
     question: String,
     evidence_needed: String,
-    /// "low" | "medium" | "high" — how hard solid evidence is to find.
     risk: String,
 }
 
-/// Round-0 decomposition plan (one per decomposer).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DecompositionPlan {
     sub_questions: Vec<SubQuestion>,
 }
 
-/// A merged sub-question carrying provenance by global flat item id: the input-plan item it is
-/// primarily built from, plus every other item folded into it — identical duplicates and closely
-/// related directions alike. question/evidence_needed/risk are resolved by the system from the
-/// cited items (text deduplicated, highest risk) — never trusted from the model.
+/// A merged sub-question with provenance by global flat item id: the item it is built from plus
+/// every other item folded in. Text and risk are resolved from the cited items, never the model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MergedSubQuestion {
-    /// Global flat id of the input-plan item this sub-question is primarily built from
-    /// (ids are assigned in (plan, item) order across all plans).
+    /// Flat id of the input-plan item this sub-question is built from — (plan, item) order.
     from_id: usize,
-    /// Global flat ids of the other items folded into this direction (duplicates and related ones).
     #[serde(default)]
     also_ids: Vec<usize>,
     #[serde(default)]
@@ -303,15 +233,12 @@ struct MergedSubQuestion {
     risk: String,
 }
 
-/// A round-0 plan item the merge explicitly dropped (never silently), by flat id — only ever a
-/// genuine duplicate of a kept direction, never distinct scope dropped to fit.
+/// A round-0 item the merge dropped — only ever a genuine duplicate of a kept direction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DroppedSubQuestion {
-    /// Global flat id of the dropped input-plan item.
     id: usize,
 }
 
-/// The merged round-0 plan with full coverage provenance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MergedPlan {
     sub_questions: Vec<MergedSubQuestion>,
@@ -323,9 +250,7 @@ struct Gap {
     /// "unanswered" | "partially_answered" | "contradictory" | "low_evidence".
     #[serde(rename = "type")]
     kind: String,
-    /// The specific missing claim a fresh analyst could hunt for.
     item: String,
-    /// 0-based index into the merged plan's sub_questions.
     traces_to: usize,
 }
 
@@ -334,15 +259,12 @@ struct GapList {
     gaps: Vec<Gap>,
 }
 
-/// Answerability verdict after a structural quiet round.
 #[derive(Debug, Clone, Deserialize)]
 struct AnswerabilityCheck {
     answerable: bool,
     reason: String,
 }
 
-/// Agent-spawn budget: 1 unit = 1 spawned analyst, counted at reservation
-/// time, never refunded.
 #[derive(Debug)]
 struct ResearchBudget {
     spent: usize,
@@ -372,25 +294,21 @@ impl ResearchBudget {
     }
 }
 
-/// A plan direction's analyst cost: two for a high-risk direction (it gets a decorrelated second
-/// angle), one otherwise.
+/// A direction costs two analysts when high-risk (a decorrelated second angle).
 fn sub_question_slots(sq: &MergedSubQuestion) -> usize {
     1 + usize::from(sq.risk == "high")
 }
 
-/// The plan's total analyst cost.
 fn plan_slot_cost(plan: &MergedPlan) -> usize {
     plan.sub_questions.iter().map(sub_question_slots).sum()
 }
 
-/// Slots the plan may never touch: the verification pass plus one full gap ladder. Sizing the plan
-/// to what is left is what stops round 1 from spending the whole allowance at once and leaving the
-/// run with no gaps worked and no verification.
+/// Slots the plan may never touch: the verification pass plus one full gap ladder, so round 1
+/// cannot leave the run with no gaps worked.
 fn plan_slot_reserve() -> usize {
     crate::tools::analyze::VERIFY_MAX_ANALYSTS + GAP_ROUND_WIDTHS.iter().sum::<usize>()
 }
 
-/// Slots the plan may spend: the cap minus what is already spent minus the reserve.
 fn plan_slot_budget(budget: &ResearchBudget) -> usize {
     budget
         .cap
@@ -398,12 +316,9 @@ fn plan_slot_budget(budget: &ResearchBudget) -> usize {
         .saturating_sub(plan_slot_reserve())
 }
 
-/// Fit an over-wide plan into `max_slots` by merging neighbouring directions — the operation the
-/// merge model performs, applied deterministically: two adjacent directions become one wider
-/// direction carrying both evidence needs and the higher risk label, so the split stays complete
-/// and nothing is dropped for size. Each merge strictly lowers the plan's slot cost, so this
-/// terminates; a plan of one direction cannot be narrowed further (round 1 then works what fits
-/// and names the rest). The fallback path runs it too, so a failed merge cannot bypass sizing.
+/// Fit an over-wide plan into `max_slots` by merging neighbouring directions: two adjacent ones
+/// become one wider direction carrying both evidence needs and the higher risk, so nothing is
+/// dropped for size.
 fn fit_plan_to_slots(plan: &mut MergedPlan, max_slots: usize) {
     while plan_slot_cost(plan) > max_slots && plan.sub_questions.len() > 1 {
         let mut fitted = Vec::with_capacity(plan.sub_questions.len().div_ceil(2));
@@ -418,10 +333,8 @@ fn fit_plan_to_slots(plan: &mut MergedPlan, max_slots: usize) {
     }
 }
 
-/// Append another direction's text to `question`/`evidence` (joined with `; `) and keep the higher
-/// risk label — the ONE fold rule, shared by the merge's `also_ids` resolution and neighbour
-/// fitting. Callers decide whether the text is already named; folding itself never loses a
-/// direction.
+/// Fold another direction's text into `question`/`evidence` and keep the higher risk — the ONE fold
+/// rule. Folding never loses a direction.
 fn fold_text(
     question: &mut String,
     evidence: &mut String,
@@ -438,7 +351,7 @@ fn fold_text(
 }
 
 /// One direction from two: the first keeps its `from_id`, the second's ids join `also_ids`, so both
-/// directions stay accounted for by the merged plan's provenance.
+/// stay accounted for by the merged plan's provenance.
 fn merge_directions(mut first: MergedSubQuestion, second: MergedSubQuestion) -> MergedSubQuestion {
     fold_text(
         &mut first.question,
@@ -453,12 +366,9 @@ fn merge_directions(mut first: MergedSubQuestion, second: MergedSubQuestion) -> 
     first
 }
 
-/// The plan directions round 1 dispatches and what they cost: the prefix `slots` of analyst
-/// allowance carries. Round 1 dispatches exactly that prefix, so it never touches the reserve the
-/// rest of the run needs. On a fresh run the prefix is the whole plan — the merge validator and
-/// [`fit_plan_to_slots`] guarantee the plan fits; the prefix only cuts a checkpoint written by an
-/// older build or a single direction too costly to narrow. Directions past it stay unexamined and
-/// are named among the answer's open questions.
+/// The plan directions round 1 dispatches: the prefix the slot allowance carries, so the reserve is
+/// untouched. On a fresh run it is the whole plan; it cuts only a checkpoint from an older build or
+/// one direction too costly to narrow. The rest stay unexamined and are named in the answer.
 fn plan_prefix(costs: &[usize], slots: usize) -> (usize, usize) {
     let mut spent = 0usize;
     for (i, &cost) in costs.iter().enumerate() {
@@ -470,18 +380,15 @@ fn plan_prefix(costs: &[usize], slots: usize) -> (usize, usize) {
     (costs.len(), spent)
 }
 
-/// Dispatch a deep analysis run — the `deep` depth of [`AnalyzeTool`]: decompose the
-/// question, run analyst rounds against the remaining gaps, and deliver one compact answer with
-/// the full detail next to it. The run's rows are durable before the acknowledgement, and exactly
-/// one answer envelope is delivered to the caller when the run completes.
+/// Dispatch a deep analysis run: decompose, run analyst rounds against the remaining gaps, and
+/// deliver one compact answer with the full detail next to it.
 pub(crate) async fn dispatch_deep_analysis(
     ws: &Workspace,
     question: &str,
     caller_role: Role,
 ) -> anyhow::Result<String> {
-    // Read the caller's context from task-locals BEFORE the spawn (task-local contract): the
-    // round's row and its envelope carry the same identity, and the job id is generated here so
-    // the acknowledgement and the delivered envelope reference one identical id.
+    // Read the caller's context from task-locals BEFORE the spawn (task-local contract); the job id
+    // is generated here so ack and envelope share it.
     let user_name = crate::agent::tool_user_name();
     let channel = crate::agent::tool_channel();
     let custom = crate::agent::tool_delegation_launch();
@@ -491,8 +398,8 @@ pub(crate) async fn dispatch_deep_analysis(
         .filter(|id| crate::jobs::is_awaited_session(id))
         .map(str::to_string);
     let job_id = crate::generate_id();
-    // SPAWN the job (one tx) before the acknowledgement: a call the model never saw acknowledged
-    // is never dispatched a second time, and the round then runs as a resume of its own row.
+    // SPAWN the job (one tx) before the acknowledgement: a call the model never saw acknowledged is
+    // never dispatched twice, and the round runs as a resume of its own row.
     spawn_research_rows(
         ws,
         question,
@@ -508,8 +415,6 @@ pub(crate) async fn dispatch_deep_analysis(
     let role = caller_role.for_launch(custom.as_ref());
     let id = job_id.clone();
     tokio::spawn(async move {
-        // A panicking round never leaves the caller waiting: it ends through the same completion
-        // as a round that produced no answer.
         let caught = crate::tools::caught_round("Deep analysis round", async {
             resume_research_run(&id, &delivery).await;
         })
@@ -542,7 +447,6 @@ pub(crate) async fn dispatch_deep_analysis(
     ))
 }
 
-/// Write a deep run's `jobs` row and its `research_jobs` child in one transaction.
 #[expect(clippy::too_many_arguments)]
 async fn spawn_research_rows(
     ws: &Workspace,
@@ -573,16 +477,13 @@ async fn spawn_research_rows(
     .await
 }
 
-/// The two artifacts one terminalization delivers: the compact answer (10–20 KB) and the full
-/// detail written next to it. Nothing the run produced is dropped — it moves to `detail`.
 struct ResearchOutput {
     answer: String,
     detail: String,
 }
 
-/// Write the run's artifacts: the detail file, the answer and the command dump. Returns the answer
-/// as archived and delivered — with its closing reference to the detail file only when that file was
-/// actually written, so the answer never points at a file that does not exist.
+/// Write the detail file, the answer and the command dump. The answer's closing reference is
+/// appended only when the detail file was written.
 async fn write_terminalization_artifacts(
     job_id: &str,
     answer: &str,
@@ -599,12 +500,10 @@ async fn write_terminalization_artifacts(
     answer
 }
 
-/// Real-terminalization tail shared by fresh dispatch and boot resume: artifacts written BEFORE
-/// the exactly-once boundary, then durable completion, then cleanup dispatch (the cleanup row
-/// reuses id == run_id, so the DELETE must free it first). The Sanitation cleanup is NOT dispatched
-/// from [`write_terminalization_artifacts`] for exactly that reason. `Some` on a real
-/// terminalization, `None` on a manual cancel (the cancelled-run handoff dispatches the cleanup
-/// agent).
+/// Real-terminalization tail shared by fresh dispatch and boot resume: artifacts before the
+/// exactly-once boundary, then completion, then cleanup dispatch (the cleanup row reuses id ==
+/// run_id, so the DELETE must free it first). `Some` on a real terminalization, `None` on a manual
+/// cancel, whose handoff dispatches the cleanup agent.
 #[expect(clippy::too_many_arguments)]
 async fn terminalize_research(
     job_id: &str,
@@ -617,10 +516,8 @@ async fn terminalize_research(
     custom: Option<crate::Launch>,
     target: Option<&str>,
 ) -> Option<AgentJob> {
-    // Manual-cancel gate BEFORE any artifact is written: a cancel landing after the
-    // orchestrator's last boundary check must not write artifacts, complete the job, dispatch
-    // cleanup, or route anything. The cancelled-run handoff dispatches cleanup with the
-    // already-final dump (no racing folder deletion).
+    // Manual-cancel gate BEFORE any artifact: a cancel landing after the last boundary check must
+    // not write artifacts, complete the job, dispatch cleanup or route anything.
     if crate::stop::cancelled(job_id) {
         tracing::info!(job = %job_id, "Research terminalization suppressed by manual cancel");
         hand_off_cancelled_or_warn(job_id, ws, question).await;
@@ -629,9 +526,8 @@ async fn terminalize_research(
     let state = ResearchState::load(job_id).await;
     let delivered = match result {
         Ok(out) => {
-            // Terminalization artifacts BEFORE the exactly-once boundary. The aborted flag (not
-            // the global shutdown state) already gated aborts above: a shutdown after a fully
-            // successful run must not skip the artifacts.
+            // Artifacts BEFORE the exactly-once boundary. The aborted flag (not the global shutdown
+            // state) gated aborts above: a shutdown after a successful run must not skip them.
             let answer =
                 write_terminalization_artifacts(job_id, &out.answer, &out.detail, &state).await;
             build_async_research_message(job_id, &Ok(answer))
@@ -643,9 +539,8 @@ async fn terminalize_research(
             delivered
         }
     };
-    // Complete BEFORE the cleanup dispatch (the cleanup row reuses id == run_id; the DELETE
-    // must free it first) and BEFORE the route: a crash in between leaves the envelope
-    // pending, and boot replay recreates the cleanup row while the folder still exists.
+    // Complete BEFORE the cleanup dispatch (the cleanup row reuses id == run_id) and BEFORE the
+    // route: a crash in between leaves the envelope pending, and boot replay recreates the row.
     let envelope = crate::jobs::complete_durable_job(
         job_id,
         delivered,
@@ -660,16 +555,15 @@ async fn terminalize_research(
         false,
     )
     .await;
-    // Defensive post-completion gate: the in-tx cancel gate rolled the completion back when
-    // the cancel fired mid-tx — never route the answer or dispatch the cleanup.
+    // Defensive post-completion gate: the in-tx cancel gate rolled the completion back — never
+    // route or dispatch the cleanup.
     if crate::stop::cancelled(job_id) {
         tracing::info!(job = %job_id, "Research completion suppressed by manual cancel — not routed");
         hand_off_cancelled_or_warn(job_id, ws, question).await;
         return None;
     }
-    // Cleanup dispatch AFTER the exactly-once boundary: the cleanup row reuses id == run_id as
-    // the marker that holds the folder until it completes (a wrongly-ordered row would be
-    // deleted by the completion DELETE).
+    // Cleanup dispatch AFTER the exactly-once boundary: the cleanup row reuses id == run_id as the
+    // marker that holds the folder until it completes.
     if let Err(e) = crate::research_cleanup::dispatch_research_cleanup(job_id, question, ws).await {
         tracing::warn!(
             job = %job_id,
@@ -680,22 +574,17 @@ async fn terminalize_research(
     Some(envelope)
 }
 
-/// Dispatches the cancelled-run handoff, warning on failure — rows stay for
-/// boot resume (the documented failure-mode contract). Callers keep their own
-/// site-specific `tracing::info!` and early exit.
+/// Dispatch the cancelled-run handoff, warning on failure — rows stay for boot resume.
 async fn hand_off_cancelled_or_warn(job_id: &str, ws: &Workspace, question: &str) {
     if let Err(e) = crate::research_cancel::hand_off_cancelled_run(job_id, ws, question).await {
         tracing::warn!(job = %job_id, error = %e, "cancelled-run cleanup handoff failed — rows stay for boot resume");
     }
 }
 
-/// Boot resume: re-enter the orchestrator at the checkpointed stage (retry_count bumped by
-/// the boot scan), then terminalize exactly like a fresh dispatch. Aborts quietly on
-/// shutdown/drain — the checkpointed state is reused by the next boot; routing a partial
-/// result here would race the exit.
+/// Boot resume: re-enter at the checkpointed stage (retry_count bumped by the boot scan), then
+/// terminalize like a fresh dispatch. Aborts quietly on shutdown/drain: the checkpoint is reused
+/// and routing a partial result would race the exit.
 pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
-    // Register the run's cancel signal for this invocation — the boot-resume
-    // path can be cancelled exactly like a fresh dispatch.
     let _cancel_guard = crate::stop::register(job_id);
     let Some((caller, caller_role)) = crate::jobs::resume_job_preamble(
         &crate::session::store().conn,
@@ -726,8 +615,8 @@ pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
         }
         ResearchExit::Terminal(result) => result,
     };
-    // Terminalize exactly like a fresh dispatch, then hand the result over — the resume path has
-    // no `execute()` wrapper to deliver for it.
+    // Terminalize like a fresh dispatch, then hand the result over — the resume path has no
+    // `execute()` wrapper to deliver for it.
     let Some(envelope) = terminalize_research(
         job_id,
         ws,
@@ -746,23 +635,17 @@ pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
     crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
 }
 
-/// Build the `<analyze-tool-result>` envelope — the tag both analysis depths use. The
-/// caller-generated `job_id` is embedded so the delivered answer correlates with the
-/// immediate ack; failures are wrapped with an explicit marker, never silently dropped.
+/// Build the `<analyze-tool-result>` envelope both depths use; the caller's `job_id` is embedded so
+/// the answer correlates with the ack.
 fn build_async_research_message(job_id: &str, answer: &anyhow::Result<String>) -> String {
     build_async_result_envelope(job_id, answer, "analyze-tool-result", None)
 }
 
-/// Evidence collected in one research round (post-ledger-dedup).
 #[derive(Debug, Default)]
 struct EvidenceRound {
-    /// Unique source URLs seen this round.
     urls: Vec<String>,
     claims: Vec<Claim>,
-    /// Analysts' self-reported uncovered aspects (from `AnalystFindings`).
     unanswered: Vec<String>,
-    /// Total queries issued by the round's analysts; `repeat_queries` of
-    /// them were repeats of earlier rounds' queries (no-progress signal).
     queries: usize,
     repeat_queries: usize,
     /// Raw responses of analysts whose extraction failed — never silently lost.
@@ -772,22 +655,16 @@ struct EvidenceRound {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct AccumulatedEvidence {
     urls: HashSet<String>,
-    /// Claims accumulated across rounds; a claim's stable id is its index in
-    /// this vec (claims are only appended or merged in place, never removed).
+    /// Claims accumulated across rounds; a claim's stable id is its index here (never removed).
     claims: Vec<Claim>,
-    /// Deduplicated analysts' self-reported unanswered aspects.
     unanswered: Vec<String>,
-    /// Rebuilt from `unanswered` after deserialize (normalize_claim keys) — not stored.
     #[serde(skip)]
     unanswered_keys: HashSet<String>,
-    /// Raw responses of analysts whose extraction failed — never silently lost.
     raw_reports: Vec<String>,
-    /// Research-local weak/unconfirmed annotation links (never consensus).
     weak: WeakLinks,
 }
 
 impl AccumulatedEvidence {
-    /// Rebuild the derived `unanswered_keys` set after deserialization.
     fn rebuild_keys(&mut self) {
         self.unanswered_keys = self
             .unanswered
@@ -800,31 +677,24 @@ impl AccumulatedEvidence {
     }
 }
 
-/// Research-local weak/unconfirmed annotation links — the "keep weak, clarify later" structure.
-/// Claim ids are stable indices into [`AccumulatedEvidence::claims`], so hints never go stale.
-/// Weakness lives ONLY here and is never written back: resolution is the verification gate.
+/// Research-local weak/unconfirmed links: claim ids are stable indices into
+/// [`AccumulatedEvidence::claims`], so hints never go stale. Weakness lives ONLY here.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct WeakLinks {
-    /// Weak duplicate hints: standalone claim id → suspected duplicate id, recorded even when
-    /// the confirm model rejected the link — fail-open, a relation is never dropped.
+    /// Weak duplicate hints (claim id → suspected duplicate), recorded even when the confirm model
+    /// rejected the link — fail-open.
     duplicates: Vec<(usize, usize)>,
-    /// Weak contradiction hints: new claim id → existing claim id. Both sides still carry
-    /// their contradiction notes; the unconfirmed relation is recorded here.
+    /// Weak contradiction hints (new claim id → existing claim id); both sides keep their notes.
     contradictions: Vec<(usize, usize)>,
 }
 
-/// Per-claim verdict of the per-round annotation pass: is the new claim
-/// novel, a duplicate of an existing claim, or a direct contradiction?
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClaimAnnotation {
-    /// 0-based index of the NEW claim within this round's pending claims.
     new_id: usize,
     /// "novel" | "duplicate" | "contradicts".
     verdict: String,
-    /// Index into the EXISTING acc.claims for duplicate/contradicts.
     existing_id: Option<usize>,
-    /// For "contradicts": the contradiction note.
     contradiction: Option<String>,
 }
 
@@ -834,14 +704,11 @@ struct AnnotationPass {
     annotations: Vec<ClaimAnnotation>,
 }
 
-/// Per-pair re-judgment of one mutating annotation link (duplicate /
-/// contradicts) from the optional confirm pass.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfirmLink {
-    /// 0-based index of the NEW claim within this round's pending claims. Pair identity is
-    /// pinned by the annotation pass — the model never re-transcribes the existing id (the
-    /// transcription-error class this pass exists to catch).
+    /// 0-based index of the NEW claim. Pair identity is pinned by the annotation pass — the model
+    /// never re-transcribes the existing id.
     new_id: usize,
     /// "confirm" | "reject" — uncertainty maps to reject (weak/unconfirmed).
     verdict: String,
@@ -853,17 +720,14 @@ struct ConfirmPass {
     links: Vec<ConfirmLink>,
 }
 
-/// Outcome of the optional confirm pass: per-pair verdicts, or the whole call failed
-/// (every mutating verdict is weak). Typed so the two states can never be conflated.
 enum ConfirmOutcome {
     Passed(ConfirmPass),
     Failed,
 }
 
 impl AccumulatedEvidence {
-    /// Absorb a round's evidence, returning `(novel_urls, pending_claims)`. URLs and
-    /// unanswered aspects dedup exactly as before; claims become a pending list — novelty is
-    /// decided by the per-round LLM annotation pass, not embedding similarity.
+    /// Absorb a round's evidence, returning `(novel_urls, pending_claims)`. Novelty is decided by
+    /// the per-round LLM annotation pass, not embedding similarity.
     fn absorb(&mut self, round: &EvidenceRound) -> (usize, Vec<Claim>) {
         let novel_urls = round
             .urls
@@ -885,10 +749,8 @@ impl AccumulatedEvidence {
     }
 
     /// Apply an annotation pass over a round's pending claims: novel claims are appended, confirmed
-    /// duplicates merge (sources joined, confidence upgraded, contradictions appended — never
-    /// dropped), contradicting claims are appended AND linked so verification targets both sides.
-    /// Weak mutating verdicts never merge and do not count as novel. Returns the number of novel
-    /// claims.
+    /// duplicates merge, contradicting claims are appended AND linked so verification targets both
+    /// sides. Weak verdicts never merge.
     fn apply_annotations(
         &mut self,
         pass: &AnnotationPass,
@@ -913,7 +775,6 @@ impl AccumulatedEvidence {
                     novel += 1;
                 }
                 "duplicate" => {
-                    // Validator guarantees existing_id is Some and in range.
                     let existing_id = a.existing_id.expect("duplicate cites an existing claim");
                     if confirmed.contains(&a.new_id) {
                         let existing = &mut self.claims[existing_id];
@@ -938,9 +799,8 @@ impl AccumulatedEvidence {
                         }
                         existing.source = merged.join("; ");
                     } else {
-                        // Weak duplicate: never merged, never novel — the
-                        // pending claim stays standalone with a hint in the
-                        // side structure ("keep weak, clarify later").
+                        // Weak duplicate: never merged, never novel — the claim stays standalone
+                        // with a hint.
                         let id = self.claims.len();
                         self.claims.push(pending_claim.clone());
                         self.weak.duplicates.push((id, existing_id));
@@ -953,7 +813,6 @@ impl AccumulatedEvidence {
                     if !existing.contradictions.iter().any(|c| c == note) {
                         existing.contradictions.push(note.to_string());
                     }
-                    // The new claim is kept and links back to the existing one.
                     let mut new_claim = pending_claim.clone();
                     if !new_claim
                         .contradictions
@@ -966,10 +825,8 @@ impl AccumulatedEvidence {
                     self.claims.push(new_claim);
                     novel += 1;
                     if !confirmed.contains(&a.new_id) {
-                        // Weak contradiction: same bidirectional notes (both
-                        // sides qualify for verification), the unconfirmed
-                        // relation marked in the side structure — never in
-                        // the note text.
+                        // Weak contradiction: bidirectional notes, the unconfirmed relation marked
+                        // in the side structure — never in the note text.
                         self.weak.contradictions.push((id, existing_id));
                     }
                 }
@@ -980,17 +837,14 @@ impl AccumulatedEvidence {
     }
 }
 
-/// Cross-agent query ledger: later rounds get it in their task prompts ("do not
-/// repeat these"), because concurrent round-1 analysts cannot see each other's
-/// queries — pre-dispatch suppression is only feasible across rounds. Repeats are
-/// tallied per round ([`EvidenceRound::repeat_queries`]) as a no-progress signal.
+/// Cross-agent query ledger: later rounds get it in their task prompts, because concurrent round-1
+/// analysts cannot see each other's queries.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct QueryLedger {
     queries: HashSet<String>,
 }
 
 impl QueryLedger {
-    /// Register a normalized query. Returns `true` when it was novel.
     fn register(&mut self, query: &str) -> bool {
         let norm = normalize_claim(query);
         !norm.is_empty() && self.queries.insert(norm)
@@ -1010,10 +864,9 @@ impl QueryLedger {
 struct RunStats {
     tool_calls: usize,
     searches: usize,
-    /// Queries already issued earlier in the run (all phases dedupe against one ledger)
-    /// — summary telemetry only; saturation lives in `EvidenceRound::repeat_queries`.
+    /// Queries already issued earlier in the run — summary telemetry only; saturation lives in
+    /// `EvidenceRound::repeat_queries`.
     repeat_queries: usize,
-    /// Analysts that failed (no response, empty output, or extraction failure).
     failed_analysts: usize,
 }
 
@@ -1022,37 +875,29 @@ struct GapRoundsOutcome {
     abstention: Option<String>,
     unresolved: Vec<String>,
     rounds_dispatched: usize,
-    /// Set when the remaining gaps could not be determined — the run's bookkeeping must carry an
-    /// explicit marker instead of looking like coverage completion.
     incomplete: Option<String>,
 }
 
-/// One deadline-aborted analyst's dispatch-time snapshot: the agent_id plus the frozen
-/// chat params (model, tools, reasoning_effort, max_tokens) captured BEFORE spawn so the
-/// wrap-up replays the analyst's KV-cache prefix. The provider is the exception — it is
-/// read from the analyst's own conversation when the wrap-up is built
-/// ([`wrap_up_timed_out`]). Config/daemon-state drift after the snapshot is not
-/// reflected (fail-open: a miss re-encodes the tail).
+/// One deadline-aborted analyst's dispatch-time snapshot: the agent_id plus the frozen chat params
+/// captured BEFORE spawn, so the wrap-up replays its KV-cache prefix. The provider is read from the
+/// analyst's conversation instead.
 #[derive(Clone)]
 struct WrapUpEntry {
     agent_id: String,
     params: ChatRequest,
 }
 
-/// A timed-out analyst's loaded session, ready for the wrap-up LLM call.
 struct WrapUpPrepared {
     params: ChatRequest,
     history: Vec<ChatMessage>,
 }
 
-/// Wrap-up stage bound for [`wrap_up_timed_out`]. Overridable via env.
 fn wrap_up_timeout() -> Duration {
     crate::util::env_duration_secs("MAHBOT_WRAP_UP_TIMEOUT_SECS", DEFAULT_WRAP_UP_TIMEOUT_SECS)
 }
 
-/// Build Analyst chat params carrying `purpose`/`agent_id` metadata and optional tool
-/// specs; byte-relevant fields come from the shared [`chat_request`] helper (model,
-/// reasoning_effort, max_tokens). The provider belongs to the caller — see [`WrapUpEntry`].
+/// Build Analyst chat params with `purpose`/`agent_id` metadata and optional tool specs. The
+/// provider belongs to the caller — see [`WrapUpEntry`].
 fn research_params(
     ws: &Workspace,
     purpose: &'static str,
@@ -1070,8 +915,6 @@ fn research_params(
     request
 }
 
-/// Wrap-up params: the tool specs frozen at dispatch. The provider is not chosen here — see
-/// [`WrapUpEntry`].
 fn wrap_up_params(ws: &Workspace, agent_id: &str, tool_specs: Vec<ToolSpec>) -> ChatRequest {
     research_params(
         ws,
@@ -1081,9 +924,8 @@ fn wrap_up_params(ws: &Workspace, agent_id: &str, tool_specs: Vec<ToolSpec>) -> 
     )
 }
 
-/// RAII guard for a research-run LLM call: registers with
-/// [`crate::agent::registry::NON_AGENT_CALLS`] under the run's `ParentKey::Research`
-/// group. Dropping it removes the entry, so the caller must keep the binding alive.
+/// RAII guard for a research-run LLM call: registers with `NON_AGENT_CALLS` under the run's
+/// `ParentKey::Research` group; dropping it removes the entry, so keep the binding alive.
 fn research_call_guard(
     kind: &'static str,
     ws_name: &str,
@@ -1102,12 +944,9 @@ fn research_call_guard(
     )
 }
 
-/// Wrap-up stage after a round deadline: for every deadline-aborted analyst, load its session,
-/// register its queries in the ledger (BEFORE any LLM call), and — only when the session shows a
-/// successful tool result — extract the accumulated findings by replaying the dispatch-time params.
-/// Fail-open: a failed extraction keeps the analyst failed. Skipped when a drain is in progress
-/// (the orchestrator guard blocks the drain-watch, so the stage self-aborts). One NON_AGENT_CALLS
-/// row per stage.
+/// Wrap-up stage after a round deadline: per deadline-aborted analyst, load its session, register
+/// its queries in the ledger (BEFORE any LLM call), and — only when the session shows a successful
+/// tool result — extract findings by replaying the dispatch-time params.
 async fn wrap_up_timed_out(
     ws: &Workspace,
     timed_out: Vec<WrapUpEntry>,
@@ -1120,10 +959,8 @@ async fn wrap_up_timed_out(
         return Vec::new();
     }
     let stage_deadline = std::time::Instant::now() + wrap_up_timeout();
-    // Prepare sequentially (cheap DB reads): load the session, register its queries (ledger +
-    // summary telemetry only, never the saturation counters), and gate the LLM call on a successful
-    // tool result. Prep always completes, so registration is guaranteed for every timed-out
-    // analyst.
+    // Prepare sequentially (cheap DB reads): load the session, register its queries, gate the LLM
+    // call on a successful tool result. Prep always completes, so registration is guaranteed.
     let mut prepared = Vec::new();
     for entry in timed_out {
         if crate::shutdown::aborting() {
@@ -1141,16 +978,15 @@ async fn wrap_up_timed_out(
         let has_success = session_has_successful_tool_result(&history);
         if has_success {
             // The wrap-up replays this conversation's prefix, so it continues on the provider that
-            // conversation holds — read here, where its session is loaded, not guessed at dispatch.
+            // conversation holds — read here, not guessed at dispatch.
             let stored = crate::session::store().get_provider(&entry.agent_id).await;
             let mut params = entry.params;
             ProviderSelection::resolve(&params.model, stored.as_ref()).pin(&mut params);
             prepared.push(WrapUpPrepared { params, history });
         }
     }
-    // Skip the batch when nothing is prepared or a drain started during the
-    // last prep iteration. An expired stage deadline needs no guard — the
-    // batch's deadline arm cancels the tasks immediately (fail-open).
+    // Skip the batch when nothing is prepared or a drain started during the last prep. An expired
+    // deadline needs no guard — the deadline arm cancels the tasks.
     if prepared.is_empty() || crate::shutdown::aborting() {
         return Vec::new();
     }
@@ -1179,15 +1015,12 @@ async fn wrap_up_timed_out(
         .await
         .into_iter()
         .flatten()
-        // Empty extractions (no claims AND no unanswered) are dropped so the
-        // recovered section never renders an orphan header with no bullets.
         .filter(|f| !f.claims.is_empty() || !f.unanswered.is_empty())
         .collect()
 }
 
-/// True when the session history holds a persisted tool result that does not start with the
-/// tool-failure marker (all-failure or no-result sessions skip the wrap-up call). A success
-/// starting with the marker is misclassified — accepted. Non-native results decode to None.
+/// True when the session holds a persisted tool result that does not start with the tool-failure
+/// marker. A success starting with the marker is misclassified — accepted.
 fn session_has_successful_tool_result(history: &[ChatMessage]) -> bool {
     history.iter().any(|m| {
         matches!(
@@ -1198,9 +1031,8 @@ fn session_has_successful_tool_result(history: &[ChatMessage]) -> bool {
     })
 }
 
-/// Await the concurrent wrap-up extraction tasks, bounded by the stage deadline and interrupted by
-/// the drain flag. Deliberately not shared with [`await_round_members`]: round waits must NOT abort
-/// on drain, while the wrap-up MUST.
+/// Await the wrap-up tasks, bounded by the stage deadline and interrupted by drain. Deliberately
+/// not shared with [`await_round_members`]: round waits must NOT abort on drain, the wrap-up MUST.
 async fn await_wrap_up_batch(
     handles: Vec<tokio::task::JoinHandle<Option<AnalystFindings>>>,
     deadline: std::time::Instant,
@@ -1240,8 +1072,8 @@ async fn await_wrap_up_batch(
         })
         .collect();
     let mut out: Vec<Option<AnalystFindings>> = (0..pending.len()).map(|_| None).collect();
-    // The drain/deadline arms fire once each, then the cancel token aborts every
-    // remaining task (a permanently-ready arm would starve `pending.next()`).
+    // Each arm fires once, then the cancel token aborts the rest (a permanently-ready arm would
+    // starve `pending.next()`).
     let mut drain_fired = false;
     let mut deadline_fired = false;
     while !pending.is_empty() {
@@ -1261,15 +1093,12 @@ async fn await_wrap_up_batch(
     out
 }
 
-/// Collapse awaited round members into analyst runs, splitting out the deadline-aborted
-/// members with their dispatch-time snapshots. Panicked/cancelled members stay plain
-/// NoResponse — the TimedOut distinction survives until the wrap-up stage.
+/// Collapse awaited members into analyst runs, splitting out the deadline-aborted ones with their
+/// snapshots. Panicked/cancelled members stay plain NoResponse.
 fn resolve_round_members_with_timeouts<T>(
     members: Vec<RoundMember<AnalystRun<T>>>,
     snapshots: &[WrapUpEntry],
 ) -> (Vec<AnalystRun<T>>, Vec<WrapUpEntry>) {
-    // Dispatch pushes one snapshot per member in the same order; the empty
-    // slice (decomposition path) yields no wrap-up entries.
     debug_assert!(snapshots.is_empty() || snapshots.len() == members.len());
     let mut runs = Vec::with_capacity(members.len());
     let mut timed_out = Vec::new();
@@ -1281,8 +1110,7 @@ fn resolve_round_members_with_timeouts<T>(
                 if let Some(entry) = snapshots.get(i) {
                     timed_out.push(entry.clone());
                 } else if !snapshots.is_empty() {
-                    // Only the research path expects a snapshot per member —
-                    // the decomposition path (empty slice) has none by design.
+                    // Decomposition has none by design; only research expects one per member.
                     tracing::warn!(
                         member = i,
                         "timed-out member has no wrap-up snapshot — findings unrecoverable"
@@ -1295,8 +1123,8 @@ fn resolve_round_members_with_timeouts<T>(
     (runs, timed_out)
 }
 
-/// Dispatch a round of analyst members and resolve it: staggered spawn, deadline-bounded
-/// await, timeout resolution against the dispatch-time wrap-up snapshots.
+/// Dispatch a round of analyst members and resolve it: staggered spawn, deadline-bounded await,
+/// timeout resolution against the wrap-up snapshots.
 async fn dispatch_analyst_round<T, Fut, F>(
     members: Vec<F>,
     resume: bool,
@@ -1313,16 +1141,13 @@ where
     resolve_round_members_with_timeouts(members_out, snapshots)
 }
 
-/// One analyst run. Mirrors analyze's three-state fail-open typing: a parse-failed
-/// analyst's raw response is preserved, never dropped.
+/// One analyst run. Mirrors analyze's three-state fail-open typing: a parse-failed analyst's raw
+/// response is preserved.
 enum AnalystRun<T> {
-    /// Agent produced no response (crashed, cancelled, empty output).
     NoResponse,
-    /// Agent responded and structured extraction succeeded.
     Findings(AnalystRunOutcome<T>),
-    /// Agent responded but structured extraction failed; the raw response is preserved for
-    /// the fail-open path, plus telemetry (queries must reach the ledger so later rounds
-    /// do not re-ask them).
+    /// Agent responded but extraction failed; the raw response is preserved, plus telemetry (its
+    /// queries must reach the ledger).
     ParseFailed {
         raw: String,
         tool_calls: usize,
@@ -1338,9 +1163,8 @@ struct AnalystRunOutcome<T> {
     queries: Vec<String>,
 }
 
-/// Run a single analyst agent on `task` and extract structured output `T` while the agent is alive
-/// (KV-cache reuse). Telemetry from the session history is folded into the outcome. `run_key`
-/// places the sub-agent in the Running Agents view; `question` is the group header label.
+/// Run one analyst on `task` and extract `T` while the agent is alive (KV-cache reuse). Telemetry
+/// is folded in from the session history. `run_key` places it in the Running Agents view.
 async fn run_structured_analyst<T: serde::de::DeserializeOwned>(
     ws: &Workspace,
     agent_id: &str,
@@ -1389,8 +1213,8 @@ async fn run_structured_analyst<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Build a round member closure: run one analyst on `task` and extract `T`. Takes owned
-/// values so the returned closure (and its boxed future) are `'static` + `Send`.
+/// Build a round member closure: run one analyst on `task` and extract `T`. Owned values keep the
+/// boxed future `'static` + `Send`.
 fn make_round_member<T: serde::de::DeserializeOwned + Send>(
     ws: Workspace,
     agent_id: String,
@@ -1416,9 +1240,8 @@ fn make_round_member<T: serde::de::DeserializeOwned + Send>(
     }
 }
 
-/// Collect a round's evidence from its analyst runs: register queries in the
-/// ledger, collect claims + source URLs, accumulate telemetry, and preserve
-/// parse-failed analysts' raw responses (fail-open — never dropped).
+/// Collect a round's evidence from its analyst runs: register queries, collect claims + URLs,
+/// accumulate telemetry, preserve parse-failed raws (fail-open).
 fn collect_evidence(
     runs: &[AnalystRun<AnalystFindings>],
     ledger: &mut QueryLedger,
@@ -1440,9 +1263,9 @@ fn collect_evidence(
                 run_stats.failed_analysts += 1;
                 run_stats.tool_calls += tool_calls;
                 run_stats.searches += searches;
-                // Failed analysts' queries still reach the ledger (later rounds must not re-ask
-                // them) and the summary telemetry; they do not drive the per-round saturation
-                // signal (`round.queries` stays from successful analysts only).
+                // Failed analysts' queries still reach the ledger and the summary telemetry; they
+                // do not drive the saturation signal (`round.queries` stays from successful
+                // analysts).
                 for q in queries {
                     if !ledger.register(q) {
                         run_stats.repeat_queries += 1;
@@ -1475,12 +1298,9 @@ fn collect_evidence(
     round
 }
 
-/// Orchestrator chat params: cheap Analyst model (per-role overrides respected),
-/// constant model/effort/tools across a run's coordination calls (KV-cache friendly —
-/// the leading workspace-context system message is constant too).
-///
-/// The run holds ONE provider for all of them ([`crate::providers::selection`]): a coordination
-/// call that blips does not move the next one, which is what keeps the shared prefix cached.
+/// Orchestrator chat params: cheap Analyst model, constant model/effort/tools across a run's
+/// coordination calls (KV-cache friendly). The run holds ONE provider, so a blip does not move the
+/// next call.
 fn orchestrator_params(
     ws: &Workspace,
     purpose: &'static str,
@@ -1496,9 +1316,8 @@ fn orchestrator_params(
     request
 }
 
-/// Structured orchestrator extraction via the hardened scoped retry loop; `prompt`
-/// embeds the JSON schema request and the workspace context is prepended as the leading
-/// system message. `run_key`/`question` only place the call in the Running Agents view.
+/// Structured orchestrator extraction via the hardened scoped retry loop; the workspace context is
+/// prepended as the leading system message.
 async fn orchestrator_extract<T: serde::de::DeserializeOwned>(
     ws: &Workspace,
     purpose: &'static str,
@@ -1520,16 +1339,10 @@ async fn orchestrator_extract<T: serde::de::DeserializeOwned>(
     .map_err(|e| anyhow::anyhow!("orchestrator extraction '{purpose}' failed: {e}"))
 }
 
-/// Round 0: two independent decomposition plans merged into one consolidated plan with provenance
-/// via one orchestrator call (budget: 2 decomposers; the x2 redundancy lives at the steering
-/// decision). The plan is sized to the run's allowance — the decomposers and the merge are told it,
-/// and a plan that still comes out too wide is fitted by merging directions. On merge failure the
-/// run falls back to every valid plan concatenated, fitted the same way, with a marker; only when
-/// ALL decomposers failed does this return an error, and the caller turns that into an answer
-/// reporting that nothing was established.
-///
-/// A parse-failed decomposer's raw is intentionally NOT preserved (unlike `collect_evidence`) —
-/// plans are steering, not evidence.
+/// Round 0: two decomposition plans merged into one with provenance (budget: 2 decomposers), sized
+/// to the run's allowance and fitted by merging directions if too wide. On merge failure every
+/// valid plan is concatenated and fitted the same way; only when ALL decomposers failed does this
+/// error. A parse-failed decomposer's raw is NOT preserved — plans are steering.
 #[expect(clippy::too_many_arguments)]
 async fn round0_decompose(
     ws: &Workspace,
@@ -1594,17 +1407,13 @@ async fn round0_decompose(
         merge_decomposition_plans(ws, question, &valid, max_slots, run_key, held).await
     {
         resolve_merged_plan_ids(&mut plan, &valid);
-        // The validator already rejected an over-wide plan; fitting is the deterministic backstop
-        // (and the only sizing on the fallback path below).
+        // The validator already rejected an over-wide plan; fitting is the deterministic backstop.
         fit_plan_to_slots(&mut plan, max_slots);
         Ok((plan, None))
     } else {
         // Fail-open: a failed merge must never lose the run — every valid plan's directions are
-        // concatenated (deduplicated) and fitted to the allowance exactly like a merged plan (the
-        // fallback may not bypass sizing, and may not lose a decomposer's scope).
+        // concatenated and fitted like a merged plan.
         let mut plan = concatenated_plan(&valid);
-        // A plan with no directions leaves nothing to research or name — the same dead end as no
-        // plan at all, so it errors instead of delivering a content-free answer.
         if plan.sub_questions.is_empty() {
             anyhow::bail!("all decomposition plans were empty — no research plan produced");
         }
@@ -1613,9 +1422,9 @@ async fn round0_decompose(
     }
 }
 
-/// Every valid decomposition plan's directions in one plan, exact duplicates dropped. The
-/// merge-failure fallback — it keeps every decomposer's scope instead of the first plan's only.
-/// `from_id` stays the input item's global flat id, matching the merge's provenance numbering.
+/// Every valid decomposition plan's directions in one plan, exact duplicates dropped — the
+/// merge-failure fallback, which keeps every decomposer's scope rather than the first plan's only;
+/// `from_id` stays the item's global flat id, matching the merge's provenance numbering.
 fn concatenated_plan(plans: &[DecompositionPlan]) -> MergedPlan {
     let mut seen: Vec<String> = Vec::new();
     let mut sub_questions = Vec::new();
@@ -1643,8 +1452,6 @@ fn concatenated_plan(plans: &[DecompositionPlan]) -> MergedPlan {
     }
 }
 
-/// Render the input plans with their global flat item ids for the merge prompt, ids
-/// numbered flat across all plans in (plan, item) order.
 fn render_plans_with_ids(plans: &[DecompositionPlan]) -> String {
     let mut out = String::new();
     let mut id = 0usize;
@@ -1662,9 +1469,8 @@ fn render_plans_with_ids(plans: &[DecompositionPlan]) -> String {
     out
 }
 
-/// Merge 1–2 independent plans into one consolidated plan with provenance (not budgeted), sized to
-/// `max_slots` analyst slots — the merge decides the plan's width, so it is told the allowance
-/// instead of being left to cover everything either plan named.
+/// Merge 1–2 plans into one with provenance (not budgeted), sized to `max_slots` — the merge
+/// decides the width, so it is told the allowance.
 async fn merge_decomposition_plans(
     ws: &Workspace,
     question: &str,
@@ -1682,7 +1488,6 @@ async fn merge_decomposition_plans(
             ("{{max_slots}}", &max_slots_arg),
         ],
     );
-    // The validator captures owned copies (the validator type is `'static`).
     let plans_owned = plans.to_vec();
     orchestrator_extract::<MergedPlan>(
         ws,
@@ -1696,8 +1501,7 @@ async fn merge_decomposition_plans(
     .await
 }
 
-/// The input-plan items as the global flat id universe — id = (plan, item) order,
-/// matching `render_plans_with_ids` and the merge prompt's numbering.
+/// The items as the flat id universe — (plan, item) order, matching [`render_plans_with_ids`].
 fn plan_item_table(plans: &[DecompositionPlan]) -> Vec<Vec<String>> {
     plans
         .iter()
@@ -1705,10 +1509,8 @@ fn plan_item_table(plans: &[DecompositionPlan]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Fill in merged entries' tuple text from the cited input-plan items — the model's copied text is
-/// never used. An entry citing several non-identical items is a fold: its direction keeps every
-/// cited item's question and evidence need (deduplicated) and the highest risk label, so folding
-/// related directions loses none of them.
+/// Fill merged entries' text from the cited items — the model's copied text is never used. An entry
+/// citing several items keeps every question and evidence need and the highest risk.
 fn resolve_merged_plan_ids(plan: &mut MergedPlan, plans: &[DecompositionPlan]) {
     let items = plan_item_table(plans);
     let table = crate::consensus::ItemTable::new(&items);
@@ -1728,7 +1530,6 @@ fn resolve_merged_plan_ids(plan: &mut MergedPlan, plans: &[DecompositionPlan]) {
             let other = &plans[p].sub_questions[i];
             let key = normalize_claim(other.question.trim_end_matches('.'));
             if seen.contains(&key) {
-                // Already named — only its risk label can still raise the direction's cost.
                 risk = max_confidence(&risk, &other.risk);
                 continue;
             }
@@ -1748,14 +1549,9 @@ fn resolve_merged_plan_ids(plan: &mut MergedPlan, plans: &[DecompositionPlan]) {
     }
 }
 
-/// Validate a merged plan by id-based coverage: every cited id in range, no duplicate
-/// placement, and full coverage — every input plan item appears exactly once across
-/// merged sub-questions (as `from_id` or `also_ids`) plus dropped. Silent dropout is
-/// rejected (fail-closed inside the extraction retry loop), and so is a drop that is not a
-/// duplicate of a kept direction (dropping distinct scope for size would narrow the split). The
-/// plan must also fit the run's allowance: a plan wider than `max_slots` analyst slots is rejected
-/// so the merge model is told to fold related directions together rather than leave the run unable
-/// to carry the plan.
+/// Validate a merged plan by id-based coverage: every cited id in range, no duplicate placement,
+/// and every input item appearing exactly once across `from_id`/`also_ids` plus dropped. Silent
+/// dropout and a non-duplicate drop are rejected. The plan must also fit `max_slots`.
 fn validate_merged_plan(
     plan: &MergedPlan,
     plans: &[DecompositionPlan],
@@ -1796,13 +1592,8 @@ fn validate_merged_plan(
                 .to_string(),
         );
     }
-    // Cost the plan as it will be dispatched: a fold (also_ids over non-identical items) carries
-    // the highest cited risk label, so the model's own risk strings cannot understate the width.
     let mut resolved = plan.clone();
     resolve_merged_plan_ids(&mut resolved, plans);
-    // A drop is only for a genuine duplicate. Dropping distinct scope to fit the allowance would
-    // narrow the split silently, so a non-duplicate drop is rejected and the model must fold it
-    // into the direction it belongs to instead.
     let kept: Vec<String> = resolved
         .sub_questions
         .iter()
@@ -1834,12 +1625,10 @@ fn validate_merged_plan(
     Ok(())
 }
 
-/// A drop is allowed only when a kept direction already covers the dropped one: every word of the
-/// dropped direction appears in a kept direction (case and punctuation insensitive, so a re-phrased
-/// duplicate is recognised and an unrelated direction is not). Dropping distinct scope to fit the
-/// allowance is what a merge may never do; the model must fold it into the direction it belongs to
-/// instead. A duplicate phrased with different words is rejected too — the merge retries, and the
-/// complete fallback covers it.
+/// A drop is allowed only when every word of the dropped direction appears in a kept one (case and
+/// punctuation insensitive). Dropping distinct scope to fit the allowance is what a merge may never
+/// do: the model must fold it into the direction it belongs to instead. A re-phrased duplicate is
+/// rejected too — the merge retries, and the complete fallback covers it.
 fn is_duplicate_drop(dropped: &str, kept: &[String]) -> bool {
     fn words(text: &str) -> HashSet<String> {
         normalize_claim(text)
@@ -1852,21 +1641,18 @@ fn is_duplicate_drop(dropped: &str, kept: &[String]) -> bool {
     !dropped.is_empty() && kept.iter().any(|k| dropped.is_subset(&words(k)))
 }
 
-/// Round 1's product: the round's evidence, the dispatch-time snapshots of deadline-aborted
-/// analysts (the caller checkpoints FIRST, then wraps up — a crash mid-wrap-up must not lose the
-/// evidence), and the plan directions the round examined (dispatched with an analyst response).
-/// The directions it could not reach stay out of the list, which is how the answer names them.
+/// Round 1's product: the round's evidence, the snapshots of aborted analysts (the caller
+/// checkpoints FIRST, then wraps up), and the directions the round examined. The rest stay out,
+/// which is how the answer names them.
 struct Round1Output {
     round: EvidenceRound,
     timed_out: Vec<WrapUpEntry>,
     examined: Vec<usize>,
 }
 
-/// Round 1: one analyst per sub-question, two for high-risk items (the second gets a
-/// decorrelated angle), dispatched as far as the plan's slot allowance carries. Round 1 never
-/// spends the reserve the rest of the run needs, and a plan wider than the allowance is worked as
-/// far as it fits instead of refusing the round — the directions left over stay unexamined and are
-/// named among the answer's open questions.
+/// Round 1: one analyst per sub-question, two for high-risk items (a decorrelated angle),
+/// dispatched as far as the allowance carries. The rest stay unexamined and are named in the
+/// answer.
 #[expect(clippy::too_many_arguments)]
 async fn round1_research(
     ws: &Workspace,
@@ -1898,23 +1684,20 @@ async fn round1_research(
         );
         return out;
     }
-    // Never dispatch after the round's deadline or a stop request — the directions it would have
-    // carried stay unexamined and are named in the answer.
+    // Never dispatch after the round's deadline or a stop request — the rest are named in the
+    // answer.
     if std::time::Instant::now() >= deadline
         || crate::shutdown::aborting()
         || crate::stop::cancelled(run_key)
     {
         return out;
     }
-    // `plan_prefix` sized this dispatch against `plan_slot_budget`, so the reservation fits by
-    // construction — the run's reserve is untouched.
+    // `plan_prefix` sized against `plan_slot_budget`, so the reservation fits by construction.
     budget.spent += cost;
     let task_template = load_prompt("research/round1.md");
     let extraction_prompt = load_prompt("extraction/findings.md");
     let angles = load_analyst_angles();
-    // Dispatch-time wrap-up snapshots: frozen params + advertised tool schemas, captured before
-    // spawn (aborted tasks lose their values). The specs are constant across the round's members
-    // (same role+workspace).
+    // Dispatch-time wrap-up snapshots: frozen params + tool schemas captured before spawn.
     let wrap_up_specs = role_tool_specs(Role::Analyst, ws, &AccountTools::default());
     let mut settled = vec![false; plan.sub_questions.len()];
     let mut idx = 0usize;
@@ -1937,9 +1720,8 @@ async fn round1_research(
                     ("{{run_root}}", run_root),
                 ],
             );
-            // KV-cache discipline: vary ONLY the user message (the angle).
-            // Second analysts for high-risk items get a distinct angle each
-            // (cycled, not always the first one).
+            // KV-cache discipline: vary ONLY the user message (the angle); second analysts get a
+            // distinct angle each (cycled).
             if k == 1 && !angles.is_empty() {
                 task.push_str("\n\nResearch angle:\n");
                 task.push_str(&angles[idx % angles.len()]);
@@ -1964,16 +1746,14 @@ async fn round1_research(
         }
     }
     let (runs, timed_out) = dispatch_analyst_round(members, resume, deadline, &snapshots).await;
-    // A direction is examined when at least one of its analysts produced a response — findings
-    // or a preserved raw report. A direction whose analysts all went silent stays unexamined.
+    // A direction is examined when at least one of its analysts produced a response.
     for (dir, run) in member_dirs.iter().zip(&runs) {
         if !matches!(run, AnalystRun::NoResponse) {
             settled[*dir] = true;
         }
     }
-    // collect_evidence runs first so the wrap-up's ledger registrations can
-    // never skew this round's saturation counters (round.queries /
-    // repeat_queries stay from successful analysts only).
+    // collect_evidence runs first so the wrap-up's registrations cannot skew this round's
+    // saturation counters.
     out.round = collect_evidence(&runs, ledger, run_stats);
     out.timed_out = timed_out;
     out.examined = settled
@@ -1985,10 +1765,8 @@ async fn round1_research(
     out
 }
 
-/// Interim consolidation: extract the structured gap list from the
-/// accumulated evidence (orchestrator call, not budgeted). `None` marks an
-/// extraction failure — the caller must surface it explicitly, never collapse
-/// it into "coverage completion".
+/// Interim consolidation: extract the structured gap list (not budgeted). `None` marks an
+/// extraction failure — surface it, never collapse it into "coverage completion".
 async fn extract_gap_list(
     ws: &Workspace,
     question: &str,
@@ -2007,7 +1785,6 @@ async fn extract_gap_list(
             ("{{evidence}}", &evidence),
         ],
     );
-    // The validator captures an owned copy (the validator type is `'static`).
     let plan_owned = plan.clone();
     orchestrator_extract::<GapList>(
         ws,
@@ -2022,8 +1799,7 @@ async fn extract_gap_list(
     .ok()
 }
 
-/// Validate the gap list: every gap's `traces_to` is a 0-based index into the merged
-/// plan's sub-questions (fail-closed inside the extraction retry loop).
+/// Validate the gap list: every gap's `traces_to` is a 0-based index into the plan's sub-questions.
 fn validate_gap_list(gaps: &GapList, plan: &MergedPlan) -> Result<(), String> {
     for g in &gaps.gaps {
         if g.traces_to >= plan.sub_questions.len() {
@@ -2038,15 +1814,12 @@ fn validate_gap_list(gaps: &GapList, plan: &MergedPlan) -> Result<(), String> {
     Ok(())
 }
 
-/// The gap items as plain strings (for the detail file's unresolved list).
 fn gap_items(gaps: &[Gap]) -> Vec<String> {
     gaps.iter().map(|g| g.item.clone()).collect()
 }
 
-/// Run one gap round: fresh analysts, one per gap in the slice (the width-shrinking
-/// 4→3→2 is the caller's). Returns the runs plus dispatch-time snapshots of analysts
-/// aborted by the round deadline (the caller wraps up AFTER collecting the round's
-/// evidence so recovered registrations cannot skew the saturation counters).
+/// Run one gap round: fresh analysts, one per gap. Returns the runs plus dispatch-time snapshots of
+/// analysts aborted by the round deadline (the caller wraps up AFTER collecting evidence).
 #[expect(clippy::too_many_arguments)]
 async fn run_gap_round(
     ws: &Workspace,
@@ -2064,7 +1837,6 @@ async fn run_gap_round(
     let ledger_snapshot = ledger.render();
     let mut members: Vec<_> = Vec::new();
     let mut snapshots: Vec<WrapUpEntry> = Vec::new();
-    // Dispatch-time wrap-up snapshots (see round1_research) — same specs for every member.
     let wrap_up_specs = role_tool_specs(Role::Analyst, ws, &AccountTools::default());
     for (i, gap) in gaps.iter().enumerate() {
         let ws = ws.clone();
@@ -2102,27 +1874,22 @@ async fn run_gap_round(
     dispatch_analyst_round(members, resume, deadline, &snapshots).await
 }
 
-/// Record a worker-round marker — a GATE-SKIP (`"skipped — {reason}"`; not claimed) or an
-/// OUTCOME. One marker per key: a fresh one supersedes the prior. Only the PRE-LOOP key-0 round is
-/// re-examined on boot-resume; a post-progress gate-skip is FINAL (fail-open — the marker IS the
-/// detail-file note).
+/// Record a worker-round marker — a GATE-SKIP or an OUTCOME; one per key. Only the PRE-LOOP key-0
+/// round is re-examined on boot resume; a post-progress gate-skip is FINAL.
 fn set_worker_marker(state: &mut ResearchState, round_key: usize, suffix: &str) {
     let marker = format!("worker round {round_key} {suffix}");
     clear_worker_markers(state, round_key);
     state.markers.push(marker);
 }
 
-/// Clear stale worker-round markers for a key — one truth per key.
 fn clear_worker_markers(state: &mut ResearchState, round_key: usize) {
     state
         .markers
         .retain(|m| !m.starts_with(&format!("worker round {round_key} ")));
 }
 
-/// Claim a worker round at DISPATCH. The claim is IN-MEMORY: it reaches the checkpoint
-/// only at the next per-round save, so a crash mid-worker loses it and boot-resume
-/// re-dispatches (the accepted crash-duplicate pin). Stale skip/outcome markers for this
-/// key are cleared — one truth per key.
+/// Claim a worker round at DISPATCH. The claim is IN-MEMORY until the next per-round save, so a
+/// crash mid-worker loses it and boot resume re-dispatches (accepted crash-duplicate pin).
 fn claim_worker_round(state: &mut ResearchState, round_key: usize) {
     if !state.worker_rounds_done.contains(&round_key) {
         state.worker_rounds_done.push(round_key);
@@ -2130,17 +1897,14 @@ fn claim_worker_round(state: &mut ResearchState, round_key: usize) {
     clear_worker_markers(state, round_key);
 }
 
-/// Un-claim a round that was dispatched but never completed (failure or cancellation).
-/// Only the pre-loop key-0 round is re-attempted by boot-resume.
+/// Un-claim a round dispatched but never completed. Only key 0 is re-attempted by boot resume.
 fn unclaim_worker_round(state: &mut ResearchState, round_key: usize) {
     state.worker_rounds_done.retain(|k| *k != round_key);
 }
 
-/// One worker round: a single Worker sub-agent builds prototypes in the per-run folder targeting
-/// the current gap list. Blocks on the worker (never hard timed out — the loop-top checks then skip
-/// the following gap rounds, fail-open). The response is "what was tested in practice" and is kept
-/// verbatim in [`ResearchState::worker_reports`] for the detail file — never in the answer.
-/// Gated by the loop top's checks plus [`WORKER_MIN_REMAINING`]; no speculative inline retry.
+/// One worker round: a Worker sub-agent builds prototypes in the per-run folder against the current
+/// gap list. Blocks on the worker (never hard timed out — the loop-top checks then skip the
+/// following gap rounds). The response is kept verbatim for the detail file, never the answer.
 #[expect(clippy::too_many_arguments)]
 async fn run_worker_round(
     job_id: &str,
@@ -2177,8 +1941,7 @@ async fn run_worker_round(
         );
         return;
     }
-    // Claimed at dispatch, in-memory until the next per-round checkpoint — a crash mid-worker
-    // loses the claim; only the PRE-LOOP key-0 round is re-dispatched (crash-duplicate pin).
+    // Claimed at dispatch, in-memory until the next checkpoint — only key 0 is re-dispatched.
     claim_worker_round(state, round_key);
     let evidence = render_accumulated_evidence(&state.acc, true);
     let gaps = gap_items(&gap_list.gaps).join("\n");
@@ -2193,9 +1956,8 @@ async fn run_worker_round(
     );
     let worker_ws = Workspace::ephemeral_run(job_id, Path::new(run_root));
     let agent_id = crate::address::AgentAddress::research(&ws.name, "worker").id();
-    // Command collection happens after the run completes — a crash mid-worker loses the
-    // session from the sanitizer (accepted: only key 0 is re-dispatched, with a fresh agent
-    // id, since `AgentAddress::research` embeds a fresh NanoID suffix per call).
+    // Command collection happens after the run completes — a crash mid-worker loses the session
+    // from the sanitizer (accepted: only key 0 is re-dispatched, with a fresh agent id).
     let (agent, response) = run_default_agent(
         &agent_id,
         Role::Worker,
@@ -2214,8 +1976,6 @@ async fn run_worker_round(
         .await;
     if let Some(text) = response {
         tracing::info!(job = %job_id, worker_round = round_key, "Worker round completed");
-        // "What was tested in practice" is detail-file material — kept verbatim in the run folder
-        // (never in the answer), re-seeded by `ResearchState::load` after a crash.
         if !text.trim().is_empty() {
             state.worker_reports.push(text);
             crate::research_cleanup::write_worker_reports(
@@ -2226,32 +1986,22 @@ async fn run_worker_round(
             .await;
         }
     } else {
-        // A deliberate stop — a cancel, a shutdown, a workspace freeze — is not a failure: the
-        // round is left for the resume to re-drive, and the marker says what stopped it.
+        // A deliberate stop — cancel, shutdown, workspace freeze — is not a failure: the round is
+        // left for the resume, and the marker says what stopped it.
         let outcome = if agent.cut_short() {
             "cancelled"
         } else {
             "failed"
         };
-        // Never completed → not done (only the pre-loop key-0 round is
-        // re-attempted by boot-resume; post-progress failures are final —
-        // fail-open per design).
         unclaim_worker_round(state, round_key);
         set_worker_marker(state, round_key, outcome);
     }
 }
 
-/// Two counters: `round_index` is the persisted resume pointer, `rounds_dispatched` the
-/// answer telemetry count; they diverge only on the abstention / gap-extract-failure exit,
-/// where the round's checkpoint is skipped so `round_index` lags by one.
-///
-/// Checkpoint AFTER EACH gap round: the gap-loop locals are not derivable from the
-/// accumulated evidence, so a crash mid-loop would re-run the ENTIRE gap stage from round 0
-/// with fresh sessions.
-///
-/// Worker-in-loop: one pass (key 0) before the loop, then one after every progress round
-/// that refreshes a non-empty gap list; each is gated like the loop top and persisted with
-/// the per-round checkpoint. Boot-resume re-attempts ONLY key 0.
+/// Two counters: `round_index` is the persisted resume pointer, `rounds_dispatched` the answer
+/// telemetry. Checkpoint AFTER EACH gap round: the gap-loop locals are not derivable from the
+/// evidence, so a crash mid-loop would re-run the ENTIRE gap stage. Boot resume re-attempts ONLY
+/// the pre-loop worker round (key 0).
 #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn gap_rounds(
     ws: &Workspace,
@@ -2267,17 +2017,15 @@ async fn gap_rounds(
     recovered: &mut Vec<AnalystFindings>,
     held: &mut ProviderSelection,
 ) -> GapRoundsOutcome {
-    // Cumulative across boot-resumes: seed the per-invocation dispatch count from the
-    // persisted checkpoint so a resumed run's "rounds used" telemetry covers the whole run.
-    // The increment happens after dispatch, not at the loop top.
+    // Cumulative across boot resumes: seed the count from the checkpoint so the "rounds used"
+    // telemetry covers the whole run.
     let mut outcome = GapRoundsOutcome {
         abstention: None,
         unresolved: Vec::new(),
         rounds_dispatched: state.gap_outcome.rounds_dispatched,
         incomplete: None,
     };
-    // Manual-cancel gate before any further orchestrator call or round: stop without
-    // extracting gaps, dispatching the worker, or spawning another gap round.
+    // Manual-cancel gate before any further orchestrator call or round.
     if crate::stop::cancelled(job_id) {
         return GapRoundsOutcome::default();
     }
@@ -2286,11 +2034,9 @@ async fn gap_rounds(
         None => extract_gap_list(ws, question, &state.acc, plan, job_id, held).await,
     };
     let Some(mut gap_list) = initial_list else {
-        // Explicit marker — never collapse into coverage completion.
         outcome.incomplete = Some(GAP_EXTRACTION_FAILED.to_string());
         return outcome;
     };
-    // Pre-loop worker round (key 0): one prototype pass over the initial gap list.
     if !gap_list.gaps.is_empty() && !state.worker_rounds_done.contains(&0) {
         run_worker_round(
             job_id, run_root, ws, question, budget, &gap_list, deadline, state, 0,
@@ -2302,24 +2048,20 @@ async fn gap_rounds(
         if crate::shutdown::aborting()
             || crate::stop::cancelled(job_id)
             || budget.is_exhausted()
-            // Round-wide deadline expired: further rounds would be spawned and instantly aborted —
-            // stop instead of burning budget on no-progress work.
+            // Round-wide deadline expired: further rounds would be spawned and instantly aborted.
             || std::time::Instant::now() >= deadline
         {
             outcome.unresolved = gap_items(&gap_list.gaps);
             return outcome;
         }
-        // The gap list is validated (traces_to in range) — every gap is used directly.
         let gaps = &gap_list.gaps;
         if gaps.is_empty() {
-            // Coverage completion.
             return outcome;
         }
         let width = GAP_ROUND_WIDTHS[round_index.min(GAP_ROUND_WIDTHS.len() - 1)];
         let targeted: Vec<&Gap> = gaps.iter().take(width).collect();
         // The verification pass's slots are never spent on gap rounds: a round that would leave it
-        // short is not started, and the remaining gaps stay open (named in the answer, listed in
-        // the detail file).
+        // short is not started.
         if budget.cap.saturating_sub(budget.spent)
             < targeted.len() + crate::tools::analyze::VERIFY_MAX_ANALYSTS
         {
@@ -2347,12 +2089,11 @@ async fn gap_rounds(
         state
             .capture_round(job_id, &round_agents, Path::new(run_root))
             .await;
-        // A gap round does NOT settle the plan direction its gap traces to: it answers a narrower
-        // follow-up, so the direction stays an open question unless round 1 examined it.
+        // A gap round does NOT settle the plan direction its gap traces to — it answers a narrower
+        // follow-up.
         let round = collect_evidence(&runs, &mut state.ledger, run_stats);
         // Wrap-up stays BEFORE the per-round checkpoint here (unlike round 1): the loop's early
-        // returns (abstention / gap-extract failure) follow this position and the final round's
-        // wrap-up must survive them.
+        // returns follow this position and the final round's wrap-up must survive them.
         recovered.extend(
             wrap_up_timed_out(
                 ws,
@@ -2376,14 +2117,11 @@ async fn gap_rounds(
         )
         .await;
         outcome.rounds_dispatched += 1;
-        // A round whose analysts only re-asked already-asked queries counts as no-progress
-        // (repeat queries are never pre-dispatch-droppable — concurrent analysts generate them).
+        // A round whose analysts only re-asked already-asked queries counts as no-progress.
         let all_repeat_queries = round.queries > 0 && round.queries == round.repeat_queries;
         if (new_urls == 0 && novel_claims == 0) || all_repeat_queries {
             // Structural quiet-round signal: no new claims and no new sources. A
-            // weak-duplicate-only round also lands here (weak duplicates append standalone claims
-            // but never count as novel) — the answerability check fires and the gap list is not
-            // refreshed: intended premature-saturation protection.
+            // weak-duplicate-only round also lands here — intended premature-saturation protection.
             if let Some(reason) = check_answerability(ws, question, &state.acc, job_id, held).await
             {
                 outcome.abstention = Some(reason);
@@ -2391,7 +2129,6 @@ async fn gap_rounds(
                 return outcome;
             }
         }
-        // Refresh the gap list from the accumulated evidence only when the round produced progress.
         if new_urls != 0 || novel_claims != 0 {
             let Some(next_gap_list) =
                 extract_gap_list(ws, question, &state.acc, plan, job_id, held).await
@@ -2401,8 +2138,8 @@ async fn gap_rounds(
                 return outcome;
             };
             gap_list = next_gap_list;
-            // Post-progress worker round (key = this gap round's index): fresh prototypes targeting
-            // the refreshed gap list.
+            // Post-progress worker round (key = this gap round's index), against the refreshed gap
+            // list.
             if !gap_list.gaps.is_empty() && !state.worker_rounds_done.contains(&round_index) {
                 run_worker_round(
                     job_id,
@@ -2418,8 +2155,6 @@ async fn gap_rounds(
                 .await;
             }
         }
-        // Checkpoint after EACH gap round (see the function doc — the locals
-        // must survive a crash mid-loop or the whole stage re-runs).
         state.round_index = round_index;
         state.gap_outcome.rounds_dispatched = outcome.rounds_dispatched;
         state.budget_spent = budget.spent;
@@ -2428,9 +2163,8 @@ async fn gap_rounds(
     }
 }
 
-/// Per-round claim annotation pass: classify each pending claim against the accumulated claims via
-/// one orchestrator extraction call (the validator guarantees id completeness and in-range ids).
-/// Weak hints render in the existing-claims listing so later rounds see them.
+/// Per-round claim annotation pass: classify each pending claim against the accumulated claims in
+/// one orchestrator call.
 async fn annotate_claims(
     ws: &Workspace,
     existing: &[Claim],
@@ -2458,7 +2192,6 @@ async fn annotate_claims(
     );
     user.push_str("\n\n");
     user.push_str(&load_prompt("extraction/annotate.md"));
-    // The validator captures owned copies (the validator type is `'static`).
     let existing_owned = existing.to_vec();
     let pending_owned = pending.to_vec();
     orchestrator_extract::<AnnotationPass>(
@@ -2474,8 +2207,8 @@ async fn annotate_claims(
 }
 
 /// Validate an annotation pass: every pending claim annotated exactly once;
-/// `duplicate`/`contradicts` cite an in-range existing claim; `novel` cites nothing; the
-/// contradiction note is present exactly for "contradicts". Structural only.
+/// `duplicate`/`contradicts` cite an in-range existing claim; `novel` cites nothing; the note is
+/// present exactly for "contradicts".
 fn validate_annotations(
     pass: &AnnotationPass,
     existing: &[Claim],
@@ -2532,9 +2265,8 @@ fn validate_annotations(
     Ok(())
 }
 
-/// Confirm pass over a round's mutating annotation links: one lightweight extraction re-judging
-/// each pair between the annotation pass and applying its results. Fail-closed: every pair judged
-/// exactly once with {confirm, reject}; a failed call maps to all-weak + marker.
+/// Confirm pass over a round's mutating links: one lightweight extraction re-judging each pair.
+/// Fail-closed: every pair judged exactly once; a failed call maps to all-weak + marker.
 async fn confirm_links(
     ws: &Workspace,
     existing: &[Claim],
@@ -2563,8 +2295,7 @@ async fn confirm_links(
     );
     user.push_str("\n\n");
     user.push_str(&load_prompt("extraction/confirm.md"));
-    // The validator captures the mutating new_ids (the validator type is `'static`) — pair
-    // identity is pinned by the annotation pass.
+    // The validator captures the mutating new_ids — pair identity is pinned by the annotation pass.
     let mutating: Vec<usize> = pass
         .annotations
         .iter()
@@ -2583,8 +2314,8 @@ async fn confirm_links(
     .await
 }
 
-/// Validate a confirm pass: exactly the mutating links judged, each exactly once (set
-/// equality on new_ids), verdicts in [confirm, reject]. Structural only.
+/// Validate a confirm pass: exactly the mutating links judged, each once; verdicts in [confirm,
+/// reject].
 fn validate_confirm(pass: &ConfirmPass, mutating: &[usize]) -> Result<(), String> {
     let mut ids: Vec<usize> = pass.links.iter().map(|l| l.new_id).collect();
     ids.sort_unstable();
@@ -2604,8 +2335,7 @@ fn validate_confirm(pass: &ConfirmPass, mutating: &[usize]) -> Result<(), String
 }
 
 /// Run the annotation pass over a round's pending claims, then the optional confirm pass over its
-/// mutating links, and apply the results; returns the number of novel claims. On annotation
-/// exhaustion every pending claim is novel with a marker — claims are never dropped.
+/// mutating links, and apply the results. On exhaustion every pending claim is novel with a marker.
 async fn annotate_round(
     ws: &Workspace,
     acc: &mut AccumulatedEvidence,
@@ -2619,9 +2349,7 @@ async fn annotate_round(
         return 0;
     }
     if acc.claims.is_empty() {
-        // First round: nothing to compare against — every pending claim is novel by construction.
-        // Skip the wasted orchestrator call (and the spurious failure marker an out-of-range
-        // existing_id would otherwise trigger).
+        // First round: every pending claim is novel by construction. Skip the wasted call.
         acc.claims.extend(pending.iter().cloned());
         return pending.len();
     }
@@ -2634,7 +2362,7 @@ async fn annotate_round(
         }
         return pending.len();
     };
-    // Confirm pass over the mutating links only. No mutating links → every verdict applies as-is.
+    // Confirm pass over the mutating links only; no mutating links → every verdict applies as-is.
     let confirm = if pass.annotations.iter().any(|a| a.verdict != "novel") {
         if let Ok(c) = confirm_links(ws, &acc.claims, pending, &pass, run_key, question, held).await
         {
@@ -2653,9 +2381,8 @@ async fn annotate_round(
     acc.apply_annotations(&pass, pending, &confirm)
 }
 
-/// After a structural quiet round (no new claims, no new sources): is the question
-/// genuinely unanswerable with the evidence gathered? `Some(abstention)` when it is
-/// (orchestrator call, not budgeted).
+/// After a structural quiet round: is the question genuinely unanswerable with the evidence
+/// gathered? `Some(abstention)` when it is (not budgeted).
 async fn check_answerability(
     ws: &Workspace,
     question: &str,
@@ -2683,25 +2410,21 @@ async fn check_answerability(
 }
 
 /// What the synthesis loop produced. The answer text is only ever an attempt that completed cleanly
-/// within the answer ceiling; an over-long or provider-truncated output is never delivered as the
-/// answer but is kept whole for the detail file.
+/// within the ceiling; an over-long or truncated output is kept whole for the detail file.
 #[derive(Debug)]
 enum SynthesisOutcome {
-    /// The answer, plus any earlier attempt that could not be the answer and is kept for the detail
-    /// file.
     Answer {
         text: String,
         undelivered: Option<String>,
     },
-    /// No deliverable answer: `reason` says why (it becomes the product-built answer's header) and
-    /// `output` is the last attempt's text, kept whole for the detail file.
+    /// No deliverable answer: `reason` says why (the product-built answer's header) and `output` is
+    /// the last attempt's text.
     Undelivered {
         reason: String,
         output: Option<String>,
     },
 }
 
-/// Record one rejected synthesis attempt against the retry policy.
 fn record_synthesis_failure(
     loop_state: &mut crate::retry::RetryLoop,
     class: FailureClass,
@@ -2717,8 +2440,8 @@ fn record_synthesis_failure(
     ));
 }
 
-/// Reject an answer that misses the size contract (`feedback_key` names the re-ask), recording it
-/// against the retry policy, and return the feedback the next attempt is sent with.
+/// Reject an answer that misses the size contract, recording it against the retry policy, and
+/// return the feedback the next attempt is sent with.
 fn reject_answer_size(
     loop_state: &mut crate::retry::RetryLoop,
     resp: &crate::ChatResponse,
@@ -2744,17 +2467,10 @@ fn reject_answer_size(
 }
 
 /// Final synthesis with the shared policy (≤3 informed attempts, transport-only backoff; the 600 s
-/// idle timeout is the only per-attempt bound). A truncated, empty, over-long or failed attempt
-/// counts toward the budget and is re-produced with feedback — never trimmed. The answer is
-/// delivered only when an attempt comes in clean and within `ceiling`, so a reader never gets a
-/// 2–3x over-ceiling or half-sentence answer; an over-long or truncated last output comes back as
-/// undelivered and the detail file keeps it whole.
-///
-/// `ceiling` is the bytes the answer text may occupy: [`ANSWER_MAX_BYTES`] less the room the
-/// product's own open-questions section and the detail-file reference need, so the delivered answer
-/// (text + section + reference) never exceeds the ceiling however long the storage-root path is.
-/// `recovered` (deadline-aborted analysts' findings) is evidence like any other: the answer must be
-/// built from what the run established, including what the wrap-up recovered.
+/// idle timeout is the only per-attempt bound). A truncated, empty, over-long or failed attempt is
+/// re-produced with feedback — never trimmed. The answer is delivered only from a clean attempt
+/// within `ceiling`, so a reader never gets an over-ceiling or half-sentence answer; `ceiling` is
+/// [`ANSWER_MAX_BYTES`] less the room the open-questions section and detail reference need.
 #[expect(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn synthesize(
     ws: &Workspace,
@@ -2779,8 +2495,6 @@ async fn synthesize(
     if open_list.is_empty() {
         open_list.push_str("- none recorded");
     }
-    // The answer text's own floor: the target, never above the ceiling the product's section and
-    // reference leave for it.
     let floor = ANSWER_MIN_BYTES.min(ceiling);
     let mut base_user = substitute(
         &load_prompt("research/synthesize.md"),
@@ -2806,11 +2520,9 @@ async fn synthesize(
     let operation_started = Instant::now();
     let mut prefix = Vec::with_capacity(2);
     crate::prompt::prepend_general_context(&mut prefix, ws).await;
-    // The last undeliverable output (truncated or over-long) and why it is undeliverable.
     let mut last: Option<String> = None;
     let mut last_problem: Option<String> = None;
-    // The first answer below the size target: complete and within the ceiling, so it stays
-    // deliverable if no later attempt does better.
+    // The first answer below the target: complete and within the ceiling, so it stays deliverable.
     let mut short: Option<String> = None;
     let mut asked_for_more = false;
     let mut any_truncated = false;
@@ -2855,9 +2567,8 @@ async fn synthesize(
                     feedback = load_prompt("research/synthesize_feedback_empty.md");
                     continue;
                 }
-                // The answer has a size of its own. An over-long attempt is re-produced, not
-                // trimmed: the detail is delivered in the companion file, so the answer only has
-                // to carry what was established, what follows from it and what remains open.
+                // An over-long attempt is re-produced, not trimmed: the detail is in the companion
+                // file.
                 if text.len() > ceiling {
                     feedback = reject_answer_size(
                         &mut loop_state,
@@ -2874,9 +2585,8 @@ async fn synthesize(
                     ));
                     continue;
                 }
-                // Below the target: one re-ask, then accept — a run with thin evidence answers
-                // briefly, and padding it would contradict "built from what it established". Only
-                // re-ask when the evidence could actually fill the target.
+                // Below the target: one re-ask, then accept — thin evidence legitimately answers
+                // briefly.
                 if text.len() < floor && !asked_for_more && evidence.len() >= floor {
                     asked_for_more = true;
                     feedback = reject_answer_size(
@@ -2890,7 +2600,6 @@ async fn synthesize(
                     short = Some(text);
                     continue;
                 }
-                // Clean completion wins.
                 crate::stats::record_llm_success(&params, operation_started, attempt, &resp);
                 return Ok(SynthesisOutcome::Answer {
                     text,
@@ -2904,8 +2613,7 @@ async fn synthesize(
                     break;
                 }
                 // A dead pin does not get the rest of the ladder: the round moves to the first
-                // available entry from the top and the request continues there (see
-                // `providers::selection`).
+                // available entry.
                 loop_state.switch_after_failure(err.class, held, &mut params);
                 transport_failures += 1;
                 if attempt < policy.max_attempts
@@ -2917,8 +2625,8 @@ async fn synthesize(
             }
         }
     }
-    // Exhausted: a below-target output is a complete answer within the ceiling; an over-long or
-    // truncated one never is. No output at all errors into the caller's product-built answer.
+    // Exhausted: a below-target output is a complete answer; an over-long or truncated one never
+    // is. No output at all errors into the caller's product-built answer.
     let final_class = loop_state.final_class();
     let exhausted = crate::retry::RetryExhausted::with_last_raw(
         loop_state.into_failures(),
@@ -2926,8 +2634,6 @@ async fn synthesize(
         last.clone(),
     );
     crate::stats::record_llm_failure(&params, operation_started, &exhausted);
-    // A below-target output is a complete answer within the ceiling; an over-long or truncated one
-    // never is, so it is kept whole for the detail file instead.
     let undeliverable = last.zip(last_problem);
     match (short, undeliverable) {
         (Some(text), undelivered) => Ok(SynthesisOutcome::Answer {
@@ -2949,8 +2655,7 @@ async fn synthesize(
 }
 
 /// Build the verification target list: primary targets (contradiction notes or low confidence)
-/// first, then weak-duplicate claims not already primary, filling only empty slots and never
-/// double-dispatching. Returns `(targets, primary_count)`.
+/// first, then weak-duplicate claims filling only empty slots. Returns `(targets, primary_count)`.
 fn verification_targets(acc: &AccumulatedEvidence) -> (Vec<VerificationTarget>, usize) {
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
@@ -2974,12 +2679,9 @@ fn verification_targets(acc: &AccumulatedEvidence) -> (Vec<VerificationTarget>, 
     (targets, primary_count)
 }
 
-/// Verification gate: fresh analysts verify the disputed / low-confidence
-/// accumulated claims (budgeted, bounded), plus any weak-duplicate claims
-/// filling empty verifier slots. Anything still disputed stays marked
-/// unresolved in the detail file. Verifier tool calls / searches / queries
-/// … register in the query ledger (later rounds must not re-ask them); repeats here
-/// inflate the summary's repeat-queries line but never `EvidenceRound::repeat_queries`.
+/// Verification gate: fresh analysts verify the disputed / low-confidence claims (budgeted,
+/// bounded), plus weak-duplicate claims filling empty verifier slots. Anything still disputed stays
+/// unresolved in the detail file.
 #[expect(clippy::too_many_arguments)]
 async fn research_verification_pass(
     ws: &Workspace,
@@ -3001,12 +2703,11 @@ async fn research_verification_pass(
     let cap = targets
         .len()
         .min(crate::tools::analyze::VERIFY_MAX_ANALYSTS);
-    // Reserve what fits — a near-exhausted budget still verifies the
-    // highest-priority targets instead of nothing.
+    // Reserve what fits — a near-exhausted budget still verifies the highest-priority targets.
     let n = cap.min(budget.cap.saturating_sub(budget.spent));
     let mut results = Vec::new();
-    // Never spawn verifiers once the round-wide deadline expired — they would be aborted
-    // instantly; the primary targets are marked unresolved below instead.
+    // Never spawn verifiers once the round-wide deadline expired; the primary targets are marked
+    // unresolved instead.
     if n > 0 && std::time::Instant::now() < deadline && budget.try_reserve(n).is_ok() {
         let ledger_snapshot = ledger.render();
         let task_extra = format!(
@@ -3038,9 +2739,6 @@ async fn research_verification_pass(
             }
         }
     }
-    // Primary targets beyond the verified set are explicitly marked unresolved — never
-    // silently skipped. Appended weak-duplicate targets that did not fit are not (their weak
-    // state stays visible in the evidence view and run summary).
     for t in targets
         .iter()
         .skip(results.len())
@@ -3057,9 +2755,8 @@ async fn research_verification_pass(
     results
 }
 
-/// Render the weak/unconfirmed hints involving claim `id` (one indented line per hint,
-/// empty when none). Shared by the evidence view, the annotate listing and the detail
-/// file — weakness is per-claim visible and never silent.
+/// Render the weak/unconfirmed hints involving claim `id`. Shared by the evidence view, the
+/// annotate listing and the detail file.
 fn render_weak_hints(weak: &WeakLinks, id: usize) -> String {
     let mut out = String::new();
     for &(claim, target) in &weak.duplicates {
@@ -3081,13 +2778,10 @@ fn render_weak_hints(weak: &WeakLinks, id: usize) -> String {
     out
 }
 
-/// "n/a" fallback for empty claim sources.
 fn source_or_na(source: &str) -> &str {
     if source.is_empty() { "n/a" } else { source }
 }
 
-/// The analysts' self-reported unanswered aspects, for the orchestrator prompts (raw — the prompt
-/// views never escape, so the model sees the text as written).
 fn render_unanswered(out: &mut String, unanswered: &[String]) {
     if unanswered.is_empty() {
         return;
@@ -3098,7 +2792,6 @@ fn render_unanswered(out: &mut String, unanswered: &[String]) {
     }
 }
 
-/// Per-analyst raw-report section (a `##` heading in the detail file).
 fn render_raw_reports(out: &mut String, raw_reports: &[String]) {
     if raw_reports.is_empty() {
         return;
@@ -3110,9 +2803,8 @@ fn render_raw_reports(out: &mut String, raw_reports: &[String]) {
     }
 }
 
-/// Where a rendered line goes: into a Markdown document delivered to the reader (fence-escaped, so a
-/// claim can never break the surrounding structure) or into an orchestrator prompt as evidence
-/// (verbatim — the model gets what the analyst said).
+/// Where a rendered line goes: a Markdown document (fence-escaped) or an orchestrator prompt
+/// (verbatim).
 #[derive(Clone, Copy)]
 enum RenderTarget {
     Delivered,
@@ -3128,9 +2820,8 @@ impl RenderTarget {
     }
 }
 
-/// One claim as a list line — numbered when `number` is given, bulleted otherwise — plus its
-/// contradictions when `with_contradictions`. The ONE claim line, shared by the prompt evidence
-/// view, the product-built answer and the detail file; callers add the weak-link hints they want.
+/// One claim as a list line, plus its contradictions when asked. The ONE claim line, shared by the
+/// prompt evidence view, the product-built answer and the detail file.
 fn render_claim_line(
     out: &mut String,
     c: &Claim,
@@ -3158,8 +2849,6 @@ fn render_claim_line(
     }
 }
 
-/// The claim list with its weak/unconfirmed hints — numbered by the claim's stable id. Shared by the
-/// prompt evidence view and the detail file.
 fn render_claims(out: &mut String, acc: &AccumulatedEvidence, target: RenderTarget) {
     for (i, c) in acc.claims.iter().enumerate() {
         render_claim_line(out, c, Some(i), true, target);
@@ -3167,10 +2856,9 @@ fn render_claims(out: &mut String, acc: &AccumulatedEvidence, target: RenderTarg
     }
 }
 
-/// Render the accumulated evidence as a compact numbered list plus analysts' unanswered
-/// aspects. Used by the orchestrator prompts and the worker brief (`run_worker_round`).
-/// Claim ids are their stable 0-based indices in `acc.claims`. `with_unanswered` is false only for
-/// the synthesis prompt, which has a dedicated open-questions section naming them.
+/// Render the accumulated evidence as a compact numbered list plus unanswered aspects, for the
+/// orchestrator prompts and the worker brief. `with_unanswered` is false only for the synthesis
+/// prompt.
 fn render_accumulated_evidence(acc: &AccumulatedEvidence, with_unanswered: bool) -> String {
     let mut out = String::new();
     render_claims(&mut out, acc, RenderTarget::Prompt);
@@ -3245,11 +2933,8 @@ fn render_run_summary(
     out
 }
 
-/// Render the recovered-from-timed-out-analysts section. Separate from the main evidence by
-/// design: recovered findings never entered verification. Fed to synthesis (the answer is built
-/// from them) and rendered into the detail file; never into the answer verbatim. The analysts'
-/// unanswered aspects are not repeated here — they are part of the run's open questions. Empty when
-/// there is nothing recovered.
+/// Render the recovered-from-timed-out-analysts section. Separate by design: recovered findings
+/// never entered verification. Fed to synthesis and the detail file, never into the answer.
 fn render_recovered_findings(recovered: &[AnalystFindings], target: RenderTarget) -> String {
     if recovered.is_empty() {
         return String::new();
@@ -3270,24 +2955,20 @@ fn render_recovered_findings(recovered: &[AnalystFindings], target: RenderTarget
     out
 }
 
-/// What the answer is built from: the synthesized text, or the reason there is none (the
-/// product-built answer stands in).
 enum AnswerSource {
     Synthesized(String),
     ProductBuilt(String),
 }
 
-/// Everything the two artifacts are rendered from — bundled so every exit path (a synthesized
-/// answer or the product-built one) writes both from one value.
+/// Everything the two artifacts are rendered from, so every exit path writes both from one value.
 struct RunReport<'a> {
     state: &'a ResearchState,
     recovered: &'a [AnalystFindings],
     verification: &'a [VerificationResult],
     run_stats: &'a RunStats,
     budget: &'a ResearchBudget,
-    /// The run's open questions — what the answer names compactly and the detail file lists in
-    /// full — and their rendered compact section. Both are computed once by the caller, so the
-    /// bytes measured into the answer ceiling are the very bytes the answer carries.
+    /// The run's open questions and their rendered compact section, computed once so the bytes
+    /// measured into the ceiling are the bytes the answer carries.
     open: &'a [String],
     open_section: &'a str,
     rounds_used: usize,
@@ -3295,10 +2976,8 @@ struct RunReport<'a> {
 }
 
 impl RunReport<'_> {
-    /// The answer (compact, at most [`ANSWER_MAX_BYTES`]) plus the product's compact open-questions
-    /// section. A run never ends without an answer: [`AnswerSource::ProductBuilt`] carries the
-    /// reason the product-built one stands in. The closing reference to the detail file is appended
-    /// by [`write_terminalization_artifacts`], only once that file is actually written.
+    /// The answer plus the product's compact open-questions section. A run never ends without an
+    /// answer: [`AnswerSource::ProductBuilt`] carries the reason.
     fn output(&self, source: AnswerSource, job_id: &str) -> ResearchOutput {
         let mut answer = match source {
             AnswerSource::Synthesized(text) => text,
@@ -3314,10 +2993,7 @@ impl RunReport<'_> {
     }
 
     /// The product-built answer for a run that could not synthesize one: what it did establish,
-    /// compactly, within `ceiling`. Never empty and never an error envelope — a run that found
-    /// anything reports something. Every line carrying run content is capped, so one over-long
-    /// finding or failure reason can never crowd the answer out or leave a section showing only a
-    /// count, and every line — the closing "and N more" included — is counted against the ceiling.
+    /// within `ceiling`. Never empty, never an error envelope. Every content line is capped.
     fn answer(&self, reason: &str, ceiling: usize) -> String {
         let acc = &self.state.acc;
         let mut out = String::new();
@@ -3335,8 +3011,7 @@ impl RunReport<'_> {
             .chain(self.recovered.iter().flat_map(|r| r.claims.iter()))
             .collect();
         if claims.is_empty() {
-            // Raw reports and recovered findings are findings too — never claim nothing was found
-            // while the detail file holds usable material.
+            // Raw reports and recovered findings are findings too — never claim nothing was found.
             let line = if acc.raw_reports.is_empty() {
                 "- nothing was established before the run stopped\n"
             } else {
@@ -3354,8 +3029,6 @@ impl RunReport<'_> {
         out
     }
 
-    /// The detail file delivered next to the answer: everything the run produced, untrimmed. The
-    /// answer is compact because this file exists, not because anything was dropped.
     fn detail(&self) -> String {
         let state = self.state;
         let acc = &state.acc;
@@ -3411,8 +3084,7 @@ impl RunReport<'_> {
     }
 }
 
-/// Render at most `cap` items as capped answer lines, each counted against `bound` when one is
-/// given, then name the rest in one line. `render` turns one item into its uncapped line. The ONE
+/// Render at most `cap` items as capped answer lines, then name the rest in one line. The ONE
 /// capped list both the product-built answer and its open-questions section are built from.
 fn render_capped_answer_list<T>(
     out: &mut String,
@@ -3445,9 +3117,7 @@ fn render_capped_answer_list<T>(
     }
 }
 
-/// Append `line` to the answer when it still fits `ceiling` bytes, returning whether it was
-/// appended. Every line of a product-built answer goes through here, so the ceiling holds for the
-/// closing "and N more" line too.
+/// Appends `line` if it fits `ceiling`; every answer line comes through here, the closing one too.
 fn push_answer_line(out: &mut String, line: &str, ceiling: usize) -> bool {
     if out.len() + line.len() > ceiling {
         return false;
@@ -3456,15 +3126,13 @@ fn push_answer_line(out: &mut String, line: &str, ceiling: usize) -> bool {
     true
 }
 
-/// Cap one answer line at `max` bytes *including* its newline, marking the cut — a single over-long
-/// finding must not crowd out the rest of the compact answer.
+/// Cap one answer line at `max` bytes *including* its newline, marking the cut.
 fn cap_answer_line(line: &str, max: usize) -> String {
     let mut capped = crate::util::cut_bytes(line.trim_end_matches('\n'), max.saturating_sub(1));
     capped.push('\n');
     capped
 }
 
-/// The answer's closing reference to its companion detail file.
 fn detail_reference(path: &Path) -> String {
     format!(
         "\n---\n\nFull detail — every finding with its sources, the failed analysts' reports, the \
@@ -3474,18 +3142,15 @@ fn detail_reference(path: &Path) -> String {
     )
 }
 
-/// Bytes [`detail_reference`] occupies — reserved out of the answer's ceiling, and zero when there
-/// is no results directory to write the detail into (the answer then carries no reference).
+/// Bytes [`detail_reference`] occupies — reserved out of the ceiling; zero when there is no results
+/// directory.
 fn detail_reference_len(job_id: &str) -> usize {
     crate::research_cleanup::detail_archive_path(job_id)
         .map_or(0, |path| detail_reference(&path).len())
 }
 
 /// The compact "Questions This Run Could Not Settle" section every answer ends with: the most
-/// material few, the rest deferred to the detail file. The product writes it, not the model, so a
-/// synthesized answer names what stayed open structurally. Bounded by [`ANSWER_OPEN_CAP`] ×
-/// [`ANSWER_LINE_MAX_BYTES`]; its bytes are reserved out of the answer ceiling as a whole, so no
-/// per-line budget is applied here.
+/// material few, the rest deferred to the detail file. The product writes it, not the model.
 fn render_open_section(open: &[String]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "\n### Questions This Run Could Not Settle\n");
@@ -3499,18 +3164,14 @@ fn render_open_section(open: &[String]) -> String {
     out
 }
 
-/// Bytes the answer text may occupy: the whole-answer ceiling less the product's open-questions
-/// section (rendered once by the caller) and the closing detail reference, so the delivered answer
-/// never exceeds [`ANSWER_MAX_BYTES`].
+/// Bytes the answer text may occupy: the ceiling less the open-questions section and the detail
+/// reference.
 fn answer_text_ceiling(open_section: &str, job_id: &str) -> usize {
     ANSWER_MAX_BYTES.saturating_sub(open_section.len() + detail_reference_len(job_id))
 }
 
-/// Every question the run did not settle: the plan directions round 1 never examined (derived from
-/// the plan, so a checkpoint written before the examined list existed still names every direction),
-/// the gaps the gap loop left open, and the aspects the analysts — including the deadline-aborted
-/// ones the wrap-up recovered — reported as unanswered. Without a plan the question itself is what
-/// stayed open. Named compactly in the answer, listed in full in the detail file.
+/// Every question the run did not settle: the plan directions round 1 never examined, the gaps the
+/// loop left open, and the aspects the analysts reported unanswered.
 fn open_questions(
     state: &ResearchState,
     recovered: &[AnalystFindings],
@@ -3543,23 +3204,17 @@ fn open_questions(
 }
 
 enum ResearchExit {
-    /// Real terminalization (the answer plus its detail file, or a technical failure) — the caller
-    /// writes the artifacts and completes the durable job.
     Terminal(anyhow::Result<ResearchOutput>),
     /// Shutdown/drain abort — the run stays alive for the next boot; nothing is written or routed.
     Aborted,
     /// Manual cancel (Running Agents page): a PERMANENT stop — the run must never resume,
-    /// re-dispatch or deliver an answer, now or after any restart. The caller hands the record to
-    /// the cancelled-run handoff, which decides what is held. Distinct from
-    /// [`Aborted`](ResearchExit::Aborted).
+    /// re-dispatch or deliver, now or after any restart.
     Cancelled,
 }
 
-/// Run the resumable deep-research orchestrator: round 0, round 1 (as far as the plan's allowance
-/// carries), conditional gap rounds, one-shot synthesis, verification gate — then the two
-/// artifacts every terminalization delivers: the compact answer and the full detail next to it.
-/// `job_id` names the durable job whose `research_jobs.state` checkpoint is loaded on entry and
-/// saved at every boundary.
+/// Run the resumable deep-research orchestrator: round 0, round 1, gap rounds, synthesis,
+/// verification — then the compact answer and the full detail. `job_id` names the durable job whose
+/// checkpoint is loaded on entry and saved at every boundary.
 #[expect(clippy::too_many_lines)]
 async fn run_deep_research(
     ws: &Workspace,
@@ -3568,38 +3223,31 @@ async fn run_deep_research(
     resume: bool,
 ) -> ResearchExit {
     // Hold a non-agent-call guard for the WHOLE run: the drain-watch fires the token only when both
-    // registries are empty, and this guard bridges the inter-phase windows so the token never lands
-    // in a just-starting call. It renders in the Running Agents view as a run-lifetime indicator.
+    // registries are empty, and this guard bridges the inter-phase windows.
     let _orchestrator_guard =
         research_call_guard("research_orchestrator", &ws.name, job_id, true, question);
     let start = Instant::now();
-    // One round-wide bound shared by every phase's member waits
-    // (decomposition, research rounds, verification): a stuck analyst is
-    // aborted at it, so no phase can hang the round. Sequential provider
-    // calls after the deadline finish within their own retry bounds.
+    // One round-wide bound shared by every phase's member waits, so no phase can hang the round.
     let deadline = std::time::Instant::now() + round_timeout();
     let mut state = ResearchState::load(job_id).await;
     let mut budget = ResearchBudget::new(RESEARCH_MAX_ANALYSTS);
     budget.spent = state.budget_spent;
     let mut run_stats = RunStats::default();
-    // Per-run scratch folder — created idempotently BEFORE round 0 (decompose receives it
-    // first). The absolute temp-dir path is what the readonly shell allows; `$TMPDIR` in the
-    // agent shell differs on macOS.
+    // Per-run scratch folder, created idempotently BEFORE round 0. The absolute temp-dir path is
+    // what the readonly shell allows; `$TMPDIR` differs on macOS.
     let run_root = crate::research_cleanup::ensure_run_root(job_id).await;
     let run_root_str = run_root.to_string_lossy().to_string();
-    // Recovered-from-timed-out-analysts findings: round locals only (never checkpointed) — a
-    // crash between rounds loses them, and a resumed run starts with an empty set.
+    // Recovered findings: round locals only (never checkpointed) — a resumed run starts empty.
     let mut recovered: Vec<AnalystFindings> = Vec::new();
 
-    // Manual-cancel gate BEFORE round 0: a cancel that landed between the dispatch
-    // registration and the first boundary must stop immediately.
+    // Manual-cancel gate BEFORE round 0: a cancel that landed before the first boundary must stop
+    // immediately.
     if crate::stop::cancelled(job_id) {
         return ResearchExit::Cancelled;
     }
 
-    // A research run is its own conversation (see `providers::selection`): one provider for every
-    // coordination call of the round, resolved on the first and re-resolved only when the model
-    // changed or that provider's outage outlasted the window.
+    // A research run is its own conversation: one provider for every coordination call, re-resolved
+    // only when the model changed or the outage outlasted the window.
     let mut held = ProviderSelection::default();
     let mut round_agents: Vec<String> = Vec::new();
     if state.stage == ResearchStage::Decompose {
@@ -3617,7 +3265,7 @@ async fn run_deep_research(
         )
         .await;
         // Capture on EVERY outcome — a hard decompose failure still leaves the dispatched agents'
-        // sessions behind (their OS-temp scratch must reach the command dump).
+        // OS-temp scratch behind.
         state.capture_round(job_id, &round_agents, &run_root).await;
         round_agents.clear();
         let plan = match round0 {
@@ -3629,8 +3277,7 @@ async fn run_deep_research(
             }
             Err(_) if crate::shutdown::aborting() => {
                 // Checkpoint the state: boot resume re-dispatches round 0 with FRESH agent ids, and
-                // the aborted agents' OS-temp scratch already reached the command dump
-                // (capture_round wrote it), so the in-memory capture dying here loses nothing.
+                // the aborted agents' scratch already reached the dump.
                 state.save(job_id).await;
                 return ResearchExit::Aborted;
             }
@@ -3638,12 +3285,9 @@ async fn run_deep_research(
                 return ResearchExit::Cancelled;
             }
             Err(e) => {
-                // Checkpoint the state — the dump was already written by capture_round; a hard
-                // decompose failure must not lose the agents' sessions from the run's detail.
                 state.save(job_id).await;
                 // A run that never got a plan still answers: it reports that nothing was
-                // established and names the question itself as what stayed open — never an error
-                // envelope.
+                // established — never an error envelope.
                 let open = open_questions(&state, &recovered, question);
                 let open_section = render_open_section(&open);
                 let report = RunReport {
@@ -3672,7 +3316,6 @@ async fn run_deep_research(
         state.save(job_id).await;
     }
 
-    // Check shutdown/drain between rounds — never spawn round-1 analysts during the drain.
     if crate::shutdown::aborting() {
         return ResearchExit::Aborted;
     }
@@ -3711,14 +3354,13 @@ async fn run_deep_research(
             )
             .await;
             // The directions the round examined are checkpointed with it, so a resumed run does not
-            // re-report a direction it already worked as an open question.
+            // re-report one it already worked.
             state.examined = r1.examined;
             state.budget_spent = budget.spent;
             state.stage = ResearchStage::GapRounds;
             state.save(job_id).await;
-            // Wrap-up AFTER the checkpoint: a crash mid-wrap-up loses only the recovered findings
-            // (ticket-accepted), never the round-1 evidence. Its ledger registrations are not in the
-            // checkpoint (fail-open — a resumed ledger misses the dead analysts' queries).
+            // Wrap-up AFTER the checkpoint: a crash mid-wrap-up loses only the recovered findings,
+            // never the round-1 evidence.
             recovered.extend(
                 wrap_up_timed_out(
                     ws,
@@ -3731,9 +3373,8 @@ async fn run_deep_research(
                 .await,
             );
         } else {
-            // A corrupt checkpoint can lose the plan. Nothing can be dispatched, so the run still
-            // reports what it established: synthesis runs from the accumulated evidence and the
-            // question itself is named among what stayed open.
+            // A corrupt checkpoint can lose the plan: synthesis runs from the accumulated evidence
+            // and the question itself is named among what stayed open.
             state.markers.push(PLAN_LOST_MARKER.to_string());
             state.stage = ResearchStage::Synthesis;
             state.save(job_id).await;
@@ -3741,10 +3382,8 @@ async fn run_deep_research(
     }
 
     if state.stage == ResearchStage::GapRounds {
-        // Clone the plan so gap_rounds can take &mut state (per-round checkpoints) while still
-        // referencing the merged decomposition. A corrupt checkpoint that lost the plan has nothing
-        // to follow up on: the run reports what it established, with the question itself named among
-        // what stayed open.
+        // Clone the plan so gap_rounds can take &mut state while still referencing the
+        // decomposition.
         if let Some(plan) = state.plan.clone() {
             let gap_outcome = gap_rounds(
                 ws,
@@ -3761,10 +3400,8 @@ async fn run_deep_research(
                 &mut held,
             )
             .await;
-            // Aborting mid-gap-loop (drain/shutdown): leave the stage at GapRounds so the next
-            // boot's resume CONTINUES the loop at the accumulated round_index (the per-round
-            // checkpoints already persisted it plus the current gap list) instead of skipping the
-            // remaining gap rounds and synthesizing from truncated evidence.
+            // Aborting mid-gap-loop (drain/shutdown): leave the stage at GapRounds so the next boot
+            // CONTINUES at the accumulated round_index.
             if crate::shutdown::aborting() {
                 state.gap_outcome = gap_outcome;
                 state.budget_spent = budget.spent;
@@ -3773,12 +3410,11 @@ async fn run_deep_research(
             }
             if crate::stop::cancelled(job_id) {
                 // Manual cancel: permanent stop — the cancelled-run handoff owns the cleanup
-                // dispatch; nothing further is checkpointed or delivered.
+                // dispatch.
                 return ResearchExit::Cancelled;
             }
             // Round-trip the gap-loop locals on NORMAL exit: round_index is already accumulated by
-            // the per-round checkpoints inside gap_rounds — do NOT clobber it with the
-            // per-invocation count.
+            // the per-round checkpoints — do NOT clobber it.
             state.gap_outcome = gap_outcome;
             state.budget_spent = budget.spent;
             state.stage = ResearchStage::Synthesis;
@@ -3800,21 +3436,16 @@ async fn run_deep_research(
         return ResearchExit::Cancelled;
     }
 
-    // The run's open questions — the plan directions never examined, the gaps left open and the
-    // aspects the analysts reported as unanswered. Fed to synthesis so the answer can qualify its
-    // conclusions, appended to the answer by the product, and listed in full in the detail file.
-    // The compact section is rendered ONCE here: its bytes are measured into the answer ceiling and
-    // the same text is appended, so what is measured and what is delivered cannot diverge.
+    // The run's open questions, fed to synthesis, appended to the answer by the product, and listed
+    // in full in the detail file. The compact section is rendered ONCE here, so what is measured is
+    // what is delivered.
     let open = open_questions(&state, &recovered, question);
     let open_section = render_open_section(&open);
-    // Stage is always Synthesis here (set at the gap-loop exit or inherited on resume) — every
-    // path re-synthesizes; the marker-dedup guard makes re-runs idempotent. A run that established
-    // nothing has nothing to synthesize: its answer is built from the plan instead (never an empty
-    // report, never an error envelope).
+    // Stage is always Synthesis here; the marker-dedup guard makes re-runs idempotent. A run that
+    // established nothing answers from the plan instead.
     let established =
         !state.acc.claims.is_empty() || !state.acc.raw_reports.is_empty() || !recovered.is_empty();
-    // A synthesis output that could not be the answer (over-long or truncated) still reaches the
-    // detail file whole — the answer is compact because the detail file exists, not by losing it.
+    // A synthesis output that could not be the answer still reaches the detail file whole.
     let mut undelivered_synthesis: Option<String> = None;
     let source = if established {
         match synthesize(
@@ -3836,7 +3467,6 @@ async fn run_deep_research(
             }
             Ok(SynthesisOutcome::Undelivered { reason, output }) => {
                 undelivered_synthesis = output;
-                // The answer names the real reason, and the run summary records it.
                 let marker = format!("synthesis answer not delivered: {reason}");
                 if !state.markers.contains(&marker) {
                     state.markers.push(marker);
@@ -3921,7 +3551,6 @@ async fn run_deep_research(
 mod tests {
     use super::*;
 
-    /// Seed the durable job row + its `research_jobs` checkpoint for an end-to-end run.
     async fn seed_research_run(job_id: &str, ws: &Workspace, state: &ResearchState) {
         let conn = &crate::session::store().conn;
         crate::util::test::JobRowBuilder::new(conn, job_id, "research", "assistant", &ws.name)
@@ -3940,7 +3569,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Drop the rows and the run folder [`seed_research_run`] left behind.
     async fn finish_research_run(job_id: &str) {
         let _ = tokio::fs::remove_dir_all(crate::research_cleanup::run_root_path(job_id)).await;
         crate::session::store()
@@ -3963,7 +3591,7 @@ mod tests {
     #[serial_test::serial(provider, drain)] // serializes the process-global fake provider (providers::PROVIDER) + shutdown drain flag
     async fn resume_research_run_continues_at_synthesis_stage() {
         // Pre-collapse blobs stored stage="verification"; without this alias the state fails to
-        // deserialize and the run silently restarts from Decompose.
+        // deserialize and the run silently restarts.
         let legacy: ResearchStage =
             serde_json::from_str(r#""verification""#).expect("the old stage reads");
         assert_eq!(
@@ -3978,8 +3606,6 @@ mod tests {
         );
 
         crate::util::test::init_management_test_stores().await;
-        // One synthesis call (the only LLM work left at stage=Synthesis). The answer is produced at
-        // its target size, so the scripted report sits at the low end of it.
         let report = format!(
             "final synthesized report for the resumed run {}",
             "r".repeat(ANSWER_MIN_BYTES)
@@ -3991,8 +3617,8 @@ mod tests {
         let job_id = "research_job_resume_1";
         let conn = &crate::session::store().conn;
 
-        // Checkpointed state: stage=Synthesis, one accumulated claim, one stored verification
-        // result (the post-crash resume must reuse it — never re-run the verification pass).
+        // Checkpointed state: stage=Synthesis, one claim, one stored verification result (the
+        // resume must reuse it — never re-run verification).
         let mut state = ResearchState {
             stage: ResearchStage::Synthesis,
             plan: None,
@@ -4029,9 +3655,6 @@ mod tests {
 
         resume_research_run(job_id, &ws).await;
 
-        // Terminalized into the durable envelope addressed to the stored caller (the consumer skips
-        // it — the workspace is not managed, so the pending row survives for the assertion). The
-        // surviving jobs row is the research_cleanup durability row (id == run_id == folder name).
         let job_rows = conn
             .query(
                 "SELECT kind FROM jobs WHERE id = ?1",
@@ -4072,14 +3695,10 @@ mod tests {
         );
     }
 
-    /// A run whose synthesis never comes in under the answer ceiling still delivers an answer — the
-    /// product-built one, naming the real reason and what stayed open — and the over-long output is
-    /// kept whole in the detail file instead of being trimmed into the answer.
     #[tokio::test]
     #[serial_test::serial(provider, drain)] // serializes the process-global fake provider (providers::PROVIDER) + shutdown drain flag
     async fn an_over_long_synthesis_is_kept_in_the_detail_file_and_the_answer_still_ships() {
         crate::util::test::init_management_test_stores().await;
-        // Every attempt is over the ceiling: the policy's three attempts exhaust.
         let over_long = format!("{} OVER-LONG-SYNTHESIS", "z".repeat(ANSWER_MAX_BYTES));
         let fake = crate::util::test::FakeProvider::new()
             .ok(&over_long)
@@ -4090,8 +3709,6 @@ mod tests {
         let ws = crate::workspace::test_ws("/tmp/test_ws_research_overlong");
         let job_id = "research_job_overlong_1";
         let conn = &crate::session::store().conn;
-        // Checkpointed at Synthesis with one claim and a stored verification result, so the only
-        // LLM work left is the synthesis loop.
         let mut state = ResearchState {
             stage: ResearchStage::Synthesis,
             acc: AccumulatedEvidence {
@@ -4136,7 +3753,6 @@ mod tests {
             !envelope.content.contains("OVER-LONG-SYNTHESIS"),
             "an over-ceiling synthesis is never delivered as the answer"
         );
-        // The answer part — not the envelope's own tag/job framing — stays within the ceiling.
         assert!(
             envelope.content.len() <= ANSWER_MAX_BYTES + 256,
             "the delivered answer stays within its ceiling, framing aside: {} bytes",
@@ -4160,8 +3776,7 @@ mod tests {
     }
 
     /// A fired manual-cancel signal must stop the orchestrator at its next stage boundary with
-    /// `ResearchExit::Cancelled` (distinct from Aborted) — before synthesis, no LLM calls, no
-    /// answer. The durable lifecycle is covered by research_cancel.rs tests.
+    /// `ResearchExit::Cancelled` — no LLM calls, no answer.
     #[tokio::test]
     #[serial_test::serial(drain)] // the drain flag is process-global, and an active drain outranks a cancel
     async fn cancelled_run_exits_cancelled_at_stage_boundary() {
@@ -4179,8 +3794,8 @@ mod tests {
 
     #[test]
     fn test_resolve_round_members_with_timeouts_preserves_timed_out() {
-        // The TimedOut distinction survives until the wrap-up stage: only deadline-aborted members
-        // are paired with their snapshots; panicked and cancelled members collapse to NoResponse.
+        // The TimedOut distinction survives until the wrap-up: only deadline-aborted members are
+        // paired with their snapshots.
         let snapshots: Vec<WrapUpEntry> = (0..4)
             .map(|i| WrapUpEntry {
                 agent_id: format!("a{i}"),
@@ -4199,8 +3814,8 @@ mod tests {
         assert_eq!(timed_out.len(), 1, "only the TimedOut member is recovered");
         assert_eq!(timed_out[0].agent_id, "a1", "snapshot is index-parallel");
 
-        // An empty set renders nothing, and recovered findings get their own
-        // section marked unverified — never merged into the evidence list.
+        // An empty set renders nothing, and recovered findings get their own section marked
+        // unverified — never merged into the evidence list.
         assert_eq!(
             render_recovered_findings(&[], RenderTarget::Delivered),
             "",
@@ -4234,7 +3849,6 @@ mod tests {
             "the contradiction is carried: {out}"
         );
         // The analysts' unanswered aspects are the run's open questions, not a second copy here.
-        // Without a plan the question itself is what stayed open.
         let state = ResearchState::default();
         let open = open_questions(&state, &recovered, "the original question");
         assert!(
@@ -4248,16 +3862,12 @@ mod tests {
         );
     }
 
-    /// The wrap-up continues on the timed-out analyst's own provider: it replays that conversation's
-    /// prefix, so a fresh choice would re-encode what already lives at the provider that wrote it.
-    /// Only a conversation with no stored pair (a first turn that never finalized) selects from the
-    /// top, like any new conversation.
+    /// The wrap-up continues on the timed-out analyst's own provider: it replays that
+    /// conversation's prefix.
     #[tokio::test]
     #[serial_test::serial(config_persist, provider, drain)] // the priority list, the fake provider and the drain flag are process-global
     async fn the_wrap_up_continues_on_the_analysts_own_provider() {
         crate::util::test::init_test_stores().await;
-        // A private model, so the priority list this test installs cannot leak into another test's
-        // selection for the default chat model.
         let model = "research/wrap-up-provider";
         let _order = crate::config::test_routing_order(model, "first, second");
         let agent_id = "research-wrap-up-analyst";
@@ -4265,13 +3875,11 @@ mod tests {
             r#"{"claims":[{"claim":"found","source":"u1","confidence":"high","contradictions":[]}],"unanswered":[]}"#,
         ));
 
-        // The body runs as its own task so the conversation is removed even when an assertion
-        // panics — the seeded session is the only process-global state this test creates.
         let body = {
             let fake = fake.clone();
             tokio::spawn(async move {
                 // The analyst's conversation: one successful tool result (the wrap-up's gate) and a
-                // provider it holds — the second entry, so a fresh pick from the top differs.
+                // provider it holds.
                 let mut session = crate::session::Session::default();
                 session.init(agent_id).await.expect("session init");
                 session.push_messages_unpersisted(&[
@@ -4333,7 +3941,6 @@ mod tests {
         let job_id = "research_dump_reload";
         let conn = &crate::session::store().conn;
         let now = crate::db::now();
-        // The durable research job row (research_jobs.id FKs jobs.id).
         crate::util::test::JobRowBuilder::new(conn, job_id, "research", "assistant", "ws")
             .task("question?")
             .user_name("caller-user")
@@ -4342,7 +3949,6 @@ mod tests {
             .insert()
             .await
             .unwrap();
-        // A valid checkpointed state blob (no command history in it).
         let json = serde_json::to_string(&ResearchState::default()).unwrap();
         conn.execute(
             "INSERT INTO research_jobs (id, state) VALUES (?1, ?2)",
@@ -4350,7 +3956,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Pre-crash command history in the run folder's dump.
         let run_root = crate::research_cleanup::ensure_run_root(job_id).await;
         crate::research_cleanup::write_command_dump(
             &run_root,
@@ -4368,8 +3973,7 @@ mod tests {
             loaded.seen_commands.contains("pre-crash cmd"),
             "seen-set rebuilt from the dump — post-resume dedup keeps the pre-crash capture"
         );
-        // Clean up the run folder AND the DB rows the test created (research_jobs
-        // FKs jobs(id) ON DELETE CASCADE — deleting the jobs row removes both).
+        // Clean up the run folder AND the DB rows (research_jobs FKs jobs(id) ON DELETE CASCADE).
         finish_research_run(job_id).await;
     }
 
@@ -4392,15 +3996,13 @@ mod tests {
     }
 
     /// The answer is never empty: a run whose allowance was spent before round 1 still names what
-    /// it could not settle — the plan's unsettled directions — and refers to the detail file.
+    /// it could not settle.
     #[tokio::test]
     #[serial_test::serial(provider, drain)] // the fake provider and the drain flag are process-global
     async fn exhausted_run_still_delivers_an_answer_naming_the_unsettled_directions() {
         crate::util::test::init_management_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/test_ws_research_exhausted");
         let job_id = "research_job_exhausted_1";
-        // Stage Round1 with the whole allowance already spent and an empty gap list: no analyst is
-        // dispatched and no orchestrator call is needed, so the run has to answer from the plan.
         let state = ResearchState {
             stage: ResearchStage::Round1,
             plan: Some(plan_of(&["low", "high"])),
@@ -4429,8 +4031,6 @@ mod tests {
             "an empty report is never a valid outcome: {}",
             output.answer
         );
-        // The reference is appended where the detail file is written, so the answer can never point
-        // at a file that does not exist.
         let state = ResearchState::load(job_id).await;
         let answer =
             write_terminalization_artifacts(job_id, &output.answer, &output.detail, &state).await;
@@ -4459,13 +4059,9 @@ mod tests {
         finish_research_run(job_id).await;
     }
 
-    /// The answer stays inside its size ceiling — text, open-questions section and detail
-    /// reference together — even when the evidence is huge, every line it shows is capped, and the
-    /// detail file still holds everything the answer left out.
     #[test]
     fn product_built_answer_respects_the_size_ceiling() {
         let mut state = ResearchState {
-            // 200 directions, none examined: every one is an open question, each over the line cap.
             plan: Some(MergedPlan {
                 sub_questions: (0..200)
                     .map(|i| MergedSubQuestion {
@@ -4501,8 +4097,6 @@ mod tests {
             AnswerSource::ProductBuilt("no evidence was gathered".to_string()),
             "job",
         );
-        // The delivered answer is the text plus the section plus the reference the terminalization
-        // appends — the whole of it stays within the ceiling.
         let delivered_len = out.answer.len() + detail_reference_len("job");
         assert!(
             delivered_len <= ANSWER_MAX_BYTES,
@@ -4514,8 +4108,6 @@ mod tests {
             "what the answer leaves out is named: {}",
             out.answer
         );
-        // The first item is shown despite being far over the per-line cap: a single huge finding
-        // can never degrade a section to a bare count.
         assert!(
             out.answer.contains("0 xxxx")
                 && !out.answer.contains(&"x".repeat(ANSWER_LINE_MAX_BYTES)),
@@ -4533,9 +4125,6 @@ mod tests {
         );
     }
 
-    /// The primary round-0 path end to end: two decomposers, a merge that is accepted on its first
-    /// attempt (no fallback), round 1 working the merged plan, an empty gap list, a synthesis — the
-    /// run carries the merge's plan and reaches its answer.
     #[tokio::test]
     #[serial_test::serial(provider, drain)] // serializes the process-global fake provider (providers::PROVIDER) + shutdown drain flag
     async fn an_accepted_merge_is_worked_through_to_an_answer() {
@@ -4544,24 +4133,18 @@ mod tests {
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let ws = crate::workspace::test_ws("/tmp/test_ws_research_merge_ok");
         let job_id = "research_job_merge_ok_1";
-        // Each decomposer proposes the same direction; the merge folds the two into one and is
-        // accepted, so the fallback marker must never appear.
         let decomposed = r#"{"sub_questions":[{"question":"alpha direction","evidence_needed":"a docs","risk":"low"}]}"#;
         let merged = r#"{"sub_questions":[{"from_id":0,"also_ids":[1]}],"dropped":[]}"#;
         let findings = r#"{"claims":[{"claim":"alpha holds","source":"https://a","confidence":"high","contradictions":[]}],"unanswered":[]}"#;
         let fake = std::sync::Arc::new(
             crate::util::test::FakeProvider::new()
-                // Two decomposers (turn + extraction each, any interleaving).
                 .ok(decomposed)
                 .ok(decomposed)
                 .ok(decomposed)
                 .ok(decomposed)
-                // The merge is accepted on its first attempt.
                 .ok(merged)
-                // Round 1: one low-risk direction, turn + extraction.
                 .ok(findings)
                 .ok(findings)
-                // Gap extraction: coverage complete.
                 .ok("{\"gaps\":[]}")
                 .ok("the synthesized answer"),
         );

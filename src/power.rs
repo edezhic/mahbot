@@ -1,42 +1,27 @@
-//! The platform's own exemption from the way it slows a process whose window is not visible.
+//! The platform's exemption from the way it slows a process whose window is not visible.
 //!
-//! The service dispatches every 100 ms for its whole life, and both platforms treat exactly
-//! that: macOS naps an application and coalesces its timers once its windows are not visible
-//! and it is not audible, and Windows drops the Quality of Service of an occluded or
-//! minimised window owner far enough to ignore the timer-resolution requests it makes. Both
-//! document a per-process exemption, and asking for it is all this module does — once per
-//! start, on the daemon's start-up path. Desktop Linux has no such treatment for a process of
-//! our kind, so nothing is asked and nothing is reported.
+//! The service dispatches every 100 ms for its whole life, and both platforms throttle exactly that
+//! once the windows are hidden: macOS naps the application and coalesces its timers, Windows drops
+//! the QoS of an occluded owner. Both document a per-process exemption, which is all this module
+//! asks for. Desktop Linux has none.
 //!
-//! What is deliberately *not* asked for is any scheduling privilege: this process's priority
-//! is left alone, no real-time class is requested, and nothing machine-wide is changed (which
-//! rules out Windows' battery-only downgrade of a foreground application — a registry value
-//! applying to every application). Nor does [`exempt_from_slowdown`] keep the display on, keep
-//! the machine from entering low power at the normal time, or add a keep-awake assertion: the
-//! macOS option set is the arm of the activity family that leaves the sleep-disabling bit out
-//! (`OPTIONS`). A platform that suspends desktop applications once the display turns off
-//! (modern standby) takes the service with the machine: accepted.
+//! Deliberately not asked for: scheduling privilege, a real-time class, a machine-wide change, or
+//! keeping the display or the machine awake — the macOS option set leaves the sleep-disabling bit
+//! out.
 //!
-//! Accepted trade-off, without an escape hatch: the service keeps its full cadence while its
-//! window is hidden, minimised or behind others, which costs power and heat, and no setting,
-//! environment variable or flag turns it off. A child of the service owns no window of its
-//! own, so where the platform classifies it by its ancestor's window it is part of the same
-//! situation — only a third-party tool the service runs is out of scope.
-//!
-//! Nothing here is fatal: a platform that refuses, ignores or does not support the request
-//! leaves the launch exactly as it would have been. The start-up line (`main.rs`) reports what
-//! came back — accepted, refused, or not supported — and never as protection.
+//! Accepted trade-off without an escape hatch: full cadence while the window is hidden costs power
+//! and heat. Nothing here is fatal; the start-up line (`main.rs`) reports accepted, refused or
+//! unsupported.
 
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSActivityOptions, NSProcessInfo, ns_string};
 
-/// What the platform answered when the exemption was asked for.
+/// What the platform answered.
 #[derive(Clone, Copy, Debug)]
 pub enum Reply {
     Accepted,
     Refused,
-    /// This platform, or this build of it, does not have what was asked for — a different
-    /// fact from a refusal, and never reported as one.
+    /// This platform or build does not have what was asked for — never reported as a refusal.
     Unsupported,
 }
 
@@ -50,29 +35,23 @@ impl std::fmt::Display for Reply {
     }
 }
 
-/// The one request a start-up makes and what came back, for the start-up status line.
+/// The one request a start-up makes, and what came back.
 #[derive(Clone, Copy, Debug)]
 pub struct Report {
     pub request: &'static str,
     pub reply: Reply,
 }
 
-/// The activity macOS is asked for, and the whole of the sleep boundary on this platform:
-/// `UserInitiatedAllowingIdleSystemSleep` is the activity App Nap's guide names for work that
-/// must not be deferred, and the arm whose mask leaves the sleep-disabling bit out;
-/// `LatencyCritical` is the platform's only *process-wide* lever against timer coalescing (the
-/// per-timer levers cover one timer each). Together they are `NSActivityUserInteractive` with
-/// the idle-sleep bit removed, pinned by the assertion below. Holding this set for the
-/// service's life rather than for the burst the platform documents is deliberate: the platform
-/// offers nothing narrower, and a request that left the precision half in force would not turn
-/// the treatment off completely.
+/// The activity macOS is asked for: `UserInitiatedAllowingIdleSystemSleep` is the arm App Nap's
+/// guide names for work that must not be deferred and whose mask leaves the sleep-disabling bit
+/// out; `LatencyCritical` is the only process-wide lever against timer coalescing. Holding it for
+/// the service's life is deliberate: nothing narrower turns the treatment off completely.
 #[cfg(target_os = "macos")]
 const OPTIONS: NSActivityOptions = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
     .union(NSActivityOptions::LatencyCritical);
 
-// The one slip that would pass every other check while quietly keeping the machine awake for
-// good is an option family that also disables idle sleep, so the mask is pinned at compile
-// time, where the mask is.
+// The one slip that would pass every check while keeping the machine awake for good is an option
+// family that also disables idle sleep, so the mask is pinned at compile time.
 #[cfg(target_os = "macos")]
 const _: () = {
     assert!(
@@ -90,14 +69,11 @@ const _: () = {
 };
 
 /// Ask macOS not to nap this application and not to coalesce its timers. Holding the returned
-/// object *is* the exemption: the platform ends the activity the moment it is deallocated, so the
-/// token is deliberately leaked for the life of the process. A dropped token would silently put the
-/// service back under App Nap. The termination bits riding inside every `UserInitiated`-family mask
-/// are inert here: sudden and automatic termination are Info.plist opt-ins and the service is a
-/// bare binary with no bundle. The token is never null by contract, so a refusal cannot be observed
-/// here; whether the activity really keeps App Nap off is not readable from inside the process
-/// either, so the start-up line reports the request and the effect is read from the platform's own
-/// records.
+/// object *is* the exemption: the platform ends it on deallocation, so the token is leaked for the
+/// life of the process. A refusal cannot be observed here; the effect is read from the platform's
+/// records. The termination bits riding inside every `UserInitiated`-family mask are inert here:
+/// sudden and automatic termination are Info.plist opt-ins and this is a bare binary with no
+/// bundle.
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn exempt_from_slowdown() -> Option<Report> {
@@ -113,19 +89,14 @@ pub fn exempt_from_slowdown() -> Option<Report> {
     })
 }
 
-/// Ask Windows for High Quality of Service, with both of its throttling mechanisms off.
+/// Ask Windows for High Quality of Service, with both throttling mechanisms off.
 ///
-/// The whole mechanism set goes into a single call: `ControlMask` declares the mechanisms this
-/// process controls and `StateMask` which are on, so a second call would leave the process
-/// controlling only what it names. The platform's own examples ask for its two mechanisms
-/// separately; this deliberately does not.
-///
-/// A Windows 10 build — which the x86_64 product still supports — does not know the
-/// timer-resolution flag and rejects the whole request over it, so the execution-speed mechanism
-/// is asked for alone and that narrower request is reported; nothing of the treatment is left in
-/// force, since the mechanism that flag turns off is a Windows 11 behaviour such a build does not
-/// have. What the call left behind is readable back where the build supports it
-/// (`GetProcessInformation` with the same class).
+/// Both mechanisms go into one call: `ControlMask` declares what the process controls and
+/// `StateMask` what is on, so a second call would leave it controlling only what it names. A
+/// Windows 10 build rejects the whole request over the timer-resolution flag it does not know, so
+/// the execution-speed mechanism is asked for alone and that narrower request reported; nothing of
+/// the treatment is left in force, since that flag turns off a Windows 11 behaviour such a build
+/// does not have.
 #[cfg(windows)]
 #[must_use]
 pub fn exempt_from_slowdown() -> Option<Report> {
@@ -149,14 +120,12 @@ pub fn exempt_from_slowdown() -> Option<Report> {
             ControlMask: control,
             StateMask: 0,
         };
-        // The call is handed the structure's own size, as that class documents. `allow`, not
-        // `expect`: this cast cannot truncate on a 32-bit target, and an unfired expectation is
-        // itself a warning.
+        // The call is handed the structure's own size; `allow`, not `expect`, since the cast cannot
+        // truncate on a 32-bit target.
         #[allow(clippy::cast_possible_truncation)]
         let size = size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
-        // SAFETY: `state` is a `PROCESS_POWER_THROTTLING_STATE` that outlives the call
-        // and is handed over with its own size, and `GetCurrentProcess` is the
-        // documented pseudo-handle for this process.
+        // SAFETY: `state` outlives the call and is handed over with its own size;
+        // `GetCurrentProcess` is this process's pseudo-handle.
         let ok = unsafe {
             SetProcessInformation(
                 GetCurrentProcess(),
@@ -168,8 +137,7 @@ pub fn exempt_from_slowdown() -> Option<Report> {
         if ok != 0 {
             Ok(())
         } else {
-            // SAFETY: `GetLastError` takes no arguments and observes the calling
-            // thread's last error, which is the failed call's.
+            // SAFETY: `GetLastError` observes the calling thread's last error, the failed call's.
             Err(unsafe { GetLastError() })
         }
     }
@@ -198,8 +166,7 @@ pub fn exempt_from_slowdown() -> Option<Report> {
 
     Some(Report {
         request,
-        // Even the mechanism every supported build has was refused: the class or the function
-        // is not there on this build — not the same fact as a refusal by a platform that has them.
+        // Even the mechanism every build has was refused: the class or function is absent here.
         reply: if error == ERROR_INVALID_PARAMETER {
             Reply::Unsupported
         } else {

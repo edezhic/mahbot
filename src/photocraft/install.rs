@@ -1,17 +1,12 @@
 //! Obtaining and updating the product's managed copy of the vendor's `photocraft-cli`.
 //!
 //! The archive is this platform's own and its digest comes from the release's `SHA256SUMS.txt` —
-//! the ffmpeg installer's trust model, in which a checksum file rewritten with its archive is not
-//! detected.
+//! the ffmpeg installer's trust model, which misses a checksum file rewritten with its archive.
 //!
 //! The order makes a failure harmless: the checksum line is read before anything is downloaded, the
 //! archive is verified as it streams into a staging directory inside the install root, and only a
 //! copy that runs and reports the release version is swapped into place, exclusively against the
-//! runs reading it. One install runs at a time, and no caller's run is ever held behind it.
-//!
-//! The install root is `<configuration directory>/photocraft`. A failure is recorded at WARN with a
-//! reason naming the failed step and carrying no path and no URL, because it is recorded verbatim.
-//! What runs the copy belongs to [`super`].
+//! runs reading it. The root is `<configuration directory>/photocraft`.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -22,20 +17,17 @@ use semver::Version;
 
 use crate::util::managed_bin::{self, Release, WhenMissing};
 
-/// The vendor's repository, published under the brand ArtCraft.
+/// The vendor's repository (brand: ArtCraft).
 const REPO: &str = "storytold/photocraft";
 
-/// Where the release's assets live, and the checksum file the vendor publishes beside them.
+/// The release's asset host, and the checksum file beside it.
 const DOWNLOADS: &str = "https://github.com/storytold/photocraft/releases/download";
 const CHECKSUMS: &str = "SHA256SUMS.txt";
 
-/// How long a staged binary may take to print its banner: a local file needing longer is a copy
-/// that cannot run.
+/// A local file needing longer than this to print its banner cannot run.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The one file the product takes out of the vendor's archive. Windows decides executability by
-/// extension ([`crate::util::is_executable`]), so the suffix is part of the name there and
-/// nowhere else.
+/// The one file taken out of the archive; Windows needs the suffix to see it as executable.
 const fn program_file() -> &'static str {
     if cfg!(windows) {
         "photocraft-cli.exe"
@@ -44,17 +36,15 @@ const fn program_file() -> &'static str {
     }
 }
 
-/// Holds the one install in flight, so the start-time install and a first use never overlap — and
-/// two first uses never download twice.
+/// The one install in flight: a start-time install and a first use never overlap.
 static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Held shared by every run and exclusively while an install replaces the copy, so a refresh never
-/// swaps the file out from under a run still reading it.
+/// Shared by every run, exclusive while an install replaces the copy.
 static IN_USE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-/// One subdirectory of the product's configuration directory — never the daemon's swept temp
-/// root, never a package-manager directory. A test run's root is the test root, so `cargo test`
-/// never installs into a live product.
+/// One subdirectory of the product's configuration directory — never the daemon's swept temp root,
+/// never a package-manager directory. A test run's root is the test root, so `cargo test` never
+/// installs into a live product.
 #[cfg_attr(
     test,
     expect(clippy::unnecessary_wraps, reason = "the test root always resolves")
@@ -74,14 +64,7 @@ fn installed() -> bool {
     root().is_ok_and(|root| crate::util::is_executable(&root.join(program_file())))
 }
 
-/// Hold the managed copy for one run and answer the install root and the program's path. The read
-/// guard is taken before the path is read and held for as long as the run lasts, so a refresh
-/// cannot replace the copy under it.
-///
-/// A copy in place is used as it stands, with no proof and no network round-trip: it was proved
-/// before it was placed and the start-time task re-proves it, so a copy damaged since keeps
-/// serving until the next start. A failed install is not remembered — the machine may have had no
-/// network yet — so the next use tries again.
+/// Hold the managed copy for one run: the read guard stops a refresh replacing it underneath.
 pub(super) async fn hold_for_run()
 -> Result<(tokio::sync::RwLockReadGuard<'static, ()>, PathBuf, PathBuf), String> {
     ensure_installed().await.map_err(recorded)?;
@@ -91,8 +74,7 @@ pub(super) async fn hold_for_run()
     Ok((held, root, program))
 }
 
-/// Install the vendor's newest release when no copy is in place. A copy that is there is left as it
-/// stands: the start-time task is what refreshes it.
+/// Install the newest release when no copy is in place; an existing one stands.
 async fn ensure_installed() -> Result<(), String> {
     if installed() {
         return Ok(());
@@ -112,10 +94,9 @@ async fn ensure_installed() -> Result<(), String> {
     Ok(())
 }
 
-/// Bring an installed copy to the newest release at start-up. A machine that never used the tool is
-/// left alone — it is installed on first use instead — and the check happens only after the shared
-/// refresh delay. A failure is recorded and retried on the next start, never removing a working
-/// copy.
+/// Bring an installed copy to the newest release at start-up. A machine that never used the tool
+/// is left alone — it is installed on first use instead — and the check happens only after the
+/// shared refresh delay. A failure is retried on the next start, never removing a working copy.
 pub async fn install_on_start() {
     managed_bin::install_on_start(
         "photocraft",
@@ -131,13 +112,12 @@ pub async fn install_on_start() {
     .await;
 }
 
-/// The installed copy's version, read from its own banner. `None` when there is no copy or it
-/// does not run — the answer the start-time policy takes as "needs a (re)install".
+/// The installed copy's version from its banner; `None` when there is none or it does not run.
 async fn installed_version() -> Option<Version> {
     installed_version_at(&root().ok()?).await
 }
 
-/// [`installed_version`] for a root that is already resolved.
+/// [`installed_version`] for an already resolved root.
 async fn installed_version_at(root: &Path) -> Option<Version> {
     let program = root.join(program_file());
     if !crate::util::is_executable(&program) {
@@ -146,7 +126,7 @@ async fn installed_version_at(root: &Path) -> Option<Version> {
     reports(root, &program).await
 }
 
-/// The version `program` reports when run from `cwd`, `None` when it does not run.
+/// The version `program` reports from `cwd`; `None` when it does not run.
 async fn reports(cwd: &Path, program: &Path) -> Option<Version> {
     let outcome = crate::tools::shell::run_internal_program_outcome(
         cwd,
@@ -162,7 +142,7 @@ async fn reports(cwd: &Path, program: &Path) -> Option<Version> {
     banner_version(&outcome.output)
 }
 
-/// The version a banner reports: `photocraft-cli 0.20.1 (b8c3f3aa8, 2026-10-28)` is 0.20.1.
+/// The version a banner reports: `photocraft-cli 0.20.1 (…)` is 0.20.1.
 fn banner_version(text: &str) -> Option<Version> {
     text.lines()
         .next()?
@@ -170,10 +150,9 @@ fn banner_version(text: &str) -> Option<Version> {
         .find_map(managed_bin::parse_version_token)
 }
 
-/// This platform's archive, named the way the vendor names it: macOS ships one universal build
-/// for both architectures, and Windows spells its architectures `x64`/`arm64`. `None` for a pair the
+/// This platform's archive, named the way the vendor names it: macOS ships one universal build for
+/// both architectures, and Windows spells its architectures `x64`/`arm64`. `None` for a pair the
 /// product does not build for or the vendor publishes nothing for — never another pair's archive.
-/// (The vendor also ships FreeBSD and Linux riscv64 builds, which the product itself does not target.)
 fn asset_name(version: &str, os: &str, arch: &str) -> Option<String> {
     let name = match (os, arch) {
         ("macos", "x86_64" | "aarch64") => format!("photocraft-cli-{version}-macos-universal.zip"),
@@ -186,22 +165,19 @@ fn asset_name(version: &str, os: &str, arch: &str) -> Option<String> {
     Some(name)
 }
 
-/// Download, verify, prove and place the one file, answering the program's path. The copy that is
-/// there is left untouched until the new one has proved itself.
+/// Download, verify, prove and place the one file; the old copy stands until it proves itself.
 async fn install(release: &Release) -> Result<PathBuf, String> {
     let _installing = INSTALLING.lock().await;
     install_locked(release).await
 }
 
-/// [`install`] under the lock its caller already holds: one install runs at a time whoever asks, so
-/// a third entry point cannot download into the same install root beside these two.
+/// [`install`] under the lock its caller already holds.
 async fn install_locked(release: &Release) -> Result<PathBuf, String> {
     use crate::util::http::{DownloadSizeCheck, download_verified};
 
     let root = root()?;
     let program = root.join(program_file());
-    // A caller that waited for the lock may be looking at the copy the holder just placed — before
-    // anything is prepared for a download.
+    // A caller that waited for the lock may see the copy the holder just placed.
     if installed_version_at(&root).await.as_ref() == Some(&release.version) {
         return Ok(program);
     }
@@ -213,13 +189,11 @@ async fn install_locked(release: &Release) -> Result<PathBuf, String> {
         "the release's checksum file",
     )
     .await?;
-    // This platform's line is read before anything is downloaded, so a release without one
-    // refuses with no traffic at all.
+    // Read before anything is downloaded, so a release without a line refuses with no traffic.
     let digest = managed_bin::sha256_for(&sums, &asset)
         .ok_or_else(|| "the release carries no checksum for this platform's archive".to_string())?;
 
-    // On the same filesystem as its destination, so the final placement is a rename — and the
-    // archive it also holds is removed with it on every path out, a failed extraction included.
+    // On the same filesystem as its destination, so the placement is a rename.
     let staging = tempfile::Builder::new()
         .prefix(".staging-")
         .tempdir_in(&root)
@@ -243,7 +217,7 @@ async fn install_locked(release: &Release) -> Result<PathBuf, String> {
     })?;
     let staged = extract(&archive, staging.path())?;
 
-    // The proof no checksum can give: the file is the release's build and it runs here.
+    // The proof no checksum gives: it runs here and reports the release's version.
     if reports(&root, &staged).await.as_ref() != Some(&release.version) {
         return Err(format!(
             "the downloaded photocraft-cli could not run, or does not report version {}",
@@ -255,9 +229,7 @@ async fn install_locked(release: &Release) -> Result<PathBuf, String> {
     Ok(program)
 }
 
-/// What an install needs before it can fetch anything: the install root — created first, because a
-/// fresh storage root holds the configuration directory alone and both the archive and the staging
-/// directory live under this one — and this platform's archive name.
+/// The install root, created first, and this platform's archive name.
 fn prepare(root: &Path, version: &Version) -> Result<String, String> {
     fs::create_dir_all(root).map_err(|e| {
         format!(
@@ -270,12 +242,8 @@ fn prepare(root: &Path, version: &Version) -> Result<String, String> {
         .ok_or_else(|| format!("the vendor publishes no photocraft build for {os}-{arch}"))
 }
 
-/// The one file out of whichever container this platform's release uses: the macOS and Windows zips
-/// carry the program under its bare name, while the Linux tar wraps an FHS tree in a top-level
-/// directory and keeps the CLI at `bin/photocraft-cli` — beside a completion script carrying the
-/// program's own file name under `share/bash-completion/completions/` — so the tar is matched by the
-/// member's path, never by its name alone. The rest of the tree is ignored, which is what the
-/// vendor's own integration kit does.
+/// The one file out of this platform's container: the zips carry the program under its bare name,
+/// the Linux tar at `bin/photocraft-cli` beside a same-named script, so match by path, not name.
 fn extract(archive: &Path, dir: &Path) -> Result<PathBuf, String> {
     if archive.extension().and_then(OsStr::to_str) == Some("zip") {
         managed_bin::extract_single_file_zip(archive, dir, program_file())
@@ -285,9 +253,7 @@ fn extract(archive: &Path, dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Record a failed install at WARN — the level that survives the INFO retention and shows in the
-/// issues view — and pass the reason on. The reason names the failed step and carries no path
-/// and no URL, because it is recorded verbatim.
+/// Record a failed install at WARN, which survives the INFO retention, and pass the reason on.
 fn recorded(reason: String) -> String {
     tracing::warn!(
         "photocraft could not be installed (retried on the next use): {}",
@@ -302,8 +268,7 @@ mod tests {
 
     #[test]
     fn an_install_creates_its_root_before_it_fetches_anything() {
-        // A fresh storage root holds the configuration directory alone: without this the first
-        // install fails on its staging directory, and the start-time task cannot repair it.
+        // Without this the first install fails on its staging directory.
         let parent = tempfile::tempdir().expect("a temporary parent");
         let root = parent.path().join("photocraft");
         assert!(!root.exists());
@@ -314,10 +279,8 @@ mod tests {
 
     #[test]
     fn the_tar_extraction_takes_the_program_and_not_the_completion_script_named_like_it() {
-        // The vendor's Linux tree is an FHS layout wrapped in one top-level directory: the CLI at
-        // `bin/photocraft-cli`, and a bash-completion script with the program's own file name under
-        // `share/bash-completion/completions/`. Matching by name alone would install the script;
-        // matching the bare `bin/<name>` would find nothing in the wrapped tree.
+        // Matching by name alone would install the completion script; the bare `bin/<name>` would
+        // find nothing in the wrapped tree.
         let dir = tempfile::tempdir().expect("a temporary directory");
         let top = "photocraft-0.20.1-linux-x86_64";
         let decoy = format!("{top}/share/bash-completion/completions/{}", program_file());

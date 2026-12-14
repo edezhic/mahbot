@@ -1,6 +1,5 @@
-//! Dialog UI builders for the editor — overlay, confirmation, quick-open,
-//! close-save-discard, delete-confirm and new-item-input dialogs. Free functions extracted
-//! from `EditorState`: they take all state via parameters and none access `&self`.
+//! Dialog builders for the editor: overlay, confirm, quick-open, close-save-discard, delete and
+//! new-item input. Free functions that never touch `&self`.
 
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Color, Element, Length, widget::Id};
@@ -17,7 +16,7 @@ use super::{
     QuickOpenState,
 };
 
-/// Standard overlay shell: dialog chrome inside a backdrop that closes on Escape.
+/// Dialog chrome over a backdrop that closes on Escape.
 fn overlay_shell<'a>(
     content: impl Into<Element<'a, EditorMessage>>,
     width: f32,
@@ -29,7 +28,7 @@ fn overlay_shell<'a>(
     )
 }
 
-/// Style for a search/quick-open result row: transparent by default, highlighted when selected.
+/// Transparent row, highlighted when selected.
 fn result_entry_style(bg: Color) -> impl Fn(&iced::Theme) -> container::Style {
     move |_t: &iced::Theme| container::Style {
         background: Some(iced::Background::Color(bg)),
@@ -74,7 +73,6 @@ pub(super) fn build_quick_open_overlay(qo: &QuickOpenState) -> Element<'_, Edito
 
     let search_elem: Element<'_, EditorMessage> = search_input;
 
-    // Build results list with owned data to satisfy 'static lifetime.
     let results_owned: Vec<String> = qo.results.clone();
     let selected_index = qo.selected_index;
 
@@ -136,7 +134,7 @@ pub(super) fn build_quick_open_overlay(qo: &QuickOpenState) -> Element<'_, Edito
     overlay_shell(content, 400.0)
 }
 
-/// Create a styled dialog button with consistent size (13) and center-aligned text.
+/// 13pt centred-label dialog button.
 fn dialog_button(
     label: &str,
     color: Color,
@@ -154,7 +152,7 @@ fn dialog_button(
     .into()
 }
 
-/// Warning-icon + bold title row used by destructive confirm dialogs.
+/// Warning icon and bold title for destructive confirms.
 fn warning_title(title: &str) -> Element<'_, EditorMessage> {
     row![
         lucide::triangle_alert::<iced::Theme, iced::Renderer>()
@@ -334,7 +332,6 @@ pub(super) fn build_global_search_overlay(gs: &GlobalSearchState) -> Element<'_,
         }
     };
 
-    // Build results list with owned data to satisfy 'static lifetime.
     let results_owned: Vec<OwnedGrepMatch> = gs.results.clone();
     let selected_index = gs.selected_index;
 
@@ -349,7 +346,6 @@ pub(super) fn build_global_search_overlay(gs: &GlobalSearchState) -> Element<'_,
                 iced::Color::TRANSPARENT
             };
 
-            // Clone owned data into the closure to satisfy 'static.
             let path_text = format!("{}:{}", m.rel_path, m.line_number);
             let line_content = m.line_content.clone();
             let offsets = m.match_byte_offsets.clone();

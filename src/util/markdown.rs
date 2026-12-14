@@ -1,14 +1,11 @@
-//! Markdown classification behind the desktop's chat render: the parser options iced's markdown
-//! view runs with, and the one pass that finds the regions it draws as source code — where a media
-//! marker is text the user reads, not an attachment — and the markdown pictures it draws in place of
-//! their syntax.
+//! Markdown classification behind the desktop's chat render: iced's parser options, and the one
+//! pass finding the code regions (where a media marker is text, not an attachment) and the pictures
+//! drawn in place of syntax.
 
 use std::ops::Range;
 
-/// Markdown options iced's `markdown::parse` runs with (iced_widget `src/markdown.rs`,
-/// `parse_with`). Every classification the product makes — html escaping, soft breaks, code
-/// regions — uses this exact set so it agrees with the real parse; keep in sync if iced's defaults
-/// change.
+/// iced's `markdown::parse` options: every classification must use this exact set to agree with the
+/// real parse; keep in sync if iced changes.
 pub(crate) fn iced_markdown_options() -> pulldown_cmark::Options {
     pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
         | pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
@@ -17,18 +14,14 @@ pub(crate) fn iced_markdown_options() -> pulldown_cmark::Options {
         | pulldown_cmark::Options::ENABLE_TASKLISTS
 }
 
-/// What one [`scan`] pass finds for the desktop's render: the code regions, and the markdown
-/// pictures it draws as attachments instead of their syntax.
 pub(crate) struct MarkdownScan {
-    /// Byte ranges drawn as source code: fenced and indented blocks, and inline spans.
+    /// Byte ranges drawn as source code.
     pub code: Vec<Range<usize>>,
-    /// Byte ranges of markdown pictures (`![alt](url)`), each with the destination as written.
+    /// Markdown pictures (`![alt](url)`) and their destinations.
     pub pictures: Vec<(Range<usize>, String)>,
 }
 
-/// One `into_offset_iter` pass over `text` with iced's parser options — the parser the markdown
-/// view runs. It is the one classification of the code regions and pictures the desktop's render
-/// consumes, and the only parse that render makes.
+/// The one `into_offset_iter` pass over `text` with iced's options.
 #[must_use]
 pub(crate) fn scan(text: &str) -> MarkdownScan {
     let mut code = Vec::new();

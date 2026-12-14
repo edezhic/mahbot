@@ -12,14 +12,12 @@ keywords = ["ai", "agent"]
 categories = ["development-tools"]
 rust-version = "1.99.1"
 resolver = "2"
-# `scripts/` is a dev-only asset, `rust-toolchain.toml` names this repository's own compiler,
-# `vendor/` is the audio shim a repository build patches in, and `mcp-client.json` is the public
-# client metadata document the landing serves: none belongs to the package the registry builds,
-# where the published `alsa-sys` is used and the shim is not part of the graph.
+# Dev-only, kept out of the published crate: `scripts/`, `rust-toolchain.toml`, the `vendor/`
+# ALSA shim (the registry gets published `alsa-sys`) and `mcp-client.json`.
 exclude = [".DS_Store", "scripts", "rust-toolchain.toml", "vendor", "mcp-client.json"]
 
 [features]
-# Audio dev marker: logs every wake-word score the engine's decision produced.
+# Audio dev marker: logs every wake-word score.
 voice-debug = []
 
 [[bin]]
@@ -31,7 +29,6 @@ name = "mahbot"
 path = "src/lib.rs"
 
 [dependencies]
-# Async
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
@@ -39,77 +36,49 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1.50", default-features = false, features = ["fs", "io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false }
 
-# Native GUI dashboard. The toolkit's defaults are off, so its two display backends
-# are named here: nothing else in the graph turns them on, and without them the
-# windowing library has no platform on Linux and refuses to compile. They matter only
-# there — every other default (tiny-skia, crisp, web-colors, thread-pool,
-# linux-theme-detection) stays off, since it was never this product's choice.
+# GUI toolkit with defaults off; x11 and wayland are named because nothing else enables a Linux
+# display backend, without which it will not compile there.
 iced = { version = "0.14", default-features = false, features = ["tokio", "wgpu", "markdown", "advanced", "image-without-codecs", "x11", "wayland"] }
 iced_fonts = { version = "0.3", default-features = false, features = ["lucide", "advanced_text"] }
-# The composer's attach button opens the platform's own file chooser: the macOS
-# open panel, the Windows common dialog, and on Linux the desktop's own chooser
-# over the XDG portal — falling back to a `zenity` process when no portal is
-# running, so no GTK. The portal feature builds without system packages. No
-# default features: the portal is named alone, since the dialog opens without a
-# parent window and the `wayland` default that finds one is unused here.
+# The platform file chooser: XDG portal on Linux (no system packages, no GTK, `zenity` fallback),
+# native panels elsewhere. Defaults off: the dialog has no parent window, so `wayland` is unused.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
-# The same markdown parser iced_widget uses (resolved to the lock's 0.12.2 —
-# no new crates). The Sessions transcript pre-scans it to find HTML regions
-# (angle-bracket tag blocks) and escape only those, so they render as literal
-# text instead of being dropped at parse time; `util::markdown` classifies the
-# regions that view draws as code, where a media marker is source text.
+# The parser iced_widget already uses (0.12.2 in the lock, no new crate). The Sessions transcript
+# pre-scans it to escape HTML tag blocks; `util::markdown` classifies the code regions.
 pulldown-cmark = "0.12"
 iced_anim = "0.3"
 
-# The speech engines — recognition and spoken replies — and their models: the
-# inference crate from crates.io, exact-pinned. One release carries the model set,
-# the transcription behaviour and the family crates under it, and the product's own
-# speech docs and memory ceiling are written against that release, so a range would
-# let a routine update change how a recording is read. The family rides the same
-# release, held by Cargo.lock.
+# Speech engines and models, exact-pinned: one release carries the model set, the transcription
+# behaviour and the family crates, and the docs and memory ceiling are written against it.
 mahbot-inference = "=0.3.0"
-# Microphone capture (`crate::audio::voice`): the platform's own host API —
-# CoreAudio, WASAPI, ALSA. The ALSA backend's bindings come from the vendored
-# `alsa-sys` shim (`[patch.crates-io]` below), which commits them, so building on
-# Linux needs no ALSA headers.
+# Microphone capture via the platform host API. The ALSA bindings come from the vendored
+# `alsa-sys` shim below, so a Linux build needs no ALSA headers.
 cpal = "0.18"
-# The wake word's voice-activity detector (the recogniser's own lives in the inference
-# crate).
+# Wake-word voice-activity detector (the recogniser's own is in the inference crate).
 earshot = "1.2"
-# Spoken-phrase playback and the wake-word recording cues: both play through one
-# shared output device on the same host API, and a WAV cue is decoded by `hound`.
-# 0.23 is the release that moved onto the cpal generation `cpal` above captures
-# on, so the microphone and the output share one host-API generation instead of
-# opening two side by side.
+# Spoken phrases and recording cues through one shared output device. 0.23 is the release on the
+# same cpal generation as the microphone, so both share one host-API generation.
 rodio = { version = "0.23", default-features = false, features = ["playback", "hound"] }
-# The recogniser's input decoders: OGG/Opus (a Telegram voice note arrives as one),
-# and MP3 (an audio attachment). WAV is read by the product itself; every other
-# sound the media path reads is converted by the product's own ffmpeg first
-# (`speech::decode`).
+# Recogniser input decoders: OGG/Opus (Telegram voice notes) and MP3; WAV is read by the product,
+# everything else goes through its ffmpeg first.
 ogg = "0.9"
 opus-decoder = "0.1"
-# 0.6 vendors the minimp3 header that detects MSVC ARM64; 0.5's header predates
-# that fix and fails to compile the C decoder for `aarch64-pc-windows-msvc`.
+# 0.6's minimp3 header detects MSVC ARM64; 0.5 fails to compile aarch64-pc-windows-msvc.
 minimp3 = "0.6"
 
 # HTTP / WebSocket client
-# 0.13: `rustls-tls` feature is gone; the aws-lc-rs TLS provider is installed
-# explicitly at startup via the direct `rustls` dep (rustls-no-provider path).
-# The `query` feature is required by the Telegram integration's HTTP query call,
-# and `form` by the MCP client's OAuth token and registration requests.
+# 0.13 dropped `rustls-tls`: the provider is installed at startup (rustls-no-provider). `query` is
+# the Telegram HTTP query call, `form` the MCP OAuth token and registration requests.
 reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "stream", "multipart", "query", "form", "rustls-no-provider"] }
-# The single TLS crypto provider. Installed once at startup (see
-# `util::http::install_crypto_provider`) rather than lazily from a client
-# factory. Root certificates come from the OS trust store (macOS Keychain) via
-# rustls-platform-verifier; bundled roots are deliberately not used.
+# The single TLS provider, installed once at startup (`util::http::install_crypto_provider`). Roots
+# come from the OS trust store via rustls-platform-verifier; bundled roots are deliberately unused.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
-# `aws-lc-rs` is also the machine-speed SHA-256 for the speech-model digest; its
-# `prebuilt-nasm` feature supplies NASM on windows-gnu instead of requiring it.
+# Also the machine-speed SHA-256 for the speech-model digest; `prebuilt-nasm` supplies NASM on
+# windows-gnu.
 aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 
-# The official MCP client SDK, exact-pinned. Client-only: no server
-# implementation, no macros/schemars/uuid, and the TLS provider comes from the
-# product's own rustls install (`reqwest-tls-no-provider`).
+# MCP client SDK, exact-pinned, client-only (no server, macros, schemars, uuid); TLS from the
+# product's rustls.
 rmcp = { version = "=3.12.1", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
 
 # Embed files into the binary
@@ -117,20 +86,18 @@ rust-embed = "8"
 
 # Serialization
 serde = { version = "1.0", default-features = false, features = ["derive"] }
-# `preserve_order` is on, brought in by `document-engine`'s own `serde_json`: an object keeps the
-# order its keys were inserted in, so anything that needs one text form for equal values sorts the
-# keys itself (`extract::render` does, which is what the chain identity is hashed from).
+# `preserve_order` comes in through `document-engine`: an object keeps insertion order, so anything
+# needing one text form for equal values sorts keys itself (`extract::render`).
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 
 # Config
 directories = "6.0"
 
-# System locale (surfaced into agent session context for locale-aware chat)
+# System locale for locale-aware chat.
 sys-locale = "0.3"
 
-# Logging — `tracing-log` and the `tracing-subscriber` feature are requested by
-# name so the `log`→`tracing` bridge cannot vanish with a dependency-graph change
-# (see `logs::install_log_bridge`).
+# `tracing-log` and the subscriber feature are named so the log→tracing bridge cannot vanish with
+# a graph change.
 tracing = { version = "0.1", default-features = false }
 tracing-log = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json", "tracing-log"] }
@@ -138,57 +105,42 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # Error handling
 anyhow = "1.0"
 
-# Self-replace for cross-platform binary swap during self-update
+# Cross-platform binary swap during self-update.
 self-replace = "1.5"
 
 # Utils
 base64 = "0.23"
-# Local IPC for the mahbot debug read-only query endpoint (UDS on Unix,
-# named pipe on Windows). Enables the removal of multiprocess_wal.
+# Local IPC for the read-only debug query endpoint (UDS, or a named pipe on Windows).
 interprocess = { version = "2", default-features = false, features = ["tokio"] }
 jsonrepair-rs = "0.2"
 rand = "0.10"
 semver = "1"
 tempfile = "3"
-# Unicode name comparison: `unicode-normalization` (canonical decomposition) and
-# `unicase` (full case folding) give the caseless matching the account-name rule
-# compares by (src/users.rs). The former also serves the spoken text's NFKD fold
-# (src/speech/synth.rs), and the latter is already a `mime_guess` dependency —
-# neither is a new crate.
-# 2.10 is the floor on purpose: 2.9.0 emits three-character folds rotated
-# (`ﬃ` folded to `iff`), the very collision the account-name rule catches.
+# Caseless account-name matching (`src/users.rs`), neither crate new. 2.10 is the floor: 2.9.0
+# rotates three-character folds (`ﬃ`→`iff`), the very collision the rule catches.
 unicode-normalization = "0.1"
 unicase = "2.10"
 
-# URL parsing + IP netmask matching for the shared URL validation (the SSRF
-# guard in src/util/http.rs).
-# `percent-encoding` is `url`'s own path-segment codec (already in the graph);
-# the renderer's page server decodes a request path with it directly.
+# URL parsing and IP netmask matching for the SSRF guard (`src/util/http.rs`); `percent-encoding`
+# is `url`'s own codec, used by the page server to decode a request path.
 url = "2"
 percent-encoding = "2.3"
 ipnet = "2"
 
-# chrome-use release archive download/extract (tar.gz sidecar-verified)
+# chrome-use release archive (tar.gz, sidecar-verified).
 flate2 = "1"
 tar = "0.4"
 
 # Memory / persistence
-# The wrapper crate is pinned exactly to the newest release of the engine
-# family. The engine layer (turso_core and its siblings) follows the wrapper's
-# own requirement, and the committed Cargo.lock — not this pin — is what holds
-# a build to the versions it was written against.
+# The wrapper is pinned exactly; the engine layer follows its requirement, and Cargo.lock — not
+# this pin — holds the versions built against.
 turso = { version = "=0.8.3", default-features = false, features = ["fts"] }
-# The connection layer the product creates its store connections with
-# (src/db/store.rs): the wrapper does not expose the per-statement limit the
-# product arms on them, so the layer is built on the SDK kit the wrapper itself
-# is built on. It is pinned to the wrapper's exact version on purpose — the layer
-# hands the wrapper's own IO backend and open flags into the kit's config, so two
-# engine versions could not be linked into one process against one store file in
-# the first place.
+# The store-connection layer (`src/db/store.rs`): the wrapper does not expose the per-statement
+# limit, so it is built on the kit the wrapper itself uses — pinned to the same version, since it
+# hands the wrapper's IO backend and open flags into the kit config.
 turso_sdk_kit = "=0.8.3"
 
-# Lock-free read-only snapshot holder for running-agent live transcripts
-# (ArcSwap<TranscriptSnapshot> published by Session, read by the GUI).
+# Lock-free snapshot holder for live transcripts (Session publishes, GUI reads).
 arc-swap = "1.9"
 
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
@@ -199,39 +151,27 @@ regex = "1.13"
 # Fast file/content search for the tools
 fff-search = "0.11"
 
-# Transparent grep interception engine (shell tool, read-only mode): the
-# ripgrep substrate (grep-regex/grep-searcher/grep-matcher) plus the ignore
-# crate for rg-default exclusion semantics on recursive walks. grep-searcher
-# pulls in encoding_rs/encoding_rs_io unconditionally — WHATWG-derived tables,
-# BSD-3-Clause-licensed, permissive (same family as ripgrep itself).
+# Transparent grep interception (shell tool, read-only): the ripgrep substrate plus `ignore`.
+# `grep-searcher` pulls encoding_rs — BSD-3-Clause, same family as ripgrep.
 grep-regex = "0.1"
 grep-searcher = "0.1"
 grep-matcher = "0.1"
 ignore = "0.4"
 
-# SHA256 for downloaded-artifact checksum verification, and the Windows debug
-# endpoint's location-derived pipe name (see src/db/ipc.rs)
+# SHA256 for artifact checksums, and the Windows debug endpoint's pipe name.
 sha2 = "0.11"
 paste = "1.0"
 
 # Enum derive helpers
 strum = { version = "0.28", features = ["derive"] }
 
-# Image decode/re-encode for reference-image compression (already compiled via
-# iced's image-without-codecs feature; promoted to a direct dependency for the
-# loader). Codec support is deliberately trimmed to PNG/JPEG/WebP only — gif
-# and bmp are NOT supported anywhere in the product's own routing, MIME mapping
-# or decode (the renderer decodes what a drawing embeds, through its own
-# renderer's codecs, and produces none of them).
+# Reference-image decode/re-encode. Codecs are deliberately PNG/JPEG/WebP only: gif and bmp are
+# unsupported anywhere in the product's routing, MIME mapping or decode.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
-# Tree-sitter for the dashboard's syntax highlighting
-# The core and the bash grammar are exact-pinned: the read-only shell guard
-# walks the bash CST, so grammar/ABI drift must fail loudly at build time. The
-# grammars reach the core only through `tree-sitter-language`, except
-# `tree-sitter-md`, whose `parser` feature compiles against one core generation
-# — exact-pinned with it, so a routine `cargo update` cannot pull a markdown
-# release that needs a different core.
+# Dashboard syntax highlighting. Core and bash are exact-pinned: the shell guard walks the bash
+# CST, so grammar drift must fail at build time. `tree-sitter-md`'s `parser` feature is exact-pinned
+# with it.
 tree-sitter = "=0.27.2"
 tree-sitter-rust = "0.24"
 tree-sitter-javascript = "0.25"
@@ -248,88 +188,44 @@ tree-sitter-c = "0.24"
 tree-sitter-sequel = "0.3"
 tree-sitter-md = { version = "=0.5.4", features = ["parser"] }
 
-# Managed bun runtime release archive extraction (zip, DEFLATE-compressed) and the
-# archive reader the `read` tool serves from it.
+# Managed bun runtime archive (zip, DEFLATE) and the archive reader the `read` tool uses.
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
-# Rasterizing an SVG drawing: a pure-Rust in-process engine for the tool's SVG
-# input — a page of a document is drawn by `document-engine`, and an HTML input
-# renders through the product's connected browser instead and touches neither — so
-# the single self-contained binary holds.
-#   text           — draw `<text>` instead of dropping it: the engine lays it out
-#                    with the faces the machine has (`system-fonts` finds them,
-#                    `memmap-fonts` maps rather than reads them) and the product's
-#                    own bundled font answers what they cannot (see the tool).
-#   raster-images  — decode the rasters a drawing refers to. It brings the `gif`,
-#                    `image-webp` and `zune-jpeg` decoders along, inside the
-#                    renderer only: the product's own decode path (`image`) still
-#                    accepts PNG/JPEG/WebP alone.
-# The engine's `svgz` feature is deliberately NOT enabled: the tool unwraps a
-# compressed input itself, bounded by the same limit as any other input, where
-# the engine's own path reads a whole stream into memory with no bound.
-# The engine carries its own rasterizer and font database, so the graph holds a
-# second copy of each next to the ones iced already links (`tiny-skia` 0.12 /
-# `tiny-skia-path` 0.12 alongside 0.11, `fontdb` 0.24 alongside 0.23): both
-# small, both self-contained, neither shared with the dashboard's own stack.
+# SVG rasterizing: a pure-Rust in-process engine for the tool's SVG input only (documents and HTML
+# go elsewhere), so the binary stays self-contained.
+#   text          — draw `<text>` with the machine's faces, the bundled font as fallback.
+#   raster-images — decode referenced rasters, inside the renderer only.
+# `svgz` is deliberately NOT enabled: the tool unwraps a compressed input itself, bounded, where the
+# engine reads a whole stream with no bound.
+# The engine carries its own rasterizer and font database, so the graph holds a second copy.
 resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 
-# The document engine: every reading, every produced or edited file and every page picture goes
-# through it. The product's own readers and the JavaScript kit it used to write with are gone; what
-# stays here is the tool-facing vocabulary around them. Exact-pinned like turso, tree-sitter and the
-# speech engines: the engine's reading *is* the delivered text and its writer *is* the produced file,
-# so a new release's behaviour must be taken deliberately rather than at the next `cargo update`.
-# Its own dependencies are pinned exactly inside it for the same reason.
+# The document engine: every reading, produced or edited file and page picture goes through it.
+# Exact-pinned because its reading *is* the delivered text and its writer *is* the produced file.
 document-engine = "=0.1.0"
 
 [build-dependencies]
-# The product's icon inside the Windows executable (build.rs). Requested without
-# its default `toml` feature: the crate reads `[package.metadata.winresource]`
-# only when that feature is on, and this project sets the few properties it wants
-# from the build script itself. Every other target builds no resource at all.
+# The icon inside the Windows executable (`build.rs`). Default `toml` feature off: the properties
+# are set from the build script.
 winresource = { version = "0.1", default-features = false }
-# The Computer tool's structured-exception shim (`build.rs`): Rust cannot catch a
-# structured exception, so the one `__try`/`__except` frame in the product is
-# `src/tools/computer/windows/seh.c`, compiled into Windows targets only. Kept out of
-# a `[target.'cfg(windows)'...]` table because build scripts are compiled for the
-# host: target-gating it would make the script itself `#[cfg]`-split for a dependency
-# it only reaches under a Windows target, which is why `winresource` above is
-# unconditional too.
+# The Computer tool's structured-exception shim (`build.rs`): Rust cannot catch one, so `seh.c`
+# holds the one `__try`/`__except` frame, Windows targets only. Build scripts compile for the host,
+# hence not target-gated.
 cc = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-# Win32_Graphics_Gdi carries WNDCLASSEXW/RegisterClassExW and Win32_System_LibraryLoader
-# GetModuleHandleW — used only by the session-end listener (`shutdown::session_end`).
-# Win32_UI_Shell carries ShellExecuteExW and Win32_System_Registry the HKEY its
-# SHELLEXECUTEINFOW requires — used only by the link opener (`gui::shell_execute_address`);
-# Win32_System_Com is the CoInitializeEx apartment that call documents.
-# Win32_System_Environment carries CreateEnvironmentBlock/DestroyEnvironmentBlock —
-# used only by the owner-environment read (`shell_env::read_windows`).
-# Win32_Globalization carries GetOEMCP/MultiByteToWideChar — used only by the shell
-# tool's reading of a program's output (`tools::shell::windows_text`).
-# Wdk_System_SystemServices carries RtlGetVersion — the real Windows build, which
-# GetVersionExW misreports for an image with no compatibility manifest; used only by
-# the update path's host check (`self_update::windows_build`).
-# Win32_Security_Authorization carries SetEntriesInAclW/SetSecurityInfo — the
-# termination refusal's explicit access list on the service's own process object
-# (`process_guard`).
-# Win32_System_RestartManager carries RmStartSession/RmRegisterResources/RmGetList
-# — the documented answer to "which processes hold these files open", used only by
-# the Sanitation role's `leftovers` tool on Windows.
-# Win32_System_Pipes carries CreatePipe — the anonymous pipe the service captures its
-# own standard output and error through (src/trace/output.rs).
+# Only what the product reaches: GDI/LibraryLoader (session-end listener), UI_Shell + Registry + Com
+# (link opener), Environment, Globalization OEMCP, RtlGetVersion (the real build; GetVersionExW
+# misreports without a manifest), Security_Authorization
+# (service ACL), RestartManager (Sanitation `leftovers`), Pipes (captured stdout/stderr).
 windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Com", "Win32_System_Console", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_ToolHelp", "Win32_System_RestartManager", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }
 
-# Computer Use tool (GUI observe/act): UI Automation for observe/act, SendInput
-# for pointer and keyboard synthesis, and Windows.Graphics.Capture with a GDI
-# fallback for stills. The crate is already in the lock at 0.62 (pulled by the
-# cross-platform GUI/audio dependencies), so this adds no new version — only the
-# features below, and only for this target. `Win32_System_WinRT_Graphics_Capture`
-# carries the capture item's activation interop. `Win32_UI_Shell` carries
-# `IVirtualDesktopManager` and its `VirtualDesktopManager` class — the virtual-desktop
-# question the Computer tool's desktop gate asks (`windows::Win32::UI::Shell`).
+# Computer Use on Windows: UI Automation, SendInput and Windows.Graphics.Capture with a GDI
+# fallback. Already in the lock at 0.62, so only features are added. `WinRT_Graphics_Capture`
+# carries the activation interop; `UI_Shell` carries `IVirtualDesktopManager`.
 windows = { version = "0.62", features = [
     "Graphics_Capture",
     "Graphics_DirectX",
@@ -342,8 +238,7 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_StationsAndDesktops",
-    # GetTickCount — the clock `GetLastInputInfo` reports its last input against
-    # (`user_activity::os_idle`).
+    # GetTickCount — the clock `GetLastInputInfo` reports against (`user_activity::os_idle`).
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_WinRT_Direct3D11",
@@ -356,35 +251,22 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Computer Use tool (GUI observe/act): the live macOS backend's dependencies —
-# accessibility (AXUIElement), input synthesis (CGEvent) and capture
-# (ScreenCaptureKit). Version-aligned objc2 family — the same 0.6.x/0.3.x series
-# already resolved transitively via the GUI stack, so the lock gains no additional
-# objc2 base-version forks. The `exception` feature is Computer Use's per-call
-# Objective-C exception firewall (`objc2::exception::catch`): it adds the helper
-# that turns an exception thrown by framework code into an error value. It is
-# deliberately NOT `catch-all`, which would wrap every message send in the
-# product and turn an exception into a panic.
+# Computer Use on macOS: accessibility (AXUIElement), input synthesis (CGEvent) and capture
+# (ScreenCaptureKit). Aligned with the 0.6.x/0.3.x series already in the graph. `exception` is the
+# per-call Objective-C firewall, deliberately NOT `catch-all`, which would turn every message
+# send's exception into a panic.
 objc2 = { version = "0.6", features = ["exception"] }
-# The AppleEvent features are not for Computer Use: the quit interception (src/shutdown.rs) reads
-# the reason the system names on a Quit AppleEvent — NSAppleEventManager/NSAppleEventDescriptor,
-# plus kAEQuitReason and its reason codes from CoreServices. NSProcessInfo, with the NSString its
-# reason argument takes, carries the one activity that takes the process out of App Nap and off
-# timer coalescing (src/power.rs).
+# Not for Computer Use: the quit interception (`src/shutdown.rs`) reads the Quit AppleEvent's
+# reason; NSProcessInfo carries the activity keeping the process out of App Nap and off timer
+# coalescing (`src/power.rs`).
 objc2-foundation = { version = "0.3", features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSProcessInfo", "NSString", "objc2-core-services"] }
 objc2-core-services = "0.3"
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
-# App enumeration (NSWorkspace/NSRunningApplication) for the `apps` action, and
-# the running application's own icon ([`crate::app_icon`]): NSImage built from the
-# embedded artwork's pixels, with NSBitmapImageRep as its representation.
-# `NSPasteboard` serves the chat composer's clipboard attachments
-# (`gui::pasteboard`): copied file URLs and image data, neither of which iced's
-# text-only clipboard exposes. `NSStatusItem`/`NSStatusBarButton` carry the tray icon's
-# status item and its image (`NSButton`/`NSControl`/`NSResponder`/`NSView` behind them),
-# `NSEvent` reads the plain click its button keeps from the view, and `NSWindow` brings
-# the dashboard window forward for that click. `NSScreen` answers the work area a fresh
-# window's size is capped to (`gui::screen`).
+# App enumeration (NSWorkspace/NSRunningApplication) for `apps` and the running app's icon
+# (`crate::app_icon`). `NSPasteboard` serves composer clipboard attachments (`gui::pasteboard`);
+# `NSStatusItem`/`NSStatusBarButton` carry the tray item, `NSEvent` the click, `NSWindow` brings the
+# dashboard forward, `NSScreen` caps a fresh window.
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSBitmapImageRep", "NSButton", "NSControl", "NSEvent", "NSGraphics", "NSImage", "NSImageRep", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-application-services = "0.3"
 objc2-screen-capture-kit = "0.3"
@@ -392,41 +274,28 @@ block2 = "0.6"
 dispatch2 = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Computer Use tool (GUI observe/act): AT-SPI2 accessibility tree over D-Bus,
-# XTEST input synthesis via enigo, X11 stills via x11rb and Wayland stills via
-# the Screenshot portal over zbus — all Rust-only, no system packages.
+# Computer Use on Linux: AT-SPI2 over D-Bus, XTEST via enigo, X11 stills via x11rb, Wayland stills
+# via the Screenshot portal over zbus — all Rust-only.
 atspi = { version = "0.30", default-features = false, features = ["proxies", "wrappers", "tokio"] }
 enigo = { version = "0.6", default-features = false, features = ["x11rb"] }
-# The `screensaver` feature adds the screen-saver extension's idle time — how long
-# since the X server last saw input, read by `user_activity::os_idle`. `randr` is the
-# monitor list and each monitor's rectangle (`gui::screen`), and the same client reads
-# the desktop's `_NET_WORKAREA`, which caps a fresh window's size. Both are already in
-# the graph through `enigo` and `winit`; naming them keeps that from being an accident.
-# 0.14 is out, but every consumer this tree has still asks for 0.13: `enigo` (input),
-# `winit` (windowing), `softbuffer` (iced's software renderer) and `clipboard_x11`
-# (iced's clipboard). Moving alone would put two majors of the same client in one
-# process, so this waits for them.
+# `screensaver` gives the X server's idle time (`user_activity::os_idle`), `randr` the monitors
+# (`gui::screen`). 0.14 is out but enigo, winit, softbuffer and clipboard_x11 still ask 0.13;
+# moving alone would put two majors in one process.
 x11rb = { version = "0.13", features = ["randr", "screensaver"] }
-# `atspi` 0.30 — the newest release of the accessibility crate — is built on zbus 5,
-# so this stays one generation behind D-Bus's own newest (6) for as long as that
-# crate does; the AT-SPI proxies and this client must share one connection type.
+# `atspi` 0.30 is built on zbus 5, so this stays one generation behind D-Bus's newest (6); the
+# proxies and this client must share one connection type.
 zbus = "5"
-# Boxes the async AT-SPI tree walk (already a transitive zbus dependency — same
-# version, no new fork); the accessibility tree is inherently recursive.
+# Boxes the async AT-SPI tree walk (an existing zbus dependency); the tree is recursive.
 async-recursion = "1.1"
-# `libgit2-sys` (through `fff-search`'s git2) is the one thing that links zlib, and by default it
-# takes the host's `libz.so.1` through pkg-config. A bare server has no business needing a
-# compression library at load: `static` builds zlib from the bundled source into the file, so the
-# only loader dependency left is the C library the product already links.
+# `libgit2-sys` (via fff-search's git2) is the one thing linking zlib, by default the host's
+# `libz.so.1`. A server has no business needing it at load: `static` builds the bundled source in.
 libz-sys = { version = "1.1", features = ["static"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-# The tray icon (`crate::tray`): the platform's own status item / notification-area
-# icon with its native menu, and the clicks that come with it. It is gated to the two
-# platforms that have a tray, so a Linux build gains no GTK, appindicator or D-Bus
-# requirement from it — and its default `libappindicator` feature is off for the same
-# reason. Both platform backends (NSStatusItem, the shell's notification area) are
-# what the crate exists for; the Windows one re-registers after a taskbar restart.
+# The tray icon (`crate::tray`): native status item with its menu and clicks. Gated to the two
+# platforms that have one, so Linux gains no GTK/appindicator/D-Bus — and the default
+# `libappindicator` feature is off for the same reason. The Windows backend re-registers after a
+# taskbar restart.
 tray-icon = { version = "0.26", default-features = false }
 
 [dev-dependencies]
@@ -434,13 +303,10 @@ http = "1.5"
 serial_test = "4"
 
 [patch.crates-io]
-# `alsa` 0.11 asks for `alsa-sys` 0.4, whose build script links `libasound` at load. The shim keeps
-# the package name and version — so no dependency or source change is needed — compiles the part of
-# the published bindings that `alsa` reaches, committed in `vendor/alsa-sys-dlopen/src/generated.rs`,
-# and resolves every symbol through `dlopen`. The result: the file starts on a server without
-# libasound and reports voice unavailable, while a host that has it gets the same audio as before.
-# The surface is committed rather than read from the build machine's headers, so every machine
-# compiles the same one.
+# `alsa` 0.11 wants `alsa-sys` 0.4, whose build script links `libasound` at load. The shim keeps the
+# name and version, compiles the committed bindings `alsa` reaches
+# (`vendor/alsa-sys-dlopen/src/generated.rs`, so every machine compiles the same surface) and resolves
+# symbols through `dlopen`.
 alsa-sys = { path = "vendor/alsa-sys-dlopen" }
 
 [profile.dev]
@@ -452,17 +318,12 @@ codegen-units = 256
 [profile.dev.package."*"]
 debug = false
 
-# The inference crate and the RLX graph under it are inference code: opt-level 3
-# keeps transcription fast enough for real-time voice in dev builds, where the
-# default opt-level 0 would make the ASR model noticeably slower. Deliberately
-# under `profile.dev`, not `profile.test`: `[profile.test]` inherits `dev`, so
-# test builds share the same optimized artifacts instead of fingerprinting a
-# second copy.
+# Inference code: opt-level 3 keeps transcription real-time in dev builds. Under `profile.dev`,
+# not `profile.test`, which inherits dev and shares the artifacts.
 #
-# The keys are the package names the inference crate's graph resolves to:
+# Keys are the graph's package names:
 #   cargo tree -p mahbot-inference --prefix none | awk '{print $1}' | grep '^mahbot-rlx' | sort -u
-# Anchored to the package-name column. A family package missing here runs
-# unoptimized in dev; a stale key costs a warning on every build.
+# A family package missing here runs unoptimized; a stale key warns on every build.
 [profile.dev.package.mahbot-inference]
 opt-level = 3
 

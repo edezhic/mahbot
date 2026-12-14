@@ -1,9 +1,7 @@
 //! `mahbot trace` — the product's own record, read by tail or byte range.
 //!
-//! Read the product's own record — the tail by lines, or a byte range — without loading the file
-//! whole. The read tool refuses files over its size gate and this file is unbounded by design, so
-//! the Assistant reads it here. The display masks model control tokens, as `mahbot debug` does; the
-//! file itself stays verbatim.
+//! Read without loading the file whole: the read tool refuses files over its size gate and this one
+//! is unbounded by design. The display masks model control tokens, as `mahbot debug` does.
 
 use std::io::Write as _;
 
@@ -12,16 +10,12 @@ use crate::cli::grammar;
 use crate::trace::Range;
 use crate::util::{print_stderr, print_stdout};
 
-/// What `--tail` reads when neither it nor `--offset` is given: a screenful and a little more, so
-/// a start line and the block after it usually arrive together.
+/// What `--tail` reads when neither it nor `--offset` is given: a screenful and a little more.
 const DEFAULT_TAIL_LINES: usize = 100;
 
-/// What `--length` reads when the caller names an offset and no length: one chunk of a file that is
-/// unbounded, which is a screenful many times over.
+/// What `--length` reads when an offset is given and no length: one chunk of an unbounded file.
 const DEFAULT_LENGTH_BYTES: u64 = 65536;
 
-/// What `-h` prints: the whole surface of this command. The ceiling is the read's own constant, so
-/// the help cannot drift from the rule it describes.
 fn usage() -> String {
     let mib = crate::trace::read::MAX_READ_MIB;
     format!(
@@ -45,7 +39,6 @@ byte range is at most {mib} MiB. A flag's value is the token right after it, tak
     )
 }
 
-/// What the caller asked for, once the words are read.
 enum Asked {
     /// `-h`/`--help`.
     Help,
@@ -53,8 +46,8 @@ enum Asked {
     Read(Range),
 }
 
-/// `mahbot trace` — the process exit code. The words are judged before anything is opened, so a
-/// mistyped flag never touches the record.
+/// The exit code. The words are judged before anything is opened, so a mistyped flag never touches
+/// the record.
 #[must_use]
 pub fn run(args: &[String]) -> i32 {
     let range = match parse(args) {
@@ -83,9 +76,7 @@ pub fn run(args: &[String]) -> i32 {
     };
     match read {
         Ok(bytes) => {
-            // The file stays verbatim; the display masks model control tokens, as `mahbot debug`
-            // does. Captured provider and library output is exactly the text that can carry one,
-            // and this text lands in the caller's own context.
+            // The file stays verbatim; only the display masks control tokens.
             let text = String::from_utf8_lossy(&bytes);
             let masked = crate::util::control_token::neutralize(&text);
             let mut out = std::io::stdout().lock();
@@ -93,8 +84,7 @@ pub fn run(args: &[String]) -> i32 {
             let _ = out.flush();
             Exit::Ok.code()
         }
-        // The read owns the ceiling on a byte range; a range it refuses as invalid is the
-        // caller's mistake, so it is answered as one rather than as a failed read.
+        // A range the read refuses as invalid is the caller's mistake, not a failed read.
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => refuse(&e.to_string()),
         Err(e) => {
             print_stderr(&format!("mahbot trace: {e}"));
@@ -103,10 +93,9 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-/// Read this command's flag tail — the tokens after `trace`. The grammar is
-/// [`crate::cli::grammar`]'s and a value is read VERBATIM: the very next token, whatever it looks
-/// like. Only what is this command's own is refused here, and a refusal names the flag, never the
-/// value.
+/// Read this command's flag tail — the tokens after `trace` — with the grammar
+/// [`crate::cli::grammar`] owns: a value is VERBATIM, the very next token, and a refusal names the
+/// flag, never the value.
 fn parse(args: &[String]) -> Result<Asked, String> {
     let mut tail: Option<usize> = None;
     let mut offset: Option<u64> = None;
@@ -121,8 +110,7 @@ fn parse(args: &[String]) -> Result<Asked, String> {
             "tail" => tail.is_some(),
             "offset" => offset.is_some(),
             "length" => length.is_some(),
-            // A mistyped flag is refused as unknown before its value is even looked at, so
-            // `--bogus` and `--bogus=x` say the same thing.
+            // Unknown is judged before the value is looked at.
             _ => return Err(grammar::unknown_flag(name, "trace")),
         };
         let value = match inline {
@@ -158,15 +146,14 @@ fn parse(args: &[String]) -> Result<Asked, String> {
     }
 }
 
-/// One flag's value as a whole number of `unit`. `Err` names the flag and what it counts, never
-/// the value the caller wrote.
+/// One flag's value as a whole number of `unit`; `Err` names the flag only.
 fn number<T: std::str::FromStr>(name: &str, unit: &str, value: &str) -> Result<T, String> {
     value
         .parse::<T>()
         .map_err(|_| grammar::bad_number(name, unit))
 }
 
-/// Refuse what was asked for as the caller's own mistake: the words cannot mean it.
+/// Refuse as the caller's own mistake: the words cannot mean it.
 fn refuse(reason: &str) -> i32 {
     print_stderr(&format!("mahbot trace: {reason}"));
     print_stderr("run 'mahbot trace -h' for usage.");
@@ -177,7 +164,6 @@ fn refuse(reason: &str) -> i32 {
 mod tests {
     use super::*;
 
-    /// A flag tail as the caller would have typed it, one word per argument.
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()
     }

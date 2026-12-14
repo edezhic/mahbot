@@ -1,25 +1,14 @@
 //! Spoken replies: text into speech on the inference crate's talker, and the machine's output
 //! device.
 //!
-//! The engine behind the `say` tool ([`crate::tools::SayTool`]) and `mahbot audio speak`: one
-//! text in, one waveform out, mono f32 PCM at the engine's own 24 kHz. The whole text is
-//! spoken — the product neither splits it nor truncates it nor bounds its length; a text the
-//! engine refuses is a refusal, never a shorter answer.
+//! The engine behind the `say` tool and `mahbot audio speak`: one text in, one waveform out, mono
+//! f32 PCM at the engine's 24 kHz. The whole text is spoken — never split or truncated — and a text
+//! the engine refuses is a refusal, never a shorter answer. The engine carries its one voice.
 //!
-//! The engine carries its one voice, so there is no voice, sample or language to choose, and
-//! nothing here reads one.
-//!
-//! Nothing is spoken by itself: an assistant reply, an automation or a confirmation reaches
-//! the engine only through a `say` call. A phrase is then spoken when speech output is enabled
-//! ([`is_config_enabled`]), the model set can be loaded, an output device is open, and
-//! someone is at the computer ([`crate::user_activity`]) — a phrase is not spoken to an empty
-//! room. A newer phrase stops the one being spoken.
-//!
-//! Nothing loads at boot: the model set is fetched the first time a phrase needs it
-//! ([`crate::speech::models`], the same machine-wide folder recognition reads), and the engine
-//! is released after five idle minutes, so nothing stays resident between phrases. The first
-//! phrase after a release waits for the load — the tool call blocks for it — rather than being
-//! refused.
+//! Nothing is spoken by itself: a phrase is spoken only when speech output is enabled, the set can
+//! be loaded, a device is open, and someone is at the computer — never to an empty room. Nothing
+//! loads at boot: the set is fetched on first use and the engine released after five idle minutes,
+//! the first phrase after a release blocking for the load.
 
 use crate::config::CONFIG;
 use crate::util::UnwrapPoison;
@@ -39,24 +28,18 @@ use crate::speech::load::Lazy;
 use crate::speech::models::{self, Purpose};
 use crate::util::model_state::ModelState;
 
-/// The engine's waveform rate: mono 24 kHz, the sound half's own rate.
 const SAMPLE_RATE: u32 = mahbot_inference::synth::SAMPLE_RATE;
 
-/// How often playback checks whether a newer phrase has taken over.
 const PLAYBACK_POLL: Duration = Duration::from_millis(50);
 
-/// The longest one phrase's playback is waited on: a sink that stopped draining (the host stopped
-/// consuming, or a device that died without reporting it) never reports itself empty, and the
-/// speaking flag it holds must not latch the microphone shut.
+/// The longest one phrase's playback is waited on: a stalled sink never reports itself empty, and
+/// the speaking flag must not latch the microphone shut.
 const PLAYBACK_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
-/// The product's one synthesiser: the talker pair from the machine-wide root.
 pub(crate) static ENGINE: Lazy<Synthesis> = Lazy::new(Purpose::Synthesis, || {
     Synthesis::new(Arc::new(Pair::of_role(Role::Synthesis)?))
 });
 
-/// Bumped by every phrase that reaches the engine: playback of an older one stops as soon as it
-/// no longer matches.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// What became of one [`say_phrase`] call.
@@ -65,63 +48,47 @@ pub(crate) enum SayOutcome {
     SpeechOff,
     NotReady(NotReady),
     Absent,
-    /// Nothing was spoken, and this says why in the caller's own words — the engine refused
-    /// the text, or the render itself failed.
     Failed(String),
 }
 
-/// Why the engine could not speak a phrase right now.
+/// Why the engine could not speak right now.
 pub(crate) enum NotReady {
     ModelsMissing,
-    /// The set could not be loaded: an open failed, or the set is not on this machine. Never the
-    /// end — a set on disk is opened again by the next use, and a missing one is fetched again.
+    /// The set could not be loaded: an open failed, or it is not on this machine.
     LoadFailed,
-    /// Nothing can be played out of the machine's output: no device is open, whether because none
-    /// has been asked for yet or because the one there was went away.
+    /// Nothing can be played out of the machine's output: no device is open.
     NoOutput(Unplayable),
-    /// The platform's audio library is not installed at all, so no device can be opened: the
-    /// service runs, and only voice is unavailable.
+    /// The audio library is not installed, so no device can be opened.
     NoAudioLibrary,
 }
 
-/// Returns `true` if speech output is enabled in config (regardless of model state), so a
-/// caller can avoid an unnecessary fetch or device open. Speech output is opt-in:
-/// `tts_enabled` must be set to `"true"`.
+/// Whether speech output is enabled in config; `tts_enabled` must be `"true"`.
 pub(crate) fn is_config_enabled() -> bool {
     crate::config::flag_opt_in(CONFIG.tts_enabled().as_deref())
 }
 
-/// The engine's lifecycle state: what the settings row reports.
 pub(crate) fn state() -> ModelState {
     ENGINE.state()
 }
 
-/// Retry the engine after a `Failed` state, or start it when it has not been asked for yet.
 pub(crate) fn retry() {
     ENGINE.retry();
 }
 
-/// Obtain the set once, with a notice before a fetch that really begins, and open the engine —
-/// the command line's own entry point: one attempt, no retry loop, and a failure is the
-/// caller's to report.
+/// Obtain the set once, with a notice before a fetch that really begins, and open the engine.
 pub(crate) async fn ensure_ready_once(announce: impl FnOnce(&Path)) -> Result<()> {
     ENGINE.ensure_ready_once(announce).await
 }
 
-/// Speak one short phrase for the admin's Assistant, and return once it has been rendered: the
-/// waveform then plays in the background. This is the product's whole speech output.
+/// Speak one short phrase for the admin's Assistant and return once rendered.
 ///
-/// A phrase is not spoken to an empty room, and that is decided before the engine is asked for,
-/// so an absent owner never pays a cold load. An engine that is not loaded is loaded and waited
-/// for — the first phrase after an idle release is spoken after it, and one whose load failed
-/// over files on disk is opened again by this same call — while a model set that is absent
-/// starts its fetch in the background and is refused. A text the engine refuses is answered as
-/// such — nothing is spoken and the reason says why.
+/// A phrase is not spoken to an empty room, decided before the engine is asked for, so an absent
+/// owner never pays a cold load. An unloaded engine is loaded and waited for; a set absent from
+/// disk is refused. A text the engine refuses is answered as such.
 pub(crate) async fn say_phrase(text: &str) -> SayOutcome {
     if !is_config_enabled() {
         return SayOutcome::SpeechOff;
     }
-    // Before the load: a phrase spoken to an empty room must not pay a cold load.
     if crate::user_activity::is_absent() {
         return SayOutcome::Absent;
     }
@@ -129,17 +96,13 @@ pub(crate) async fn say_phrase(text: &str) -> SayOutcome {
         return SayOutcome::NotReady(NotReady::NoAudioLibrary);
     }
     if let Some(unplayable) = output::audio_output_unplayable() {
-        // The output's own ladder re-opens a device that went away; a phrase is not spoken into a
-        // sink that is not there.
         return SayOutcome::NotReady(NotReady::NoOutput(unplayable));
     }
     let dir = match models::root() {
         Ok(dir) => dir,
-        // The root is a fixed path the product creates; failing to create it is this machine's
-        // fault, not a set that is still arriving.
         Err(e) => return SayOutcome::Failed(format!("{e:#}")),
     };
-    // A load on disk is waited out, not refused: a refusal is for a set that cannot be loaded.
+    // A load on disk is waited out; a refusal is for a set that cannot be loaded.
     let Some(engine) = ENGINE.acquire(&dir).await else {
         return SayOutcome::NotReady(if state() == ModelState::Failed {
             NotReady::LoadFailed
@@ -147,16 +110,14 @@ pub(crate) async fn say_phrase(text: &str) -> SayOutcome {
             NotReady::ModelsMissing
         });
     };
-    // A newer phrase takes over from the one being spoken, and from one still rendering: the
-    // playback loop of the older one sees this before its next poll.
+    // A newer phrase takes over from the one being spoken and from one still rendering.
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     match render(engine, text).await {
         Ok(samples) => {
             tokio::spawn(play(samples, generation));
             SayOutcome::Speaking
         }
-        // A refusal is the engine declining to speak a text it cannot say whole; anything else
-        // out of the same call is a fault. The engine's own type is what tells them apart.
+        // A refusal is the engine declining a text it cannot say whole; anything else is a fault.
         Err(e)
             if e.downcast_ref::<mahbot_inference::synth::Unspoken>()
                 .is_some() =>
@@ -167,8 +128,8 @@ pub(crate) async fn say_phrase(text: &str) -> SayOutcome {
     }
 }
 
-/// Render `text` to the spoken file's bytes: the product's own preparation and one engine call,
-/// written as uncompressed 16-bit mono WAV at the engine's own rate.
+/// Render `text` to the spoken file's bytes: the product's preparation and one engine call, as
+/// 16-bit mono WAV.
 pub(crate) async fn render_speech_wav(text: &str) -> Result<Vec<u8>> {
     let dir = models::root()?;
     let engine = ENGINE
@@ -179,7 +140,6 @@ pub(crate) async fn render_speech_wav(text: &str) -> Result<Vec<u8>> {
     wav(&samples, SAMPLE_RATE)
 }
 
-/// One text through the engine: the product's preparation, then the whole text in one call.
 async fn render(engine: Arc<Mutex<Synthesis>>, text: &str) -> Result<Vec<f32>> {
     let processed = preprocess_text(text);
 
@@ -195,11 +155,9 @@ async fn render(engine: Arc<Mutex<Synthesis>>, text: &str) -> Result<Vec<f32>> {
     }
 }
 
-/// Play one rendered phrase through the shared output device, until it ends or a newer phrase
-/// takes over. The "the product is speaking" flag is raised for the playback and the reverb
-/// tail, so the microphone never hears the product itself.
+/// Play one rendered phrase until it ends or a newer phrase takes over. The "speaking" flag is
+/// raised for the playback and the reverb tail, so the microphone never hears the product.
 async fn play(samples: Vec<f32>, generation: u64) {
-    // A newer phrase may have arrived while this one rendered: it is the one to hear.
     if generation != GENERATION.load(Ordering::Acquire) {
         return;
     }
@@ -218,9 +176,8 @@ async fn play(samples: Vec<f32>, generation: u64) {
 
     let deadline = tokio::time::Instant::now() + PLAYBACK_WAIT_LIMIT;
     loop {
-        // Over when the sound has played out, when a newer phrase has taken over, or when the
-        // device went away under it — the stream reports that, and the ladder re-opens it for the
-        // next phrase.
+        // Over when the sound played out, a newer phrase took over, or the device went away under
+        // it.
         if player.empty()
             || generation != GENERATION.load(Ordering::Acquire)
             || !output::audio_output_ready()
@@ -234,14 +191,12 @@ async fn play(samples: Vec<f32>, generation: u64) {
         tokio::time::sleep(PLAYBACK_POLL).await;
     }
     player.stop();
-    // Keep the flag raised briefly after playback ends, so room acoustics and the output
-    // buffers cannot reach the microphone.
+    // Keep the flag raised briefly after playback, so room acoustics cannot reach the microphone.
     tokio::time::sleep(output::SPEAKING_TAIL).await;
     drop(speaking);
 }
 
-/// Render PCM float samples to an in-memory WAV file (16-bit mono PCM), header and data
-/// included.
+/// Render PCM float samples to an in-memory 16-bit mono WAV file.
 fn wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
     let channels: u16 = 1;
     let bps: u16 = 16;
@@ -278,7 +233,6 @@ fn wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Compiled regex patterns used by [`strip_markdown`].
 static RE_CODE_BLOCK: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"```[\s\S]*?```").expect("RE_CODE_BLOCK"));
 static RE_INLINE_CODE: std::sync::LazyLock<regex::Regex> =
@@ -300,12 +254,10 @@ static RE_LIST_NUM: std::sync::LazyLock<regex::Regex> =
 static RE_HR: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^[-*_]{3,}\s*$").expect("RE_HR"));
 
-/// Preprocess text: NFKD normalize, strip markdown, clean punctuation.
 fn preprocess_text(text: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
 
-    // Media markers are display/plumbing artifacts, never speech — neither a path nor a
-    // base64 data URI is spoken.
+    // Media markers are display artifacts, never speech.
     let text = MEDIA_MARKER_RE.replace_all(text, " ");
     let mut s: String = text.as_ref().nfkd().collect();
     s = strip_markdown(&s);
@@ -434,8 +386,7 @@ mod tests {
     #[test]
     fn test_render_wav_decodes_via_hound() {
         use rodio::Source;
-        // WAV decode goes through hound (Apache-2.0 posture): verify it still decodes the
-        // written PCM16 mono output with the right rate, channel count and sample values.
+        // WAV decode goes through hound: verify it still decodes the written PCM16 mono output.
         let samples = vec![0.0f32, 0.5, -0.5, 1.0, -1.0];
         let wav_bytes = wav(&samples, SAMPLE_RATE).expect("the WAV should render");
 

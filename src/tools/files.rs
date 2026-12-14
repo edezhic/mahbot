@@ -1,15 +1,13 @@
 //! The `files` tool: move, rename and delete inside the caller's own personal workspace.
 //!
 //! A guest Assistant has no shell, so this is its only way to arrange what it produced
-//! (`generated/`) and what arrived (`uploads/`) — the two folders the media sweep empties —
-//! into folders of its own that the sweep never visits. The admin's Assistant has a shell and
-//! needs no such tool, so this one is built for a guest alone (see `assistant_core_tools` in
-//! `agent/role.rs`).
+//! (`generated/`) and what arrived (`uploads/`) into folders of its own that the media sweep never
+//! visits; the admin's Assistant has a shell, so the tool is a guest's alone.
 //!
-//! Every operation is a real filesystem rename or removal, so the frame is enforced on both
-//! sides: the source is resolved without following a symlink, the destination is refused inside
-//! the product's own folders, and a taken destination name is refused rather than replaced —
-//! best-effort only, since the probe and the rename are two syscalls (see [`place`]).
+//! Every operation is a real rename or removal, so the frame is enforced on both sides: the source
+//! is resolved without following a symlink, the destination is refused inside the product's own
+//! folders, and a taken name is refused rather than replaced — best-effort, since the probe and the
+//! rename are two syscalls (see [`place`]).
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -23,21 +21,17 @@ use super::path::{
 };
 use crate::{Tool, Workspace};
 
-/// The dated shelf an item can be moved onto instead of a folder of the caller's own.
 const ARCHIVE_DIR: &str = "archive";
 
-/// Top-level folders that are not operands themselves, though what they hold is. `generated/`
-/// and `uploads/` are the media sweep's own two folders, so neither is a destination either;
-/// `archive/` is entered only through its own destination or from inside itself.
+/// Folders that are not operands, though what they hold is; none is a destination.
 const SERVICE_AREAS: &[&str] = &["generated", "uploads", ARCHIVE_DIR];
 
-/// Whether `area` is one the media sweep empties — the two that take neither a rename nor a new
-/// arrival. `archive/` is the one service area the sweep never visits.
+/// Whether the media sweep empties `area`; `archive/` is the one it never visits.
 fn is_swept(area: &str) -> bool {
     !area.eq_ignore_ascii_case(ARCHIVE_DIR)
 }
 
-/// How many entries a partly failed delete names before it stops listing.
+/// Entries a partly failed delete names.
 const REMAINS_NAMED: usize = 20;
 
 pub(crate) struct FilesTool;
@@ -104,7 +98,6 @@ struct Item {
     absolute: PathBuf,
 }
 
-/// A trimmed string argument, empty when absent.
 fn arg(args: &serde_json::Value, key: &str) -> String {
     args.get(key)
         .and_then(serde_json::Value::as_str)
@@ -113,8 +106,7 @@ fn arg(args: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
-/// Resolve one operand without following a symlink: the path is normalized into the workspace
-/// frame, and every existing component is refused when it is a link.
+/// Resolve one operand without following a symlink.
 async fn resolve_item(root: &Path, spelled: &str) -> Result<Item> {
     let relative = workspace_relative(root, spelled)?;
     refuse_symlinks(root, &relative).await?;
@@ -124,15 +116,14 @@ async fn resolve_item(root: &Path, spelled: &str) -> Result<Item> {
     })
 }
 
-/// The workspace-relative spelling of `spelled`, in the one spelling every file tool uses.
+/// The workspace-relative spelling every file tool uses.
 fn workspace_relative(root: &Path, spelled: &str) -> Result<PathBuf> {
     resolve_workspace_relative(root, spelled)
         .map_err(|_| anyhow::anyhow!("{spelled} is outside your personal workspace"))
 }
 
-/// Refuse a path that runs through a symlink. A move or a delete through a link acts on what
-/// it points at, and a link in a destination chain would route the operation out of the frame;
-/// components that do not exist yet cannot be links.
+/// Refuse a path through a symlink: the operation would act on what it points at, and a link in a
+/// destination chain would route out of the frame.
 async fn refuse_symlinks(root: &Path, relative: &Path) -> Result<()> {
     let mut current = root.to_path_buf();
     for component in relative.components() {
@@ -151,8 +142,7 @@ async fn refuse_symlinks(root: &Path, relative: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The service area the path's first component names, if it is one. The match ignores case: a
-/// case-insensitive volume spells one folder many ways.
+/// The service area the first component names, ignoring case.
 fn first_area(relative: &Path) -> Option<&'static str> {
     let first = relative.components().next()?.as_os_str().to_str()?;
     SERVICE_AREAS
@@ -161,7 +151,7 @@ fn first_area(relative: &Path) -> Option<&'static str> {
         .find(|area| area.eq_ignore_ascii_case(first))
 }
 
-/// The service area this exact path names — the folder itself, not what it holds.
+/// The service area this exact path names, not what it holds.
 fn exact_area(relative: &Path) -> Option<&'static str> {
     let area = first_area(relative)?;
     let mut components = relative.components();
@@ -225,9 +215,8 @@ fn refuse_reserved(target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuse a destination the product's own folders claim: nothing new lands in `generated/` or
-/// `uploads/` (the sweep empties both), and `archive/` is entered only through its own
-/// destination or from inside itself.
+/// Nothing lands in `generated/` or `uploads/` (the sweep empties both), and `archive/` is entered
+/// only through its own destination.
 fn refuse_destination(source: &Path, target: &Path) -> Result<()> {
     refuse_reserved(target)?;
     let Some(area) = first_area(target) else {
@@ -248,7 +237,7 @@ fn refuse_destination(source: &Path, target: &Path) -> Result<()> {
     )
 }
 
-/// A new name: one bare component, with no folder and no `..` in it.
+/// One bare component, no folder and no `..`.
 fn bare_name(name: &str) -> Result<String> {
     let mut components = Path::new(name).components();
     match (components.next(), components.next()) {
@@ -265,9 +254,8 @@ fn optional_name(args: &serde_json::Value) -> Result<Option<String>> {
     bare_name(&name).map(Some)
 }
 
-/// Whether `target` would land inside `source`, compared on real paths: a case-varied spelling
-/// names the same folder on a case-insensitive volume, and the destination may not exist yet, so
-/// its frame is measured from the deepest ancestor that does.
+/// Whether `target` lands inside `source` on real paths, measured from the deepest existing
+/// ancestor.
 async fn moves_inside(source: &Path, target: &Path) -> bool {
     let Ok(real_source) = tokio::fs::canonicalize(source).await else {
         return false;
@@ -282,8 +270,7 @@ async fn moves_inside(source: &Path, target: &Path) -> bool {
     false
 }
 
-/// Whether two spellings name the same entry on disk — a case-only rename on a case-insensitive
-/// volume is the one collision that is not one.
+/// Whether two spellings name the same entry: a case-only rename is not a collision.
 async fn same_entry(left: &Path, right: &Path) -> bool {
     match (
         tokio::fs::canonicalize(left).await,
@@ -294,7 +281,7 @@ async fn same_entry(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Move one item into a folder of the caller's choosing, or onto the dated archive shelf.
+/// Move one item into a folder of the caller's choosing, or onto the archive shelf.
 async fn move_item(root: &Path, source: &Item, args: &serde_json::Value) -> Result<String> {
     refuse_source(source, "move").await?;
     let to = arg(args, "to");
@@ -304,8 +291,7 @@ async fn move_item(root: &Path, source: &Item, args: &serde_json::Value) -> Resu
         .to_str()
         .is_some_and(|spelled| spelled.eq_ignore_ascii_case(ARCHIVE_DIR));
     let mut target = if archive {
-        // What came from a swept folder keeps its provenance under the day's own folder; an
-        // item already on the shelf is shelved under its bare name rather than nested again.
+        // A swept item keeps its provenance; one already on the shelf is not nested again.
         let mirrored = if first_area(&source.relative).is_some_and(|area| !is_swept(area)) {
             PathBuf::from(source.relative.file_name().unwrap_or_default())
         } else {
@@ -370,8 +356,7 @@ async fn rename_item(root: &Path, source: &Item, args: &serde_json::Value) -> Re
     ))
 }
 
-/// The directories a `create_dir_all` under `dir` would create, innermost first — what this
-/// call may remove again when the move fails.
+/// The directories a `create_dir_all` under `dir` would create, innermost first.
 async fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
     let mut missing = Vec::new();
     let mut probe = dir;
@@ -385,25 +370,16 @@ async fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
     missing
 }
 
-/// Remove the directories this call may have created, deepest first, trying every one: a level
-/// can already be gone — creation stopped short of it, or the user removed it in parallel — and
-/// stopping at that would leave the created parents behind. Only emptiness lets a directory go;
-/// nothing is ever removed recursively.
+/// Remove the directories this call created, deepest first; only emptiness lets one go.
 async fn remove_created_dirs(created: &[PathBuf]) {
     for dir in created {
         let _ = tokio::fs::remove_dir(dir).await;
     }
 }
 
-/// The move itself, shared by `move` and `rename`: a taken destination is a refusal, a folder
-/// never lands inside itself, the destination folder is created when it is missing, and the link
-/// refusal is applied to the whole destination chain.
-///
-/// The existence probe and the rename are two syscalls, so a name created exactly between them
-/// is replaced. That window is real — the user edits this folder in parallel with the agent's
-/// turn — and it is accepted: std has no portable exclusive rename, and a copy-then-unlink
-/// fallback would trade the window for a non-atomic move. A move that fails after creating its
-/// destination folder removes the empty levels again (see [`remove_created_dirs`]).
+/// The move itself: a taken destination is a refusal, a folder never lands inside itself, the
+/// destination folder is created when missing. The probe and the rename are two syscalls, so a name
+/// created between them is replaced.
 async fn place(root: &Path, source: &Item, target: &Path, verb: &str) -> Result<()> {
     let absolute = root.join(target);
     if absolute == source.absolute {
@@ -448,8 +424,7 @@ async fn place(root: &Path, source: &Item, target: &Path, verb: &str) -> Result<
     Ok(())
 }
 
-/// Delete one item for good: a file, or a folder whole with everything inside it. There is no
-/// bin to recover it from, so a partial failure says plainly what is still there.
+/// Delete one item for good; there is no bin, so a partial failure says what is left.
 async fn delete_item(root: &Path, source: &Item) -> Result<String> {
     refuse_source(source, "delete").await?;
     let is_dir = tokio::fs::symlink_metadata(&source.absolute)
@@ -490,9 +465,7 @@ async fn delete_item(root: &Path, source: &Item) -> Result<String> {
     )
 }
 
-/// Collect up to `cap` entries still present under `path`, the path itself included. An entry
-/// that is gone is not reported, and a link is named but never followed: what a partial delete
-/// left behind is what is on disk, not what a link points at.
+/// Collect up to `cap` entries still present under `path`, the path included; never follow a link.
 fn collect_remaining(path: &Path, out: &mut Vec<PathBuf>, cap: usize) {
     if out.len() >= cap {
         return;
@@ -531,7 +504,6 @@ mod tests {
         std::fs::read_to_string(root.join(relative)).unwrap()
     }
 
-    /// One workspace with a note, a swept output, a swept attachment, a folder and the memory.
     fn seed(root: &Path) {
         for (name, body) in [
             ("MEMORY.md", "memory"),
@@ -555,7 +527,6 @@ mod tests {
         (dir, root, ws)
     }
 
-    /// The two folders the sweep empties are fine sources and never destinations.
     #[tokio::test]
     async fn move_takes_files_out_of_the_swept_folders() {
         let (_dir, root, ws) = setup();
@@ -577,8 +548,6 @@ mod tests {
         assert!(!root.join("uploads/inbox.pdf").exists());
     }
 
-    /// A rename stays in its folder, and the two temporary folders take none: the same result
-    /// comes from moving the item out under the wanted name.
     #[tokio::test]
     async fn rename_is_in_place_and_refused_inside_the_swept_folders() {
         let (_dir, root, ws) = setup();
@@ -605,8 +574,6 @@ mod tests {
         }
     }
 
-    /// What a partial delete reports is what is still on disk, and a link is never followed into
-    /// another tree.
     #[tokio::test]
     async fn remaining_names_the_leftovers_without_following_links() {
         #[cfg_attr(not(unix), expect(unused_variables))]
@@ -642,8 +609,7 @@ mod tests {
         }
     }
 
-    /// A taken destination is refused rather than replaced — best-effort only, since the probe
-    /// and the rename are two syscalls — and a rename that only changes the case still works.
+    /// A taken destination is refused; a case-only rename still works.
     #[tokio::test]
     async fn a_taken_destination_is_refused_and_a_case_only_rename_still_works() {
         let (_dir, root, ws) = setup();
@@ -672,8 +638,7 @@ mod tests {
         assert!(!names.contains(&"keep.md".to_string()), "{names:?}");
     }
 
-    /// The source frame: the workspace itself, the root memory, the product's own folders, the
-    /// closed areas, symlinks and everything outside the personal workspace are refused.
+    /// The source frame: workspace, memory, product folders, closed areas, symlinks, outside.
     #[tokio::test]
     async fn refusals_cover_the_root_the_memory_the_closed_areas_and_symlinks() {
         #[cfg_attr(not(unix), expect(unused_variables))]
@@ -750,9 +715,7 @@ mod tests {
         }
     }
 
-    /// The destination frame: neither swept folder takes anything, the archive is entered only
-    /// through its own destination, the root memory is not a name to write, and no link in the
-    /// chain is followed.
+    /// The destination frame: no swept folder, no archive without its destination, no link.
     #[tokio::test]
     async fn destinations_never_enter_the_swept_folders_the_memory_or_a_symlink() {
         let (_dir, root, ws) = setup();
@@ -791,8 +754,6 @@ mod tests {
                 .unwrap_err(),
             "memory file",
         );
-        // The fixture's memory file is present here, so a refusal proves the name rule itself
-        // rather than a parent that happens to be unwritable.
         refused(
             run(
                 &ws,
@@ -822,9 +783,6 @@ mod tests {
         }
     }
 
-    /// A move that fails leaves no empty folder this call created behind, whether the rename is
-    /// what fails or the destination folder's own creation stops partway. Only empty directories
-    /// go, so one that was already there, or that the user filled, stays.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_move_leaves_no_created_folders_behind() {

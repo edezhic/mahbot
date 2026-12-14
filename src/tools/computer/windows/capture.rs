@@ -1,29 +1,20 @@
-//! Stills for the Windows backend: Windows.Graphics.Capture first, then the GDI
-//! routes that still work when it cannot serve a frame.
+//! Stills for the Windows backend: Windows.Graphics.Capture first, then the GDI routes that still
+//! work when it cannot serve a frame.
 //!
-//! Routes, in order, per target:
+//! A window gets a `GraphicsCaptureItem` (its own content), then a desktop `BitBlt` over its rect
+//! (what a person sees, occluders included); the screen gets one item per display stitched into the
+//! virtual-desktop rect, then a single desktop `BitBlt`.
 //!
-//! * a window — a `GraphicsCaptureItem` for the window (its own content), then a
-//!   desktop `BitBlt` over the window's rect (what a person sees, occluders included);
-//! * the screen — one capture item per display stitched into the virtual-desktop
-//!   rect, then a single desktop `BitBlt`.
+//! The facility needs Windows 10 1903; older builds fall through to GDI, which is why observation
+//! degrades instead of failing. An unusable frame falls through to the next route ([`take_route`]);
+//! when every route fails the caller gets an error naming each one.
 //!
-//! The capture facility needs Windows 10 1903; older builds fall straight through
-//! to the GDI route, which is also why observation degrades instead of failing.
+//! Every pixel buffer kept for a call holds a [`core::Claim`] on that call's [`CaptureBudget`],
+//! with [`MAX_CAPTURE_EDGE`] (the API's per-edge limit) stacked on top; see
+//! [`core::CAPTURE_BUDGET_PIXELS`].
 //!
-//! A route that yields nothing usable falls through to the next one; what "usable"
-//! means is [`take_route`]'s rule. When every route comes back unusable the caller
-//! gets an error naming each one and its honest cause.
-//!
-//! Every pixel buffer this backend keeps for a call — the virtual-desktop composite,
-//! a display's or a window's frame copy, the GDI readback and the crop back to the
-//! window's surface — holds a [`core::Claim`] on that call's [`CaptureBudget`].
-//! [`MAX_CAPTURE_EDGE`] stays what it always was, the API's own per-edge limit, with
-//! the product's budget stacked on top; see [`core::CAPTURE_BUDGET_PIXELS`] for the reasoning.
-//!
-//! Everything here runs on the apartment thread. The D3D device is created lazily and
-//! dropped when a route fails, so a lost device (a driver reset, a GPU switch) is
-//! rebuilt by the next capture instead of leaving this route dead for the thread's life.
+//! The D3D device is created lazily and dropped when a route fails, so a lost device (a driver
+//! reset, a GPU switch) is rebuilt by the next capture.
 
 use super::super::core::{self, Capture, CaptureBudget, SurfaceGeometry, TargetSpec};
 use super::window;
@@ -59,8 +50,7 @@ use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::core::{BOOL, HSTRING, IInspectable, Interface as _};
 
 const FRAME_WAIT: Duration = Duration::from_millis(2_500);
-/// The whole multi-display stitch, so a host with many displays cannot spend
-/// [`super::CAPTURE_TIMEOUT`] waiting one display at a time.
+/// The whole multi-display stitch, so many displays cannot spend `CAPTURE_TIMEOUT` one at a time.
 const SCREEN_BUDGET: Duration = Duration::from_secs(12);
 const FRAME_POLL: Duration = Duration::from_millis(10);
 const BLACK_LEVEL: u8 = 8;
@@ -69,7 +59,6 @@ const MAX_CAPTURE_EDGE: f64 = 16_384.0;
 const BLANK_CAUSE: &str = "an all-black frame (a minimized window, protected content, or a surface \
      that refuses readback)";
 
-/// The capture side of the apartment thread: the reusable D3D device.
 #[derive(Default)]
 pub(super) struct CaptureContext {
     device: Option<Gpu>,
@@ -126,12 +115,10 @@ impl CaptureContext {
         ))
     }
 
-    /// Run one capture-facility route on the cached device. A failure drops the device
-    /// so the next capture builds a fresh one: a device loss (a driver reset, a GPU
-    /// switch) must not leave this route dead for the apartment thread's life. The
-    /// route is not retried — a determinate failure (no capture area, an unexpected
-    /// pixel format, an extent the surface cannot explain) is not repaired by a fresh
-    /// device, and a retry would double the route's cost past [`super::CAPTURE_TIMEOUT`].
+    /// A failure drops the device so the next capture builds a fresh one — a device loss must not
+    /// leave this route dead for the thread's life. The route is not retried: a determinate failure
+    /// is not repaired by a fresh device, and a retry would double the cost past
+    /// [`super::CAPTURE_TIMEOUT`].
     fn with_device(
         &mut self,
         route: impl Fn(&Gpu) -> anyhow::Result<Capture>,
@@ -158,15 +145,12 @@ fn window_graphics(
     budget: &CaptureBudget,
 ) -> anyhow::Result<Capture> {
     let item: GraphicsCaptureItem =
-        // SAFETY: the interop factory is a live WinRT object on this apartment thread
-        // and `resolved.hwnd` is an OS handle nothing here owns or closes; the item
-        // comes back owned by this call.
+        // SAFETY: the factory is live on this thread and `resolved.hwnd` is not ours to close.
         unsafe { capture_interop()?.CreateForWindow(resolved.hwnd) }?;
     let frame = grab(gpu, &item, FRAME_WAIT, budget)?;
     align_to_surface(frame, resolved.hwnd, &resolved.surface, budget)
 }
 
-/// The virtual desktop stitched from one capture item per display, within [`SCREEN_BUDGET`].
 fn screen_graphics(
     gpu: &Gpu,
     geometry: &SurfaceGeometry,
@@ -179,9 +163,7 @@ fn screen_graphics(
     let deadline = Instant::now() + SCREEN_BUDGET;
     for (monitor, rect) in displays {
         let item: GraphicsCaptureItem =
-            // SAFETY: `monitor` is a handle `EnumDisplayMonitors` reported moments ago,
-            // and the call is on the thread that owns both the factory and the device;
-            // the item comes back owned here.
+            // SAFETY: `monitor` came from `EnumDisplayMonitors` moments ago, on this thread.
             unsafe { capture_interop()?.CreateForMonitor(monitor) }?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -250,8 +232,6 @@ fn grab(
         )
     })?;
     let session = pool.CreateCaptureSession(item)?;
-    // Cursor inclusion is best-effort (Windows 10 2004+); the capture indicator the
-    // platform draws is not touched at all.
     let _ = session.SetIsCursorCaptureEnabled(true);
     session.StartCapture()?;
     let frame = match wait_for_frame(&pool, wait) {
@@ -262,8 +242,7 @@ fn grab(
             return Err(e);
         }
     };
-    // Split out so the `?` inside the read cannot skip the closes below: the session
-    // and the pool are released whichever way it ends.
+    // Split out so the `?` inside the read cannot skip the closes below.
     let pixels = read_frame(gpu, &frame, budget);
     let _ = frame.Close();
     let _ = session.Close();
@@ -278,8 +257,7 @@ fn read_frame(
 ) -> anyhow::Result<Capture> {
     let surface = frame.Surface()?;
     let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-    // SAFETY: `access` is the DXGI access interface of the frame's live surface; the
-    // texture it yields is an owned, refcounted `ID3D11Texture2D`.
+    // SAFETY: `access` is the frame's live surface; the texture comes back owned and refcounted.
     let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
     read_texture(gpu, &texture, budget)
 }
@@ -300,17 +278,14 @@ fn wait_for_frame(
     }
 }
 
-/// Copy the captured texture into a CPU-readable staging texture and flatten it to
-/// opaque RGBA. The frame's own alpha is dropped: a still is what the screen shows,
-/// and a transparent pixel in the PNG would read as "nothing there".
+/// Copy the texture into CPU-readable staging and flatten it to opaque RGBA: alpha dropped.
 fn read_texture(
     gpu: &Gpu,
     texture: &ID3D11Texture2D,
     budget: &CaptureBudget,
 ) -> anyhow::Result<Capture> {
     let mut source = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: `texture` is a live owned interface and `source` is a live local of
-    // exactly the type `GetDesc` writes.
+    // SAFETY: `texture` is live and `source` is a live local of the type `GetDesc` writes.
     unsafe { texture.GetDesc(&raw mut source) };
     if source.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
         return Err(anyhow!(
@@ -335,26 +310,22 @@ fn read_texture(
         MiscFlags: 0,
     };
     let mut staging_texture = None;
-    // SAFETY: `staging` is a live desc built from the source texture's own fields, and
-    // `staging_texture` is a local out-slot read only after this succeeds.
+    // SAFETY: `staging` is a live desc built from the source's fields; `staging_texture` is an
+    // out-slot.
     unsafe {
         gpu.device
             .CreateTexture2D(&raw const staging, None, Some(&raw mut staging_texture))
     }?;
     let staging_texture =
         staging_texture.ok_or_else(|| anyhow!("the staging texture could not be created"))?;
-    // SAFETY: `gpu.context` is the immediate context of the device that created the
-    // staging texture and backs the frame pool the source came from; the staging
-    // texture repeats the source's own size and format, which `CopyResource` requires.
+    // SAFETY: the context of the device backing the source's pool; sizes and formats match.
     unsafe { gpu.context.CopyResource(&staging_texture, texture) };
     let width = source.Width;
     let height = source.Height;
-    // The buffer is charged and fallibly reserved BEFORE the mapping exists, so a geometry the
-    // call cannot afford is refused without a mapping left open behind it.
+    // Charged and reserved BEFORE the mapping exists, so a refusal leaves no mapping open.
     let mut capture = Capture::alloc(budget, "a display frame", width, height)?;
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    // SAFETY: the staging texture was created CPU-readable and is not bound for any
-    // other use here; `mapped` is a live local out-slot for the mapped row pitch.
+    // SAFETY: the staging texture is CPU-readable and unbound here; `mapped` is a live out-slot.
     unsafe {
         gpu.context.Map(
             &staging_texture,
@@ -367,14 +338,13 @@ fn read_texture(
     let stride = width as usize * 4;
     for row in 0..height as usize {
         let start = (mapped.pData as usize) + row * mapped.RowPitch as usize;
-        // SAFETY: `pData` is the mapping made above and stays valid until the `Unmap`
-        // below; D3D11 guarantees `RowPitch >= width * 4` for this format, so row
-        // `row`'s `width * 4` bytes lie inside the mapped image, `u8`-aligned.
+        // SAFETY: `pData` is the mapping made above and stays valid until the `Unmap` below; D3D11
+        // guarantees `RowPitch >= width * 4`, so row `row`'s `width * 4` bytes lie inside the
+        // mapping, `u8`-aligned.
         let line = unsafe { std::slice::from_raw_parts(start as *const u8, stride) };
         bgra_to_rgba(&mut capture.rgba[row * stride..(row + 1) * stride], line);
     }
-    // SAFETY: it releases exactly the mapping `Map` made above, after the last read
-    // of `pData`; no `line` slice is alive past this point.
+    // SAFETY: releases exactly the mapping `Map` made, after the last read of `pData`.
     unsafe { gpu.context.Unmap(&staging_texture, 0) };
     Ok(capture)
 }
@@ -394,11 +364,8 @@ impl Gpu {
         ];
         let mut device = None;
         let mut context = None;
-        // Hardware first; WARP (the software rasterizer) keeps capture working on a
-        // machine whose GPU driver refuses a device.
-        // SAFETY: no adapter object is passed, `levels` is a three-entry array whose
-        // slice length the binding passes as the feature-level count, and `device` /
-        // `context` are local out-slots read only after this succeeds.
+        // Hardware first; WARP keeps capture working where the driver refuses a device.
+        // SAFETY: no adapter object; `levels` is a three-entry array, out-slots read on success.
         let mut created = unsafe {
             D3D11CreateDevice(
                 None::<&IDXGIAdapter>,
@@ -413,8 +380,8 @@ impl Gpu {
             )
         };
         if created.is_err() {
-            // SAFETY: as above — the same three-entry level array and the same local
-            // out-slots, which a failed first attempt left nothing of use in.
+            // SAFETY: as above — the same level array and out-slots, left nothing of use by the
+            // first try.
             created = unsafe {
                 D3D11CreateDevice(
                     None::<&IDXGIAdapter>,
@@ -433,8 +400,8 @@ impl Gpu {
         let device = device.ok_or_else(|| anyhow!("no D3D11 device was returned"))?;
         let context = context.ok_or_else(|| anyhow!("no D3D11 context was returned"))?;
         let dxgi: IDXGIDevice = device.cast()?;
-        // SAFETY: `dxgi` is a live interface of the device created just above, and the
-        // call runs on the initialized apartment thread; the inspectable is owned here.
+        // SAFETY: `dxgi` is a live interface of the device created above; the inspectable is owned
+        // here.
         let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?;
         let winrt: IDirect3DDevice = inspectable.cast()?;
         Ok(Self {
@@ -445,18 +412,16 @@ impl Gpu {
     }
 }
 
-/// The activation factory that turns an `HWND`/`HMONITOR` into a capture item.
 fn capture_interop() -> anyhow::Result<IGraphicsCaptureItemInterop> {
     let factory = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureItem");
-    // SAFETY: `factory` is a live `HSTRING`; WinRT activation needs an initialized
-    // apartment, which `thread::Ctx::open` did on this very thread before any capture.
+    // SAFETY: `factory` is live, and WinRT activation needs the apartment `thread::Ctx::open`
+    // initialized.
     Ok(unsafe { RoGetActivationFactory(&factory) }?)
 }
 
 fn monitors() -> anyhow::Result<Vec<(HMONITOR, RECT)>> {
     let mut out: Vec<(HMONITOR, RECT)> = Vec::new();
-    // SAFETY: `out` is a live local that outlives this synchronous enumeration and is
-    // handed to `collect_monitor` by address through the `LPARAM`.
+    // SAFETY: `out` outlives this synchronous enumeration and is handed over by address.
     let enumerated = unsafe {
         EnumDisplayMonitors(
             None,
@@ -474,9 +439,7 @@ fn monitors() -> anyhow::Result<Vec<(HMONITOR, RECT)>> {
     Ok(out)
 }
 
-// SAFETY: only ever installed as `EnumDisplayMonitors`' callback, with `dwdata` set
-// to the address of `monitors`' own `Vec`; `monitor` is the OS's handle for this
-// iteration (not owned here), and returning TRUE keeps the enumeration going.
+// SAFETY: only installed as `EnumDisplayMonitors`' callback, `dwdata` being `monitors`' own `Vec`.
 unsafe extern "system" fn collect_monitor(
     monitor: HMONITOR,
     _dc: HDC,
@@ -487,11 +450,10 @@ unsafe extern "system" fn collect_monitor(
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: `monitor` came from the enumeration and `info` is a live local whose
-    // `cbSize` is its own size, which is what the call checks before writing.
+    // SAFETY: `monitor` came from the enumeration and `info` is a live local whose `cbSize` is its
+    // size.
     if unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
-        // SAFETY: `data` is that `&mut Vec` from `monitors`, still live and only
-        // reachable here, so it is aligned and pushable.
+        // SAFETY: `data` is that `&mut Vec`, still live and only reachable here.
         let out = unsafe { &mut *(data.0 as *mut Vec<(HMONITOR, RECT)>) };
         out.push((monitor, info.rcMonitor));
     }
@@ -521,15 +483,15 @@ impl Dib {
             },
             ..Default::default()
         };
-        // SAFETY: no arguments; a null DC is refused right below and the handle is
-        // then either released on that error path or owned by the returned `Dib`.
+        // SAFETY: no arguments; a null DC is refused right below and the handle is owned or
+        // released.
         let dc = unsafe { CreateCompatibleDC(None) };
         if dc.is_invalid() {
             return Err(anyhow!("no GDI memory device context"));
         }
         let mut bits = std::ptr::null_mut();
-        // SAFETY: `info` is a live `BITMAPINFO` local with `biSize` set, and `bits` is a
-        // local out-slot that is only dereferenced once both the bitmap and it exist.
+        // SAFETY: `info` is a live local with `biSize` set; `bits` is an out-slot read only once
+        // both exist.
         let created = unsafe {
             CreateDIBSection(
                 None,
@@ -543,16 +505,16 @@ impl Dib {
         let bitmap = match created {
             Ok(bitmap) if !bits.is_null() => bitmap,
             _ => {
-                // SAFETY: `dc` came from `CreateCompatibleDC` above and was never
-                // stored in a `Dib`; this is its only release.
+                // SAFETY: `dc` came from `CreateCompatibleDC` and was never stored in a `Dib`; its
+                // only release.
                 unsafe {
                     let _ = DeleteDC(dc);
                 }
                 return Err(anyhow!("no GDI DIB section"));
             }
         };
-        // SAFETY: both handles are live and owned here — the DC just created and the
-        // bitmap just returned — and the previous object is kept so `Drop` can undo it.
+        // SAFETY: both handles are live and owned here; the previous object is kept so `Drop` can
+        // undo it.
         let previous = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
         Ok(Self {
             dc,
@@ -568,9 +530,9 @@ impl Dib {
         if self.bits.is_null() {
             return Err(anyhow!("the DIB section has no pixels"));
         }
-        // SAFETY: `bits` is the base of a 32-bit top-down DIB section of
-        // `width * height` that this struct owns and frees only in `drop`, so exactly
-        // `width * height * 4` bytes are live, `u8`-aligned, read-only here.
+        // SAFETY: `bits` is the base of a 32-bit top-down DIB section of `width * height` this
+        // struct owns and frees only in `drop`, so exactly `width * height * 4` bytes are live,
+        // `u8`-aligned, read-only here.
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 self.bits.cast::<u8>(),
@@ -584,8 +546,8 @@ impl Dib {
 
 impl Drop for Dib {
     fn drop(&mut self) {
-        // SAFETY: every handle is this struct's own, stored once at creation and
-        // released once here; the DC goes last, so the old object is back in it first.
+        // SAFETY: every handle is this struct's own, stored once and released once; the DC goes
+        // last.
         unsafe {
             SelectObject(self.dc, self.previous);
             let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
@@ -594,11 +556,6 @@ impl Drop for Dib {
     }
 }
 
-/// The desktop over a window's rect: what a person looking at the screen sees,
-/// occluders included. `window_capture_rect` answers in buffer space (relative to
-/// the desktop origin), while `BitBlt` wants absolute screen coordinates, so both
-/// are converted here. Off-screen parts stay black, keeping the image aligned with
-/// the window's own surface for the zoom regions.
 fn blit_window(surface: &SurfaceGeometry, budget: &CaptureBudget) -> anyhow::Result<Capture> {
     let desktop = window::screen_geometry()?;
     let (buffer_x, buffer_y, width, height) = core::window_capture_rect(surface, &desktop)?;
@@ -634,10 +591,10 @@ fn blit_screen(geometry: &SurfaceGeometry, budget: &CaptureBudget) -> anyhow::Re
     )
 }
 
-/// Copy a screen rect into a `canvas`-sized DIB at `dest`. The canvas keeps the
-/// image aligned with the surface the model's coordinates refer to; `what` names it
-/// in a refusal. The canvas is charged and fallibly reserved before GDI is asked for one that
-/// size, so an over-large surface is refused rather than handed to BitBlt.
+/// Copy a screen rect into a `canvas`-sized DIB at `dest`: the canvas keeps the image aligned with
+/// the surface the model's coordinates refer to, and `what` names it in a refusal. The canvas is
+/// charged and fallibly reserved before GDI is asked for one that size, so an over-large surface is
+/// refused rather than handed to BitBlt.
 fn blit_rect(
     dest: (i32, i32),
     canvas: (u32, u32),
@@ -654,8 +611,7 @@ fn blit_rect(
         return Err(anyhow!("no screen device context"));
     }
     // CAPTUREBLT includes layered windows (menus, tooltips) in the frame.
-    // SAFETY: `dib.dc` holds this call's own `canvas`-sized 32-bit DIB and `screen` is
-    // the DC from above; GDI clips the copy to the destination bitmap.
+    // SAFETY: `dib.dc` holds this call's own DIB and `screen` is the DC above; GDI clips the copy.
     let copied = unsafe {
         BitBlt(
             dib.dc,
@@ -672,16 +628,16 @@ fn blit_rect(
     // SAFETY: `screen` came from `GetDC(None)` above and is released here exactly once.
     unsafe { ReleaseDC(None, screen) };
     copied?;
-    // GDI batches; the DIB bits are not guaranteed to hold the drawing until this.
+    // GDI batches: the DIB bits may not hold the drawing until this flushes.
     // SAFETY: no arguments and no state of ours; it only flushes GDI's own batch.
     let _ = unsafe { GdiFlush() };
     dib.read_into(&mut capture.rgba)?;
     Ok(capture)
 }
 
-/// A black, fully opaque canvas: gaps no display covers stay black rather than
-/// transparent, which would read as "nothing there" in the PNG. Charged to the call
-/// before it exists — the composite is the largest buffer one capture holds.
+/// A capture item may report the visible DWM frame or the window rect with its invisible resize
+/// border; both offsets are known, so a larger frame is cropped rather than rejected. Any other
+/// extent means the window changed size during the grab.
 fn opaque_canvas(width: u32, height: u32, budget: &CaptureBudget) -> anyhow::Result<Capture> {
     let mut canvas = Capture::alloc(budget, "the screen composite", width, height)?;
     for pixel in canvas.rgba.as_chunks_mut::<4>().0 {
@@ -701,16 +657,14 @@ fn bgra_to_rgba(out: &mut [u8], src: &[u8]) {
     }
 }
 
-/// Crop a window frame to the surface its coordinates are expressed in. A capture
-/// item may report the visible DWM frame (`surface`) or the window rect with its
-/// invisible resize border; both offsets are known exactly, so a larger frame is
-/// cropped to the surface instead of being rejected. Any other extent means the
+/// Crop a window frame to the surface its coordinates are expressed in. A capture item may report
+/// the visible DWM frame or the window rect with its invisible resize border; both offsets are
+/// known exactly, so a larger frame is cropped instead of rejected, and any other extent means the
 /// window changed size during the grab.
 ///
-/// [`core::crop_rgba`] clamps to the frame it is given, so a frame within
-/// [`EXTENT_TOLERANCE`] of the surface comes back a pixel or two narrower — the
-/// coordinates still name the surface. The crop is charged to the call like every
-/// other buffer this capture holds.
+/// [`core::crop_rgba`] clamps to the frame it is given, so a frame within [`EXTENT_TOLERANCE`] of
+/// the surface comes back a pixel or two narrower — the coordinates still name the surface. The
+/// crop is charged to the call like every other buffer this capture holds.
 fn align_to_surface(
     frame: Capture,
     hwnd: HWND,
@@ -765,10 +719,8 @@ struct Cause {
     ceiling: bool,
 }
 
-/// One capture route's answer: the frame, or the route's labelled cause appended to
-/// `causes`. This is the one place the route rule is stated — a route that returns an
-/// empty or all-black frame is a FAILURE, labelled with the route that produced it,
-/// and the next route runs.
+/// The one place the route rule is stated: an empty or all-black frame is a FAILURE, labelled with
+/// the route that produced it, and the next route runs.
 fn take_route(
     route: anyhow::Result<Capture>,
     label: &str,
@@ -788,10 +740,8 @@ fn take_route(
     None
 }
 
-/// Whether a frame carries no picture at all: every pixel is at or below
-/// [`BLACK_LEVEL`]. The whole buffer is scanned — sampling a stride can call a small
-/// mostly-black window (one line of text in a 100x30 frame) blank and report a
-/// failure for a capture that worked.
+/// Every pixel is at or below [`BLACK_LEVEL`]. The whole buffer is scanned: sampling a stride can
+/// call a small mostly-black window blank and fail a capture that worked.
 fn is_blank(capture: &Capture) -> bool {
     if capture.width == 0 || capture.height == 0 {
         return true;
@@ -808,10 +758,8 @@ fn is_blank(capture: &Capture) -> bool {
         .any(|pixel| pixel[0] > BLACK_LEVEL || pixel[1] > BLACK_LEVEL || pixel[2] > BLACK_LEVEL)
 }
 
-/// Every route failed: one error naming each route and its cause. The category is the
-/// binding reason — `degraded` when at least one route was refused at the capture
-/// ceiling ([`core::is_ceiling_refusal`]), `unsupported` when none was — and every
-/// route's cause is listed either way.
+/// The category is the binding reason: `degraded` when at least one route was refused at the
+/// ceiling ([`core::is_ceiling_refusal`]), `unsupported` when none was.
 fn no_frame_error(target: &str, causes: &[Cause]) -> anyhow::Error {
     let kind = if causes.iter().any(|cause| cause.ceiling) {
         core::ERR_DEGRADED

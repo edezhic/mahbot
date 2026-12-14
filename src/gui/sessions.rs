@@ -1,10 +1,8 @@
-//! Sessions dashboard page — view and manage conversation sessions. The dashboard's Cmd+K
-//! shortcut is the only way in.
+//! Sessions dashboard page — view and manage conversation sessions. The dashboard's Cmd+K shortcut
+//! is the only way in.
 //!
-//! The list is a live projection of the registry, not a snapshot: a session whose agent is running
-//! is pinned to the top for as long as it runs — including one that has not stored its first
-//! message yet — and rows are re-read on every runtime tick, so the page converges on its own.
-//! See [`session_rows`].
+//! The list is a live projection of the registry: a session whose agent is running is pinned to the
+//! top for as long as it runs, and rows are re-read on every runtime tick ([`session_rows`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -32,29 +30,24 @@ use super::session_view::{self, ParsedBody, SessionEntry, ToolCallEntry};
 use super::theme;
 use super::widgets::{self, BubbleSide, align_bubble, selectable_text};
 
-/// Fraction of the transcript row width a chat bubble occupies (FillPortion 3 of a 3:1 row); the
-/// collapse measurement narrows the measured width to the bubble body.
+/// Fraction of the transcript row width a chat bubble occupies (FillPortion 3 of a 3:1 row).
 const BUBBLE_BODY_RATIO: f32 = 0.75;
 
-/// Delay before a click-scheduled collapse applies: the widget's double-click window (300 ms) plus
-/// a small margin, so a double-click's first click does not collapse before the second lands.
+/// Delay before a click-scheduled collapse applies: the widget's 300 ms double-click window plus a
+/// margin.
 const COLLAPSE_COMMIT_DELAY: Duration = Duration::from_millis(350);
 
 /// Max characters for the card title before an ellipsis.
 const CARD_TITLE_MAX_CHARS: usize = 32;
 
-/// Max characters of the branch identifier inside a custom-role card title — half the title
-/// budget, so the role name keeps the rest.
+/// Max characters of the branch identifier inside a custom-role card title (half the title budget).
 const CARD_TITLE_BRANCH_MAX_CHARS: usize = CARD_TITLE_MAX_CHARS / 2;
 
-/// Shared transcript render context: the flat session ledger, its per-entry parsed bodies, the
-/// element expansion set, the collapse-measurement cache, the text measurement width, and whether
-/// the ledger can be truncated (a stored, idle session).
 struct TranscriptCtx<'a> {
     entries: &'a [SessionEntry],
     entry_md: &'a [Option<ParsedBody>],
     /// Root folder of the conversation's workspace; a relative file marker resolves against it.
-    /// Owned because the `responsive` closure that builds the transcript is a `move` closure.
+    /// Owned for the `move` closure.
     workspace_root: Option<PathBuf>,
     expanded: &'a HashSet<(usize, usize)>,
     measure_cache: &'a RefCell<HashMap<(usize, usize), MessageMeasure>>,
@@ -67,18 +60,15 @@ pub(crate) enum SessionsMessage {
     Settled(Result<Vec<SessionMetadata>, String>),
     SelectSession(String),
     SessionMessages(String, Vec<ChatMessage>),
-    /// A transcript read failure. `key` is the session the failed read belongs to.
     SessionError {
         key: String,
         error: String,
     },
-    /// Toggle an element's collapsed preview / full content, keyed by `id`.
     ToggleExpand(usize, usize),
 
     /// The second click of a double-click on a collapsible element: cancel the scheduled collapse.
     ToggleCancel(usize, usize),
 
-    /// Apply a collapse previously scheduled by [`SessionsMessage::ToggleExpand`].
     ToggleCommit(usize, usize),
 
     ScrollChanged(scrollable::Viewport),
@@ -91,7 +81,6 @@ pub(crate) enum SessionsMessage {
         workspace: Option<PathBuf>,
     },
 
-    /// A [`SessionsMessage::RevealFile`] finished: an error becomes an error toast.
     FileRevealed(Result<(), String>),
 
     Toast(ToastMessage),
@@ -108,8 +97,6 @@ pub(crate) enum SessionsMessage {
         deleted: usize,
     },
 
-    /// Coalesced runtime-change tick (250 ms): re-read the list so rows that started or stopped
-    /// are reflected.
     RuntimeChanged,
 }
 
@@ -118,43 +105,32 @@ struct CachedSessionItem {
     agent_id: String,
     /// Agent role parsed from the metadata role string (`None` renders the fallback).
     role: Option<crate::Role>,
-    /// User name when present and non-empty, otherwise the workspace name.
     title: String,
     workspace_name: Option<String>,
     custom_role: Option<String>,
     custom_identifier: Option<String>,
-    /// Pre-formatted message count, `None` only for a running agent whose first message is not
-    /// stored yet.
+    /// Pre-formatted message count, `None` for a running agent whose first message is not stored
+    /// yet.
     msg_count_label: Option<String>,
-    /// Pre-formatted compact token count (the Running Agents format).
     token_label: Option<String>,
-    /// Last activity — the value the time column shows and the list orders by. A synthesised row
-    /// (a run that has not stored its first message) carries the run's start.
     last_activity: chrono::DateTime<chrono::Utc>,
     timestamp_label: String,
     activity: SessionActivity,
 }
 
-/// What a session's agent is doing right now — the whole difference between a live row and a
-/// stored one.
+/// What a session's agent is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionActivity {
     Idle,
-    /// A registered agent is working in it: the row is pinned to the top of the list.
     Working,
-    /// A registered agent was frozen by a workspace pause. It stops at its next checkpoint, so the
-    /// row keeps its normal place.
+    /// A registered agent was frozen by a workspace pause, so the row keeps its normal place.
     Paused,
 }
 
 impl CachedSessionItem {
-    /// The row's title as the list shows it. A custom-role session is titled by its role — and its
-    /// branch, when named — instead of the user/workspace name every other role shows; a worker
-    /// branch is titled `Worker · <branch>` so it is distinguishable from a single worker run.
-    ///
-    /// A workspace's manager and maintainer belong to exactly one managed workspace, so their rows
-    /// are titled by its managed name (never the folder basename, never the account name); once it
-    /// is no longer managed the row shows the role alone rather than a stale name.
+    /// The row's title as the list shows it: a custom-role session by its role and branch, a worker
+    /// branch as `Worker · <branch>`, a managed workspace's manager or maintainer by its managed
+    /// name.
     fn display_title(&self, workspaces: &HashMap<String, Workspace>) -> String {
         match (self.role, self.custom_role.as_deref()) {
             (Some(crate::Role::Custom), Some(name)) => {
@@ -177,7 +153,6 @@ impl CachedSessionItem {
     }
 }
 
-/// The compact ` · <branch>` suffix a branch row carries, under the title budget.
 fn branch_suffix(identifier: &str) -> String {
     format!(
         " · {}",
@@ -185,8 +160,7 @@ fn branch_suffix(identifier: &str) -> String {
     )
 }
 
-/// Card title for a custom-role row: the compact `name · branch` spelling under the title budget,
-/// the identifier capped at half of it.
+/// Card title for a custom-role row: the compact `name · branch` spelling under the title budget.
 fn custom_role_title(name: &str, identifier: Option<&str>) -> String {
     let Some(identifier) = identifier else {
         return crate::util::truncate(name, CARD_TITLE_MAX_CHARS);
@@ -196,17 +170,9 @@ fn custom_role_title(name: &str, identifier: Option<&str>) -> String {
     format!("{}{suffix}", crate::util::truncate(name, room))
 }
 
-/// The session list's rows, in display order.
-///
-/// A working agent's session is pinned into a leading block for as long as it runs, so a run in
-/// progress is never lost below the fold; the block boundary is deliberate, so a pinned row with
-/// older activity still sits above a fresher idle row. Both blocks are ordered by last activity,
-/// freshest first — the value each row's time column shows — with the agent id breaking ties. A
-/// paused (frozen) agent is not working, so its row keeps its idle place.
-///
-/// A registered agent whose first message is not stored yet gets a synthesised row from what the
-/// registry knows, ordered by the run's start: the time that row displays. Rows are keyed by
-/// `agent_id`, so it is replaced by the stored one as soon as the first message lands.
+/// The session list's rows, in display order: working agents pinned into a leading block, both
+/// blocks ordered by last activity, with the agent id breaking ties. A registered agent whose first
+/// message is not stored yet gets a synthesised row from what the registry knows.
 fn session_rows(
     sessions: &[SessionMetadata],
     agents: &[crate::agent::registry::AgentHandle],
@@ -264,7 +230,6 @@ fn session_rows(
             activity,
         });
     }
-    // Descending on both keys: pinned rows first, then freshest activity first.
     let pinned = |row: &CachedSessionItem| row.activity == SessionActivity::Working;
     rows.sort_by(|a, b| {
         pinned(b)
@@ -283,8 +248,7 @@ fn session_activity(handle: Option<&crate::agent::registry::AgentHandle>) -> Ses
     }
 }
 
-/// The root a transcript's relative `[FILE:…]` markers resolve against: the conversation's
-/// workspace, or the selected one.
+/// The root a transcript's relative `[FILE:…]` markers resolve against.
 fn workspace_root_for(name: &str, workspaces: &HashMap<String, Workspace>) -> Option<PathBuf> {
     if let Some(user) = crate::users::personal_user_name(name) {
         return Some(crate::users::personal_workspace_path(user));
@@ -296,57 +260,32 @@ fn workspace_root_for(name: &str, workspaces: &HashMap<String, Workspace>) -> Op
 }
 
 pub(crate) struct SessionsState {
-    /// The stored session rows, re-read on page entry and on every runtime tick
-    /// so rows that appear, grow or finish converge without the user leaving the page.
     sessions: super::common::PolledList<SessionMetadata>,
     selected_session: Option<String>,
     entries: Vec<SessionEntry>,
-    /// Per-entry parsed bodies, parallel to `entries` (parsed from the
-    /// ledger via `session_view::parse_entry_bodies`).
     entry_md: Vec<Option<ParsedBody>>,
-    /// The root this transcript's relative marker targets resolve against: the
-    /// selected session's workspace, resolved when its messages load.
     workspace_root: Option<PathBuf>,
-    /// For each entry, the index of the stored `sessions` row it was built from
-    /// (see `session_view::build_ledger_with_sources`). `None` while the ledger
-    /// has no stored-row identity: before the first stored load, and after any
-    /// live merge — those indices are in-memory history positions, and a
-    /// running agent may have rewritten the stored rows since the load. The
-    /// truncate action is offered only while this is `Some` on an idle session,
-    /// and comes back only on re-select, which reloads the stored ledger.
+    /// For each entry, the index of the stored `sessions` row it was built from. `None` before the
+    /// first stored load and after any live merge — those indices are in-memory history positions.
     entry_rows: Option<Vec<usize>>,
     selected_loading: bool,
-    /// Last transcript read failure for the selected session. Rendered in the
-    /// transcript pane (instead of the previous/empty transcript) until a
-    /// successful load or a new selection clears it.
     selected_error: Option<String>,
-    /// Elements the user expanded beyond their collapsed preview, keyed by
-    /// (entry index, element index within entry): 0 = body/narration,
-    /// 1 = thinking block, 2+j = result block of call `j`. Cleared on
-    /// session switch.
+    /// Elements the user expanded, keyed by (entry index, element index within entry): 0 =
+    /// body/narration, 1 = thinking block, 2+j = result block of call `j`. Cleared on session
+    /// switch.
     expanded: HashSet<(usize, usize)>,
-    /// Expanded elements whose click-scheduled collapse is waiting out the
-    /// double-click window (keyed like `expanded`). The second click of a
-    /// double-click removes the entry — the double-click belongs to word/line
-    /// selection — and a later [`SessionsMessage::ToggleCommit`] applies the
-    /// collapse only if the entry survived. Cleared on session switch.
+    /// Expanded elements whose click-scheduled collapse is waiting out the double-click window: the
+    /// second click of a double-click cancels it. Cleared on session switch.
     pending_collapses: HashSet<(usize, usize)>,
-    /// Per-element collapse measurement cache, keyed like `expanded`. The
-    /// ledger only appends or drops its tail, so a surviving entry keeps its
-    /// index and its key stays valid — only new elements are measured lazily.
-    /// Mutated during layout (the bubble width is only known there), hence `RefCell`.
+    /// Per-element collapse measurement cache, keyed like `expanded`. Mutated during layout, hence
+    /// `RefCell`.
     measure_cache: RefCell<HashMap<(usize, usize), MessageMeasure>>,
-    /// Cached session list display data. Rebuilt whenever the row set changes —
-    /// a settled read or a runtime tick (which also moves relative-time labels
-    /// and the live rows). `view()` builds widgets from this data on every frame.
+    /// Cached session list display data, rebuilt whenever the row set changes.
     cached_session_items: Option<Vec<CachedSessionItem>>,
-    /// A read was asked for while one was in flight: its rows are stale by the
-    /// time they land, so one more read follows the settled one. This is what
-    /// makes the last event of a burst count.
+    /// A read was asked for while one was in flight, so one more follows the settled one.
     refresh_pending: bool,
 
-    /// Stable scrollable ID for the transcript area, preserves scroll position
-    /// across widget rebuilds.
+    /// Stable scrollable ID for the transcript area, preserving scroll position across rebuilds.
     scrollable_id: Id,
     auto_scroll_enabled: bool,
 }
@@ -373,9 +312,8 @@ impl SessionsState {
     }
 
     /// Re-read the session list: entering the page, every runtime tick, and after a delete or
-    /// truncation. A read already in flight makes this a no-op that queues one more read for when
-    /// it settles, so ticks never pile up and the last change of a burst is never lost. A failed
-    /// read keeps the rows already on screen.
+    /// truncation. A read already in flight queues one more, so the last change of a burst is never
+    /// lost.
     pub(crate) fn refresh(&mut self) -> Task<SessionsMessage> {
         if !self.sessions.begin() {
             self.refresh_pending = true;
@@ -411,7 +349,6 @@ impl SessionsState {
         match msg {
             SessionsMessage::Settled(result) => {
                 self.sessions.settle(result);
-                // The selected session's workspace may only be named now: adopt it.
                 if self.adopt_workspace_root(workspaces) {
                     self.entry_md = session_view::parse_entry_bodies(
                         &self.entries,
@@ -432,8 +369,7 @@ impl SessionsState {
                 self.expanded.clear();
                 self.pending_collapses.clear();
                 // The measurement cache is cleared in SessionMessages when the new session's
-                // messages arrive; a failure renders the error rather than the previous transcript.
-                // Do NOT set auto_scroll_enabled here — ScrollChanged owns it.
+                // messages arrive.
                 Task::perform(
                     async move {
                         let store = crate::session::store();
@@ -452,10 +388,8 @@ impl SessionsState {
                 if self.selected_session.as_deref() == Some(&key) {
                     let (mut entries, mut rows) =
                         session_view::build_ledger_with_sources(&messages);
-                    // An unreadable message's row is written by the conversation's next turn; until
-                    // then the line itself stands in, so the owner does not have to wait for a turn
-                    // to see that something arrived and was not read. A pending line has no stored
-                    // row, and a cut past the end deletes nothing.
+                    // An unreadable message's row is written by the next turn; until then the line
+                    // itself stands in.
                     let pending = crate::session::unreadable::pending_lines(&key);
                     if !pending.is_empty() {
                         let (lines, _) = session_view::build_ledger_with_sources(&pending);
@@ -469,18 +403,15 @@ impl SessionsState {
                         &self.entries,
                         self.workspace_root.as_deref(),
                     );
-                    // Fresh session load: reset the measurement cache.
                     self.measure_cache.borrow_mut().clear();
                     self.pending_collapses.clear();
                     self.selected_loading = false;
                     self.selected_error = None;
-                    // Snap to bottom so the user sees the most recent messages.
                     return iced::widget::operation::snap_to_end(self.scrollable_id.clone());
                 }
                 Task::none()
             }
             SessionsMessage::SessionError { key, error } => {
-                // A slow read for a session the user has since left must not land.
                 if self.selected_session.as_deref() == Some(&key) {
                     self.selected_error = Some(error);
                     self.selected_loading = false;
@@ -530,8 +461,7 @@ impl SessionsState {
                 }
                 // A read in flight may predate the delete and would put the row back.
                 let refresh = self.refresh();
-                // Only claim a "Deleted" success when a real row removal happened; an
-                // already-absent session just vanishes from the list without an inaccurate toast.
+                // Only claim a "Deleted" success when a real row removal happened.
                 let toast = if deleted {
                     Task::done(SessionsMessage::Toast(ToastMessage::Deleted))
                 } else {
@@ -574,9 +504,6 @@ impl SessionsState {
                 entry,
                 deleted,
             } => {
-                // A no-op cut has nothing to drop. A live merge landing between the click and this
-                // reply can at worst prune at a stale index — cosmetic: the store cut is durable
-                // and a re-select corrects the view.
                 if deleted > 0 && self.selected_session.as_deref() == Some(key.as_str()) {
                     self.entries.truncate(entry);
                     self.entry_md.truncate(entry);
@@ -588,7 +515,6 @@ impl SessionsState {
                     self.measure_cache
                         .borrow_mut()
                         .retain(|(i, _), _| *i < entry);
-                    // The card's count renders from the list snapshot: drop the cached one.
                     if let Some(session) = self
                         .sessions
                         .entries_mut()
@@ -616,8 +542,7 @@ impl SessionsState {
         }
     }
 
-    // Click-to-toggle of one collapsible element: expanding applies immediately, collapsing waits
-    // out the double-click window.
+    // Expanding applies immediately, collapsing waits out the double-click window.
     fn handle_toggle_expand(&mut self, i: usize, j: usize) -> Task<SessionsMessage> {
         let key = (i, j);
         if self.expanded.contains(&key) {
@@ -690,9 +615,6 @@ impl SessionsState {
     ///
     /// Append-oriented and diffed by the longest common entry prefix, so markdown re-parsing is
     /// limited to the changed tail and measurement-cache keys of unchanged entries stay valid.
-    /// Index-keyed expansion sets stay valid because the tail is append-only and out-of-range keys
-    /// are harmless. Snapshot lookup doubles as the running check — `None` when the agent is not
-    /// running; a recycled agent id surfaces the new run's fresh holder, replacing the transcript.
     fn merge_selected_transcript(
         &mut self,
         workspaces: &HashMap<String, Workspace>,
@@ -707,8 +629,7 @@ impl SessionsState {
             return Task::none();
         };
         let mut live = session_view::build_ledger(&snapshot.history);
-        // A pending unreadable line is not in the in-memory history yet — the next turn writes it —
-        // so it is shown here until then.
+        // A pending unreadable line is not in the in-memory history yet, so it is shown here.
         let pending = crate::session::unreadable::pending_lines(key);
         if !pending.is_empty() {
             live.extend(session_view::build_ledger(&pending));
@@ -755,7 +676,6 @@ impl SessionsState {
         if !self.sessions.loaded() {
             content = content.push(widgets::scroll_h_inset(widgets::loading_text()));
         } else if let Some(cached) = self.cached_session_items.as_ref() {
-            // Session list on the left side — built from cached display data.
             let mut session_list = Column::new().spacing(theme::SPACE_4);
             for item in cached {
                 let is_selected = self.selected_session.as_deref() == Some(&item.agent_id);
@@ -858,7 +778,6 @@ impl SessionsState {
                 )
                 .style(theme::surface_card_style);
 
-                // A synthesised row has no stored session behind it, so there is nothing to act on.
                 let sess_row: Element<'_, SessionsMessage> = if item.msg_count_label.is_some() {
                     ContextMenu::new(
                         card,
@@ -889,7 +808,6 @@ impl SessionsState {
                     .padding(theme::PAD_16)
                     .into()
             } else if let Some(err) = self.selected_error.as_deref() {
-                // The transcript read failed: render the failure where the transcript would be.
                 container(widgets::error_banner_fill(err))
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -909,8 +827,7 @@ impl SessionsState {
                 let scrollable_id = self.scrollable_id.clone();
                 responsive(move |size| {
                     // The transcript scrollable wrapper adds 8px padding per side, so the content
-                    // width is
-                    // narrower than the row.
+                    // width is narrower.
                     let text_width = ((size.width - 16.0) * BUBBLE_BODY_RATIO - 24.0).max(0.0);
                     let ctx = TranscriptCtx {
                         entries,
@@ -959,7 +876,6 @@ impl SessionsState {
             ));
         }
 
-        // The page-level dialog slot is stacked above the padded page, as on every other page.
         widgets::page_with_dialog(content, widgets::no_dialog())
     }
 }
@@ -1013,15 +929,11 @@ fn bubble_row(
     row.push(align_bubble(bubble, side)).into()
 }
 
-/// Resolve the collapse measurement for an element at the current `text_width`, measuring on
-/// cache miss (cached per element and width). Returns the wrapped-line count and — only when
-/// `need_preview` is set (the element is currently collapsed) — its 3-line plain-text preview, so
-/// expanded elements do not pay a per-frame preview clone. `font_size` is the body size the element
-/// renders at; `body` is how the text is drawn, so the measurement matches it.
+/// Resolve the collapse measurement for an element at the current `text_width`, measuring on cache
+/// miss.
 ///
-/// Stale-fingerprint semantics: a cache hit with the same content length and `font_size` is reused
-/// when its width bucket still matches, re-measured via [`re_measure`] when only the bucket moved,
-/// and otherwise replaced by a fresh measurement.
+/// A cache hit with the same content length and `font_size` is reused when its width bucket still
+/// matches, re-measured via [`re_measure`] when only the bucket moved, and otherwise replaced.
 #[expect(
     clippy::float_cmp,
     reason = "font sizes are theme constants passed verbatim; exact identity is intended"
@@ -1057,9 +969,7 @@ fn element_measurement(
     )
 }
 
-/// The 3-line preview when the element is collapsed, the expanded element otherwise. A collapsing
-/// element always has a preview (`MessageMeasure` sets one with the line count that collapses it),
-/// but a caller that asks without one gets the full body rather than a panic on the draw path.
+/// The 3-line preview when the element is collapsed, the expanded element otherwise.
 fn collapsible_text_block(
     collapses: bool,
     is_expanded: bool,
@@ -1085,8 +995,7 @@ fn collapsible_text_block(
     .into()
 }
 
-/// Wrap an element in the click-to-toggle area when it can collapse (a short
-/// click anywhere toggles, drag selection keeps working).
+/// Wrap an element in the click-to-toggle area when it can collapse.
 fn click_toggle(
     key: (usize, usize),
     active: bool,
@@ -1103,11 +1012,8 @@ fn click_toggle(
     }
 }
 
-/// Shared collapse-state preamble for the transcript's collapsible elements:
-/// returns `(is_expanded, collapses, preview)` — whether the user expanded the
-/// element, whether it renders more than [`MAX_PREVIEW_LINES`] wrapped lines
-/// at `font_size` (measured at the bubble body width, the way `body` draws it),
-/// and the measured 3-line preview if it can collapse.
+/// The collapse state of one element: whether the user expanded it, whether it renders more than
+/// [`MAX_PREVIEW_LINES`] wrapped lines, and its measured 3-line preview.
 fn collapse_state(
     ctx: &TranscriptCtx<'_>,
     key: (usize, usize),
@@ -1128,13 +1034,8 @@ fn collapse_state(
     (is_expanded, wrapped_lines > MAX_PREVIEW_LINES, preview)
 }
 
-/// A plain-text collapsible element with the 3-line measured collapse rule:
-/// when it renders more than [`MAX_PREVIEW_LINES`] wrapped lines and is not
-/// expanded, a 3-line preview (with an "ellipsis" marker) is shown; otherwise
-/// the full selectable text. The whole element is click-to-toggle when it can
-/// collapse, so the selectable text stays drag-selectable. The measurement
-/// stays at [`theme::MARKDOWN_TEXT_SIZE`] (the text renders at 11px) — the
-/// err-toward-collapsing bias.
+/// A plain-text collapsible element with the 3-line measured collapse rule. The measurement stays
+/// at [`theme::MARKDOWN_TEXT_SIZE`] — the err-toward-collapsing bias.
 fn plain_collapsible<'a>(
     ctx: &TranscriptCtx<'a>,
     key: (usize, usize),
@@ -1197,8 +1098,7 @@ fn thinking_block<'a>(
     click_toggle(key, collapses, whole)
 }
 
-/// The message/narration body with the 3-line collapse rule: a collapsed body draws its
-/// plain-text preview, an expanded one the parsed markdown.
+/// The message/narration body with the 3-line collapse rule.
 fn body_block<'a>(
     ctx: &TranscriptCtx<'a>,
     key: (usize, usize),
@@ -1428,9 +1328,6 @@ mod tests {
 
     #[test]
     fn a_session_of_real_content_draws() {
-        // A word with no break opportunity and a block of many lines, each long enough to pass the
-        // three-line preview budget at the widest width the test measures: what the shaping path
-        // is asked to lay out is that shape, not a fixed number of characters.
         let long_word = "😀".repeat(800);
         let long_block = "Zeile mit Umlauten äöü ß\n".repeat(40);
         let multi_byte = concat!(

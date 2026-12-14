@@ -1,20 +1,15 @@
-//! The current process's access token, and the SID bytes of one of its information classes.
-//!
-//! Two callers read the same facts off this process's own token — the temp root's ownership check
-//! (`temp`) and the termination refusal's access list (`process_guard`) — so the two-pass
-//! `GetTokenInformation` shape lives here once.
+//! The process's access token and a SID out of one of its information classes: two callers read the
+//! same facts, so the two-pass `GetTokenInformation` shape lives here once.
 
 use windows_sys::Win32::Foundation::HANDLE;
 
-/// The current process's access token, opened for querying only. The caller closes it.
+/// The current process's access token, opened for querying only; the caller closes it.
 pub(crate) fn open_process_token() -> anyhow::Result<HANDLE> {
     use windows_sys::Win32::Security::TOKEN_QUERY;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    // A null handle: `HANDLE` is a pointer in `windows_sys`.
     let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: `GetCurrentProcess` is a pseudo-handle (no close needed) and
-    // `token` is a distinct local written only by the call.
+    // SAFETY: `GetCurrentProcess` is a pseudo-handle; `token` is a local written only here.
     let opened = unsafe {
         OpenProcessToken(
             GetCurrentProcess(),
@@ -31,15 +26,12 @@ pub(crate) fn open_process_token() -> anyhow::Result<HANDLE> {
     Ok(token)
 }
 
-/// The SID bytes of a token's `TokenUser`/`TokenOwner` information class, copied out of a two-pass
-/// `GetTokenInformation` buffer.
 pub(crate) fn token_sid(token: HANDLE, class: i32) -> anyhow::Result<Vec<u8>> {
     use windows_sys::Win32::Security::{GetTokenInformation, PSID};
 
     let mut len = 0_u32;
-    // First pass: the call is expected to fail with ERROR_INSUFFICIENT_BUFFER,
-    // so its return value is only informational — `len` is what is used.
-    // SAFETY: a null buffer with length 0 is the documented size query.
+    // First pass: fails with ERROR_INSUFFICIENT_BUFFER by design; only `len` is used.
+    // SAFETY: a null buffer of length 0 is the documented size query.
     unsafe {
         GetTokenInformation(
             token,
@@ -56,7 +48,7 @@ pub(crate) fn token_sid(token: HANDLE, class: i32) -> anyhow::Result<Vec<u8>> {
         ));
     }
     let mut buf = vec![0_u8; len as usize];
-    // SAFETY: `buf` is a valid writable allocation of the length just reported.
+    // SAFETY: `buf` is writable for the length just reported.
     let ok = unsafe {
         GetTokenInformation(
             token,
@@ -72,23 +64,20 @@ pub(crate) fn token_sid(token: HANDLE, class: i32) -> anyhow::Result<Vec<u8>> {
             std::io::Error::last_os_error()
         ));
     }
-    // SAFETY: both `TokenUser` (`TOKEN_USER`) and `TokenOwner` (`TOKEN_OWNER`)
-    // report a structure whose only leading member is the SID pointer, so the
-    // buffer's first word is it. It is read unaligned because the byte buffer
-    // carries no alignment guarantee, and the SID it points at lives inside
-    // `buf`, which outlives the copy.
+    // SAFETY: both `TokenUser` (`TOKEN_USER`) and `TokenOwner` (`TOKEN_OWNER`) report a structure
+    // whose only leading member is the SID pointer, read unaligned (a byte buffer gives no
+    // alignment) out of `buf`, which outlives the copy.
     let sid = unsafe { buf.as_ptr().cast::<PSID>().read_unaligned() };
     copy_sid(sid)
 }
 
-/// Copy a SID's bytes out of the structure that owns them.
 pub(crate) fn copy_sid(sid: windows_sys::Win32::Security::PSID) -> anyhow::Result<Vec<u8>> {
     use windows_sys::Win32::Security::GetLengthSid;
 
     if sid.is_null() {
         anyhow::bail!("security descriptor reports no owner SID");
     }
-    // SAFETY: `sid` points at a valid SID owned by a buffer that outlives this call.
+    // SAFETY: `sid` is a valid SID whose buffer outlives this call.
     let len = unsafe { GetLengthSid(sid) };
     if len == 0 {
         return Err(anyhow::anyhow!(
@@ -96,7 +85,6 @@ pub(crate) fn copy_sid(sid: windows_sys::Win32::Security::PSID) -> anyhow::Resul
             std::io::Error::last_os_error()
         ));
     }
-    // SAFETY: `GetLengthSid` reports the SID's byte length and the SID is not
-    // mutated for the duration of the copy.
+    // SAFETY: `GetLengthSid` reports the byte length; the SID is not mutated meanwhile.
     Ok(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), len as usize) }.to_vec())
 }

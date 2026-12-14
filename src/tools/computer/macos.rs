@@ -1,114 +1,44 @@
-//! macOS [`Backend`] for the Computer tool: AX accessibility (observe/act),
-//! CGEvent raw input, and ScreenCaptureKit capture. Non-`Send` platform objects
-//! are created and dropped inside the blocking closure of the call that uses them
-//! ([`with_platform`]) — never in struct state or across an await. The one path
-//! outside such a closure is the grant diagnosis ([`permission_error`]), which
-//! resolves the responsible application's name synchronously.
+//! macOS [`Backend`] for the Computer tool: AX accessibility (observe/act), CGEvent raw input,
+//! ScreenCaptureKit capture. Non-`Send` platform objects live and die inside the blocking closure
+//! of the call that uses them ([`with_platform`]), never in struct state.
 //!
-//! # Foreign failures
+//! An Objective-C exception is not a Rust panic and an uncaught one ends the process, so every
+//! async entry runs behind [`with_platform`]: blocking body off the async worker,
+//! [`catching_foreign`], an autorelease pool (tokio workers have none). AX C functions are not
+//! messages, so the call boundary is the widest catch point.
 //!
-//! An Objective-C exception is not a Rust panic, so Rust cannot contain it: an
-//! uncaught unwind ends the process and the panic guard aborts on it. Every async
-//! [`Backend`] entry therefore runs behind [`with_platform`] — the blocking body off
-//! the async worker, behind [`catching_foreign`], inside an autorelease pool — which
-//! turns such an exception into a `framework-failed` failure of the call. The pool is
-//! not decoration: these calls run on tokio worker threads that have none, so without
-//! it every autoreleased object survives until the thread does. The AX C functions are
-//! not messages, so the bindings offer no per-site wrapper: the call boundary is the
-//! widest point an exception can still be caught at.
+//! Every API creates input for a locked screen and reports it delivered, so the session state is
+//! read first ([`desktop_unavailable_blocking`]). One AX exchange is bounded by the process-wide
+//! messaging timeout ([`install_messaging_timeout`], [`core::EXCHANGE_DEADLINE`]), the call as a
+//! whole by one [`core::Budget`], re-checked between exchanges because the walk runs in a blocking
+//! frame no timer can interrupt. macOS 14 is the floor and the ScreenCaptureKit still API is
+//! exactly that old, so [`sck_available`] guards every use.
 //!
-//! What runs outside that boundary is guarded where it runs, and a failure there has
-//! no call left to fail, so it is logged and dropped: the grant prompt thread, the
-//! grant-name lookup of [`permission_error`], the main-queue exchange of
-//! [`on_ax_thread`] and the completion handlers the system invokes ([`contained`]).
+//! Answers are checked before use: AX arrays are filtered to the member type they are read as, AX
+//! strings are cut at the product's cap before a character is copied, and every frame copy is
+//! charged to the call's budget. A window target carries the identity this backend gave it — a
+//! retained AX window element ([`HELD_WINDOWS`]) — so a stored id resolves to that very window, and
+//! a closed one fails as `surface-gone`; an app target is the application's own focused window.
+//! Stills are matched to ScreenCaptureKit's list by owning process and frame (`find_sc_window`),
+//! never by title, and a minimized window is refused wherever its frame would be reported or used.
+//! Order comes from the compositor's list and what lies under a point from the system's hit test
+//! ([`window_at_point`]), not from comparing frames; a window on a Space no display shows is
+//! refused ([`off_active_desktop`], [`core::other_desktop`]). Input pinned to a window is raised
+//! and verified to be the window the server would deliver to ([`ensure_window_receives`]); one
+//! that cannot be brought forward fails with nothing sent.
 //!
-//! Answers are checked before they are used: AX arrays are filtered to the member type
-//! they are read as ([`typed_members`]), AX strings are cut at the product's cap by
-//! length before a character is copied ([`attribute_text`]), and a capture size is
-//! validated before it reaches the framework. Every frame copy and composite is
-//! charged to the call's budget ([`core::CAPTURE_BUDGET_PIXELS`]).
+//! A bare binary has no privacy identity: macOS attributes every grant to the RESPONSIBLE PROCESS —
+//! here the terminal the daemon was started from, which a detached daemon keeps. The owner grants
+//! Accessibility, input sending and Screen Recording to it once, and the grants survive rebuilds
+//! and self-updates.
 //!
-//! # A session that cannot receive the call
-//!
-//! Every API below creates input for a locked screen and reports it as delivered, and
-//! a still of one is a still of the lock screen. The state is read from the system's
-//! own session record before any call that needs the desktop
-//! ([`desktop_unavailable_blocking`]). A running screensaver is deliberately not
-//! inferred: a false refusal on a working session would cost more than the call's own failure.
-//!
-//! # Deadlines
-//!
-//! One AX exchange is bounded by the process-wide messaging timeout this backend sets
-//! on the system-wide element before its first one ([`install_messaging_timeout`],
-//! [`core::EXCHANGE_DEADLINE`], not shorter than the default applications rely on).
-//! One [`core::Budget`] per call bounds the whole of it; the walk checks the budget
-//! between exchanges because it runs inside a blocking frame no timer can interrupt.
-//!
-//! # Surfaces and identity
-//!
-//! A window target carries the identity this backend gave it when it was enumerated —
-//! a retained AX window element ([`HELD_WINDOWS`]) — so a stored id resolves to that
-//! very window, live; a closed or replaced one fails as `surface-gone` instead of
-//! becoming another window of the same application. An app target names no window: it
-//! is the application's own focused window, re-resolved per call.
-//!
-//! Stills are matched to ScreenCaptureKit's list by owning process and frame
-//! (`find_sc_window`), never by title alone or by position, and a minimized window is
-//! refused wherever its frame would be reported or used. The `screen` target is
-//! composited at the densest attached display's scale.
-//!
-//! Input pinned to a window is raised and then verified to be the window the server
-//! would deliver to ([`ensure_window_receives`]); when it could not be brought forward
-//! the call fails with nothing sent.
-//!
-//! # What is in front, and what lies under a point
-//!
-//! *Which window is in front* comes from the compositor's on-screen list
-//! ([`compositor_windows`]); a listing attributes that order to the windows it read and
-//! counts those with no entry as unplaced. *What lies under a point* comes from the
-//! system's hit test ([`window_at_point`]), not from comparing frames: the Dock's window
-//! spans the whole display while its bar is only part of it. Every window the hit test
-//! resolves is in the way, since a refusal the caller can retry beats a click that
-//! lands somewhere unexpected. The addressed window is recognised by its frame
-//! ([`core::same_frame`]), never by its title.
-//!
-//! A window on a Space no display is showing is a third question, answered by the window
-//! server's own records ([`off_active_desktop`]): a still, or a point-aimed action, aimed at a
-//! window on none of the shown Spaces is refused ([`core::other_desktop`]). A minimized window
-//! keeps its own refusal, and a question the window server cannot answer — no SkyLight, a window
-//! in no Space, Stage Manager moving a window off screen inside its own Space — is never a
-//! refusal.
-//!
-//! # Availability
-//!
-//! macOS 14 is the product's floor and the ScreenCaptureKit still API is exactly that
-//! old, so [`sck_available`] guards every use of it: below the floor capture degrades to
-//! an honest error while observe/act keep working. Messaging a class or selector the
-//! running system lacks aborts the process, so nothing newer than the floor may be
-//! called unguarded.
-//!
-//! # Privacy grants
-//!
-//! A bare binary has no privacy identity: macOS attributes every grant to the
-//! RESPONSIBLE PROCESS, which for this product is the terminal the daemon was started
-//! from — a detached daemon keeps it. The owner grants Accessibility, input sending and
-//! Screen Recording to that terminal once, and the grants survive rebuilds and
-//! self-updates. Accepted consequence: every process started from the same terminal
-//! shares them, and a daemon started another way has none until that thing is granted
-//! too. A missing grant is requested and, when still missing, reported by
-//! [`permission_error`].
-//!
-//! # Our own windows
-//!
-//! An accessibility request addressed to mahbot's own window is answered inside this
-//! process, on its main thread. From a worker thread it is not a clean failure: raising
-//! the window or acting on an element traps the process with SIGTRAP, while writing a
-//! value waits forever. Every AX exchange aimed at our own process therefore runs on the
-//! main queue and is awaited for a bounded time ([`on_ax_thread`]).
+//! An AX request addressed to mahbot's own window is answered inside this process, on its main
+//! thread; from a worker thread raising it or acting on an element traps the process with SIGTRAP
+//! and writing a value waits forever, so such exchanges run on the main queue under a bounded wait
+//! ([`on_ax_thread`]).
 
 #![cfg(target_os = "macos")]
-// The casts and raw-pointer borrows are inherent to the C ABI/geometry types the FFI
-// exposes (u32 display ids, usize pixel dims, CGFloat floats).
+// Casts and pointer borrows are inherent to the C ABI/geometry types.
 #![allow(
     clippy::borrow_as_ptr,
     clippy::cast_lossless,
@@ -165,15 +95,11 @@ pub(crate) static MACOS_BACKEND: MacOsBackend = MacOsBackend;
 
 pub(crate) struct MacOsBackend;
 
-/// Set the AX messaging timeout, once per process, on the system-wide element: Apple
-/// honours it there only, and this backend exchanges through fresh per-application
-/// elements. Installed from [`with_platform`], not from the grant check.
+/// Set the AX messaging timeout once per process on the system-wide element.
 fn install_messaging_timeout() {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
-        // SAFETY: both calls only configure this process's own accessibility client —
-        // creating the system-wide element allocates it, and the timeout is a positive
-        // number of seconds; no pointer outlives the statement and no other process is contacted.
+        // SAFETY: both calls only configure our own accessibility client.
         let err = unsafe {
             AXUIElement::new_system_wide()
                 .set_messaging_timeout(core::EXCHANGE_DEADLINE.as_secs_f32())
@@ -188,8 +114,7 @@ fn install_messaging_timeout() {
     });
 }
 
-/// Run a `Result`-returning body behind Objective-C's exception handler; a Rust panic
-/// passes through untouched. [`contained`] owns the order where both guards are wanted.
+/// Run a body behind Objective-C's exception handler; Rust panics pass through.
 fn catching_foreign<T>(
     what: &str,
     f: impl FnOnce() -> Result<T, anyhow::Error>,
@@ -204,8 +129,7 @@ fn catching_foreign<T>(
         .and_then(std::convert::identity)
 }
 
-/// Both guards in the one order that works — the exception firewall inside the panic
-/// guard, because a foreign exception reaching that guard aborts the process.
+/// Both guards in the order that works: a foreign exception reaching the panic guard aborts.
 fn contained<T>(
     what: &str,
     body: impl FnOnce() -> Result<T, anyhow::Error>,
@@ -221,8 +145,6 @@ fn contained<T>(
     })
 }
 
-/// One entry into the system from the async side: the blocking body off the async worker,
-/// behind the Objective-C firewall, inside an autorelease pool. See the module header.
 fn with_platform<T>(
     what: &str,
     f: impl FnOnce() -> Result<T, anyhow::Error>,
@@ -237,8 +159,7 @@ fn with_platform<T>(
     })
 }
 
-// The objc2 bindings do not ship the kAX* string constants. `CFString::from_static_str`
-// reuses the static buffer, so the fresh retain per call is cheap.
+// objc2 ships no kAX* constants; `from_static_str` reuses the buffer, so the retain is cheap.
 
 const AX_ROLE: &str = "AXRole";
 const AX_TITLE: &str = "AXTitle";
@@ -251,7 +172,7 @@ const AX_WINDOWS: &str = "AXWindows";
 const AX_WINDOW: &str = "AXWindow";
 const AX_FOCUSED_WINDOW: &str = "AXFocusedWindow";
 const AX_FOCUSED: &str = "AXFocused";
-/// The application's focused element — the one input reaches. Never the system-wide one.
+/// The application's focused element — never the system-wide one.
 const AX_FOCUSED_ELEMENT: &str = "AXFocusedUIElement";
 const AX_PRESS: &str = "AXPress";
 const AX_OPEN: &str = "AXOpen";
@@ -264,9 +185,7 @@ fn axc(s: &'static str) -> CFRetained<CFString> {
     CFString::from_static_str(s)
 }
 
-// Each grant is probed cheaply, requested at most once per process (a retry loop must not
-// re-open the system dialog), and reported through one actionable error naming the
-// terminal macOS holds the grant against. See the module docs.
+// Each grant is probed cheaply and requested at most once per process.
 
 #[derive(Clone, Copy)]
 enum Grant {
@@ -288,7 +207,7 @@ impl Grant {
     /// The privacy pane the owner grants it in.
     fn pane(self) -> &'static str {
         match self {
-            // macOS files synthesized input under the same grant that lets an application control others.
+            // macOS files synthesized input under the same grant that lets an app control others.
             Self::Accessibility | Self::Input => "Accessibility",
             Self::ScreenRecording => "Screen Recording",
         }
@@ -315,13 +234,11 @@ impl Grant {
     }
 
     /// Ask the system to show its grant dialog, attributed to the responsible process (the
-    /// terminal). The answer arrives outside the call — the caller re-probes — and the two CG
-    /// requests wait for the owner, so the prompt runs on its own thread.
+    /// terminal).
     fn request(self) {
         let (done, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            // Outside the caller's firewall nothing there can fail the call: the answer is read by the
-            // caller's re-probe, so a failure is logged and dropped.
+            // Outside the caller's firewall the answer is read by the caller's re-probe.
             if let Err(e) = contained("ask for the grant", || {
                 self.prompt();
                 Ok(())
@@ -333,15 +250,14 @@ impl Grant {
         let _ = wait.recv_timeout(PROMPT_WAIT);
     }
 
-    /// The blocking half of [`Grant::request`]; the answer is read by the caller's re-probe.
     fn prompt(self) {
-        // SAFETY: each call only asks the system to prompt; nothing is granted
-        // behind the owner's back and no pointer outlives the call.
+        // SAFETY: each call only asks the system to prompt; nothing is granted behind the owner's
+        // back.
         unsafe {
             match self {
                 Self::Accessibility => {
-                    // `kAXTrustedCheckOptionPrompt: true` is what makes the call
-                    // show the system's grant dialog instead of only answering.
+                    // `kAXTrustedCheckOptionPrompt: true` makes the call show the dialog, not just
+                    // answer.
                     let options = CFDictionary::<CFString, CFBoolean>::from_slices(
                         &[kAXTrustedCheckOptionPrompt],
                         &[CFBoolean::new(true)],
@@ -359,8 +275,7 @@ impl Grant {
     }
 }
 
-/// How long an unanswered grant dialog may hold the action that asked for it before the
-/// call reports the grant as missing; the dialog's late answer still applies to the next call.
+/// How long an unanswered grant dialog may hold the action before the grant is reported missing.
 const PROMPT_WAIT: Duration = Duration::from_secs(20);
 
 /// Set once this process has asked, so the owner answers each dialog once, not once per retry.
@@ -368,14 +283,13 @@ static ACCESSIBILITY_ASKED: AtomicBool = AtomicBool::new(false);
 static INPUT_ASKED: AtomicBool = AtomicBool::new(false);
 static SCREEN_RECORDING_ASKED: AtomicBool = AtomicBool::new(false);
 
-/// Require `grant`, asking the system to prompt when this process has not asked yet. The
-/// error is the actionable diagnosis — never a silent fallback, never a retry behind the owner.
+/// Require `grant`, prompting once; the error is the actionable diagnosis, never a silent fallback.
 fn ensure(grant: Grant) -> anyhow::Result<()> {
     if grant.held() {
         return Ok(());
     }
     if !grant.asked().swap(true, Ordering::Relaxed) {
-        // The log carries the same facts as the error: the restart for Screen Recording included.
+        // The log carries the error's facts, the Screen Recording restart included.
         tracing::warn!(
             "computer use: asking the system to prompt — {}",
             permission_error(grant)
@@ -388,8 +302,7 @@ fn ensure(grant: Grant) -> anyhow::Result<()> {
     Err(permission_error(grant))
 }
 
-/// The actionable diagnosis for a grant this process does not hold: what is unavailable,
-/// which application to authorize, where, and what the grant needs before it applies.
+/// The actionable diagnosis for a missing grant: what is unavailable and where to grant it.
 fn permission_error(grant: Grant) -> anyhow::Error {
     let app = responsible_app();
     let consequence = match grant {
@@ -417,9 +330,8 @@ fn permission_error(grant: Grant) -> anyhow::Error {
     ))
 }
 
-/// The application macOS holds this daemon's grants against: the terminal it was started
-/// from. The process tree no longer reaches it once the daemon detaches, but the inherited
-/// environment names it (`__CFBundleIdentifier`, `TERM_PROGRAM`).
+/// The terminal macOS holds this daemon's grants against; the inherited `__CFBundleIdentifier` /
+/// `TERM_PROGRAM` still names it once the daemon detaches.
 fn responsible_app() -> String {
     let non_empty = |key: &str| {
         std::env::var(key)
@@ -451,8 +363,7 @@ fn responsible_app() -> String {
     non_empty("TERM_PROGRAM").unwrap_or_else(|| "the terminal you started mahbot from".to_string())
 }
 
-/// ScreenCaptureKit stills need macOS 14. Below it no SCK symbol is touched: capture reports
-/// [`screen_capture_needs_14`] and the AX channel stays fully usable.
+/// ScreenCaptureKit stills need macOS 14; below it no SCK symbol is touched.
 fn sck_available() -> bool {
     objc2::available!(macos = 14.0, ..)
 }
@@ -465,14 +376,13 @@ fn screen_capture_needs_14() -> anyhow::Error {
     )
 }
 
-// The thread decision (see the module header) is taken where the target process becomes
-// known, never earlier from NSWorkspace state. Target-addressed exchanges raise
-// [`NeedsAxThread`] from [`resolve_window`]; [`with_target`] turns it into a main-queue re-run.
+// The thread decision is taken where the target process becomes known, never from NSWorkspace.
+// Target-addressed exchanges raise [`NeedsAxThread`] from [`resolve_window`], and [`with_target`]
+// turns it into a main-queue re-run.
 
 const SELF_AX_WAIT: Duration = Duration::from_secs(5);
 
-/// Marker for "this exchange resolved to mahbot itself while off the main thread";
-/// [`with_target`] catches it and re-runs on the main queue. Never reaches the caller.
+/// Marker: the exchange resolved to mahbot itself off the main thread. Never reaches the caller.
 #[derive(Debug)]
 struct NeedsAxThread;
 
@@ -489,8 +399,7 @@ fn is_ax_thread(err: &anyhow::Error) -> bool {
     err.downcast_ref::<NeedsAxThread>().is_some()
 }
 
-/// Raise [`NeedsAxThread`] when `pid` is our own process and this is not the main thread.
-/// `pid` must come from the resolved target — a local getter, not an AX exchange.
+/// Raise [`NeedsAxThread`] for our own process off the main thread; `pid` must be a local getter.
 fn ensure_ax_thread(pid: u32) -> Result<(), anyhow::Error> {
     if pid == std::process::id() && objc2::MainThreadMarker::new().is_none() {
         return Err(anyhow::Error::new(NeedsAxThread));
@@ -498,8 +407,7 @@ fn ensure_ax_thread(pid: u32) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// The wait for mahbot's own main thread ran out: an actuating call reports the possibly
-/// applied request as applied-but-unconfirmed, a read as `degraded` (nothing was read).
+/// The wait for our own main thread ran out: applied-but-unconfirmed, or `degraded` for a read.
 #[derive(Debug)]
 struct AxBusy(u64);
 
@@ -516,8 +424,7 @@ impl std::fmt::Display for AxBusy {
 
 impl std::error::Error for AxBusy {}
 
-/// A read's rendering of [`AxBusy`]: the retryable failure (an element action converts the
-/// same marker into the middle outcome instead — see [`Backend::act_on_element`]).
+/// A read's rendering of [`AxBusy`]: the retryable failure (an action reports the middle outcome).
 fn degraded_read(e: anyhow::Error) -> anyhow::Error {
     match e.downcast_ref::<AxBusy>() {
         Some(busy) => core::taxonomy_error(core::ERR_DEGRADED, format!("{busy}; retry the read")),
@@ -525,8 +432,7 @@ fn degraded_read(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Run one accessibility exchange on the main thread when `pid` is mahbot itself, on the
-/// calling thread otherwise; a busy main thread gives up as [`AxBusy`] after [`SELF_AX_WAIT`].
+/// Run one exchange on the main thread when `pid` is mahbot; a busy main thread is [`AxBusy`].
 fn on_ax_thread<T: Send + 'static>(
     pid: u32,
     f: impl FnOnce() -> Result<T, anyhow::Error> + Send + 'static,
@@ -545,8 +451,7 @@ fn on_ax_thread<T: Send + 'static>(
     }
 }
 
-/// Run an exchange aimed at `target`, on the main thread when it resolves to mahbot's own
-/// process. The exchange raises [`NeedsAxThread`] before it does anything.
+/// Run an exchange aimed at `target`, on the main thread when it resolves to mahbot itself.
 fn with_target<T: Send + 'static>(
     target: &TargetSpec,
     f: impl Fn(&TargetSpec) -> Result<T, anyhow::Error> + Send + 'static,
@@ -572,17 +477,14 @@ fn attribute_value(el: &AXUIElement, attr: &CFString) -> Result<CFRetained<CFTyp
     if err != AXError::Success {
         return Err(err);
     }
-    // SAFETY: AXUIElementCopyAttributeValue returns a +1 retained pointer (Create
-    // rule); null indicates a missing value.
+    // SAFETY: AXUIElementCopyAttributeValue returns a +1 retained pointer; null means no value.
     match std::ptr::NonNull::new(value.cast_mut()) {
         Some(p) => Ok(unsafe { CFRetained::from_raw(p) }),
         None => Err(AXError::NoValue),
     }
 }
 
-/// Read an AX string attribute, copying at most `max` characters of it. The framework has
-/// already materialised the whole value, so the cap is on what this copies and keeps: the
-/// length decides before a single unit is read out.
+/// Read an AX string attribute, copying at most `max` characters of the already-materialised value.
 fn attribute_text(el: &AXUIElement, attr: &CFString, max: usize) -> Option<String> {
     let val = attribute_value(el, attr).ok()?;
     let string = val.downcast_ref::<CFString>()?;
@@ -590,20 +492,17 @@ fn attribute_text(el: &AXUIElement, attr: &CFString, max: usize) -> Option<Strin
     if length <= 0 {
         return Some(String::new());
     }
-    // Two UTF-16 units per character at worst, plus one character past the cap so a
-    // string that is merely longer still reads as cut.
+    // Two UTF-16 units per character, plus one past the cap so a longer string reads as cut.
     let wanted = length.min(2 * (max as isize + 2));
     let mut units = vec![0u16; wanted as usize];
-    // SAFETY: `units` holds exactly `wanted` UTF-16 units, the number of units asked
-    // for, and `wanted` is at most the string's own length.
+    // SAFETY: `units` holds exactly `wanted` UTF-16 units, at most the string's own length.
     unsafe {
         string.characters(CFRange::new(0, wanted), units.as_mut_ptr());
     }
     Some(String::from_utf16_lossy(&units))
 }
 
-/// A string used as a label rather than content — a role, a name — kept to
-/// [`core::MAX_NAME_CHARS`] with an ellipsis ([`core::cap_label`]). Windows match on frames.
+/// A string used as a label — a role, a name — capped with an ellipsis; windows match on frames.
 fn attribute_name(el: &AXUIElement, attr: &CFString) -> Option<String> {
     attribute_text(el, attr, core::MAX_NAME_CHARS).map(|text| core::cap_label(&text))
 }
@@ -641,12 +540,10 @@ fn attribute_bool(el: &AXUIElement, attr: &CFString) -> Option<bool> {
     Some(val.downcast_ref::<CFBoolean>()?.value())
 }
 
-/// The members of `array` that really are `T`: each member is checked against the type it is
-/// used as, and one of another type is skipped rather than read as a `T`.
+/// The members of `array` that really are `T`; a member of another type is skipped, not read.
 fn typed_members<T: ConcreteType>(array: &CFArray) -> Vec<CFRetained<T>> {
-    // SAFETY: an array's members are Core Foundation objects, and `CFType` is the
-    // root of them all — the cast makes no claim about a member's own type, which
-    // is what `downcast` below checks.
+    // SAFETY: an array's members are CF objects, `CFType` their root; `downcast` checks the real
+    // type.
     let members: CFRetained<CFArray<CFType>> =
         unsafe { CFRetained::cast_unchecked(array.retain()) };
     members
@@ -655,10 +552,7 @@ fn typed_members<T: ConcreteType>(array: &CFArray) -> Vec<CFRetained<T>> {
         .collect()
 }
 
-/// Raw (AX-prefixed) action names. The AX error is the caller's to report — a tree walk
-/// degrades to no actions, while acting must not turn a failed read into "no press action".
-/// `Ok(None)` is the third answer: the system replied with something that is not a list of
-/// names, so the caller knows it learned nothing.
+/// Raw action names; `Ok(None)` means the system replied with something that is not a list.
 fn raw_action_names(el: &AXUIElement) -> Result<Option<Vec<String>>, AXError> {
     let mut names: *const CFArray = std::ptr::null();
     // SAFETY: `names` points to valid storage the binding fills on success.
@@ -668,18 +562,14 @@ fn raw_action_names(el: &AXUIElement) -> Result<Option<Vec<String>>, AXError> {
     if err != AXError::Success {
         return Err(err);
     }
-    // SAFETY: AXUIElementCopyActionNames returns a +1 retained Core Foundation
-    // object (Create rule); "Core Foundation object" is all this claims — the
-    // `downcast` below checks which kind it really is. Null indicates an element
-    // with no actions.
+    // SAFETY: returns a +1 retained CF object (Create rule), null for an element with no actions.
     let Some(raw) = std::ptr::NonNull::new(names.cast_mut()) else {
         return Ok(Some(Vec::new()));
     };
-    // SAFETY: as above — `from_raw` takes over the +1 reference, `cast_unchecked`
-    // only widens it to the root type, and the type check follows.
+    // SAFETY: `from_raw` takes over the +1 reference; `cast_unchecked` only widens to the root
+    // type.
     let object: CFRetained<CFType> =
         unsafe { CFRetained::cast_unchecked(CFRetained::from_raw(raw)) };
-    // Not an array is not a list of names: it taught us nothing, like an array with no usable member.
     let Ok(array) = object.downcast::<CFArray>() else {
         return Ok(None);
     };
@@ -708,7 +598,7 @@ fn normalize_action_name(name: &str) -> String {
     name.strip_prefix("AX").unwrap_or(name).to_lowercase()
 }
 
-/// Arms shared by [`ax_error`] and [`ax_window_error`]; `None` falls through to the caller.
+/// Error arms shared by [`ax_error`] and [`ax_window_error`].
 fn ax_error_shared(err: AXError, ctx: impl std::fmt::Display) -> Option<anyhow::Error> {
     match err {
         AXError::CannotComplete => Some(core::taxonomy_error(
@@ -755,16 +645,14 @@ fn ax_window_error(err: AXError, ctx: impl std::fmt::Display) -> anyhow::Error {
     })
 }
 
-/// True when the element is a secure (e.g. password) field. macOS reports the marker in
-/// either AXRole or AXSubrole, so both are checked — one predicate keeps the value-masking
-/// in [`walk_element`] and the SetValue refusal in [`set_element_value`] in agreement.
+/// True for a secure field (e.g. password); the marker is in AXRole or AXSubrole.
 fn is_secure_field(role: &str, subrole: Option<&str>) -> bool {
     role.to_lowercase().contains("secure")
         || subrole.is_some_and(|s| s.to_lowercase().contains("secure"))
 }
 
-/// One node and its subtree, read within `budget`. `Ok(None)` is a node not read because the
-/// node ceiling was reached; `Err` is the call's budget spent — the only failure a walk raises.
+/// One node and its subtree within `budget`; `Ok(None)` is a node skipped at the node ceiling, and
+/// `Err` is the call's budget spent — the only failure a walk raises.
 fn walk_element(
     element: &AXUIElement,
     origin: (f64, f64),
@@ -782,12 +670,11 @@ fn walk_element(
     *nodes += 1;
     handles.push(element.retain());
 
-    // Each group below is one or two AX exchanges and the budget is re-checked between them, so
-    // a target that stalls across a node's own reads cannot spend the whole walk's budget there.
+    // The budget is re-checked between a node's exchanges, so one stalled target cannot spend it
+    // all.
     budget.check()?;
     let role = attribute_name(element, &axc(AX_ROLE)).unwrap_or_else(|| "unknown".to_string());
-    // Never read a value out of a secure element: check the subrole (or role) for "secure"
-    // before pulling the value.
+    // Never read a value out of a secure element: check the subrole (or role) for "secure" first.
     let subrole = attribute_name(element, &axc(AX_SUBROLE));
     budget.check()?;
     let value = if is_secure_field(&role, subrole.as_deref()) {
@@ -805,7 +692,8 @@ fn walk_element(
         _ => None,
     };
     budget.check()?;
-    // A failed read only leaves the node's actions absent: the walk degrades, acting on it must not.
+    // A failed read only leaves the node's actions absent: the walk degrades, acting on it must
+    // not.
     let actions = raw_action_names(element)
         .ok()
         .flatten()
@@ -848,8 +736,7 @@ fn walk_element(
     }))
 }
 
-/// Build the accessibility tree: the root node, a pre-order-aligned `Vec` of platform handles
-/// (used by `act_on_element`) and the ceilings the walk hit.
+/// The accessibility tree: the root, a pre-order-aligned `Vec` of handles, and the ceilings hit.
 fn build_tree(
     root: &AXUIElement,
     origin: (f64, f64),
@@ -868,7 +755,7 @@ fn build_tree(
         budget,
     )?
     .ok_or_else(|| {
-        // The root is first, so only its own reads can leave it unread; an empty tree reads as no content.
+        // The root is first, so only its own reads can leave it unread.
         core::taxonomy_error(
             core::ERR_DEGRADED,
             format!(
@@ -881,7 +768,6 @@ fn build_tree(
     Ok((node, handles, truncation))
 }
 
-/// The application a target points at: the name it carries, else the resolved application's own.
 fn resolved_app_name(target: &TargetSpec, app: &AXUIElement) -> Result<String, anyhow::Error> {
     match target.app() {
         Some((_, name)) => Ok(name.to_string()),
@@ -889,8 +775,7 @@ fn resolved_app_name(target: &TargetSpec, app: &AXUIElement) -> Result<String, a
     }
 }
 
-/// The label of the surface a call resolved, for the failures that follow the reads naming
-/// it. The title is passed in, so a caller that already read it does not read it again.
+/// The label of the resolved surface, for failures naming it; `title` is passed in, never re-read.
 fn resolved_surface_label(
     target: &TargetSpec,
     app: &AXUIElement,
@@ -900,17 +785,16 @@ fn resolved_surface_label(
 }
 
 fn observe_blocking(target: &TargetSpec) -> Result<Observation, anyhow::Error> {
-    // One clock for the whole call, resolution and the reads that name the surface included.
+    // One clock for the whole call, the reads naming the surface included.
     let mut budget = core::Budget::new(core::OBSERVE_BUDGET, "observation", target.describe());
     let (window, app) = resolve_window(target, &budget)?;
     budget.check()?;
-    // The identity is read before the reads that can go unanswered: a failure has to name the window.
+    // The identity is read before the reads that can go unanswered: a failure has to name the
+    // window.
     let app_name = resolved_app_name(target, &app)?;
     // The header title is a name, not a label: read past the cap so a cut is counted.
     let title = attribute_text(&window, &axc(AX_TITLE), core::MAX_NAME_CHARS);
     let label = core::name_surface(&mut budget, &app_name, title.as_deref());
-    // A minimized window's frame is the one it had before it was minimized: refuse rather than
-    // describe a surface that is not on screen.
     refuse_minimized(&window)?;
     budget.check()?;
     let origin =
@@ -919,7 +803,6 @@ fn observe_blocking(target: &TargetSpec) -> Result<Observation, anyhow::Error> {
         window_frame(&window, &budget).map_err(|_| core::unanswered(&label, "for its frame"))?;
     budget.check()?;
     let (root, _handles, mut truncation) = build_tree(&window, origin, &budget)?;
-    // The title is a name like any node's, so a cut one is counted in the same header ceiling.
     let title = title.map(|title| truncation.keep_name(&title));
     Ok(Observation {
         truncation,
@@ -930,19 +813,14 @@ fn observe_blocking(target: &TargetSpec) -> Result<Observation, anyhow::Error> {
     })
 }
 
-/// A retained AX window element, addressed by the token that names it in the target registry.
-/// The element itself is the identity — it answers with the window's live title, frame and
-/// process. The owner is the agent that enumerated it, so a session drops its own handles only.
+/// A retained AX window element, addressed by the token that names it; the element is the identity.
 struct HeldWindow {
     element: CFRetained<AXUIElement>,
     owner: String,
 }
 
-// SAFETY: an AX exchange is not thread-safe, so an element is only ever used on
-// the thread that owns it — the tool serializes every call through one action
-// lock, and exchanges aimed at our own windows run on the main queue under a
-// bounded wait. The wrapper makes the map a static; it does not make concurrent
-// AX calls safe, and none are performed.
+// SAFETY: AX exchanges are not thread-safe: an element is used only on the thread that owns it,
+// under one action lock; self-window exchanges run on the main queue under a bounded wait.
 unsafe impl Send for HeldWindow {}
 
 static HELD_WINDOWS: LazyLock<Mutex<HashMap<u64, HeldWindow>>> =
@@ -950,11 +828,9 @@ static HELD_WINDOWS: LazyLock<Mutex<HashMap<u64, HeldWindow>>> =
 
 static NEXT_WINDOW_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-/// The identity of `window`: the token it already holds, else a fresh one. `CFEqual` compares
-/// elements by the object they address, so the same window is recognised across enumerations.
-/// Tokens are per agent, so a session's reset can never drop a handle another session's id
-/// resolves through; a handle is dropped when a call confirms its window gone, or with the
-/// session. `owner` is read by the caller — never inside a main-queue exchange.
+/// The identity of `window`: the token it already holds, else a fresh one (`CFEqual` compares
+/// elements by the object they address). Tokens are per agent, so a reset never drops another
+/// session's handle.
 fn window_key(window: &AXUIElement, owner: &str) -> WindowKey {
     let mut held = HELD_WINDOWS.lock().unwrap_poison();
     let known = held
@@ -975,9 +851,8 @@ fn window_key(window: &AXUIElement, owner: &str) -> WindowKey {
     WindowKey::new(format!("ax:{token}"))
 }
 
-/// The window a stored key names, refusing rather than substituting another one. A token that
-/// no longer resolves, or an element whose window is gone, is `surface-gone`; a handle whose
-/// window is confirmed gone is dropped here.
+/// The window a stored key names, refusing rather than substituting: a gone window is
+/// `surface-gone`.
 fn window_by_key(
     key: &WindowKey,
     app_name: &str,
@@ -993,8 +868,7 @@ fn window_by_key(
             .map(|held| held.element.retain())
             .ok_or_else(|| core::surface_gone(app_name))?
     };
-    // A retained element outlives its window: reading it tells the two apart. Only the framework's
-    // own "no longer an element" answer is a gone window — a timeout is a live window that stalled.
+    // A retained element outlives its window; only the framework's "no longer an element" is gone.
     match attribute_value(&window, &axc(AX_ROLE)) {
         Ok(_) => Ok(window),
         Err(AXError::InvalidUIElement) => {
@@ -1014,7 +888,6 @@ pub(crate) fn forget_agent_windows(agent: &str) {
     held.retain(|_, entry| entry.owner != agent);
 }
 
-/// Refuse a minimized window: it has no visible pixels, and its frame is its pre-minimized one.
 fn refuse_minimized(window: &AXUIElement) -> Result<(), anyhow::Error> {
     if !is_minimized(window) {
         return Ok(());
@@ -1024,13 +897,11 @@ fn refuse_minimized(window: &AXUIElement) -> Result<(), anyhow::Error> {
     ))
 }
 
-/// Whether a window is minimized: the one predicate the refusal and the desktop question share.
 fn is_minimized(window: &AXUIElement) -> bool {
     attribute_bool(window, &axc(AX_MINIMIZED)).unwrap_or(false)
 }
 
-// The two questions the module header names, each answered by the system that can answer it:
-// the order by the compositor's on-screen list, what lies under a point by the hit test.
+// The order comes from the compositor's list, what lies under a point from the hit test.
 
 fn compositor_number(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<i64> {
     dict.get(key)?.downcast_ref::<CFNumber>()?.as_i64()
@@ -1043,8 +914,7 @@ fn compositor_frame(
     let bounds = dict.get(key)?;
     let bounds = bounds.downcast_ref::<CFDictionary>()?;
     let mut rect = CGRect::ZERO;
-    // SAFETY: `bounds` is a CFDictionary of the kind CGRectMakeWithDictionaryRepresentation
-    // documents, and `rect` is a valid out-pointer.
+    // SAFETY: `bounds` is a CFDictionary of the documented kind and `rect` a valid out-pointer.
     let ok = unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds), &raw mut rect) };
     ok.then_some(SurfaceGeometry {
         x: rect.origin.x,
@@ -1054,11 +924,9 @@ fn compositor_frame(
     })
 }
 
-/// The windows the window server has on screen, front to back, as the process that owns each and
-/// its frame. `None` when the list itself cannot be read: a listing then says it could not
-/// attribute an order instead of inventing one. Every level is kept, since a popover, menu or
-/// floating panel sits above the normal level; an entry with no readable process or bounds is
-/// dropped.
+/// The window server's on-screen windows, front to back, as owning process and frame. `None` when
+/// the list cannot be read, so a listing says it could not attribute an order; every level is kept,
+/// since a popover, menu or panel sits above the normal one.
 fn compositor_windows() -> Option<Vec<(u32, SurfaceGeometry)>> {
     // SAFETY: both statics are plain CFString constants the framework owns.
     let (owner, bounds) = unsafe { (kCGWindowOwnerPID, kCGWindowBounds) };
@@ -1081,25 +949,19 @@ fn compositor_windows() -> Option<Vec<(u32, SurfaceGeometry)>> {
     Some(out)
 }
 
-/// Attribute the compositor's front-to-back order to the windows a listing just read: a listed
-/// window matches the first compositor entry with its process and frame, and its rank is that
-/// window's place among the windows that found one. A window with no entry — minimized, on
-/// another space — is counted as unplaced rather than declaring the whole order unknown. The
-/// comparison is a frame one, within [`core::POSITION_TOLERANCE`].
+/// Attribute the compositor's order to the windows a listing read; no entry means unplaced.
 fn attribute_order(windows: &mut [WindowInfo]) -> core::WindowOrder {
     let Some(compositor) = compositor_windows() else {
-        // The list could not be read this time: nothing was ranked, and the answer says the read
-        // failed — never that no window has a place.
+        // The list could not be read: nothing ranked, and the answer says the read failed.
         return core::WindowOrder::Unread;
     };
-    // (compositor position, index among the listed windows) for every listed window.
     let mut matched = Vec::with_capacity(windows.len());
     let mut taken = vec![false; compositor.len()];
     for (index, window) in windows.iter().enumerate() {
         let Some(pid) = window.app_pid else {
             continue;
         };
-        // Each compositor entry stands for at most one window, so equal titles and frames still rank.
+        // Each compositor entry stands for at most one window, so equal titles still rank.
         let Some(position) =
             compositor
                 .iter()
@@ -1113,8 +975,7 @@ fn attribute_order(windows: &mut [WindowInfo]) -> core::WindowOrder {
         taken[position] = true;
         matched.push((position, index));
     }
-    // Ranks are places among the windows this listing read, not indices into the whole compositor
-    // list: a frontmost listed window is #1 even when unlisted windows sit ahead of it.
+    // Ranks are places among the windows this listing read, not indices into the whole list.
     matched.sort_unstable();
     for (rank, (_, index)) in matched.iter().enumerate() {
         windows[*index].rank = Some(rank + 1);
@@ -1126,18 +987,15 @@ fn attribute_order(windows: &mut [WindowInfo]) -> core::WindowOrder {
     }
 }
 
-// Which desktop a window is on, read from the window server's own records through the private
-// SkyLight entry points every Spaces-aware tool uses: `SLSCopyManagedDisplaySpaces` for the Space
-// each attached display is showing, `CGSCopySpacesForWindows` for the Spaces a window belongs to,
-// and `_AXUIElementGetWindow` for the window number those two speak. The compositor's on-screen
-// list is asked first, because a window it has on screen right now is on a desktop the person is
-// looking at whatever the Space records say.
+// Which desktop a window is on, through the private SkyLight records —
+// `SLSCopyManagedDisplaySpaces`, `CGSCopySpacesForWindows` and `_AXUIElementGetWindow`; the
+// compositor list comes first, because a window it has on screen now is on a desktop the person is
+// looking at.
 
 /// `kCGSAllSpacesMask`: the user, system and full-screen Spaces a window can be in.
 const ALL_SPACES: i32 = 7;
 
-/// The Space rule over facts: a window is off the active desktops only when its own Spaces are
-/// known and none of them is one a display is showing.
+/// The Space rule: off the active desktops only when its own Spaces are known and none is shown.
 fn off_every_shown_space(spaces: &[i64], current: &[i64]) -> Option<bool> {
     if spaces.is_empty() || current.is_empty() {
         return None;
@@ -1145,18 +1003,12 @@ fn off_every_shown_space(spaces: &[i64], current: &[i64]) -> Option<bool> {
     Some(spaces.iter().all(|space| !current.contains(space)))
 }
 
-/// A window-server record read as what it is: a dictionary keyed by `CFString` whose values are
-/// `CFType`s. The generic parameters are a phantom type over one layout, so the cast claims
-/// nothing the reads through it do not check.
+/// A window-server record as a dictionary of `CFString` keys to `CFType` values (a phantom type).
 fn string_keyed(dict: &CFDictionary) -> &CFDictionary<CFString, CFType> {
-    // SAFETY: a dictionary's generic parameters are a phantom type over one layout, and the
-    // window server's documented keys are CFStrings whose values are CFTypes — exactly what the
-    // handle is told to expect before it is read.
+    // SAFETY: the generic parameters are a phantom type, and the documented keys are CFStrings.
     unsafe { dict.cast_unchecked::<CFString, CFType>() }
 }
 
-/// The private entry points, resolved once. Their absence — a system that does not export them —
-/// is why the desktop answer is three-valued rather than a refusal.
 struct SkyLight {
     connection: i32,
     display_spaces: unsafe extern "C" fn(i32) -> *mut CFArray<CFType>,
@@ -1165,9 +1017,7 @@ struct SkyLight {
 }
 
 static SKY_LIGHT: LazyLock<Option<SkyLight>> = LazyLock::new(|| {
-    // SAFETY: the framework is loaded by path and every symbol is looked up by name; a missing
-    // framework or symbol answers null and becomes `None`. The image is never unloaded: the
-    // connection it hands out is used for the rest of the process's life.
+    // SAFETY: the framework is loaded by path and symbols by name; the image is never unloaded.
     let framework = unsafe {
         libc::dlopen(
             c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight".as_ptr(),
@@ -1187,10 +1037,7 @@ static SKY_LIGHT: LazyLock<Option<SkyLight>> = LazyLock::new(|| {
     if connection.is_null() || display_spaces.is_null() || spaces_for_windows.is_null() {
         return None;
     }
-    // SAFETY: each symbol is the entry point it is named after, and each signature below is the
-    // one the window server publishes: `CGSMainConnectionID` takes nothing and returns this
-    // process's connection, the two copy functions take that connection and return +1 retained
-    // arrays.
+    // SAFETY: each symbol is the entry point it is named after, with the published signature.
     Some(SkyLight {
         connection: unsafe {
             std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> i32>(connection)()
@@ -1211,16 +1058,12 @@ static SKY_LIGHT: LazyLock<Option<SkyLight>> = LazyLock::new(|| {
 });
 
 impl SkyLight {
-    /// The Space each attached display is showing, as the window server records it. `None` when any
-    /// display's record could not be read: a partial list can omit the Space a display is actually
-    /// showing, which would judge a window in front of the person off every shown Space and refuse
-    /// it — the false refusal a three-valued answer exists to avoid.
+    /// The Space each display shows; `None` when any record cannot be read.
     fn current_spaces(&self) -> Option<Vec<i64>> {
         let current_key = CFString::from_static_str("Current Space");
         let managed_key = CFString::from_static_str("ManagedSpaceID");
         let id_key = CFString::from_static_str("id64");
-        // SAFETY: the call takes this process's connection and returns a +1 retained array of
-        // display records (Create rule), or null when the window server will not answer.
+        // SAFETY: takes this process's connection, returns a +1 retained array or null.
         let displays = unsafe { (self.display_spaces)(self.connection) };
         let displays = unsafe { CFRetained::from_raw(std::ptr::NonNull::new(displays)?) };
         let mut out = Vec::new();
@@ -1236,35 +1079,28 @@ impl SkyLight {
         (!out.is_empty()).then_some(out)
     }
 
-    /// The Spaces a window belongs to, by the window server's own numbering. An empty array is a
-    /// real answer — the window is in no Space, as a minimized or helper window is — so only a
-    /// call that returned nothing at all is `None`.
+    /// The Spaces a window belongs to; an empty array is real, only a null call is `None`.
     fn spaces_of_window(&self, window: u32) -> Option<Vec<i64>> {
         let number = CFNumber::new_i32(i32::try_from(window).ok()?);
         let windows = CFArray::from_retained_objects(&[number]);
         let windows: &CFArray<CFNumber> = &windows;
-        // SAFETY: the connection is this process's, `ALL_SPACES` is the documented mask for every
-        // Space a window can be in, and the one-element array outlives the call.
+        // SAFETY: this process's connection, `ALL_SPACES` the documented mask.
         let spaces = unsafe { (self.spaces_for_windows)(self.connection, ALL_SPACES, windows) };
         let spaces = unsafe { CFRetained::from_raw(std::ptr::NonNull::new(spaces)?) };
         Some(spaces.iter().filter_map(|space| space.as_i64()).collect())
     }
 }
 
-/// The window server's own number for an AX window: the identity the compositor's list and the
-/// Space lists speak, which AX elements do not carry. `None` when the system does not export the
-/// private symbol or the element will not name its window.
+/// The window server's number for an AX window; `None` when the symbol or the element is missing.
 fn ax_window_number(window: &AXUIElement) -> Option<u32> {
     type GetWindow = unsafe extern "C" fn(*const AXUIElement, *mut u32) -> AXError;
     static GET_WINDOW: LazyLock<Option<GetWindow>> = LazyLock::new(|| {
-        // SAFETY: `RTLD_DEFAULT` searches the images this process already has, and the symbol is
-        // looked up by name only; a missing symbol answers null, which becomes `None`.
+        // SAFETY: `RTLD_DEFAULT` searches loaded images by name; missing becomes `None`.
         let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"_AXUIElementGetWindow".as_ptr()) };
         if symbol.is_null() {
             return None;
         }
-        // SAFETY: the symbol is the accessibility framework's own `_AXUIElementGetWindow`, whose
-        // signature is this one: an element in, the window server's number out.
+        // SAFETY: `_AXUIElementGetWindow`'s signature is this one: an element in, a number out.
         Some(unsafe { std::mem::transmute::<*mut libc::c_void, GetWindow>(symbol) })
     });
     let get_window = (*GET_WINDOW)?;
@@ -1274,8 +1110,6 @@ fn ax_window_number(window: &AXUIElement) -> Option<u32> {
     (err == AXError::Success && number != 0).then_some(number)
 }
 
-/// The windows the window server has on screen right now, by its own numbering — the same
-/// compositor list [`compositor_windows`] ranks, read here for identity.
 fn onscreen_window_numbers() -> Option<Vec<u32>> {
     // SAFETY: `kCGWindowNumber` is a plain CFString constant the framework owns.
     let key = unsafe { kCGWindowNumber };
@@ -1283,9 +1117,7 @@ fn onscreen_window_numbers() -> Option<Vec<u32>> {
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         kCGNullWindowID,
     )?;
-    // SAFETY: an array's members are Core Foundation objects and `CFType` is the root of them
-    // all — the cast makes no claim about a member's own type, which the `downcast` below
-    // checks.
+    // SAFETY: an array's members are CF objects, `CFType` their root; `downcast` checks the type.
     let members: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(list) };
     let mut out = Vec::new();
     for entry in members.iter() {
@@ -1301,10 +1133,7 @@ fn onscreen_window_numbers() -> Option<Vec<u32>> {
     Some(out)
 }
 
-/// Whether the window this target names is on a Space no display is showing, asked of the window
-/// server. `None` whenever the question cannot be answered: no Accessibility, no window number, no
-/// SkyLight, a display record that cannot be read, a window in no Space at all, or a minimized
-/// window — whose own answer (restore it first) must stay the one it gets today.
+/// Whether the target's window is on a Space no display shows.
 fn off_active_desktop_blocking(target: &TargetSpec, budget: &core::Budget) -> Option<bool> {
     // The budget is owned so it can cross to the main thread a self target is resolved on.
     let lookup = budget.clone();
@@ -1317,8 +1146,6 @@ fn off_active_desktop_blocking(target: &TargetSpec, budget: &core::Budget) -> Op
     if minimized {
         return None;
     }
-    // The compositor's on-screen list is the positive allow, and it costs no window-server
-    // round-trip.
     if onscreen_window_numbers().is_some_and(|numbers| numbers.contains(&number)) {
         return Some(false);
     }
@@ -1326,17 +1153,13 @@ fn off_active_desktop_blocking(target: &TargetSpec, budget: &core::Budget) -> Op
     off_every_shown_space(&sky.spaces_of_window(number)?, &sky.current_spaces()?)
 }
 
-/// The window a screen point lies over, from the system's own hit test, and through it the
-/// application and window it belongs to. `None` when the hit test cannot answer, so the click
-/// goes and its answer says the point could not be checked; the window server's backstop
-/// surface is not an accessibility element and never answers here. The frame is read from the
-/// element's `AXWindow`, so the two are compared in one coordinate system.
+/// The window a screen point lies over, from the system's hit test, and its application. `None`
+/// when the hit test cannot answer, so the click goes and its answer says the point could not be
+/// checked; the frame is read from the element's `AXWindow`.
 fn window_at_point(point: (f64, f64), budget: &core::Budget) -> Option<core::WindowAtPoint> {
     budget.check().ok()?;
     let mut element: *const AXUIElement = std::ptr::null();
-    // SAFETY: the system-wide element is this process's own accessibility client, the point
-    // is passed by value, and `element` is a live local the call fills with a +1 retained
-    // object on success.
+    // SAFETY: the system-wide element is our own client, the point is by value, `element` a local.
     let err = unsafe {
         AXUIElement::new_system_wide().copy_element_at_position(
             point.0 as f32,
@@ -1369,7 +1192,6 @@ fn window_at_point(point: (f64, f64), budget: &core::Budget) -> Option<core::Win
     })
 }
 
-/// The application name a pid belongs to, as every other answer spells it.
 fn app_name_for_pid(pid: u32) -> String {
     NSWorkspace::sharedWorkspace()
         .runningApplications()
@@ -1377,14 +1199,12 @@ fn app_name_for_pid(pid: u32) -> String {
         .find(|app| app.processIdentifier() == pid as i32)
         .and_then(|app| app.localizedName().map(|name| name.to_string()))
         .filter(|name| !name.is_empty())
-        // The list can name a process CoreGraphics reports without a running application (a helper, a
-        // system surface): the pid is what the caller can match against, so it is never guessed at.
+        // A pid with no running application is never guessed at.
         .unwrap_or_else(|| format!("pid {pid}"))
 }
 
-/// The frontmost application's AX element, resolved through `NSWorkspace`. The system-wide
-/// element's own focus attributes are deliberately not used: a process holding its grant
-/// through the terminal gets `kAXErrorCannotComplete` from them.
+/// The frontmost application's AX element, through `NSWorkspace`; the system-wide element's own
+/// focus attributes answer `kAXErrorCannotComplete` to a terminal-held grant.
 fn frontmost_app() -> Result<CFRetained<AXUIElement>, anyhow::Error> {
     let app = NSWorkspace::sharedWorkspace()
         .frontmostApplication()
@@ -1394,8 +1214,8 @@ fn frontmost_app() -> Result<CFRetained<AXUIElement>, anyhow::Error> {
                 "no frontmost application — enumerate apps/windows first",
             )
         })?;
-    // SAFETY: AXUIElementCreateApplication never returns null; a pid that went
-    // away surfaces as InvalidUIElement on the first attribute read.
+    // SAFETY: AXUIElementCreateApplication never returns null; a stale pid surfaces on the first
+    // read.
     Ok(unsafe { AXUIElement::new_application(app.processIdentifier()) })
 }
 
@@ -1406,9 +1226,7 @@ fn focused_window_of_app(app: &AXUIElement) -> Option<CFRetained<AXUIElement>> {
         .ok()
 }
 
-/// The element holding an application's focus, by kind and name. `None` when it cannot be read —
-/// no focused element, a target that stops answering, or our own interface reached from a
-/// worker thread. The one budget bounds the whole read, which runs on every action's answer.
+/// The element holding an application's focus, by kind and name; `None` when it cannot be read.
 fn focused_element_of_app(app: &AXUIElement, budget: &core::Budget) -> Option<FocusedElement> {
     if ensure_ax_thread(app_pid(app).ok()?).is_err() {
         return None;
@@ -1420,13 +1238,11 @@ fn focused_element_of_app(app: &AXUIElement, budget: &core::Budget) -> Option<Fo
         .ok()?;
     budget.check().ok()?;
     let kind = attribute_name(&element, &axc(AX_ROLE)).unwrap_or_default();
-    // The name is exactly what the tree prints for the element (its title), so the report matches it.
     let name = attribute_name(&element, &axc(AX_TITLE));
     Some(FocusedElement { kind, name })
 }
 
-/// The application in front, as its process and the workspace's name for it. One read, so the
-/// `[focused]` mark and the "frontmost application" line can never name different applications.
+/// The application in front, as process and workspace name: one read, so the two cannot disagree.
 fn frontmost_identity() -> Option<(u32, String)> {
     let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
     let name = app
@@ -1450,8 +1266,6 @@ fn running_app_pid(name: &str) -> Option<u32> {
         .map(|app| app.processIdentifier() as u32)
 }
 
-/// App display name for a pid: the workspace's authoritative localized name, with an AXTitle
-/// fallback when the lookup misses — an AXTitle read on the application is usually empty.
 fn app_display_name(pid: u32, app: &AXUIElement) -> String {
     NSWorkspace::sharedWorkspace()
         .runningApplications()
@@ -1462,8 +1276,6 @@ fn app_display_name(pid: u32, app: &AXUIElement) -> String {
         .unwrap_or_else(|| attribute_name(app, &axc(AX_TITLE)).unwrap_or_default())
 }
 
-/// Whether the application is still running, from the workspace's record: by pid when the id
-/// carries one, else by localized name. An `a` id whose application quit says so.
 fn app_running(pid: Option<u32>, name: &str) -> bool {
     match pid {
         Some(pid) => NSWorkspace::sharedWorkspace()
@@ -1481,13 +1293,12 @@ fn app_element(pid: Option<u32>, name: &str) -> Result<CFRetained<AXUIElement>, 
             running_app_pid(name).ok_or_else(|| core::app_absent(name, core::AppAbsence::Quit))?
         }
     };
-    // SAFETY: `pid` is a running app (or stale); AXUIElementCreateApplication
-    // always returns a non-null element — attribute reads surface InvalidUIElement.
+    // SAFETY: AXUIElementCreateApplication never returns null; a stale pid surfaces on the first
+    // read.
     Ok(unsafe { AXUIElement::new_application(pid as libc::pid_t) })
 }
 
-/// An application's windows. A target that stopped answering is named as such: the generic
-/// "transient AX failure, retry" would send the model re-enumerating a hung application.
+/// An application's windows; one that stopped answering is named as such, not as a retryable fault.
 fn read_windows(
     app: &AXUIElement,
     app_name: &str,
@@ -1506,9 +1317,9 @@ fn read_windows(
 }
 
 /// One application's listed windows: the AX window array plus each window's frame, title and
-/// identity. A window with neither a title nor a frame is not a surface and is dropped. The
-/// budget is checked before the window list and before every window. The listing knows the
-/// target process without resolving a `TargetSpec`, so it calls [`on_ax_thread`] itself.
+/// identity. A window with neither a title nor a frame is not a surface and is dropped; the budget
+/// is checked before the list and before every window. The listing knows the target process without
+/// resolving a `TargetSpec`, so it calls [`on_ax_thread`] itself.
 fn windows_of_app(
     pid: u32,
     app_name: &str,
@@ -1516,23 +1327,22 @@ fn windows_of_app(
     budget: &core::Budget,
     mark_focused: bool,
 ) -> Result<Vec<WindowInfo>, anyhow::Error> {
-    // SAFETY: `pid` is a running app (or stale); AXUIElementCreateApplication
-    // always returns a non-null element — attribute reads surface InvalidUIElement.
+    // SAFETY: AXUIElementCreateApplication never returns null; a stale pid surfaces on the first
+    // read.
     let app = unsafe { AXUIElement::new_application(pid as libc::pid_t) };
     budget.check()?;
     let windows = read_windows(&app, app_name)?;
-    // One read names the application's focused window; asked only where the answer is usable.
     let focused = mark_focused.then(|| focused_window_of_app(&app)).flatten();
     let mut out = Vec::new();
     for window in &windows {
         budget.check()?;
         let frame = match window_frame(window, budget) {
             Ok(frame) => frame,
-            // A refused frame loses this window; a spent share ends the application's answer instead.
+            // A refused frame loses this window; a spent share ends the application's answer
+            // instead.
             Err(e) if budget.expired() => return Err(e),
             Err(_) => continue,
         };
-        // A window costs its frame and its title: a stall on either is caught here.
         budget.check()?;
         let title = window_title(window).unwrap_or_default();
         if title.is_empty() && (frame.width <= 0.0 || frame.height <= 0.0) {
@@ -1552,10 +1362,8 @@ fn windows_of_app(
     Ok(out)
 }
 
-/// Resolve a target to its AX window and application element. The only place a target becomes
-/// a platform handle, and therefore the one place the "our own process off the main thread"
-/// check belongs ([`ensure_ax_thread`]): it runs after the app element exists but before the
-/// first AX exchange, so a worker attempt stops here with nothing performed.
+/// Resolve a target to its AX window and element; [`ensure_ax_thread`] runs here, before any
+/// exchange.
 fn resolve_window(
     target: &TargetSpec,
     budget: &core::Budget,
@@ -1565,12 +1373,10 @@ fn resolve_window(
         TargetSpec::Focused => {
             let app = frontmost_app()?;
             ensure_ax_thread(app_pid(&app)?)?;
-            // Strictly the frontmost app's focused window: a coordinate action on a fallback surface would
-            // land on whatever is visible (another Space, a minimized window).
+            // Strictly the frontmost app's focused window: a fallback would take input meant
+            // elsewhere.
             let Some(window) = focused_window_of_app(&app) else {
-                // Both leave AXFocusedWindow unset, and only a live application's answer says it
-                // has no focused window: one that does not answer at all must be named as such
-                // instead.
+                // Only a live application's answer says it has no focused window.
                 return Err(match attribute_value(&app, &axc(AX_ROLE)) {
                     Ok(_) => core::taxonomy_error(
                         core::ERR_NOT_MATCHED,
@@ -1592,8 +1398,7 @@ fn resolve_window(
             app_pid: pinned,
             app_name,
         } => {
-            // An a-id names the application's own focused window, re-resolved per call. An application
-            // that is gone has no window to re-resolve, and the answer says that.
+            // An a-id names the application's own focused window, re-resolved per call.
             if !app_running(*pinned, app_name) {
                 return Err(core::app_absent(app_name, core::AppAbsence::Quit));
             }
@@ -1603,7 +1408,7 @@ fn resolve_window(
             budget.check()?;
             let window = match focused_window_of_app(&app) {
                 Some(window) => window,
-                // A failed read is the application's answer; only a successful read that found none means none.
+                // A failed read is the answer; only a successful empty read means none.
                 None => read_windows(&app, app_name)?
                     .into_iter()
                     .next()
@@ -1632,7 +1437,7 @@ fn window_origin(window: &AXUIElement) -> Result<(f64, f64), anyhow::Error> {
     Ok((p.x, p.y))
 }
 
-/// A window's frame: two AX reads, each charged to `budget` so a stall does not outlive the call.
+/// A window's frame: two AX reads, each charged to `budget`.
 fn window_frame(
     window: &AXUIElement,
     budget: &core::Budget,
@@ -1661,9 +1466,8 @@ fn app_pid(app: &AXUIElement) -> Result<u32, anyhow::Error> {
     Ok(pid as u32)
 }
 
-// Every gesture builds all of its events before posting any, and posting cannot fail, so a
-// gesture that cannot be built delivers nothing and one that was delivered completes: nothing
-// here can leave a button or a key down partway.
+// Every gesture builds all its events before posting any, and posting cannot fail, so nothing here
+// leaves a button or key down partway.
 
 fn cg_mouse_button(button: MouseButton) -> CGMouseButton {
     match button {
@@ -1714,7 +1518,6 @@ fn mouse_event(
         .ok_or_else(|| anyhow!("failed to create a mouse event"))
 }
 
-/// A keyboard event for `code`; see [`mouse_event`] on the failure rule.
 fn keyboard_event(
     source: Option<&CGEventSource>,
     code: u16,
@@ -1870,13 +1673,12 @@ fn press_key(key: &str) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// Typing is one character at a time, so a failure part-way through leaves the earlier
-/// characters typed: that is the middle outcome. A failure on the FIRST character stays a failure.
+/// Typing is one character at a time: a mid-way failure leaves the earlier ones typed.
 fn type_text(text: &str) -> Result<Impact, anyhow::Error> {
     fn type_char(src: Option<&CGEventSource>, ch: char) -> Result<(), anyhow::Error> {
         let mut buf = [0u16; 2];
         let encoded = ch.encode_utf16(&mut buf);
-        // Built before either is posted, so a failed build leaves the character unposted and untyped.
+        // Built before either is posted, so a failed build leaves the character untyped.
         let down = keyboard_event(src, 0, true)?;
         let up = keyboard_event(src, 0, false)?;
         for event in [&down, &up] {
@@ -2023,8 +1825,6 @@ fn screen_surface() -> Result<SurfaceGeometry, anyhow::Error> {
     })
 }
 
-/// The target's surface. A window frame is an AX read, so the grant gate belongs to
-/// [`surface_geometry_with`], which keeps it on the calling thread.
 fn surface_geometry_blocking(
     target: &TargetSpec,
     budget: &core::Budget,
@@ -2032,7 +1832,8 @@ fn surface_geometry_blocking(
     if matches!(target, TargetSpec::Screen) {
         return screen_surface();
     }
-    // Coordinate input maps points through this frame: a pre-minimization frame is refused here too.
+    // Coordinate input maps points through this frame: a pre-minimization frame is refused here
+    // too.
     let (window, app) = resolve_window(target, budget)?;
     budget.check()?;
     let label = resolved_surface_label(target, &app, window_title(&window).as_deref())?;
@@ -2042,8 +1843,8 @@ fn surface_geometry_blocking(
     window_frame(&window, budget).map_err(|_| core::unanswered(&label, "for its frame"))
 }
 
-/// [`surface_geometry_blocking`] with the grant gate hoisted and the read routed to the thread
-/// the system answers a self target on. The budget is owned so it can cross to that thread.
+/// [`surface_geometry_blocking`] with the grant gate hoisted and the read routed to the self-AX
+/// thread.
 fn surface_geometry_with(
     target: &TargetSpec,
     budget: core::Budget,
@@ -2056,7 +1857,6 @@ fn surface_geometry_with(
     })
 }
 
-/// Raise a window so input aimed at it lands there; `false` when it exposes no usable raise action.
 fn raise_window(window: &AXUIElement) -> Result<bool, anyhow::Error> {
     let Some(names) = raw_action_names(window).ok().flatten() else {
         return Ok(false);
@@ -2072,9 +1872,7 @@ fn raise_window(window: &AXUIElement) -> Result<bool, anyhow::Error> {
     Ok(true)
 }
 
-/// Best-effort raise for input not pinned to a window: a refusal is not a failure there,
-/// because the input may land wherever its point is. Returns whether a raise was performed,
-/// so the caller settles only when there is something to settle.
+/// Best-effort raise for unpinned input: a refusal is not a failure.
 fn activate_window(target: &TargetSpec, budget: &core::Budget) -> Result<bool, anyhow::Error> {
     let (TargetSpec::Focused | TargetSpec::App { .. } | TargetSpec::Window { .. }) = target else {
         return Ok(false);
@@ -2088,20 +1886,15 @@ fn activate_window(target: &TargetSpec, budget: &core::Budget) -> Result<bool, a
     raise_window(&window)
 }
 
-/// The application, and the live frame, of the surface a click addresses. The frame is read
-/// rather than taken from the enumeration snapshot: the note about "another window of the same
-/// application" must recognise the addressed window itself, and a frame is the one thing the
-/// two systems agree on. A failed read leaves no frame, which the check reports as uncheckable.
+/// The application and live frame of the surface a click addresses; a failed read is uncheckable.
 fn live_surface_identity(
     target: &TargetSpec,
     budget: &core::Budget,
 ) -> (Option<u32>, Option<core::SurfaceGeometry>) {
     match resolve_window(target, budget) {
-        // The frame, not the title: it is what the hit test reads for the window under the point, so
-        // the two are compared in one coordinate system.
+        // The frame, not the title: the hit test reads it for the window under the point.
         Ok((window, app)) => (app_pid(&app).ok(), window_frame(&window, budget).ok()),
-        // A window spec without a pid is one whose application could not be identified — never the
-        // frontmost process; `core::UnderPoint::classify` answers that as the unknown case.
+        // A window spec without a pid is one whose application could not be identified.
         Err(_) => (
             match target {
                 TargetSpec::Focused => frontmost_identity().map(|(pid, _)| pid),
@@ -2116,7 +1909,6 @@ fn live_surface_identity(
     }
 }
 
-/// Whether `window` is where input is delivered right now: frontmost application, focused window.
 fn window_receives_input(window: &AXUIElement) -> bool {
     let Ok(app) = frontmost_app() else {
         return false;
@@ -2124,9 +1916,7 @@ fn window_receives_input(window: &AXUIElement) -> bool {
     focused_window_of_app(&app).is_some_and(|focused| &*focused == window)
 }
 
-/// The verification half of pinned input: the window aimed at must be the one the server would
-/// deliver to. A raise completes asynchronously, so the check is retried over the shared settle
-/// budget — the pauses run here, only each accessibility read is routed.
+/// The verification half of pinned input: the aimed window must be the one delivered to.
 fn ensure_window_receives(target: &TargetSpec, budget: &core::Budget) -> Result<(), anyhow::Error> {
     for attempt in 0..=core::RAISE_SETTLE_STEPS {
         if attempt > 0 {
@@ -2145,9 +1935,7 @@ fn ensure_window_receives(target: &TargetSpec, budget: &core::Budget) -> Result<
     Err(core::not_brought_forward(target.describe()))
 }
 
-/// The same proof for a window the caller already holds: bring it forward and confirm delivery.
-/// A pointer double click is aimed at the screen, so the element's own window is raised and
-/// checked before the click rather than clicked blind.
+/// The same proof for a held window: raise and confirm before the double click.
 fn bring_window_forward(
     window: &AXUIElement,
     surface: &str,
@@ -2184,7 +1972,6 @@ fn raw_input_blocking(
     let pinned = core::pinned_input(target, input);
     // A chord goes to whatever already has focus, so nothing is raised for it.
     let raises = !matches!(input, RawInput::KeyChord { .. });
-    // One lookup budget for the whole call: raise, delivery proof and the frame the input maps through.
     let lookup = core::Budget::new(core::LIST_BUDGET, "surface lookup", target.describe());
     let geometry = lookup.clone();
     if pinned {
@@ -2200,7 +1987,7 @@ fn raw_input_blocking(
     } else if raises {
         let raise = lookup.clone();
         if with_target(target, move |target| activate_window(target, &raise))? {
-            // Unpinned input has no delivery to verify, so a best-effort raise gets the same settle budget.
+            // Unpinned input has no delivery to verify: a best-effort raise gets the same budget.
             sleep_millis((core::RAISE_SETTLE_STEPS as u64) * core::RAISE_SETTLE_MS);
         }
     }
@@ -2219,10 +2006,9 @@ fn raw_input_blocking(
                 from: local,
                 to: None,
             };
-            // Where the point is put, recorded before posting: an exception must not lose a fixed position.
+            // Where the point is put, recorded before posting: an exception must not lose it.
             *placed = Some(placement);
-            // The check runs here, at the moment the event is posted and after the raise above: only now is
-            // "in front" the state the click meets. A window of another application means nothing is sent.
+            // The check runs here, after the raise; a window of another app means nothing is sent.
             let (addressed_pid, addressed_frame, under) = if matches!(target, TargetSpec::Screen) {
                 (None, None, None)
             } else {
@@ -2282,14 +2068,12 @@ fn raw_input_blocking(
     }
 }
 
-/// Hand-off wrappers letting SCK completion handlers deliver non-`Send` retained objects.
 struct SendShareable(Retained<SCShareableContent>);
 unsafe impl Send for SendShareable {}
 
 struct SendImage(Retained<CGImage>);
 unsafe impl Send for SendImage {}
 
-/// The failure a completion handler's `NSError` stands for, by its `SCStreamError` code.
 fn sc_error(err: &NSError) -> anyhow::Error {
     let code = err.code();
     if code == SCStreamErrorCode::UserDeclined.0 || code == SCStreamErrorCode::MissingEntitlements.0
@@ -2308,7 +2092,6 @@ fn sc_error(err: &NSError) -> anyhow::Error {
     }
 }
 
-/// Block on an SCK completion handler (5s) and return the handed-off result.
 fn sc_wait<T: Send>(
     slot: &Arc<Mutex<Option<Result<T, anyhow::Error>>>>,
     semaphore: &Arc<DispatchRetained<DispatchSemaphore>>,
@@ -2323,10 +2106,8 @@ fn sc_wait<T: Send>(
         .ok_or_else(|| anyhow!("{what} handler never invoked"))?
 }
 
-/// Hand one completion handler its answer and release the waiter. The system invokes these
-/// bodies on its own frames, where nothing may unwind: [`contained`] holds both guards, and a
-/// failure becomes the value the waiter reads. A body that fails after the wait returned is the
-/// case with no reader, logged at debug.
+/// Hand a completion handler its answer and release the waiter. [`contained`] holds both guards,
+/// and a failure becomes the value the waiter reads; a late failure is logged at debug.
 fn sc_complete<T>(
     slot: &Mutex<Option<Result<T, anyhow::Error>>>,
     semaphore: &DispatchSemaphore,
@@ -2341,7 +2122,6 @@ fn sc_complete<T>(
     semaphore.signal();
 }
 
-/// Fetch the shareable-content snapshot (availability probe + capture source).
 fn get_shareable_content() -> Result<Retained<SCShareableContent>, anyhow::Error> {
     let semaphore = Arc::new(DispatchSemaphore::new(0));
     let sem2 = Arc::clone(&semaphore);
@@ -2356,29 +2136,23 @@ fn get_shareable_content() -> Result<Retained<SCShareableContent>, anyhow::Error
             if content.is_null() {
                 return Err(anyhow!("no shareable content"));
             }
-            // SAFETY: a retained object the handler hands us; `retain` takes
-            // ownership beyond the callback.
+            // SAFETY: a retained object the handler hands us; `retain` takes ownership past it.
             let content = unsafe { Retained::retain(content) }
                 .ok_or_else(|| anyhow!("null shareable content"))?;
             Ok(SendShareable(content))
         });
     });
-    // SAFETY: `block` is a live stack block; the framework copies it for the
-    // asynchronous call, and the wait below keeps the original alive until the
-    // handler has run.
-    //
-    // Off-screen windows are included on purpose: a window on another Space, behind another app or
-    // minimized is still the surface a call may name.
+    // SAFETY: `block` is a live stack block the framework copies for the async call; the wait below
+    // keeps it alive. Off-screen windows are included on purpose: they are still nameable surfaces.
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(false, false, &block);
     }
     sc_wait::<SendShareable>(&slot, &semaphore, "shareable content").map(|SendShareable(c)| c)
 }
 
-/// A single still of `filter`'s content, at the pixel size the caller asked for. That size is put
-/// through [`core::capture_size`] BEFORE the request reaches the framework: zero is what a
-/// minimized or vanished surface reduces to. Callers guarantee [`sck_available`]: messaging a
-/// class that only exists from macOS 14 on aborts the process.
+/// One still of `filter`, sized through [`core::capture_size`] BEFORE the framework sees it.
+/// Callers guarantee [`sck_available`], since messaging a class that only exists from macOS 14 on
+/// aborts the process.
 fn capture_filter_to_rgba(
     filter: &SCContentFilter,
     px_w: usize,
@@ -2389,10 +2163,9 @@ fn capture_filter_to_rgba(
     let (px_w, px_h) = core::capture_size("the target", px_w, px_h)?;
     let (px_w, px_h) = (px_w as usize, px_h as usize);
     let config = unsafe { SCStreamConfiguration::new() };
-    // SAFETY: the config setters are ObjC messages against a live object.
-    // No source rect is set: SCK interprets one filter-locally and would crop
-    // off-content, so the full filter content is captured and `core::crop_rgba`
-    // does the zoom cropping instead.
+    // SAFETY: the config setters are ObjC messages against a live object. No source rect is set:
+    // SCK interprets one filter-locally and would crop off-content, so `core::crop_rgba` crops
+    // instead.
     unsafe {
         config.setWidth(px_w);
         config.setHeight(px_h);
@@ -2414,16 +2187,14 @@ fn capture_filter_to_rgba(
             if image.is_null() {
                 return Err(anyhow!("no image in the screenshot"));
             }
-            // SAFETY: a +0 object the handler hands us; `retain` takes ownership
-            // beyond the callback, which ends when the waiter returns.
+            // SAFETY: a +0 object the handler hands us; `retain` takes ownership past the callback.
             let image = unsafe { Retained::retain(image) }
                 .ok_or_else(|| anyhow!("null screenshot image"))?;
             Ok(SendImage(image))
         });
     });
-    // SAFETY: filter/config/block are valid; the framework copies the block for
-    // the asynchronous call, and the wait below keeps the original alive until
-    // the handler has run.
+    // SAFETY: filter/config/block are valid; the framework copies the block, the wait keeps it
+    // alive.
     unsafe {
         SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
             filter,
@@ -2435,9 +2206,8 @@ fn capture_filter_to_rgba(
     capture_image_to_rgba(&image, budget)
 }
 
-/// Turn a CGImage into top-down RGBA bytes. A bitmap context stores its first row at the top, so
-/// the identity transform keeps that order — a CTM flip would hand every caller an upside-down
-/// still. The buffer is the call's: [`core::capture_size`], charged to `budget`, one copy.
+/// A CGImage as top-down RGBA bytes: the identity transform keeps row order; a CTM flip would not.
+/// The buffer is the call's: [`core::capture_size`], charged to `budget`, one copy.
 fn capture_image_to_rgba(
     image: &CGImage,
     budget: &CaptureBudget,
@@ -2470,14 +2240,12 @@ fn capture_image_to_rgba(
     if data.is_null() {
         anyhow::bail!("bitmap context returned no data");
     }
-    // SAFETY: `data` points to `w*h*4` bytes owned by the context — the buffer's own
-    // size, as the charge records — and it is copied before the context is dropped.
+    // SAFETY: `data` points to `w*h*4` bytes owned by the context, copied before the context drops.
     let pixels = unsafe { std::slice::from_raw_parts(data as *const u8, w * h * 4) };
     Capture::from_pixels(budget, "a captured frame", px_w, px_h, pixels)
 }
 
-/// The ScreenCaptureKit window a target's AX window is matched to, or a refusal: tied together
-/// by owning process and frame, never by the order of a list or a title alone.
+/// The ScreenCaptureKit window an AX window matches: owning process and frame, never a title.
 fn find_sc_window(
     content: &SCShareableContent,
     pid: u32,
@@ -2515,9 +2283,7 @@ fn find_sc_window(
         .filter(|window| near(window))
         .cloned()
         .collect::<Vec<_>>();
-    // The frame is the window's own truth; a title only breaks a tie, and a tie that survives it
-    // means the two cannot be told apart — refusing beats capturing the wrong one. With no frame
-    // match a unique exact title in the same process still names the window honestly.
+    // The frame is the window's own truth; a title only breaks a tie, and a surviving tie refuses.
     let matching = match title.filter(|t| !t.is_empty()) {
         Some(title) if !of_frame.is_empty() => {
             let by_title = titled(&of_frame, title);
@@ -2552,8 +2318,7 @@ fn find_sc_window(
     }
 }
 
-/// The AX half of a window still: owning process, title and frame — what ScreenCaptureKit is
-/// matched against. A minimized window is refused here: no visible pixels, stale frame.
+/// The AX half of a window still: process, title, frame. A minimized window is refused here.
 fn window_capture_facts(
     target: &TargetSpec,
     budget: &core::Budget,
@@ -2591,10 +2356,7 @@ fn capture_window_blocking(
     capture_filter_to_rgba(&filter, px_w as usize, px_h as usize, true, budget)
 }
 
-/// Composite each active display into one RGBA buffer at the virtual-desktop bounding rect, each
-/// display drawn at its global-frame offset. One scale governs the whole buffer — the densest
-/// display's — and every display is captured AT that size, so a mixed-density arrangement yields
-/// one faithful composite. The composite is charged to `budget` before it exists.
+/// Composite the active displays at the densest scale into one RGBA buffer, charged to `budget`.
 fn capture_screen_blocking(budget: &CaptureBudget) -> Result<Capture, anyhow::Error> {
     let content = get_shareable_content()?;
     // SAFETY: SCK getter is an ObjC message against a live object.
@@ -2639,8 +2401,7 @@ fn capture_screen_blocking(budget: &CaptureBudget) -> Result<Capture, anyhow::Er
         let px_w = (frame.width * ref_scale).round() as usize;
         let px_h = (frame.height * ref_scale).round() as usize;
         let cap = capture_filter_to_rgba(&filter, px_w, px_h, false, budget)?;
-        // A display that comes back at another size cannot be placed at this scale, and blitting it
-        // would leave part of the buffer black without a word.
+        // A display at another size cannot be placed at this scale; refusing beats black.
         if (cap.width as usize, cap.height as usize) != (px_w, px_h) {
             return Err(core::taxonomy_error(
                 core::ERR_DEGRADED,
@@ -2672,7 +2433,7 @@ fn capture_blocking(target: &TargetSpec, budget: &CaptureBudget) -> Result<Captu
     if !sck_available() {
         return Err(screen_capture_needs_14());
     }
-    // A window still resolves through AX (frame, title) first, so Accessibility is needed as well.
+    // A window still resolves through AX first, so Accessibility is needed as well.
     if !matches!(target, TargetSpec::Screen) {
         ensure(Grant::Accessibility)?;
     }
@@ -2680,8 +2441,7 @@ fn capture_blocking(target: &TargetSpec, budget: &CaptureBudget) -> Result<Captu
         TargetSpec::Screen => capture_screen_blocking(budget),
         _ => capture_window_blocking(target, budget),
     };
-    // A failed still is diagnosed from the grant, never assumed: the attempt is the authority, so a
-    // grantless capture asks for the grant while a transient failure keeps its own.
+    // A failed still is diagnosed from the grant, never assumed: a grantless capture asks for it.
     result.map_err(|e| ensure(Grant::ScreenRecording).err().unwrap_or(e))
 }
 
@@ -2697,7 +2457,6 @@ struct PressPoint {
 }
 
 impl PressPoint {
-    /// The element's centre, in screen coordinates and in the surface's own points.
     fn centre(&self) -> ((f64, f64), (f64, f64)) {
         let (x, y, w, h) = self.frame;
         let local = (x + w / 2.0, y + h / 2.0);
@@ -2705,9 +2464,9 @@ impl PressPoint {
     }
 }
 
-/// Perform a reference's press: its own `AXPress`, else its `AXOpen`. An element that offers
-/// `open` has two further routes for a platform that advertises the action then refuses it
-/// (Finder's icons answer `kAXErrorAttributeUnsupported`): open the item, or double click it.
+/// Perform a reference's press: its own `AXPress`, else its `AXOpen`. An element that offers `open`
+/// has two further routes when the platform advertises the action then refuses it (Finder's icons
+/// answer `kAXErrorAttributeUnsupported`): open the item, or double click it.
 fn press_element(
     element: &AXUIElement,
     window: &AXUIElement,
@@ -2761,8 +2520,7 @@ fn press_element(
             bring_window_forward(window, surface, budget)?;
             let ((x, y), local) = point.centre();
             click(CGPoint::new(x, y), MouseButton::Left, true, &[])?;
-            // A synthesised click is a point action, so it says where the point was put: the element's own
-            // centre in the surface's points, against the size read now.
+            // A synthesised click is a point action: the element's centre in the surface's points.
             let placed = match window_frame(window, budget) {
                 Ok(frame) => core::placed_point(local, &frame),
                 Err(_) => format!(
@@ -2793,7 +2551,6 @@ fn action_list(names: &[String]) -> String {
         .join(", ")
 }
 
-/// An action the platform answers with "unsupported" is not really performed: try the next route.
 fn unsupported_action(err: AXError) -> bool {
     matches!(
         err,
@@ -2801,8 +2558,7 @@ fn unsupported_action(err: AXError) -> bool {
     )
 }
 
-/// Open the item an element points at, for a reference whose own action was refused: the link is
-/// the item itself, so the platform opens it exactly as the element's own action would.
+/// Open the item an element points at when its own action was refused: the link is the item itself.
 fn open_pointed_at(element: &AXUIElement) -> bool {
     let Some(value) = attribute_value(element, &axc(AX_URL)).ok() else {
         return false;
@@ -2844,7 +2600,7 @@ fn act_on_element_blocking(
     locator: &Locator,
     act: &ElementAct,
 ) -> Result<Impact, anyhow::Error> {
-    // One clock for the whole call: resolution, the reads naming the surface, the walk and the action.
+    // One clock for the whole call: resolution, the surface reads, the walk and the action.
     let mut budget = core::Budget::new(core::ACT_BUDGET, "element action", target.describe());
     let (window, app) = resolve_window(target, &budget)?;
     budget.check()?;
@@ -2858,8 +2614,7 @@ fn act_on_element_blocking(
     // The ref is acted on only if it is still what the caller saw: same kind, name and place.
     let (matched, confirmed) = core::resolve_locator_confirmed(&root, locator)?;
     let element = &handles[core::pre_order_index(&root, matched)];
-    // The element's own frame, for a press the platform can only perform as a pointer double click:
-    // the tree stores frames window-relative and the window's origin puts them back on screen.
+    // The element's own frame for a pointer double click: tree frames are window-relative.
     let point = matched.frame.map(|frame| PressPoint { frame, origin });
     let impact = match act {
         ElementAct::Press => press_element(element, &window, point.as_ref(), &label, &budget),
@@ -2868,9 +2623,7 @@ fn act_on_element_blocking(
     Ok(core::impact_note(impact, confirmed.note(locator)))
 }
 
-/// Map the result of an AX ACTION onto the outcome the model is owed. The one action-specific
-/// arm is `CannotComplete`: the request reached the target without confirmation, so it is the
-/// middle outcome, [`Impact::Unconfirmed`].
+/// Map an AX action's result onto the outcome owed; `CannotComplete` is the middle outcome.
 fn map_action_err(err: AXError, ctx: &str) -> Result<Impact, anyhow::Error> {
     match err {
         AXError::Success => Ok(Impact::Done),
@@ -2887,14 +2640,12 @@ fn map_action_err(err: AXError, ctx: &str) -> Result<Impact, anyhow::Error> {
     }
 }
 
-/// One boolean entry of the session dictionary, or `None` when it is absent or not a boolean.
 fn session_flag(dict: &CFDictionary<CFString, CFType>, key: &str) -> Option<bool> {
     let key = CFString::from_str(key);
     let value = dict.get(&key)?;
     Some(value.downcast_ref::<CFBoolean>()?.value())
 }
 
-/// Why this session cannot receive an interactive call, or `None` when it can.
 fn desktop_unavailable_blocking() -> Option<String> {
     let Some(dict) = objc2_core_graphics::CGSessionCopyCurrentDictionary() else {
         return Some(
@@ -2922,8 +2673,7 @@ impl Backend for MacOsBackend {
         true
     }
 
-    /// No dictionary, an unreadable one, or a session that says nothing about itself is answered by
-    /// [`desktop_unavailable_blocking`]; a raising read is the one case that reads as "cannot tell".
+    /// No dictionary or an unreadable one falls to [`desktop_unavailable_blocking`].
     async fn desktop_unavailable(&self) -> Option<String> {
         with_platform("read the session state", || {
             Ok(desktop_unavailable_blocking())
@@ -2932,10 +2682,7 @@ impl Backend for MacOsBackend {
         .flatten()
     }
 
-    /// The Space question, asked of the window server: a window on a Space no display is showing
-    /// captures blank or stale and takes point-aimed input meant for another Space's pixels, so a
-    /// still and a point action refuse it. Anything the window server cannot answer leaves the
-    /// call exactly as it was.
+    /// The Space question: a window on a Space no display shows refuses a still and a point action.
     async fn off_active_desktop(&self, target: &TargetSpec) -> Option<bool> {
         let budget = core::Budget::new(core::LIST_BUDGET, "surface lookup", target.describe());
         with_platform("read the window's desktop", || {
@@ -2946,15 +2693,14 @@ impl Backend for MacOsBackend {
     }
 
     async fn capture_available(&self) -> bool {
-        // A probe that cannot answer counts as "no": the capture attempt carries the real diagnosis.
+        // A probe that cannot answer counts as "no"; the capture attempt carries the diagnosis.
         with_platform("probe capture", || Ok(capture_available_blocking())).unwrap_or_else(|e| {
             tracing::warn!("computer use: {e:#}");
             false
         })
     }
 
-    /// The diagnosis for a capture that is unavailable. It has no call to fail into, so a raised
-    /// exception *becomes* the answer; its platform contacts are the version check and the grant name.
+    /// The diagnosis for an unavailable capture: a raised exception *becomes* the answer.
     fn capture_unavailable_error(&self) -> anyhow::Error {
         catching_foreign("diagnose capture", || {
             Ok(if sck_available() {
@@ -2983,8 +2729,7 @@ impl Backend for MacOsBackend {
             }
             out.sort_by(|a, b| a.name.cmp(&b.name));
             out.dedup_by(|a, b| a.pid == b.pid);
-            // The workspace names the frontmost application without an accessibility read, including one
-            // that is not among the listed regular applications.
+            // The workspace names the frontmost application without an accessibility read.
             let frontmost = frontmost_identity().map(|(_, name)| name);
             Ok(AppListing {
                 apps: out,
@@ -3020,13 +2765,12 @@ impl Backend for MacOsBackend {
             };
             let mut listing = WindowListing::default();
             let owner = core::agent_key();
-            // The frontmost application is read once — so the mark and the line cannot disagree — and it
-            // decides which application's focused window is worth a read.
+            // The frontmost application is read once, so the mark and the line cannot disagree.
             let frontmost = frontmost_identity();
             let mark_focused_pid = frontmost.as_ref().map(|(pid, _)| *pid);
             listing.frontmost = frontmost.map(|(_, name)| name);
-            // One clock for the whole enumeration, and one slice of it per application: a hung application
-            // costs its own part rather than the healthy ones.
+            // One clock for the enumeration, one slice per application: a hung one costs only its
+            // share.
             let budget = core::Budget::new(
                 core::LIST_BUDGET,
                 "window listing",
@@ -3038,7 +2782,8 @@ impl Backend for MacOsBackend {
             for ai in app_infos {
                 let Some(pid) = ai.pid else { continue };
                 let name = ai.name;
-                // A listing that runs out of time keeps what it read and names the applications it did not reach.
+                // A listing that runs out of time keeps what it read and names what it did not
+                // reach.
                 if let Err(e) = budget.check() {
                     listing.unread.push(UnreadWindows {
                         app_name: name,
@@ -3048,25 +2793,22 @@ impl Backend for MacOsBackend {
                 }
                 let owner = owner.clone();
                 let app_name = name.clone();
-                // An application whose accessibility cannot be read is named in the listing with what went
-                // wrong — never left out, and never allowed to fail the whole listing.
+                // An application whose accessibility cannot be read is named with what went wrong.
                 let app_budget = budget.slice(core::APP_SLICE, core::windows_label(&name));
-                // The copy outlives the closure, so the listing can ask whether this application's share ran out.
+                // The copy outlives the closure, so the listing can ask whether its share ran out.
                 let share = app_budget.clone();
                 let mark_focused = app.is_some() || mark_focused_pid == Some(pid);
                 match on_ax_thread(pid, move || {
                     windows_of_app(pid, &name, &owner, &app_budget, mark_focused)
                 }) {
                     Ok(rows) => listing.windows.extend(rows),
-                    // A spent share is one skipped application, said on the line naming it.
                     Err(e) => listing.unread.push(UnreadWindows {
                         app_name,
                         reason: core::unread_reason(&e, &share),
                     }),
                 }
             }
-            // The order is attributed to the windows actually listed; one with no compositor entry is
-            // counted, never treated as a hole, and a list that could not be read is stated as such.
+            // The order is attributed to the windows actually listed; one with no entry is counted.
             listing.order = attribute_order(&mut listing.windows);
             Ok(listing)
         })
@@ -3136,12 +2878,11 @@ impl Backend for MacOsBackend {
             match with_target(target, move |target| {
                 act_on_element_blocking(target, &locator, &act)
             }) {
-                // Handed to mahbot's own main queue and the wait ran out: it may still be applied, so this is
-                // the middle outcome rather than a failure.
+                // Handed to our own main queue and the wait ran out: it may still be applied.
                 Err(e) if e.downcast_ref::<AxBusy>().is_some() => Ok(Impact::Unconfirmed(format!(
                     "{e}; the request may still be applied once that thread catches up"
                 ))),
-                // A framework exception raised inside the exchange stopped somewhere unknown: it may have acted.
+                // A framework exception stopped somewhere unknown: it may have acted.
                 Err(e) if core::is_framework_failed(&e) => Ok(Impact::Unconfirmed(format!(
                     "the system raised an exception while the element action was running, so it \
                      may already have been performed — {e}"
@@ -3156,8 +2897,7 @@ impl Backend for MacOsBackend {
         target: &TargetSpec,
         input: RawInput,
     ) -> Result<core::Actuation, anyhow::Error> {
-        // The position the call placed is kept outside the firewall: it is worked out before the event
-        // is posted, so a posting exception still answers where the point was put.
+        // The position is kept outside the firewall: a posting exception still answers with it.
         let mut placed = None;
         let result = with_platform("synthesize input", || {
             check_input_arguments(&input)?;
@@ -3165,12 +2905,14 @@ impl Backend for MacOsBackend {
             raw_input_blocking(target, &input, &mut placed)
         });
         match result {
-            // An own-window exchange that timed out before any event was posted: nothing was actuated.
+            // An own-window exchange that timed out before any event was posted: nothing was
+            // actuated.
             Err(e) if e.downcast_ref::<AxBusy>().is_some() => Err(core::taxonomy_error(
                 core::ERR_DEGRADED,
                 format!("{e} — nothing was sent to the window; retry the call"),
             )),
-            // An exception under the call: the events already posted stay posted, so this may have landed.
+            // An exception under the call: the events already posted stay posted, so this may have
+            // landed.
             Err(e) if core::is_framework_failed(&e) => {
                 let impact = Impact::Unconfirmed(format!(
                     "the system raised an exception while the input was being synthesized, so \
@@ -3244,13 +2986,13 @@ mod tests {
     use super::*;
     use objc2_core_graphics::{CGBitmapInfo, CGColorRenderingIntent, CGDataProvider};
 
-    /// The evidence for this backend's exception route: a framework call that raises must come back
-    /// as a failed call, and raising it must not kill the process running this test.
+    /// The evidence for the exception route: a raising framework call comes back as a failure.
     #[test]
     fn a_framework_exception_becomes_a_failed_call() {
         let err = with_platform("probe", || -> Result<(), anyhow::Error> {
             let array = NSArray::<objc2::runtime::NSObject>::new();
-            // An out-of-range read is the framework's own NSRangeException, not something Rust maps.
+            // An out-of-range read is the framework's own NSRangeException, not something Rust
+            // maps.
             let _: *mut objc2::runtime::AnyObject =
                 unsafe { objc2::msg_send![&array, objectAtIndex: 0usize] };
             Ok(())
@@ -3264,9 +3006,9 @@ mod tests {
         assert!(text.contains("exception"), "{text}");
     }
 
-    /// The capture conversion must keep the source's row order: a still whose rows were reversed puts
-    /// the menu bar at the bottom, and nothing else here looks at a pixel. Four distinct corners make
-    /// a Y mirror visible in the first and last rows (and an X mirror in the columns).
+    /// The capture conversion must keep the source's row order: a still whose rows were reversed
+    /// puts the menu bar at the bottom, and nothing else here looks at a pixel. Four distinct
+    /// corners make a Y mirror visible in the first and last rows (and an X mirror in the columns).
     #[test]
     fn a_capture_keeps_the_source_row_and_column_order() {
         let corners: [u8; 16] = [
@@ -3275,8 +3017,8 @@ mod tests {
             0, 0, 255, 255, // bottom-left: blue
             255, 255, 255, 255, // bottom-right: white
         ];
-        // SAFETY: the provider borrows `corners` for at least as long as it lives,
-        // and the RGBA8 layout is the one described to the image below.
+        // SAFETY: the provider borrows `corners` for at least as long as it lives, and the RGBA8
+        // layout is the one described to the image below.
         let provider = unsafe {
             CGDataProvider::with_data(
                 std::ptr::null_mut(),
@@ -3290,8 +3032,8 @@ mod tests {
         let info = CGBitmapInfo(
             CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
         );
-        // SAFETY: a 2x2 RGBA8 image over `provider`, which outlives it, with a null
-        // decode array as documented.
+        // SAFETY: a 2x2 RGBA8 image over `provider`, which outlives it, with a null decode array as
+        // documented.
         let image = unsafe {
             CGImage::new(
                 2,
@@ -3310,8 +3052,8 @@ mod tests {
         .expect("a 2x2 fixture image");
         let capture = capture_image_to_rgba(&image, &core::CaptureBudget::default())
             .expect("the fixture converts");
-        // One comparison pins the whole buffer: a Y mirror swaps the red/blue and green/white pairs, an X
-        // mirror swaps the green/blue pair, and the length is the 2x2 image's.
+        // One comparison pins the buffer: a Y mirror swaps the red/blue pairs, an X mirror
+        // green/blue.
         assert_eq!(
             &capture.rgba[..],
             &corners[..],

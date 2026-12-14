@@ -1,6 +1,5 @@
-//! Role metadata consolidation — the single source of truth for all static [`Role`] properties:
-//! role descriptions, discovery prompts, tool assignments and [`RoleInfo`]. Used by
-//! [`crate::agent`] and anything else that needs role data.
+//! One source of truth for a [`Role`]'s static metadata: descriptions, discovery prompts, tool
+//! assignments and [`RoleInfo`].
 
 use std::sync::LazyLock;
 
@@ -8,51 +7,35 @@ use strum::IntoEnumIterator;
 
 use crate::Role;
 
-/// Role string for the workspace's project commands — `"diagnostics"`. The value outlives the
-/// commands-only phase as a shared key: the shell spill-owner key of a run with no agent identity,
-/// the sentinel that collapses already-stored diagnostics comments to a summary in the GUI board,
-/// and the diagnostics-discovery agent id / stale-write log label. The
-/// literal is compared against `comment.role` and against agent ids, so a change must be
-/// coordinated across those sites.
+/// Role string for the project commands — `"diagnostics"`. A stored key compared against
+/// `comment.role` and agent ids, so a change must be coordinated.
 pub(crate) const DIAGNOSTICS_ROLE: &str = "diagnostics";
 
-/// Role string for system comments — `"system"`, used where a ticket has no agent author: the
-/// circuit-breaker trip comment `bounce_to_development` posts, and the actor `attributed_actor`
-/// substitutes in the chronicle when `last_transition_actor` is absent or blank — so this value
-/// reaches a stored `ticket_chronicle.actor`, not only comments. `gui/theme.rs` gives `"system"`
-/// the generic unknown-role badge colour on its own; it does not read this constant.
+/// Role string for system comments — `"system"`, where a ticket has no agent author; it reaches a
+/// stored `ticket_chronicle.actor` too.
 pub(crate) const SYSTEM_ROLE: &str = "system";
 
-// All static metadata for a [`Role`] variant, looked up through a single match in [`role_info()`]
-// rather than the scattered matches this replaced. Prompt-loading accessors (`role_description`,
-// `role_description_for`, `discovery_prompt`, `summary_prompt`) read the embedded `.md` assets
-// directly; icon widgets live in `theme::role_icon()`.
+// Static metadata for a [`Role`] variant, one match in [`role_info()`]; prompt accessors read the
+// embedded `.md` assets.
 //
-// Adding a role: the [`Role`] enum in `lib.rs`, prompts at `src/prompt/role/{name}.md` and
-// `src/prompt/summarize/{name}.md` (plus `src/prompt/discovery/{name}.md` when `has_discovery`), an
-// arm here, the [`Role::tools()`] arm and the `theme::role_icon()` arm. A role asset holds only the
-// role's own text: the shared identity sentence is prepended when the session assembles the prompt
-// (`session::manager::role_opening`), for every role including a custom one. [`Role::Custom`] is the
-// one exception: it has no compiled `role/custom.md` (its prompt is assembled at launch) and no
-// static tool set ([`Role::custom_role_tools`] derives it per record), so the guards below exempt
-// it. The compiler catches missing arms but not one returning an empty tool set or silently using
-// struct-update defaults — the tests here guard those: the [`RoleInfo`] sentinels (a black
-// `badge_fg`, an empty `display_label`) and a non-empty [`Role::tools()`].
+// Adding a role: the [`Role`] enum, `src/prompt/role/{name}.md` and `summarize/{name}.md` (plus
+// `discovery/{name}.md` when `has_discovery`), an arm here, the [`Role::tools()`] arm and
+// `theme::role_icon()`. A role asset holds only the role's own text: the shared identity sentence
+// is prepended when the session assembles the prompt (`session::manager::role_opening`), for a
+// custom role too. [`Role::Custom`] has no compiled prompt and no static tool set, so the guards
+// below exempt it.
 
 pub struct RoleInfo {
     pub has_discovery: bool,
-    /// Badge foreground colour as an RGB tuple, converted to an [`iced::Color`] badge in
-    /// `gui/theme.rs`. The badge background is always this colour at 0.1 alpha.
+    /// Badge foreground colour for `gui/theme.rs`; the background is this at 0.1 alpha.
     pub badge_fg: (f32, f32, f32),
-    /// Default reasoning effort: authoritative, since effort is baked into the binary and not
-    /// user-tunable, so request time always uses this value.
+    /// Default reasoning effort: baked into the binary, so request time always uses it.
     pub default_reasoning_effort: &'static str,
     pub display_label: &'static str,
 }
 
-// Default values shared by most [`Role`] variants, used via `..BASE_ROLE_INFO` to keep each arm
-// concise and make future field additions cheap. Arms that spell out every field (Discovery,
-// Assistant) do so because clippy's `needless_update` fires when the base contributes nothing.
+// Defaults for most variants via `..BASE_ROLE_INFO`; arms spelling every field avoid clippy's
+// `needless_update`.
 const BASE_ROLE_INFO: RoleInfo = RoleInfo {
     has_discovery: true,
     badge_fg: (0.0, 0.0, 0.0),
@@ -60,10 +43,10 @@ const BASE_ROLE_INFO: RoleInfo = RoleInfo {
     display_label: "",
 };
 
-/// Look up static metadata for a role.
+/// Static metadata for a role.
 ///
 /// # Panics
-/// Never — this is a complete match over all [`Role`] variants.
+/// Never — a complete match.
 #[must_use]
 #[allow(clippy::trivially_copy_pass_by_ref)]
 pub const fn role_info(role: &Role) -> &'static RoleInfo {
@@ -150,14 +133,12 @@ impl std::str::FromStr for Role {
     }
 }
 
-/// The marker a transcript carries where the recogniser heard speech and read nothing, as
-/// the role prompts spell it: one substitution from the engine's own constant, so the
-/// wording the model is taught and the wording a transcript carries cannot drift.
+/// The marker a transcript carries where the recogniser heard speech and read nothing — one
+/// constant, so prompt and transcript cannot drift.
 const UNTRANSCRIBED: (&str, &str) = ("{{untranscribed}}", crate::speech::UNTRANSCRIBED);
 
-/// The guest Assistant's capability sections, in the order they are appended: the gated built-in
-/// tool whose grant decides the section, and the asset holding it. A guest's prompt describes a
-/// tool exactly when the account holds it, so the text and the catalogue cannot disagree.
+/// The guest Assistant's capability sections: the gated built-in whose grant decides each, and its
+/// asset.
 pub(crate) const ASSISTANT_CAPABILITY_ASSETS: [(&str, &str); 3] = [
     (GATED_IMAGE_GEN, "role/assistant_image_gen.md"),
     (GATED_VIDEO_GEN, "role/assistant_video_gen.md"),
@@ -165,8 +146,6 @@ pub(crate) const ASSISTANT_CAPABILITY_ASSETS: [(&str, &str); 3] = [
 ];
 
 impl Role {
-    /// Canonical role name as a `&'static str` (lowercase), via the [`strum::IntoStaticStr`]
-    /// derive.
     #[must_use]
     pub fn as_str(&self) -> &'static str {
         self.into()
@@ -177,7 +156,6 @@ impl Role {
         role_info(self).display_label
     }
 
-    /// Role description, loaded from the embedded prompt files.
     #[must_use]
     pub fn role_description(&self) -> String {
         let media_delivery = crate::prompt::media_delivery();
@@ -187,10 +165,7 @@ impl Role {
         )
     }
 
-    /// Role description widened for the admin's Assistant and for a guest's grant list. Only the
-    /// Assistant has a separate admin prompt; every other role ignores both arguments. A guest's
-    /// prompt is the base asset plus one section per gated built-in the account holds, so the text
-    /// and the tool catalogue cannot disagree.
+    /// Role description widened for the admin's Assistant and a guest's grants.
     #[must_use]
     pub(crate) fn role_description_for(self, account: &AccountTools) -> String {
         if self != Role::Assistant {
@@ -218,12 +193,10 @@ impl Role {
         description
     }
 
-    /// Discovery prompt, loaded from the embedded prompt files.
+    /// Discovery prompt.
     ///
     /// # Panics
-    ///
-    /// Panics if the role has no discovery prompt (see [`RoleInfo::has_discovery`]) — check it
-    /// first.
+    /// Panics if the role has none (see [`RoleInfo::has_discovery`]).
     #[must_use]
     pub fn discovery_prompt(&self) -> String {
         let info = role_info(self);
@@ -234,17 +207,13 @@ impl Role {
         }
     }
 
-    /// Conversation compaction prompt for this role, from `src/prompt/summarize/{role}.md`.
     #[must_use]
     pub fn summary_prompt(&self) -> String {
         crate::prompt::load_prompt(&format!("summarize/{}.md", self.as_str()))
     }
 
-    /// The roles that hold a long-lived, owner-facing session: the admin's and a guest's Assistant,
-    /// each project's Manager, and a custom role. Unlike the pipeline roles, whose session ends
-    /// with its phase, these are meant to be continued — the roles granted `sleep`, and the ones
-    /// whose over-limit sessions compact in the pause after a reply rather than at the next
-    /// message.
+    /// The roles holding a long-lived, owner-facing session — both Assistants, a project's Manager,
+    /// a custom role. They are the `sleep` roles, whose over-limit sessions compact after a reply.
     #[must_use]
     pub(crate) const fn is_long_lived_chat(self) -> bool {
         matches!(self, Role::Assistant | Role::Manager | Role::Custom)
@@ -262,19 +231,15 @@ use crate::tools::{
     UpdateTicketTool, WebSearchTool,
 };
 
-/// Tools in the admin Assistant's set that a custom role is never offered or built: the `computer`
-/// surface, the `say` voice and the `show_tab` raise are the administrator's Assistant's alone. A
-/// stored entry naming one stays on the record and builds nothing.
+/// Tools the admin Assistant holds that a custom role is never offered: `computer`, `say` and
+/// `show_tab`.
 const CUSTOM_ROLE_WITHHELD_TOOLS: &[&str] = &["computer", "say", "show_tab"];
 
-/// Every built-in tool's name, whatever role holds it: the registry's entries plus the tools
-/// composed per role (the ticket tools, the browser, the reference and web search). The grant
-/// surface refuses any of these outside [`crate::tools::custom::GRANTED_BUILTINS`].
+/// Every built-in tool's name, whatever role holds it.
 #[must_use]
 pub(crate) fn builtin_tool_names() -> Vec<&'static str> {
     let mut names = crate::tools::registry::names();
-    // `read` is composed rather than registered — it is built with the run's own chrome tracker —
-    // so the registry cannot name it, and the grant surface still has to refuse it.
+    // `read` is composed, not registered, so the grant surface must refuse it by name.
     names.extend([
         "read",
         "chrome",
@@ -290,10 +255,8 @@ pub(crate) fn builtin_tool_names() -> Vec<&'static str> {
 }
 
 impl Role {
-    /// Core read/search tools — plus the shell in `shell` mode when one is requested — for the
-    /// inspector roles (Analyst, QA, Reviewer, Discovery, Maintainer). None of them may mutate the
-    /// workspace, so none gets `edit`; they differ only in the shell mode, and a guest's Analyst
-    /// loses the shell entirely.
+    /// Core read/search tools — plus the shell in `shell` mode — for the inspector roles. None may
+    /// mutate the workspace, so none gets `edit`.
     fn inspector_core_tools(
         shell: Option<ShellMode>,
         sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
@@ -312,14 +275,10 @@ impl Role {
         tools
     }
 
-    /// Whether an Analyst running in `ws` keeps its read-only shell. Analysts are built with no
-    /// identity of their own (empty user name, `is_admin = false`), so the inherited workspace is
-    /// the only carrier of who called — and it is re-read from durable state on every construction,
-    /// so the rule holds across restarts. A guest's Assistant is pinned to `personal:<user>`, so
-    /// its analysts must lose the shell: that shell has no reading restriction and would be a
-    /// direct route into the admin's `shared` folder. Anything else (a managed workspace, the
-    /// admin's own personal workspace) keeps it; an unrecognised `personal:` name falls to the
-    /// stricter side.
+    /// Whether an Analyst in `ws` keeps its read-only shell. Analysts carry no identity, so the
+    /// inherited workspace is the only carrier of who called. A guest's Assistant is pinned to
+    /// `personal:<user>`, so its analysts lose the shell — no reading restriction, a direct route
+    /// into the admin's `shared` folder.
     fn analyst_shell_allowed(ws: &Workspace) -> bool {
         match crate::users::personal_user_name(&ws.name) {
             Some(user) => crate::users::is_admin_name(user),
@@ -338,9 +297,8 @@ impl Role {
         ]
     }
 
-    /// The run's own `read`: `grant` picks its access, and every read it makes shares the run's
-    /// chrome tracker, so a page read opens in the tab the run already works in and is released
-    /// with it.
+    /// The run's own `read`: `grant` fixes its access, and every read shares the run's chrome
+    /// tracker.
     fn read_tool(
         grant: ToolGrant,
         sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
@@ -351,25 +309,17 @@ impl Role {
         ))
     }
 
-    /// Build a registered tool in the variant the role uses. A name missing from the registry is a
-    /// programming error: the role composition and the registry are one table, and the registry's
-    /// own test pins every entry.
+    /// Build a registered tool in the variant the role uses; a missing name is a programming error.
     fn from_registry(name: &'static str, grant: ToolGrant) -> Box<dyn Tool> {
         crate::tools::registry::build(name, grant)
             .unwrap_or_else(|| panic!("tool `{name}` is not registered"))
     }
 
-    /// The Assistant's static core tool set: the admin's own minus `web_search` ([`Role::tools`]
-    /// appends that afterwards), plus the guest-only `files` and `report_gap`. The account's admin
-    /// flag widens it with the admin-only shell, send, computer, browser-raise, config, pipeline and
-    /// voice tools, and narrows it in two places — `files`, which exists only because a guest has no
-    /// shell, and `report_gap`, the guest's only route to the owner. The admin's set is
-    /// unconditional; a guest's holds `analyze`, `image_gen` and `video_gen` only when its grant
-    /// list names them ([`crate::tools::custom::GRANTED_BUILTINS`]). A custom role's derivation
-    /// starts from this set minus [`CUSTOM_ROLE_WITHHELD_TOOLS`].
+    /// The Assistant's static core set: the admin's own minus `web_search` ([`Role::tools`] appends
+    /// it), plus the guest-only `files` and `report_gap`; the admin flag widens it with the
+    /// admin-only tools and drops those two.
     ///
-    /// The order is the prompt-cache prefix, and a run that holds everything sees today's order:
-    /// the gated entries are built in their old positions, never appended.
+    /// The order is the prompt-cache prefix: gated entries are built in their old positions.
     fn assistant_core_tools(
         account: &AccountTools,
         sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
@@ -382,8 +332,7 @@ impl Role {
             ToolGrant::PathWorkspace
         };
         let mut t: Vec<Box<dyn Tool>> = Vec::new();
-        // The optional `place` argument belongs to the admin's Assistant: a guest's round always
-        // runs in its own workspace, and a custom role's dispatch tools come from its own grants.
+        // `place` belongs to the admin's Assistant: a guest's round runs in its own workspace.
         if account.holds(GATED_ANALYZE) {
             t.push(if is_admin {
                 Self::from_registry(GATED_ANALYZE, ToolGrant::AnalyzeAdmin)
@@ -399,8 +348,7 @@ impl Role {
             Self::from_registry("search", ToolGrant::Default),
             Self::from_registry("sleep", ToolGrant::Default),
         ]);
-        // The media tools follow the grant in their old positions; the models they use resolve
-        // per-user.
+        // The media tools follow the grant in their old positions.
         if account.holds(GATED_IMAGE_GEN) {
             t.push(Self::from_registry(GATED_IMAGE_GEN, ToolGrant::Default));
         }
@@ -412,19 +360,17 @@ impl Role {
             // access.
             Self::from_registry("document", path),
             Self::from_registry("hyperframes", path),
-            // PhotoCraft takes no access: it holds no boundary on a path, for the admin and a
-            // guest alike, so it is built without one.
+            // PhotoCraft holds no path boundary, so it is built without one.
             Self::from_registry("photocraft", ToolGrant::Default),
         ]);
         // A guest's Assistant has no shell, so arranging its own files needs a tool of its own.
         if !is_admin {
             t.push(Self::from_registry("files", ToolGrant::Default));
-            // Nor has it any mail, calendar or shell to offer a user who asks for one, so that
-            // gap needs a route to the owner. The report grants nothing — it is a notice.
+            // A guest has no mail, calendar or shell, so that gap needs a route to the owner; the
+            // report grants nothing.
             t.push(Self::from_registry("report_gap", ToolGrant::Default));
         }
-        // The grant-gated forwarding tool: the grant (or admin rights) decides what each call may
-        // reach.
+        // The grant-gated forwarding tool: the grant decides what a call may reach.
         t.push(Self::from_registry("custom", ToolGrant::Default));
         // A guest's read access is workspace-bounded; the admin's reaches any path the shell could
         // name.
@@ -432,33 +378,24 @@ impl Role {
         if is_admin {
             t.push(Self::from_registry("shell", ToolGrant::ShellFull));
             // The worker and branch surface, the Manager/custom-role addressees, and the one-way
-            // handover to a guest's own assistant — one tool, chosen per call.
+            // handover to a guest's Assistant.
             t.push(Self::from_registry("send", ToolGrant::SendAdmin));
-            // The admin's session is a trusted local one, so the Assistant may also observe/act on
-            // the local GUI. No authorization gate beyond `is_admin`, matching the full shell
-            // widening; on macOS the privacy grants belong to the terminal the daemon runs from and
-            // are requested per call. A custom role is never offered it.
+            // The admin's session is trusted local, so the Assistant may observe/act on the GUI
+            // beyond `is_admin`; macOS privacy grants belong to the daemon's terminal. A custom
+            // role never holds it.
             t.push(Self::from_registry("computer", ToolGrant::Default));
-            // Raising a browser tab takes the owner's focus, and no CLI verb could carry it: a
-            // command-line verb would be open to anything that can run a command. So it stays with
-            // the admin's Assistant like `computer`, and the chrome tool never holds it because an
-            // analyst's tool reaches guest workspaces and has no identity to refuse on.
+            // Raising a tab takes the owner's focus, and no CLI verb could carry it: a verb is open
+            // to anything that can run a command. The chrome tool never holds it, reaching guest
+            // workspaces with no identity to refuse on.
             t.push(Self::from_registry("show_tab", ToolGrant::Default));
-            // The admin's settings surface: `mahbot_config` (every setting, the setup, accounts,
-            // grants and custom roles) and the read-only DB query tool.
+            // The admin's settings surface: `mahbot_config` and the read-only DB query tool.
             t.push(Self::from_registry("mahbot_config", ToolGrant::Default));
             t.push(Self::from_registry("mahbot_debug", ToolGrant::Default));
-            // The admin's own project view and each workspace's settings: the reading actions, the
-            // pipeline controls, and the project's own settings — every action the tool's
-            // `reference` lists.
             t.push(Self::from_registry("workspace", ToolGrant::Default));
-            // The voice: one short phrase spoken aloud, for the admin's own Assistant only — a
-            // custom role is never offered it.
             t.push(Self::from_registry("say", ToolGrant::Default));
         }
-        // The one dispatcher onto the MCP connections: the owner's Assistant always holds it (the
-        // catalogue explains that nothing is connected yet), a guest only when a connection was
-        // granted. Adding, removing or disabling a connection never changes the tool array.
+        // The one dispatcher onto the MCP connections: the owner always holds it, a guest only when
+        // one was granted.
         if account.holds_mcp() {
             t.push(Box::new(if account.is_admin() {
                 McpTool::admin()
@@ -469,25 +406,20 @@ impl Role {
         t
     }
 
-    /// The tools an automation's check may name, built exactly as the armer's own turn builds them:
-    /// entitlement and the tool that fires are one construction, so a variant is never checked
-    /// under one grant and run under another. `launch` is a custom role's record; `None` is the
-    /// caller's own Assistant set, built from the same `account`.
+    /// The tools an automation's check may name, built exactly as the armer's turn builds them, so
+    /// a variant is never checked under one grant and run under another. `launch` is a custom
+    /// role's record; `None` is the caller's own Assistant set.
     ///
-    /// A tool that needs the turn's own identity ([`Tool::runs_as_a_check`]) and the two entry
-    /// points that are not checks at all — the `custom` dispatcher, since a trigger names a script
-    /// directly, and `reference` — are absent. Whether the machine can serve a tool right now
-    /// ([`Tool::is_advertised`]) is the caller's question, because the answer changes between
-    /// arming and firing: arming refuses such a tool, while a check whose runtime is being
-    /// installed waits for it.
+    /// Absent: tools needing the turn's identity ([`Tool::runs_as_a_check`]) and the two non-check
+    /// entry points, `custom` and `reference`; whether the machine serves a tool now is the
+    /// caller's question, because the answer changes between arming and firing.
     #[must_use]
     pub(crate) fn check_tools(
         account: &AccountTools,
         launch: Option<&[String]>,
     ) -> Vec<Box<dyn Tool>> {
-        // A check runs outside any run, so it has no tab of its own: its address reads open in a
-        // session of this check's own, which the tracker stops when the tools drop — and the
-        // orphan sweep reclaims if the check is killed.
+        // A check runs outside any run, so its reads open in a session of its own, stopped when the
+        // tools drop or by the orphan sweep.
         let sessions = crate::tools::chrome::ChromeRunSessions::ephemeral();
         let tools = if let Some(entries) = launch {
             Self::custom_role_tools(entries, &sessions)
@@ -505,11 +437,10 @@ impl Role {
             .collect()
     }
 
-    /// The admin Assistant's own set as a custom role sees it: the same list minus
+    /// The admin Assistant's set as a custom role sees it: the same list minus
     /// [`CUSTOM_ROLE_WITHHELD_TOOLS`], so neither the catalogue nor the built set can offer a
-    /// withheld tool. The `custom` and `mcp` dispatchers are not grants at all — a role holds each
-    /// exactly when its record names at least one script or connection, and
-    /// [`Self::custom_role_tools`] builds them from those names — so the base set has neither.
+    /// withheld tool. The `custom` and `mcp` dispatchers are built per record from its script and
+    /// connection names, so the base set has neither.
     fn custom_role_base_tools(
         sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
     ) -> Vec<Box<dyn Tool>> {
@@ -520,18 +451,12 @@ impl Role {
             .collect()
     }
 
-    /// Build the tool set for this role. Ticket tools are bound to `ws` at construction — every
-    /// operation is confined to it, except that the archive search spans the installation and
-    /// `get_ticket` opens a prefixed ID from any workspace. `account`'s admin flag widens the
-    /// Assistant's set with `shell`, `send`, `computer`, `show_tab`, `mahbot_config`,
-    /// `mahbot_debug`, `workspace` and `say`, and removes the guest-only `files` and `report_gap`;
-    /// every other role's set is byte-identical whatever its value. A guest's grant list decides
-    /// whether it holds `analyze`, `image_gen` and `video_gen`. [`Tool::is_advertised`]
-    /// then drops a tool this machine cannot serve: `computer` without a supported platform backend,
-    /// `hyperframes` without the bun runtime, `chrome` and `show_tab` while the
-    /// browser daemon is down. `chrome_sessions` is the run-scoped tracker shared with the agent's
-    /// `ChromeTool` and its `read`, so every session the run opens — the page an address read
-    /// navigates included — is handed to the run-end release queue.
+    /// Build the tool set for this role. Ticket tools are bound to `ws` at construction: every
+    /// operation is confined to it, except that archive search spans the installation and
+    /// `get_ticket` opens a prefixed ID from any workspace. The admin flag widens the Assistant's
+    /// set and drops the guest-only `files` and `report_gap`; every other role's set is
+    /// byte-identical. A guest's grants decide `analyze`, `image_gen` and `video_gen`;
+    /// [`Tool::is_advertised`] drops what this machine cannot serve.
     #[must_use]
     pub(crate) fn tools(
         self,
@@ -568,19 +493,16 @@ impl Role {
                 t
             }
             Role::Worker => Self::full_core_tools(&chrome_sessions),
-            // QA runs the build roles' unrestricted shell so it can start the product and observe
-            // it. The mode is the only thing it shares with them: no `edit`, and the no-mutation
-            // rule lives in `role/qa.md`.
+            // QA runs the build roles' unrestricted shell so it can start the product; no `edit`,
+            // the no-mutation rule lives in `role/qa.md`.
             Role::Qa => Self::inspector_core_tools(Some(ShellMode::Full), &chrome_sessions),
             Role::Reviewer | Role::Discovery => {
                 Self::inspector_core_tools(Some(ShellMode::ReadOnly), &chrome_sessions)
             }
             Role::Sanitation => {
-                // Sanitation deliberately has NO search tools: it inspects and cleans specific
-                // filesystem artifacts, and a `search` over the temp tree would index junk and
-                // start watchers. `stray_processes` is the one way it can end the processes that belong
-                // to the garbage it removes; the read-only shell refuses process-ending commands,
-                // and every other read-only-shell role keeps that refusal.
+                // Sanitation has NO search tools: a `search` over the temp tree would index junk
+                // and start watchers. `stray_processes` is its one way to end the processes behind
+                // the garbage.
                 vec![
                     Self::read_tool(ToolGrant::PathAllowlisted, &chrome_sessions),
                     Self::from_registry("shell", ToolGrant::ShellReadOnly),
@@ -594,26 +516,17 @@ impl Role {
                 t
             }
             Role::Assistant => Self::assistant_core_tools(account, &chrome_sessions),
-            // A custom role's tools come from its own record — the chosen subset of the static
-            // Assistant set minus [`CUSTOM_ROLE_WITHHELD_TOOLS`] — so the static factory has none
-            // for it.
             Role::Custom => Vec::new(),
         };
 
-        // `Role::Custom` is excluded alongside the two above: it has no static set at all, and
-        // `web_search` is appended per record by [`Self::custom_role_tools`].
         if !matches!(self, Role::Manager | Role::Sanitation | Role::Custom) {
             Self::add_web_search_tool(&mut tools);
         }
-        // Every role's standing descriptions stay short and point at this one entry point. It is
-        // handed the tools this machine actually serves — the same `is_advertised` filter the
-        // caller applies — so a role is never told about a capability it cannot call; a custom
-        // role's set is per record, so [`Self::custom_role_tools`] adds its own.
+        // The reference entry point: every role's short descriptions point here. It is handed the
+        // tools this machine serves, so a role is never told about a capability it cannot call.
         if self != Role::Custom {
-            // Only the admin Assistant's toolset holds the owner's `send`, so only its reference
-            // carries the detail of `extract` and `for`; a guest's holds no `send` at all. The rule
-            // itself lives on [`Role::is_owner_assistant`], so the arguments and their detail
-            // cannot diverge.
+            // Only the admin Assistant's set holds `send`, so only its reference carries `extract`
+            // and `for` ([`Role::is_owner_assistant`]).
             let owner_arguments = account.is_admin() && self.is_owner_assistant();
             tools.push(Box::new(ReferenceTool::new(
                 Self::holders(&tools),
@@ -624,21 +537,15 @@ impl Role {
         tools
     }
 
-    /// The tool set of a custom role: the subset of the admin Assistant's core tools (at the
-    /// admin's own strength, minus [`CUSTOM_ROLE_WITHHELD_TOOLS`]) named by the record, plus the
+    /// The tool set of a custom role: the admin Assistant's core tools (at the admin's own
+    /// strength) minus [`CUSTOM_ROLE_WITHHELD_TOOLS`], as the record names them, plus the
     /// configured `web_search`, the granted dispatch tools with their kinds, the `custom`
-    /// dispatcher holding the scripts the record names, and the shared `reference` entry point
-    /// every set carries. Each entry is `"tool"` (its narrowest kind), `"tool:kind1,kind2"`, or
-    /// `"custom:<script>"`. `analyze` and `send` are never taken from the static set — they are
-    /// rebuilt from the grants so a role gets exactly its granted depths and addressees. The read
-    /// is lenient: an entry the grammar refuses drops itself alone.
+    /// dispatcher holding the record's scripts, and the shared `reference`. An entry is `"tool"`
+    /// (its narrowest kind), `"tool:kind1,kind2"` or `"custom:<script>"`; `analyze` and `send` are
+    /// rebuilt from the grants, and an unparsable entry drops itself alone.
     ///
-    /// The dispatcher follows the record, not the folder: a role that names a script whose file has
-    /// since gone still holds `custom`, and the call is refused when it is made.
-    ///
-    /// A tool the installation cannot serve right now is simply absent (the record keeps the
-    /// choice), as is an entry naming a withheld tool. The caller applies `is_advertised()` to the
-    /// result.
+    /// The dispatcher follows the record, not the folder: a deleted script still leaves `custom`
+    /// held. The result is unfiltered — the caller applies `is_advertised()`.
     #[must_use]
     pub(crate) fn custom_role_tools(
         entries: &[String],
@@ -652,17 +559,12 @@ impl Role {
             .collect();
         let mut tools: Vec<Box<dyn Tool>> = Self::custom_role_base_tools(sessions)
             .into_iter()
-            // The dispatch tools are rebuilt from their grants below, never taken from the static
-            // admin set.
             .filter(|tool| crate::tools::grants::kinds_of(tool.name()).is_none())
             .filter(|tool| granted.contains(&tool.name()))
             .collect();
-        // `web_search` is not part of the static set, and its presence depends on the configured
-        // provider.
         if granted.contains(&"web_search") {
             Self::add_web_search_tool(&mut tools);
         }
-        // The dispatcher is not a grant either: it exists exactly when the record names a script.
         let scripts: Vec<String> = grants
             .iter()
             .filter_map(|grant| grant.script().map(str::to_string))
@@ -670,9 +572,8 @@ impl Role {
         if !scripts.is_empty() {
             tools.push(Box::new(CustomTool::held(scripts)));
         }
-        // The MCP dispatcher is not a plain grant either: it exists exactly when the record names a
-        // connection, and it reaches only those. It follows `custom`, whose position in the built-in
-        // order predates it, so the prompt-cache prefix stays what it was for a role without one.
+        // The MCP dispatcher is not a plain grant: it exists exactly when the record names a
+        // connection, and follows `custom` so the prompt-cache prefix is unchanged.
         let connections: Vec<String> = grants
             .iter()
             .filter_map(|grant| grant.connection().map(str::to_string))
@@ -700,16 +601,13 @@ impl Role {
                 _ => {}
             }
         }
-        // The shared reference entry point is not a grant: every set has it, so a custom role's
-        // short descriptions can point at the same route the built-in roles use. It is added once
-        // the whole set is assembled, so it serves exactly the tools this record granted, and no
-        // granted `send` takes `extract` or `for` — only the owner's own does.
+        // The shared reference is not a grant: every set has it, and it is added once the whole set
+        // is assembled, so it serves exactly what this record granted.
         tools.push(Box::new(ReferenceTool::new(Self::holders(&tools), false)));
         tools
     }
 
-    /// The names the shared reference serves: the tools this machine advertises, since a tool
-    /// [`Tool::is_advertised`] withholds is not in the schema the model is sent.
+    /// The names the shared reference serves: the tools this machine advertises.
     fn holders(tools: &[Box<dyn Tool>]) -> Vec<&'static str> {
         tools
             .iter()
@@ -718,12 +616,9 @@ impl Role {
             .collect()
     }
 
-    /// The catalog a custom role's subset is chosen from: the admin Assistant's static core tool
-    /// names minus [`CUSTOM_ROLE_WITHHELD_TOOLS`] (and the `custom` dispatcher, which is not a
-    /// grant), plus `"web_search"` — offered even before a provider is configured, so a role keeps
-    /// its choice across a provider change. This is what the settings picker shows and
-    /// [`crate::custom_role::validate_tools_against`] accepts as a tool; a role's scripts are
-    /// separate entries validated against the shared folder.
+    /// The catalog a custom role's subset is chosen from: the admin Assistant's static core names
+    /// minus [`CUSTOM_ROLE_WITHHELD_TOOLS`] and `custom`, plus `"web_search"` — offered before a
+    /// provider is configured, so a role keeps its choice.
     #[must_use]
     pub(crate) fn custom_role_tool_catalog() -> Vec<&'static str> {
         // Only the names are wanted, so the set is built with a tracker that never opens a page.
@@ -739,10 +634,8 @@ impl Role {
     }
 
     /// Append a web search tool for the configured providers; at most one is registered. An
-    /// explicit provider choice is honoured even when the other key is configured; with no choice,
-    /// text goes to DeepSeek and pictures to Exa when that key exists. A key missing for the chosen
-    /// capability adds no tool. The caller skips this for Manager (which delegates searches to
-    /// analysts) and Sanitation (search-free by design).
+    /// explicit choice is honoured even when the other key exists; with none, text goes to DeepSeek
+    /// and pictures to Exa.
     fn add_web_search_tool(tools: &mut Vec<Box<dyn Tool>>) {
         let provider = CONFIG.web_search_provider();
         let tool = WebSearchTool::from_config(
@@ -765,9 +658,8 @@ mod tests {
         std::sync::Arc::new(crate::tools::chrome::ChromeRunSessions::default())
     }
 
-    /// A trigger's entitlement is the caller's own set, built: the admin's and a guest's differ
-    /// exactly where their Assistants do, the tools that need the turn's own identity are absent,
-    /// and neither the `custom` dispatcher nor the `reference` entry point is offered as a check.
+    /// A trigger's entitlement is the caller's own set, built: it differs where the Assistants do,
+    /// identity-bound tools are absent, and neither `custom` nor `reference` is offered.
     #[test]
     fn check_tools_is_the_callers_own_set_minus_what_cannot_be_a_check() {
         let names = |tools: Vec<Box<dyn crate::Tool>>| -> Vec<&'static str> {
@@ -804,8 +696,7 @@ mod tests {
             assert!(!guest.contains(&absent), "`{absent}` is not a check");
         }
 
-        // A custom role's own record is the entitlement, so a withheld tool stays out however it
-        // is asked for.
+        // A custom role's own record is the entitlement, so a withheld tool stays out.
         assert_eq!(
             names(Role::check_tools(
                 &AccountTools::admin(),
@@ -816,9 +707,7 @@ mod tests {
         );
     }
 
-    /// A gated built-in is named in a guest's prompt exactly when the account holds it, so the text
-    /// and the tool catalogue cannot disagree: the owner's prompt names all three unconditionally,
-    /// and no other role's prompt is widened by a grant list it never reads.
+    /// A gated built-in is named in a guest's prompt exactly when the account holds it.
     #[test]
     fn a_guest_prompt_names_a_gated_tool_exactly_when_it_is_granted() {
         let ungranted = Role::Assistant.role_description_for(&AccountTools::default());
@@ -865,9 +754,8 @@ mod tests {
         }
     }
 
-    /// A guest's Assistant holds the three gated built-ins exactly when its account's grant list
-    /// names them, keeps the rest of its media and document work without a grant, and the owner
-    /// holds all three without one.
+    /// A guest's Assistant holds the three gated built-ins exactly when its grant list names them;
+    /// the owner holds all three without a grant.
     #[test]
     fn a_guest_holds_the_gated_builtins_only_when_granted() {
         let ws = crate::workspace::test_ws("gated");
@@ -948,8 +836,6 @@ mod tests {
             .iter()
             .map(|tool| tool.name())
             .filter(|name| !CUSTOM_ROLE_WITHHELD_TOOLS.contains(name))
-            // The dispatchers are not grants: a role holds each exactly when it names a script or
-            // a connection.
             .filter(|name| !matches!(*name, CustomTool::NAME | McpTool::NAME))
             .collect();
         expected.push("web_search");
@@ -963,8 +849,7 @@ mod tests {
             .iter()
             .map(|tool| tool.name())
             .collect();
-        // The shared reference is not a grant: every set carries it, so it is the one built name
-        // the catalogue does not offer.
+        // The shared reference is not a grant: every set carries it.
         assert!(
             built
                 .iter()
@@ -991,8 +876,6 @@ mod tests {
         );
         let mut chosen_names: Vec<&str> = chosen.iter().map(|tool| tool.name()).collect();
         chosen_names.sort_unstable();
-        // The shared reference is not a grant and every set carries it, so the assertions below
-        // read the granted set alone.
         assert_eq!(chosen_names, vec!["read", "reference", "sleep"]);
         let empty: Vec<&str> = Role::custom_role_tools(&[], &sessions)
             .iter()
@@ -1028,8 +911,6 @@ mod tests {
             "the withheld entry costs the record nothing else"
         );
 
-        // A script is held individually: the dispatcher follows the record's entries, never the
-        // folder, and a bare `custom` entry means nothing for a role.
         assert!(
             !catalog.contains(&CustomTool::NAME),
             "the dispatcher is not a grantable tool"
@@ -1138,8 +1019,8 @@ mod tests {
         // The Assistant toolset must differ by whether the triggering account is the admin: a
         // guest's has no shell/send/computer, the admin's does.
         let ws = crate::workspace::test_ws("test");
-        // The guest holds `analyze` when it is granted, so the `place` comparison below is between
-        // the two `analyze` variants rather than between a tool and its absence.
+        // The guest holds `analyze` when granted, so the `place` comparison is between the two
+        // variants.
         let guest = crate::Role::Assistant.tools(
             &ws,
             &AccountTools::new(false, vec!["analyze".to_string()]),
@@ -1167,8 +1048,8 @@ mod tests {
             !admin.iter().any(|t| t.name() == "files"),
             "the admin's Assistant must not advertise `files` — its shell already moves files"
         );
-        // The optional `place` delegation argument is the admin's alone: the admin's `analyze` and
-        // `send` advertise it, the guest's `analyze` (a guest has no `send`) does not.
+        // The `place` argument is the admin's alone: the admin's `analyze` and `send` advertise it,
+        // the guest's does not.
         let advertises_place = |tools: &[Box<dyn Tool>], name: &str| {
             tools.iter().find(|t| t.name() == name).is_some_and(|t| {
                 t.parameters_schema()["properties"]
@@ -1190,9 +1071,7 @@ mod tests {
         );
     }
 
-    /// One row per specially-restricted tool: it reaches exactly the roles the row's predicate
-    /// names and no other, the admin's Assistant included. The predicate is the whole rule — the
-    /// custom-role catalogue is a separate derivation with its own pin.
+    /// One row per specially-restricted tool: it reaches exactly the roles its predicate names.
     #[test]
     fn restricted_tools_reach_only_the_roles_that_may_hold_them() {
         fn admin_assistant(role: crate::Role, is_admin: bool) -> bool {
@@ -1220,8 +1099,7 @@ mod tests {
             ("custom", any_assistant),
             ("document", any_assistant),
             // PhotoCraft holds no path boundary, so its access rule is the whole gate: every
-            // Assistant — the admin's and a guest's — and no pipeline role, whose work is the ticket
-            // rather than the owner's own pictures.
+            // Assistant and no pipeline role.
             ("photocraft", any_assistant),
             ("files", guest_assistant),
             ("report_gap", guest_assistant),

@@ -1,17 +1,9 @@
-//! Bounded retention of the output channels a process that outlived its command still
-//! holds: the chrome-use CLI's helper is deliberately left running, and the shell tool's
-//! leftover survives only when the stop it makes at detection did not take.
+//! Bounded retention of the output channels a leftover process still holds.
 //!
-//! Closing such a read end would fault the leftover on its next write (SIGPIPE on unix, a
-//! broken pipe on Windows) and kill the very process the caller was told about, so the
-//! channel is kept open. Holding one costs a reader task and a descriptor, so the set is
-//! capped: past [`MAX_RETAINED_CHANNELS`] the OLDEST is released (its reader aborted), the
-//! newest is kept — it is what the caller was just told about. The "left running"
-//! guarantee therefore holds only while the channel is RETAINED; the cap's bound on
-//! descriptors is real, the leftover's survival past it is not promised.
-//!
-//! A reader is retained only when the call that started it ENDS, so the cap can never abort
-//! the reader of a call still in flight.
+//! Closing a read end would fault the leftover on its next write and kill the process the caller
+//! was told about, so the channel stays open. Past [`MAX_RETAINED_CHANNELS`] the OLDEST goes and
+//! the newest stays; survival past the cap is not promised. A reader is retained only once its call
+//! ENDS, so the cap never aborts an in-flight reader.
 
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
@@ -20,15 +12,13 @@ use crate::util::UnwrapPoison;
 
 pub(crate) const MAX_RETAINED_CHANNELS: usize = 16;
 
-/// The retained reader tasks, oldest first.
+/// Retained reader tasks, oldest first.
 static RETAINED: LazyLock<Mutex<VecDeque<tokio::task::JoinHandle<()>>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
 
-/// Keep a reader task draining after the call that started it returned. Finished readers
-/// are dropped first (they hold nothing), then the oldest past [`MAX_RETAINED_CHANNELS`].
+/// Retain a reader after its call returned; finished ones drop first, then the oldest.
 pub(crate) fn retain_channel(task: tokio::task::JoinHandle<()>) {
-    // A finished reader holds nothing; pushing it would let it displace — and
-    // abort — an oldest still-live channel.
+    // A finished reader would displace — and abort — a live channel.
     if task.is_finished() {
         return;
     }

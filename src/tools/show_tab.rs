@@ -1,35 +1,24 @@
 //! The `show_tab` tool: raise the browser tab the admin's Assistant is working in.
 //!
-//! The admin's Assistant drives the owner's real browser through
-//! `mahbot chrome --session <name>`, and the tab it works in can sit among dozens of tabs across
-//! several profiles. When the owner has to look at or act in that page, describing where to find
-//! it is not enough — this tool raises the session's own tab in front of the owner's windows and
-//! answers the profile, page title and address to pass on.
+//! That Assistant drives the owner's real browser through `mahbot chrome --session <name>`, and its
+//! tab can sit among dozens across several profiles; this raises it in front of the owner's windows
+//! and answers the profile, page title and address to pass on.
 //!
-//! It is admin-Assistant-only by toolset construction, like `computer`: the tool itself carries no
-//! role check, and [`crate::Role::tools`] offers it only in the admin's branch. It is deliberately
-//! absent from the `chrome` tool (the analysts' tool reaches guest workspaces and has no identity
-//! of the person in front of the machine) and from `mahbot chrome` (any command runner could use
-//! it, including the agents whose tabs must not be brought forward).
+//! Admin-Assistant-only by toolset construction, like `computer`: no role check here, and
+//! [`crate::Role::tools`] offers it only in the admin's branch. Deliberately absent from the
+//! `chrome` tool (which reaches guest workspaces and knows no person) and from `mahbot chrome`.
 //!
 //! chrome-use's `bringToFront` claims success optimistically, so the raise is verified against the
-//! browser itself: the tab in front must be the very tab the session points at, matched by its
-//! Chrome tab id, and the window it lives in must be the focused one. When the evidence cannot
-//! settle whether the window came forward — an unanswered, failed or unreadable probe — the answer
-//! is that the browser did not confirm it, never "raised" and never "not raised".
+//! browser: the tab in front must be the session's, matched by Chrome tab id, in the focused
+//! window. Evidence that cannot settle it is unconfirmed — never "raised", never "not raised".
 //!
-//! `keep` is what leaves the raised tab with the owner — it takes the tab out of the session's
-//! group and drops the session's ownership, so the end of the turn, the group collapsing that
-//! follows later browser steps and the session's own expiry can no longer close it. It is asked
-//! after every raise except the one the browser itself reports as not brought forward, so a tab the
-//! person may be looking at is never closed under their eyes. A tab an earlier raise left with the
-//! owner is no longer driven by the session, so it is brought forward again by its exact browser
-//! handle (`tab adopt <handle> --activate --force`), never by a loose match.
+//! `keep` leaves the raised tab with the owner — out of the session's group and unowned — so the
+//! turn's end, later collapsing and session expiry cannot close it. It is asked after every raise
+//! except the one the browser reports as not brought forward, so a tab the person may be looking at
+//! is never closed under their eyes. A tab an earlier raise left with the owner is re-adopted by
+//! its exact handle, never by a loose match.
 //!
-//! Every ordinary outcome is an answer, never an error: a missing session, another agent's
-//! session, an absent helper, a stopped session, a blank tab, a gone tab and an unraised window
-//! each say what happened and what is known. All mechanism is in pure helpers below;
-//! [`ShowTabTool::execute`] only gathers the facts and renders them.
+//! Every ordinary outcome is an answer, never an error.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -45,21 +34,16 @@ use crate::chrome::{is_blank_page_url, is_protected_session, physical_session_na
 use crate::tools::Tool;
 use crate::tools::chrome_daemon::{NoVerdict, cli_path, run_cli_json_at};
 
-/// One helper probe's own bound.
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// One `show_tab` call's overall bound. The probes a raise needs — the session list, the profile
-/// read, both tab lists, the raise, the two verification reads (twice over when a "not raised"
-/// verdict is re-checked after [`SETTLE`]) and `keep` — are one action for the owner, so they share
-/// this deadline instead of each spending a full bound on a wedged helper.
+/// One action for the owner, so its probes share this deadline rather than each spending a full
+/// bound: the session list, the profile read, both tab lists, the raise, the verification reads
+/// (twice over after [`SETTLE`]) and `keep`.
 const ACTION_BUDGET: Duration = Duration::from_secs(60);
 
-/// How long the browser is given to finish taking the front before a "not raised" verdict is
-/// reported: a window activation can land just after the helper's reply.
+/// Grace before a "not raised" verdict: a window activation can land just after the helper's reply.
 const SETTLE: Duration = Duration::from_millis(200);
 
-/// The bound left for one probe: [`CALL_TIMEOUT`], or what remains of [`ACTION_BUDGET`] when that is
-/// shorter. `None` when the budget is spent, which every caller reports as "did not answer".
 fn probe_bound(deadline: Instant) -> Option<Duration> {
     super::chrome_tabs::spawn_budget(deadline, CALL_TIMEOUT)
 }
@@ -75,7 +59,6 @@ const UNCONFIRMED: &str = "The browser did not confirm the window came to the fr
 const KEEP_NOTE: &str = "The tab may still be closed when the session ends: chrome-use did not keep \
      it open.";
 
-/// A refusal for the named session: nothing moved, and the reason completes the shared opening.
 fn refused(session: &str, reason: &str) -> String {
     format!("Nothing was raised: session \"{session}\" {reason}.")
 }
@@ -123,11 +106,9 @@ impl Tool for ShowTabTool {
         };
         let deadline = Instant::now() + ACTION_BUDGET;
         let session = physical_session_name(name);
-        // The budget has just started, so its first probe gets the whole per-probe bound.
         match run_cli_json_at(&cli, &["session", "list"], None, CALL_TIMEOUT).await {
             Ok(envelope) if ChromeResponse::from_value(&envelope).lists_session(&session) => {}
             Ok(_) => {
-                // No daemon to ask, but the recorded pin still says which profile it was bound to.
                 let pinned = pinned_profile(&session);
                 let reason = "is not running";
                 return Ok(render(&refused(name, reason), pinned.as_ref(), None, None));
@@ -162,14 +143,12 @@ impl Tool for ShowTabTool {
         let browser = browser_tab(&cli, &session, &row.target_id, deadline).await;
         let verdict = match raise_tab(&cli, &session, browser.as_ref(), deadline).await {
             Raise::Reported => verification(&cli, &session, browser.as_ref(), deadline).await,
-            // The helper's own refusal is the one known failure.
             Raise::Refused => Verification::NotRaised,
-            // No verdict either way is never one: the browser's state is not claimed.
             Raise::Unsettled => Verification::Unconfirmed,
         };
-        // Only a raise known to have failed is left to the session's cleanup — anything else is
-        // handed to the owner, because a tab that closes while the person may be looking at it is
-        // the worse of the two errors.
+        // Only a raise known to have failed is left to the session's cleanup; anything else is
+        // handed to the owner, because a tab closing while the person may be looking at it is the
+        // worse error.
         let note = if verdict == Verification::NotRaised {
             None
         } else {
@@ -184,20 +163,15 @@ impl Tool for ShowTabTool {
     }
 }
 
-/// The raise's own outcome, from the helper's answer. Its `success` is only a claim to check
-/// against the browser; a probe that failed, timed out or came back unreadable is no verdict at all,
-/// so only a reported refusal counts as one.
+/// `success` is only a claim to check; a failed, timed-out or unreadable probe is no verdict at
+/// all.
 #[derive(Debug, PartialEq, Eq)]
 enum Raise {
-    /// The helper reported the tab brought forward.
     Reported,
-    /// The helper refused, and said why.
     Refused,
-    /// The helper gave no verdict.
     Unsettled,
 }
 
-/// [`raise_tab`]'s reading of one helper answer.
 #[must_use]
 fn raise_outcome(result: &Result<Value, NoVerdict>) -> Raise {
     match result {
@@ -207,12 +181,8 @@ fn raise_outcome(result: &Result<Value, NoVerdict>) -> Raise {
     }
 }
 
-/// Raise the session's tab and say how the helper answered.
-///
-/// `bringToFront` is the helper's own verb, and it refuses a tab the session no longer drives — a
-/// tab an earlier raise left with the owner. That tab is re-adopted by its exact browser handle and
-/// activated, `--force` overriding the helper's refusal to take the front from another session's
-/// tab: taking the front is what this action is for.
+/// A tab an earlier raise left with the owner is re-adopted by its exact handle and activated,
+/// `--force` overriding the refusal to take the front from another session's tab.
 async fn raise_tab(
     cli: &Path,
     session: &str,
@@ -243,8 +213,7 @@ async fn raise_tab(
     raise_outcome(&adopted)
 }
 
-/// The browser's own identity of the session's tab: the Chrome tab id and the handle it is
-/// re-adopted by — both of which must name the exact tab, never a match on title or address.
+/// Both must name the exact tab, never a match on title or address.
 struct BrowserTab {
     tab_id: i64,
     handle: String,
@@ -266,10 +235,9 @@ async fn browser_tab(
     browser_tab_of(&envelope, target_id)
 }
 
-/// The identity out of a `tab list --all` answer, matched by the exact target id, so neither the
-/// adoption nor the confirmation can land on another tab. `None` for an answer that does not carry
-/// the row, and for a tab the relay gives no Chrome id and handle: the only handle such a tab has is
-/// its target id, which the browser's own tab list cannot be matched against.
+/// Matched by the exact target id, so neither the adoption nor the confirmation can land on another
+/// tab. `None` when the answer lacks the row, and for a tab the relay gives no Chrome id and
+/// handle — its target id cannot be matched against the browser's own list.
 #[must_use]
 fn browser_tab_of(envelope: &Value, target_id: &str) -> Option<BrowserTab> {
     let row = envelope
@@ -283,8 +251,7 @@ fn browser_tab_of(envelope: &Value, target_id: &str) -> Option<BrowserTab> {
     })
 }
 
-/// What reading the session's own tab list said. A failed read is not "no tab": the answer must not
-/// turn an unanswered browser into a claim about the session.
+/// A failed read is not "no tab": the answer must not turn an unanswered browser into a claim.
 #[derive(Debug, PartialEq, Eq)]
 enum SessionTab {
     Row(TabRow),
@@ -302,10 +269,8 @@ async fn session_tab(cli: &Path, session: &str, deadline: Instant) -> SessionTab
     }
 }
 
-/// The session's tab out of a `tab list` answer: the row the relay marks `active`. A session driven
-/// without the relay does not carry that mark, so its single listed tab is taken as the one it is
-/// working in; several unmarked rows are never guessed between. An answer with no tab array is a
-/// failed read, never an empty session.
+/// The row the relay marks `active`; without a relay the single listed tab is taken, never guessed
+/// among several.
 #[must_use]
 fn session_tab_of(envelope: &Value) -> SessionTab {
     let Some(rows) = envelope.pointer("/data/tabs").and_then(Value::as_array) else {
@@ -323,10 +288,10 @@ fn session_tab_of(envelope: &Value) -> SessionTab {
         .map_or(SessionTab::NoTab, |row| SessionTab::Row(TabRow::of(row)))
 }
 
-/// `keep` for the raised tab, so it outlives the session. The helper answers a tab the session did
-/// not create with `wasOwned: false` and no effect, so this is asked whatever the row reported —
-/// including after a re-adoption, which makes a kept tab the session's own again. A refusal or an
-/// unasked `keep` becomes one honest note, never a failed raise.
+/// `keep` for the raised tab, so it outlives the session. Asked whatever the row reported — a tab
+/// the session did not create answers `wasOwned: false` with no effect, and a re-adoption makes a
+/// kept tab the session's own again. A refusal or an unasked `keep` becomes one honest note, never
+/// a failed raise.
 async fn keep_for_owner(cli: &Path, session: &str, deadline: Instant) -> Option<String> {
     let Some(bound) = probe_bound(deadline) else {
         return Some(KEEP_NOTE.to_string());
@@ -337,13 +302,11 @@ async fn keep_for_owner(cli: &Path, session: &str, deadline: Instant) -> Option<
         .map(|_| KEEP_NOTE.to_string())
 }
 
-/// The profile a session was pinned to, when a pin was recorded and reads back.
 fn pinned_profile(session: &str) -> Option<Profile> {
     profile::pinned(session).profile().cloned()
 }
 
-/// The profile the session is working in: the helper's own serving report, else the recorded pin.
-/// `None` when neither answers — the caller then says the profile is unknown.
+/// The helper's serving report, else the recorded pin; `None` when neither answers.
 async fn known_profile(cli: &Path, session: &str, deadline: Instant) -> Option<Profile> {
     let Some(bound) = probe_bound(deadline) else {
         return pinned_profile(session);
@@ -353,7 +316,6 @@ async fn known_profile(cli: &Path, session: &str, deadline: Instant) -> Option<P
         .or_else(|| pinned_profile(session))
 }
 
-/// One `extension call` on the session, `None` for every leg that answered nothing readable.
 async fn extension_call(
     cli: &Path,
     session: &str,
@@ -372,8 +334,8 @@ async fn extension_call(
     .ok()
 }
 
-/// The raise as the browser itself reports it. No identity to check against means nothing to
-/// confirm, so an unidentifiable tab is never passed off as raised.
+/// No identity to check against means nothing to confirm, so such a tab is never passed off as
+/// raised.
 async fn verification(
     cli: &Path,
     session: &str,
@@ -387,13 +349,12 @@ async fn verification(
     if verdict != Verification::NotRaised {
         return verdict;
     }
-    // Activation can land a moment after the helper's reply, so a "not raised" verdict is asked
-    // once more before the owner is told the window did not come forward.
+    // Activation can land just after the helper's reply, so a "not raised" verdict is asked once
+    // more.
     tokio::time::sleep(SETTLE).await;
     browser_verdict(cli, session, browser, deadline).await
 }
 
-/// One reading of the browser's front tab and focused window.
 async fn browser_verdict(
     cli: &Path,
     session: &str,
@@ -415,17 +376,14 @@ async fn browser_verdict(
     verify(browser, fronts, focused)
 }
 
-/// One row of a `tab list` answer.
 #[derive(Debug, PartialEq, Eq)]
 struct TabRow {
-    /// `Some(false)` means the tab is gone (a stale record). `None` (key absent) means the relay
-    /// could not be asked, which is not evidence of a gone tab.
+    /// `Some(false)` means gone (a stale record); `None` means the relay could not be asked.
     relay_attached: Option<bool>,
-    /// The browser's own identity of the tab, matched against `tab list --all` to re-adopt a tab an
-    /// earlier raise left with the owner.
+    /// Matched against `tab list --all` to re-adopt a tab an earlier raise left with the owner.
     target_id: String,
     title: String,
-    /// `None` when the row carries no address at all — which is not the same as a blank page.
+    /// `None` when the row carries no address — which is not the same as a blank page.
     url: Option<String>,
 }
 
@@ -452,23 +410,20 @@ fn tab_is_gone(row: &TabRow) -> bool {
     row.relay_attached == Some(false)
 }
 
-/// Whether the tab shows no page at all: chrome-use titles a scratch tab `about:blank` and points it
-/// at the same, so the address alone decides. A row carrying no address is a read that cannot say,
-/// never a blank page. Raising one would send the owner to nothing.
+/// chrome-use titles a scratch tab `about:blank` and points it there, so the address decides.
 #[must_use]
 fn page_is_blank(row: &TabRow) -> bool {
     row.url.as_deref().is_some_and(is_blank_page_url)
 }
 
-/// One tab the browser reports as in front. A split view marks `active` per pane, so an answer can
-/// name more than one.
+/// A split view marks `active` per pane, so an answer can name more than one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FrontTab {
     tab_id: i64,
     window_id: Option<i64>,
 }
 
-/// The tabs a `tabs.query` answer names. `None` when the answer carries no result array at all.
+/// `None` when the answer carries no result array at all.
 #[must_use]
 fn front_tabs(envelope: &Value) -> Option<Vec<FrontTab>> {
     envelope
@@ -484,7 +439,6 @@ fn front_tabs(envelope: &Value) -> Option<Vec<FrontTab>> {
         .collect()
 }
 
-/// The focused window out of a `windows.getLastFocused` answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FocusedWindow {
     id: i64,
@@ -500,19 +454,14 @@ fn focused_window(envelope: &Value) -> Option<FocusedWindow> {
     })
 }
 
-/// What the verification calls say about the raise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verification {
-    /// The raised tab is in front, in the focused window.
     Confirmed,
-    /// The extension could not answer, so nothing can be claimed either way.
     Unconfirmed,
-    /// The browser answered, and another tab or another/unfocused window is in front.
     NotRaised,
 }
 
 impl Verification {
-    /// What the answer says about the raise.
     fn text(self) -> &'static str {
         match self {
             Self::Confirmed => RAISED,
@@ -522,9 +471,8 @@ impl Verification {
     }
 }
 
-/// What the front tabs and the focused window say about the raise. Our tab in front, in the window
-/// the browser reports as focused and frontmost, is the only confirmation; a reading that cannot
-/// settle it — no answer, or a front row with no window of its own — is [`Verification::Unconfirmed`].
+/// Only our tab in front, in the window reported as focused and frontmost, confirms the raise; a
+/// reading that cannot settle it is [`Verification::Unconfirmed`].
 #[must_use]
 fn verify(
     browser: &BrowserTab,
@@ -548,7 +496,7 @@ fn verify(
     }
 }
 
-/// A profile as the answer names it: display name and directory, or `unknown`.
+/// Display name and directory, or `unknown`.
 #[must_use]
 fn profile_text(profile: Option<&Profile>) -> String {
     profile.map_or_else(
@@ -557,8 +505,7 @@ fn profile_text(profile: Option<&Profile>) -> String {
     )
 }
 
-/// The answer the model reads: one fact per line. The verdict leads, the profile it knows — or the
-/// word `unknown` when it does not — follows, then the page when one is known, then an optional note.
+/// One fact per line: the verdict, the profile (or `unknown`), the page when known, then a note.
 #[must_use]
 fn render(
     verdict: &str,
@@ -644,7 +591,7 @@ mod tests {
         assert_eq!(row.url.as_deref(), Some("https://docs.example/page"));
         assert!(!tab_is_gone(&row));
 
-        // No active marker: a single listed tab is the one the session works in, several are not
+        // No active marker: a single listed tab is the one the session works in; several are not
         // guessed between.
         let unmarked = tab_row(false, "Docs", "https://docs.example");
         assert!(matches!(
@@ -727,8 +674,8 @@ mod tests {
             verify(&browser, Some(fronts), Some(behind)),
             Verification::NotRaised
         );
-        // Our tab in front, but the answer gives no window of its own to hold against the focused
-        // one: the reading cannot settle it.
+        // Our tab in front, but no window to hold against the focused one: the reading cannot
+        // settle it.
         let windowless = front_tabs(&json!({"success": true, "data": {"result": [{"id": 7}]}}))
             .expect("a front answer must parse");
         assert_eq!(
@@ -755,8 +702,8 @@ mod tests {
             .await
             .unwrap();
         assert!(answer.contains("another agent"), "{answer}");
-        // The gate runs before the live-session probe: this name is not live either, so a later
-        // check would have answered "is not running".
+        // The gate runs before the live-session probe, which would answer "is not running" for this
+        // name.
         assert!(!answer.contains("is not running"), "{answer}");
     }
 }

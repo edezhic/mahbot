@@ -1,6 +1,5 @@
-//! Config key-value pairs and per-model routing rules stored in the consolidated domain
-//! database (`core.db`): `config_kv` for generic string pairs, `config_model_routing` for
-//! per-model provider order.
+//! Config key-value pairs and per-model routing rules in `core.db`: `config_kv` and
+//! `config_model_routing`.
 
 use crate::config::ModelRouting;
 use crate::db::{self};
@@ -77,9 +76,9 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Write several `config_kv` rows as one transaction, an empty value deleting its row. A
-    /// provider choice settles its model slots, credentials and endpoint together, so a failure
-    /// leaves the store exactly as it was instead of half a configuration.
+    /// Write several `config_kv` rows as one transaction, an empty value deleting its row: a
+    /// provider choice settles models, credentials and endpoint together, so a failure leaves
+    /// nothing half-written.
     pub async fn set_kv_rows(&self, rows: &[(&str, &str)]) -> Result<()> {
         let tx = self.conn.begin_tx().await?;
         for (key, value) in rows {
@@ -99,10 +98,8 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Set `value` to `new_value` only when the existing row holds exactly `old_value`,
-    /// returning the number of rows changed (`0` when absent, already at `new_value`, or
-    /// holding a different value). Idempotent by construction, and the count lets the caller
-    /// log when it actually changes something.
+    /// Set `value` to `new_value` only when the row holds exactly `old_value`, returning the rows
+    /// changed; idempotent, and the count lets the caller log a real change.
     pub async fn migrate_kv_if_equals(
         &self,
         key: &str,
@@ -144,10 +141,8 @@ impl ConfigStore {
         .await
     }
 
-    // Used by the settings page's per-field autosave: each editable row is persisted
-    // individually (UPSERT, or DELETE once the order column is `None` — an all-None row is
-    // indistinguishable from no override, and `ConfigReload::model_routing` resolves a missing
-    // order to the model's default provider either way).
+    // Per-field autosave persists each row on its own (UPSERT, or DELETE once the order is `None`:
+    // an all-None row is no override).
 
     /// UPSERT a single `config_model_routing` row, or DELETE it when `provider_order` is `None`.
     pub async fn save_model_routing(
@@ -172,9 +167,8 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Read-only query with a row mapper, collecting all results — shared by every
-    /// `get_all_*`. `columns`, `table` and `order_by` are compile-time literals supplied by
-    /// the caller, never user-provided, so the `format!` injection is benign.
+    /// Read-only query with a row mapper for every `get_all_*`. The name literals are compile-time,
+    /// never user input: the `format!` is benign.
     async fn get_all_rows<T, E>(
         &self,
         columns: &str,
@@ -195,12 +189,9 @@ impl ConfigStore {
 
 #[cfg(test)]
 mod tests {
-    // `persist_settled_*` writes through the global `CONFIG_STORE` and `CONFIG` singleton,
-    // so these tests share `init_test_stores()` and are serialized (cleaning their rows up) to
-    // avoid cross-test interference.
+    // `persist_settled_*` writes through the global stores, so these tests share
+    // `init_test_stores()` and are serialized, cleaning their rows up.
 
-    /// Invalid settled values are rejected before anything is written: the endpoint must be a
-    /// valid URL and the provider key must not be the placeholder.
     #[tokio::test]
     #[serial_test::serial(config_persist)]
     async fn test_persist_settled_rejects_invalid_values_before_writing() {
@@ -234,9 +225,7 @@ mod tests {
         );
     }
 
-    /// A refused provider choice changes nothing: the endpoint is validated before the first row,
-    /// so neither the model slots nor the endpoint are half-written. The row sets a successful
-    /// choice settles are covered by `onboarding::tests::each_choice_stores_the_rows_it_names`.
+    /// A refused provider choice changes nothing: the endpoint is validated before the first row.
     #[tokio::test]
     #[serial_test::serial(config_persist)]
     async fn test_a_refused_provider_choice_writes_nothing() {
@@ -258,8 +247,6 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("valid URL"), "got: {err}");
 
-        // OpenRouter's own URL is refused as a custom endpoint, and an empty one is refused as a
-        // missing URL — two distinct refusals, so each says what is wrong.
         for (endpoint, expected) in [
             (crate::config::DEFAULT_PROVIDER_ENDPOINT, "OpenRouter"),
             ("", "needs a URL"),
@@ -286,10 +273,8 @@ mod tests {
         );
     }
 
-    /// An unreachable custom chat endpoint is saved anyway: the
-    /// persist path warns (non-fatal) instead of rejecting, so a self-hosted
-    /// endpoint can be configured before its server is reachable. Port 1 →
-    /// immediate connection refused — fast, no external network.
+    /// An unreachable custom chat endpoint is saved anyway — the persist warns instead of
+    /// rejecting, so it can be configured before its server is up. Port 1 refuses at once.
     #[tokio::test]
     #[serial_test::serial(config_persist, provider)] // the persist rebuilds the process-global PROVIDER
     async fn test_persist_settled_unreachable_custom_endpoint_saves_with_warning() {
@@ -297,8 +282,6 @@ mod tests {
         let store = crate::config_db::store();
         let _ = store.delete_kv("provider_endpoint").await;
         let _ = store.delete_kv("provider_endpoint_key").await;
-        // The persist below mutates the global CONFIG; the provider guard leaves the singleton it
-        // also rebuilds as it found it.
         let _config = crate::util::test::ConfigFixture::snapshot();
         let _provider = crate::util::test::ProviderSnapshot::take();
 
@@ -325,7 +308,6 @@ mod tests {
             "saved despite being unreachable"
         );
 
-        // Clean up the shared store.
         let _ = store.delete_kv("provider_endpoint").await;
         let _ = store.delete_kv("provider_endpoint_key").await;
     }

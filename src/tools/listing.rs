@@ -1,21 +1,19 @@
-//! The compact directory-listing format agents see: directories first with a
-//! trailing `/`, then files with their size, then an extension summary. The
-//! `read` tool renders it from its own walk of the filesystem and the shell's
-//! `ls` output profile from `ls -l` text, so both routes share one format.
+//! The compact directory-listing format: directories first, files with sizes, then an extension
+//! summary; `read` and the shell's `ls` profile share it.
 
 use std::collections::HashMap;
 use std::fmt::Write;
 
 pub(crate) struct ListingEntry {
-    /// Entry name, without the directory mark and without any link target.
+    /// Entry name, without directory mark or link target.
     pub name: String,
     pub is_dir: bool,
-    /// `None` when the platform could not measure it — rendered as `?`, the size
-    /// `ls` prints for a file it cannot stat. Directories carry none.
+    /// The size as rendered, `?` when it could not be measured — the way `ls` prints a file it
+    /// cannot stat; a directory carries none.
     pub size: Option<String>,
 }
 
-/// Format a byte count into the listing's size string (decimal units).
+/// A byte count in decimal units.
 #[expect(clippy::cast_precision_loss)]
 pub(crate) fn human_readable_size(bytes: u64) -> String {
     if bytes >= 1_000_000_000 {
@@ -29,10 +27,8 @@ pub(crate) fn human_readable_size(bytes: u64) -> String {
     }
 }
 
-/// Render the compact listing: directories first (each with a trailing `/`),
-/// then files with their size, then a summary line with file/dir counts and the
-/// five commonest extensions. Caller order is preserved within each group; an
-/// empty listing renders as `(empty)`.
+/// Directories first, files with sizes, then counts and the five commonest extensions; caller order
+/// holds; empty renders `(empty)`.
 pub(crate) fn format_listing(entries: &[ListingEntry]) -> String {
     let mut dirs: Vec<&str> = Vec::new();
     let mut files: Vec<(&str, &str)> = Vec::new();
@@ -73,8 +69,7 @@ pub(crate) fn format_listing(entries: &[ListingEntry]) -> String {
     );
     if !ext_counts.is_empty() {
         let mut sorted: Vec<_> = ext_counts.iter().collect();
-        // Ties break by name: `HashMap` order is arbitrary, which would make both
-        // the order and *which* extensions reach the five shown unstable.
+        // Ties break by name: `HashMap` order would make the five shown unstable.
         sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         let parts: Vec<String> = sorted
             .iter()

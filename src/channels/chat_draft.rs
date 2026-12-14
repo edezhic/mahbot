@@ -1,10 +1,6 @@
-//! Persisted composer draft + pending reply-to state for the chat message box.
-//! There is exactly one draft: the chat has a single composer, and what is typed is not tied to the
-//! workspace picked in the footer. The in-memory draft is mutated synchronously at capture time and
-//! every write persists it immediately under the one mutex; the debounce lives in the GUI
-//! (`home.rs` schedules `DraftSaveSettled` after `DRAFT_SETTLE_MS`). Each write serializes the
-//! whole draft under that mutex, so a late write can never clobber newer data and the exit flush
-//! cannot be overwritten.
+//! Persisted composer draft + pending reply-to state for the chat message box. There is exactly one
+//! draft, not one per workspace. Each write serializes the whole draft under the one mutex, so a
+//! late write cannot clobber newer data nor the exit flush; the GUI debounces.
 
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -14,13 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::channels::ReplyReference;
 use crate::util::UnwrapPoison;
 
-/// File name inside the storage root holding the draft.
 const DRAFT_FILE_NAME: &str = "chat-draft.json";
 
-/// The persisted composer draft: the message text and the pending reply-to.
-///
-/// Loads fail open: a file that does not yield a draft — missing, corrupt, or
-/// left in the previous per-(user, workspace) shape — is discarded by [`DraftStore::load`].
+/// The persisted composer draft; loads fail open, discarding anything unusable.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ChatDraft {
     #[serde(default)]
@@ -30,22 +22,19 @@ pub(crate) struct ChatDraft {
 }
 
 impl ChatDraft {
-    /// Whether the draft holds nothing to restore — empty/whitespace text with no pending reply.
     #[must_use]
     fn is_empty(&self) -> bool {
         self.text.trim().is_empty() && self.reply.is_none()
     }
 }
 
-/// The shared composer-draft store. `path: None` marks it disabled (no resolvable storage root), so
-/// every operation no-ops.
+/// The shared composer-draft store; `path: None` marks it disabled, so every operation no-ops.
 pub(crate) struct DraftStore {
     path: Option<PathBuf>,
     draft: Mutex<ChatDraft>,
 }
 
 impl DraftStore {
-    /// Resolve the on-disk draft path from the storage root (`None` when it cannot be resolved).
     #[must_use]
     fn file_path() -> Option<PathBuf> {
         crate::config::default_config_dir()
@@ -53,8 +42,7 @@ impl DraftStore {
             .map(|dir| dir.join(DRAFT_FILE_NAME))
     }
 
-    /// Load the draft file (missing/corrupt → no draft, fail-open). A file that yields no draft is
-    /// removed, so the file exists exactly while a draft does.
+    /// Missing or corrupt file → no draft; a file yielding no draft is removed.
     fn load(path: Option<PathBuf>) -> Self {
         let draft: ChatDraft = path
             .as_deref()
@@ -72,7 +60,6 @@ impl DraftStore {
         }
     }
 
-    /// The process-global store, parsed once at init.
     #[must_use]
     pub(crate) fn global() -> &'static Arc<DraftStore> {
         static GLOBAL: LazyLock<Arc<DraftStore>> =
@@ -80,14 +67,12 @@ impl DraftStore {
         &GLOBAL
     }
 
-    /// Test/injection constructor; `Some(path)` reads+parses that file.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn at(path: Option<PathBuf>) -> Arc<DraftStore> {
         Arc::new(DraftStore::load(path))
     }
 
-    /// Capture the composer snapshot. Does not touch the file.
     pub(crate) fn set(&self, text: String, reply: Option<ReplyReference>) {
         if self.path.is_none() {
             return;
@@ -95,7 +80,6 @@ impl DraftStore {
         *self.draft.lock().unwrap_poison() = ChatDraft { text, reply };
     }
 
-    /// Drop the stored draft. Does not touch the file.
     pub(crate) fn remove(&self) {
         if self.path.is_none() {
             return;
@@ -103,7 +87,6 @@ impl DraftStore {
         *self.draft.lock().unwrap_poison() = ChatDraft::default();
     }
 
-    /// Read the current draft; empty when none is stored.
     #[must_use]
     pub(crate) fn get(&self) -> ChatDraft {
         if self.path.is_none() {
@@ -112,8 +95,7 @@ impl DraftStore {
         self.draft.lock().unwrap_poison().clone()
     }
 
-    /// Write the draft to disk (compact JSON, atomic tmp+rename). A draft with nothing in it
-    /// removes the file. Fail-open: errors are ignored.
+    /// Write to disk (compact JSON, atomic tmp+rename); an empty draft removes the file.
     pub(crate) fn persist(&self) {
         let Some(path) = &self.path else {
             return;
@@ -129,8 +111,7 @@ impl DraftStore {
         }
     }
 
-    /// Spawn the sync write on the blocking pool; the std mutex orders concurrent writes and the
-    /// exit flush. A no-op without a runtime (detached test contexts).
+    /// Spawn the write on the blocking pool; no-op without a runtime.
     pub(crate) fn persist_async(self: Arc<Self>) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || self.persist());
@@ -138,7 +119,7 @@ impl DraftStore {
     }
 }
 
-/// Flush the global in-memory draft synchronously (exit paths).
+/// Flush the global draft synchronously (exit paths).
 pub(crate) fn flush_global() {
     DraftStore::global().persist();
 }
@@ -177,7 +158,7 @@ mod tests {
         store.set("hello".to_string(), None);
         store.persist();
         assert!(path.exists());
-        // Blank text is no draft at all: setting it clears what was stored.
+        // Blank text is no draft: setting it clears what was stored.
         store.set("   ".to_string(), None);
         assert!(store.get().is_empty());
         store.remove();

@@ -1,29 +1,24 @@
-//! The raw process table the shell's memory watchdog and the `stray_processes` tool both read.
-//!
-//! The two want different things from it: the watchdog only needs parent links to sum a tree's
-//! footprint, while `stray_processes` adds start times, images and command lines of its own. The
-//! platform walk is the same, so a fix to the `/proc` parse or the Toolhelp snapshot reaches both.
+//! The raw process table the shell's watchdog and `stray_processes` share: one platform walk, so a
+//! fix to either backend reaches both.
 
-/// The fields of one `/proc/<pid>/stat` this product reads.
+/// The fields of one `/proc/<pid>/stat`.
 #[cfg(target_os = "linux")]
 pub(crate) struct Stat {
     pub ppid: u32,
-    /// Clock ticks since boot; a caller that needs an instant converts it.
+    /// Clock ticks since boot.
     pub start_ticks: u64,
-    /// The one-letter process state, where `Z` is a zombie.
+    /// State; `Z` is a zombie.
     pub state: char,
 }
 
-/// The parent, start time and state of one process, as `/proc/<pid>/stat` reports them.
 #[cfg(target_os = "linux")]
 pub(crate) fn stat_fields(pid: u32) -> Option<Stat> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parse_stat(&stat)
 }
 
-/// The fields from a `/proc/<pid>/stat` body: `comm` (field 2) may itself hold spaces and
-/// parentheses, so everything after the last `)` is positional — `state` (field 3) first, then
-/// `ppid`, with `starttime` (field 22) twentieth.
+/// `comm` may hold spaces and parentheses, so fields are read after the last `)`: `state`, `ppid`,
+/// then `starttime` (field 22).
 #[cfg(target_os = "linux")]
 fn parse_stat(stat: &str) -> Option<Stat> {
     let rest = stat.get(stat.rfind(')')? + 1..)?;
@@ -35,8 +30,7 @@ fn parse_stat(stat: &str) -> Option<Stat> {
     })
 }
 
-/// Every process's number and its parent's, from one Toolhelp snapshot. `None` when the snapshot
-/// itself fails.
+/// Every process and its parent; `None` if the snapshot fails.
 #[cfg(windows)]
 pub(crate) fn process_table() -> Option<Vec<(u32, u32)>> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -45,26 +39,24 @@ pub(crate) fn process_table() -> Option<Vec<(u32, u32)>> {
         TH32CS_SNAPPROCESS,
     };
 
-    // SAFETY: a whole-system process snapshot. The handle is a real one or the invalid value
-    // checked below, and it is closed before this returns.
+    // SAFETY: a whole-system snapshot; the handle is checked and closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return None;
     }
-    // SAFETY: all-zero is a valid starting value except `dwSize`, which the call requires to be
-    // the struct's own size.
+    // SAFETY: zero is valid except `dwSize`, set on the next line.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize =
         u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).expect("process entry fits in u32");
     let mut out = Vec::new();
-    // SAFETY: `snapshot` is live and the entry is sized as the call requires.
+    // SAFETY: `snapshot` is live; the entry is sized.
     let mut more = unsafe { Process32FirstW(snapshot, std::ptr::addr_of_mut!(entry)) };
     while more != 0 {
         out.push((entry.th32ProcessID, entry.th32ParentProcessID));
-        // SAFETY: as above.
+        // SAFETY: `snapshot` is live; the entry is sized.
         more = unsafe { Process32NextW(snapshot, std::ptr::addr_of_mut!(entry)) };
     }
-    // SAFETY: `snapshot` came from the call above and is not used again.
+    // SAFETY: `snapshot` is not used again.
     unsafe { CloseHandle(snapshot) };
     Some(out)
 }

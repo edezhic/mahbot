@@ -1,4 +1,4 @@
-//! Git integration — command wrappers, failure classification and diff parsing.
+//! Git wrappers, failures and diffs.
 
 pub(crate) mod commands;
 pub(crate) mod diff_parse;

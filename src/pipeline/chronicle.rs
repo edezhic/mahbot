@@ -1,30 +1,14 @@
-//! Persistent per-ticket phase-history timeline (`ticket_chronicle`), the
-//! Manager's source of truth for grouped `<ticket-updates>` notifications.
+//! Persistent per-ticket phase history (`ticket_chronicle`), the Manager's source for grouped
+//! `<ticket-updates>` notifications.
 //!
-//! The in-memory transition buffer is gone. The timeline is materialized by a
-//! CDC-driven subscriber (see [`start_subscriber`]) that observes `tickets`
-//! phase-change events and inserts a `ticket_chronicle` row per transition —
-//! the ONLY write path (no transition site writes the table). The subscriber is
-//! a **synchronous** callback the CDC drainer invokes before broadcasting
-//! ([`crate::db::cdc::register_ticket_materializer`]), not a lossy broadcast
-//! channel: a transition is materialized by the time a [`drain`]/flush returns,
-//! so the timeline cannot silently lose transitions on a lagged receiver.
+//! [`start_subscriber`] is the ONLY write path: a synchronous callback the drainer runs before
+//! broadcasting, not a lossy channel, so a transition is materialized by the time a [`drain`]
+//! returns.
 //!
-//! The Manager delivery reads from the table using a single in-memory watermark
-//! per workspace: the monotonic AUTOINCREMENT `id` of the last row delivered,
-//! initialized to the highest row id present at service start (so updates before
-//! a restart are not re-delivered — a trivial, accepted edge case). `at` is the
-//! transition's own RFC 3339 `updated_at` (microsecond precision, stable across
-//! a restart re-drain), so a re-delivered transition dedupes instead of gaining a
-//! fresh timestamp. Pruning is strictly per-workspace: a workspace's acked rows
-//! are deleted only when that workspace's cursor has been seeded, and never
-//! across workspaces (so one lagging workspace cannot drop another's history).
-//!
-//! Delivery is at-least-once + idempotent: the cursor is the monotonic
-//! AUTOINCREMENT `id` (selection), and the INSERT OR IGNORE dedup index makes a
-//! re-delivered transition a no-op. The terminal drain format is preserved:
-//! consecutive hops of the same ticket are grouped (run-based) under a single
-//! `• {id}:` header, each hop keeping its full RFC 3339 timestamp.
+//! Delivery is at-least-once + idempotent: the cursor is the monotonic AUTOINCREMENT `id`, seeded
+//! at service start, and `INSERT OR IGNORE` absorbs a re-drain. Pruning is per-workspace and only
+//! for a seeded cursor, so one lagging workspace cannot drop another's history. Consecutive hops of
+//! one ticket share a `• {id}:` header.
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -35,10 +19,8 @@ use crate::db::{Connection, Row, params};
 use crate::pipeline::board::{TicketPhase, store as board};
 use crate::util::UnwrapPoison;
 
-/// Normalize a stored actor: absent or empty/whitespace values fall back to
-/// [`SYSTEM_ROLE`] (legacy rows materialized before actor tracking, or a
-/// transition that left `last_transition_actor` empty/NULL). Shared by the CDC
-/// materializer and the drain read path so the two fallbacks cannot drift.
+/// Absent or blank actor falls back to [`SYSTEM_ROLE`], shared by both paths so the fallbacks
+/// cannot drift.
 fn attributed_actor(raw: Option<&str>) -> &str {
     raw.filter(|s| !s.trim().is_empty()).unwrap_or(SYSTEM_ROLE)
 }
@@ -50,27 +32,19 @@ fn text_cell(row: &Row, idx: usize) -> String {
         .unwrap_or_default()
 }
 
-/// Per-workspace manager delivery cursor: the last delivered chronicle row id.
-/// `-1` means "not yet seeded from the service-start baseline". This is the
-/// single in-memory watermark (the monotonic AUTOINCREMENT cursor) — strictly
-/// more precise than a timestamp and restart-safe.
+/// Last delivered chronicle row id per workspace; `-1` means not yet seeded.
 type Cursor = i64;
 
 static CURSORS: OnceLock<Mutex<HashMap<String, Cursor>>> = OnceLock::new();
 
-/// Serializes [`drain`]'s cursor read + advance. Without it, two concurrent
-/// drains for the same workspace could both read the same watermark, select the
-/// same rows, and deliver a duplicate `<ticket-updates>` block (the in-memory
-/// buffer consumed atomically before this module became table-backed).
+/// Serializes [`drain`]'s cursor read + advance; without it two concurrent drains deliver the same
+/// `<ticket-updates>` block twice.
 static CURSOR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Service start timestamp (RFC 3339), captured once at boot. Only rows written
-/// after this are ever delivered.
+/// RFC 3339 service start, captured once at boot; only later rows are delivered.
 static SERVICE_START: OnceLock<String> = OnceLock::new();
 
-/// Initialize the chronicle (cursor registry + service-start baseline).
-///
-/// Idempotent. Must be called during startup before any [`drain`].
+/// Idempotent; must run during startup before any [`drain`].
 pub fn init_global() {
     let _ = SERVICE_START.get_or_init(crate::db::now);
     CURSORS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -96,11 +70,8 @@ fn advance_cursor(workspace_name: &str, last_id: i64) {
     }
 }
 
-/// Register the CDC-driven chronicle subscriber (once per process). The
-/// subscriber is a synchronous callback invoked by the drainer (not a lossy
-/// broadcast channel), so the timeline cannot silently lose transitions on a
-/// lagged receiver, and a transition is materialized by the time a flush
-/// (`db::cdc::drain_once`) returns.
+/// Register the CDC subscriber once per process. Synchronous, so a transition is materialized by
+/// the time the drainer's flush returns.
 pub fn start_subscriber() {
     static STARTED: OnceLock<()> = OnceLock::new();
     if STARTED.get().is_some() {
@@ -111,8 +82,7 @@ pub fn start_subscriber() {
     crate::db::cdc::register_ticket_materializer(move |event| {
         let conn = conn.clone();
         Box::pin(async move {
-            // Only prune when a transition was actually materialized, so the
-            // per-event DELETE below is skipped for tickets inserts/deletes and no-op updates.
+            // Prune only when a row was inserted, so no-op updates skip the DELETE.
             if apply_change(&conn, event).await? {
                 prune_acked(&conn).await?;
             }
@@ -121,10 +91,8 @@ pub fn start_subscriber() {
     });
 }
 
-/// Materialize one ticket change into a `ticket_chronicle` row when the phase
-/// changed. This is the only write path to the table. Returns whether a row was
-/// actually inserted (`false` for non-tickets events, non-update events, no
-/// phase change, an unreadable phase pair, or a duplicate that `INSERT OR IGNORE` skipped).
+/// Materialize one phase change into a `ticket_chronicle` row — the only write path. Returns
+/// whether a row was actually inserted.
 async fn apply_change(
     conn: &Connection,
     event: &crate::db::cdc::ChangeEvent,
@@ -149,13 +117,9 @@ async fn apply_change(
         return Ok(false);
     }
     let ticket_id = event.ticket_id().unwrap_or_default();
-    // A phase string this binary cannot read is NOT a materialization failure:
-    // it comes from an older arrangement — a stage name retired since, left in a
-    // pending CDC image by the build that wrote it (nothing drains `turso_cdc`
-    // on the way out, so any exit can leave one; this build's own migrations
-    // produce none, running before capture is enabled). The row is dropped rather
-    // than retried forever, because the parse can never succeed on a later drain
-    // and the drainer leaves a failed row un-pruned (stalling the whole ticket transport).
+    // A retired stage name left in a pending CDC image by an older build: drop the row rather than
+    // retry forever — the parse never succeeds and the drainer leaves a failed row un-pruned,
+    // stalling the whole ticket transport.
     let (Ok(source), Ok(target)) = (before.parse::<TicketPhase>(), after.parse::<TicketPhase>())
     else {
         tracing::warn!(
@@ -172,10 +136,8 @@ async fn apply_change(
         .and_then(|r| r.get("workspace_name"))
         .and_then(crate::db::cdc::CdcValue::as_text)
         .unwrap_or_default();
-    // `at` is the transition's own RFC 3339 `updated_at` from the after record
-    // (microsecond precision, stable across a re-drain) — so two distinct
-    // same-second transitions of one ticket get distinct values and the dedup
-    // index cannot collapse them. Falls back to the CDC unix-second commit time.
+    // The transition's own RFC 3339 `updated_at` (microsecond precision, stable across a re-drain)
+    // keeps two same-second hops apart; falls back to the CDC commit time.
     let at = event
         .after
         .as_ref()
@@ -212,10 +174,8 @@ async fn apply_change(
     Ok(rows > 0)
 }
 
-/// Prune `ticket_chronicle` rows each workspace's manager has acked, strictly
-/// per-workspace. A workspace whose cursor is unseeded (`last_id == -1`) keeps
-/// its whole table — it has never drained, so deleting its rows would drop
-/// timeline entries from the manager's source of truth.
+/// Delete acked rows strictly per-workspace; an unseeded cursor keeps its whole table, since
+/// deleting would drop entries the manager never saw.
 async fn prune_acked(conn: &Connection) -> anyhow::Result<()> {
     let pairs: Vec<(String, i64)> = {
         let map = CURSORS
@@ -238,24 +198,18 @@ async fn prune_acked(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Drain the un-delivered `ticket_chronicle` rows for a workspace, advancing the
-/// workspace's watermark. Returns the formatted `<ticket-updates>` block, or an
-/// empty string when nothing new is pending.
-///
-/// The first drain for a workspace seeds the cursor from the service-start
-/// baseline (max id of rows written before the service started), so only
-/// post-start transitions are delivered.
+/// Drain a workspace's un-delivered rows and advance its watermark, returning the
+/// `<ticket-updates>` block (empty when nothing is pending). The first drain seeds the cursor from
+/// the service-start baseline.
 ///
 /// # Panics
 ///
-/// Panics if [`init_global`] has not been called, or if the board store is not
-/// initialized (the table lives on the shared domain connection).
+/// If [`init_global`] has not run, or the board store is uninitialized.
 #[must_use]
 pub(crate) async fn drain(workspace_name: &str) -> String {
     let conn = &board().conn;
-    // Hold the cursor lock across the read + advance so a concurrent drain for
-    // the same workspace cannot read the same watermark and deliver a duplicate
-    // block (see [`CURSOR_LOCK`]). The formatted block is built after release.
+    // Held across the read + advance, so a concurrent drain cannot deliver the same block twice
+    // (see [`CURSOR_LOCK`]). The block is built after release.
     let cursor_guard = CURSOR_LOCK.lock().await;
     let mut cursor = cursor_for(workspace_name);
     if cursor < 0 {
@@ -326,9 +280,7 @@ struct Hop {
     actor: String,
 }
 
-/// Render hops into the `<ticket-updates>` block. Consecutive hops of the same
-/// ticket are grouped (run-based) under a single header; new header on any
-/// ticket change. Each hop keeps its full RFC 3339 timestamp and actor.
+/// Render hops grouped by ticket run, each keeping its full timestamp and actor.
 fn format_chronicle(hops: &[Hop]) -> String {
     if hops.is_empty() {
         return String::new();
@@ -360,9 +312,7 @@ pub fn reset() {
 mod tests {
     use super::*;
 
-    /// Chronicle rows materialized for one ticket. Scoped to the ticket: the
-    /// global store is shared with every other test in the process, so an
-    /// unfiltered count races their ticket writes.
+    /// Scoped to the ticket: the store is shared, so an unfiltered count races other tests' writes.
     async fn chronicle_rows_for(board: &crate::pipeline::BoardStore, ticket_id: &str) -> i64 {
         board
             .conn
@@ -379,11 +329,8 @@ mod tests {
             .unwrap_or(0)
     }
 
-    /// End-to-end composition: a real ticket phase change is captured, the CDC
-    /// drainer materializes it into `ticket_chronicle` (via the synchronous
-    /// subscriber), and `drain` delivers the grouped `<ticket-updates>` block.
-    /// Polls a few times so the test is deterministic regardless of whether the
-    /// background drainer or the explicit `drain_once` wins the race.
+    /// End-to-end: a phase change is captured, the drainer materializes it via the synchronous
+    /// subscriber, and `drain` delivers the grouped block.
     #[tokio::test]
     async fn cdc_materializes_chronicle_and_drain_delivers_grouped_block() {
         crate::util::test::init_test_stores().await;
@@ -417,10 +364,8 @@ mod tests {
             "a phase change materializes exactly one chronicle row"
         );
 
-        // A second transition that leaves `last_transition_actor` empty: clear
-        // the field (no phase change → no chronicle row), then move phase in a
-        // raw UPDATE that never touches the column. The CDC after record carries
-        // an empty actor, so the materialized row falls back to `[system]`.
+        // Clear the actor (no phase change, so no row), then move phase in a raw UPDATE that never
+        // touches the column: the row falls back to `[system]`.
         board
             .conn
             .execute(
@@ -450,10 +395,8 @@ mod tests {
             "both transitions materialize one chronicle row each"
         );
 
-        // A pending CDC image carrying a phase string this binary cannot read (a
-        // stage name retired since, as the older build that wrote it leaves in
-        // `turso_cdc`) must neither materialize a hop nor wedge the drainer: the
-        // unreadable rows are skipped AND pruned, so the next readable hop still lands.
+        // An unreadable phase string must neither materialize a hop nor wedge the drainer: skipped
+        // AND pruned, so the next readable hop still lands.
         for phase in ["in_review", TicketPhase::Cancelled.as_ref()] {
             board
                 .conn

@@ -1,14 +1,10 @@
-//! Image & video model-catalog clients, both through the single-flight, TTL-cached
-//! machinery in [`crate::util::catalog_cache`] (whose docs carry the caching and
-//! fail-open contract). Media always targets OpenRouter, never a custom chat
-//! endpoint, so both read the default endpoint. Separate submodules because each
-//! declares the same helper names (`CATALOG`, `parse_catalog`, `get_catalog`, `seed_cache`).
+//! Image & video model-catalog clients, both through the single-flight, TTL-cached machinery in
+//! [`crate::util::catalog_cache`], whose docs carry the caching and fail-open contract. Media
+//! always targets OpenRouter, never a custom chat endpoint, so both read the default endpoint;
+//! separate submodules because each declares the same helper names.
 
-/// Client for the OpenRouter image-models catalog (`GET {base}/images/models`).
-///
-/// Every image-gen capability and parameter decision is driven by the declared
-/// data (`supported_parameters`, `architecture.output_modalities`) — never by
-/// model-name branches. Models are keyed by `id`.
+/// Client for the OpenRouter image-models catalog (`GET {base}/images/models`); every capability
+/// and parameter decision is driven by the declared data, never by model-name branches.
 pub mod image {
     use crate::util::catalog_cache::{Catalog, parse_envelope};
     use serde_json::Value;
@@ -26,13 +22,10 @@ pub mod image {
         Unknown,
     }
 
-    /// From `architecture.output_modalities`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub(crate) enum ImageOutput {
         Declared,
-        /// Declared but excluding `image` (explicitly text-only).
         TextOnly,
-        /// Missing or empty modalities — treated as capable (fail-open on shape drift).
         #[default]
         Unknown,
     }
@@ -49,7 +42,7 @@ pub mod image {
             self.supported_parameters.contains_key(param)
         }
 
-        /// `None` when `param` is undeclared or has another constraint shape.
+        /// `None` when undeclared or another shape.
         #[must_use]
         pub(crate) fn enum_values(&self, param: &str) -> Option<&[String]> {
             match self.supported_parameters.get(param) {
@@ -85,16 +78,13 @@ pub mod image {
         }
     }
 
-    /// Per-entry tolerance in [`parse_model`], envelope errors from
-    /// [`crate::util::catalog_cache::parse_envelope`].
     pub(crate) fn parse_catalog(body: &Value) -> anyhow::Result<ImageCatalog> {
         Ok(ImageCatalog {
             models: parse_envelope(body, "Image models catalog", parse_model)?,
         })
     }
 
-    /// Tolerates missing fields and unknown parameter shapes; entries without an
-    /// `id` are skipped.
+    /// Missing fields and unknown shapes are tolerated; no `id`, no entry.
     fn parse_model(entry: &Value) -> Option<(String, ImageModelInfo)> {
         let id = entry.get("id").and_then(Value::as_str)?.to_string();
         let image_output = match entry["architecture"]["output_modalities"].as_array() {
@@ -139,7 +129,7 @@ pub mod image {
     static CATALOG: Catalog<ImageCatalog> =
         Catalog::new("/images/models", "Image models catalog", parse_catalog);
 
-    /// The cached catalog; `None` when it is unavailable — callers fail open.
+    /// `None` when unavailable.
     pub(crate) async fn get_catalog() -> Option<Arc<ImageCatalog>> {
         CATALOG.get(crate::config::DEFAULT_PROVIDER_ENDPOINT).await
     }
@@ -151,14 +141,11 @@ pub mod image {
         CATALOG.seed(&endpoint, catalog);
     }
 
-    /// Appended by the account's own-model paths only: a walk candidate's skip line
-    /// leaves it out, since the model the account chose is not the one passed over.
-    /// What went wrong and nothing about which surface fixes it: the same text reaches the
-    /// desktop picker, the chat model setter, the image-generation check and the settings route.
+    /// Appended by the account's own-model paths only; the same text reaches the desktop picker,
+    /// the chat model setter, the image-gen check and the settings route.
     const IMAGE_MODEL_REMEDIATION: &str = " Set an image-capable model and retry.";
 
-    /// Reject a catalog-listed model that explicitly declares text-only output. (Shape drift —
-    /// missing/empty modalities — is tolerated as capable.)
+    /// Reject a model that declares text-only output.
     fn reject_text_only(model: &str, info: &ImageModelInfo) -> anyhow::Result<()> {
         if info.image_output == ImageOutput::TextOnly {
             anyhow::bail!(
@@ -169,14 +156,10 @@ pub mod image {
         Ok(())
     }
 
-    /// The single validation entry point for the GUI model picker, the chat
-    /// model setter and the generation-time image-gen check.
-    ///
-    /// A cached hit answers with no network. A membership miss forces one
-    /// cooldown-bounded refresh ([`Catalog::refresh_for_miss`]) and re-checks, so a
-    /// model added to OpenRouter after the snapshot was taken is accepted rather
-    /// than rejected until the snapshot expires. `Ok(None)` means the catalog is
-    /// unavailable (fail-open); `Err` means confirmed absent or text-only.
+    /// The single validation entry point for the GUI picker, the chat model setter and the
+    /// image-gen check; a cached hit answers with no network, and a membership miss forces one
+    /// cooldown-bounded refresh ([`Catalog::refresh_for_miss`]). `Ok(None)` means unavailable;
+    /// `Err` means confirmed absent or text-only.
     pub(crate) async fn resolve_image_model(
         endpoint: &str,
         model: &str,
@@ -184,8 +167,7 @@ pub mod image {
         resolve_capability_with(&CATALOG, endpoint, model).await
     }
 
-    /// Resolver core, generic over the catalog cache so tests can drive a
-    /// scripted fetch on a local instance (the real `CATALOG` static is global).
+    /// Resolver core, generic over the cache so tests can script a fetch.
     async fn resolve_capability_with(
         catalog: &Catalog<ImageCatalog>,
         endpoint: &str,
@@ -201,8 +183,7 @@ pub mod image {
         if let Some(info) = snapshot.find(model) {
             return reject_text_only(model, info).map(|()| Some(info.clone()));
         }
-        // Membership miss: one forced refresh + re-check. Only absence from a freshly fetched
-        // catalog rejects; a failed refresh degrades to fail-open.
+        // Membership miss: one forced refresh and re-check; a failed refresh is fail-open.
         let Some(snapshot) = catalog.refresh_for_miss(&base).await else {
             return Ok(None);
         };
@@ -215,12 +196,7 @@ pub mod image {
         }
     }
 
-    /// Write-time validation for the chat model commands and the GUI model
-    /// picker; a catalog outage passes.
-    ///
-    /// # Errors
-    ///
-    /// The catalog is available and the model is absent from it or text-only.
+    /// Write-time validation for the chat model commands and the GUI picker; an outage passes.
     pub async fn validate_image_model(model: &str) -> anyhow::Result<()> {
         resolve_image_model(crate::config::DEFAULT_PROVIDER_ENDPOINT, model)
             .await
@@ -269,7 +245,6 @@ pub mod image {
             let base = crate::providers::ensure_base_url(endpoint);
             reset_script(vec![]);
 
-            // Capable model present → Ok(Some), no fetch.
             let catalog = resolver_catalog();
             catalog.seed(
                 &base,
@@ -282,7 +257,6 @@ pub mod image {
                 .expect("resolved");
             assert!(info.is_some());
 
-            // Text-only present → Err with the text-only fragment, no fetch.
             let catalog = resolver_catalog();
             catalog.seed(
                 &base,
@@ -299,7 +273,6 @@ pub mod image {
                 .unwrap_err();
             assert!(err.to_string().contains("does not list image output"));
 
-            // Shape drift (missing architecture) → Ok(Some), no fetch.
             let catalog = resolver_catalog();
             catalog.seed(
                 &base,
@@ -372,17 +345,15 @@ pub mod image {
     }
 }
 
-/// Client for the OpenRouter video-models catalog (`GET {base}/videos/models`).
-/// Flat per-model fields with high null variability (aleph-2 declares no
-/// resolutions/durations/sizes), hence its own tolerant parser.
+/// Client for the OpenRouter video-models catalog (`GET {base}/videos/models`); flat per-model
+/// fields with high null variability, hence its own tolerant parser.
 pub(crate) mod video {
     use crate::util::catalog_cache::{Catalog, parse_envelope};
     use serde_json::Value;
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    /// Parsed per-model video-generation capabilities. Every field is optional — the live catalog
-    /// declares none of them for some models (aleph-2).
+    /// Parsed per-model video capabilities; every field is optional.
     #[derive(Debug, Clone, Default)]
     pub(crate) struct VideoModelInfo {
         pub(crate) resolutions: Option<Vec<String>>,
@@ -406,8 +377,6 @@ pub(crate) mod video {
         }
     }
 
-    /// Per-entry tolerance in [`parse_model`], envelope errors from
-    /// [`crate::util::catalog_cache::parse_envelope`].
     pub(crate) fn parse_catalog(body: &Value) -> anyhow::Result<VideoCatalog> {
         Ok(VideoCatalog {
             models: parse_envelope(body, "Video models catalog", parse_model)?,
@@ -415,8 +384,7 @@ pub(crate) mod video {
     }
 
     fn parse_model(entry: &Value) -> Option<(String, VideoModelInfo)> {
-        // Lookup key is always `id`, never `canonical_slug` — they differ for every
-        // live model.
+        // Keyed by `id`, never `canonical_slug`.
         let id = entry.get("id").and_then(Value::as_str)?.to_string();
         let info = VideoModelInfo {
             resolutions: parse_str_array(entry.get("supported_resolutions")),
@@ -447,7 +415,7 @@ pub(crate) mod video {
     static CATALOG: Catalog<VideoCatalog> =
         Catalog::new("/videos/models", "Video models catalog", parse_catalog);
 
-    /// `None` when unavailable — callers fail open.
+    /// `None` when unavailable.
     pub(crate) async fn get_catalog() -> Option<Arc<VideoCatalog>> {
         CATALOG.get(crate::config::DEFAULT_PROVIDER_ENDPOINT).await
     }

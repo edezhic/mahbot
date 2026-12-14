@@ -1,86 +1,18 @@
-//! Transparent grep/egrep/fgrep interception for the shell tool in both read-only
-//! and full modes (the engine is inherently read-only). The read-only branch
-//! re-validates the rewrite through `shell::readonly`, whose guard must accept the
-//! quoted absolute executable path the rewrite names.
+//! Transparent grep/egrep/fgrep interception for the shell tool; the read-only branch re-validates
+//! the rewrite through `shell::readonly`, whose guard must accept the quoted absolute path.
 //!
-//! Analysis is per platform and reads the value the spawn side reads
-//! ([`SHELL_PLATFORM`]): `sh -c` on unix, `cmd.exe /C` on Windows, whose
-//! segmenting, quoting, verb dispatch and `cd` grammar `windows` owns. Platform
-//! decisions take that value as a parameter (a host test lane drives either
-//! platform); verb lists are consulted through the platform's key
-//! ([`list_key`]/[`windows::verb_key`]) so the interpreter's case- and
-//! `.exe`-insensitive dispatch applies; only OS APIs (`exec`, `creation_flags`,
-//! the SIGPIPE disposition) are `#[cfg]`-gated.
+//! Platform is a value, not a `cfg` ([`SHELL_PLATFORM`]): `sh -c` on unix, `cmd.exe /C` on Windows.
+//! Servable invocations become a hidden `__grep-engine` subcommand running the ripgrep substrate,
+//! per segment: an unservable grep stays verbatim.
 //!
-//! Servable invocations are rewritten to a hidden `__grep-engine` subcommand of
-//! this binary (dispatched before instance-lock acquisition in `main()`), which
-//! runs the ripgrep substrate (grep-regex/grep-searcher + ignore-crate rg-default
-//! walk exclusions). Substitution is per-segment: an unservable grep (single-file
-//! perf gate, unsupported flag, compound/nested shape, …) stays verbatim while a
-//! servable sibling is served; anything not provably safe is left unrewritten,
-//! running as this platform reads it ([`super::windows_line`]).
+//! Windows is fail-closed on words, not meanings ([`GREP_INTRODUCERS`] against
+//! [`SEARCH_OWNING_VERBS`]): an unserved member would run a `grep` the platform lacks. Any doubt
+//! hands the member back: `exec` in place on unix, the sentinel exit on Windows.
 //!
-//! On Windows that tolerance is gone: an unserved member would run a `grep` the
-//! platform lacks, and "not recognized" is the very status "no match" produces, so
-//! a command carrying a grep-family invocation is either fully served or refused
-//! ([`unserved_failure`], [`GrepServe::refusal`]). Refusal is fail-closed on words, not
-//! meanings: a grep-family word in a followed program's argument list refuses
-//! ([`GREP_INTRODUCERS`]) unless that program owns the search
-//! ([`SEARCH_OWNING_VERBS`]), and an unreadable line refuses when a command-position
-//! search is still visible ([`unreadable_line_search`]); both over-refusals are
-//! deliberate and the loud failure names the cause. The shapes left to the platform
-//! carry no grep member in command position: a search another program owns
-//! ([`SEARCH_OWNING_VERBS`] — `git grep`, `docker … grep`, `ssh host grep`), one in the
-//! argument list of a program no list names (`foo grep x`), a command word that is no
-//! grep verb (a path-spelled program, `{grep`, a redirect glued to the verb), and the
-//! `find … -exec grep … \;` spelling, whose unquoted `;` stops the cmd reading.
-//!
-//! There the rewrite is not handed to `cmd.exe` as one line: a member calling this
-//! service's own windowed image becomes the runner's own step ([`plan`]), while a
-//! member the runner cannot reproduce is refused. The per-member decisions are
-//! rendered twice — as the line and as that plan — and a disagreement would report
-//! output from somewhere the agent did not look; `plan_pins` holds them together.
-//!
-//! The engine re-validates and hands the member back to the real grep on any
-//! runtime doubt: in place via `exec` on unix; on Windows it reports the reason on
-//! stderr and exits with the sentinel code the parent refuses on, alongside
-//! [`ENGINE_REFUSAL_MARKER`], which keeps the refusal recognisable when a pipeline
-//! tail masks the status.
-//!
-//! The fast matcher (SIMD literal prefilter) and parallel recursive walk let
-//! cross-file ordering differ from host BSD grep (in-file ordering is stable).
-//! Approved deltas: walks skip hidden/gitignored content (rg defaults; a served
-//! tail like `grep -rn … | wc -l` sees that filtered stream), `-o` + alternation
-//! stays fail-closed, and a redirected walk hands an entry over in runs of
-//! [`WALK_CHUNK`], so an entry with more than a chunk of matches has its records
-//! split by another file's — the cross-file order the walk rows already relax, at
-//! chunk instead of file grain (an entry under the chunk stays contiguous). A
-//! context search's between-files `--` rides an entry's first hand-off: its count
-//! (one per printing entry, minus the first) stays exact, its placement does not.
-//! Not buffering whole files is what buys the grain: a serial walk measured
-//! 2-4.5x the wall time (≈105 ms vs ≈31 ms for `grep -rn … src > file`).
-//!
-//! On unix the shell reads segments and words: unquoted `<`/`>` starts a
-//! redirection (digits before it belong to it only when everything before is
-//! digits), `&>` is one operator with the prior word kept, a bare `&` backgrounds
-//! the member, an unquoted `#` opening a word drops the rest of the line, and
-//! `>(…)`/`<(…)` is process substitution, never a redirect. Operators ride the
-//! rewrite verbatim so the surrounding `sh` performs the write; Windows refuses
-//! the glued spelling ([`windows::has_glued_redirect`]). Because the write is the
-//! shell's, writer decisions follow [`StdoutDest`], the real destination.
-//!
-//! The matching model was written against host BSD grep under a pinned
-//! `LC_ALL=C.UTF-8`, and the macOS-gated differential matrix is its authoritative
-//! equivalence proof there (recursive-walk rows compare as sorted line-sets,
-//! everything else byte-exact). Intercepted commands run in the owner's
-//! environment, whose locale is unknown, so a served member must also clear the
-//! runtime gate ([`parity`]): the fast path stands only for a shape the product
-//! established to agree under the locale in effect; anything else keeps the real
-//! `grep`. A member the line puts in another environment (a preceding
-//! `export`/`unset`/`eval`/`source`) is not served ([`changes_the_environment`]).
-//! Windows has no such gate (no system `grep`); [`windows::fnmatch`] is pinned
-//! differentially against this host's `fnmatch`. Grep decisions go to the
-//! `grep_telemetry` table (logs DB), not the general log stream.
+//! Approved deltas from BSD grep: walks skip hidden/gitignored content, `-o` + alternation stays
+//! fail-closed, and a redirected walk hands an entry over in [`WALK_CHUNK`] runs. The model was
+//! written under a pinned `LC_ALL=C.UTF-8`, so an unknown owner locale must also clear the runtime
+//! gate ([`parity`]).
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -99,66 +31,46 @@ use crate::util::is_word_char;
 
 use super::{REFUSAL_FRAME, SHELL_PLATFORM, ShellPlatform};
 
-/// The cmd.exe line model, read by the runner's own decomposition too ([`super::plan`]).
+/// The cmd.exe line model, shared with the runner's decomposition ([`super::plan`]).
 pub(super) mod windows;
 
-/// The runtime locale-parity gate: the fast path may stand only where that module's
-/// battery established agreement under the locale actually in effect.
+/// Locale-parity gate: the fast path stands only where that module proved agreement under the
+/// locale in effect.
 mod parity;
 
-/// The parity hooks the owner-environment reader drives (see [`parity`]).
+/// Parity hooks the owner-environment reader drives ([`parity`]).
 pub(crate) use self::parity::{invalidate_verdict_for, refresh_if_environment_changed};
 
-/// Hidden subcommand name dispatched before lock acquisition (like `debug`).
+/// Hidden subcommand name, dispatched before lock acquisition (like `debug`).
 const ENGINE_VERB: &str = "__grep-engine";
-/// Spec JSON protocol version; a mismatch makes the engine fall back. Bumped for
-/// the `stdin`/`report_stream_bytes` fields: a spec from a swapped binary is caught
-/// here (both directions) and execs the real grep via the fallback argv, before any
-/// stdin read, so the exec'd grep reads the producer's pipe authentically.
+/// Spec JSON protocol version; a mismatch falls back, and a swapped binary execs the real grep
+/// before any stdin read.
 const PROTOCOL_VERSION: u32 = 5;
 /// NUL-detection window for binary files (FreeBSD grep reads 32 KiB).
 const BINARY_WINDOW: usize = 32 * 1024;
-/// Engine self-cap on written output, applied on a captured member where the shell
-/// pipe reader caps at the same value (see [`StdoutDest`]).
+/// Engine self-cap on written output for a captured member, matching the shell pipe reader
+/// ([`StdoutDest`]).
 const OUTPUT_CAP: usize = SHELL_PIPE_READ_CAP;
-/// Sentinel exit code: the engine could not serve and could not exec grep either.
-/// Unix re-runs the original command on it; Windows refuses the call (no system
-/// `grep` to re-run) and reports the engine's own stderr reason to the agent.
+/// Sentinel exit code: the engine could not serve and could not exec grep; Unix re-runs the
+/// command, Windows refuses.
 pub(super) const ENGINE_FAILED_EXIT: i32 = 3;
-/// Exit code for a member whose downstream pipe closed. Unix's default SIGPIPE
-/// disposition produces 128+SIGPIPE and leaves this unused; Windows has no SIGPIPE,
-/// so the equivalent `BrokenPipe` write error exits with the same code — a
-/// `grep … | head` tail must stop the walk, not let it scan the whole tree.
+/// Exit code for a member whose downstream pipe closed: unix yields 128+SIGPIPE, Windows maps
+/// `BrokenPipe` to it.
 #[cfg_attr(unix, expect(dead_code, reason = "the unix close path is SIGPIPE"))]
 const BROKEN_PIPE_EXIT: i32 = 128 + 13;
-/// Stderr signature of a stale self-update binary (one lacking the hidden
-/// subcommand) running full main() and dying at instance-lock acquisition — its
-/// exit 1 is a legitimate grep no-match code, so the parent treats this message
-/// like the sentinel exit: unix re-runs the original command, Windows refuses.
+/// Stderr signature of a stale binary dying at instance-lock acquisition; its exit 1 is a
+/// legitimate no-match code.
 pub(super) const STALE_BINARY_LOCK_MSG: &str = crate::self_update::INSTANCE_REFUSAL_PREFIX;
-/// Engine stderr marker on a run that could not serve its member. The parent
-/// refuses a Windows call on it even when a pipeline tail masked the sentinel
-/// status (`grep … | tail -1`), which would otherwise look like an empty match set.
-/// It is emitted on its own line and recognised by line equality, never as a
-/// substring, so a matched line echoing the token is no refusal and the cause
-/// extraction still reads the human reason around it. Three member-side spellings
-/// lose it: merging stderr into the stream, redirecting fd 2 to a file, and a
-/// preceding member flooding the parent's 256 KB stderr cap (`SHELL_PIPE_READ_CAP`)
-/// — an unserved search can then surface as an empty result (accepted residual).
-/// A fourth loss is outside the engine: cmd.exe failing to launch the named program
-/// carries the interpreter's "not recognized" status and no marker — also accepted.
+/// Engine stderr marker on a run that could not serve; the parent refuses a Windows call on it even
+/// behind a masked status. Emitted on its own line and matched by line equality, never as a
+/// substring, so a matched line echoing the token is no refusal.
 pub(super) const ENGINE_REFUSAL_MARKER: &str = "__mahbot_grep_engine_unserved__";
-/// Engine stderr marker carrying the byte count consumed from a stdin-fed stream
-/// (best-effort: -m/-l early stops report the consumed prefix, SIGPIPE-killed chains
-/// may flush nothing, stderr merges suppress it). The shell tool strips the line and
-/// logs the count — per-call stream bytes are recorded nowhere else.
+/// Engine stderr marker carrying the byte count consumed from a stdin-fed stream; the shell tool
+/// strips the line and logs it.
 const STREAM_SIZE_MARKER: &str = "__mahbot_stream_bytes__";
-/// Specs larger than this are not served on unix: the payload rides a single
-/// argv entry there (argv-size hygiene).
+/// Specs larger than this are not served on unix: the payload rides a single argv entry there.
 const MAX_SPEC_JSON: usize = 64 * 1024;
-/// The Windows limit: the payload rides a scratch file, not the command line, so
-/// only a pathological expansion hits it — the argv bound above would refuse
-/// ordinary `grep -rn <pat> *` searches, large but perfectly servable.
+/// The Windows limit: the payload rides a scratch file, so only a pathological expansion hits it.
 const MAX_SPEC_FILE: usize = 4 * 1024 * 1024;
 /// Searcher line-buffer cap; exceeding it is a grep-style error (exit 2).
 const HEAP_LIMIT: usize = 512 * 1024 * 1024;
@@ -178,24 +90,20 @@ struct EngineSpec {
     cwd: String,
     /// Original post-expansion argv for the exec-in-place fallback (unix only).
     fallback: Vec<String>,
-    /// The member feeds a pipeline tail: its stdout must not be capped, so downstream
-    /// members see the full stream. The other destinations are read on the engine side
-    /// from its own fd 1 (see [`StdoutDest`]), not carried here.
+    /// The member feeds a pipeline tail: its stdout must not be capped; other destinations use the
+    /// engine's fd 1.
     #[serde(default)] // lenient: a swapped-binary spec reaches the version check
     piped: bool,
-    /// The member is a non-first pipeline member fed by a producer's stdout via stdin (no
-    /// operands): read stdin instead of operands.
+    /// A non-first pipeline member fed by a producer's stdout via stdin (no operands): read stdin,
+    /// not operands.
     #[serde(default)]
     stdin: bool,
-    /// Emit the stream-size marker to stderr (only when stderr still reaches us).
     #[serde(default)]
     report_stream_bytes: bool,
 }
 
-/// Where the member's stdout actually goes — the one fact every writer decision
-/// follows, read from this process's fd 1 plus the spec's pipeline membership.
-/// Asking the destination rather than the redirect spellings covers every spelling
-/// by construction (a line-wide `exec > file` included) and needs no protocol field.
+/// Where the member's stdout actually goes: fd 1 plus the spec's pipeline membership, so every
+/// spelling is covered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StdoutDest {
     Capture,
@@ -204,7 +112,7 @@ enum StdoutDest {
 }
 
 impl StdoutDest {
-    /// This member's destination. fd 1 separates a pipe from any real sink ([`stdout_is_pipe`]);
+    /// This member's destination: fd 1 separates a pipe from a real sink ([`stdout_is_pipe`]);
     /// `piped` says which.
     fn of(spec: &EngineSpec, fd1_is_pipe: bool) -> Self {
         if !fd1_is_pipe {
@@ -224,17 +132,12 @@ impl StdoutDest {
     }
 }
 
-/// Whether fd 1 is a pipe (the shell tool's capture, a plan member's spawn, or the
-/// shell's own `|`). Every other stdout is a sink the user reads, so the engine must
-/// write all of it. A redirect whose target is itself a pipe reads as a pipe here —
-/// one fd cannot tell the capture pipe from a named one — so it keeps the cap a
-/// captured member has, and a `fstat`/`GetFileType` that cannot answer reads as a
-/// pipe too: capped is the conservative answer, never a licence to write unbounded.
+/// Whether fd 1 is a pipe: any other stdout is a sink the user reads; an unanswerable `fstat` reads
+/// as a pipe too.
 #[cfg(unix)]
 fn stdout_is_pipe() -> bool {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `fstat` writes only through the pointer it is given, and on
-    // success initialises the whole `stat`.
+    // SAFETY: `fstat` writes only through the pointer it is given and initialises the whole `stat`.
     if unsafe { libc::fstat(libc::STDOUT_FILENO, st.as_mut_ptr()) } != 0 {
         return true;
     }
@@ -249,8 +152,7 @@ fn stdout_is_pipe() -> bool {
     use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
     // SAFETY: both are queries on this process's own standard handle.
     let kind = unsafe { GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) };
-    // An unusable handle answers FILE_TYPE_UNKNOWN, which is no licence to write
-    // unbounded: the capped behaviour is the conservative reading.
+    // An unusable handle answers FILE_TYPE_UNKNOWN: capped stays the conservative reading.
     kind == FILE_TYPE_PIPE || kind == FILE_TYPE_UNKNOWN
 }
 
@@ -261,7 +163,6 @@ struct Operand {
     trailing_slash: bool,
 }
 
-/// One analyzed grep member's serve decision (for grep telemetry).
 #[derive(Debug)]
 pub(super) struct GrepOutcome {
     pub served: bool,
@@ -274,34 +175,21 @@ pub(super) struct GrepOutcome {
 
 #[derive(Debug)]
 pub(super) struct GrepServe {
-    /// The rewritten command; `None` when no grep was served, which leaves the command
-    /// it was handed to run — except where a Windows demotion carries a cause and the
-    /// caller refuses it ([`GrepServe::refusal`]).
+    /// The rewritten command; `None` when no grep was served, leaving the handed command to run.
     pub rewritten: Option<String>,
     pub outcomes: Vec<GrepOutcome>,
     pub spec_files: Vec<PathBuf>,
-    /// The rewrite decomposed into steps the runner spawns itself. `Some` only on
-    /// Windows and only when a rewrite was produced: a demotion (an unserved member,
-    /// an unavailable engine, a payload too large, a plan shape the runner refuses)
-    /// carries no plan, and on Windows the caller refuses it when it carries a cause.
-    /// See [`plan`] for the guarantee and for what is deliberately refused.
+    /// The rewrite decomposed into steps the runner spawns itself; `Some` only on Windows, and only
+    /// with a rewrite.
     pub plan: Option<Plan>,
-    /// The short cause of the search this platform could not serve. Always `None` on
-    /// unix, where an unserved member keeps falling back to the real `grep`; on Windows
-    /// the caller turns it into a tool error through [`unserved_failure`].
+    /// The short cause of the search this platform could not serve; on Windows the caller turns it
+    /// into a tool error.
     pub refusal: Option<String>,
 }
 
-/// The agent-facing failure for a command the engine or the runner refuses on
-/// Windows (the value of [`GrepServe::refusal`] and the engine's own reported
-/// failure). It becomes the tool error, so it must be unmistakable for a result:
-/// it names the cause and says nothing ran rather than that the search matched
-/// nothing. Every refusal this engine and its runner render comes through here.
-///
-/// The frame is shared with the runner's own refusal ([`plan::refusal_message`]):
-/// [`REFUSAL_FRAME`] is the same sentence either way, and only the consequence
-/// after it belongs to the entry point. `remedy` is the caller's because only the
-/// shell's serve decision knows which causes no respelling can avoid.
+/// The agent-facing failure for a command refused on Windows: the tool error, naming the cause. It
+/// must be unmistakable for a result — it says nothing ran rather than that the search matched
+/// nothing.
 pub(super) fn unserved_failure(reason: &str, remedy: Option<&str>) -> String {
     let message = format!(
         "{REFUSAL_FRAME}{reason}. The search did NOT run — this is not an empty \
@@ -313,8 +201,8 @@ pub(super) fn unserved_failure(reason: &str, remedy: Option<&str>) -> String {
     }
 }
 
-/// Aggregate telemetry fields derived purely from the per-member outcomes (shape +
-/// counts). The row-level `served`/`reason` depend on runtime facts and are the caller's.
+/// Aggregate telemetry fields derived from the per-member outcomes; the row-level `served`/`reason`
+/// are the caller's.
 pub(super) struct GrepTelemetryShape {
     pub recursive: bool,
     pub piped: bool,
@@ -326,9 +214,8 @@ pub(super) struct GrepTelemetryShape {
 }
 
 impl GrepServe {
-    /// A serve decision that runs the handed command unrewritten: `refusal` carries
-    /// the Windows failure when the platform refuses it instead. The text handed to the
-    /// engine is the shell's reading of the agent's line ([`crate::tools::shell::windows_line`]).
+    /// A serve decision that runs the handed command unrewritten; `refusal` carries the Windows
+    /// failure.
     fn not_rewritten(outcomes: Vec<GrepOutcome>, refusal: Option<String>) -> Self {
         Self {
             rewritten: None,
@@ -339,9 +226,8 @@ impl GrepServe {
         }
     }
 
-    /// Fold the per-member outcomes into the telemetry shape/count fields. `applied`
-    /// gates served_count: when the rewrite wasn't applied (engine unavailable, spec
-    /// too large, ReadOnly rejection, sentinel re-run) the engine served nothing.
+    /// Fold the per-member outcomes into the telemetry shape/count fields; `applied` gates
+    /// served_count.
     pub(super) fn telemetry_shape(&self, applied: bool) -> GrepTelemetryShape {
         let grep_count = self.outcomes.len();
         let served_count = if applied {
@@ -372,9 +258,8 @@ impl GrepServe {
     }
 }
 
-/// Try to rewrite `command` into an engine-served equivalent, using the running
-/// process's shell platform and engine probe. The engine preserves non-grep segments
-/// verbatim, so the caller runs it in both ReadOnly and Full modes.
+/// Try to rewrite `command` into an engine-served equivalent, using the shell platform and engine
+/// probe.
 pub(super) fn try_serve_command(command: &str, workspace_root: &Path) -> GrepServe {
     serve_command(
         command,
@@ -386,8 +271,8 @@ pub(super) fn try_serve_command(command: &str, workspace_root: &Path) -> GrepSer
     )
 }
 
-/// The Windows refusal for a serve decision that runs the command it was handed: the
-/// cause of the search it is known to carry, always `None` on unix.
+/// The Windows refusal for a serve decision that runs the command it was handed; always `None` on
+/// unix.
 fn refusal(platform: ShellPlatform, cause: Option<String>) -> Option<String> {
     if platform == ShellPlatform::Windows {
         cause
@@ -396,28 +281,14 @@ fn refusal(platform: ShellPlatform, cause: Option<String>) -> Option<String> {
     }
 }
 
-/// A serve decision demoted to the command it was handed: no rewrite, every member
-/// marked not-served with `reason` (the row's served field must match the ACTUAL
-/// execution), and the platform's refusal — the command is known to carry a search.
+/// A demotion: no rewrite, every member marked not-served (the row must match execution).
 fn demoted(platform: ShellPlatform, mut outcomes: Vec<GrepOutcome>, reason: &str) -> GrepServe {
     all_not_served(&mut outcomes, reason);
     let refusal = refusal(platform, Some(reason.to_string()));
     GrepServe::not_rewritten(outcomes, refusal)
 }
 
-/// The single routing decision for one command: a served rewrite, or the command
-/// it was handed, unchanged. The platform and the engine probe are explicit
-/// parameters so both platforms' routing — and every demotion path — is drivable
-/// from any host's unit-test lane.
-///
-/// The probe is a closure, not a result: answering it spawns the full binary, so it
-/// is asked only once a complete analysis has left something to serve. On unix an
-/// unserved member keeps falling back to the real `grep`, so only a produced rewrite
-/// ever changes what runs; on Windows a command carrying a grep-family invocation is
-/// either fully served or refused ([`GrepServe::refusal`]).
-///
-/// `home` is the shell's pinned `$HOME`; `None` means nothing that could resolve `~`
-/// is served — except on Windows, where nothing expands `~` and no decision reads it.
+/// The single routing decision for one command: a served rewrite, or the command as handed.
 fn serve_command(
     command: &str,
     workspace_root: &Path,
@@ -428,13 +299,12 @@ fn serve_command(
     let windows = platform == ShellPlatform::Windows;
     let home = match home {
         Some(home) => home,
-        // `resolve_operand`/`resolve_cd` never read `home` on Windows, so the empty
-        // placeholder is never consulted.
+        // `resolve_operand`/`resolve_cd` never read `home` on Windows, so the placeholder is never
+        // consulted.
         None if windows => Path::new(""),
         None => return GrepServe::not_rewritten(Vec::new(), None),
     };
-    // Single-file members are served on Windows: there is no host grep to be faster
-    // than, so the unix perf gate would only lose the serve.
+    // Single-file members are served on Windows: the unix perf gate would only lose the serve.
     let allow_single = windows;
     let Analyzed {
         specs,
@@ -451,20 +321,16 @@ fn serve_command(
                 mut outcomes,
                 unserved,
             } = fail;
-            // The refusal cause: the member cause when a member exists, else — Windows
-            // only — the tolerant command-position scan, which decides whether a
-            // structural abort (`;`, heredoc, an unreadable line, a trailing connector)
-            // even carried a search.
+            // The refusal cause: the member cause when one exists, else (Windows only) the tolerant
+            // command-position scan.
             let cause = unserved.or_else(|| {
                 (windows
                     && !matches!(reason, Fallback::NoGrep)
                     && unreadable_line_search(command, platform))
                 .then(|| reason.to_string())
             });
-            // Pre-analysis structural failures carry no grep member — no telemetry row.
-            // Otherwise the per-member outcomes are preserved so an all-skipped command
-            // still records its shape, a would-be serve discarded by a structural abort
-            // being demoted so the row's served field matches the ACTUAL execution.
+            // Pre-analysis failures carry no grep member, so no row; otherwise outcomes are kept
+            // even when all were skipped.
             if outcomes.is_empty() {
                 return GrepServe::not_rewritten(Vec::new(), refusal(platform, cause));
             }
@@ -475,17 +341,14 @@ fn serve_command(
             return GrepServe::not_rewritten(outcomes, refusal(platform, cause));
         }
     };
-    // A member the engine cannot serve is kept verbatim in the rewrite: on unix that
-    // member is a real grep and the sibling serves still win; on Windows it would run
-    // a program the platform does not have, so the whole command is refused.
+    // An unservable member is kept verbatim: on unix a real grep runs it; on Windows the command is
+    // refused.
     if let Some(cause) = unserved {
         return demoted(platform, outcomes, &cause);
     }
     if !engine_ready() {
         return demoted(platform, outcomes, "engine unavailable");
     }
-    // Serialized once per member: the same JSON is measured against the payload bound
-    // and rendered into the fragment below.
     let jsons: Vec<String> = specs.iter().map(spec_json).collect();
     let limit = match platform {
         ShellPlatform::Unix => MAX_SPEC_JSON,
@@ -494,10 +357,8 @@ fn serve_command(
     if jsons.iter().any(|json| json.len() > limit) {
         return demoted(platform, outcomes, "spec exceeds payload limit");
     }
-    // Only now — every analysis decision made, the whole command servable — is the
-    // rewrite rendered, so the Windows scratch files cannot be created and abandoned
-    // by a later demotion. Without this process's image there is no rewrite, so a
-    // runtime doubt demotes the command (unix runs the original, Windows refuses).
+    // Only now — the whole command servable — is the rewrite rendered, so no Windows scratch file
+    // is abandoned.
     let rendered = std::env::current_exe()
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|e| Fallback::Handoff(format!("no own executable path: {e}")))
@@ -513,8 +374,6 @@ fn serve_command(
             return demoted(platform, outcomes, &reason.to_string());
         }
     };
-    // Both served forms log at DEBUG: gate-relaxation volume telemetry is too noisy
-    // for INFO, and the dedicated table is the source of truth.
     if shapes.is_empty() {
         tracing::debug!(
             command = command,
@@ -533,7 +392,6 @@ fn serve_command(
         }
     }
     GrepServe {
-        // `analyze_command` hands back `Err` when it served no member.
         rewritten: Some(rewritten),
         outcomes,
         spec_files,
@@ -555,18 +413,12 @@ fn skipped_grep_outcome(reason: String, seg: &str, piped: bool) -> GrepOutcome {
     }
 }
 
-/// Canonical telemetry flag order, used by `lightweight_scan` to render a skipped
-/// member's flag string. `flags_surface` follows the same relative order by
-/// convention only, with one deliberate divergence: it folds before/after into `C`
-/// when both are set, while `lightweight_scan` emits separate `A`/`B` letters.
+/// Canonical telemetry flag order, used by `lightweight_scan` to render a skipped member's flags.
 const FLAG_ORDER: &[char] = &[
     'n', 'i', 'v', 'w', 'x', 'a', 'h', 'H', 's', 'r', 'o', 'z', 'c', 'l', 'm', 'C', 'A', 'B',
 ];
 
-/// Telemetry scan of a command/segment for a skipped grep: `-r`/`-R`, a rough
-/// operand count, and the short-flag letters in canonical order. Not a full parse.
-/// Letters keep their case so `-h`/`-H`, `-c`/`-C`, `-A`/`-B`/`-a` stay
-/// distinguishable, matching `flags_surface`; `-L` is dropped (absent from `FLAG_ORDER`).
+/// Telemetry scan of a skipped grep: `-r`/`-R`, operand count, short flags in canonical order.
 fn lightweight_scan(command: &str) -> (bool, usize, String) {
     let mut recursive = false;
     let mut operand_count = 0usize;
@@ -593,14 +445,11 @@ fn lightweight_scan(command: &str) -> (bool, usize, String) {
                 if c == 'r' || c == 'R' {
                     recursive = true;
                 }
-                // `-R` is parsed into `flags.r`, so record it as 'r' to match
-                // `flags_surface` (FLAG_ORDER has no uppercase 'R').
+                // `-R` is parsed into `flags.r`, so record it as 'r' (FLAG_ORDER has no 'R').
                 flags.insert(if c == 'R' { 'r' } else { c });
             }
             continue;
         }
-        // Non-flag token: the first one is the positional pattern, the rest
-        // are operands (best-effort — `-e` patterns over-count slightly).
         if saw_pattern {
             operand_count += 1;
         } else {
@@ -615,9 +464,8 @@ fn lightweight_scan(command: &str) -> (bool, usize, String) {
     (recursive, operand_count, flag_str)
 }
 
-/// Whether a served spec exercises the parallel recursive walk (so parity comparisons
-/// relax to sorted line-sets: cross-file worker ordering is non-deterministic, in-file
-/// ordering stays stable). Only the macOS-gated matrix uses this.
+/// Whether a served spec exercises the parallel recursive walk, so parity comparisons relax to
+/// sorted line-sets.
 #[cfg_attr(
     not(all(test, target_os = "macos")),
     expect(dead_code, reason = "used only by the macOS-gated parity matrix")
@@ -630,24 +478,19 @@ fn spec_uses_parallel_walk(spec: &EngineSpec) -> bool {
             .any(|op| std::fs::metadata(&op.resolved).is_ok_and(|m| m.is_dir()))
 }
 
-/// The shell tool's pinned `$HOME` — the child shell's synthetic baseline
-/// (`UserDirs`), never the ambient daemon env.
+/// The shell tool's pinned `$HOME` — the child shell's synthetic baseline, never the ambient daemon
+/// env.
 fn pinned_home() -> Option<PathBuf> {
     directories::UserDirs::new().map(|d| d.home_dir().to_path_buf())
 }
 
-/// Serialize one spec for the hand-off, so the payload bound and the rendered fragment
-/// are measured on the same string.
 fn spec_json(spec: &EngineSpec) -> String {
     serde_json::to_string(spec).expect("spec serializes")
 }
 
-/// Remove engine stream-size marker line(s) from stderr; returns the last reported
-/// byte count. Any line containing the token goes (a non-marker line that literally
-/// carries it is lost too — accepted), and `;`-joined commands emit several markers of
-/// which only the last is logged. The marker must never reach the agent's stderr.
+/// Remove engine stream-size marker lines from stderr, returning the last byte count; only the last
+/// is logged.
 pub(super) fn strip_stream_size_marker(stderr: &mut Vec<u8>) -> Option<u64> {
-    // Common path (file-operand serves never emit the marker): skip the copy.
     if !stderr
         .windows(STREAM_SIZE_MARKER.len())
         .any(|w| w == STREAM_SIZE_MARKER.as_bytes())
@@ -661,8 +504,6 @@ pub(super) fn strip_stream_size_marker(stderr: &mut Vec<u8>) -> Option<u64> {
         .windows(STREAM_SIZE_MARKER.len())
         .position(|w| w == STREAM_SIZE_MARKER.as_bytes())
     {
-        // Reuses locate_line (grep_searcher-mirroring): the strip must apply the same
-        // line-boundary semantics.
         let (line_start, line_end) = locate_line(rest, b'\n', pos);
         cleaned.extend_from_slice(&rest[..line_start]);
         if let Some(v) = std::str::from_utf8(&rest[pos + STREAM_SIZE_MARKER.len()..line_end])
@@ -682,13 +523,8 @@ pub(super) fn strip_stream_size_marker(stderr: &mut Vec<u8>) -> Option<u64> {
     last
 }
 
-/// Process-lifetime mark that the engine answered a probe: only THAT is cached, since
-/// a probe spawns the full binary. A failure must heal — on Windows the result is
-/// load-bearing, and a one-shot failure (a spawn refused under resource pressure, the
-/// binary caught mid-swap during a self-update) would otherwise turn every later
-/// search into a hard refusal. A persistently stale binary then pays one probe per call
-/// with something to serve, with the engine's version check and the parent's
-/// lock-message handling as that case's other safety nets.
+/// Process-lifetime mark that the engine answered a probe; only success is cached, or one failure
+/// would make every later search a refusal.
 static ENGINE_AVAILABLE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 fn engine_available() -> bool {
@@ -697,7 +533,6 @@ fn engine_available() -> bool {
     }
     let available = probe_engine();
     if available {
-        // Only success is cached — see the mark's doc.
         let _ = ENGINE_AVAILABLE.set(());
     }
     available
@@ -713,8 +548,8 @@ fn probe_engine() -> bool {
         .arg("--probe")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // `creation_flags` is a Windows-only API, so this has to be a `cfg`; the flag it
-    // carries is the window guarantee documented in `tools::shell::tree`.
+    // `creation_flags` is Windows-only, so this has to be a `cfg`; the flag carries
+    // `tools::shell::tree`'s window guarantee.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -723,29 +558,18 @@ fn probe_engine() -> bool {
     probe.status().is_ok_and(|s| s.success())
 }
 
-/// One served member rendered for both of its consumers: the shell fragment the
-/// rewrite carries, and the argv that spawns the same program when the runner runs it
-/// itself ([`super::plan`]'s `Run::Own`).
+/// One served member for both consumers: the shell fragment the rewrite carries, and the argv the
+/// runner spawns.
 struct ServedMember {
     /// The fragment as the shell must run it — cmd.exe's quoting, or `sh`'s on unix.
     text: String,
-    /// The argv after the image path, on the platform whose runner spawns the member
-    /// itself. `None` on unix, where the shell runs the fragment and no plan exists.
+    /// The argv after the image path, where the runner spawns the member itself; `None` on unix.
     argv: Option<Vec<String>>,
 }
 
-/// Render one served grep member into the shell fragment that runs the engine: the
-/// current executable, the engine verb and the spec, plus the member's own redirect
-/// tokens kept verbatim.
-///
-/// The spec reaches the engine by argv on unix and by scratch file on Windows
-/// ([`windows::write_spec_file`]): cmd.exe caps its command line at 8191 UTF-16 code
-/// units and re-parses it, so the JSON — the agent's pattern and operands — cannot
-/// ride on it. That scratch file is pushed onto `files` (the caller's removal list)
-/// and is the same file the returned argv names.
-///
-/// `exe` and `json` are arguments so the one machine-dependent part of a rewrite is
-/// drivable from a test, and so the caller's measured string is not re-serialized.
+/// Render one served member into the shell fragment that runs the engine: executable, verb, spec,
+/// plus the member's redirect tokens verbatim. On Windows the spec rides a scratch file pushed onto
+/// `files` — cmd.exe caps its command line at 8191 UTF-16 units.
 fn render_served(
     json: &str,
     redirects: &[String],
@@ -764,9 +588,8 @@ fn render_served(
             fragment.push_str(&shell_quote(json));
         }
         ShellPlatform::Windows => {
-            // Quote and allocate before writing: a refused argument must not leave a
-            // scratch file behind. The allocated name goes onto `files` before the write,
-            // or a failed/partial write (ENOSPC/EIO) leaks the file it created.
+            // Quote and allocate before writing: a refused argument must not leave a scratch file
+            // behind.
             let quoted_exe = windows::cmd_quote(exe).map_err(Fallback::Handoff)?;
             let path = windows::spec_file_path();
             let quoted_path =
@@ -780,7 +603,6 @@ fn render_served(
             fragment.push_str(windows::SPEC_FILE_FLAG);
             fragment.push(' ');
             fragment.push_str(&quoted_path);
-            // The runner's own spelling of the same call: argv, so cmd.exe's reading is not re-run.
             argv = Some(vec![
                 ENGINE_VERB.to_string(),
                 windows::SPEC_FILE_FLAG.to_string(),
@@ -798,12 +620,8 @@ fn render_served(
     })
 }
 
-/// Why a command was not served (telemetry + fail-closed decisions).
-///
-/// One enum for both platforms: the variants a platform cannot reach are never
-/// constructed there (SingleFile from the unix-only perf gate, NotEstablished from
-/// the runtime parity gate). [`resolve_cd`] returns it and [`plan`]'s `tracked_cd`
-/// reads that function, which maps any failure to the plan's own refusal.
+/// Why a command was not served; a platform never constructs variants it cannot reach, and [`plan`]
+/// maps failures to its own refusal.
 #[derive(Debug)]
 pub(super) enum Fallback {
     NoGrep,
@@ -817,38 +635,28 @@ pub(super) enum Fallback {
     CompileFailure(String),
     UnresolvableOperand(String),
     UnexpandableGlob,
-    /// An unquoted `>(…)`/`<(…)`: a word the shell builds, never a redirection, and
-    /// nothing about it resolves statically — the member stays on the real `grep`.
+    /// An unquoted `>(…)`/`<(…)`: a word the shell builds, never a redirection.
     ProcessSubstitution,
     SingleFile,
-    /// The locale in effect could not be proven to agree with the real search for this
-    /// member's shape, so the member is kept verbatim and the real `grep` runs it. The
-    /// word is the unmet capability's ([`parity::Need`]), for the telemetry reason.
+    /// The locale could not be proven to agree with the real search for this member's shape
+    /// ([`parity::Need`]).
     NotEstablished(&'static str),
     CdUntrackable,
     StdinOperands,
     StdinRecursive,
     SegmentEmpty,
-    /// A member after a segment that may have exported a new environment: the parity
-    /// verdict was measured for the environment the product hands commands, not for the
-    /// one the line built for itself.
+    /// A member after a segment that may have exported a new environment: the parity verdict was
+    /// measured for the product's environment.
     EnvironmentChanged,
-    /// A spelling the cmd.exe reading cannot follow: a `^`, a command group, an
-    /// unbalanced quote, an empty member — all spellings the interpreter itself reads —
-    /// or a word whose glued operator the token classifier keeps inside the word. The
-    /// rendered cause names the engine as the reader, never the interpreter's syntax.
+    /// A spelling the cmd.exe reading cannot follow (a `^`, a command group, an unbalanced quote,
+    /// an empty member).
     CmdSyntax(String),
-    /// A word of the member carries two or more `%`, so cmd.exe may expand a `%…%` pair
-    /// before any program sees its argv, and quoting cannot prevent that
-    /// ([`windows::has_percent_expansion`]) — hence the rendered cause states a count.
+    /// Two or more `%`: cmd.exe may expand a `%…%` pair before any program sees its argv
+    /// ([`windows::has_percent_expansion`]).
     Expansion(String),
-    /// The engine could not be handed what it needs: this binary's path, or the scratch
-    /// file the Windows transport carries the spec in.
+    /// The engine could not be handed what it needs: this binary's path, or the scratch file.
     Handoff(String),
-    /// A member the runner must spawn itself is in a shape the plan cannot run: an
-    /// image spelling it cannot run as one plain call, a redirect it cannot apply, or a
-    /// line the decomposition cannot represent ([`plan::build`]). The reason is
-    /// [`plan::Refusal`]'s own, so a second rendering cannot drift from it.
+    /// A member the runner must spawn itself is in a shape the plan cannot run ([`plan::build`]).
     PlanRefusal(String),
 }
 
@@ -890,9 +698,8 @@ impl std::fmt::Display for Fallback {
     }
 }
 
-/// A wholesale `analyze_command` failure: the original runs (unix) or the call is
-/// refused (Windows). `reason` names the cause, `outcomes` preserves the decisions
-/// collected before the abort, and `unserved` is the first unserved search member.
+/// A wholesale `analyze_command` failure: the original runs (unix) or the call is refused
+/// (Windows); `unserved` is the first unserved search.
 #[derive(Debug)]
 struct AnalyzeFailure {
     reason: Fallback,
@@ -910,8 +717,8 @@ impl From<Fallback> for AnalyzeFailure {
     }
 }
 
-/// Demote every analyzed grep member to not-served with `reason` (the telemetry fields
-/// must reflect the ACTUAL execution); per-member shape fields are preserved.
+/// Demote every analyzed grep member to not-served with `reason` (telemetry must reflect the ACTUAL
+/// execution); shape fields are preserved.
 fn all_not_served(outcomes: &mut [GrepOutcome], reason: &str) {
     for o in outcomes {
         o.served = false;
@@ -919,42 +726,37 @@ fn all_not_served(outcomes: &mut [GrepOutcome], reason: &str) {
     }
 }
 
-/// One member of the rewritten command: the original text verbatim, or a served grep
-/// member (index into the analyzed specs) with its redirect tokens preserved.
+/// One member of the rewritten command: the original text verbatim, or a served grep member (index
+/// into the specs) with its redirect tokens.
 enum OutSegment {
     Verbatim(String),
     Served { spec: usize, redirects: Vec<String> },
 }
 
-/// Analyze output: one spec per served grep, the shape of every served multi-member
-/// pipeline (volume telemetry), the rewritten members with their original connectors
-/// (rendered by [`join_rewritten`], so no scratch file precedes servability), and the
-/// per-grep serve decisions.
+/// Analyze output: one spec per served grep, the shape of every served pipeline, the rewritten
+/// members and the per-grep decisions.
 struct Analyzed {
     specs: Vec<EngineSpec>,
     shapes: Vec<(usize, String, bool)>,
     segments: Vec<(OutSegment, String)>,
     outcomes: Vec<GrepOutcome>,
-    /// The cwd the line starts in (the canonicalized workspace root), carried rather
-    /// than recomputed so the plan's first step and the analyzer's cwd cannot disagree.
+    /// The cwd the line starts in, carried rather than recomputed so the plan's first step and the
+    /// analyzer's cwd cannot disagree.
     root_cwd: PathBuf,
-    /// Windows only (`None` on unix, where an unserved member just falls back): the
-    /// cause of the FIRST member the engine cannot serve — see [`SEARCH_OWNING_VERBS`]
-    /// for the one shape left unserved-but-allowed. A non-`None` value refuses the whole
-    /// command: a verbatim `grep` would run a program this platform does not have.
+    /// Windows only (`None` on unix): the cause of the FIRST member the engine cannot serve; a
+    /// non-`None` value refuses the whole command.
     unserved: Option<String>,
 }
 
-/// Record the first member this platform cannot serve. Windows only, where the FIRST
-/// cause wins and names the member the rewrite should start from; a no-op on unix.
+/// Record the first member this platform cannot serve; a no-op on unix.
 fn note_unserved(platform: ShellPlatform, unserved: &mut Option<String>, reason: &str) {
     if platform == ShellPlatform::Windows && unserved.is_none() {
         *unserved = Some(reason.to_string());
     }
 }
 
-/// Analyze a full shell command: segment it, track cds, serve every grep member, keep
-/// everything else verbatim. Returns the members or the first fallback reason.
+/// Analyze a full shell command: segment it, track cds, serve every grep member, keep the rest
+/// verbatim.
 #[expect(clippy::too_many_lines)] // per-segment serve/skip decision loop
 fn analyze_command(
     command: &str,
@@ -963,23 +765,23 @@ fn analyze_command(
     platform: ShellPlatform,
     allow_single: bool,
 ) -> Result<Analyzed, AnalyzeFailure> {
-    // A `;` outside quotes is no separator to cmd.exe (several of its own commands read
-    // it as an argument delimiter), so fail closed rather than serve a disputed member.
+    // A `;` outside quotes is no separator to cmd.exe (several of its own commands read it as an
+    // argument delimiter): fail closed.
     if platform == ShellPlatform::Windows && windows::unquoted_semicolon(command) {
         return Err(Fallback::CmdSyntax("unquoted `;`".into()).into());
     }
     let stripped = strip_heredoc_bodies(command);
     if stripped != command {
-        // strip_heredoc_bodies drops the body and terminator; rewriting around them would
-        // leave a bare non-grep member reading inherited stdin — fail-closed.
+        // strip_heredoc_bodies drops the body and terminator; rewriting around them would leave a
+        // bare member reading inherited stdin.
         return Err(Fallback::Heredoc.into());
     }
     let segments = split_segments(&stripped, platform)?;
     if segments.is_empty() {
         return Err(Fallback::SegmentEmpty.into());
     }
-    // No grep member anywhere: not a candidate. Before the shape checks so non-grep
-    // pipelines don't pollute the pipeline-shape telemetry class.
+    // No grep member anywhere: not a candidate. Before the shape checks so non-grep pipelines don't
+    // pollute the telemetry class.
     if !segments.iter().any(|(seg, _)| {
         let verb = first_word(seg);
         is_grep_verb(verb, platform)
@@ -1011,32 +813,28 @@ fn analyze_command(
     let mut shapes: Vec<(usize, String, bool)> = Vec::new();
     // A shell-level `exec` stderr redirect seen so far (greps after it lose the marker).
     let mut exec_redirects_stderr = false;
-    // Members after a served grep are preserved verbatim — real tools on a byte-identical
-    // uncapped stream; only the first grep in a pipeline is served.
+    // Members after a served grep are preserved verbatim — real tools on an uncapped stream.
     let mut tail_preserved = vec![false; n];
-    // Per-grep serve decisions (telemetry) for every analyzed grep member; the first
-    // per-segment skip reason is kept so an all-skipped command falls back with a cause.
+    // Per-grep serve decisions; the first skip reason is kept so an all-skipped command falls back
+    // with a cause.
     let mut outcomes: Vec<GrepOutcome> = Vec::new();
     let mut first_skip_reason: Option<Fallback> = None;
     // Windows only: the cause of the first member the engine cannot serve.
     let mut unserved: Option<String> = None;
-    // Group depth across segments (unquoted `(`/`{` openers minus closers): greps inside
-    // an open compound group are never served, even when the splitter separated them from
-    // the opener (`( cd d && grep … )`).
+    // Group depth across segments: greps inside an open compound group are never served.
     let mut group_depth = 0isize;
-    // Set by a segment that may have exported a new environment for the rest of the line
-    // (see [`changes_the_environment`]); a grep after it runs under an environment the
+    // Set by a segment that may have exported a new environment; a grep after it runs under one the
     // parity gate does not cover.
     let mut env_may_have_changed = false;
 
     for (idx, (seg, conn)) in segments.iter().enumerate() {
         let in_group = group_depth > 0;
         let delta = group_delta(seg);
-        // Preserved tails bypass all analysis: second greps and grep introducers in tail
-        // positions are real tools on that stream.
+        // Preserved tails bypass all analysis: second greps and introducers there are real tools on
+        // that stream.
         if tail_preserved[idx] {
-            // A second grep is such a preserved member, consuming the engine's stream.
-            // Windows has no program to run there, so the command is refused.
+            // A second grep is such a preserved member; Windows has no program to run there, so it
+            // is refused.
             if grep_family(first_word(seg), platform).is_some() {
                 note_unserved(platform, &mut unserved, &Fallback::NestedGrep.to_string());
             }
@@ -1045,12 +843,9 @@ fn analyze_command(
             continue;
         }
         let verb = first_word(seg);
-        // Every verb list is read through the platform's own key, so a spelling classifies alike.
         let key = list_key(verb, platform);
-        // The environment the earlier segments left behind is what this member runs
-        // under; this segment's own change applies to what follows it — but only when the
-        // segment is not handed to a pipe, since a pipeline member runs in a subshell of
-        // its own (`export LC_ALL=C | grep …` leaves the sibling and what follows intact).
+        // This member runs under the environment earlier segments left; its own change applies to
+        // what follows, and only when not piped.
         let env_changed = env_may_have_changed;
         if !matches!(conn.as_str(), "|" | "|&") && changes_the_environment(seg, platform) {
             env_may_have_changed = true;
@@ -1079,13 +874,13 @@ fn analyze_command(
             continue;
         }
         if let Some(family) = grep_family(verb, platform) {
-            // The first grep in a pipeline is served wherever it sits; a non-first member
-            // is fed by the producer's stdout. Later greps are preserved verbatim.
+            // The first grep in a pipeline is served wherever it sits; later greps are preserved
+            // verbatim.
             let ctx = PipelineCtx {
                 piped: pstart[idx] != pend[idx],
                 stdin_fed: pstart[idx] != idx,
-                // A shell-level `exec 2>&1` before this merges the marker into the captured
-                // stdout, where the parent's strip cannot reach it.
+                // A shell-level `exec 2>&1` before this merges the marker into the captured stdout,
+                // where the parent's strip cannot reach it.
                 marker_ok: !exec_redirects_stderr,
                 env_changed,
             };
@@ -1143,9 +938,8 @@ fn analyze_command(
                     specs.push(spec);
                 }
                 Err(e) => {
-                    // Per-grep fallback: skip this segment, record the skip and continue — a
-                    // servable sibling is still served (unix; on Windows the skipped member
-                    // refuses the whole command — see `Analyzed::unserved`).
+                    // Per-grep fallback: skip this segment and continue — a servable sibling is
+                    // still served.
                     let reason = e.to_string();
                     if ctx.piped {
                         tail_preserved[idx + 1..=pend[idx]].fill(true);
@@ -1161,15 +955,13 @@ fn analyze_command(
             group_depth = (group_depth + delta).max(0);
             continue;
         }
-        // Non-grep member: verbatim, and a producer in a pipeline. Indirect/compound
-        // invocations (xargs grep, sh -c, sudo, for bodies) are skipped per-segment rather
-        // than falling the whole command back; `git grep`/`docker run … grep` are the
-        // introducer's own search, exempt from the Windows refusal ([`SEARCH_OWNING_VERBS`]).
+        // Non-grep member: verbatim, and a producer in a pipeline. Indirect invocations (xargs
+        // grep, sh -c, sudo) are skipped per-segment.
         let compound = is_compound_segment(seg, platform);
         let carries_grep = segment_contains_grep(seg, &key, platform);
         if compound || carries_grep {
             // A telemetry skip is recorded only when the segment carries a grep member: bare
-            // construct keywords must not inflate the grep/skipped counts.
+            // keywords must not inflate the counts.
             if carries_grep {
                 if first_skip_reason.is_none() {
                     first_skip_reason = Some(Fallback::NestedGrep);
@@ -1189,19 +981,15 @@ fn analyze_command(
         }
         if key == "exec" && (seg.contains("2>") || seg.contains("&>")) {
             // `exec 2>&1`/`exec 2>…`/`exec &>…` moves the shell's stderr for the rest of the
-            // command, so the stream-size marker is suppressed for following greps (it would
-            // leak into stdout or a file). `exec 1>&2`/`exec 3>&2` are intentionally not
-            // matched, digit-prefixed dups (`exec 12>&1`) match `2>` and suppress unnecessarily
-            // (telemetry loss only), and `FOO=1 exec 2>&1` / `\exec 2>&1` escape the check.
+            // command, suppressing the marker for later greps.
             exec_redirects_stderr = true;
         }
         rewritten.push((OutSegment::Verbatim(seg.clone()), conn.clone()));
         group_depth = (group_depth + delta).max(0);
     }
 
-    // Served iff at least one grep was served; otherwise the command falls back wholesale
-    // with the first skip reason naming the cause, and whether it then runs at all is
-    // [`GrepServe::refusal`]'s. The per-member outcomes are preserved for the caller.
+    // Served iff at least one grep was served; otherwise the command falls back with the first skip
+    // reason.
     if specs.is_empty() {
         return Err(AnalyzeFailure {
             reason: first_skip_reason.unwrap_or(Fallback::NoGrep),
@@ -1219,34 +1007,18 @@ fn analyze_command(
     })
 }
 
-/// One analysis rendered for both of its consumers: the command line the shell was
-/// going to run, and — where a call of this service's own image is the runner's rather
-/// than the shell's — the plan it executes instead ([`super::plan`]).
+/// One analysis rendered twice: the command line the shell was going to run, and — where the runner
+/// runs our image — the plan it executes.
 struct Joined {
-    /// The rewrite as one command; the joining is [`join_rewritten`]'s.
     text: String,
-    /// Scratch spec files the rewrite names, for the caller to remove.
     spec_files: Vec<PathBuf>,
-    /// The runner's own decomposition of the same members: `Some` only when a rewrite was
-    /// produced on the platform that needs one. A demotion produces no plan, and on
-    /// Windows one carrying a cause is refused rather than run ([`GrepServe::refusal`]).
+    /// The runner's own decomposition: `Some` only when a rewrite was produced on the platform that
+    /// needs one.
     plan: Option<Plan>,
 }
 
-/// Join the rewritten members with their own connectors into one command, verbatim on
-/// both platforms: a newline connector can only come from the unix core and is emitted
-/// verbatim because `sh -c` runs that rewrite. The rendered spec files are returned to
-/// the caller — on Windows they are created here, the first point at which the whole
-/// command is known to be servable — and a member whose hand-off fails takes the files
-/// already written by its predecessors with it, since the command is demoted.
-///
-/// The same traversal collects the [`Plan`]'s members, so the text and the plan are two
-/// renderings of ONE per-member decision and cannot drift apart; a plan that failed to
-/// build demotes the command through the same `Fallback` arm a rendering failure does.
-///
-/// `exe` is this binary's path (a parameter for [`render_served`]'s reason) and
-/// `root_cwd` is the analyzer's initial cwd — the cwd of every member up to the first
-/// served one.
+/// Join the rewritten members with their connectors into one command, verbatim on both platforms;
+/// spec files are rendered here, and a failed hand-off takes the predecessors' files with it.
 fn join_rewritten(
     segments: &[(OutSegment, String)],
     specs: &[EngineSpec],
@@ -1293,23 +1065,19 @@ fn join_rewritten(
             out.push(' ');
             out.push_str(conn);
         } else if conn == "&" {
-            // The last member's connector is normally a no-op and is dropped with its
-            // trailing position. A trailing `&` backgrounds the member instead: dropping it
-            // would run the search in the foreground, under its own exit status. Windows
-            // never produces one — its splitter fails closed on a trailing connector.
+            // The last member's connector is normally dropped, but a trailing `&` backgrounds it:
+            // dropping that would run the search in the foreground.
             out.push(' ');
             out.push_str(conn);
         }
     }
-    // The plan is the Windows decomposition: taking a call of this service's own image
-    // over is Windows-only, and it tracks each member's `cd` the way the analyzer did, so
-    // text and plan cannot disagree about a directory either.
+    // The plan is the Windows decomposition, tracking each member's `cd` as the analyzer did.
     let plan = match platform {
         ShellPlatform::Windows => {
             match plan::build(&members, Path::new(exe), root_cwd) {
                 Ok(plan) => Some(plan),
-                // A refused line runs nothing, so its already-written scratch files must go too.
                 Err(refusal) => {
+                    // A refused line runs nothing, so its written scratch files must go too.
                     discard_spec_files(&files);
                     return Err(Fallback::from(refusal));
                 }
@@ -1324,23 +1092,17 @@ fn join_rewritten(
     })
 }
 
-/// Remove scratch spec files, best-effort — the single home of that policy: the engine
-/// calls it when a hand-off abandons a rewrite, so a refused Windows search leaks none,
-/// and the shell's `SpecFiles` guard calls it on drop. A failing removal is the temp cleaner's.
+/// Remove scratch spec files, best-effort — the single home of that policy: the engine and the
+/// shell's `SpecFiles` guard both call it.
 pub(super) fn discard_spec_files(files: &[PathBuf]) {
     for path in files {
         let _ = fs::remove_file(path);
     }
 }
 
-/// Split a command into (segment, following-connector) pairs in `platform`'s own
-/// spelling: `sh`'s `&&`, `||`, `;`, `|`, `|&`, `&`, `\n` or last; cmd.exe's `&&`,
-/// `||`, `&`, `|` or last (a `\n` never arrives there — [`crate::tools::shell::windows_line`]
-/// has respelled breaks). Quote- and substitution-aware per platform, heredoc bodies
-/// already stripped. Empty segments before a connector (and a trailing `|`/`|&`/`||`/`&&`,
-/// and a bare `&` on Windows) are shell syntax errors the rewrite would silently drop
-/// into a VALID pipeline — fail-closed on the whole class. Blank lines and a trailing `&`
-/// stay legal on unix.
+/// Split a command into (segment, following-connector) pairs in `platform`'s spelling (`sh`: `&&`,
+/// `||`, `;`, `|`, `|&`, `&`, `\n`; cmd.exe: `&&`, `||`, `&`, `|`). An empty segment before a
+/// connector would be silently dropped into a VALID pipeline — fail-closed.
 fn split_segments(
     command: &str,
     platform: ShellPlatform,
@@ -1349,19 +1111,15 @@ fn split_segments(
         ShellPlatform::Unix => {
             super::segment_command(command, super::SegmentMode::Grep).ok_or(Fallback::SegmentEmpty)
         }
-        // A line the cmd.exe model does not cover — a caret, a command group, an
-        // unbalanced quote, a line break, an empty member before a connector — leaves the
-        // whole line unread; the empty member mirrors the unix segmenter's policy.
+        // A line the cmd.exe model does not cover (a caret, a group, an unbalanced quote, an empty
+        // member) leaves the whole line unread.
         ShellPlatform::Windows => windows::segment_command(command)
             .ok_or_else(|| Fallback::CmdSyntax("the whole line".into())),
     }
 }
 
-/// Net group-open delta of one segment's unquoted `(`/`{`/`)`/`}`, quote- and
-/// escape-aware so pattern parens (`'a(b'`, `\(`) don't count; `${…}`/`$(…)`/`$((…))`
-/// cancel, so a group spanning segments (`( cd d && grep … )`) counts correctly. An
-/// unbalanced unquoted `(`/`{` in a pattern or operand word leaves the depth positive
-/// and wrongly skips a later top-level sibling — fail-closed, so the output stays right.
+/// Net group-open delta of one segment's unquoted `(`/`{`/`)`/`}`, quote- and escape-aware so
+/// pattern parens don't count. An unbalanced `(`/`{` wrongly skips a later sibling — fail-closed.
 fn group_delta(segment: &str) -> isize {
     let mut delta = 0isize;
     let mut in_single = false;
@@ -1389,8 +1147,8 @@ fn first_word(segment: &str) -> &str {
     segment.split_whitespace().next().unwrap_or("")
 }
 
-/// The grep family `verb` names on `platform`: the literal `grep`/`egrep`/`fgrep` on
-/// unix, and on Windows whatever cmd.exe would dispatch to ([`windows::grep_verb`]).
+/// The grep family `verb` names on `platform`: `grep`/`egrep`/`fgrep` on unix, whatever cmd.exe
+/// would dispatch to on Windows.
 fn grep_family(verb: &str, platform: ShellPlatform) -> Option<&'static str> {
     match platform {
         ShellPlatform::Unix => match verb {
@@ -1407,12 +1165,8 @@ fn is_grep_verb(verb: &str, platform: ShellPlatform) -> bool {
     grep_family(verb, platform).is_some()
 }
 
-/// The word a verb list is matched against on `platform`: cmd.exe dispatches
-/// case-insensitively and through an `.exe` suffix, so `CMD /C`, `cmd /c` and `cmd.exe /c`
-/// must classify alike — a raw first word would let another spelling slip past every
-/// list (neither served nor refused, reaching the agent as "not recognized"). unix
-/// verbs are the words themselves; only the grep family is folded ([`grep_family`]).
-/// A word the platform would re-read folds to the empty key, which matches no entry.
+/// The word a verb list is matched against on `platform`: cmd.exe dispatches case-insensitively and
+/// through an `.exe` suffix, so `CMD /C` and `cmd.exe /c` classify alike. Unix folds only grep.
 fn list_key(verb: &str, platform: ShellPlatform) -> String {
     match platform {
         ShellPlatform::Unix => verb.to_string(),
@@ -1420,13 +1174,8 @@ fn list_key(verb: &str, platform: ShellPlatform) -> String {
     }
 }
 
-/// True when the segment's first word names a cwd-changing builtin: `cd` alone on unix,
-/// cmd.exe's whole family on Windows (`cd`/`chdir`, `pushd`, `popd`), read through
-/// [`list_key`] like every other list — the grouping the read-only guard's
-/// `INTERNAL_VERBS` uses. Tracking only `cd` would leave the cwd stale, which is a wrong
-/// directory rather than a missing one: unix refuses at runtime through the engine's cwd
-/// gate, Windows refuses the line in [`plan`]. [`plan`]'s `tracked_cd` asks this too, and
-/// [`is_cd_spelling`] is the other half for the spellings this key does not know.
+/// True when the segment's first word names a cwd-changing builtin: `cd` on unix, cmd.exe's whole
+/// family (`cd`/`chdir`, `pushd`, `popd`) on Windows. Tracking only `cd` leaves the cwd stale.
 pub(super) fn is_cd_segment(verb: &str, platform: ShellPlatform) -> bool {
     match platform {
         ShellPlatform::Unix => verb == "cd",
@@ -1437,12 +1186,9 @@ pub(super) fn is_cd_segment(verb: &str, platform: ShellPlatform) -> bool {
     }
 }
 
-/// The other half of that reading: a spelling of cmd.exe's cwd family [`is_cd_segment`]
-/// does not follow, for a caller that must refuse rather than track. cmd ends an
-/// internal command's name at the first character that cannot be part of it, so `cd..`,
-/// `cd\Users`, `cd/d`, `@cd` and `cd.txt` are the builtin with target or switch fused,
-/// while `cdrecord` and `C:\ws\cd.exe` are not. The whole family, because the tracking
-/// follows all of it. Windows-only, like every cmd.exe reading.
+/// A cmd.exe cwd spelling [`is_cd_segment`] does not follow, for a caller that must refuse rather
+/// than track. cmd ends an internal command's name at the first character that cannot belong to it,
+/// so `cd..` and `cd.txt` are the builtin fused with a target or switch.
 #[must_use]
 pub(super) fn is_cd_spelling(word: &str, platform: ShellPlatform) -> bool {
     if platform != ShellPlatform::Windows {
@@ -1456,17 +1202,9 @@ pub(super) fn is_cd_spelling(word: &str, platform: ShellPlatform) -> bool {
     )
 }
 
-/// Command-introducer verbs whose argument list may contain a nested grep, matched
-/// through [`list_key`] so `CMD /C` is the same introducer: a grep-family word there is
-/// kept verbatim (never served, its semantics uncertain) and the segment recorded as a
-/// telemetry skip — a servable sibling still serves on unix, while on Windows the word
-/// refuses the whole command. `cmd`, `powershell` and `pwsh` are listed beside the unix
-/// shells for the same reason; on unix they only add a `grep_telemetry` row.
-///
-/// The match is the word, not the meaning: a segment that merely *carries* a grep-family
-/// word is refused on Windows even when it is no search (`cmd /c del grep`). That
-/// fail-closed over-refusal is deliberate and the loud failure names it;
-/// [`SEARCH_OWNING_VERBS`] is the one exemption and must be revisited with this list.
+/// Command-introducer verbs whose argument list may contain a nested grep, matched through
+/// [`list_key`]: a grep-family word there stays verbatim, the segment is a telemetry skip. The
+/// match is the word, not the meaning — such a segment is refused on Windows.
 const GREP_INTRODUCERS: &[&str] = &[
     "if",
     "while",
@@ -1508,43 +1246,20 @@ const GREP_INTRODUCERS: &[&str] = &[
     "podman",
 ];
 
-/// Compound-construct keywords: a segment starting with one (or with a `(`/`{` opener)
-/// nests a construct, so no grep inside THAT segment is served; siblings still are.
+/// Compound-construct keywords: a segment starting with one (or a `(`/`{` opener) nests a
+/// construct, so no grep inside THAT segment is served.
 const COMPOUND_KEYWORDS: &[&str] = &[
     "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
     "select",
 ];
 
-/// The shell's variable builtins: a segment holding one in command position may have
-/// exported a new value, so everything after it runs under an environment the parity
-/// gate does not cover (see [`changes_the_environment`]).
+/// The shell's variable builtins: one in command position may have exported a new value, so
+/// everything after runs uncovered.
 const ENV_MUTATING_BUILTINS: &[&str] = &["export", "unset", "eval", "source", "."];
 
-/// True when `seg` may have changed the environment the rest of the line runs under: an
-/// assignment or one of [`ENV_MUTATING_BUILTINS`] in command position — or in the first
-/// position of a compound body, which the splitter hands over with its keyword.
-///
-/// An assignment in command position counts whether or not it stands alone: alone
-/// (`PATH=…; grep …`) it reaches the later member, because an exported name keeps its
-/// export status when reassigned, and prefixed to a special builtin (`LC_ALL=C export
-/// FOO=1; grep …`) that builtin leaves it in force. A plain prefixed form (`FOO=1 echo
-/// hi; grep …`) scopes it to that command, so refusing it too is a deliberate
-/// over-refusal (telling the two apart means tracking special builtins), as is a
-/// subshell group whose change dies with the group.
-///
-/// Command position is what is read: a quoted spelling is read through
-/// [`scan::strip_quoted_word`](super::super::scan), a leading run of backslashes is
-/// dropped (`\export LC_ALL=C` runs the builtin), and an argument that merely looks
-/// like an assignment (`grep -rn KEY=value .`) is not one. A member after such a
-/// segment runs under the environment the line built for itself, where the real search
-/// would have answered differently, so it is not served. Unix only: on Windows there is
-/// no real search to diverge from.
-///
-/// Left as a recorded residual: a mutating word behind a wrapper keyword (`time export
-/// …`, `! export …`), inside a construct body (`case …`), behind a wrapper word
-/// (`command export …`) or a redirection (`>log export …`), with an escape inside it
-/// (`ex\port`), and `set -a`/`set -o allexport` — each would mean reading redirects,
-/// wrapper words, construct bodies and shell option state.
+/// True when `seg` may have changed the environment the rest of the line runs under: an assignment
+/// or one of [`ENV_MUTATING_BUILTINS`] in command position, or first in a compound body. Unix only.
+/// Residual: a mutating word behind a wrapper, in a construct body, escaped, and `set -a`.
 fn changes_the_environment(seg: &str, platform: ShellPlatform) -> bool {
     if platform == ShellPlatform::Windows {
         return false;
@@ -1563,8 +1278,8 @@ fn changes_the_environment(seg: &str, platform: ShellPlatform) -> bool {
     command_position || body_position
 }
 
-/// True when a segment opens a compound construct (keyword prefix or a `(`/`{` opener):
-/// such a command must not serve any grep. Keywords are read through [`list_key`].
+/// True when a segment opens a compound construct (keyword prefix or a `(`/`{` opener): such a
+/// command must not serve any grep.
 fn is_compound_segment(segment: &str, platform: ShellPlatform) -> bool {
     let trimmed = segment.trim_start();
     match trimmed.chars().next() {
@@ -1576,14 +1291,8 @@ fn is_compound_segment(segment: &str, platform: ShellPlatform) -> bool {
     }
 }
 
-/// True when a non-grep segment could contain a grep invocation we would not serve —
-/// conservative: any grep-family word in an introducer segment, or an env-assignment
-/// verb. `verb` is the segment's [`list_key`], so the lists are read as the platform dispatches.
-///
-/// The words are the platform's own: cmd.exe's tokenizer keeps a quoted argument as one
-/// word, whose delivered text is then read as the command line a wrapped interpreter
-/// receives — `cmd /c "grep -rn x ."` would otherwise be neither served nor refused.
-/// unix keeps its own reading (a missed telemetry row, never a serve decision).
+/// True when a non-grep segment could contain a grep invocation we would not serve: any grep-family
+/// word in an introducer segment, or an env-assignment verb.
 fn segment_contains_grep(segment: &str, verb: &str, platform: ShellPlatform) -> bool {
     let suspicious = GREP_INTRODUCERS.contains(&verb) || verb.contains('=');
     if !suspicious {
@@ -1599,9 +1308,8 @@ fn segment_contains_grep(segment: &str, verb: &str, platform: ShellPlatform) -> 
     }
 }
 
-/// [`segment_contains_grep`]'s word test for cmd.exe's tokenizer output: any delivered
-/// word — or the command line inside a quoted word — names the grep family. Recursion
-/// strips at least one quote pair per round, so it terminates.
+/// The word test for cmd.exe's tokenizer output: any delivered word — or the command line inside a
+/// quoted word — names the grep family.
 fn words_nest_grep(words: &[GrepWord]) -> bool {
     words.iter().any(|w| {
         is_grep_verb(&w.value, ShellPlatform::Windows)
@@ -1610,32 +1318,13 @@ fn words_nest_grep(words: &[GrepWord]) -> bool {
     })
 }
 
-/// Programs that own the search they run: a `grep` word in their argument list is data,
-/// not a member. `ssh` is here from the other side — its argument list runs on another
-/// machine. A command whose ONLY grep word sits in one is left unserved but allowed on
-/// Windows, where the platform refusal applies to members the engine could serve.
-/// Matched through [`list_key`]. `find` is deliberately NOT here: `find … -exec grep …`
-/// would run a `grep` Windows lacks — the `\;` spelling reaches the platform only
-/// because its unquoted `;` aborts the analysis, which is refused only when a
-/// command-position search is visible (this spelling shows none). Accepted residual:
-/// what those programs report is never this engine's empty match set.
+/// Programs that own the search they run: a `grep` word in their argv is data. `find` is not here —
+/// `-exec grep` would run a `grep` Windows lacks.
 const SEARCH_OWNING_VERBS: &[&str] = &["git", "docker", "kubectl", "podman", "ssh"];
 
-/// True when `command` carries a grep-family invocation in command position, by a
-/// deliberately tolerant scan: split on `&` and `|` plus, over-wide on purpose, a line
-/// break and `;`, with no quote handling, then strip the leading whitespace and any
-/// group opener (`(`/`{`) off each fragment and test its first word through the
-/// analyzer's predicate. The opener is stripped rather than split on, so `(grep …)` is
-/// still read as the grep it is while `echo (grep is a tool)` stays an echo.
-///
-/// It exists only to decide whether a line the cmd.exe model could not read AT ALL (a
-/// caret, a group, an unbalanced quote, a `;`, a trailing connector) should be refused
-/// on Windows: such a line aborts before any member exists. It errs toward refusing,
-/// while leaving `git commit -m "grep fix"`, `echo grep` and `git grep x` alone.
-///
-/// Being quote-blind it can lift a grep word out of a quoted string and blame a line
-/// that carries no search (`echo "a; grep x" && cd /x`). Fail closed, and accepted: a
-/// quote-aware scan would have to trust the quotes of a line it could not read.
+/// True when `command` carries a grep-family invocation in command position, by a deliberately
+/// tolerant scan (over-wide splits, no quote handling). It only decides whether a line the cmd.exe
+/// model could not read AT ALL is refused on Windows.
 fn unreadable_line_search(command: &str, platform: ShellPlatform) -> bool {
     command.split(['&', '|', ';', '\n']).any(|fragment| {
         let fragment = fragment.trim_start_matches(['(', '{', ' ', '\t']);
@@ -1643,20 +1332,9 @@ fn unreadable_line_search(command: &str, platform: ShellPlatform) -> bool {
     })
 }
 
-/// Resolve a literal cwd-family segment (see [`is_cd_segment`]) against the tracked cwd,
-/// returning the new canonical cwd; only statically-resolvable targets track.
-///
-/// The grammar is the platform's: `sh`'s option scan and `$HOME` target on unix;
-/// cmd.exe's `/d`-only, nothing-changes-on-bare-`cd` reading (`~` is an ordinary name)
-/// on Windows, where `popd` (its target lives on the pushed stack) and a bare `pushd`
-/// (pushes, then that drive's root) are fail-closed with [`Fallback::CdUntrackable`],
-/// while `pushd <target>` tracks like `cd <target>`. Two cmd spellings stay outside: a
-/// glued switch (`cd/d C:\ws`, refused earlier by [`is_cd_spelling`]) and a
-/// drive-relative target (`cd C:foo`). A wrong tracked cwd is a wrong answer, not a
-/// missing one, so the command is refused instead of served.
-///
-/// [`plan`]'s `tracked_cd` reads a `cd` through this too, so a member after a `cd` runs
-/// in the directory this tracking named.
+/// Resolve a literal cwd-family segment (see [`is_cd_segment`]) against the tracked cwd: `sh`'s
+/// option scan and `$HOME` target on unix; cmd.exe's `/d`-only reading on Windows, where `popd` and
+/// bare `pushd` fail closed ([`Fallback::CdUntrackable`]) and `pushd <target>` tracks as `cd`.
 pub(super) fn resolve_cd(
     segment: &str,
     cwd: &Path,
@@ -1664,15 +1342,12 @@ pub(super) fn resolve_cd(
     platform: ShellPlatform,
 ) -> Result<PathBuf, Fallback> {
     if platform == ShellPlatform::Windows {
-        // cmd.exe's own word reading, not a whitespace split: a quoted target keeps its
-        // inner spaces, and [`windows::cd_scan`] judges the spelling.
         let words = windows::tokenize(segment).ok_or(Fallback::CdUntrackable)?;
         let Some((verb, rest)) = words.split_first() else {
             return Err(Fallback::CdUntrackable);
         };
         let verb = list_key(&verb.raw, platform);
         let rest: Vec<&str> = rest.iter().map(|w| w.raw.as_str()).collect();
-        // The stack is what `popd` reads and this model does not keep.
         if verb == "popd" {
             return Err(Fallback::CdUntrackable);
         }
@@ -1686,18 +1361,16 @@ pub(super) fn resolve_cd(
                 }
                 return Ok(cwd.to_path_buf());
             }
-            // A switch-shaped word (`/x`) or a spelling cmd reads differently — fail-closed.
             CdScan::BadOption => return Err(Fallback::CdUntrackable),
         };
         if rest.get(next).is_some() {
-            // Extra operands are shell-dependent — fail-closed.
             return Err(Fallback::CdUntrackable);
         }
         if windows::has_percent_expansion(target) {
             return Err(Fallback::CdUntrackable);
         }
-        // A drive-relative target (`cd C:foo`) is the cwd of ANOTHER drive, which this
-        // model does not keep: joining it onto this cwd would track a wrong directory.
+        // A drive-relative target (`cd C:foo`) is another drive's cwd, which this model does not
+        // keep.
         if windows::is_drive_relative(target) {
             return Err(Fallback::CdUntrackable);
         }
@@ -1709,9 +1382,7 @@ pub(super) fn resolve_cd(
     let words: Vec<&str> = segment.split_whitespace().collect();
     let (target, next) = match super::scan::cd_target_after_options(&words, 1) {
         CdScan::Target(target, next) => (target, next),
-        // Bare `cd` → $HOME.
         CdScan::Bare => return Ok(canonical_or_lexical(home, platform)),
-        // Invalid options (`cd -e`) error at runtime — fail-closed.
         CdScan::BadOption => return Err(Fallback::CdUntrackable),
     };
     if words.get(next).is_some() {
@@ -1733,8 +1404,8 @@ pub(super) fn resolve_cd(
     Ok(canonical_or_lexical(&resolved, platform))
 }
 
-/// Resolve a shell path word: absolute paths pass through verbatim, anything else joins
-/// onto the tracked cwd. Each platform reads its own absolute spelling.
+/// Resolve a shell path word: absolute paths pass through verbatim, anything else joins onto the
+/// tracked cwd.
 fn absolute_or_cwd(cwd: &Path, word: &str, platform: ShellPlatform) -> PathBuf {
     let absolute = match platform {
         ShellPlatform::Unix => word.starts_with('/'),
@@ -1747,12 +1418,8 @@ fn absolute_or_cwd(cwd: &Path, word: &str, platform: ShellPlatform) -> PathBuf {
     }
 }
 
-/// Canonicalize an existing path, falling back to a lexically absolute form
-/// (`std::path::absolute`, exact because every input is already absolute) and then to
-/// the path as given. On Windows the verbatim (`\\?\`) prefix `fs::canonicalize` adds is
-/// stripped, so tracked, operand and displayed paths carry cmd.exe's own spelling —
-/// which is why the cwd gate needs [`windows::same_spelling`] rather than byte equality.
-/// [`plan::build`]'s `root_cwd` starts here too, so both readings name one directory.
+/// Canonicalize an existing path, falling back to a lexically absolute form; Windows drops the
+/// verbatim (`\\?\`) prefix, hence [`windows::same_spelling`].
 pub(super) fn canonical_or_lexical(p: &Path, platform: ShellPlatform) -> PathBuf {
     let canonical = fs::canonicalize(p)
         .or_else(|_| std::path::absolute(p))
@@ -1763,8 +1430,8 @@ pub(super) fn canonical_or_lexical(p: &Path, platform: ShellPlatform) -> PathBuf
     }
 }
 
-/// True when a raw shell word contains an expansion (`$`, backtick, `$(`) that cannot
-/// be resolved statically (unquoted or double-quoted; single quotes suppress).
+/// True when a raw shell word contains an expansion (`$`, backtick, `$(`) that cannot be resolved
+/// statically.
 fn has_expansion(word: &str) -> bool {
     let mut in_single = false;
     let mut escaped = false;
@@ -1796,8 +1463,8 @@ enum MatchMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-// Lenient parse so a swapped binary's spec reaches the version check and execs the
-// real grep in place (the sentinel is for a run that already wrote output).
+// Lenient parse so a swapped binary's spec reaches the version check and execs the real grep in
+// place.
 #[serde(default)]
 #[expect(non_snake_case, clippy::struct_excessive_bools)] // flag-letter names, grep CLI surface
 struct GrepFlags {
@@ -1821,21 +1488,19 @@ struct GrepFlags {
 }
 
 impl GrepFlags {
-    /// -c/-l select lines by count/name instead of printing them; -o becomes inert and
-    /// context flags are accepted but ignored, so the flag-interaction gates don't apply.
+    /// -c/-l select by count/name instead of printing; -o becomes inert and context flags are
+    /// ignored.
     fn count_mode(&self) -> bool {
         self.c || self.l
     }
 
-    /// Whether the search prints context lines: the only mode where the host command
-    /// separates the blocks of different files with a `--` line.
     fn context_active(&self) -> bool {
         !self.count_mode() && (self.before > 0 || self.after > 0)
     }
 }
 
-/// Normalized single-string flag surface for a served grep (telemetry), in `GrepFlags`
-/// field order except that before/after set together fold into `C` (`-B2 -A3` → "C").
+/// Normalized single-string flag surface (telemetry), in `GrepFlags` field order except that
+/// before/after set together fold into `C`.
 fn flags_surface(flags: &GrepFlags) -> String {
     let mut s = String::new();
     if flags.n {
@@ -1896,9 +1561,8 @@ fn flags_surface(flags: &GrepFlags) -> String {
     s
 }
 
-/// A word from the grep segment: its unquoted value plus redirect metadata. Read by the
-/// runner's own decomposition too ([`super::plan`]), so the word and its fields are
-/// visible to siblings — the plan's cwd/argv/redirect reading is the same one.
+/// A word from the grep segment: its unquoted value plus redirect metadata, read by the runner's
+/// decomposition too ([`super::plan`]).
 #[derive(Clone)]
 pub(super) struct GrepWord {
     pub(super) value: String,
@@ -1907,12 +1571,9 @@ pub(super) struct GrepWord {
     pub(super) needs_target: bool,
 }
 
-/// True when `token` already opens a redirect `sh` reads as one operator plus target (an
-/// optional fd digit prefix included). A later operator byte inside such a token stays in
-/// it: the rewrite re-emits the raw spelling verbatim, so the shell re-reads what it
-/// read. The canonical full-token reading is [`super::scan::classify_shell_token`]; this
-/// is the partial-token test the mid-word arms need, and the tokenizer's redirect pins
-/// catch the drift.
+/// True when `token` already opens a redirect `sh` reads as one operator plus target (an optional
+/// fd digit prefix included). A later operator byte inside such a token stays in it, since the
+/// rewrite re-emits the raw spelling verbatim.
 fn opens_redirect(token: &str) -> bool {
     let rest = token.trim_start_matches(|c: char| c.is_ascii_digit());
     if rest.len() == token.len() {
@@ -1924,19 +1585,15 @@ fn opens_redirect(token: &str) -> bool {
     }
 }
 
-/// Tokenize a grep segment (after the verb): quote-aware split, unquote, redirect
-/// classification delegated to the read-only guard's classifier (single source of truth),
-/// in the platform shell's own reading.
+/// Tokenize a grep segment (after the verb): quote-aware split, unquote, redirect classification
+/// delegated to the read-only guard's classifier.
 fn grep_tokenize(segment: &str, platform: ShellPlatform) -> Result<Vec<GrepWord>, Fallback> {
     if platform == ShellPlatform::Windows {
         let words = windows::tokenize(segment)
             .ok_or_else(|| Fallback::CmdSyntax("unbalanced quotes".into()))?;
-        // cmd.exe splits a word at an unquoted redirect operator glued to it while the shared
-        // classifier reads only an operator that OPENS the token, so `x>out.txt` would be
-        // served as one pattern with the redirect dropped — refused instead. An operator
-        // glued to the *verb* (`grep>x f.txt`) never reaches this test: `grep>x` is no verb,
-        // so the line carries no member. Windows only: the unix lane splits the glued
-        // spelling out of the word itself.
+        // cmd.exe splits a word at an unquoted redirect operator glued to it, while the shared
+        // classifier reads only an operator that OPENS the token: `x>out.txt` would be served as
+        // one pattern with the redirect dropped.
         if let Some(word) = words
             .iter()
             .find(|w| !w.redirect && windows::has_glued_redirect(&w.raw))
@@ -1990,23 +1647,19 @@ fn grep_tokenize(segment: &str, platform: ShellPlatform) -> Result<Vec<GrepWord>
                 flush(&mut current, &mut out)?;
                 continue;
             }
-            // An unquoted, unescaped `<`/`>` ends the word before it and starts a redirection,
-            // exactly as `sh` reads it; the raw spelling then rides the rewrite verbatim.
             if c == '<' || c == '>' {
-                // `>(…)`/`<(…)` is process substitution: a word the shell builds, never a
-                // redirect this engine could resolve — the member stays on the real `grep`.
+                // `>(…)`/`<(…)` is process substitution: a word the shell builds, never a redirect
+                // — the member stays on the real `grep`.
                 if chars.peek() == Some(&'(') {
                     return Err(Fallback::ProcessSubstitution);
                 }
-                // POSIX IO_NUMBER: the digits before the operator belong to it only when the whole
-                // word so far is digits (`2>log` redirects fd 2; `x2>log` is `x2` plus a redirect).
+                // POSIX IO_NUMBER: the digits belong to the operator only when the whole word so
+                // far is digits (`2>log` vs `x2>log`).
                 let all_digits = current.bytes().all(|b| b.is_ascii_digit());
                 if !all_digits && !opens_redirect(&current) {
                     flush(&mut current, &mut out)?;
                 }
                 current.push(c);
-                // A glued `&` (`>&`, `<&`) needs no arm: `&` is never a word boundary here, so
-                // it rides the ordinary path into the same token.
                 continue;
             }
             // `&>` (and `&>>`) is one bash operator; the word before it stays part of the search.
@@ -2025,9 +1678,8 @@ fn grep_tokenize(segment: &str, platform: ShellPlatform) -> Result<Vec<GrepWord>
     Ok(out)
 }
 
-/// Unquote a raw shell word into its literal value; any expansion (unquoted or
-/// double-quoted `$`/backtick, ANSI-C `$'…'`) is a fallback. On Windows this is cmd.exe's
-/// unquoting, which expands nothing — the `%…%` reading is the word scan's.
+/// Unquote a raw shell word into its literal value; any expansion (unquoted or double-quoted
+/// `$`/backtick, `$'…'`) is a fallback.
 fn unquote_word(raw: &str, platform: ShellPlatform) -> Result<String, Fallback> {
     if platform == ShellPlatform::Windows {
         return Ok(windows::unquote_word(raw));
@@ -2068,24 +1720,21 @@ fn unquote_word(raw: &str, platform: ShellPlatform) -> Result<String, Fallback> 
     Ok(out)
 }
 
-/// Member-side redirects that move stderr off the captured fd 2 (into the pipeline or a
-/// file): the stream-size marker would corrupt the output or pollute the file, so stdin
-/// serves with them skip it. `1>&2`/`>&2` and scratch-fd dups (`3>&1`) keep stderr
-/// captured and are not matched; digit-fd dups like `12>&1` contain `2>` and suppress too
-/// — fail-closed, telemetry loss only.
+/// Member-side redirects that move stderr off the captured fd 2: the stream-size marker would
+/// corrupt the output or pollute the file, so a stdin serve skips it. `1>&2`/`3>&1` keep it
+/// captured.
 fn redirect_merges_stderr(r: &str) -> bool {
     r.contains("2>") || r.contains("&>")
 }
 
-/// A parsed, validated grep invocation ready for operand resolution.
 struct ParsedGrep {
     mode: MatchMode,
     flags: GrepFlags,
     /// Ordered --include/--exclude filters (bool = include); last match wins.
     filters: Vec<(bool, String)>,
     exclude_dir: Vec<String>,
-    /// The raw patterns as typed (before [`translate_pattern`]): the parity gate reads
-    /// these, not the engine dialect's metacharacters.
+    /// The raw patterns as typed: the parity gate reads these, not the engine dialect's
+    /// metacharacters.
     patterns: Vec<String>,
     engine_patterns: Vec<String>,
     operand_tokens: Vec<String>,
@@ -2094,9 +1743,8 @@ struct ParsedGrep {
 }
 
 #[expect(clippy::too_many_lines)] // BSD-getopt flag table is inherently long
-/// Parse a grep segment's words with BSD-getopt semantics: GNU-style permutation,
-/// value-taking options consuming the rest of their token, last-wins -G/-E/-F, the macOS
-/// option cluster, and the verified flag surface only — anything else falls back.
+/// Parse a grep segment's words with BSD-getopt semantics: GNU permutation, value-taking options
+/// eating their token, last-wins -G/-E/-F.
 fn parse_grep_words(
     words: &[GrepWord],
     verb: &str,
@@ -2118,13 +1766,8 @@ fn parse_grep_words(
         }
         i += 1;
     }
-    // cmd.exe expands `%…%` before the program sees argv (a pattern, an `-e` value and a
-    // filter spelling alike), so a word carrying a pair cannot be served with its literal
-    // text ([`windows::has_percent_expansion`]). A lone `%` and every `!` are ordinary
-    // here: `cmd /C` runs under pinned settings, `/V:OFF` among them. Redirects are exempt:
-    // on unix the rewrite re-emits their tokens for `sh`; on Windows the runner applies
-    // them itself ([`super::plan::apply_redirects`]), which is why `parse_redirects`
-    // refuses a target carrying a `%…%` pair rather than expanding it.
+    // cmd.exe expands `%…%` before the program sees argv, so such a word cannot be served
+    // literally.
     if platform == ShellPlatform::Windows
         && let Some(word) = argv.iter().find(|w| windows::has_percent_expansion(&w.raw))
     {
@@ -2261,8 +1904,6 @@ fn parse_grep_words(
         }
     }
 
-    // Flag-surface validation: under -c/-l, -o is inert and context flags are accepted but
-    // ignored, so their interaction gates don't apply.
     if flags.v {
         flags.o = false; // -v -o behaves as plain -v
     }
@@ -2276,8 +1917,8 @@ fn parse_grep_words(
         return Err(Fallback::UnsupportedFlag("-m+-o".into()));
     }
 
-    // Patterns: BSD splits each on newlines (add_pattern); an empty piece among several is
-    // an empty-alternation fallback, while a single empty pattern matches all and serves.
+    // Patterns: BSD splits each on newlines; an empty piece among several is an empty-alternation
+    // fallback, a single empty one matches all.
     let mut raw_patterns: Vec<String> = Vec::new();
     for p in positional.into_iter().chain(e_patterns) {
         raw_patterns.extend(p.split('\n').map(str::to_string));
@@ -2301,9 +1942,8 @@ fn parse_grep_words(
             }
         }
     }
-    // `-o` + alternation: the engine (leftmost-first) diverges from BSD (leftmost-longest)
-    // on match length — fail-closed. Fixed-string mode has no alternation operator, so a
-    // literal `|` stays servable, and -o is inert under -c/-l.
+    // `-o` + alternation: the engine (leftmost-first) diverges from BSD (leftmost-longest) —
+    // fail-closed; -o is inert under -c/-l.
     if flags.o
         && !flags.count_mode()
         && mode != MatchMode::Fixed
@@ -2313,8 +1953,8 @@ fn parse_grep_words(
     }
     let matcher = build_matcher(&engine_patterns, mode, &flags)
         .map_err(|e| Fallback::CompileFailure(e.to_string()))?;
-    // Empty-matchable patterns diverge between BSD and the engine; the single literal-empty
-    // pattern is the one approved exception (matches everything).
+    // Empty-matchable patterns diverge between BSD and the engine; the single literal-empty pattern
+    // is the approved exception.
     let matches_empty = matcher
         .is_match(b"")
         .map_err(|e| Fallback::CompileFailure(e.to_string()))?;
@@ -2388,8 +2028,8 @@ fn push_flag(argv: &mut Vec<String>, on: bool, flag: &str) {
     }
 }
 
-/// Translate a BSD-dialect pattern to the engine dialect (Rust regex syntax); anything
-/// not provably equivalent falls back.
+/// Translate a BSD-dialect pattern to the engine dialect (Rust regex syntax); anything not provably
+/// equivalent falls back.
 fn translate_pattern(pattern: &str, mode: MatchMode) -> Result<String, Fallback> {
     match mode {
         MatchMode::Fixed => Ok(pattern.to_string()),
@@ -2401,9 +2041,8 @@ fn translate_pattern(pattern: &str, mode: MatchMode) -> Result<String, Fallback>
     }
 }
 
-/// Escapes whose BSD-grep semantics differ from the engine (word anchors, PCRE-style
-/// classes), shared by the ERE pre-check and the BRE translator so the reject list cannot
-/// drift between the two paths.
+/// Escapes whose BSD-grep semantics differ from the engine (word anchors, PCRE classes), shared by
+/// the ERE pre-check and the BRE translator.
 fn bsd_escaped_class_reject(c: char) -> Option<&'static str> {
     match c {
         '<' | '>' => Some(r"\< \>"),
@@ -2412,8 +2051,7 @@ fn bsd_escaped_class_reject(c: char) -> Option<&'static str> {
     }
 }
 
-/// ERE passes through, but reject constructs whose engine semantics differ from BSD
-/// (backrefs and unknown escapes are caught by compile validation).
+/// ERE passes through, but reject constructs whose engine semantics differ from BSD.
 fn check_ere_safe(pattern: &str) -> Result<(), Fallback> {
     let mut escaped = false;
     for c in pattern.chars() {
@@ -2434,9 +2072,8 @@ fn check_ere_safe(pattern: &str) -> Result<(), Fallback> {
     Ok(())
 }
 
-/// BRE → engine dialect. `\| \( \) \+ \? \{m,n\}` become metacharacters; unescaped
-/// `| ( ) + ? { }` are literals (escaped); `\b` passes through; backrefs, `\<`/`\>`,
-/// `\s`/`\w`/`\d` and unknown escapes fall back.
+/// BRE → engine dialect: `\| \( \) \+ \? \{m,n\}` become metacharacters, unescaped `| ( ) + ? { }`
+/// are literals, `\b` passes; backrefs, `\<`/`\>`, `\s`/`\w`/`\d` and unknown escapes fall back.
 fn translate_bre(pattern: &str) -> Result<String, Fallback> {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
@@ -2482,7 +2119,6 @@ fn translate_bre(pattern: &str) -> Result<String, Fallback> {
         } else {
             match c {
                 '|' | '(' | ')' | '+' | '?' | '{' | '}' => {
-                    // Unescaped → literal in BRE.
                     out.push('\\');
                     out.push(c);
                 }
@@ -2493,8 +2129,8 @@ fn translate_bre(pattern: &str) -> Result<String, Fallback> {
     Ok(out)
 }
 
-/// True when the pattern has unescaped alternation outside a character class. BSD is
-/// leftmost-longest and the engine leftmost-first, so under `-o` it can diverge on length.
+/// True when the pattern has unescaped alternation outside a character class, which under `-o` can
+/// diverge in match length.
 fn has_alternation(s: &str) -> bool {
     alternation_at(s, false)
 }
@@ -2533,9 +2169,8 @@ fn alternation_at(s: &str, top_level_only: bool) -> bool {
     false
 }
 
-/// `-w` equivalence gate: `\<pat\>` ≡ `\b(?:pat)\b` only when every match starts and
-/// ends with a word char — conservative: the translated pattern must begin and end with
-/// one and carry no top-level alternation.
+/// `-w` gate: `\\<pat\\>` ≡ `\\b(?:pat)\\b` only when every match starts and ends with a word char
+/// and the pattern has no top-level alternation.
 fn word_safe(pattern: &str) -> bool {
     let Some(first) = pattern.chars().next() else {
         return false;
@@ -2566,13 +2201,8 @@ fn build_matcher(
     b.build_many(patterns)
 }
 
-/// Matcher wrapper: BSD grep under C.UTF-8 treats any line containing invalid UTF-8 as a
-/// silent non-match in every mode (-F/-E/-i/-v alike) — except in binary files, where a
-/// NUL in the first 32 KiB switches grep to byte-oriented matching. The wrapper rejects
-/// invalid haystacks when `validate_utf8` is set (text files). With a configured line
-/// terminator the inner matcher engages the whole-buffer SIMD prefilter (grep-regex's
-/// `fast_line_regex`/`find_candidate_line`); the `find_candidate_line` override
-/// re-validates `Confirmed` lines, which the searcher reports without calling `find_at`.
+/// Matcher wrapper: BSD grep under C.UTF-8 treats invalid UTF-8 as a silent non-match, except in
+/// binary files, where a NUL in the first 32 KiB switches to byte matching.
 #[derive(Clone)]
 struct SearchMatcher {
     inner: grep_regex::RegexMatcher,
@@ -2618,14 +2248,13 @@ impl grep_matcher::Matcher for SearchMatcher {
             return Ok(Some(kind));
         }
         match kind {
-            // The searcher verifies Candidate lines via `is_match` → `find_at`,
-            // which already rejects invalid-UTF-8 lines.
+            // Candidate lines go through `is_match` → `find_at`, which already rejects invalid
+            // UTF-8.
             grep_matcher::LineMatchKind::Candidate(i) => {
                 Ok(Some(grep_matcher::LineMatchKind::Candidate(i)))
             }
-            // The searcher reports Confirmed lines without `find_at`, so an invalid-UTF-8
-            // line would be a false match: re-validate and skip past it. Iterative (not
-            // recursive) so a large non-UTF-8 file cannot overflow the worker stack.
+            // Confirmed lines are reported without `find_at`, so an invalid-UTF-8 line would be a
+            // false match: re-validate and skip it, iteratively.
             grep_matcher::LineMatchKind::Confirmed(i) => {
                 let (start, end) = locate_line(haystack, b'\n', i);
                 if std::str::from_utf8(&haystack[start..end]).is_ok() {
@@ -2654,8 +2283,8 @@ impl grep_matcher::Matcher for SearchMatcher {
     }
 }
 
-/// Locate the line (terminator included) containing byte offset `pos`, mirroring the
-/// private `grep_searcher::lines::locate` for a single point.
+/// Locate the line (terminator included) containing byte offset `pos`, mirroring the private
+/// `grep_searcher::lines::locate` for a single point.
 fn locate_line(bytes: &[u8], term: u8, pos: usize) -> (usize, usize) {
     let start = bytes[..pos]
         .iter()
@@ -2678,18 +2307,16 @@ struct PipelineCtx {
     piped: bool,
     /// Not the pipeline's first member: fed by the producer's stdout via stdin.
     stdin_fed: bool,
-    /// The member's stderr still reaches the capture (no shell-level `exec` stderr merge);
-    /// when false the stream-size marker is suppressed.
+    /// The member's stderr still reaches the capture (no shell-level `exec` stderr merge); when
+    /// false the stream-size marker is suppressed.
     marker_ok: bool,
-    /// An earlier command may have changed the environment the member runs under (see
-    /// [`changes_the_environment`]): it is not the environment the verdict was measured for.
+    /// An earlier command may have changed the member's environment ([`changes_the_environment`]):
+    /// not the one the verdict was measured for.
     env_changed: bool,
 }
 
-/// Serve one grep segment: parse, translate, resolve operands, apply the serve-worthiness
-/// gate, and build the spec plus its member-side redirect tokens. A non-first pipeline
-/// member (`ctx.stdin_fed`) is served from the producer's stdin when it has no operands and
-/// no -r. `allow_single` bypasses the single-file perf gate (set on Windows).
+/// Serve one grep segment: parse, translate, resolve operands, apply the serve-worthiness gate, and
+/// build the spec plus its redirect tokens.
 fn serve_one_grep(
     segment: &str,
     verb: &str,
@@ -2700,8 +2327,6 @@ fn serve_one_grep(
     ctx: PipelineCtx,
 ) -> Result<(EngineSpec, Vec<String>), Fallback> {
     let mut words = grep_tokenize(segment, platform)?;
-    // The segment starts with the verb; the parser sees only its arguments. The comparison
-    // goes through the family normalizer (on Windows `GREP.EXE` is served as `grep`).
     if words
         .first()
         .is_some_and(|w| grep_family(&w.value, platform) == Some(verb))
@@ -2745,9 +2370,8 @@ fn serve_one_grep(
         }
     }
 
-    // Serve gate: recursive walks (the expensive case) or multi-file invocations. A
-    // single-file lookup stays on the real grep on unix (the host binary is faster), and
-    // `allow_single` serves it on Windows. stdin-fed serves bypass the gate.
+    // Serve gate: recursive walks or multi-file invocations; a single-file lookup stays on the real
+    // grep on unix.
     let mut dir_count = 0usize;
     for op in &operands {
         if fs::metadata(&op.resolved).is_ok_and(|m| m.is_dir()) {
@@ -2762,23 +2386,20 @@ fn serve_one_grep(
         return Err(Fallback::SingleFile);
     }
 
-    // The line may have put this member in an environment of its own: the parity verdict is
-    // the process environment's, so it is not served. After the perf gate, so telemetry
-    // names the more specific reason first.
+    // The line may have put this member in an environment of its own, so it is not served.
     if ctx.env_changed {
         return Err(Fallback::EnvironmentChanged);
     }
 
-    // Locale-parity gate: the fast path may stand only where the battery established, under
-    // the locale in effect, that this shape agrees with the real search (see [`parity`]).
-    // After the perf gate so telemetry keeps the more specific reason first.
+    // Locale-parity gate: the fast path may stand only where the battery established, under the
+    // locale in effect, that this shape agrees.
     if let Err(cap) = parity::serve_allowed(&parity::needs(&parsed, platform), platform) {
         return Err(Fallback::NotEstablished(cap));
     }
 
     let mut fallback = parsed.fallback_prefix.clone();
-    // A `-`-prefixed operand would be re-parsed as a flag by the exec'd grep; `--` restores
-    // operand status.
+    // A `-`-prefixed operand would be re-parsed as a flag by the exec'd grep; `--` restores operand
+    // status.
     if operands.iter().any(|op| op.display.starts_with('-')) {
         fallback.push("--".into());
     }
@@ -2799,8 +2420,6 @@ fn serve_one_grep(
         fallback,
         piped: ctx.piped,
         stdin: ctx.stdin_fed,
-        // The marker would leak into the captured stdout (a shell-level `exec 2>&1` before
-        // the member) or pollute a member-side stderr redirect — skip it then.
         report_stream_bytes: ctx.stdin_fed
             && ctx.marker_ok
             && !parsed.redirects.iter().any(|r| redirect_merges_stderr(r)),
@@ -2809,12 +2428,8 @@ fn serve_one_grep(
     Ok((spec, parsed.redirects))
 }
 
-/// Resolve one raw operand token into concrete operands (tilde, glob expansion,
-/// relative-to-cwd). Quote/glob checks run on the token as typed: quoted/escaped `~` and
-/// glob metacharacters are literal filenames to BSD grep and must not expand.
-///
-/// The `~` arms are unix-only (cmd.exe expands no `~`); the `%`/`!` reading is checked
-/// once, in [`parse_grep_words`].
+/// Resolve one raw operand token into concrete operands; quoted or escaped `~` and glob
+/// metacharacters stay literal.
 fn resolve_operand(
     tok: &str,
     cwd: &Path,
@@ -2836,8 +2451,8 @@ fn resolve_operand(
     }
     if has_unquoted_glob(tok, platform) {
         let value = unquote_word(tok, platform)?;
-        // `~/` expands to home only when the raw token opens with an unquoted `~/`; `"~"/*.txt`
-        // is a literal cwd-relative path, and the unquoted value would wrongly home-strip.
+        // `~/` expands only when the raw token opens with an unquoted `~/`; `"~"/*.txt` is a
+        // literal cwd-relative path.
         let pattern = if platform == ShellPlatform::Unix && tok.starts_with("~/") {
             home.join(&value[2..]).to_string_lossy().into_owned()
         } else {
@@ -2882,10 +2497,8 @@ fn operand_from_path(display: &str, resolved: &Path, trailing_slash: bool) -> Op
     }
 }
 
-/// True when the raw token has glob metacharacters outside quotes/escapes, via
-/// [`super::track_char_context`] (bash: glob chars inside single OR double quotes are
-/// literal). Under cmd.exe only `"` quotes and there is no escape char, so the Windows
-/// reading is the `windows` layer's.
+/// True when the raw token has glob metacharacters outside quotes/escapes; under cmd.exe only `"`
+/// quotes and nothing escapes.
 fn has_unquoted_glob(tok: &str, platform: ShellPlatform) -> bool {
     if platform == ShellPlatform::Windows {
         return windows::has_unquoted_glob(tok);
@@ -2903,11 +2516,8 @@ fn has_unquoted_glob(tok: &str, platform: ShellPlatform) -> bool {
     false
 }
 
-/// Shell-style glob expansion for operand tokens: dotfile exclusion, bracket expressions,
-/// no-match → empty (the caller falls back). Display strings match what the shell would
-/// pass to grep; `~/…` home expansion is the caller's (unquoted leading `~/` only).
-/// The walk root is the platform's own: `/` (or the cwd) with `/` components on unix, a
-/// drive/UNC share/rooted separator (or the cwd) with `\` components on Windows.
+/// Shell-style glob expansion for operand tokens: dotfile exclusion, bracket expressions, no-match
+/// → empty (the caller falls back).
 fn expand_glob(
     pattern: &str,
     cwd: &Path,
@@ -2944,10 +2554,8 @@ fn expand_glob(
     };
     let mut results = Vec::new();
     glob_walk(&base, display_prefix, &comps, &mut results, platform);
-    // The shell sorts glob expansions by its own collation while grep emits operands in
-    // command-line order, so the order must match. That agreement is what the `Glob`
-    // capability measures: it holds in a `C` locale and not in a collating one, so a
-    // collating locale sends glob operands to the real grep.
+    // The shell sorts glob expansions by its own collation, grep by command-line order: only a `C`
+    // locale agrees.
     results.sort();
     Ok(results)
 }
@@ -2968,7 +2576,6 @@ fn glob_walk(
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            // Shell glob semantics: fnmatch with FNM_PERIOD (leading dot must match literally).
             if !fnmatch_flags(first, &name, true, platform) {
                 continue;
             }
@@ -2992,8 +2599,8 @@ fn glob_walk(
     }
 }
 
-/// Join one glob component onto the display prefix it was matched under: `/` on unix (a
-/// lone `/` prefix is the root), `\` on Windows (the prefix already carries its separator).
+/// Join one glob component onto the display prefix it was matched under: `/` on unix, `\` on
+/// Windows (the prefix already carries its separator).
 fn join_display(prefix: &str, name: &str, platform: ShellPlatform) -> String {
     match platform {
         ShellPlatform::Windows => windows::join_display(prefix, name),
@@ -3009,20 +2616,16 @@ fn join_display(prefix: &str, name: &str, platform: ShellPlatform) -> String {
     }
 }
 
-/// Entry point for the hidden `__grep-engine` subcommand (dispatched from `main()` before
-/// instance-lock acquisition); `--probe` answers whether the binary still carries it
-/// (self-update skew). Any runtime doubt hands the member back to the real grep: `exec`
-/// in place on unix, and on Windows the reason plus the sentinel code the parent refuses on.
+/// Entry point for the hidden `__grep-engine` subcommand; `--probe` answers whether the binary
+/// still carries it (self-update skew).
 pub fn run_engine(args: &[String]) -> i32 {
     if args.first().map(String::as_str) == Some("--probe") {
         return 0;
     }
-    // Rust ignores SIGPIPE by default; grep dies on a closed pipe (exit 141).
-    // With the default disposition, `grep | head` would scan the whole input.
-    // Windows has no SIGPIPE — there the same closed pipe surfaces as the write
-    // error [`exit_on_broken_pipe`] turns into the same exit.
-    // SAFETY: restoring the default SIGPIPE disposition is process-global and
-    // idempotent; the engine process exists only to serve this one invocation.
+    // Rust ignores SIGPIPE; grep dies on a closed pipe (141), so `grep | head` would scan
+    // everything. Windows has no SIGPIPE — `exit_on_broken_pipe` turns that write error into the
+    // same exit.
+    // SAFETY: process-global but idempotent, and this process serves one invocation.
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -3039,8 +2642,8 @@ pub fn run_engine(args: &[String]) -> i32 {
         // Self-update swapped the binary mid-run: nothing is written yet, so hand back.
         return cannot_serve(&spec, "spec version mismatch");
     }
-    // `serve` itself reports panics: nothing-written panics return Err, post-output panics
-    // return the sentinel. This is the last-resort net for panics outside its scope.
+    // `serve` reports its own panics (Err before output, the sentinel after); this is the
+    // last-resort net for panics outside its scope.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&spec)));
     match result {
         Ok(Ok(code)) if code != ENGINE_FAILED_EXIT => code,
@@ -3051,9 +2654,8 @@ pub fn run_engine(args: &[String]) -> i32 {
     }
 }
 
-/// Report an engine failure the parent must treat as an unserved search: the one-line
-/// `detail` (when there is one) and, where the parent reads it, [`ENGINE_REFUSAL_MARKER`]
-/// on a line of its own, so a refusal survives a pipeline tail masking the sentinel status.
+/// Report an engine failure the parent must treat as unserved: the one-line `detail` and
+/// [`ENGINE_REFUSAL_MARKER`] on a line of its own.
 fn engine_failed(detail: Option<&str>) -> i32 {
     if SHELL_PLATFORM == ShellPlatform::Windows {
         // First, so a stream that hits the parent's stderr cap still carries it.
@@ -3065,9 +2667,8 @@ fn engine_failed(detail: Option<&str>) -> i32 {
     ENGINE_FAILED_EXIT
 }
 
-/// Read the spec JSON: a bare JSON argument on unix, or the scratch file named by
-/// [`windows::SPEC_FILE_FLAG`] on Windows, where the command line cannot carry it. The
-/// `Err` is the one-line reason printed before the sentinel exit.
+/// Read the spec JSON: a bare argument on unix, the scratch file named by
+/// [`windows::SPEC_FILE_FLAG`] on Windows.
 fn read_spec(args: &[String]) -> Result<String, String> {
     match args {
         [flag, path, ..] if flag == windows::SPEC_FILE_FLAG => {
@@ -3078,17 +2679,10 @@ fn read_spec(args: &[String]) -> Result<String, String> {
     }
 }
 
-/// The real grep is about to produce the answer instead of the engine, because the engine
-/// cannot serve this spec (cwd divergence, matcher build failure, protocol mismatch, a
-/// panic before any output).
-///
-/// Unix: replace the process with the real grep — sound only while stdin was not yet
-/// consumed (the pre-checks run before any stdin read) — and the PID/PGID are preserved,
-/// so the shell tool's process-group timeout kill still applies.
-///
-/// Windows: cmd.exe resolves `grep` through `PATHEXT` and its own cwd, and the engine
-/// cannot re-exec that exact program, so the reason goes to stderr and the sentinel exit
-/// refuses the call. The `cfg` guards `exec`, not platform policy ([`SHELL_PLATFORM`]).
+/// The real grep is about to produce the answer instead, because the engine cannot serve this spec
+/// (cwd divergence, matcher failure, protocol mismatch, a panic). Unix: replace the process, sound
+/// only while stdin was not consumed — the PID/PGID survive, so the process-group timeout kill
+/// still applies.
 fn cannot_serve(spec: &EngineSpec, reason: &str) -> i32 {
     #[cfg(unix)]
     {
@@ -3101,8 +2695,8 @@ fn cannot_serve(spec: &EngineSpec, reason: &str) -> i32 {
     }
 }
 
-/// Replace the engine process with the real grep: PID/PGID preserved, so the process-group
-/// timeout kill still applies. Unix-only — the Windows hand-back is the sentinel exit.
+/// Replace the engine process with the real grep: PID/PGID preserved. Unix-only — the Windows
+/// hand-back is the sentinel exit.
 #[cfg(unix)]
 fn exec_grep(argv: &[String]) -> i32 {
     use std::os::unix::process::CommandExt;
@@ -3114,20 +2708,12 @@ fn exec_grep(argv: &[String]) -> i32 {
     ENGINE_FAILED_EXIT
 }
 
-/// Serve one spec: verify the cwd, then process each operand in order with per-file grep
-/// semantics (or read stdin for stdin-fed members). Returns the aggregate exit code.
-///
-/// `Err(reason)` means nothing was written and stdin was not consumed, so the caller can
-/// hand the member back to the real grep. A panic after output started or after the stdin
-/// head read returns `Ok(ENGINE_FAILED_EXIT)`: running grep then would append a false
-/// result or read the drained pipe remainder.
+/// Serve one spec: verify the cwd, then each operand in order. `Err(reason)` means nothing was
+/// written and stdin was not consumed.
 fn serve(spec: &EngineSpec) -> Result<i32, &'static str> {
     let actual_cwd = std::env::current_dir().map_err(|_| "working directory unavailable")?;
-    // The parent's tracked cwd and this process's must name the same directory. Unix
-    // compares canonical spellings byte-exactly; Windows resolves this process's cwd
-    // through the parent's canonicalization — path identity (case, separators, verbatim
-    // prefix) plus the aliases `fs::canonicalize` follows (a junction or `subst` drive
-    // would otherwise fail the gate for every member).
+    // The parent's tracked cwd and this process's must name the same directory: unix compares
+    // canonical spellings byte-exactly, Windows through the parent's spelling.
     let same_cwd = match SHELL_PLATFORM {
         ShellPlatform::Unix => actual_cwd == Path::new(&spec.cwd),
         ShellPlatform::Windows => windows::same_spelling(
@@ -3159,8 +2745,8 @@ fn serve(spec: &EngineSpec) -> Result<i32, &'static str> {
         Err(_) if out.written == 0 && !stdin_consumed.get() => {
             Err("engine panicked before producing output")
         }
-        // A panic mid-search may have streamed output or consumed the producer's pipe, so
-        // exec'ing grep would append a false result. Flush and return the sentinel.
+        // A panic mid-search may have streamed output or consumed the pipe: exec'ing grep would
+        // append a false result, so return the sentinel.
         Err(_) => {
             out.finish();
             Ok(ENGINE_FAILED_EXIT)
@@ -3168,8 +2754,8 @@ fn serve(spec: &EngineSpec) -> Result<i32, &'static str> {
     }
 }
 
-/// Serve a spec writing into caller-owned buffers (testable in-process), with the stdin
-/// reader injectable so tests never touch the process's real stdin.
+/// Serve a spec into caller-owned buffers, with the stdin reader injectable so tests never touch
+/// the real stdin.
 fn serve_into<R: io::Read>(
     spec: &EngineSpec,
     matcher: &grep_regex::RegexMatcher,
@@ -3227,7 +2813,7 @@ fn read_binary_head<R: io::Read>(src: &mut R) -> io::Result<(Vec<u8>, bool)> {
 }
 
 /// Searcher with the spec's matching surface: context flags suppressed in count modes
-/// ([`GrepFlags::context_active`]), -m capping matches (stopping input consumption).
+/// ([`GrepFlags::context_active`]), -m capping matches.
 fn build_searcher(spec: &EngineSpec) -> (grep_searcher::Searcher, bool) {
     let mut sb = grep_searcher::SearcherBuilder::new();
     sb.line_number(spec.flags.n)
@@ -3244,9 +2830,8 @@ fn build_searcher(spec: &EngineSpec) -> (grep_searcher::Searcher, bool) {
     (sb.build(), spec.flags.count_mode())
 }
 
-/// Search a (possibly non-seekable) stream with the spec's BSD sink; `binary` is the
-/// NUL-window verdict. The sink borrows `out`; the caller writes the stream-size marker
-/// after this returns (its position among grep errors is irrelevant — the strip scans all).
+/// Search a (possibly non-seekable) stream with the spec's BSD sink; `binary` is the NUL-window
+/// verdict.
 fn search_stream<R: io::Read>(
     spec: &EngineSpec,
     matcher: &grep_regex::RegexMatcher,
@@ -3284,10 +2869,8 @@ fn search_stream<R: io::Read>(
     (result, selected_any)
 }
 
-/// Serve a stdin-fed grep member with BSD binary semantics: a 32 KiB NUL-sniff buffer
-/// filled by one partial read (a pipe yields only its available bytes), the
-/// "(standard input)" display name, filters ignored, per-line flush, and -m stopping the
-/// read (grep-searcher's max_matches).
+/// Serve a stdin-fed member with BSD binary semantics: a 32 KiB NUL-sniff buffer, the `(standard
+/// input)` name, per-line flush, -m stopping the read.
 fn serve_stdin<R: io::Read>(
     spec: &EngineSpec,
     matcher: &grep_regex::RegexMatcher,
@@ -3408,9 +2991,8 @@ fn process_operand(
     search_file(path, display, spec, matcher, out, show_prefix)
 }
 
-/// BSD fnmatch semantics for --include/--exclude: a pattern matches the basename OR the
-/// full traversal path, `*` crosses `/`, anchored full-string, and the LAST matching
-/// pattern in command-line order decides.
+/// BSD fnmatch semantics for --include/--exclude: the pattern matches basename OR full path, `*`
+/// crosses `/`, and the LAST match decides.
 fn file_allowed_by_filters(display: &str, spec: &EngineSpec, platform: ShellPlatform) -> bool {
     let base = display_basename(display, platform);
     let mut last: Option<bool> = None;
@@ -3434,8 +3016,7 @@ fn dir_excluded(display: &str, exclude_dir: &[String], platform: ShellPlatform) 
         .any(|pat| fnmatch(pat, base, platform) || fnmatch(pat, display, platform))
 }
 
-/// The basename of a displayed path in the platform's separator reading (`\` separates only
-/// on Windows).
+/// The basename of a displayed path in the platform's separator reading.
 fn display_basename(display: &str, platform: ShellPlatform) -> &str {
     match platform {
         ShellPlatform::Unix => display.rsplit('/').next().unwrap_or(display),
@@ -3443,10 +3024,8 @@ fn display_basename(display: &str, platform: ShellPlatform) -> &str {
     }
 }
 
-/// Shell glob matching, `period` standing for `FNM_PERIOD` (a leading dot must be matched
-/// by a literal dot): the host `fnmatch` on unix — bash globbing passes `FNM_PERIOD`, BSD
-/// grep's filters pass no flags — and the pure-Rust [`windows::fnmatch`] on Windows. The
-/// two are pinned differentially by `windows_fnmatch_parity`, which runs on a unix host.
+/// Shell glob matching, `period` standing for `FNM_PERIOD`; bash passes the flag, BSD grep's
+/// filters do not.
 fn fnmatch_flags(pattern: &str, s: &str, period: bool, platform: ShellPlatform) -> bool {
     if platform == ShellPlatform::Windows {
         return windows::fnmatch(pattern, s, period);
@@ -3470,24 +3049,15 @@ fn fnmatch_flags(pattern: &str, s: &str, period: bool, platform: ShellPlatform) 
     }
 }
 
-/// fnmatch without FNM_PATHNAME — exactly what BSD grep calls: `*`/`?` cross `/`, `[...]`
-/// classes (incl. POSIX names), anchored full-string.
+/// fnmatch without FNM_PATHNAME — exactly what BSD grep calls: `*`/`?` cross `/`, `[...]` classes
+/// (incl. POSIX names), anchored full-string.
 fn fnmatch(pattern: &str, s: &str, platform: ShellPlatform) -> bool {
     fnmatch_flags(pattern, s, false, platform)
 }
 
-/// Recursive walk with rg-default exclusions (hidden, gitignore, .ignore, git exclude,
-/// global gitignore) plus BSD include/exclude filters and symlink skipping; explicit
-/// operands never pass through here.
-///
-/// The SEARCH runs on multiple worker threads: each file is searched into a per-file
-/// buffer (no global lock during search), then the buffered stdout/stderr are merged into
-/// the real `out` under a brief mutex and the aggregate `OperandResult` is maxed. In-file
-/// order is preserved; cross-file order is the accepted worker-scheduling delta.
-/// "Hidden" is the platform's own reading — a leading dot everywhere plus the hidden file
-/// attribute on Windows — so a walk there can skip a file a unix one would search. A
-/// redirected member ([`StdoutDest::File`]) gets a [`ChunkedOut`], so memory follows the
-/// chunk rather than the whole result.
+/// Recursive walk with rg-default exclusions, BSD filters and symlink skipping; explicit operands
+/// never pass through here. Each file is searched on a worker into its own buffer, merged under a
+/// brief mutex — cross-file order is the accepted delta.
 fn walk_dir(
     op: &Operand,
     spec: &EngineSpec,
@@ -3499,14 +3069,12 @@ fn walk_dir(
     let root_display = op.display.clone();
     let exclude_dir = spec.exclude_dir.clone();
     let root_for_filter = root_abs.clone();
-    // What one worker holds of a file: a whole file's matches (bounded by the member's own
-    // cap when captured) or a fixed chunk.
+    // What one worker holds: a whole file's matches (capped when captured) or a fixed chunk.
     let dest = out.dest;
 
     let mut builder = ignore::WalkBuilder::new(&root_abs);
     builder.filter_entry({
-        // The filter closure is `'static` (it owns its captures), so it gets its own copy of
-        // the root label; the walker's closure keeps the original.
+        // The filter closure is `'static`, so it gets its own copy of the root label.
         let root_display = root_display.clone();
         move |entry| {
             if entry.file_type().is_some_and(|t| t.is_dir()) && entry.depth() > 0 {
@@ -3523,14 +3091,8 @@ fn walk_dir(
         }
     });
 
-    // Shared output + aggregate result; the search runs outside the lock, which is held
-    // only for the hand-off, and the worker closures capture the owned state by reference so
-    // the per-thread builder closure can be invoked more than once.
-    //
-    // Accepted parallel-walk trade-offs for the destinations that keep the per-file buffer:
-    // (1) above OUTPUT_CAP, which files' lines survive is non-deterministic — only the count
-    // is preserved; (2) a *piped* walk is uncapped, so a worker holds one whole matching
-    // file (the dominant `| head` case ends the walk early via SIGPIPE instead).
+    // The search runs outside the lock, held only for the hand-off; above OUTPUT_CAP the surviving
+    // lines are non-deterministic.
     let shared_out = std::sync::Mutex::new(&mut *out);
     let shared_result = std::sync::Mutex::new(OperandResult::NoMatch);
     let root_abs = &root_abs;
@@ -3582,8 +3144,8 @@ fn walk_dir(
             Box::new(move |entry| {
                 let r = visit(entry, &mut local);
                 let (buf, err, block_pending) = local.take_stdio();
-                // An entry that wrote nothing (a directory, a symlink, a filtered file) never
-                // reaches the lock. `take_stdio` still runs above: it resets the cap accounting.
+                // An entry that wrote nothing never reaches the lock; `take_stdio` still runs,
+                // resetting the cap accounting.
                 if !buf.is_empty() || !err.is_empty() {
                     merge_worker_output(
                         &mut out_ref.lock().unwrap_poison(),
@@ -3602,10 +3164,8 @@ fn walk_dir(
     shared_result.into_inner().unwrap_poison()
 }
 
-/// Hand a walk worker's matches and stderr to the member's sink under its lock, then
-/// flush: a piped tail sees the data as it lands. `block_pending` marks the hand-off
-/// carrying the entry's first content record, where the separator the member may owe it is
-/// written under that same lock — which is why a worker only records the decision.
+/// Hand a walk worker's matches and stderr to the member's sink under its lock, then flush so a
+/// piped tail sees data as it lands.
 fn merge_worker_output(guard: &mut Output, buf: &[u8], err: &[u8], block_pending: bool) {
     if block_pending {
         guard.file_block();
@@ -3620,12 +3180,8 @@ fn merge_worker_output(guard: &mut Output, buf: &[u8], err: &[u8], block_pending
 /// Bytes of one entry's output a redirected walk's worker holds before handing them over.
 const WALK_CHUNK: usize = 64 * 1024;
 
-/// The sink of a redirected walk's worker: it accumulates one entry's records in a chunk
-/// and hands them over once full — at a record end, or between the records of one
-/// [`LineOut::flush`] — plus the entry's tail when it ends, so a worker holds [`WALK_CHUNK`]
-/// rather than a whole file's matches. An entry exceeding the chunk therefore reaches the
-/// sink as several runs other workers' runs may interleave: the cross-file ordering the
-/// walk rows already relax, at chunk grain (in-file order is preserved).
+/// The redirected walk's worker sink: one entry's records accumulate in a chunk and are handed over
+/// once full, plus its tail.
 struct ChunkedOut<'a> {
     shared: &'a std::sync::Mutex<&'a mut Output>,
     buf: Vec<u8>,
@@ -3643,9 +3199,8 @@ impl<'a> ChunkedOut<'a> {
         }
     }
 
-    /// Give everything this worker holds to the member's sink (one lock hold). Both callers
-    /// are record boundaries, so only whole records go out: another worker can hand off
-    /// between records, never inside one.
+    /// Give everything this worker holds to the member's sink (one lock hold); both callers are
+    /// record boundaries, so only whole records go out.
     fn hand_off(&mut self) {
         // An entry that wrote nothing hands nothing over and opens no block.
         if self.buf.is_empty() && self.err.is_empty() {
@@ -3677,8 +3232,8 @@ impl LineOut for ChunkedOut<'_> {
         self.hand_off_if_full();
     }
 
-    /// Hold at most [`WALK_CHUNK`]: a shape writing several records under one [`flush`]
-    /// (the `-o` per-match loop) calls this between them.
+    /// Hold at most [`WALK_CHUNK`]: a shape writing several records under one [`flush`] (the `-o`
+    /// per-match loop) calls this between them.
     fn hand_off_if_full(&mut self) {
         if self.buf.len() >= WALK_CHUNK {
             self.hand_off();
@@ -3690,9 +3245,6 @@ impl LineOut for ChunkedOut<'_> {
     }
 }
 
-/// A captured or piped walk's worker sink: one entry's per-file buffer, bounded by the
-/// member's cap, recording the block opening instead of writing a separator. The pending
-/// flag lives here so the member's writer carries only its own answered latch.
 struct PerFileOut {
     out: Output,
     block_pending: bool,
@@ -3706,8 +3258,8 @@ impl PerFileOut {
         }
     }
 
-    /// The entry's stdout/stderr and whether those bytes open a block; the per-file cap
-    /// accounting resets here.
+    /// The entry's stdout/stderr and whether those bytes open a block; the per-file cap accounting
+    /// resets here.
     fn take_stdio(&mut self) -> (Vec<u8>, Vec<u8>, bool) {
         let block_pending = std::mem::take(&mut self.block_pending);
         let (buf, err) = self.out.take_stdio();
@@ -3733,8 +3285,8 @@ impl LineOut for PerFileOut {
     }
 }
 
-/// Display path for a walked entry: the operand spelling plus relative suffix, joined in
-/// the platform's separator so the displayed path is spelled the way the operand was.
+/// Display path for a walked entry: the operand spelling plus relative suffix, joined in the
+/// platform's separator.
 fn traversal_display(
     root_display: &str,
     root_abs: &Path,
@@ -3775,9 +3327,8 @@ fn normalize_io_message(e: &ignore::Error) -> String {
     strip_os_error(&msg).to_string()
 }
 
-/// Search one file with BSD binary semantics (32 KiB NUL detection; the `Binary file …
-/// matches` message instead of lines unless `-a`; matches anywhere count for the exit code,
-/// and matching is byte-oriented so invalid-UTF-8 match lines are not poisoned).
+/// Search one file with BSD binary semantics: 32 KiB NUL detection, the `Binary file … matches`
+/// message unless `-a`.
 fn search_file(
     path: &Path,
     display: &str,
@@ -3800,8 +3351,6 @@ fn search_file(
             return OperandResult::Error;
         }
     };
-    // Non-seekable operands (FIFOs, /dev/*) cannot be re-read: stream the buffered head and
-    // then the remainder — BSD grep likewise never seeks.
     let mut input = io::Cursor::new(&head).chain(file);
     let (search, selected_any) =
         search_stream(spec, matcher, display, show_prefix, binary, &mut input, out);
@@ -3827,8 +3376,8 @@ fn emit_error(spec: &EngineSpec, out: &mut dyn LineOut, display: &str, message: 
     }
 }
 
-/// The line the host command prints between the blocks of different files — and between the
-/// groups of one file — in a context search.
+/// The line the host command prints between the blocks of different files — and between the groups
+/// of one file — in a context search.
 const BLOCK_SEPARATOR: &[u8] = b"--\n";
 
 #[expect(clippy::struct_excessive_bools)] // grep CLI flag surface
@@ -3854,8 +3403,8 @@ impl grep_searcher::Sink for GrepSink<'_> {
         mat: &grep_searcher::SinkMatch<'_>,
     ) -> Result<bool, io::Error> {
         if self.spec.flags.count_mode() {
-            // Count selected lines; -l stops at the first. Binary files get the plain
-            // count/name, and byte-oriented matching still counts invalid-UTF-8 lines.
+            // Count selected lines; -l stops at the first. Binary files get the plain count/name,
+            // and invalid-UTF-8 lines still count.
             self.selected_any = true;
             self.count += 1;
             return Ok(!self.spec.flags.l);
@@ -3885,8 +3434,8 @@ impl grep_searcher::Sink for GrepSink<'_> {
                 self.write_prefix(mat.line_number(), false);
                 self.out.write_bytes(&content[start..end]);
                 self.out.write_bytes(b"\n");
-                // One flush covers the line's whole match set, so a chunk filled inside it
-                // is handed over here.
+                // One flush covers the line's whole match set, so a chunk filled inside it is
+                // handed over here.
                 self.out.hand_off_if_full();
             }
         } else {
@@ -3930,8 +3479,8 @@ impl GrepSink<'_> {
         }
     }
 
-    /// Write the line prefix: `path` + separator + `lineno` + separator. Match lines use `:`
-    /// (path separator replaced by NUL with --null); context lines use `-`.
+    /// Write the line prefix: `path` + separator + `lineno` + separator; match lines use `:`,
+    /// context lines `-`.
     fn write_prefix(&mut self, lineno: Option<u64>, is_context: bool) {
         if self.show_prefix {
             self.out.write_bytes(self.display.as_bytes());
@@ -3950,9 +3499,8 @@ impl GrepSink<'_> {
         }
     }
 
-    /// Emit the -c count line and/or the -l name line after the scan, in BSD order (count
-    /// first). Zero-count files always print their count; -l prints the name only with a
-    /// selection, and --null NUL-terminates the name only.
+    /// Emit the -c count and/or -l name line after the scan, count first; zero-count files always
+    /// print, -l only on a selection.
     fn finish_count(&mut self) {
         if self.spec.flags.c {
             if self.show_prefix {
@@ -3971,9 +3519,8 @@ impl GrepSink<'_> {
     }
 }
 
-/// Drop a line's terminator. On Windows a CRLF line's `\r` goes with its `\n`, so a served
-/// grep never leaks carriage returns into agent-visible lines; a lone trailing `\r` is
-/// content, exactly as on unix — the pair is stripped as a pair.
+/// Drop a line's terminator, taking a CRLF's `\r` with its `\n` so nothing leaks; a lone trailing
+/// `\r` is content.
 fn trim_line_terminator(b: &[u8], platform: ShellPlatform) -> &[u8] {
     match platform {
         ShellPlatform::Unix => b.strip_suffix(b"\n").unwrap_or(b),
@@ -3984,19 +3531,15 @@ fn trim_line_terminator(b: &[u8], platform: ShellPlatform) -> &[u8] {
     }
 }
 
-/// Streams matched lines as they are produced (an early-exit tail stops the search as it
-/// does for the real grep). A captured member self-caps at [`OUTPUT_CAP`] bytes, after
-/// which writing stops but the search continues (exit codes stay correct for huge outputs);
-/// an unbounded member (piped or redirected) streams the whole result ([`StdoutDest`] owns
-/// the reading). A write to a closed pipe kills the process: SIGPIPE on unix, the
-/// `BrokenPipe` error on Windows ([`exit_on_broken_pipe`]). Stderr is buffered.
+/// Streams matched lines as produced (an early-exit tail stops the search). A captured member
+/// self-caps at [`OUTPUT_CAP`] bytes; a write to a closed pipe kills the process.
 struct Output {
     sink: OutputSink,
     err: Vec<u8>,
     written: usize,
     dest: StdoutDest,
-    /// Whether a block of lines has been printed: the next file's first block is separated
-    /// from it by [`BLOCK_SEPARATOR`].
+    /// Whether a block of lines has been printed: the next file's first block is separated from it
+    /// by [`BLOCK_SEPARATOR`].
     block_printed: bool,
 }
 
@@ -4006,23 +3549,15 @@ enum OutputSink {
     Buffer(Vec<u8>),
 }
 
-/// The write side of a served search: the member's own sink ([`Output`]) or a walk
-/// worker's ([`ChunkedOut`]). Where the bytes end up is the sink's business.
+/// The write side of a served search: the member's own sink ([`Output`]) or a walk worker's
+/// ([`ChunkedOut`]). Where the bytes end up is the sink's business.
 trait LineOut {
     fn write_bytes(&mut self, b: &[u8]);
     fn write_err(&mut self, s: &str);
     /// Show what is written to the consumer, per record, so a closed pipe stops the search.
     fn flush(&mut self);
-    /// Hand over what this sink holds once a chunk accumulated — only the walk's chunk sink
-    /// holds anything — and the hand-off point *inside* a run of records that one [`flush`]
-    /// covers (`-o` writes a record per match), so a chunk filled there is not held to the
-    /// run's end.
     fn hand_off_if_full(&mut self) {}
 
-    /// The file's first printed block starts here — its match or context lines, never the
-    /// binary notice. With context active the host opens a further file's block with
-    /// [`BLOCK_SEPARATOR`]: the member's sink writes the separator before the block's own
-    /// bytes, a walk worker's sink only records it for [`merge_worker_output`].
     fn file_block(&mut self);
 }
 
@@ -4047,9 +3582,8 @@ impl LineOut for Output {
         }
     }
 
-    /// Push buffered stdout out (per line) so `head` sees data and its early exit reaches us
-    /// through [`exit_on_broken_pipe`]. A file destination needs no pacing and rides the
-    /// buffer, so a huge redirected result pays no syscall per line.
+    /// Push buffered stdout out per line so `head` sees data and its early exit reaches us; a file
+    /// destination rides the buffer.
     fn flush(&mut self) {
         if self.dest == StdoutDest::File {
             return;
@@ -4066,9 +3600,8 @@ impl LineOut for Output {
     }
 }
 
-/// The closed-pipe exit shared by both stdout writers: on unix SIGPIPE already ended the
-/// process, so the write error is dropped; on Windows a `BrokenPipe` error is what a closed
-/// pipe surfaces as, and it kills the process with [`BROKEN_PIPE_EXIT`].
+/// The closed-pipe exit shared by both stdout writers: on unix SIGPIPE already ended the process;
+/// on Windows a `BrokenPipe` kills it.
 fn exit_on_broken_pipe(result: &io::Result<()>) {
     #[cfg(not(windows))]
     let _ = result;
@@ -4091,8 +3624,7 @@ impl Output {
         }
     }
 
-    /// Drain the buffered stdout and stderr. For the buffer sink the stdout Vec is taken;
-    /// for the stdout sink nothing is buffered. Resets `written` (the per-file cap accounting).
+    /// Drain the buffered stdout and stderr, and reset `written` (the per-file cap accounting).
     fn take_stdio(&mut self) -> (Vec<u8>, Vec<u8>) {
         self.written = 0;
         match &mut self.sink {
@@ -4101,8 +3633,8 @@ impl Output {
         }
     }
 
-    /// Flush stdout and emit the buffered stderr, through the same closed-pipe rule as every
-    /// other write (the search is over, so a break here cannot extend the walk).
+    /// Flush stdout and emit the buffered stderr, through the same closed-pipe rule as every other
+    /// write.
     fn finish(self) {
         if let OutputSink::Stdout(mut w) = self.sink {
             exit_on_broken_pipe(&w.flush());
@@ -4158,8 +3690,7 @@ mod parity_tests {
         fs::write(ws.join("bindir/bin2.dat"), b"needle\x00world\n").unwrap();
         fs::write(ws.join("bindir/bin3.dat"), b"hello\x00world\n").unwrap();
         fs::write(ws.join("bindir/bin4.dat"), b"needle\nhello\x00world\n").unwrap();
-        // NUL in the window plus an invalid-UTF-8 match line: byte-oriented matching counts
-        // the match (message/exit 0, raw line under -a) instead of poisoning it.
+        // NUL plus invalid-UTF-8 match line: byte matching counts the match rather than poisoning.
         fs::write(ws.join("bindir/bin5.dat"), b"\xff\x00needle\n").unwrap();
         // Invalid-UTF-8 line, no match: silent exit 1.
         fs::write(ws.join("bindir/bin6.dat"), b"\xff\x00other\n").unwrap();
@@ -4173,14 +3704,13 @@ mod parity_tests {
         fs::create_dir_all(ws.join("sub")).unwrap();
         fs::write(ws.join("sub/s.txt"), "needle\n").unwrap();
         // Walk tree for context rows: two entries whose `-C1` output exceeds the redirected walk's
-        // hand-off chunk (so the chunked destination really interleaves), plus a small entry.
+        // hand-off chunk, plus a small entry.
         fs::create_dir_all(ws.join("walkctx")).unwrap();
         let walk_block = "needle\nfiller\nfiller\nfiller\nfiller\n".repeat(1000);
         fs::write(ws.join("walkctx/one.txt"), &walk_block).unwrap();
         fs::write(ws.join("walkctx/two.txt"), &walk_block).unwrap();
         fs::write(ws.join("walkctx/small.txt"), "x\nneedle\nx\n").unwrap();
-        // Literal filename operands for quoted/escaped glob and ~ forms: BSD grep searches
-        // these literally when the shell quotes/escapes the metacharacters.
+        // Literal filename operands for quoted/escaped glob and ~ forms.
         fs::write(ws.join("~"), "needle\n").unwrap();
         fs::write(ws.join("*.txt"), "needle\n").unwrap();
         fs::write(ws.join("a\"b.txt"), "needle\n").unwrap();
@@ -4201,8 +3731,8 @@ mod parity_tests {
         (tmp, ws, home)
     }
 
-    /// Run the ORIGINAL command through a real shell — the authentic reference (globs, `cd`,
-    /// pipes and BSD grep all apply).
+    /// Run the ORIGINAL command through a real shell — the authentic reference (globs, `cd`, pipes
+    /// and BSD grep all apply).
     fn real_run_shell(command: &str, cwd: &Path, home: &Path) -> (Vec<u8>, Vec<u8>, i32) {
         let out = Command::new("/bin/sh")
             .arg("-c")
@@ -4240,8 +3770,8 @@ mod parity_tests {
             .spawn()
             .expect("system grep spawns");
         let mut stdin_pipe = child.stdin.take().expect("stdin piped");
-        // Real grep may exit early (-m); a write error (EPIPE) is then the producer's native
-        // death, not a test failure. Dropping the handle delivers EOF for the full-scan case.
+        // Real grep may exit early (-m); a write error (EPIPE) is then the producer's native death,
+        // not a test failure.
         let _ = stdin_pipe.write_all(stdin);
         drop(stdin_pipe);
         let out = child.wait_with_output().expect("system grep runs");
@@ -4252,8 +3782,6 @@ mod parity_tests {
         )
     }
 
-    /// The full command prefix before the served grep member — pipeline members plus any
-    /// preceding `&&`/`||`/`;`-joined segments (all preserved verbatim). stdin-fed rows only.
     fn producer_command(command: &str) -> String {
         let segments = split_segments(command, ShellPlatform::Unix).expect("segments");
         let gidx = segments
@@ -4265,10 +3793,6 @@ mod parity_tests {
             })
             .expect("grep member");
         let mut start = gidx;
-        // Walk back over any preceding segment (pipes, `&&`, `||`, `;`, blank lines): the
-        // rewrite preserves them verbatim, so the prefix assertion needs them. Rows with
-        // non-pipe segments before the producer must have patterns that don't match those
-        // segments' own output, which the authentic pipeline's grep never sees.
         while start > 0
             && matches!(
                 segments[start - 1].1.as_str(),
@@ -4292,7 +3816,7 @@ mod parity_tests {
     }
 
     /// Rejoin `(segment, connector)` pairs from `start` on, prefixed by that segment's own
-    /// connector — the verbatim-tail shape both tail helpers share.
+    /// connector.
     fn rejoin_from(segments: &[(String, String)], start: usize) -> String {
         let mut out = format!(" {}", segments[start].1);
         for (seg, conn) in &segments[start + 1..] {
@@ -4324,8 +3848,8 @@ mod parity_tests {
         Vec<GrepOutcome>,
     );
 
-    /// Analyze and join as the production caller does for this parity lane's platform, so the
-    /// assertions read one command's rewrite. The executable path it names is a stand-in.
+    /// Analyze and join as the production caller does, so the assertions read one command's
+    /// rewrite. The executable path is a stand-in.
     fn analyze_joined(
         command: &str,
         ws: &Path,
@@ -4351,8 +3875,6 @@ mod parity_tests {
         ))
     }
 
-    /// Assert the engine's output/exit are byte-identical to the real grep. Recursive DIRECTORY
-    /// walks may order files differently across workers, so those compare as sorted line-sets.
     fn assert_parity(command: &str, ws: &Path, home: &Path) {
         let (specs, _, rewritten, _) = analyze_joined(command, ws, home, true)
             .unwrap_or_else(|e| panic!("{command}: expected servable, got {}", e.reason));
@@ -4405,8 +3927,8 @@ mod parity_tests {
         Some(rejoin_from(&segments, gidx))
     }
 
-    /// stdin-fed parity: capture the producer's stream through a real shell, then feed the
-    /// same bytes to the engine and the real grep.
+    /// stdin-fed parity: capture the producer's stream through a real shell, then feed the same
+    /// bytes to the engine and the real grep.
     fn assert_stdin_parity(
         command: &str,
         spec: &EngineSpec,
@@ -4429,9 +3951,8 @@ mod parity_tests {
         let (stream, _, _) = real_run_shell(&producer, ws, home);
         let (eout, eerr, ecode, stream_bytes) = engine_run_with_stdin(spec, &stream);
         let (rout, rerr, rcode) = real_run_fallback_with_stdin(spec, &stream);
-        // Pins the stream-size marker chain. The count is the searcher's bytes through the
-        // CountingReader — the head is re-read through it, so an EOF read reports the exact
-        // stream length; only -m/-l early stops report a bounded prefix.
+        // Pins the stream-size marker chain: the count is the searcher's bytes through the
+        // CountingReader.
         if spec.report_stream_bytes {
             match stream_bytes {
                 Some(n) if stream.len() <= BINARY_WINDOW => {
@@ -4451,12 +3972,8 @@ mod parity_tests {
         assert_eq!(ecode, rcode, "exit mismatch for {command}");
     }
 
-    /// A member whose output `sh` sends to a file: the engine's own stdout, handed the same
-    /// redirect, must be byte-identical to what the ORIGINAL shell left in `target`, and the
-    /// other stream must reach both captures identically. Output redirects only (`>`, `>>`,
-    /// `&>`; a `2>` row is pinned by `unix_operator_pins`) and stderr-free rows. Reproduces
-    /// the shell's write only below [`OUTPUT_CAP`]: the harness can never select
-    /// [`StdoutDest::File`], so an oversized row would compare a capped stream to the file.
+    /// A member whose output `sh` sends to a file: the engine's stdout, handed the same redirect,
+    /// must be byte-identical to what the ORIGINAL shell left in `target`.
     fn assert_redirect_parity(command: &str, target: &str, ws: &Path, home: &Path) {
         let (specs, _, rewritten, _) = analyze_joined(command, ws, home, false)
             .unwrap_or_else(|e| panic!("{command}: expected servable, got {}", e.reason));
@@ -4511,12 +4028,8 @@ mod parity_tests {
         assert_eq!(err.reason.to_string(), reason, "{command}");
     }
 
-    /// The differential parity matrix, cut into shards so its rows run in parallel. Every row still
-    /// runs — the rows are the oracle — but one test would hold a single harness thread for the
-    /// whole matrix, and the engine's serve verdict is per-thread, so the shards cannot interfere.
-    ///
-    /// The list of shard names is the only spelling: it generates both the `#[test]`s and
-    /// [`PARITY_SHARDS`], so a shard cannot exist without its test nor its test without a shard.
+    /// The differential parity matrix, sharded so its rows run in parallel instead of on one
+    /// harness thread.
     macro_rules! parity_shards {
         ($($name:ident),+ $(,)?) => {
             parity_shards!(@shard 0usize; $($name),+);
@@ -4533,10 +4046,6 @@ mod parity_tests {
         };
     }
 
-    /// One shard of the matrix: every row it covers, with the failures of all of them reported
-    /// together — a row that panics does not hide the ones after it. The `#[test]`s
-    /// [`parity_shards`] generates are the shards; a shard that covers no rows fails rather than
-    /// passing.
     #[expect(clippy::too_many_lines)] // the row table is the oracle
     fn parity_shard(shard: usize) {
         const ROWS: &[&str] = &[
@@ -4582,8 +4091,8 @@ mod parity_tests {
             // an in-file break (`--` between the groups of one file) and a cross-file one together
             "grep -n -A1 -B1 'b\\|h' ctx.txt a.txt",
             "grep -C0 foo a.txt b.txt", // zero context: no separator
-            // counting and listing modes print none (contexts accepted but ignored); binary
-            // notices are neither printed around nor counted as printed output
+            // counting and listing modes print none (contexts ignored); binary notices are neither
+            // printed around nor counted.
             "grep -C1 needle sub/s.txt bindir/bin1.dat bindir/bin4.dat", // notices after a block: none at all
             "grep -C1 needle bindir/bin1.dat sub/s.txt", // a notice first: none before the block
             "grep -C1 needle sub/s.txt bindir/bin1.dat walkctx/small.txt", // notice between: one, before the last block
@@ -4693,8 +4202,6 @@ mod parity_tests {
             "grep -lr needle bindir",
             "grep -clr needle bindir",
             "grep -cs x missing.txt a.txt", // -s suppresses stderr, counts print, exit 2
-            // Binary + invalid-UTF-8 match line: byte-oriented detection must count the match
-            // and -a must print the raw line — the per-line UTF-8 gate must not poison it.
             "grep -rn needle bindir/bin5.dat bindir/bin4.dat",
             "grep -a needle bindir/bin5.dat bindir/bin4.dat",
             "grep -rn needle bindir/bin5.dat bindir/bin6.dat",
@@ -4763,10 +4270,9 @@ mod parity_tests {
             "grep -rn needle '~/htree'", // literal path, no such file (stderr row)
             "grep -rn needle '~user'",   // literal path, no such file (stderr row)
             "grep -rn needle ~/\"htree\"", // mixed form: `~/` expands, quoted rest joins
-            // any-length pipelines: any tail is served verbatim, with grep member parity (tails
-            // are never analyzed: second greps, grep introducers, 3+ members). Under 2>&1
-            // engine stderr is buffered to finish while BSD emits at operand-open, so
-            // missing-first or order-sensitive tails diverge — accepted residual
+            // any-length pipelines: any tail is served verbatim (tails are never analyzed); under
+            // 2>&1 engine stderr is buffered to finish while BSD emits at operand-open, so
+            // order-sensitive tails diverge — accepted
             "grep -rn x plain | wc -l",
             "grep -rn x plain | tail -2",
             "grep -rn x plain | sort",
@@ -4780,8 +4286,6 @@ mod parity_tests {
         ];
 
         let (_tmp, ws, home) = fixture();
-        // Rows are dealt round-robin, so a shard is empty only when the list above names more
-        // shards than the matrix has rows.
         let rows: Vec<&str> = ROWS
             .iter()
             .skip(shard)
@@ -4820,8 +4324,6 @@ mod parity_tests {
         differential_parity_matrix_shard_5,
     }
 
-    /// The glued spellings, observed end-to-end: the rewrite's own stream lands in the file
-    /// the command glued the operator to, and a backgrounded search keeps what follows its `&`.
     #[test]
     fn glued_operator_and_background_parity() {
         let (_tmp, ws, home) = fixture();
@@ -4868,16 +4370,11 @@ mod parity_tests {
         }
         assert_parity("grep -rn x plain & wait", &ws, &home);
 
-        // A comment takes the rest of its line with it: the served search is the separated
-        // spelling's word set, and the original's `sh` runs nothing after the `#`.
         assert_parity("grep -rn x plain # note & echo TAIL-RAN", &ws, &home);
     }
 
     #[test]
     fn stdin_m_early_stop_stops_consuming() {
-        // `seq 1 100000 | grep -m1 5`: the match sits inside the 32 KiB head, so a -m1 serve
-        // must stop reading once found. The marker reports consumed bytes, well short of the
-        // full stream.
         let (_tmp, ws, home) = fixture();
         let (specs, _, _, _) =
             analyze_joined("seq 1 100000 | grep -m1 5", &ws, &home, true).expect("servable");
@@ -4951,8 +4448,6 @@ mod parity_tests {
         for row in rows {
             assert_falls_back(row, &ws, &home);
         }
-        // Pinned reason labels: `;;` is a case terminator (compound, not an empty member);
-        // empty pipeline members stay rejected; non-grep pipelines are "no grep".
         assert_falls_back_reason(
             "case $x in a) grep x a.txt;; esac",
             &ws,
@@ -4975,8 +4470,8 @@ mod parity_tests {
         );
         assert_falls_back_reason("cat a.txt | grep foo -", &ws, &home, "stdin with operands");
         assert_falls_back_reason("printf 'x' | grep -r foo", &ws, &home, "stdin with -r");
-        // Any-length pipelines with a single-file first grep fall back for the perf gate, not
-        // the pipeline shape.
+        // Any-length pipelines with a single-file first grep fall back for the perf gate, not the
+        // pipeline shape.
         assert_falls_back_reason("grep x a.txt | head -1 | wc -l", &ws, &home, "single file");
         assert_falls_back_reason("grep x a.txt | grep y", &ws, &home, "single file");
         assert_falls_back_reason("grep x a.txt | xargs grep y", &ws, &home, "single file");
@@ -4984,8 +4479,6 @@ mod parity_tests {
 
     #[test]
     fn per_segment_skip_with_served_sibling() {
-        // A single-file grep (perf gate) does not poison a sibling servable recursive grep:
-        // the unservable member is kept verbatim and the whole command is served.
         let (_tmp, ws, home) = fixture();
         let (specs, _, rewritten, outcomes) =
             analyze_joined("grep x a.txt; grep -rn needle sub", &ws, &home, false)
@@ -5031,8 +4524,8 @@ mod parity_tests {
 
     #[test]
     fn exclusion_delta_is_rg_default() {
-        // An approved delta: recursive walks skip hidden/gitignored content; explicit operands
-        // are always searched.
+        // An approved delta: recursive walks skip hidden/gitignored content; explicit operands are
+        // always searched.
         let (_tmp, ws, home) = fixture();
         let (specs, _, _, _) =
             analyze_joined("grep -r x ign", &ws, &home, true).expect("ign walk servable");
@@ -5054,10 +4547,6 @@ mod parity_tests {
         assert!(text.contains("ign/skip.log"), "explicit gitignored: {text}");
     }
 }
-
-// The cd option-skip/target-extract loop is shared with the read-only guard (readonly.rs);
-// these rows pin the three-state scan and the engine's fail-closed mapping. The guard's own
-// fail-closed arm is pinned by `cd_extra_operands_fail_closed`.
 
 #[cfg(test)]
 mod cd_scan_pins {
@@ -5118,10 +4607,6 @@ mod cd_scan_pins {
     }
 }
 
-// The Windows matcher is pure Rust, so the host's own `fnmatch` is what it is pinned
-// against; both have the semantics the unix lane uses (filters and glob expansion), and the
-// cross-product below — malformed spellings included — is this matcher's whole semantics pin.
-
 #[cfg(all(test, unix))]
 mod windows_fnmatch_parity {
     use super::*;
@@ -5161,9 +4646,6 @@ mod windows_fnmatch_parity {
     }
 }
 
-// Both splitters run the shared core (shell::segment_command); these rows pin the two
-// policies' deliberate divergence so a silent swap fails loudly (unifying them is separate).
-
 #[cfg(test)]
 mod segmenter_pins {
     use super::super::extract_command_segments;
@@ -5190,7 +4672,7 @@ mod segmenter_pins {
         }
 
         // (input, grep (segment, connector) pairs) — grep errors on empty members (except blank
-        // lines and `;;` case-arm terminators) and always preserves backslashes.
+        // lines and `;;`) and preserves backslashes.
         let grep_ok: &[(&str, &[(&str, &str)])] = &[
             // Backslash always preserved: dropping `\*` would turn the operand into a glob.
             ("grep \\*.txt a.txt", &[("grep \\*.txt a.txt", "")]),
@@ -5217,16 +4699,13 @@ mod segmenter_pins {
     }
 }
 
-// The platform split in these helpers keeps a unix answer unix-shaped: `\` is an ordinary
-// filename character there, and a walked entry is always `/`-joined.
-
 #[cfg(test)]
 mod platform_string_pins {
     use super::*;
 
-    /// One canonicalization for both sides of the cwd gate: on Windows the verbatim (`\\?\`)
-    /// prefix is stripped so tracked and displayed paths stay naturally spelled, and a path
-    /// that cannot be canonicalized falls back to its lexical spelling.
+    /// One canonicalization for both sides of the cwd gate: on Windows the verbatim (`\\?\`) prefix
+    /// is stripped so tracked and displayed paths stay naturally spelled; an uncanonicalizable path
+    /// falls back to its lexical spelling.
     #[test]
     fn canonical_or_lexical_strips_the_windows_verbatim_prefix() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -5259,11 +4738,9 @@ mod writer_pins {
         bytes.clone()
     }
 
-    /// The redirected walk's hand-off points (the one path where the engine writes a result
-    /// it cannot hold): a full chunk goes at a record end, a run under one flush (`-o`) hands
-    /// over between records, and the entry end hands over the rest — nothing outlives its file,
-    /// nothing is dropped, and no half-record is handed over. No block is opened here, so the
-    /// merge adds no separator.
+    /// The redirected walk's hand-off points (the one path where the engine writes a result it
+    /// cannot hold): a full chunk goes at a record end, a run under one flush (`-o`) between
+    /// records, the entry end the rest. No block is opened here, so the merge adds no separator.
     #[test]
     fn chunked_walk_sink_hands_off_whole_records_at_record_and_entry_ends() {
         let mut member = Output::new(OutputSink::Buffer(Vec::new()), StdoutDest::File);
@@ -5335,9 +4812,9 @@ mod writer_pins {
         assert_eq!(member_stdout(&shared).len(), start + group * line.len());
     }
 
-    /// The between-files separator is decided at the merge point, under the member's lock: the
-    /// opening hand-off asks for it, so the member's first block is never preceded by one, a
-    /// further file's block always is, and that file's later chunks add none.
+    /// The between-files separator is decided at the merge point under the member's lock: the
+    /// opening hand-off asks for it, so a first block is never preceded by one, a further file's
+    /// block always is, and that file's later chunks add none.
     #[test]
     fn the_merge_point_owns_the_between_files_separator() {
         let mut member = Output::new(OutputSink::Buffer(Vec::new()), StdoutDest::File);
@@ -5364,8 +4841,8 @@ mod writer_pins {
             b"one:needle\n--\ntwo:needle\ntwo:more\n"
         );
 
-        // An entry that writes only stderr opens no block: no separator, and the
-        // member's stdout is untouched.
+        // An entry that writes only stderr opens no block: no separator, and the member's stdout is
+        // untouched.
         out.write_err("grep: gone.txt: No such file or directory\n");
         out.hand_off();
         assert_eq!(
@@ -5374,12 +4851,12 @@ mod writer_pins {
         );
     }
 
-    /// The destination decides what the result is worth — not the search. A captured member
-    /// stops at [`OUTPUT_CAP`]; a file the command redirects into gets the whole stream.
+    /// The destination decides what the result is worth, not the search: a captured member stops at
+    /// [`OUTPUT_CAP`], a redirected file gets it all.
     #[test]
     fn the_destination_decides_whether_the_result_is_cut() {
-        // ~380 KiB of short match lines: long enough to cross the cap, short enough that the
-        // cut lands mid-line either way.
+        // ~380 KiB of short match lines: long enough to cross the cap, short enough that the cut
+        // lands mid-line either way.
         const LINES: usize = 4000;
         let (_tmp, ws, _home) = serve_fixture();
         let line = "needle ".to_string() + &"x".repeat(90) + "\n";
@@ -5388,8 +4865,8 @@ mod writer_pins {
         let other = ws.join("nomatch.txt");
         fs::write(&other, "nothing here\n").expect("second operand");
 
-        // The spec is written rather than analyzed: this pin is about the writer, and `-h`
-        // keeps the rendered length equal to the matching lines.
+        // The spec is written rather than analyzed: this pin is about the writer, and `-h` keeps
+        // the rendered length equal to the lines.
         let operand = |name: &str, path: &Path| Operand {
             display: name.to_string(),
             resolved: path.to_string_lossy().into_owned(),
@@ -5455,8 +4932,8 @@ mod writer_pins {
     }
 }
 
-// Both platforms are driven from this host: the platform is a value. The unix rows pin the
-// argv hand-off and the single-file perf gate; the Windows rows pin the scratch-file hand-off.
+// Both platforms are driven from this host: unix rows pin the argv hand-off, Windows rows the
+// scratch file.
 
 // One gate for the whole harness: the pin modules below share these fixtures.
 #[cfg(test)]
@@ -5471,8 +4948,8 @@ mod test_support {
         parity::publish_for_test((true, true, true));
     }
 
-    /// The non-empty records of a search result (`--null`/`-z` terminator included),
-    /// byte-sorted: the ordering-insensitive comparison the recursive rows use.
+    /// The non-empty records of a search result (`--null`/`-z` terminator included), byte-sorted:
+    /// the ordering-insensitive comparison the recursive rows use.
     #[cfg(target_os = "macos")]
     pub(super) fn sorted_lines(bytes: &[u8]) -> Vec<&[u8]> {
         let mut records: Vec<&[u8]> = bytes
@@ -5483,8 +4960,8 @@ mod test_support {
         records
     }
 
-    /// The temp tree the platform pin modules serve against: a workspace and a home beside
-    /// it. Bind the TempDir for the whole test.
+    /// The temp tree the platform pin modules serve against: a workspace and a home beside it. Bind
+    /// the TempDir for the whole test.
     pub(super) fn serve_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         open_the_gate();
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -5497,9 +4974,9 @@ mod test_support {
         (tmp, ws, home)
     }
 
-    /// Serve `command` on `platform` with the engine probe bypassed and require a rewrite with
-    /// no refusal — the "this command is served" primitive both platform pin modules build on.
-    /// Returns the rewrite and the scratch spec files, which the caller owns via [`SpecFiles`].
+    /// Serve `command` on `platform` with the probe bypassed and require a rewrite with no refusal
+    /// — the "this command is served" primitive both platform pin modules build on. Returns the
+    /// rewrite and the scratch spec files, owned by the caller via [`SpecFiles`].
     pub(super) fn served(
         command: &str,
         ws: &Path,
@@ -5520,8 +4997,8 @@ mod test_support {
     }
 
     /// Run the engine in-process on one spec; returns (stdout, stderr, code). `run_engine` is
-    /// deliberately not used: it restores the process-wide SIGPIPE disposition (shared with
-    /// tests expecting `EPIPE`) and execs the real `grep` on a cannot-serve path.
+    /// deliberately not used: it restores the process-wide SIGPIPE disposition (shared with tests
+    /// expecting `EPIPE`) and execs the real `grep` when it cannot serve.
     #[cfg(unix)]
     pub(super) fn engine_run(spec: &EngineSpec) -> (Vec<u8>, Vec<u8>, i32) {
         let (out, err, code, _) = engine_run_with_stdin(spec, &[]);
@@ -5529,7 +5006,7 @@ mod test_support {
     }
 
     /// Run the engine in-process feeding explicit stdin bytes; returns (stdout, stderr, code,
-    /// stripped stream-byte count), the last pinning the stream-size marker chain.
+    /// stripped byte count).
     #[cfg(unix)]
     pub(super) fn engine_run_with_stdin(
         spec: &EngineSpec,
@@ -5579,8 +5056,8 @@ mod test_support {
         })
     }
 
-    /// The tracked cwd recorded in a Windows rewrite's spec — the cwd the engine's gate
-    /// compares against. `files` is the rewrite's spec-file list.
+    /// The tracked cwd recorded in a Windows rewrite's spec; `files` is the rewrite's spec-file
+    /// list.
     pub(super) fn spec_cwd(files: &[PathBuf]) -> String {
         let path = files.first().expect("the rewrite scratched a spec file");
         let json = fs::read_to_string(path).expect("spec file readable");
@@ -5595,8 +5072,8 @@ mod read_only_serve_pins {
     use super::super::readonly::{CheckContext, check_command};
     use super::*;
 
-    /// Serve `command` on `platform` and assert the read-only guard accepts the rewrite.
-    /// Returns the rewrite and the scratch spec files the caller must drop.
+    /// Serve `command` on `platform` and assert the read-only guard accepts the rewrite. Returns
+    /// the rewrite and the scratch spec files the caller must drop.
     fn served_and_guard_accepted(
         command: &str,
         ws: &Path,
@@ -5627,8 +5104,8 @@ mod read_only_serve_pins {
         );
         assert!(files.is_empty(), "unix serves the spec by argv");
 
-        // The operator shapes the unix word reading hands back to the shell must clear the
-        // guard too: a rewrite it rejects is silently dropped.
+        // The operator shapes the unix word reading hands back to the shell must clear the guard
+        // too: a rewrite it rejects is silently dropped.
         for (command, tail) in [
             ("grep -rn needle . & echo done", "& echo done"),
             ("grep -rn needle . &", " &"),
@@ -5684,9 +5161,9 @@ mod read_only_serve_pins {
         }
     }
 
-    /// cmd.exe's cwd family is tracked the way `cd` is — `pushd <dir>` and `chdir <dir>` both
-    /// change to that directory — so a search after one is served against the right cwd. The
-    /// verb is read through the same folded key, so `CD` and a quoted verb are that builtin.
+    /// cmd.exe's cwd family is tracked like `cd` — `pushd <dir>` and `chdir <dir>` both change to
+    /// that directory — so a later search is served against the right cwd. The verb is read through
+    /// the same folded key, so `CD` and a quoted verb are that builtin.
     #[test]
     fn windows_tracks_pushd_and_chdir_like_cd() {
         let (_tmp, ws, home) = serve_fixture();
@@ -5708,8 +5185,8 @@ mod read_only_serve_pins {
         }
     }
 
-    /// The executable spelling a real Windows install has — a space and parentheses — must
-    /// clear the guard too.
+    /// The executable spelling a real Windows install has — a space and parentheses — must clear
+    /// the guard too.
     #[test]
     fn the_guard_accepts_a_windows_installed_executable_spelling() {
         let (_tmp, ws, _home) = serve_fixture();
@@ -5733,9 +5210,8 @@ mod read_only_serve_pins {
     }
 }
 
-// The rewrite and the plan are two renderings of one per-member decision. The guard is that
-// they agree: a plan whose members were not the line's would report output from somewhere the
-// agent did not ask about.
+// The rewrite and the plan must agree: a plan with other members would report output from somewhere
+// the agent never asked about.
 
 #[cfg(test)]
 mod plan_pins {
@@ -5763,8 +5239,8 @@ mod plan_pins {
         (rewritten, plan, serve.spec_files)
     }
 
-    /// One plan member, flattened out of its step: a fold's text splits back into the members
-    /// cmd.exe reads, an own-image step is compared by the argv it is spawned with.
+    /// One plan member flattened out of its step: a fold's text splits back into members, an
+    /// own-image step is compared by its argv.
     enum Planned {
         Shell(String),
         Own(Vec<String>, Vec<String>),
@@ -5817,14 +5293,11 @@ mod plan_pins {
         cwds: Option<&'static [ExpectedCwd]>,
     }
 
-    /// The drift guard: the rendered rewrite IS the plan, read back with cmd.exe's own model.
-    /// Every fold's members are byte-identical to the rewrite's, every own-image step delivers
-    /// exactly the argv the runner spawns (`[exe] ++ args ++ redirects`), the connectors are the
-    /// plan's, and every step's cwd is the one the analyzer tracked.
-    ///
-    /// One exception, the divergence [`plan`] names: a member carried verbatim keeps the
-    /// agent's spelling of the image (`mahbot -V`) while the plan spawns the absolute path, so
-    /// that word is compared by the file it names and everything after it byte for byte.
+    /// The drift guard: the rendered rewrite IS the plan, read back with cmd.exe's own model —
+    /// members byte-identical, every own-image step delivering the argv the runner spawns, the
+    /// connectors and every tracked cwd. One exception, the divergence [`plan`] names: a verbatim
+    /// member keeps the agent's spelling of the image (`mahbot -V`) while the plan spawns the
+    /// absolute path, so that word is compared by the file it names.
     #[test]
     #[expect(clippy::too_many_lines)] // one cohesive table over the rewrite/plan pairs
     fn the_plan_matches_the_rewritten_line() {
@@ -5946,9 +5419,9 @@ mod plan_pins {
                             .chain(redirects.iter().map(|token| windows::unquote_word(token)))
                             .collect();
                         if delivered != expected {
-                            // The named divergence: a verbatim member keeps the agent's spelling of
-                            // the image while the plan spawns the absolute path. The word must name
-                            // the same file and every word after it must be identical.
+                            // The named divergence: a verbatim member keeps the agent's image
+                            // spelling while the plan spawns the absolute path, so that word is
+                            // compared by file.
                             assert_eq!(
                                 delivered.len(),
                                 expected.len(),
@@ -6009,8 +5482,8 @@ mod plan_pins {
     }
 }
 
-// The reading the module header states, observed from both sides: which text the member is
-// served on, and that the operator is handed back to the shell to perform.
+// The header's reading observed from both sides: which text the member is served on, and that the
+// operator is handed back to the shell.
 
 #[cfg(all(test, unix))]
 mod unix_operator_pins {
@@ -6022,8 +5495,8 @@ mod unix_operator_pins {
     /// The stand-in's own exit status: a row can tell whether the shell waited for the member.
     const ENGINE_EXIT: i32 = 7;
 
-    /// A stand-in for the engine binary the rewrite names, answering on both streams so a row
-    /// can see which stream the shell routed where.
+    /// A stand-in for the engine binary the rewrite names, answering on both streams so a row can
+    /// see which stream the shell routed where.
     fn engine_stub(dir: &Path) -> String {
         let path = dir.join("mahbot-engine-stub");
         fs::write(
@@ -6047,7 +5520,7 @@ mod unix_operator_pins {
         let engine = engine_stub(tmp.path());
 
         // The comment's side: nothing it swallowed runs, its `&` never backgrounds the member.
-        // (command, stdout, status, whether the swallowed tail survives)
+        // (command, stdout, status, swallowed tail survives)
         let rows: &[(&str, &str, i32, bool)] = &[
             (
                 "grep -rn needle . # note & echo TAIL-RAN",
@@ -6105,8 +5578,8 @@ mod unix_operator_pins {
             );
         }
 
-        // The redirect lands in the file it named, where `sh` would have written it.
-        // (command, target, what the target receives, stdout)
+        // The redirect lands in the file it named, where `sh` would have written it. (command,
+        // target, what the target receives, stdout)
         let rows: &[(&str, &str, &str, &str)] = &[
             ("grep -rn needle>out.txt .", "out.txt", "ENGINE-OUT\n", ""),
             ("grep -rn needle>>out.txt .", "out.txt", "ENGINE-OUT\n", ""),

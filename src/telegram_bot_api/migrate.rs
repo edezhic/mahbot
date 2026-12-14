@@ -1,12 +1,11 @@
-//! The switch between Telegram's cloud Bot API and the locally served one, as a
-//! journal that survives a crash.
+//! The switch between Telegram's cloud Bot API and the locally served one, as a journal that
+//! survives a crash.
 //!
-//! A switch is a sequence of steps with exactly one irreversible point per direction:
-//! leaving the cloud (`logOut`) on the way in, and leaving the local server on the way
-//! back. The journal records the facts that cannot be re-derived — the side the switch
-//! started from, whether the cloud `logOut` was issued and ran, and whether the bot has
-//! left the local server — so a resumed switch neither re-enters the cloud nor routes
-//! the transport to a server the bot is not logged into.
+//! A switch has exactly one irreversible point per direction: leaving the cloud (`logOut`) on the
+//! way in, leaving the local server on the way back. The journal records what cannot be re-derived
+//! — the side it started from, whether the `logOut` was issued and ran, whether the bot left the
+//! local server — so a resumed switch neither re-enters the cloud nor routes the transport to a
+//! server the bot is not logged into.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,82 +13,68 @@ use super::{Health, Mode, api_cause, credentials, set_status};
 use crate::channels::channel_registry;
 use crate::channels::telegram::NAME;
 
-/// How a step that failed may be retried.
 enum Step {
-    /// Waiting for the owner: retrying cannot help.
     Blocked(String),
-    /// Worth another attempt.
     Retry(String),
-    /// The listener is still finishing the batch it held: the bot is served the whole time,
-    /// so this is not a failure and must not spend a retry.
     Draining(String),
 }
 
 /// The switch a crash interrupted, as the config row keeps it.
 #[derive(Default, Serialize, Deserialize)]
-// One flag per durable fact of the switch: folding them into one state machine would lose
-// the independent progress a resumed switch reads.
+// One flag per durable fact: folding them into one state machine would lose the independent
+// progress a resumed switch reads.
 #[expect(clippy::struct_excessive_bools)]
 pub(super) struct Journal {
-    /// The side the bot was on when the switch was requested. Recorded rather than inferred: a
-    /// switch back starts on the local server with neither leave recorded.
+    /// The side the bot was on when the switch was requested, recorded rather than inferred.
     #[serde(default)]
     pub(super) from: String,
     pub(super) target: String,
-    /// The cloud `logOut` request was issued. Its answer may have been lost with the process,
-    /// which is what tells a resumed attempt that `Unauthorized` means the bot has left.
+    /// The cloud `logOut` request was issued; its answer may have been lost with the process.
     #[serde(default)]
     pub(super) cloud_logout_started: bool,
-    /// The bot has left the cloud. Never repeat the cloud `logOut`: a stray cloud call
-    /// re-logs the bot in there and splits its updates.
+    /// The bot has left the cloud. Never repeat the cloud `logOut` — a stray cloud call re-logs the
+    /// bot in and splits its updates.
     #[serde(default)]
     pub(super) cloud_logged_out: bool,
     #[serde(default)]
     pub(super) local_left: bool,
-    /// The intake record was cleared for this switch. Recorded so a failed purge is retried
-    /// instead of leaving rows whose `update_id`s would swallow the next server's events.
+    /// The intake record was cleared, so a failed purge is retried instead of leaving ids that
+    /// would swallow the next server's events.
     #[serde(default)]
     pub(super) intake_cleared: bool,
-    /// Why the switch is waiting for the owner.
     #[serde(default)]
     pub(super) blocked: Option<String>,
-    /// The `api_id`/`api_hash` fingerprint a rejection was about: a retry with the same pair
-    /// cannot succeed, so it is not attempted.
+    /// The fingerprint a rejection was about: a retry with the same pair cannot succeed.
     #[serde(default)]
     pub(super) blocked_credentials: Option<String>,
     #[serde(default)]
     pub(super) notice_sent: bool,
-    /// The completion message, kept until it reaches the owner: a message that could not be
-    /// delivered is retried from here — clearing the journal first would lose it.
+    /// The completion message, kept until it reaches the owner.
     #[serde(default)]
     pub(super) notice: Option<String>,
-    /// The completion message needs no further attempt (it arrived, or its attempts ran out).
-    /// Recorded before the journal is cleared, so a failing clear cannot resend it.
+    /// The completion message needs no further attempt; recorded before the journal is cleared.
     #[serde(default)]
     pub(super) notice_settled: bool,
     /// Delivery attempts for [`Self::notice`]: an unreachable owner chat must not retry forever.
     #[serde(default)]
     pub(super) notice_attempts: u32,
-    /// Retryable attempts since the request.
     #[serde(default)]
     pub(super) attempts: u32,
 }
 
 impl Journal {
-    /// The side this switch started from; `None` for a row nothing wrote.
     pub(super) fn origin_mode(&self) -> Option<Mode> {
         Mode::parse(&self.from)
     }
 
-    /// The mode this switch is heading to. Strict on purpose: an unreadable target must not be
-    /// read as "back to the cloud", the one direction that would route the transport to a server
-    /// the bot has left.
+    /// The mode this switch heads to. Strict on purpose: an unreadable target must not read as
+    /// "back to the cloud".
     pub(super) fn target_mode(&self) -> Option<Mode> {
         Mode::parse(&self.target)
     }
 
-    /// Whether the block may be reconsidered: a cause that is gone clears by itself, while a
-    /// rejected pair that was not replaced cannot be retried into success.
+    /// Whether the block may be reconsidered: a rejected pair that was not replaced cannot be
+    /// retried.
     pub(super) fn block_may_clear(&self) -> bool {
         let Some(reason) = self.blocked.as_deref() else {
             return true;
@@ -101,8 +86,7 @@ impl Journal {
     }
 
     /// Whether the intake record has to be cleared: once the bot has actually left the side this
-    /// journey started on. Clearing it while the bot is still there would process an unconfirmed
-    /// update twice, and both servers number updates independently.
+    /// journey started on.
     pub(super) fn intake_must_be_purged(&self) -> bool {
         if self.intake_cleared {
             return false;
@@ -113,14 +97,12 @@ impl Journal {
         }
     }
 
-    /// Whether every step is done and only the chat message remains: nothing about the bot is in
-    /// flight any more, but the journal carries the message across a restart.
+    /// Whether every step is done and only the chat message remains.
     pub(super) fn finishing(&self) -> bool {
         self.notice.is_some() || self.notice_settled
     }
 }
 
-/// The journal, when a switch has not finished.
 pub(super) fn current() -> Option<Journal> {
     serde_json::from_str(crate::config::CONFIG.telegram_local_migration()?.trim()).ok()
 }
@@ -129,25 +111,22 @@ pub(super) fn pending() -> bool {
     current().is_some()
 }
 
-/// Whether the switch is waiting for the owner: a blocked switch is not retried on a tick.
 pub(super) fn is_blocked() -> bool {
     current().is_some_and(|journal| journal.blocked.is_some())
 }
 
-/// Whether every step of the switch is done and only its chat message is pending.
 pub(super) fn finishing() -> bool {
     current().is_some_and(|journal| journal.finishing())
 }
 
-/// The fingerprint of the pair configured right now: corrected values are retried, unchanged
-/// ones are not.
+/// The fingerprint of the pair configured right now: corrected values are retried, unchanged ones
+/// are not.
 fn current_pair_fingerprint() -> String {
     let (api_id, api_hash) = super::credentials();
     super::server::credentials_fingerprint(&api_id, &api_hash)
 }
 
-/// Whether the switch is waiting for a pair Telegram already refused: the one state in which
-/// starting a listener or a server cannot succeed.
+/// Whether the switch waits on a pair Telegram already refused.
 pub(super) fn waiting_on_rejected_pair() -> bool {
     current().is_some_and(|journal| journal.blocked.is_some() && !journal.block_may_clear())
 }
@@ -177,21 +156,16 @@ fn switch_lock() -> &'static tokio::sync::Mutex<()> {
     SWITCH.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// Record the decision and begin the switch.
-///
-/// The write is serialized with a running switch: the journal and the mode are
-/// one decision, and a second request landing between them would leave the two
-/// disagreeing about which way the bot is going.
+/// Record the decision and begin the switch. The write is serialized with a running switch: the
+/// journal and the mode are one decision.
 pub(super) async fn start(target: Mode) -> anyhow::Result<()> {
     let _guard = switch_lock().lock().await;
     let journal = requested(current(), super::serving_mode(), target);
-    // The journal first: it is the decision, and a crash between the two writes
-    // leaves a switch with nothing recorded as its goal otherwise.
+    // The journal first: it is the decision, and a crash between the two writes would leave the
+    // switch with no goal.
     save(&journal).await?;
-    // The mode row is the same decision but a separate write, and it is re-asserted
-    // when the switch completes ([`finish_notice`]): a failure here must not report
-    // the switch as not started — the supervisor is already resuming it — so the
-    // mismatch is logged and repaired instead of passed to the owner.
+    // The mode row is a separate write, re-asserted when the switch completes: a failure here must
+    // not report the switch as not started.
     if let Err(e) = crate::config::persist_settled_string_field(
         crate::config::CONFIG_KEY_TELEGRAM_LOCAL_SERVER,
         target.as_str(),
@@ -212,23 +186,14 @@ pub(super) async fn start(target: Mode) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The journal a request for `target` starts from.
-///
-/// A retry of the direction already under way keeps the journey's origin and every
-/// step it recorded — re-stamping them would reset progress and could flip which
-/// side the transport serves. A *reversal* is a new journey: it starts where the
-/// bot actually is now, and its intake record starts unpurged because the side it
-/// is going back to has accumulated its own ids since.
+/// The journal a request for `target` starts from. A retry of the direction under way keeps the
+/// origin and every recorded step; a reversal is a new journey from where the bot is now.
 fn requested(existing: Option<Journal>, serving: Mode, target: Mode) -> Journal {
     let mut journal = existing.unwrap_or_default();
     let retry = journal.origin_mode().is_some() && journal.target_mode() == Some(target);
     if !retry {
         journal.from = serving.as_str().to_string();
-        // Every step fact describes the side this journey started from, so none of
-        // it survives a reversal: a cloud `logOut` the other direction issued would
-        // let this one cut over before it left, and a leave it recorded would flip
-        // which side serves. A reversal's intake record starts unpurged too — the
-        // side it is going back to has accumulated its own ids since.
+        // No step fact survives a reversal: each describes the side this journey started from.
         journal.cloud_logout_started = false;
         journal.cloud_logged_out = false;
         journal.local_left = false;
@@ -239,34 +204,29 @@ fn requested(existing: Option<Journal>, serving: Mode, target: Mode) -> Journal 
     journal.blocked_credentials = None;
     journal.attempts = 0;
     journal.notice_sent = false;
-    // A message a previous journey left undelivered belongs to that journey: this
-    // one produces its own when it finishes.
+    // A message a previous journey left undelivered belongs to that journey.
     journal.notice = None;
     journal.notice_settled = false;
     journal.notice_attempts = 0;
     journal
 }
 
-/// How many retryable attempts a switch gets before it is treated as blocked and
-/// the owner is told once. Long enough to outlast the cloud's ~10-minute refusal
-/// to take a bot back after a `logOut`, short enough that a mute bot is explained.
+/// How many retryable attempts a switch gets before the owner is told once: enough to outlast the
+/// cloud's ~10-minute refusal.
 const SWITCH_ATTEMPT_LIMIT: u32 = 15;
 
-/// Continue the pending switch, from whatever step it reached.
 pub(super) async fn resume() {
     let _guard = switch_lock().lock().await;
     let Some(mut journal) = current() else {
         return;
     };
-    // A switch whose steps are done and whose message has not gone out yet: only
-    // the message remains, and it is retried here rather than lost with the journal.
+    // Only the message remains, and it is retried here rather than lost with the journal.
     if journal.finishing() {
         finish_notice(&mut journal).await;
         return;
     }
     if journal.blocked.is_some() {
-        // A block is reconsidered only when its cause can have gone: a retry with
-        // the pair Telegram just refused cannot succeed, so it is not attempted.
+        // A block is reconsidered only when its cause can have gone.
         if !journal.block_may_clear() {
             return;
         }
@@ -292,9 +252,8 @@ pub(super) async fn resume() {
         }
         Err(Step::Blocked(reason)) => block(&mut journal, &reason).await,
         Err(Step::Draining(reason)) => {
-            // The bot is served throughout; only the switch waits. Spending the
-            // retry budget here would block a switch requested while a large file
-            // arrives, in the feature built for large files.
+            // The bot is served throughout; spending the retry budget here would block a switch
+            // requested while a large file arrives.
             tracing::info!("Telegram: the switch waits for the listener: {reason}");
         }
         Err(Step::Retry(reason)) => {
@@ -306,20 +265,16 @@ pub(super) async fn resume() {
             if journal.attempts < SWITCH_ATTEMPT_LIMIT {
                 tracing::warn!("Telegram: the switch will be retried: {reason}");
             } else {
-                // Retrying forever in silence leaves a mute bot saying "working…"
-                // with nothing in the chat: past the limit this is the owner's
-                // problem to see, once.
+                // Retrying forever in silence leaves a mute bot saying "working…" with nothing in
+                // the chat.
                 block(&mut journal, &reason).await;
             }
         }
     }
 }
 
-/// Record that the switch waits for the owner, and say so once.
-///
-/// The cause is persisted rather than only shown, so it survives a restart and is
-/// not overwritten by a later probe; a rejected pair is remembered with the values
-/// it was about, so it is not retried until they change.
+/// Record that the switch waits for the owner, and say so once. The cause is persisted rather than
+/// only shown, so it survives a restart.
 async fn block(journal: &mut Journal, reason: &str) {
     journal.blocked = Some(reason.to_string());
     journal.blocked_credentials =
@@ -327,14 +282,10 @@ async fn block(journal: &mut Journal, reason: &str) {
     if let Err(e) = save(journal).await {
         tracing::warn!(error = %e, "Telegram: the switch journal could not be saved");
     }
-    // The cause is all this adds to the health of the side that still serves the
-    // bot — that is that side's own business — and reporting it as down would
-    // misdescribe a transport the owner is using right now.
+    // The cause is all this adds to the health of the side that still serves the bot.
     set_status(|status| status.last_error = Some(reason.to_string()));
     tracing::warn!("Telegram: the switch is waiting for the owner: {reason}");
-    // Told once per episode: the flag is persisted before the send and cleared
-    // again when the send reports it did not reach the owner, so a crash in
-    // between can lose the message but cannot repeat it.
+    // Told once per episode: the flag is persisted before the send, so a crash cannot repeat it.
     if journal.notice_sent {
         return;
     }
@@ -351,10 +302,8 @@ async fn block(journal: &mut Journal, reason: &str) {
     }
 }
 
-/// What the owner is told when the switch cannot go on without him.
-/// The sentence about reachability follows what serves the bot: the side the journal records,
-/// and whether a listener polls for it. A switch blocked before the cutover leaves the bot on
-/// the cloud, and calling it unreachable would be wrong.
+/// What the owner is told when the switch cannot go on without him; reachability follows what
+/// serves the bot.
 fn blocked_notice(reason: &str) -> String {
     let listening = channel_registry().get(NAME).is_some();
     let reachability = match (super::serving_mode(), listening) {
@@ -368,8 +317,6 @@ fn blocked_notice(reason: &str) -> String {
             "The bot is served by the local Bot API server only: if that server cannot reach \
              Telegram, the bot is not reachable until that is fixed."
         }
-        // The same arm covers a server that is not running and one that runs but could not be
-        // logged in: either way nothing polls for the bot.
         (Mode::Local, false) => {
             "The bot cannot be reached right now: nothing is polling for it until the cause \
              above is fixed."
@@ -383,11 +330,9 @@ fn blocked_notice(reason: &str) -> String {
     )
 }
 
-/// Whether a failed cloud `logOut` may be read as "the bot has already left".
-///
-/// Only a resumed attempt can: its earlier request may have gone through before the process
-/// died. The first attempt stays strict — there `Unauthorized` tells a bot that never left
-/// apart from a token that never worked.
+/// Whether a failed cloud `logOut` may be read as "the bot has already left": only a resumed
+/// attempt can. The first attempt stays strict, where `Unauthorized` may mean the token never
+/// worked.
 fn cloud_logout_done(resumed: bool, cause: &str) -> bool {
     resumed
         && api_cause(cause)
@@ -395,12 +340,9 @@ fn cloud_logout_done(resumed: bool, cause: &str) -> bool {
             .contains("unauthorized")
 }
 
-/// Put the cloud listener back after a failed step, while the bot is still on the cloud.
-///
-/// Nothing else rebuilds a listener for that side while the switch is pending, so a step that
-/// fails after the listener was taken away would otherwise leave the bot deaf until a retry.
+/// Put the cloud listener back after a failed step, while the bot is still on the cloud: nothing
+/// else rebuilds it.
 fn restore_cloud_listener() {
-    // A listener that is already polling the cloud is what this asks for.
     if channel_registry().get(NAME).is_some() {
         return;
     }
@@ -409,15 +351,12 @@ fn restore_cloud_listener() {
     }
 }
 
-/// Take the bot out of the cloud, or leave the cloud serving it.
-///
-/// Every step runs before the cutover, so any failure leaves the bot where it was, and the
-/// listener is put back before the retry — except once the cloud has accepted the `logOut`.
+/// Take the bot out of the cloud, or leave the cloud serving it: every step runs before the
+/// cutover.
 async fn leave_cloud(journal: &mut Journal) -> Result<(), Step> {
     let result = release_cloud(journal).await;
-    // A failed write *after* the `logOut` succeeded is not a failure to leave: the in-memory
-    // journal records the leave, and restoring the listener would send a token-bearing request to
-    // the cloud for a bot that has just left — the stray call that splits its updates.
+    // A failed write *after* the `logOut` succeeded is not a failure to leave: restoring the
+    // listener would send a token-bearing request for a bot that has just left.
     if matches!(result, Err(Step::Retry(_))) && !journal.cloud_logged_out {
         restore_cloud_listener();
     }
@@ -433,15 +372,15 @@ async fn release_cloud(journal: &mut Journal) -> Result<(), Step> {
     let Some(token) = crate::config::CONFIG.telegram_bot_token() else {
         return Err(Step::Blocked("Telegram has no bot token configured".into()));
     };
-    // Resolved before the request is recorded: a journal entry is a claim that the `logOut` may
-    // have reached the cloud, so nothing that can still refuse it may come after the write.
+    // Resolved before the request is recorded: nothing that can still refuse it may come after the
+    // write.
     let Some(services) = crate::channels::lifecycle::try_services() else {
         return Err(Step::Blocked(
             "the channel services are not installed — the bot cannot leave the cloud".into(),
         ));
     };
-    // The request is recorded before it is issued: a process killed between the answer and the
-    // journal write would otherwise re-issue a `logOut` the cloud already carried out.
+    // The request is recorded before it is issued, so a killed process never re-issues a `logOut`
+    // the cloud carried out.
     let resumed = journal.cloud_logout_started;
     journal.cloud_logout_started = true;
     save(journal)
@@ -478,8 +417,7 @@ async fn to_local(journal: &mut Journal) -> Result<(), Step> {
     let (api_id, api_hash) = credentials();
     super::validate_credentials(&api_id, &api_hash).map_err(Step::Blocked)?;
     let fingerprint = super::server::credentials_fingerprint(&api_id, &api_hash);
-    // Installed, started and answering while the cloud keeps serving: this touches nothing the
-    // bot is using.
+    // Installed, started and answering while the cloud keeps serving.
     let instance = super::server::ensure(&fingerprint)
         .await
         .map_err(Step::Retry)?;
@@ -488,14 +426,11 @@ async fn to_local(journal: &mut Journal) -> Result<(), Step> {
         leave_cloud(journal).await?;
     }
 
-    // Published only now: the endpoint is what a listener may talk to, and a local listener must
-    // never exist before the bot has left the cloud (a published one would also survive a failed
-    // switch).
+    // Published only now: a local listener must never exist before the bot has left the cloud.
     super::publish_endpoint(instance.port);
 
-    // The two servers number updates independently, so nothing recorded against one may stand in
-    // for the other's events. Cleared after the listener drained, so everything it could hand on
-    // already was.
+    // The two servers number updates independently, so the record is cleared after the listener
+    // drained.
     if journal.intake_must_be_purged() {
         crate::intake_ledger::purge_all(NAME)
             .await
@@ -512,14 +447,13 @@ async fn to_local(journal: &mut Journal) -> Result<(), Step> {
         let reason = e.to_string();
         if super::credentials_rejected(&reason) {
             // Nothing local is serving the bot until the pair is corrected, so the cause is named
-            // now rather than after the server is stopped — the server's own words.
+            // now.
             let cause = api_cause(&reason).to_string();
             set_status(|status| {
                 status.health = Health::Down;
                 status.last_error = Some(cause.clone());
             });
-            // The server caches a failed login for half an hour, so it goes away with the wrong
-            // pair, and its endpoint goes with it so no tick builds a listener against a dead port.
+            // The server caches a failed login for half an hour, and its endpoint goes with it.
             super::server::stop().await;
             return Err(Step::Blocked(cause));
         }
@@ -528,14 +462,12 @@ async fn to_local(journal: &mut Journal) -> Result<(), Step> {
         )));
     }
 
-    // The listener is up and the server accepts the bot: the healthy state, which
-    // the settings line does not report at all.
+    // The listener is up and the server accepts the bot: the healthy state.
     set_status(|status| {
         status.health = Health::Running;
         status.last_error = None;
     });
-    // Kept in the journal until it reaches the owner: this is the last step, so a message that
-    // failed here would otherwise be lost.
+    // Kept in the journal until it reaches the owner: this is the last step.
     journal.notice = Some(format!(
         "✅ MahBot is available again — now through its own local Telegram Bot API server \
          ({}). Large files no longer meet Telegram's cloud limits: up to 2000 MB can be sent, \
@@ -548,18 +480,16 @@ async fn to_local(journal: &mut Journal) -> Result<(), Step> {
     Ok(())
 }
 
-/// Switch the bot back onto the cloud, removing everything local.
-///
-/// The local server's `logOut` is best-effort: a server that cannot reach Telegram or holds
-/// the wrong token must not keep the owner from the one mode that works.
+/// Switch the bot back onto the cloud, removing everything local. The local server's `logOut` is
+/// best-effort: a server that cannot reach Telegram or holds the wrong token must not keep the
+/// owner from the one mode that works.
 async fn to_cloud(journal: &mut Journal) -> Result<(), Step> {
     crate::channels::lifecycle::stop(NAME)
         .await
         .map_err(|e| Step::Draining(e.to_string()))?;
 
     if !journal.local_left {
-        // Only a bot the local server actually served can be left there: a switch that failed
-        // before the cutover published no endpoint. The side the journey started from is that fact.
+        // Only a bot the local server actually served can be left there.
         if journal.origin_mode() == Some(Mode::Local)
             && let (Some(base), Some(token), Some(services)) = (
                 super::local_endpoint(),
@@ -575,21 +505,17 @@ async fn to_cloud(journal: &mut Journal) -> Result<(), Step> {
         {
             tracing::warn!(error = %e, "Telegram: the local server did not release the bot");
         }
-        // Recorded before the state goes away: once gone the bot cannot be asked to leave again,
-        // and this flag is what lets the transport serve the cloud on a later attempt.
+        // Recorded before the state goes away: once gone the bot cannot be asked to leave again.
         journal.local_left = true;
         save(journal)
             .await
             .map_err(|e| Step::Retry(e.to_string()))?;
     }
 
-    // Stops the process, removes its state and clears the endpoint it published.
     super::server::remove_state().await;
     if journal.intake_must_be_purged() {
         // Both servers number updates independently: a row the local server left held must not
-        // swallow the cloud's next event as a re-offer, and only once the bot has actually left it
-        // — a revert that never cut over leaves the cloud record as the only thing deduping
-        // re-offers.
+        // swallow the cloud's next event.
         crate::intake_ledger::purge_all(NAME)
             .await
             .map_err(|e| Step::Retry(format!("the intake record could not be cleared: {e}")))?;
@@ -600,13 +526,12 @@ async fn to_cloud(journal: &mut Journal) -> Result<(), Step> {
     }
 
     if crate::config::CONFIG.telegram_bot_token().is_none() {
-        // No bot to start: taking everything local away is the whole switch.
         return Ok(());
     }
 
     set_status(|status| status.health = Health::Starting);
-    // The cloud may refuse the bot for several minutes after it left: the supervisor repeats the
-    // attempt, and the journal keeps the switch pending meanwhile.
+    // The cloud may refuse the bot for several minutes after it left; the supervisor repeats the
+    // attempt.
     crate::channels::lifecycle::start(NAME).await.map_err(|e| {
         Step::Retry(format!(
             "the cloud Bot API has not taken the bot back yet: {e}"
@@ -628,14 +553,11 @@ async fn to_cloud(journal: &mut Journal) -> Result<(), Step> {
     Ok(())
 }
 
-/// How often the completion message is retried: a journal kept for an undeliverable message
-/// would keep the interface reporting a switch forever.
+/// How often the completion message is retried.
 const NOTICE_ATTEMPTS: u32 = 5;
 
-/// Send the completion message a finished switch left pending, then clear the journal.
-///
-/// Retrying keeps the one message the owner is promised from being lost with the journal. A
-/// settled message is recorded before the journal goes, so a failing clear cannot resend it.
+/// Send the completion message a finished switch left pending, then clear the journal. A settled
+/// message is recorded before the journal goes.
 async fn finish_notice(journal: &mut Journal) {
     if let Some(text) = journal.notice.clone() {
         if !super::send_owner_notice(&text).await {
@@ -654,9 +576,8 @@ async fn finish_notice(journal: &mut Journal) {
             tracing::warn!(error = %e, "Telegram: the switch journal could not be saved");
         }
     }
-    // The mode row is written with the journal but not in the same statement: a failed second
-    // write would clear the journal with the product still naming the other side, and the
-    // supervisor would stop the server the bot is on. Asserted before the journal goes.
+    // The mode row is written with the journal but not in the same statement: a failed second write
+    // would clear the journal with the product still naming the other side.
     if let Some(target) = journal.target_mode()
         && super::configured_mode() != target
     {
@@ -685,40 +606,32 @@ mod tests {
     use super::*;
 
     /// The switch's state machine, driven from the journal alone: forward, blocked, retried, and
-    /// back — the owner's only recovery path.
+    /// back.
     #[test]
     fn the_switch_walks_forward_blocks_retries_and_comes_back() {
-        // Forward: cloud → local. Until the cloud is left, the cloud is what serves.
         let mut journal = requested(None, Mode::Cloud, Mode::Local);
         assert_eq!(journal.origin_mode(), Some(Mode::Cloud));
         assert_eq!(serving(&journal), Mode::Cloud);
         assert!(!journal.intake_must_be_purged());
 
-        // The cloud logOut went through: the bot is on the local server from then on, and only now
-        // may the intake record of the cloud's update ids go.
         journal.cloud_logged_out = true;
         assert_eq!(serving(&journal), Mode::Local);
         assert!(journal.intake_must_be_purged());
         journal.intake_cleared = true;
         assert!(!journal.intake_must_be_purged());
 
-        // Telegram refused the pair: the switch waits, a retry with the same values is not
-        // attempted, and the journal keeps the local side serving.
         journal.blocked = Some("Unauthorized: invalid api-id/api-hash".into());
         journal.blocked_credentials = Some(current_pair_fingerprint());
         assert!(!journal.block_may_clear());
         assert_eq!(serving(&journal), Mode::Local);
 
-        // A request for the direction already under way neither re-stamps the origin nor loses the
-        // facts.
         let retried = requested(Some(journal), Mode::Local, Mode::Local);
         assert_eq!(retried.origin_mode(), Some(Mode::Cloud));
         assert!(retried.cloud_logged_out);
         assert!(retried.blocked.is_none());
         assert_eq!(serving(&retried), Mode::Local);
 
-        // Back: local → cloud. A reversal is a new journey from the side the bot is on now, with
-        // its intake record unpurged; the local server keeps serving until the bot has left it.
+        // Back: local → cloud. A reversal is a new journey from the side the bot is on now.
         let mut back = requested(Some(retried), Mode::Local, Mode::Cloud);
         assert_eq!(back.origin_mode(), Some(Mode::Local));
         assert!(
@@ -744,8 +657,6 @@ mod tests {
         assert_eq!(retried_back.origin_mode(), Some(Mode::Local));
         assert_eq!(serving(&retried_back), Mode::Cloud);
 
-        // A finished switch whose message is still pending is a settled mode: a new request starts
-        // its own message.
         let mut finished = retried_back;
         finished.notice = Some("the local server serves the bot now".into());
         let next = requested(Some(finished), Mode::Cloud, Mode::Local);
@@ -754,8 +665,6 @@ mod tests {
             "a new journey is not owed the previous journey's message"
         );
 
-        // A delivered message whose journal clear failed is still a settled switch; a new request
-        // starts afresh.
         let mut delivered = requested(None, Mode::Local, Mode::Cloud);
         delivered.notice_settled = true;
         assert!(delivered.notice.is_none());
@@ -764,7 +673,6 @@ mod tests {
             "a new journey has its own message to deliver"
         );
 
-        // A brand-new journey after the switch completed starts where the bot is.
         let forward_again = requested(None, Mode::Cloud, Mode::Local);
         assert_eq!(forward_again.origin_mode(), Some(Mode::Cloud));
         assert_eq!(serving(&forward_again), Mode::Cloud);

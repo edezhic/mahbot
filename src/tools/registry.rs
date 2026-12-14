@@ -1,19 +1,12 @@
-//! The tool registry: every tool the product can offer, in one place, keyed by the name the
-//! model calls.
+//! The tool registry: every tool the product can offer, keyed by the name the model calls.
 //!
-//! A tool used to be reachable only through a closed `match` over the role, so nothing could be
-//! added without editing the crate. Here a tool is a registration: its name and the factory that
-//! builds it. The role's set is assembled from the registry, and the built-in order is kept exactly,
-//! because the model's prompt-cache prefix depends on it.
+//! A tool is a registration: its name and the factory that builds it. The built-in order is kept
+//! exactly, because the model's prompt-cache prefix depends on it.
 //!
-//! Not every tool can be a registration. A tool whose construction needs the run's workspace, the
-//! assembled holder list or the run-scoped chrome tracker cannot be built from a [`ToolGrant`]
-//! alone — the ticket tools, `chrome`, `reference`, the held `custom` dispatcher and the
-//! configuration-gated `web_search` stay composed in [`crate::agent::role`]. Everything else is
-//! registered here, and [`crate::agent::role`] resolves those entries through [`build`], so a
-//! change to a registration reaches every role without a second edit. The split is deliberate:
-//! the alternative is a factory that takes the whole agent, which would make the registry a second
-//! role table.
+//! A tool needing the run's workspace, the holder list or the chrome tracker cannot be built from a
+//! [`ToolGrant`] alone: the ticket tools, `chrome`, `reference`, the held `custom` dispatcher and
+//! the configuration-gated `web_search` stay composed in [`crate::agent::role`] — a factory taking
+//! the whole agent would make the registry a second role table. Everything else is registered here.
 
 use std::sync::{Mutex, Once};
 
@@ -37,49 +30,36 @@ pub struct Registration {
     pub build: fn(ToolGrant) -> Box<dyn Tool>,
 }
 
-/// What a role asks for: the plain tool, or the variant the role uses.
-///
-/// The variants are the axes the closed role match used to spell with constructors: the shell's
-/// mode, a path-scoped tool's access, the dispatch tools' caller and mode, and the `send` addressee
-/// set. A tool that has only one form ignores the grant.
+/// What a role asks for: the plain tool, or the variant the role uses. A tool with only one form
+/// ignores the grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolGrant {
-    /// The tool's plain form.
     Default,
-    /// `shell` with the unrestricted command surface.
     ShellFull,
-    /// `shell` restricted to read-only commands.
     ShellReadOnly,
-    /// A path-scoped tool reaching any path the shell could name (the admin's Assistant).
+    /// Any path (the admin's Assistant).
     PathUnrestricted,
-    /// A path-scoped tool confined to the caller's workspace.
     PathWorkspace,
-    /// `read` under the general allowlist (the pipeline roles).
+    /// `read` under the general allowlist (pipeline roles).
     PathAllowlisted,
-    /// `analyze` for the Engineer: quick only, no cancel action.
     AnalyzeEngineer,
-    /// `analyze` for the Maintainer: quick only, no cancel action.
     AnalyzeMaintainer,
-    /// `analyze` for the Manager: quick only, cancellable.
     AnalyzeManager,
-    /// `analyze` for the admin's Assistant: both depths, `place`, cancellable.
+    /// `analyze`: both depths, `place`, cancellable.
     AnalyzeAdmin,
-    /// `analyze` for a guest's Assistant: quick only, cancellable.
     AnalyzeGuest,
-    /// `send` for the Engineer: synchronous, the worker only.
+    /// `send`: synchronous, the worker only.
     SendEngineer,
-    /// `send` for the admin's Assistant: asynchronous, every addressee.
+    /// `send`: asynchronous, every addressee.
     SendAdmin,
 }
 
 /// The registered tools, in registration order.
 static REGISTRY: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 
-/// Registers the built-ins once, on first use.
 static INIT: Once = Once::new();
 
-/// Add a registration, or replace the one under the same name. Idempotent by name: the name is the
-/// key, so a second registration under it is an update rather than a duplicate.
+/// Add a registration, or replace the one under the same name: the name is the key.
 pub fn register(registration: Registration) {
     let mut registry = REGISTRY.lock().unwrap_poison();
     if let Some(existing) = registry
@@ -92,7 +72,7 @@ pub fn register(registration: Registration) {
     registry.push(registration);
 }
 
-/// Register the built-in tools once. Called on first use, so a caller never has to remember to.
+/// Register the built-ins once, on first use.
 pub fn init_global() {
     INIT.call_once(|| {
         fn add(name: &'static str, build: fn(ToolGrant) -> Box<dyn Tool>) {
@@ -125,20 +105,19 @@ pub fn init_global() {
         add("search_archived_tickets", |_| {
             Box::new(SearchArchivedTicketsTool)
         });
-        // The account-scoped dispatcher is composed in `agent::role`; this registration exists so
-        // the name is a known built-in for the grant surface and the reference coverage. The
-        // instance it builds reaches nothing — a caller-resolving scope is the only safe default.
+        // The account-scoped dispatcher is composed in `agent::role`; this registration only makes
+        // the name a known built-in. The instance it builds reaches nothing.
         add("mcp", |_| Box::new(McpTool::granted(Vec::new())));
     });
 }
 
-/// Build the tool registered under `name`, in the variant `grant` asks for. `None` when no tool is
-/// registered under that name.
+/// Build the tool registered under `name`, in the variant `grant` asks for; `None` when there is no
+/// such registration.
 #[must_use]
 pub fn build(name: &str, grant: ToolGrant) -> Option<Box<dyn Tool>> {
     init_global();
-    // The factory is copied out of the lock before it runs: a constructor that ever consults the
-    // registry would otherwise deadlock on a mutex std does not make reentrant.
+    // The factory is copied out of the lock before it runs: a constructor consulting the registry
+    // would deadlock on a mutex std does not make reentrant.
     let build = {
         let registry = REGISTRY.lock().unwrap_poison();
         registry
@@ -188,9 +167,7 @@ fn build_hyperframes(grant: ToolGrant) -> Box<dyn Tool> {
     Box::new(HyperframesTool::new(path_access(grant)))
 }
 
-/// The access a path-scoped tool gets from its grant: the admin's Assistant reaches any path,
-/// `read` under the general allowlist reaches it too, and every other path-scoped tool stays in
-/// the workspace.
+/// The access a path-scoped tool gets from its grant.
 pub(crate) fn path_access(grant: ToolGrant) -> PathAccess {
     match grant {
         ToolGrant::PathUnrestricted => PathAccess::Unrestricted,
@@ -224,9 +201,7 @@ mod tests {
 
     use super::*;
 
-    /// The registry is a keyed table, not a list: every name is registered once, and the entry
-    /// under a name builds a tool that answers to that same name. A mismatch would make the model
-    /// call a tool the dispatcher cannot find.
+    /// Every name is registered once, and the entry under a name builds a tool answering to it.
     #[test]
     fn every_registered_tool_builds_and_keeps_its_key() {
         let names = names();

@@ -1,25 +1,9 @@
-//! The stop *signals* of a run, and the one place they are fired: the per-run cancel, the urgent
-//! interrupt and the workspace pause live here as one [`Stop`], and the process-wide drain and
-//! shutdown are process *facts* this module only reads from [`crate::shutdown`], never duplicates.
+//! The stop signals of a run and the one place they are fired: the per-run cancel, the urgent
+//! interrupt and the workspace pause are one [`Stop`]; drain and shutdown are process facts read
+//! from [`crate::shutdown`], never duplicated.
 //!
-//! The registry below holds the [`Stop`] of every live run a cancel action can reach. It exists for
-//! the rounds that are not an [`crate::Agent`] — a deep-research run, an analyze quick round, a
-//! durable round resumed at boot — which have no stop of their own to hand to a caller outside
-//! them: [`register`] hands out the [`RunGuard`] that keeps the round's entry alive for its
-//! lifetime, and [`fire`] stops the round through that entry's own [`Stop`], so its boundary gates,
-//! its completion gate and its delivery path all read one token of one type.
-//!
-//! What this module is not: a second set of signals beside the ones it owns. Every stop a run can
-//! suffer is fired through [`Stop::fire`] — the registry's sweeps, a cancel a user asked for, the
-//! pause request — and every question about one goes through [`Stop::reason`], so a run is stopped
-//! in exactly one place and its ending is named in exactly one precedence order. A fired cancel
-//! leaves its registry entry in place until the run's guard drops, so [`cancelled`] keeps answering
-//! true through the run's whole unwinding tail.
-//!
-//! The distinctions survive because they mean different things: an interrupt ends the *turn* and
-//! the run continues ([`StopReason::is_aborting`] is false), while a cancel, a pause, a drain and a
-//! shutdown abort the run; a pause is re-drivable at unpause, so its live request is cleared while
-//! the run's record of having obeyed it is not.
+//! The registry holds every live run's [`Stop`], for the rounds that are not an [`crate::Agent`]
+//! and have no stop to hand to an outside caller.
 //!
 //! The invariant: the reason is a *function* of the signals, never stored beside them, so the
 //! classifier, the failure reason and the cut-short gate cannot disagree about one run.
@@ -32,16 +16,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::util::UnwrapPoison;
 
-/// Why a run stopped, in one vocabulary — named apart from [`crate::tools::shell::Stop`], which is
-/// how a *process* ended. [`crate::Agent::stop`] checks the signals in their own order (a drain
-/// outranks a token a force-cancel fired), so the variants carry no ranking.
+/// Why a run stopped — apart from [`crate::tools::shell::Stop`], a *process* ending; signals are
+/// checked in their own order, so variants rank nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StopReason {
-    /// An urgent message cut the current request; the turn ends and the run continues.
+    /// An urgent message cut the request; the turn ends and the run continues.
     Interrupted,
     /// A deliberate cancel: the GUI's stop, a re-dispatch, a phase transition.
     Cancelled,
-    /// A workspace pause: the run stops at its next round boundary and is re-driven on unpause.
+    /// A workspace pause: stops at the next round boundary, re-driven on unpause.
     Paused,
     /// The graceful drain: in-flight work finishes, nothing new starts.
     Drain,
@@ -50,8 +33,7 @@ pub(crate) enum StopReason {
 }
 
 impl StopReason {
-    /// The process-wide reason, from the two global facts — the drain first, because a force-cancel
-    /// fires the token mid-drain and the drain is the one that names the stop then.
+    /// The process-wide reason: the drain first, because a force-cancel fires the token mid-drain.
     #[must_use]
     pub(crate) const fn process(draining: bool, shutting_down: bool) -> Option<Self> {
         if draining {
@@ -63,9 +45,7 @@ impl StopReason {
         }
     }
 
-    /// The stable classification label the agent-failure log and the telemetry columns carry — the
-    /// exact strings the classifier returned before this type existed, so a stored row still reads
-    /// the same.
+    /// The stored label: the strings the classifier returned before this type existed.
     #[must_use]
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -77,34 +57,29 @@ impl StopReason {
         }
     }
 
-    /// Whether this stop aborts the run rather than ending one turn — the cut-short rule: an
-    /// urgent interrupt ends the turn and the run carries on, every other reason is a stop.
+    /// Whether this stop aborts the run: an interrupt ends the turn and the run carries on, every
+    /// other reason is a stop.
     #[must_use]
     pub(crate) const fn is_aborting(self) -> bool {
         !matches!(self, Self::Interrupted)
     }
 }
 
-/// One run's stop: the three signals a run can be stopped by, owned in one place. The registry
-/// holds the same `Arc`, so a sweep fires the run's own token instead of a copy of it.
-///
-/// The drain and the shutdown are process-wide *facts* ([`crate::shutdown`]) — [`Self::reason`]
-/// reads them, this struct holds nothing for them.
+/// One run's stop: the signals it can be stopped by, owned in one place; the registry holds the
+/// same `Arc`. Drain and shutdown are process facts ([`crate::shutdown`]) that [`Self::reason`]
+/// reads.
 #[derive(Default)]
 pub(crate) struct Stop {
     cancel: CancellationToken,
     interrupt: CancellationToken,
-    /// The workspace-pause stop of this run: the registry's live request, shared with the agent.
     pause_requested: AtomicBool,
-    /// The run's own record of having obeyed the pause — which an unpause must not be able to
-    /// erase, or a deliberately stopped run would be classified a hard failure.
+    /// The record of having obeyed the pause, which an unpause must not erase.
     pause_obeyed: AtomicBool,
 }
 
 impl Stop {
-    /// Fire a stop of one kind, returning whether this call changed anything so a caller publishes
-    /// only on a real change. The drain and the shutdown are the process's to fire, never a run's:
-    /// asking for one here changes nothing.
+    /// Fire a stop of one kind, returning whether anything changed. Drain and shutdown are the
+    /// process's to fire; asking here changes nothing.
     pub(crate) fn fire(&self, reason: StopReason) -> bool {
         let token = match reason {
             StopReason::Interrupted => &self.interrupt,
@@ -117,9 +92,8 @@ impl Stop {
         !already
     }
 
-    /// Whether this stop has fired — the question every round boundary and every finalizer asks.
-    /// A pause answers from the run's immutable record of having obeyed it, so a resumed workspace
-    /// cannot un-stop a run that already bailed.
+    /// Whether this stop has fired. A pause answers from the obeyed record, so a resumed workspace
+    /// cannot un-stop a bailed run.
     #[must_use]
     pub(crate) fn is_fired(&self, reason: StopReason) -> bool {
         match reason {
@@ -131,9 +105,7 @@ impl Stop {
         }
     }
 
-    /// The one place a run's stop reason is derived: the highest-priority signal that is set, the
-    /// process-wide pair first and in their own order (a drain outranks a token a force-cancel
-    /// fired mid-drain), then the pause's immutable record, the cancel and the turn's interrupt.
+    /// The one place a run's reason is derived: the highest set signal, the process pair first.
     #[must_use]
     pub(crate) fn reason(&self) -> Option<StopReason> {
         StopReason::process(
@@ -154,36 +126,31 @@ impl Stop {
         })
     }
 
-    /// The turn's own interrupt, for the loop that has to await it beside a model call.
     #[must_use]
     pub(crate) fn interrupt_token(&self) -> CancellationToken {
         self.interrupt.clone()
     }
 
-    /// Whether a pause is currently requested — the round-top check and the GUI card, which must
-    /// see a request the run has not obeyed yet.
     #[must_use]
     pub(crate) fn pause_requested(&self) -> bool {
         self.pause_requested.load(Ordering::SeqCst)
     }
 
-    /// Drop the live pause request on unpause. Deliberately leaves the obeyed record alone: a run
-    /// that already bailed on the pause stays a stop, not a failure.
+    /// Drop the live request on unpause; the obeyed record stays.
     pub(crate) fn clear_pause(&self) -> bool {
         self.pause_requested.swap(false, Ordering::SeqCst)
     }
 
-    /// Record, once and for good, that this run obeyed the pause — the authoritative read for a
-    /// finalizer that may run after the workspace was resumed.
+    /// Record for good that the run obeyed the pause.
     pub(crate) fn obey_pause(&self) {
         self.pause_obeyed.store(true, Ordering::SeqCst);
     }
 }
 
-/// How many unregistered-cancel marks are kept — see [`RunState::fired`].
+/// How many unregistered-cancel marks are kept.
 const FIRED_MARKS: usize = 32;
 
-/// Every live run's [`Stop`], keyed by the id a cancel action addresses — see the module doc.
+/// Every live run's [`Stop`], keyed by the id a cancel addresses.
 static RUNS: LazyLock<RunRegistry> = LazyLock::new(RunRegistry::default);
 
 #[derive(Default)]
@@ -193,11 +160,10 @@ struct RunRegistry {
 
 #[derive(Default)]
 struct RunState {
-    /// One entry per live invocation, keyed by run id.
     runs: HashMap<String, Entry>,
-    /// Ids a cancel fired for while NOTHING was registered — the one window where a canceller and a
-    /// registrant cross: a boot resume registers only after the scan that picked its run. The
-    /// registration that follows starts pre-fired; marks nothing claims expire by cap.
+    /// Ids a cancel fired for while nothing was registered — a boot resume registers after the scan
+    /// that picked its run. The registration that follows starts pre-fired; marks nothing claims
+    /// expire by cap.
     fired: VecDeque<String>,
 }
 
@@ -208,9 +174,7 @@ struct Entry {
 impl RunRegistry {
     fn register(&self, job_id: &str) -> RunGuard {
         let mut state = self.inner.lock().unwrap_poison();
-        // A cancel that fired while this id had no entry is picked up here: the run starts
-        // pre-fired and observes it at its first boundary instead of delivering to a caller told it
-        // would not come.
+        // A cancel fired while this id had no entry: the run starts pre-fired.
         let pre_fired = match state.fired.iter().position(|id| id == job_id) {
             Some(at) => {
                 state.fired.remove(at);
@@ -228,8 +192,8 @@ impl RunRegistry {
         }
     }
 
-    /// Fire a run's cancel through its own [`Stop`] (the entry stays — see the module doc). An id
-    /// with no entry leaves a mark for the registration racing this cancel, and no stop changed.
+    /// Fire a run's cancel through its own [`Stop`]; the entry stays. An id with no entry leaves a
+    /// mark for a racing registration.
     fn fire(&self, job_id: &str) -> bool {
         let mut state = self.inner.lock().unwrap_poison();
         if let Some(entry) = state.runs.get(job_id) {
@@ -253,7 +217,6 @@ impl RunRegistry {
             .is_some_and(|entry| entry.stop.is_fired(StopReason::Cancelled))
     }
 
-    /// The run's cancel token, for a caller that waits on it instead of polling.
     fn cancel_token(&self, job_id: &str) -> Option<CancellationToken> {
         self.inner
             .lock()
@@ -272,8 +235,7 @@ impl RunRegistry {
     }
 }
 
-/// RAII guard: removes the run's registry entry when the invocation exits — on every path, panics
-/// included.
+/// RAII guard: removes the run's entry when the invocation exits, panics included.
 pub(crate) struct RunGuard {
     job_id: String,
 }
@@ -284,29 +246,24 @@ impl Drop for RunGuard {
     }
 }
 
-/// Register the run's [`Stop`] for one invocation (fresh dispatch or boot resume). The caller holds
-/// the guard for the whole invocation.
+/// Register the run's [`Stop`]; the caller holds the guard for the whole invocation.
 pub(crate) fn register(job_id: &str) -> RunGuard {
     RUNS.register(job_id)
 }
 
-/// Fire the run's cancel through its [`Stop`] — the user cancelled a research run from the Running
-/// Agents page, or an analyze round's caller cancelled it — and report whether this call changed
-/// it. Must be called BEFORE any row deletion so the invocation observes it at its next boundary.
-/// An id that has not registered yet is marked, so the registration that follows starts cancelled
-/// ([`RunState::fired`]) and nothing changed here.
+/// Fire the run's cancel through its [`Stop`], reporting whether this call changed it. Must be
+/// called BEFORE any row deletion so the invocation observes it at its next boundary. An id not yet
+/// registered is marked, so the registration that follows starts cancelled.
 pub(crate) fn fire(job_id: &str) -> bool {
     RUNS.fire(job_id)
 }
 
-/// Whether the run's cancel has fired — consulted by the boundary gates, the completion gate and
-/// the delivery path.
 pub(crate) fn cancelled(job_id: &str) -> bool {
     RUNS.cancelled(job_id)
 }
 
-/// Resolve when the run's cancel fires — the phase-level stop for a round's own model calls. Never
-/// resolves for an unregistered id: such an id is marked, not signalled.
+/// Resolve when the run's cancel fires. Never resolves for an unregistered id: it is marked, not
+/// signalled.
 pub(crate) async fn await_cancel(job_id: &str) {
     match RUNS.cancel_token(job_id) {
         Some(token) => token.cancelled().await,
@@ -314,8 +271,6 @@ pub(crate) async fn await_cancel(job_id: &str) {
     }
 }
 
-/// Whether a live invocation is registered for the run: registered means it is alive and will
-/// observe a fired signal at its next boundary.
 pub(crate) fn is_registered(job_id: &str) -> bool {
     RUNS.is_registered(job_id)
 }
@@ -369,13 +324,13 @@ mod tests {
         );
     }
 
-    /// The registered run's lifecycle: an unregistered id reports no signal, a registered one
-    /// reports its signal until its guard drops. A cancel of an unregistered id is not lost — the
-    /// registration racing it starts pre-fired.
+    /// The run's lifecycle: an unregistered id reports no signal, a registered one reports it until
+    /// its guard drops. A cancel of an unregistered id is not lost — the registration racing it
+    /// starts pre-fired.
     #[tokio::test]
     async fn cancel_fires_the_registered_stop_and_the_guard_removes_the_entry_on_drop() {
-        // Unregistered id: the cancel leaves a mark for a registration racing it (see the module
-        // doc), and `cancelled` — which only reports a registered run's signal — stays false.
+        // Unregistered id: the cancel leaves a mark for a racing registration, and `cancelled`
+        // stays false.
         assert!(!fire("stop_unregistered_run"));
         assert!(!cancelled("stop_unregistered_run"));
         assert!(
@@ -409,9 +364,8 @@ mod tests {
             "guard drop removes the entry"
         );
 
-        // A cancel of an id nothing registered is not lost: the registration that races it (a boot
-        // resume, which registers only after the scan that picked its run) starts pre-fired, so the
-        // run cannot run and deliver to a caller already answered as stopped.
+        // A cancel of an unregistered id is not lost: the racing registration starts pre-fired, so
+        // the run cannot run and deliver to a caller already answered as stopped.
         assert!(!is_registered("stop_late_register"));
         fire("stop_late_register");
         let late = register("stop_late_register");

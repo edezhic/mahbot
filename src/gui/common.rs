@@ -10,7 +10,7 @@ use super::editor_widget::{CursorState, EditorAction, EditorBuffer};
 
 pub(crate) const MAX_INPUT_CHARS: usize = 100_000;
 
-/// Pagination state shared by dashboard pages that display paginated data.
+/// Pagination state shared by dashboard pages.
 #[derive(Debug, Clone)]
 pub(crate) struct PaginationState {
     pub(crate) page: usize,
@@ -57,14 +57,10 @@ impl PaginationState {
         self.page = 0;
     }
 
-    /// Totals can shrink between refreshes (e.g. log retention purges rows),
-    /// leaving a valid page past the end; `true` means the page moved and the caller
-    /// should re-query — its entries are from a now-out-of-range offset.
-    ///
-    /// The bound comes from `total`, not the stale stored `self.total` (clamping
-    /// against that could never fire on the refresh that observes the shrink).
-    /// A caller whose clamp fires should assign `self.total = total` before
-    /// re-querying, so the page indicator matches the clamped page meanwhile.
+    /// Totals can shrink between refreshes, leaving a valid page past the end; `true` means the
+    /// page moved and the caller should re-query. The bound comes from `total`, not the stale
+    /// `self.total`, which could never fire on the refresh that observes the shrink; a caller whose
+    /// clamp fires assigns `self.total = total` before re-querying.
     pub(crate) fn clamp_page(&mut self, total: usize) -> bool {
         let total_pages = total.div_ceil(self.page_size);
         if total_pages == 0 {
@@ -83,7 +79,7 @@ impl PaginationState {
     }
 }
 
-/// Loading state of one async fetch: before it, in flight, succeeded or failed.
+/// Loading state of one async fetch.
 #[derive(Debug, Clone)]
 pub(crate) struct AsyncLoadState {
     loading: bool,
@@ -122,36 +118,26 @@ impl AsyncLoadState {
         self.has_loaded = true;
     }
 
-    /// Mark failure of an async load.
-    ///
-    /// Leaves `has_loaded` untouched, so a failed read never counts as a completed
-    /// one — each view decides what an unloaded failure renders.
+    /// Mark failure; `has_loaded` stays untouched.
     pub(crate) fn fail(&mut self, error: String) {
         self.error = Some(error);
         self.loading = false;
     }
 
-    /// Dismiss a prior error banner without re-triggering the loading spinner.
+    /// Dismiss an error banner without re-triggering the spinner.
     pub(crate) fn clear_error(&mut self) {
         self.error = None;
     }
 }
 
-/// Interval a shown polled list re-reads its source at. Deliberately not gated on a
-/// read being in flight — the render that follows moves the automations countdown,
-/// so suppressing it would freeze the digits; not starting a second read is
-/// [`PolledList`]'s job.
+/// Interval a shown polled list re-reads at, not gated on a read in flight: the render that follows
+/// moves the countdown.
 pub(crate) const POLLED_LIST_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
-/// A list a surface re-reads on a timer. The shared rules, so no consumer restates
-/// them: [`begin`](Self::begin) starts a read only when none is in flight; the last
-/// successful entries stay on screen during the next read and after a failed one, so
-/// a failure never blanks the list; [`loaded`](Self::loaded) flips on the first
-/// outcome either way, so "Loading…" belongs to the first read only; a failure is
+/// A list a surface re-reads on a timer: [`begin`](Self::begin) starts a read only when none is in
+/// flight; the last entries stay on screen after a failed read; [`loaded`](Self::loaded) flips on
+/// the first outcome either way, so "Loading…" belongs to the first read only. A failure is
 /// recorded as data, once per read, and nothing is logged here.
-///
-/// Asks come from a timer (Automations, custom tools) or from events (Sessions
-/// re-reads on every runtime tick: a session only grows by a running agent).
 pub(crate) struct PolledList<T> {
     entries: Vec<T>,
     in_flight: bool,
@@ -178,7 +164,6 @@ impl<T> PolledList<T> {
         true
     }
 
-    /// Keeps the previous entries when the read failed.
     pub(crate) fn settle(&mut self, result: Result<Vec<T>, String>) {
         self.in_flight = false;
         self.loaded = true;
@@ -195,7 +180,6 @@ impl<T> PolledList<T> {
         &self.entries
     }
 
-    /// For in-place bookkeeping after a mutation this page performed.
     pub(crate) fn entries_mut(&mut self) -> &mut Vec<T> {
         &mut self.entries
     }
@@ -209,9 +193,7 @@ impl<T> PolledList<T> {
     }
 }
 
-/// Shared state for one paginated view of a dashboard page. Each view owns its own
-/// `refresh()` (query type, store path and message enum differ) and brackets it with
-/// [`begin_refresh`](Self::begin_refresh) and the two response handlers.
+/// One paginated view's state; each view owns its `refresh()`.
 pub(crate) struct PaginatedViewState<T> {
     pub(crate) entries: Vec<T>,
     pub(crate) load_state: AsyncLoadState,
@@ -231,17 +213,15 @@ impl<T> PaginatedViewState<T> {
         }
     }
 
-    /// Marks loading, bumps the generation, and returns it for tagging the response.
+    /// Marks loading, bumps the generation, and returns it to tag the response.
     pub(crate) fn begin_refresh(&mut self) -> u64 {
         self.load_state.start_loading();
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         self.refresh_generation
     }
 
-    /// `true` when the fresh `total` shrank past the current page and the caller
-    /// should re-query — the total is already adopted, so the page indicator stays
-    /// consistent meanwhile. `false` covers both a stale, dropped response and a
-    /// fresh, applied one: the caller does nothing further.
+    /// `true` when the fresh `total` shrank past the current page and the caller should re-query;
+    /// the total is already adopted. `false` covers a stale and an applied response.
     pub(crate) fn handle_refreshed(
         &mut self,
         generation: u64,
@@ -274,13 +254,10 @@ impl<T> PaginatedViewState<T> {
     }
 }
 
-/// Debounce state for text inputs that persist or refresh only after the user stops
-/// typing: [`trigger`](Self::trigger) on input, [`should_process`](Self::should_process)
-/// in the response handler.
+/// Debounce state for inputs that persist only after the user stops typing.
 #[derive(Debug, Clone)]
 pub(crate) struct DebounceState {
-    /// Bumped by every trigger; the response handler compares against it to reject
-    /// stale tasks.
+    /// Bumped by every trigger; the response handler rejects stale tasks against it.
     generation: u64,
     /// Avoids processing stale responses after a newer trigger was spawned.
     pending: bool,
@@ -294,9 +271,7 @@ impl DebounceState {
         }
     }
 
-    /// Bumps the generation (wrapping on overflow), sets `pending`, and returns a
-    /// [`Task`] resolving to the new generation after `ms`. Map it to the caller's own
-    /// debounced-refresh message variant.
+    /// Bumps the generation, sets `pending`, and returns a [`Task`] resolving after `ms`.
     pub(crate) fn trigger(&mut self, ms: u64) -> Task<u64> {
         self.generation = self.generation.wrapping_add(1);
         self.pending = true;
@@ -307,8 +282,7 @@ impl DebounceState {
         )
     }
 
-    /// `true` **and** clears the pending flag when `generation` matches while a
-    /// response is pending; `false` for stale responses.
+    /// `true` and clears the flag when `generation` matches a pending response.
     #[must_use]
     pub(crate) fn should_process(&mut self, generation: u64) -> bool {
         if generation == self.generation && self.pending {
@@ -320,9 +294,8 @@ impl DebounceState {
     }
 }
 
-/// Content accessor for the shared undo stack, implemented for
-/// `editor_widget::EditorBuffer`. `cursor` returns the unified [`CursorState`] so a
-/// snapshot can restore text and cursor position whatever the buffer.
+/// Content accessor for the shared undo stack; `cursor` returns the unified [`CursorState`], so a
+/// snapshot restores text and cursor position whatever the buffer.
 pub(crate) trait UndoableText {
     fn text(&self) -> String;
     fn cursor(&self) -> CursorState;
@@ -332,9 +305,8 @@ pub(crate) trait UndoableText {
     fn move_to(&mut self, line: usize, col: usize);
 }
 
-/// Snapshot-based undo/redo stack for a text input editor. Stores `(String,
-/// CursorState)` pairs because `EditorBuffer` has no `Clone` that preserves the
-/// cursor; restoration replays [`UndoableText::set_text`] + `move_to`.
+/// Snapshot-based undo/redo stack of `(String, CursorState)` pairs: `EditorBuffer` has no `Clone`
+/// that preserves the cursor, so a restore replays [`UndoableText::set_text`] and `move_to`.
 #[derive(Debug, Clone)]
 pub(crate) struct UndoStack {
     /// Previous states, newest last.
@@ -360,8 +332,7 @@ impl UndoStack {
         }
     }
 
-    /// Take a snapshot before an edit is performed. Content larger than
-    /// [`Self::LARGE_FILE_UNDO_THRESHOLD`] halves the depth cap to bound memory.
+    /// Snapshot before an edit; large content halves the undo cap.
     pub(crate) fn snap_before_edit(&mut self, content: &impl UndoableText) {
         let text = content.text();
         let max_depth = if text.len() > Self::LARGE_FILE_UNDO_THRESHOLD {
@@ -401,17 +372,15 @@ impl UndoStack {
         Self::push_and_pop(&mut self.undo, &mut self.redo, content)
     }
 
-    /// Reset the stack (e.g. after sending a message).
+    /// Reset the stack.
     pub(crate) fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
     }
 }
 
-/// Broadcast-stream producer skeleton used by the chat and logs pages. Subscribes to
-/// `source` — skipped when it already has >100 receivers — and forwards events through
-/// `emit`, `None` for lagged slots. `emit` decides how to publish (awaited send vs.
-/// try_send), so each page keeps its own backpressure semantics.
+/// Broadcast-stream producer for the chat and logs pages: subscribes to `source` — skipped past 100
+/// receivers — and forwards events through `emit`.
 pub(crate) fn broadcast_stream_producer<Msg, T, E>(
     capacity: usize,
     source: &'static std::sync::OnceLock<tokio::sync::broadcast::Sender<T>>,
@@ -454,12 +423,8 @@ where
     )
 }
 
-/// Collapses a burst of broadcast events into one trailing message per `window`: the
-/// first event anchors a deadline, everything arriving before it (a `Lagged` slot,
-/// i.e. lost events, counts as "changed") is absorbed, and at the deadline exactly one
-/// `make_msg` is emitted. A `Lagged` error is never end-of-stream; only channel
-/// closure ends the stream. For high-frequency refresh signals where only "something
-/// changed" matters.
+/// Collapses a burst of broadcast events into one trailing `make_msg` per `window`; a `Lagged` slot
+/// counts as a change, and only channel closure ends the stream.
 pub(crate) fn coalesced_broadcast_producer<Msg, T>(
     capacity: usize,
     source: &'static std::sync::OnceLock<tokio::sync::broadcast::Sender<T>>,
@@ -487,7 +452,7 @@ where
     )
 }
 
-/// The body of [`coalesced_broadcast_producer`], extracted for tests.
+/// The body of [`coalesced_broadcast_producer`], for tests.
 async fn coalesce_loop<Msg, T, F>(
     mut rx: broadcast::Receiver<T>,
     mut output: iced::futures::channel::mpsc::Sender<Msg>,
@@ -499,8 +464,7 @@ async fn coalesce_loop<Msg, T, F>(
     F: Fn() -> Msg + Send,
 {
     loop {
-        // First event anchors a batch. A Lagged slot means events were lost and still counts as a
-        // change.
+        // A Lagged slot means events were lost and still counts.
         match rx.recv().await {
             Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                 let deadline = tokio::time::Instant::now() + window;
@@ -524,9 +488,7 @@ async fn coalesce_loop<Msg, T, F>(
     }
 }
 
-/// Edit actions snapshot the pre-edit state for undo and then run; every other
-/// action (cursor movement, click positioning) is applied without a snapshot.
-/// Undo/Redo restore from the stack instead.
+/// Edit actions snapshot the pre-edit state; cursor movement applies without one.
 pub(crate) fn apply_editor_action(
     content: &mut EditorBuffer,
     undo_stack: &mut UndoStack,
@@ -560,8 +522,7 @@ fn restore_undo_snapshot(content: &mut EditorBuffer, snapshot: Option<UndoSnapsh
     }
 }
 
-/// `Some` for [`EditorAction::FocusNext`] / `FocusPrevious`, so a page can intercept
-/// focus navigation at the top of a single-line field's handler.
+/// `Some` for [`EditorAction::FocusNext`] / `FocusPrevious`, for a page to intercept.
 #[must_use]
 pub(crate) fn focus_navigation_task<Message>(action: &EditorAction) -> Option<iced::Task<Message>> {
     match action {
@@ -571,8 +532,7 @@ pub(crate) fn focus_navigation_task<Message>(action: &EditorAction) -> Option<ic
     }
 }
 
-/// Per-field state for a single-line shared-editor field: an [`EditorBuffer`] plus
-/// its own undo stack, so undo/redo is per field.
+/// A single-line shared-editor field: an [`EditorBuffer`] plus its own undo stack.
 pub(crate) struct SingleLineEditorState {
     pub(crate) buffer: EditorBuffer,
     undo: UndoStack,
@@ -588,7 +548,7 @@ impl SingleLineEditorState {
         }
     }
 
-    /// E.g. a config reload; resets the undo stack so stale snapshots cannot be restored.
+    /// A config reload resets the undo stack, so stale snapshots cannot be restored.
     pub(crate) fn set_text(&mut self, text: &str) {
         self.buffer.set_text(text);
         self.undo.clear();
@@ -605,8 +565,7 @@ impl SingleLineEditorState {
     }
 
     pub(crate) fn apply_action(&mut self, action: EditorAction) {
-        // Undo/redo (stack restore) and edit actions (snapshot then perform) share
-        // one dispatch, so there is nothing undo-specific here.
+        // Undo/redo and edits share one dispatch.
         apply_editor_action(&mut self.buffer, &mut self.undo, action);
     }
 }
@@ -614,16 +573,13 @@ impl SingleLineEditorState {
 /// Which page's send rules apply, beyond the shared length limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SendRules {
-    /// The field is content even with no text (an attachment, a recording the send
-    /// stops), and an in-flight send is refused before the length limit is reported.
+    /// Content even with no text (an attachment), and an in-flight send is refused first.
     Chat { has_content: bool },
-    /// The board comment box: text is required, and the length limit is reported before an
-    /// in-flight send.
+    /// The board comment box: text is required, and the length limit comes first.
     Board,
 }
 
-/// A silent noop for empty text (unless the chat composer holds content of its own),
-/// then the page's own pair of checks. Returns the trimmed text when a send may go.
+/// A silent noop for empty text, then the page's own checks.
 pub(crate) fn send_guard<M: 'static>(
     text: &str,
     sending: bool,
@@ -728,8 +684,7 @@ mod tests {
             .expect("burst should flush within the timeout");
         assert_eq!(first, Some(1));
 
-        // A lone event after a flush is still delivered: a deregister coalesced with
-        // transcript traffic must not be lost.
+        // A lone event after a flush is still delivered.
         let _ = tx.send(());
         let second = tokio::time::timeout(Duration::from_secs(1), out_rx.next())
             .await

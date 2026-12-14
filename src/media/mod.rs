@@ -1,24 +1,15 @@
 //! Media understanding: one path from a video or a recording to what a model reads.
 //!
-//! A video is never handed over whole. It is probed, its frames are sampled across the clip, its
-//! sound track is transcribed with timestamps and labelled, and the three are rendered as one
-//! timeline in time order — frames with their marks, speech lines with their marks and text, and a
-//! sound label only where there is no speech. A recording takes the same path without frames.
+//! A video is never handed over whole: it is probed, its frames sampled across the clip, its sound
+//! track transcribed with timestamps and labelled, and the three rendered as one timeline in time
+//! order. A recording takes the same path without frames.
 //!
-//! The frames reach the model as pictures of four: a picture is a 2×2 grid of frames in reading
-//! order — left to right, then the next row — so one image carries four moments. The timeline
-//! numbers the frames, and each picture is labelled with the ones it holds, so a moment still has
-//! its second.
+//! Frames reach the model as pictures of four: a 2×2 grid in reading order, each picture labelled
+//! with the frames it holds.
 //!
-//! What a file *is* comes from the probe, never from its name: a picture stream makes it a video, a
-//! sound track alone makes it a recording. The name only decides whether the probe is asked at all
-//! ([`is_media_path`]); what the file holds, and so which of the two it is, is the probe's answer.
-//!
-//! The sound track is transcribed whole, in five-minute pieces, once: the regions are cached under
-//! the product's storage root ([`transcript`]), keyed by the file's path, size and modification
-//! time. An overview shows the first ten minutes and says where it stopped; a read window is served
-//! from the same cache. A pass that reaches its own bound keeps what it read and the next look
-//! resumes from there.
+//! What a file *is* comes from the probe, never its name ([`is_media_path`] only decides whether
+//! the probe is worth a process). The sound track is transcribed whole, in five-minute pieces,
+//! once: regions are cached under the storage root ([`transcript`]), keyed by path, size and mtime.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -28,15 +19,13 @@ use crate::speech::Segment;
 
 mod transcript;
 
-/// How much of a sound track an overview's timeline shows; anything past it is read by window.
+/// How much of a track an overview shows; the rest is read by window.
 const OVERVIEW_SECONDS: f64 = 600.0;
 
-/// An overview's frames: one per second of the clip, never fewer than eight, spread evenly across
-/// the whole clip.
+/// An overview's frames: one per second, never fewer than eight, spread across the clip.
 const OVERVIEW_FRAMES_MIN: u32 = 8;
 const OVERVIEW_FRAME_SIDE: u32 = 512;
 
-/// A window's frames: two per second of the window, spread evenly across it.
 const WINDOW_FRAMES_PER_SECOND: f64 = 2.0;
 const WINDOW_FRAME_SIDE: u32 = 768;
 
@@ -47,11 +36,9 @@ const FRAMES_MAX: u32 = 24;
 /// The last picture of a read may hold fewer, its remaining cells blank.
 const PICTURE_CELLS: usize = 4;
 
-/// How far short of the stretch it was asked for a pass may stop and still count as having read
-/// it. The coverage note and the silence line compare seconds with the same tolerance.
+/// How far short of the asked stretch a pass may stop and still count as read.
 const COVERAGE_SLACK: f64 = 1.0;
 
-/// What a media file is, decided by what the probe finds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Video,
@@ -61,37 +48,30 @@ enum Kind {
 /// The stretch of a media file a read covers, in seconds.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Window {
-    /// The whole clip at overview density: its frames spread across all of it, its transcript
-    /// capped at [`OVERVIEW_SECONDS`].
+    /// The whole clip at overview density: frames spread across all of it, transcript capped at
+    /// [`OVERVIEW_SECONDS`].
     Overview,
-    /// `start` seconds in, for `length` seconds — to the end of the file when absent.
+    /// `start` seconds in, for `length` seconds — to the end when absent.
     Span { start: f64, length: Option<f64> },
 }
 
-/// What a media read answers: the file it read, the timeline the model reads, and the frames it
-/// names.
 pub(crate) struct Reading {
-    /// The file the reading came from, so a surface that attaches the pictures never has to be told
-    /// again — and cannot be told a different one.
+    /// The file read, so a surface attaching the pictures cannot be told another.
     pub(crate) path: PathBuf,
     pub(crate) text: String,
-    /// The extraction the timeline names, removed when the reading is dropped. Absent for a
-    /// recording, which has no frames at all, and for a video whose frames could not be taken.
+    /// The extraction the timeline names, removed on drop.
     strip: Option<ffmpeg::Frames>,
 }
 
-/// One picture a read attaches: up to four frames laid out two by two, with the frames it holds.
 pub(crate) struct Picture {
     pub(crate) data_uri: String,
     pub(crate) size: (u32, u32),
-    /// The 1-based numbers of the frames this picture holds, in cell order. A frame that could not
-    /// be read leaves its cell blank and is missing here.
+    /// The 1-based numbers of the frames this picture holds, in cell order.
     frames: Vec<usize>,
 }
 
 impl Picture {
-    /// The frames it holds, as the timeline numbers them: `frames 1–4`, or `frames 1–2, 4` when a
-    /// cell is blank.
+    /// The frames it holds, as the timeline numbers them: `frames 1–4`, or `frames 1–2, 4`.
     pub(crate) fn frames_text(&self) -> String {
         frame_numbers(&self.frames)
     }
@@ -103,8 +83,7 @@ impl Reading {
         self.strip.as_ref().map_or(&[], ffmpeg::Frames::frames)
     }
 
-    /// The frames as the pictures a model reads, in timeline order. A picture none of whose frames
-    /// could be read is left out — nothing is attached for it, and the log says why.
+    /// The frames as the pictures a model reads; a picture with no readable frame is left out.
     pub(crate) async fn pictures(&self) -> Vec<Picture> {
         let mut pictures = Vec::with_capacity(self.frames().len().div_ceil(PICTURE_CELLS));
         for (index, group) in self.frames().chunks(PICTURE_CELLS).enumerate() {
@@ -116,9 +95,7 @@ impl Reading {
     }
 }
 
-/// One picture from `group`, whose first frame is numbered `first`: two cells a row in reading
-/// order, blank where a group holds fewer than four or a frame cannot be read. `None` when no frame
-/// of the group could be read.
+/// One picture from `group`, whose first frame is numbered `first`; `None` when none could be read.
 async fn picture(group: &[(PathBuf, f64)], first: usize) -> Option<Picture> {
     let mut cells = Vec::with_capacity(group.len());
     for (index, (jpeg, _)) in group.iter().enumerate() {
@@ -134,8 +111,7 @@ async fn picture(group: &[(PathBuf, f64)], first: usize) -> Option<Picture> {
     crate::util::with_block_in_place(|| compose(&cells))
 }
 
-/// One picture: the cells laid out two by two and encoded as JPEG. Answers the picture, or `None`
-/// when none of its frames could be decoded or the encode failed.
+/// One picture: the cells two by two, JPEG-encoded; `None` when none decoded.
 fn compose(cells: &[(usize, usize, Vec<u8>)]) -> Option<Picture> {
     let mut frames = Vec::with_capacity(cells.len());
     for (cell, number, jpeg) in cells {
@@ -144,8 +120,7 @@ fn compose(cells: &[(usize, usize, Vec<u8>)]) -> Option<Picture> {
             Err(error) => tracing::warn!(frame = number, %error, "A frame could not be decoded"),
         }
     }
-    // One cell size for the whole grid, so the frames keep their aspect ratio and a smaller frame
-    // sits at its cell's origin rather than stretching.
+    // One cell size for the grid, so frames keep their aspect ratio.
     let (width, height) = frames
         .iter()
         .fold((0u32, 0u32), |(width, height), (_, _, frame)| {
@@ -169,8 +144,7 @@ fn compose(cells: &[(usize, usize, Vec<u8>)]) -> Option<Picture> {
         );
     }
     let mut jpeg = Vec::new();
-    // The frames were cut at this quality, so the grid's own generation loses about as much as the
-    // frames already did — a second generation is unavoidable, a heavier one is not.
+    // The frames were cut at this quality, so the grid loses about as much again.
     if let Err(error) =
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, ffmpeg::FRAME_QUALITY)
             .encode_image(&canvas)
@@ -185,8 +159,8 @@ fn compose(cells: &[(usize, usize, Vec<u8>)]) -> Option<Picture> {
     })
 }
 
-/// Which frames each picture holds, in the order the pictures are attached, and the grid's layout:
-/// an arriving message has no tool description to carry it, so the line does.
+/// Which frames each picture holds and the grid's layout: an arriving message has no tool
+/// description to carry it.
 fn pictures_attached(pictures: &[Picture]) -> String {
     let list = pictures
         .iter()
@@ -201,7 +175,7 @@ fn pictures_attached(pictures: &[Picture]) -> String {
     )
 }
 
-/// Frame numbers as one phrase, consecutive runs as ranges: `frames 1–4`, `frames 1–2, 4`.
+/// Frame numbers as one phrase, runs as ranges: `frames 1–2, 4`.
 fn frame_numbers(frames: &[usize]) -> String {
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for &frame in frames {
@@ -224,34 +198,28 @@ fn frame_numbers(frames: &[usize]) -> String {
     format!("{} {list}", plural(frames.len(), "frame", "frames"))
 }
 
-/// Why a media read could not answer. The answers are deliberately different: a file that cannot be
-/// decoded is not a missing tool, and a missing sound track is not a failed recognition.
+/// Why a read could not answer: a file that cannot be decoded is not a missing tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MediaError {
-    /// The product's own half could not do it: its ffmpeg copy is missing or cannot be run, with
-    /// the reason.
+    /// The product's own half could not do it.
     Unavailable(String),
     /// The file cannot be read as media at all.
     Undecodable,
-    /// The product asked its own media code for something it cannot do, with the reason: a bug on
-    /// this side, never a fact about the file.
+    /// The product asked its own media code for something it cannot do.
     Malformed(String),
-    /// The file holds no picture and no sound track: it is timed, and there is nothing in it to
-    /// read.
+    /// The file holds neither picture nor sound track.
     NoTracks,
-    /// The sound track is there and could not be recognised, with the engine's reason.
+    /// The track is there and could not be recognised.
     SoundTrack(String),
-    /// Another read of the same file is still transcribing it, and this one would not wait longer.
+    /// Another read of the same file is still transcribing it.
     Busy,
-    /// The product is stopping: no pass will finish.
     Stopping,
     /// A decode ran past its bound.
     TimedOut,
 }
 
 impl MediaError {
-    /// The failure's own detail, without the sentence [`MediaError::message`] wraps it in: a
-    /// timeline line has its own words for it.
+    /// The failure's own detail, without the sentence [`MediaError::message`] wraps it in.
     fn detail(&self) -> String {
         match self {
             Self::SoundTrack(reason) => reason.clone(),
@@ -259,13 +227,12 @@ impl MediaError {
         }
     }
 
-    /// What a surface that produced a clip says when the clip could not be read — one sentence, so
-    /// the arrival paths and the video tools cannot drift on their wording.
+    /// What a surface says when the clip it produced could not be read: one sentence, so the
+    /// arrival paths cannot drift.
     pub(crate) fn unreadable(&self) -> String {
         format!("The clip could not be read: {}.", self.message())
     }
 
-    /// What happened, in one sentence the model or the owner can act on.
     pub(crate) fn message(&self) -> String {
         match self {
             Self::Unavailable(reason) => {
@@ -280,7 +247,7 @@ impl MediaError {
                 format!("the sound track could not be recognised ({reason})")
             }
             Self::Busy => "another read is still transcribing this file".to_string(),
-            // The engine's own words for the same condition, so the two can never drift.
+            // The engine's own words for the condition, so the two cannot drift.
             Self::Stopping => crate::speech::Interrupted.to_string(),
             Self::TimedOut => "the decode ran past its time bound".to_string(),
         }
@@ -291,37 +258,31 @@ impl From<FfmpegError> for MediaError {
     fn from(error: FfmpegError) -> Self {
         match error {
             FfmpegError::Unavailable(reason) => Self::Unavailable(reason),
-            // The probe decides whether there is a picture or a sound track before anything is
-            // extracted, so a decode that reports either missing is a decode that failed.
+            // The probe decides whether a picture or a track is there, so a decode reporting either
+            // missing failed.
             FfmpegError::NoVideoTrack | FfmpegError::NoAudioTrack | FfmpegError::Undecodable => {
                 Self::Undecodable
             }
-            // The options are the product's own: a file that decodes is not at fault for them.
             FfmpegError::InvalidOptions(reason) => Self::Malformed(reason.to_string()),
             FfmpegError::TimedOut => Self::TimedOut,
         }
     }
 }
 
-/// Whether a path names a container the product reads as media. The probe decides what the file
-/// actually holds; this only decides whether asking it is worth a process.
+/// Whether a path names a container the product reads as media; the probe decides what it holds.
 pub(crate) fn is_media_path(path: &Path) -> bool {
     crate::util::is_video_extension(path) || crate::util::is_audio_extension(path)
 }
 
-/// Read one media file: sampled, transcribed and rendered for `window`.
-///
-/// The frames and the sound track are taken at once, and neither failure sinks the other: a clip
-/// whose pictures cannot be decoded still answers with its transcript, and a track that cannot be
-/// recognised still answers with its frames — each saying what happened.
+/// Read one media file for `window`. The frames and the track are taken at once, and neither
+/// failure sinks the other.
 pub(crate) async fn read(path: &Path, window: Window) -> Result<Reading, MediaError> {
     let info = ffmpeg::probe(path).await?;
     let kind = kind_of(&info)?;
     let duration = info.duration.as_secs_f64();
     let span = window.span(duration);
-    // A read that begins past the file's own end has nothing to decode or transcribe: the probe
-    // already answered, and the timeline says where the read starts — the second it asked for, not
-    // the end it was clamped to.
+    // A read beginning past the file's end has nothing to decode; the timeline says the second it
+    // asked for, not the end it was clamped to.
     if let Some(start) = starts_late(window, duration) {
         return Ok(Reading {
             path: path.to_path_buf(),
@@ -329,8 +290,8 @@ pub(crate) async fn read(path: &Path, window: Window) -> Result<Reading, MediaEr
             strip: None,
         });
     }
-    // Boxed: the two passes hold a decode and a transcription apiece, and the read's own future
-    // must stay small enough for the tool plumbing around it.
+    // Boxed: the two passes hold a decode and a transcription apiece, and the read's future must
+    // stay small.
     let frame_pass = Box::pin(async {
         match kind {
             Kind::Video => Some(frames(path, window, info.picture_length().as_secs_f64()).await),
@@ -359,7 +320,6 @@ pub(crate) async fn read(path: &Path, window: Window) -> Result<Reading, MediaEr
     };
     let sound = match track {
         Some(transcribed) => match transcribed.failure {
-            // Nothing at all was read: the track's failure is the read's own answer.
             Some(error) if transcribed.reached <= 0.0 => Sound::Failed(error),
             stopped => Sound::Heard {
                 regions: transcribed.regions,
@@ -386,11 +346,8 @@ pub(crate) async fn read(path: &Path, window: Window) -> Result<Reading, MediaEr
     })
 }
 
-/// The arrival form of a reading: the timeline, the line naming which frames each picture holds,
-/// then those pictures as the `[IMAGE:]` markers the model reads, in the order they are named. A
-/// picture is an ordinary image from here on — the provider turns each marker into an image part
-/// after the text, and the conversation keeps it like any other picture. Answers whether it
-/// attached any.
+/// The arrival form: the timeline, the line naming each picture's frames, then those pictures as
+/// the `[IMAGE:]` markers the model reads, in that order. Answers whether it attached any.
 pub(crate) async fn inline(reading: &Reading) -> (String, bool) {
     let pictures = reading.pictures().await;
     let mut text = reading.text.clone();
@@ -411,7 +368,6 @@ fn kind_of(info: &ClipInfo) -> Result<Kind, MediaError> {
     }
 }
 
-/// A stretch of the file, in seconds.
 #[derive(Debug, Clone, Copy)]
 struct Span {
     start: f64,
@@ -425,7 +381,7 @@ impl Span {
 }
 
 impl Window {
-    /// The stretch whose transcript this window shows. An overview stops where its cap does.
+    /// The stretch whose transcript this window shows; an overview stops where its cap does.
     fn span(self, duration: f64) -> Span {
         match self {
             Self::Overview => Span {
@@ -443,8 +399,7 @@ impl Window {
         }
     }
 
-    /// The stretch this window's frames are taken from: an overview spreads them across the whole
-    /// clip, never across its capped transcript alone.
+    /// The stretch the frames come from: an overview spreads them across the whole clip.
     fn frame_span(self, duration: f64) -> Span {
         match self {
             Self::Overview => Span {
@@ -456,15 +411,14 @@ impl Window {
     }
 }
 
-/// How a read samples its frames: the seconds to take them at, and the side they fit.
 struct FramePlan {
     marks: Vec<f64>,
     side: u32,
 }
 
 impl FramePlan {
-    /// `picture` is how long the file's picture stream runs: frames are spread over that, never
-    /// over a container that outlasts it.
+    /// `picture` is how long the picture stream runs: frames spread over that, never over a longer
+    /// container.
     fn of(window: Window, picture: f64) -> Self {
         let span = window.frame_span(picture);
         let length = span.length();
@@ -472,9 +426,7 @@ impl FramePlan {
             Window::Overview => (OVERVIEW_FRAME_SIDE, 1.0, OVERVIEW_FRAMES_MIN),
             Window::Span { .. } => (WINDOW_FRAME_SIDE, WINDOW_FRAMES_PER_SECOND, 1),
         };
-        // Nothing to spread over — at or past the end of the file, or a length the probe could not
-        // give: no window plans a frame there, and an overview plans the one instant the file has
-        // rather than its floor of frames all at second zero.
+        // Nothing to spread over — at or past the end, or a length the probe could not give.
         let empty = length <= 0.0;
         #[expect(
             clippy::cast_possible_truncation,
@@ -486,7 +438,6 @@ impl FramePlan {
         } else {
             ((length * per_second) as u32).clamp(min, FRAMES_MAX)
         };
-        // The frames are spread evenly over the stretch, so a mark is the plan's own arithmetic.
         let step = if count == 0 {
             0.0
         } else {
@@ -507,14 +458,13 @@ async fn frames(
     window: Window,
     picture: f64,
 ) -> Result<Option<ffmpeg::Frames>, MediaError> {
-    // Frames are planned over the picture stream, never the container: a container that runs past
-    // its last picture would otherwise ask for seeks that yield nothing.
+    // Frames are planned over the picture stream, never the container.
     let plan = FramePlan::of(window, picture);
     if plan.marks.is_empty() {
         return Ok(None);
     }
-    // A decoder can answer with fewer frames than planned (a mark the file has no picture at
-    // writes nothing); what it wrote is what the timeline names, each with its own mark.
+    // A decoder can answer with fewer frames than planned; what it wrote is what the timeline
+    // names.
     Ok(Some(
         ffmpeg::extract_frames(
             path,
@@ -528,16 +478,14 @@ async fn frames(
 }
 
 enum Sound {
-    /// The recogniser's regions, the second the pass reached, and why it could not finish when it
-    /// could not — a piece it could not read, or another read holding the file.
+    /// The recogniser's regions, the second the pass reached, and why it could not finish.
     Heard {
         regions: Vec<Segment>,
         reached: f64,
         stopped: Option<MediaError>,
     },
-    /// The file carries no sound track.
     Absent,
-    /// The track is there and nothing at all could be read from it, with the reason.
+    /// The track is there and nothing could be read from it.
     Failed(MediaError),
 }
 
@@ -555,12 +503,11 @@ struct Timeline<'a> {
     span: Span,
     /// The frames taken, each with the second it marks, in timeline order.
     frames: &'a [(PathBuf, f64)],
-    /// Why the pictures could not be taken, when they could not: the transcript is still shown.
     frame_failure: Option<&'a MediaError>,
     sound: &'a Sound,
 }
 
-/// The timeline's first line: what the file is, how long, and how many frames this read names.
+/// The timeline's first line: what the file is, how long, how many frames.
 fn header(path: &Path, kind: Kind, info: &ClipInfo, frames: usize) -> String {
     let size = info
         .dimensions
@@ -577,7 +524,6 @@ fn header(path: &Path, kind: Kind, info: &ClipInfo, frames: usize) -> String {
     }
 }
 
-/// The timeline of a read that begins past the file's own end: the header, then where it starts.
 fn past_the_end(path: &Path, kind: Kind, info: &ClipInfo, start: f64) -> String {
     format!(
         "{}\nThe read starts at {}, past the end of the {} file.",
@@ -587,7 +533,6 @@ fn past_the_end(path: &Path, kind: Kind, info: &ClipInfo, start: f64) -> String 
     )
 }
 
-/// The start second a read asks for, when it asks for one past the file's own end.
 fn starts_late(window: Window, duration: f64) -> Option<f64> {
     match window {
         Window::Span { start, .. } if start >= duration && duration > 0.0 => Some(start),
@@ -595,8 +540,8 @@ fn starts_late(window: Window, duration: f64) -> Option<f64> {
     }
 }
 
-/// Render the timeline: one strip in time order, the frames with their marks, the speech lines with
-/// their marks and text, and a sound label only where there is no speech.
+/// One strip in time order: frames and speech lines with their marks, a sound label where no
+/// speech.
 fn render(timeline: &Timeline<'_>) -> String {
     let mut out = header(
         timeline.path,
@@ -609,8 +554,7 @@ fn render(timeline: &Timeline<'_>) -> String {
     }
     match timeline.sound {
         Sound::Absent => out.push_str("\nThis video has no sound track."),
-        // The recogniser's own failure is worded as one; anything else — a decode, another read
-        // holding the file — says what it was instead of blaming the recogniser for it.
+        // The recogniser's own failure is worded as one; anything else says what it was.
         Sound::Failed(error @ MediaError::SoundTrack(_)) => {
             let _ = write!(
                 out,
@@ -625,9 +569,8 @@ fn render(timeline: &Timeline<'_>) -> String {
                 error.message()
             );
         }
-        // A piece that could not be read cut this stretch short: the lines read before it are
-        // still here, and this says where it stopped — and how much of the track that is, so the
-        // coverage note below has nothing left to add.
+        // A piece that could not be read cut this stretch short: the lines before it are here, and
+        // this says where it stopped.
         Sound::Heard {
             stopped: Some(error),
             ..
@@ -644,7 +587,7 @@ fn render(timeline: &Timeline<'_>) -> String {
     }
 
     let lines = timeline.lines();
-    // A stretch the pass never reached is not a stretch that was silent.
+    // A stretch the pass never reached is not a silent one.
     if timeline.sound.is_heard() && lines.is_empty() && timeline.read_through() {
         out.push_str("\nNothing was heard in this stretch.");
     }
@@ -666,7 +609,7 @@ fn render(timeline: &Timeline<'_>) -> String {
                 let _ = write!(out, "\n{} [frame {}]", mark(at), index + 1);
             }
         } else if let Some(line) = lines.next() {
-            // A stretch shorter than the clock's own resolution gets one mark, not an empty range.
+            // A stretch shorter than the clock's resolution gets one mark, not an empty range.
             let (start, end) = (clock(line.start), clock(line.end));
             if start == end {
                 let _ = write!(out, "\n{start} {}", line.text);
@@ -682,8 +625,8 @@ fn render(timeline: &Timeline<'_>) -> String {
 }
 
 impl Timeline<'_> {
-    /// The second the transcript reaches: the sound track's end when the pass finished, less when
-    /// it stopped early. A file nothing was heard from reaches no further than the read's start.
+    /// The second the transcript reaches: the track's end when the pass finished, less when it
+    /// stopped early.
     fn heard(&self) -> f64 {
         match self.sound {
             Sound::Heard { reached, .. } => *reached,
@@ -691,7 +634,6 @@ impl Timeline<'_> {
         }
     }
 
-    /// The timeline's speech and sound lines, in time order.
     fn lines(&self) -> Vec<Line> {
         let Sound::Heard { regions, .. } = self.sound else {
             return Vec::new();
@@ -708,14 +650,14 @@ impl Timeline<'_> {
                 (None, Some(label)) if crate::speech::is_speech_label(label) => {
                     crate::speech::UNTRANSCRIBED.to_string()
                 }
-                // Silence is not a sound: it says nothing the marks do not already say.
+                // Silence is not a sound: the marks already say it.
                 (None, Some(label)) if crate::speech::is_silence_label(label) => continue,
                 (None, Some(label)) => format!("({label})"),
-                // The engine labels every region no reading produced, so a region with neither is
-                // the one pair its contract rules out — nothing to say about it either way.
+                // The engine labels every region no reading produced, so neither label is a pair
+                // its contract rules out.
                 (None, None) => continue,
             };
-            // A run the recogniser cut into pieces is one line, so a label never repeats itself.
+            // A run the recogniser cut into pieces is one line.
             match lines.last_mut() {
                 Some(last) if last.text == text && last.end >= start => last.end = end,
                 _ => lines.push(Line { start, end, text }),
@@ -724,19 +666,14 @@ impl Timeline<'_> {
         lines
     }
 
-    /// The note a transcript that stops short of what there is to read carries, so a timeline never
-    /// implies the rest is silent: an overview capped at [`OVERVIEW_SECONDS`], or a bounded pass
-    /// that ran out of time before the stretch it was asked for ended. The cache covers from the
-    /// start, so the range always begins there. Everything is measured against the sound track,
-    /// never the container, which can run past it.
-    ///
-    /// A piece that could not be read is the exception: its own line already says where the pass
-    /// stopped and how long the track is, and reading further cannot get past it.
+    /// The note a transcript that stops short carries, so a timeline never implies the rest is
+    /// silent: an overview capped at [`OVERVIEW_SECONDS`], or a bounded pass out of time. Measured
+    /// against the sound track, never the container.
     fn coverage_note(&self) -> Option<String> {
         if !self.sound.is_heard() || self.sound.stopped() {
             return None;
         }
-        // What there is to read in this window, and what there is in the whole track.
+        // What there is to read in this window, and in the whole track.
         let track = self.track();
         let available = self.span.end.min(track);
         let capped =
@@ -750,8 +687,8 @@ impl Timeline<'_> {
         })
     }
 
-    /// Whether the pass reached the end of what this window covers: the stretch a timeline is
-    /// asked about is only silent when it was actually read.
+    /// Whether the pass reached the end of what this window covers: a stretch is silent only if
+    /// read.
     fn read_through(&self) -> bool {
         self.heard() >= self.span.end.min(self.track()) - COVERAGE_SLACK
     }
@@ -783,7 +720,6 @@ fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
     if count == 1 { one } else { many }
 }
 
-/// A second of the file as a clock reads it: `0:07`, `1:02:03`.
 fn clock(seconds: f64) -> String {
     #[expect(
         clippy::cast_possible_truncation,
@@ -793,8 +729,8 @@ fn clock(seconds: f64) -> String {
     spelled(seconds.max(0.0) as u64)
 }
 
-/// A frame's mark: [`clock`] with the tenth of a second added where the whole second alone cannot
-/// tell two frames apart — a window takes two a second.
+/// A frame's mark: [`clock`] with a tenth added where the whole second cannot tell two frames
+/// apart.
 fn mark(seconds: f64) -> String {
     #[expect(
         clippy::cast_possible_truncation,
@@ -809,7 +745,6 @@ fn mark(seconds: f64) -> String {
     }
 }
 
-/// `total` seconds as a clock reads them.
 fn spelled(total: u64) -> String {
     let (hours, minutes, seconds) = (total / 3600, total % 3600 / 60, total % 60);
     if hours > 0 {
@@ -825,7 +760,6 @@ mod tests {
 
     use super::*;
 
-    /// A clip of `seconds` at 30 fps whose probe the tests hand-build.
     fn info(seconds: u64, dimensions: Option<(u32, u32)>, has_audio: bool) -> ClipInfo {
         ClipInfo {
             duration: Duration::from_secs(seconds),
@@ -837,7 +771,7 @@ mod tests {
         }
     }
 
-    /// Frames as the renderer sees them: the paths and the marks, with no extraction behind them.
+    /// Frames as the renderer sees them: paths and marks, with no extraction behind them.
     fn frame_strip(marks: &[f64]) -> Vec<(PathBuf, f64)> {
         marks
             .iter()
@@ -910,7 +844,6 @@ mod tests {
             "{text}"
         );
 
-        // Read to the end and holding no sound at all: that is silence, and it says so.
         let silent = Sound::Heard {
             regions: Vec::new(),
             stopped: None,
@@ -935,8 +868,7 @@ mod tests {
         };
         let text = rendered(&clip, Window::Overview, &frame_strip(&[0.0]), &sound);
         assert!(text.contains("\n0:00–5:00 Hi."), "{text}");
-        // One statement of where the pass stopped and how much of the track that is: reading
-        // further cannot get past that piece, so no coverage note advises it.
+        // One statement of where the pass stopped and how much of the track that is.
         assert!(
             text.contains(
                 "The sound track could not be read past 5:00 of 42:10: the piece could not be \
@@ -951,7 +883,6 @@ mod tests {
         );
     }
 
-    /// One solid-colour frame, JPEG-encoded as ffmpeg writes them.
     fn frame_jpeg(colour: [u8; 3]) -> Vec<u8> {
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, ffmpeg::FRAME_QUALITY)
@@ -1016,8 +947,8 @@ mod tests {
         assert!(near(image.get_pixel(1, 3).0, [0, 255, 0]));
     }
 
-    /// Whether two colours survive a JPEG round trip as the same colour: the encoder is lossy and
-    /// subsamples chroma, so a solid cell comes back a few levels off.
+    /// Whether two colours survive a JPEG round trip as the same: the encoder is lossy and
+    /// subsamples chroma.
     fn near(actual: [u8; 3], expected: [u8; 3]) -> bool {
         actual
             .iter()
@@ -1025,7 +956,6 @@ mod tests {
             .all(|(actual, expected)| actual.abs_diff(expected) < 40)
     }
 
-    /// The bytes behind a data URI the composer produced.
     fn uri_bytes(uri: &str) -> Vec<u8> {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD

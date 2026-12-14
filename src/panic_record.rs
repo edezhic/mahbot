@@ -1,51 +1,32 @@
 //! The record a panic leaves behind: what it said, where it happened, on which thread.
 //!
-//! Two deaths left nothing else behind. A panic the interface contained
-//! ([`crate::shutdown::contain_panics`]) was kept off the standard streams and reported nowhere; a
-//! panic that cannot unwind out of its frame ends the process through the abort path. Either way
-//! the message, the place and the thread were gone.
-//!
 //! The record is one `panic` event in the product's trace file (`<storage root>/trace.log`,
-//! [`crate::trace`]), written by the hook itself. Three constraints shape it, all of them from
-//! where the hook runs:
-//!
-//! - it runs before unwinding and, for the fatal kind, before the abort — so the event is one
-//!   append of one rendered block, the only write that needs neither a runtime nor a store lock;
-//! - it can run before the logs store is open (window creation happens first) — so the file is the
-//!   record, and [`crate::trace::delivery`] delivers it into `logs` once the store is live;
-//! - the thread that panics may hold any store or queue lock — so nothing here waits for one.
-//!
-//! Repeats of one panic — the same message at the same place — are collapsed per run by
-//! [`crate::trace::record_once`]: the first is written, every repeat is counted and the count is
-//! appended by the next suppressed-count event.
-//!
-//! A panic the interface does not contain keeps the report it has always printed, and the record
-//! says the service did not contain it.
-//!
-//! The hook is installed as the first thing `main` does, after the death recorders and the hand-off
-//! marker. A panic raised before that point — a static initialiser, or the runtime itself before
-//! `main` — is the one death this cannot record. A panic whose storage root cannot be resolved goes
-//! to the stream the launch originally had ([`crate::trace::fallback_write`]).
+//! [`crate::trace`]), written by the hook itself: it runs before unwinding and, for the fatal kind,
+//! before the abort, possibly before the logs store is open and while holding any store or queue
+//! lock — so it is one append of one rendered block, and the file is the record
+//! ([`crate::trace::delivery`] delivers it into `logs`). Repeats are collapsed per run by
+//! [`crate::trace::record_once`]. A panic the interface does not contain keeps its report; one
+//! raised before `main` installs the hook — the first thing it does, after the death recorders
+//! and the hand-off marker — cannot be recorded, and one whose storage root cannot be resolved
+//! goes to the launch's original stream ([`crate::trace::fallback_write`]).
 
 use std::path::PathBuf;
 
-/// What a panic payload that is not text reads as.
 const NOT_TEXT: &str = "<a panic payload that is not text>";
 
-/// Install the process panic hook: every panic — contained or not — leaves a record, and a panic
-/// the interface does not contain keeps the report it has always printed.
+/// Install the process panic hook: every panic leaves a record; an uncontained one keeps its
+/// report.
 pub fn install() {
     install_at(crate::config::storage_root());
 }
 
-/// [`install`] against an explicit root. A root that cannot be resolved still leaves the hook in
-/// place for the runtime's own report; the message goes to the stream the launch originally had
-/// ([`crate::trace::fallback_write`]) instead of the record.
+/// [`install`] against an explicit root; an unresolvable one sends its message to
+/// [`crate::trace::fallback_write`] instead of the record.
 fn install_at(root: Option<PathBuf>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // One clock reading for both records: the panic event's timestamp and the crash record's
-        // `panic_time` field are then the same string, so the two match exactly.
+        // One clock reading for both records, so the panic event's timestamp and the crash record's
+        // `panic_time` are the same string.
         let now = chrono::Utc::now();
         crate::trace::crash::record_panic_time(now.timestamp(), now.timestamp_subsec_nanos());
         let stamp = crate::trace::timestamp(now);
@@ -72,8 +53,8 @@ fn install_at(root: Option<PathBuf>) {
             }
             None => crate::trace::fallback_write(message),
         }
-        // The report is the runtime's own, printed once: a contained panic says nothing, and an
-        // uncontained one must not be printed here and by the hook this one replaced.
+        // The report is the runtime's own: a contained panic says nothing, and an uncontained one
+        // must not be printed twice.
         if !contained {
             previous(info);
         }
@@ -85,13 +66,10 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// A panic hook as the process holds it.
     type PanicHook = std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
 
-    /// The panic hook is process-global: every test here that installs one is marked
-    /// `serial(panic_record)`. This guard puts the hook that was installed before the test back,
-    /// even when an assertion fails — a hook left installed would keep writing records into a
-    /// directory that no longer exists.
+    /// Every test installing a hook is `serial(panic_record)`. The guard restores the previous one
+    /// even when an assertion fails — a hook left installed would write into a deleted directory.
     struct RestoreHook(Option<PanicHook>);
 
     impl Drop for RestoreHook {
@@ -102,10 +80,8 @@ mod tests {
         }
     }
 
-    /// Replace the process hook with one that counts the panics carrying `marker` in `reported`
-    /// and hands every other panic to the previous hook, so a parallel test keeps its report. The
-    /// count is how a test sees what a panic printed: nothing must reach the hook the product's own
-    /// replaced. The returned guard restores that previous hook.
+    /// Count the panics carrying `marker`, forwarding the rest to the previous hook; the count is
+    /// how a test sees what a panic printed.
     fn counting_hook(marker: &'static str, reported: &'static AtomicU32) -> RestoreHook {
         let previous: PanicHook = std::sync::Arc::from(std::panic::take_hook());
         let forwarded = std::sync::Arc::clone(&previous);
@@ -119,8 +95,7 @@ mod tests {
         RestoreHook(Some(previous))
     }
 
-    /// Every event in the root's trace file: its header line and its body, read through the same
-    /// parser the delivery path uses.
+    /// Every event in the root's trace file, read through the parser the delivery path uses.
     fn events(root: &std::path::Path) -> Vec<(String, String)> {
         let text = std::fs::read_to_string(crate::trace::path(root)).unwrap_or_default();
         let mut events = Vec::new();
@@ -135,22 +110,19 @@ mod tests {
         events
     }
 
-    /// An event's kind: the word after the timestamp in its header.
     fn kind(header: &str) -> String {
         crate::trace::read::parse_header(header.as_bytes())
             .map(|parsed| parsed.kind)
             .unwrap_or_default()
     }
 
-    /// The `key=value` pairs of one header line, unescaped.
     fn fields(header: &str) -> std::collections::HashMap<String, String> {
         crate::trace::read::parse_header(header.as_bytes())
             .map(|parsed| parsed.fields)
             .unwrap_or_default()
     }
 
-    /// The panic events whose body is `message` — never every event in the file, because another
-    /// test running beside this one may have panicked too.
+    /// The panic events whose body is `message` — another test may have panicked too.
     fn panics_saying(root: &std::path::Path, message: &str) -> Vec<(String, String)> {
         events(root)
             .into_iter()
@@ -158,8 +130,7 @@ mod tests {
             .collect()
     }
 
-    /// The point of the change: a panic the interface contains still leaves what it said, where it
-    /// happened and on which thread — and still prints nothing.
+    /// A contained panic leaves what it said, where and on which thread, and prints nothing.
     #[test]
     #[serial_test::serial(panic_record)]
     fn a_contained_panic_leaves_a_record_and_no_report() {
@@ -201,8 +172,7 @@ mod tests {
         );
     }
 
-    /// The other half: a panic the interface does not contain keeps the report it has always
-    /// printed, and its record says the service did not contain it.
+    /// An uncontained panic keeps its report, and its record says the service did not contain it.
     #[test]
     #[serial_test::serial(panic_record)]
     fn a_panic_the_interface_does_not_contain_still_reports() {
@@ -224,9 +194,8 @@ mod tests {
         assert_eq!(fields(&records[0].0)["contained"], "false");
     }
 
-    /// A panic raised in a loop — one page of a malformed document after another — is one event
-    /// per distinct panic, not one per page: the repeat is counted, and the count is appended by
-    /// the next suppressed-count event.
+    /// A panic raised in a loop is one event per distinct panic; the repeats are counted in a
+    /// suppressed-count event of their own.
     #[test]
     #[serial_test::serial(panic_record)]
     fn a_repeat_of_one_panic_is_counted_not_written_again() {

@@ -1,14 +1,12 @@
-//! Platform-agnostic core of the Computer (GUI observe/act) tool: shared types, coordinate
-//! math, the element-ref lifecycle, the remembered look of a surface, the target registry,
-//! tree rendering and the [`Backend`] trait — no platform imports (`macos.rs`, `linux.rs`,
-//! `windows`, `stub.rs` implement it).
+//! Platform-agnostic core of the Computer (GUI observe/act) tool: shared types, coordinate math,
+//! the element-ref lifecycle, the remembered look of a surface, the target registry, tree rendering
+//! and the [`Backend`] trait — no platform imports.
 //!
-//! Three honesty rules every backend owes: a read states every ceiling it hit ([`Truncation`]);
-//! an actuating call states which of its three outcomes it reached ([`Impact`]) and, having
-//! placed a point, where ([`Actuation`]); and what a surface is or was is judged against the one
-//! remembered look of it, never a second copy. Platform-scoped `expect(dead_code)` marks items
-//! only a real backend or a test calls: no caller on a stub platform, but they are the real
-//! backends' contract, so they stay.
+//! Three honesty rules every backend owes: a read states every ceiling it hit ([`Truncation`]); an
+//! actuating call states which of its three outcomes it reached ([`Impact`]) and, having placed a
+//! point, where ([`Actuation`]); and what a surface is or was is judged against the one remembered
+//! look of it. Platform-scoped `expect(dead_code)` marks items only a real backend or a test calls
+//! — they are the real backends' contract, so they stay.
 
 use crate::util::UnwrapPoison;
 use anyhow::anyhow;
@@ -30,91 +28,74 @@ pub(crate) const AX_THIN_INTERACTIVE_ELEMENTS: usize = 5;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) const MAX_TREE_NODES: usize = 4000;
 
-/// Depth every tree read walks to. The backends stop there and record the cut, so a
-/// narrow look cannot ask for levels the read could not have produced.
+/// Depth every tree read walks to. The backends stop there and record the cut.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
     expect(dead_code)
 )]
 pub(crate) const MAX_TREE_DEPTH: usize = 25;
 
-/// Ceiling on the children ONE node may contribute: a target advertising an absurd child list
-/// (a spreadsheet's cell list, a count near 2^31) would otherwise be paid for inside a single
-/// exchange, so the advertised count is read first and a node beyond this is not walked.
+/// Ceiling on the children ONE node may contribute: a target advertising an absurd child list (a
+/// spreadsheet's cells) would otherwise be paid for inside one exchange.
 #[cfg(target_os = "linux")]
 pub(crate) const MAX_CHILDREN: usize = 1000;
 
-/// Character cap on a node value shown in a tree dump — the dump is a map of the surface, not a
-/// copy of its text, so the cut is counted in the truncation header.
+/// Character cap on a node value in a tree dump — the dump is a map of the surface, not a copy of
+/// its text.
 pub(crate) const RENDER_VALUE_CHARS: usize = 120;
 
-/// Most characters one node value keeps, on every platform: the read's cap, not the dump's — a
-/// document-shaped field reports a whole file, which would inflate the tree per node. A cut value
-/// keeps its beginning and is counted in the header ([`Truncation::keep_value`]); Linux, reading
-/// one character past the dump's cap, never reaches this.
+/// Most characters one node value keeps: the read's cap, not the dump's — a document-shaped field
+/// reports a whole file. A cut value keeps its beginning and is counted in the header.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "windows", test)),
     expect(dead_code)
 )]
 pub(crate) const MAX_VALUE_CHARS: usize = 2000;
 
-/// Most characters one accessible name keeps, as with a value ([`Truncation::keep_name`]): a
-/// title can be a document too. A ref matches the name it saw against a freshly read one, cut the
-/// same way both sides; the child-index path is the primary key, so a capped name only decides the
-/// fallback — names differing past the cap resolve as [`LocatorMatch::Ambiguous`].
+/// Most characters one accessible name keeps, as with a value: a title can be a document too. The
+/// child-index path is the primary key, so a capped name only decides the fallback.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
     expect(dead_code)
 )]
 pub(crate) const MAX_NAME_CHARS: usize = 200;
 
-/// Longest string one computer action accepts, in characters — `text`, `keys`, `target`, `app`
-/// and `ref` alike. Typing pays one synthetic event per character under the action lock, so a
-/// longer argument is refused before the call starts work.
+/// Longest string one computer action accepts, in characters. Typing pays one synthetic event per
+/// character under the action lock, so a longer argument is refused before the work starts.
 pub(crate) const MAX_ARG_CHARS: usize = 2000;
 
-/// The scroll range in wheel ticks, on every platform: one tick is one notch, and it
-/// costs one wheel event on macOS and Windows but a press/release pair per tick on
-/// Linux — under the same lock. Zero is outside the range too: it names no motion.
+/// The scroll range in wheel ticks: one tick is one notch — one wheel event on macOS and Windows, a
+/// press/release pair on Linux, under the same lock. Zero names no motion.
 pub(crate) const MAX_SCROLL_AMOUNT: u32 = 100;
 
 /// Ceiling on the pixels ONE capture call may hold at once, chosen by the product rather than taken
-/// from what the machine reports: this process aborts on a failed allocation, so no reported figure
-/// may decide how much is allocated. Every capture buffer — a display's frame, the whole-desktop
-/// composite, the zoom crop, a portal screenshot's pixels — holds a [`Claim`] on it, weighed before
-/// the buffer exists and given back when dropped. 128 Mi pixels is 512 MiB of RGBA: a
-/// two-6K-display wall fits, four 6K displays are refused naming this ceiling. A display's frame
-/// lives only while blitted, so displays do not multiply the cost; platform-owned memory fails with
-/// a null handle or an `HRESULT` instead of aborting.
+/// from what the machine reports: this process aborts on a failed allocation. Every capture buffer
+/// holds a [`Claim`] on it, weighed before the buffer exists. 128 Mi pixels is 512 MiB of RGBA: a
+/// two-6K-display wall fits, four 6K displays are refused naming this ceiling.
 pub(crate) const CAPTURE_BUDGET_PIXELS: u64 = 128 * 1024 * 1024;
 
 // Every exchange is bounded by a deadline the product chose, and every call by a bound on top of
-// that, so a target that does not answer costs a lost detail instead of the action lock. The model
-// meets one only in the failure that reports the bound it hit.
+// that, so a target that does not answer costs a lost detail instead of the action lock.
 
-/// How long ONE accessibility exchange may take before its target counts as not
-/// answering: the D-Bus method timeout on Linux and the AX messaging timeout on macOS,
-/// deliberately not shorter than the OS default applications rely on (1.5 s measured on
-/// a stopped application here). Windows sets its own transaction timeout.
+/// How long ONE accessibility exchange may take before its target counts as not answering: the
+/// D-Bus method timeout on Linux and the AX messaging timeout on macOS, never shorter than the OS
+/// default.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const EXCHANGE_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The aggregate budget of one observation, resolution included: well clear of what a responsive
-/// target at the node ceiling pays (~2.5 s of AX exchanges), so only a stopped target reaches it.
+/// The aggregate budget of one observation, resolution included: only a stopped target reaches it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const OBSERVE_BUDGET: Duration = Duration::from_secs(120);
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const ACT_BUDGET: Duration = OBSERVE_BUDGET.saturating_add(EXCHANGE_DEADLINE);
 
-/// One listing, application walk or surface lookup — a handful of exchanges per
-/// application, where a hung one must not hold the call either.
+/// One listing, application walk or surface lookup — a hung application must not hold the call.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const LIST_BUDGET: Duration = Duration::from_secs(20);
 
-/// What ONE application may spend of a listing's budget: one stalled exchange, checked before
-/// every read it makes, so a hung application is caught at the check after its stall. A share is
-/// overshot only by the read in flight; the healthy applications keep the rest of the call.
+/// What ONE application may spend of a listing's budget: one stalled exchange, checked before every
+/// read, so a hung application is caught at the check after its stall.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const APP_SLICE: Duration = EXCHANGE_DEADLINE;
 
@@ -122,7 +103,7 @@ pub(crate) const APP_SLICE: Duration = EXCHANGE_DEADLINE;
 pub(crate) const SKIPPED_NOTE: &str = "did not answer within its share of the call — skipped";
 
 /// Why a listing calls one item unread: a spent share is one skipped item, said in
-/// [`SKIPPED_NOTE`] since the line names it and the call returned; anything else is stated in full.
+/// [`SKIPPED_NOTE`].
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn unread_reason(err: &anyhow::Error, share: &Budget) -> String {
     if share.expired() {
@@ -132,9 +113,8 @@ pub(crate) fn unread_reason(err: &anyhow::Error, share: &Budget) -> String {
     }
 }
 
-/// One call's aggregate deadline, checked between exchanges, because a platform walk runs inside
-/// a blocking frame no external timer can interrupt. Linux and macOS thread one through resolution
-/// and the walk; Windows budgets its walk and bounds the rest with the job deadline.
+/// One call's aggregate deadline, checked between exchanges: a platform walk runs inside a blocking
+/// frame no timer can interrupt.
 #[derive(Clone)]
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) struct Budget {
@@ -157,8 +137,7 @@ impl Budget {
         }
     }
 
-    /// One application's share: at most `share` from now, never past the call's own end, so the
-    /// step it bounds cannot outlive the call. Running out skips that application, not the call.
+    /// One application's share: at most `share` from now, never past the call's own end.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn slice(&self, share: Duration, target: impl Into<String>) -> Self {
         let now = Instant::now();
@@ -177,8 +156,7 @@ impl Budget {
         &self.target
     }
 
-    /// Point the budget at the surface the call resolved: every failure from here names the window
-    /// rather than the target. [`name_surface`] is the only caller, setting both together.
+    /// Point the budget at the surface the call resolved, so every failure names the window.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn retarget(&mut self, target: &str) {
         target.clone_into(&mut self.target);
@@ -237,7 +215,7 @@ pub(crate) fn windows_label(app_name: &str) -> String {
 }
 
 /// The same label, and the budget pointed at it: the one place the identity → label → budget rule
-/// lives, so a call cannot report a surface one way and bound it under another.
+/// lives.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn name_surface(budget: &mut Budget, app_name: &str, title: Option<&str>) -> String {
     let label = surface_label(app_name, title);
@@ -245,8 +223,8 @@ pub(crate) fn name_surface(budget: &mut Budget, app_name: &str, title: Option<&s
     label
 }
 
-/// The step a surface that stopped answering leaves the caller: a still when stills are known to
-/// work, else the retry that needs no capture channel — the one owner of that choice.
+/// The step a surface that stopped answering leaves the caller: a still when stills work, else the
+/// retry.
 pub(crate) fn unanswered_next_step() -> &'static str {
     if super::capture_known_available() {
         "retry, or use screenshot instead"
@@ -255,9 +233,7 @@ pub(crate) fn unanswered_next_step() -> &'static str {
     }
 }
 
-/// The failure for a surface that did not answer one of the reads a call makes before it can show,
-/// act on or capture anything. AT-SPI and AX both report an unanswered request as a missing value,
-/// so the target is named with what was asked of it, not as an absent attribute.
+/// The failure for a surface that did not answer a read: the target is named with what was asked.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn unanswered(surface: &str, what: &str) -> anyhow::Error {
     taxonomy_error(
@@ -293,9 +269,8 @@ const INTERACTIVE_ROLES: &[&str] = &[
     "table",
 ];
 
-// Backend/runtime failures (permission, stale/ambiguous elements, unsupported surfaces) MUST
-// start with a taxonomy word (via [`taxonomy_error`]) so a model can branch on the category;
-// argument-validation errors are plain and self-describing — no tag needed.
+// Backend/runtime failures MUST start with a taxonomy word so a model can branch on the category;
+// argument-validation errors are plain and self-describing.
 
 pub(crate) const ERR_PERMISSION_DENIED: &str = "permission-denied";
 pub(crate) const ERR_UNSUPPORTED: &str = "unsupported";
@@ -303,8 +278,8 @@ pub(crate) const ERR_DEGRADED: &str = "degraded";
 /// The session cannot receive the call at all — see [`Backend::desktop_unavailable`].
 pub(crate) const ERR_DESKTOP_UNAVAILABLE: &str = "desktop-unavailable";
 pub(crate) const ERR_STALE_ELEMENT: &str = "stale-element";
-/// The system's framework (on Windows, a structured exception inside it) failed while serving the
-/// call: abandoned, process intact. Retrying is unlikely to help — the fault is foreign code.
+/// The system's framework failed while serving the call: abandoned, process intact. The fault is
+/// foreign code, so a retry is unlikely to help.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "windows")),
     expect(dead_code)
@@ -317,30 +292,26 @@ pub(crate) const ERR_FRAMEWORK_FAILED: &str = "framework-failed";
 pub(crate) const ERR_AMBIGUOUS_LOCATOR: &str = "ambiguous-locator";
 pub(crate) const ERR_NOT_MATCHED: &str = "not-matched";
 /// The surface a call names is gone: the window closed or was replaced, or its application quit.
-/// Deliberately not `not-matched` (the name did not match; re-enumerate apps/windows): that would
-/// report a followed surface's disappearance as a misnamed target. Raised through [`surface_gone`]
-/// and [`app_absent`], whose typed [`Gone`] lets the tool drop a dead id.
+/// Deliberately not `not-matched`: that would report a followed surface's disappearance as a
+/// misnamed target. The typed [`Gone`] lets the tool drop a dead id.
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
     expect(dead_code)
 )]
 pub(crate) const ERR_SURFACE_GONE: &str = "surface-gone";
 /// The target is mahbot's own interface and this platform cannot act on itself from inside the
-/// process. Distinct from `unsupported`, whose failures name a route that would keep it spinning.
+/// process.
 #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
 pub(crate) const ERR_SELF_TARGET: &str = "self-target";
-/// The point a click was aimed at lies over another application's window, so nothing was sent.
-/// Its own word because it is the only refusal a plain repeat clears: the covering window may go
-/// away on its own, and every call raises the addressed window again.
+/// The point a click was aimed at lies over another application's window. Its own word because it
+/// is the only refusal a plain repeat clears.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "windows", test)),
     expect(dead_code)
 )]
 pub(crate) const ERR_BLOCKED: &str = "blocked";
-/// The window a call names sits on a desktop no display is showing — a macOS Space, a Windows
-/// virtual desktop. Its own word because nothing this tool can do clears it: the owner has to
-/// bring that desktop into view, and every other route (another capture, a retry) reaches the
-/// same hidden window.
+/// The window a call names sits on a desktop no display is showing — nothing this tool can do
+/// clears it.
 pub(crate) const ERR_OTHER_DESKTOP: &str = "other-desktop";
 
 #[must_use]
@@ -359,8 +330,8 @@ pub(crate) fn framework_failed(what: &str, detail: impl fmt::Display) -> anyhow:
     )))
 }
 
-/// Whether `err` is the typed [`framework_failed`] failure — robust to a `.context()` layer above
-/// it. The answer path asks on every platform, since only macOS and Windows raise it.
+/// Whether `err` is the typed [`framework_failed`] failure, robust to a `.context()` layer above
+/// it.
 pub(crate) fn is_framework_failed(err: &anyhow::Error) -> bool {
     err.downcast_ref::<FrameworkFailed>().is_some()
 }
@@ -474,8 +445,8 @@ pub(crate) fn minimized_window(title: &str) -> anyhow::Error {
     )
 }
 
-/// The `degraded` failure for pinned input whose surface could not be brought to the front:
-/// nothing was sent, so the call cannot claim it landed there. `surface` is its spelled name.
+/// The `degraded` failure for pinned input whose surface could not be brought to the front: nothing
+/// was sent.
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
     expect(dead_code)
@@ -491,8 +462,7 @@ pub(crate) fn not_brought_forward(surface: impl fmt::Display) -> anyhow::Error {
 }
 
 /// The refusal for a still or a point-aimed action whose window is on a desktop no display is
-/// showing. Whether it is ([`Backend::off_active_desktop`]) is the platform's answer; this owns
-/// only how the failure reads, and it names the one step that clears it.
+/// showing.
 pub(crate) fn other_desktop(surface: impl fmt::Display) -> anyhow::Error {
     taxonomy_error(
         ERR_OTHER_DESKTOP,
@@ -512,7 +482,6 @@ pub(crate) struct WindowAtPoint {
 }
 
 impl WindowAtPoint {
-    /// Model-facing name of this window, never an empty pair of quotes.
     #[must_use]
     pub(crate) fn describe(&self) -> String {
         window_description(&self.app_name, &self.title)
@@ -525,8 +494,7 @@ pub(crate) const SCREEN_POINT_NOTE: &str =
 pub(crate) const UNCHECKED_POINT_NOTE: &str =
     "the window under the point was not identified, so the click's landing could not be checked";
 
-/// What the point of a coordinate click would land on, decided as the click is sent. Only a
-/// platform that can attribute a window to an application decides the three middle cases.
+/// What the point of a coordinate click would land on, decided as the click is sent.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "windows", test)),
     expect(dead_code)
@@ -534,8 +502,8 @@ pub(crate) const UNCHECKED_POINT_NOTE: &str =
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum UnderPoint {
     Screen,
-    /// The platform cannot attribute the window at that point: the click goes, and the answer
-    /// says the point could not be checked.
+    /// The platform cannot attribute the window at that point: the click goes, the answer says it
+    /// was not checked.
     Unknown,
     Clear,
     ThatWindow(WindowAtPoint),
@@ -543,12 +511,9 @@ pub(crate) enum UnderPoint {
 }
 
 impl UnderPoint {
-    /// Decide from what the platform answered; `None` is "could not say", and the click goes with
-    /// the answer saying the point was not checked. Windows are first told apart by owning process
-    /// (two maximized windows share a frame exactly), then the addressed window by its frame (a
-    /// title could not: systems spell it differently). Its own dialog, menu or tooltip, and an
-    /// element with no window of its own, are not obstacles. An unattributable window is the
-    /// unknown case — the click goes, the answer says it was not checked.
+    /// Decide from what the platform answered; `None` is "could not say". Windows are told apart by
+    /// owning process, then the addressed window by its frame (a title could not). Its own dialog,
+    /// menu or tooltip is not an obstacle.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "windows", test)),
         expect(dead_code)
@@ -571,11 +536,9 @@ impl UnderPoint {
             (Some(_), Some(_)) => match (addressed_frame, at.frame.as_ref()) {
                 (Some(addressed), Some(over)) if same_frame(addressed, over) => Self::Clear,
                 (Some(_), Some(_)) => Self::ThatWindow(at.clone()),
-                // The application is the same, so nothing of another application is in the way;
-                // only which of its windows the point is on cannot be said.
+                // The application is the same, so nothing of another application is in the way.
                 _ => Self::Clear,
             },
-            // The owner of a window could not be read, so the point cannot be attributed.
             _ => Self::Unknown,
         }
     }
@@ -589,9 +552,8 @@ impl UnderPoint {
                 "the point lay over {}, another window of the same application",
                 at.describe()
             ))),
-            // The refusal states surface and position, names the application in the way, says
-            // nothing was sent and gives the two routes that work: an element of the addressed
-            // surface, or a retry once that window is out of the way.
+            // The refusal states surface and position, names the application in the way, and gives
+            // the two routes that work.
             Self::Blocked(at) => Err(taxonomy_error(
                 ERR_BLOCKED,
                 format!(
@@ -644,8 +606,7 @@ pub(crate) fn permission_denied(msg: impl fmt::Display) -> anyhow::Error {
 }
 
 /// The `degraded` refusal for a capture over the call's [`CAPTURE_BUDGET_PIXELS`] allowance. TYPED
-/// so the Windows route classifier can tell a ceiling refusal (remedy: a smaller surface) from
-/// every other degraded cause without reading the message.
+/// so the Windows route classifier can tell a ceiling refusal from every other degraded cause.
 fn ceiling_refused(what: &str, width: u32, height: u32, held: u64) -> anyhow::Error {
     anyhow::Error::new(CeilingRefusal(taxonomy_error(
         ERR_DEGRADED,
@@ -699,9 +660,8 @@ pub(crate) struct SurfaceGeometry {
     pub height: f64,
 }
 
-/// Normalized 0-1000 region (consumers normalise corner order). Constructed at runtime only by
-/// serde from `ComputerAction::Zoom` arguments; `Default` yields an all-zero (invalid) region and
-/// exists only so the `EnumIter` schema lockstep test can build a `Zoom` via `Default::default()`.
+/// Normalized 0-1000 region (consumers normalise corner order). `Default` exists only for the
+/// schema lockstep test.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Default)]
 pub(crate) struct Region {
     pub x0: f64,
@@ -795,6 +755,7 @@ pub(crate) struct UiNode {
     pub value: Option<String>,
     pub frame: Option<(f64, f64, f64, f64)>,
     pub actions: Vec<String>,
+    /// The application's focused window: in an all-apps listing only the frontmost app's is marked.
     pub focused: bool,
     pub children: Vec<UiNode>,
 }
@@ -802,16 +763,12 @@ pub(crate) struct UiNode {
 /// What a platform backend can honestly say about one actuating call.
 ///
 /// Input synthesis is fire-and-forget everywhere: [`Impact::Done`] means the call was delivered
-/// without error — never that its effect happened. [`Impact::DoneWith`] appends the one thing a
-/// delivered call still has to disclose. [`Impact::Unconfirmed`] is the middle state — part or all
-/// of it may have been applied and the platform cannot say which — and is a normal result, not a
-/// failure: a failure reads "nothing happened, do it again", and a repeated click is a second
-/// actuation.
+/// without error, never that its effect happened. [`Impact::Unconfirmed`] is a normal result, not a
+/// failure: a failure reads "nothing happened, do it again".
 #[derive(Debug, Clone)]
 pub(crate) enum Impact {
     Done,
     DoneWith(String),
-    /// Carries what is known: how much went through, and why it stopped.
     Unconfirmed(String),
 }
 
@@ -829,8 +786,7 @@ pub(crate) fn impact_text(done: String, impact: Impact) -> String {
     }
 }
 
-/// Add one fact to an outcome without changing what it says: a delivered call stays delivered, an
-/// unconfirmed one stays unconfirmed (a failed probe must not make a delivered action ambiguous).
+/// Add one fact to an outcome without changing what it says.
 #[must_use]
 pub(crate) fn impact_note(impact: Impact, note: String) -> Impact {
     match impact {
@@ -840,8 +796,8 @@ pub(crate) fn impact_note(impact: Impact, note: String) -> Impact {
     }
 }
 
-/// What one input call delivered, and where it put the pointer. The geometry comes from the backend
-/// that posted the event, so an answer cannot quote a point from a different read of the surface.
+/// What one input call delivered, and where it put the pointer, from the backend that posted the
+/// event.
 #[derive(Debug, Clone)]
 pub(crate) struct Actuation {
     pub impact: Impact,
@@ -911,8 +867,7 @@ pub(crate) fn cap_label(text: &str) -> String {
 }
 
 /// The pixel size of a buffer this tool may hold, from a figure the machine reported. An empty area
-/// is an honest failure (minimized, off-screen or gone) and a dimension [`Capture`] cannot express
-/// is refused here, so no caller hands a platform an impossible size; the charge path runs too.
+/// is an honest failure and a dimension [`Capture`] cannot express is refused here.
 pub(crate) fn capture_size(what: &str, width: usize, height: usize) -> anyhow::Result<(u32, u32)> {
     if width == 0 || height == 0 {
         return Err(taxonomy_error(
@@ -935,17 +890,14 @@ pub(crate) fn capture_size(what: &str, width: usize, height: usize) -> anyhow::R
     }
 }
 
-/// Where a tree read hit a ceiling; every `None` is a ceiling not hit. [`render_tree`] states each
-/// one that was, in the header — the part of a large observation a spill preview guarantees reads.
+/// Where a tree read hit a ceiling; [`render_tree`] states each one that was, in the header.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Truncation {
     pub nodes: Option<usize>,
     pub depth: Option<Cut>,
     pub children: Option<Cut>,
     pub children_cut: Option<Cut>,
-    /// This many values were shortened at the read's own character cap.
     pub values: Option<Cut>,
-    /// This many names were shortened at the read's own character cap.
     pub names: Option<Cut>,
 }
 
@@ -1020,8 +972,6 @@ impl Truncation {
         self.names.get_or_insert(Cut { count: 0, limit }).count += 1;
     }
 
-    /// One line per ceiling that was hit, each naming it. `values_cut` comes from the renderer: a
-    /// read cap (`values`) and a display cap are different ceilings and both are stated.
     fn statements(&self, values_cut: usize) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(ceiling) = self.nodes {
@@ -1103,7 +1053,6 @@ pub(crate) struct WindowListing {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowOrder {
-    /// This platform cannot attribute an order to the windows listed.
     #[default]
     Unknown,
     #[cfg_attr(
@@ -1117,8 +1066,6 @@ pub(crate) enum WindowOrder {
     Unread,
 }
 
-/// Part of a listing that is not listed, and why: per application, with the count of windows a
-/// failed read dropped. The renderer words it without claiming anything about the listed windows.
 #[derive(Debug)]
 pub(crate) struct UnreadWindows {
     pub app_name: String,
@@ -1134,13 +1081,12 @@ pub(crate) struct AppInfo {
 #[derive(Debug, Default)]
 pub(crate) struct AppListing {
     pub apps: Vec<AppInfo>,
-    /// The application in front — also when it is not among `apps` (a menu-bar accessory, a process
-    /// with no enumerable window). `None` is stated as "could not be named", never as a guess.
+    /// The application in front — also when it is not among `apps`. `None` is stated as "could not
+    /// be named".
     pub frontmost: Option<String>,
 }
 
-/// Backend-defined identity of one window surface, opaque to the core: each backend formats it so
-/// resolving it lands on that very window or fails — never on another of the same application.
+/// Backend-defined identity of one window surface, opaque to the core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WindowKey(String);
 
@@ -1161,8 +1107,6 @@ pub(crate) struct WindowInfo {
     pub title: String,
     pub key: WindowKey,
     pub surface: SurfaceGeometry,
-    /// This is the application's focused window. Only the frontmost application's is marked in an
-    /// all-applications listing: a background application's cannot receive input.
     pub focused: bool,
     pub rank: Option<usize>,
 }
@@ -1172,16 +1116,13 @@ pub(crate) struct Capture {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
-    /// The pixels this buffer holds of its call's [`CaptureBudget`], given back on drop.
     claim: Claim,
 }
 
 impl Capture {
     /// A blank `width`×`height` RGBA buffer: the size is charged before the buffer exists and the
     /// memory is reserved FALLIBLY, so a buffer this tool chose to make fails the call instead of
-    /// aborting. It comes back zeroed, because a platform that draws into it needs an initialised
-    /// `&mut [u8]`; a path that fills every byte itself ([`crop_rgba`]) takes pixels over with
-    /// [`Capture::adopt`] instead.
+    /// aborting. It comes back zeroed for a platform that draws into it.
     pub(crate) fn alloc(
         budget: &CaptureBudget,
         what: &str,
@@ -1200,8 +1141,6 @@ impl Capture {
         })
     }
 
-    /// Pixels a platform already produced, copied into a buffer charged to `budget`: the fallible
-    /// reserve of [`Capture::alloc`] with the copy standing in for its zero-fill.
     #[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code))]
     pub(crate) fn from_pixels(
         budget: &CaptureBudget,
@@ -1256,21 +1195,17 @@ fn rgba_bytes(width: u32, height: u32) -> usize {
     (u64::from(width) * u64::from(height) * 4) as usize
 }
 
-/// One capture call's allowance of pixels, shared by every buffer the call holds at once — the async
-/// caller and any platform thread it hands the capture to draw on the same allowance. A [`Claim`] is
-/// weighed before its buffer exists and refused without spending anything, and gives its pixels back
-/// when the buffer is dropped, so the counter is what the call holds rather than what it has ever
-/// held. The call is serialized (one action at a time, and a platform route is awaited), so claiming
-/// and releasing need no stronger guarantee.
+/// One capture call's allowance of pixels, shared by every buffer the call holds at once. A
+/// [`Claim`] is weighed before its buffer exists and gives its pixels back on drop, so the counter
+/// is what the call holds. The call is serialized, so no stronger guarantee is needed.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CaptureBudget(Arc<AtomicU64>);
 
 impl CaptureBudget {
-    /// Claim `width`×`height` pixels of RGBA for `what`, or refuse naming the geometry, what the
-    /// call already holds and [`CAPTURE_BUDGET_PIXELS`] — checked before the buffer exists.
+    /// Claim `width`×`height` pixels of RGBA for `what`, or refuse naming the geometry and what the
+    /// call already holds.
     pub(crate) fn charge(&self, what: &str, width: u32, height: u32) -> anyhow::Result<Claim> {
         let (width, height) = capture_size(what, width as usize, height as usize)?;
-        // Two `u32` dimensions multiply into a `u64` without overflow.
         let pixels = u64::from(width) * u64::from(height);
         let spent = self.0.fetch_add(pixels, Ordering::Relaxed) + pixels;
         if spent > CAPTURE_BUDGET_PIXELS {
@@ -1310,10 +1245,8 @@ fn mib(pixels: u64) -> u64 {
     pixels.saturating_mul(4) / (1024 * 1024)
 }
 
-/// The surface a call addresses. `Focused` is where global input goes and what a call with nothing
-/// observed yet falls back to; `App` is an `a`-id — the application's own focused window,
-/// re-resolved per call by design; `Window` is one exact window, identified by the backend's own
-/// [`WindowKey`] so it can never land on another window.
+/// The surface a call addresses. `Focused` is where global input goes; `App` is an `a`-id,
+/// re-resolved per call; `Window` is one exact window, identified by the backend's [`WindowKey`].
 #[derive(Debug, Clone)]
 pub(crate) enum TargetSpec {
     Focused,
@@ -1325,7 +1258,7 @@ pub(crate) enum TargetSpec {
         app_pid: Option<u32>,
         app_name: String,
         key: WindowKey,
-        /// Title when enumerated — model-facing text, never identity: a rename keeps its key
+        /// Title when enumerated — model-facing text, never identity: a rename keeps its `key`.
         label: String,
     },
     Screen,
@@ -1391,9 +1324,8 @@ pub(crate) fn window_description(app_name: &str, title: &str) -> String {
 }
 
 /// The definition of surface identity: two specs are equal when they name the same surface, and the
-/// registry hands the same id to equal specs. An `App` is its application, a `Window` its backend
-/// key alone, which already carries the application and is what every backend resolves through. The
-/// pid, app name and label are snapshots for messages, so a renamed window keeps its identity.
+/// registry hands the same id to equal specs. The pid, app name and label are snapshots for
+/// messages.
 impl PartialEq for TargetSpec {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -1476,14 +1408,12 @@ pub(crate) enum RawInput {
 }
 
 /// Whether `input` on `target` has to reach a named window: typed text, a drag gesture and a wheel
-/// aimed at a point, and only when the call names a window (a `w` id or an `a` id) rather than the
-/// focused window or the screen.
+/// aimed at a point, and only when the call names a window rather than the focused window or the
+/// screen.
 ///
-/// Everything else is global input — a key chord and a wheel with no point go wherever the focus is
-/// — and no result may report it as having acted on the observed surface. A click at a point is not
-/// listed here: it is sent to the point, and what lies under that point is checked separately when
-/// it is sent ([`UnderPoint`]). This is the one definition of that rule, so the three backends
-/// cannot drift apart.
+/// Everything else is global input and no result may report it as having acted on the observed
+/// surface. A click at a point is not listed here: what lies under it is checked when it is sent.
+/// This is the one definition of that rule, so the three backends cannot drift apart.
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)),
     expect(dead_code)
@@ -1498,18 +1428,15 @@ pub(crate) fn pinned_input(target: &TargetSpec, input: &RawInput) -> bool {
         )
 }
 
-/// Steps a raise is given to settle before the window is declared unable to come
-/// forward: a window manager completes a raise asynchronously.
+/// Steps a raise is given to settle before the window is declared unable to come forward.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), expect(dead_code))]
 pub(crate) const RAISE_SETTLE_STEPS: usize = 4;
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), expect(dead_code))]
 pub(crate) const RAISE_SETTLE_MS: u64 = 25;
 
-/// Parse a key chord string ("cmd+shift+t", "return", "ctrl+c") into its modifiers and a single key
-/// name, lowercased: `cmd`/`command`, `ctrl`/`control`, `alt`/`option`, `shift` (case-insensitive);
-/// the non-modifier segment is the key name (e.g. `"return"`, `"a"`, `"f5"`, `"5"`). Pure — the
-/// backend maps the name to a platform virtual keycode.
+/// Parse a key chord string ("cmd+shift+t", "return") into modifiers and a single lowercased key
+/// name.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
     expect(dead_code)
@@ -1545,10 +1472,9 @@ pub(crate) fn parse_key_chord(chord: &str) -> anyhow::Result<(Vec<Modifier>, Str
     Ok((mods, key))
 }
 
-// The tool checks every argument of an action here before taking the action lock, and each backend
-// rechecks its input at entry, so a bad call costs a round trip rather than a lock: an out-of-range
-// argument is refused with the range, text past its cap with the count and the cap (never with the
-// rejected value, which would repeat the oversized payload back).
+// The tool checks every argument before taking the action lock, and each backend rechecks at entry,
+// so a bad call costs a round trip rather than a lock; text past its cap is refused with the count
+// and the cap, never with the rejected value.
 
 pub(crate) fn check_arg_len(field: &str, value: &str) -> anyhow::Result<()> {
     let len = value.chars().count();
@@ -1578,9 +1504,9 @@ pub(crate) fn check_point(field: &str, nx: f64, ny: f64) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuse a region whose corners are outside 0-1000 or that encloses no area. Reversed corners name
-/// the same region (ordered where it is mapped), so only a zero-extent one is refused — it would
-/// otherwise become a single pixel standing for an area the call never named.
+/// Refuse a region outside 0-1000 or enclosing no area; reversed corners name the same region, so
+/// only a zero-extent one is refused — it would become a single pixel standing for an area the call
+/// never named.
 #[expect(clippy::float_cmp)] // an exact repeat of a corner encloses nothing
 pub(crate) fn check_region(region: &Region) -> anyhow::Result<()> {
     for (field, v) in [
@@ -1607,8 +1533,8 @@ pub(crate) fn check_region(region: &Region) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The bounds a backend's input entry checks before it starts any work — every point, the scroll
-/// magnitude and the typed text. A chord's length is bounded upstream; its syntax is the backend's.
+/// The bounds a backend's input entry checks before it starts any work. A chord's syntax is the
+/// backend's.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
     expect(dead_code)
@@ -1707,9 +1633,7 @@ pub(crate) fn region_to_pixels(
     Ok((x, y, w, h))
 }
 
-/// Crop a rect `(x, y, w, h)` out of a capture, clamping to the image bounds. `what` names the crop
-/// in a refusal, and the copy is charged to the call — a zoom crop is as large as its surface. The
-/// rows are copied straight into the claimed buffer, so it costs one copy and no zero-fill.
+/// Crop a rect out of a capture, clamping to the image bounds; the copy is charged to the call.
 pub(crate) fn crop_rgba(
     cap: &Capture,
     rect: (u32, u32, u32, u32),
@@ -1766,8 +1690,7 @@ pub(crate) fn blit_rgba(
 /// screen as the accessibility stack reports it, `pixels` a full-screen capture's size. `None` when
 /// the two cannot be reconciled — non-positive extents, axes that disagree, or a space larger than
 /// the capture — so a caller can refuse instead of cropping the wrong part of the screen. Only
-/// extents are compared: an origin offset between the two spaces is not detectable without a second
-/// anchor, and both ordinary arrangements share the screen's own origin.
+/// extents are compared: an origin offset is not detectable without a second anchor.
 #[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
 pub(crate) fn a11y_scale(a11y_screen: &SurfaceGeometry, pixels: (u32, u32)) -> Option<f64> {
     let (px, py) = (f64::from(pixels.0), f64::from(pixels.1));
@@ -1794,7 +1717,6 @@ pub(crate) fn scale_geometry(geo: SurfaceGeometry, scale: f64) -> SurfaceGeometr
     }
 }
 
-/// ZPixmap tile (`depth` 24/32, 4 bytes/pixel) → one RGBA capture, charged like every other buffer.
 #[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))] // only the Linux backend calls this; the byte-order test exercises it everywhere
 pub(crate) fn x11_pixels_to_rgba(
     data: &[u8],
@@ -1888,7 +1810,7 @@ pub(crate) fn portal_uri_to_path(uri: &str) -> Result<PathBuf, anyhow::Error> {
 }
 
 /// Window extents → pixel rect inside a screen-channel capture: true rect intersection in buffer
-/// space (buffer origin = screen origin). `crop_rgba` clamps the far edge, so w/h are floored at 1.
+/// space.
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "windows")),
     expect(dead_code)
@@ -1923,10 +1845,10 @@ pub(crate) fn window_capture_rect(
     ))
 }
 
-// Three lifetimes. Element references and the observation they were minted from belong to the turn
-// and are cleared when it ends. Application and window ids, the surface last observed, and
-// each surface's remembered look belong to the session: only [`end_session`] ends them early, and a
-// call outside an agent run has no session, so nothing session-scoped is stored for it.
+// Three lifetimes. Element refs and the observation they were minted from belong to the turn.
+// Application and window ids, the last observed surface and each surface's look belong to the
+// session: only [`end_session`] ends them early, and a call outside an agent run stores nothing
+// session-scoped.
 
 struct ObservationCache {
     target: TargetSpec,
@@ -1938,10 +1860,8 @@ static LAST_OBSERVATION: LazyLock<Mutex<HashMap<String, ObservationCache>>> =
 
 pub(crate) const MAX_LOOKS: usize = 4;
 
-/// What one full observation showed of one surface: the baseline every statement about that surface
-/// having moved, resized or changed is measured against. One record per surface, newest first; only
-/// a full observation writes one ([`remember_look`]) — a still, a capture, a narrow look and a
-/// change answer replace nothing.
+/// What one full observation showed of one surface: the baseline every "moved/resized/changed"
+/// statement is measured against. One record per surface; only a full observation writes one.
 #[derive(Debug)]
 pub(crate) struct Look {
     pub target: TargetSpec,
@@ -1950,8 +1870,7 @@ pub(crate) struct Look {
     pub taken_at: Instant,
 }
 
-/// The remembered look of each session's surfaces (see [`Look`]). A record is shared, not
-/// cloned per reader, so a view built from it can be rendered after the lock is released.
+/// The remembered look of each session's surfaces (see [`Look`]).
 static LOOKS: LazyLock<Mutex<HashMap<String, Vec<Arc<Look>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -2017,13 +1936,12 @@ pub(crate) fn resolve_ref(reference: &str) -> anyhow::Result<(Locator, TargetSpe
 }
 
 /// Remember `obs` as the look of `target`'s surface: the record every later statement about that
-/// surface having moved, resized or changed is measured against.
+/// surface is measured against.
 ///
 /// Only a full observation that succeeded calls this, and it replaces the previous record of the
-/// same surface — a surface's record is keyed by the window it was taken from, so an application
-/// identifier that now names another window has nothing to compare against rather than a fabricated
-/// move. When the session holds more than [`MAX_LOOKS`] surfaces, the least recently looked at is
-/// dropped. The observation is moved in, so the caller renders it before remembering it.
+/// same surface — keyed by the window, so an application id that now names another window has
+/// nothing to compare against rather than a fabricated move. Beyond [`MAX_LOOKS`] surfaces the
+/// least recently looked at is dropped.
 pub(crate) fn remember_look(target: &TargetSpec, obs: Observation, counts: Counts) {
     let look = Look {
         target: target.clone(),
@@ -2038,10 +1956,8 @@ pub(crate) fn remember_look(target: &TargetSpec, obs: Observation, counts: Count
     entries.truncate(MAX_LOOKS);
 }
 
-/// Read one surface's remembered look. Reading never reorders: only a full observation counts as
-/// looking at a surface, which is exactly the order [`remember_look`] keeps, so the surface a full
-/// set drops first is the one least recently *looked at*. The record comes back shared, so a caller
-/// that builds a view of it (a narrow look, a change answer) holds no lock while doing so.
+/// Read one surface's remembered look; reading never reorders. Only a full observation counts as
+/// looking at a surface, so the surface a full set drops first is the one least recently looked at.
 pub(crate) fn with_look(target: &TargetSpec) -> Option<Arc<Look>> {
     let guard = LOOKS.lock().unwrap_poison();
     let entries = guard.get(&agent_key())?;
@@ -2052,10 +1968,9 @@ pub(crate) fn remembered_geometry(target: &TargetSpec) -> Option<(SurfaceGeometr
     with_look(target).map(|look| (look.obs.surface, look.taken_at))
 }
 
-/// Forget the remembered look of a surface confirmed gone — however the call addressed
-/// it: by an id, by a ref, or as the surface it last observed. A window takes its own
-/// record; an application that quit takes every record of its windows. A surface this
-/// session never observed is ignored.
+/// Forget the remembered look of a surface confirmed gone — by id, by ref, or as the last observed
+/// surface. A window takes its own record; an application that quit takes every record of its
+/// windows.
 pub(crate) fn forget_look(target: &TargetSpec) {
     forget_where(|look| match target {
         TargetSpec::Window { .. } => look.target == *target,
@@ -2064,10 +1979,7 @@ pub(crate) fn forget_look(target: &TargetSpec) {
     });
 }
 
-/// Forget the remembered look of an application a failed call named without an id — by
-/// its name or its pid. That is all such a call identified it by, and it is the surface
-/// confirmed gone; falling back to the session's last surface here would forget an
-/// unrelated record.
+/// Forget the remembered look of an application a failed call named without an id.
 pub(crate) fn forget_look_of_app_argument(arg: &str) {
     let name = arg.trim();
     let pid = name.parse::<u32>().ok();
@@ -2097,10 +2009,8 @@ pub(crate) fn look_age(since: Instant) -> String {
     }
 }
 
-/// Whether the caller's live refs belong to `target` — the one condition under which a
-/// narrow look may print refs. The refs a caller holds come from the latest full
-/// observation and end with the turn, so a narrow look in a later turn prints none and
-/// says that acting needs a fresh observation.
+/// Whether the caller's live refs belong to `target` — the one condition under which a narrow look
+/// may print refs.
 #[must_use]
 pub(crate) fn refs_belong_to(target: &TargetSpec) -> bool {
     let guard = LAST_OBSERVATION.lock().unwrap_poison();
@@ -2110,19 +2020,15 @@ pub(crate) fn refs_belong_to(target: &TargetSpec) -> bool {
 }
 
 /// The surface the calling session last observed or captured. A call with no explicit target
-/// addresses it, so a focus shift between observe and the action never retargets a different
-/// surface; it lasts as long as the session's ids do, so a later turn still addresses the surface
-/// the model last saw, and a call whose surface is gone fails instead of silently using whatever is
-/// frontmost. `None` means nothing has been pinned yet.
+/// addresses it, so a focus shift never retargets a different surface, and a call whose surface is
+/// gone fails.
 #[must_use]
 pub(crate) fn last_surface() -> Option<TargetSpec> {
     let guard = LAST_SURFACE.lock().unwrap_poison();
     guard.get(&crate::agent::current_agent_id()?).cloned()
 }
 
-/// Pin the surface the calling agent last observed or captured. Only a call that
-/// succeeded pins: a failed observation leaves the previous surface in place. A call
-/// with no session pins nothing, since no later call could read it.
+/// Pin the surface the calling agent last observed or captured; only a successful call pins.
 pub(crate) fn set_last_surface(target: TargetSpec) {
     let Some(key) = crate::agent::current_agent_id() else {
         return;
@@ -2137,8 +2043,8 @@ enum IdClass {
 }
 
 impl IdClass {
-    /// The class an argument of one of this tool's id shapes names (`a12`, `w3`).
-    /// `None` for anything else, so a name or a pid is never read as an id.
+    /// The class an argument of one of this tool's id shapes names (`a12`, `w3`); `None` for
+    /// anything else, so a name or a pid is never read as an id.
     fn of_id(text: &str) -> Option<Self> {
         let mut chars = text.chars();
         let class = match chars.next()? {
@@ -2150,8 +2056,7 @@ impl IdClass {
         (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then_some(class)
     }
 
-    /// The next id of this class. Opaque to the model: the digits carry the process
-    /// and the count, and only equality with a stored entry ever matters.
+    /// The next id of this class — opaque to the model: only equality with a stored entry matters.
     fn mint(self) -> String {
         let counter = match self {
             Self::App => &NEXT_APP,
@@ -2166,10 +2071,7 @@ impl IdClass {
     }
 }
 
-/// Where this process's numbering starts: the epoch time in milliseconds at the moment
-/// it first minted an id. Live ids therefore stay above every id an earlier process
-/// handed out, so an id a durable conversation still holds reads as unknown after a
-/// restart instead of naming a surface minted after it.
+/// Where this process's numbering starts: the epoch time in milliseconds at the first mint.
 static ID_BASE: LazyLock<u64> = LazyLock::new(|| {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2178,17 +2080,14 @@ static ID_BASE: LazyLock<u64> = LazyLock::new(|| {
         })
 });
 
-/// The id counters, seeded from [`ID_BASE`]. They only ever move forward — a listing
-/// and a reset both leave them where they are — so an id is never handed to a second surface.
+/// The id counters, seeded from [`ID_BASE`]. They only ever move forward.
 static NEXT_APP: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(*ID_BASE));
 static NEXT_WINDOW: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(*ID_BASE));
 
 type SessionTargets = Vec<(String, TargetSpec)>;
 
-/// The ids each session holds, keyed by the session's agent id. Nothing is evicted
-/// from it: the table holds only surfaces the caller listed or observed, an entry dies
-/// with its surface ([`forget_target`]) or with the session ([`end_session`]), and no
-/// size limit ever costs the caller an id it was given.
+/// The ids each session holds, keyed by the session's agent id. Nothing is evicted: an entry dies
+/// with its surface or its session, so no size limit costs the caller an id it was given.
 static TARGETS: LazyLock<Mutex<HashMap<String, SessionTargets>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -2200,12 +2099,10 @@ pub(crate) fn store_window_targets(windows: &[TargetSpec]) -> Vec<String> {
     store_targets(IdClass::Window, windows)
 }
 
-/// Store one enumeration's surfaces and return their ids, in the same order: a surface already
-/// enumerated keeps its id (re-enumeration refreshes its message-only snapshot, not its identity),
-/// a new one gets a fresh id, and an id of a surface this enumeration did not include is kept.
+/// Store one enumeration's surfaces and return their ids in the same order: an already-enumerated
+/// surface keeps its id.
 fn store_targets(class: IdClass, surfaces: &[TargetSpec]) -> Vec<String> {
     let Some(key) = crate::agent::current_agent_id() else {
-        // No session, so no later call could resolve what this one mints: the ids only print.
         return surfaces.iter().map(|_| class.mint()).collect();
     };
     let mut guard = TARGETS.lock().unwrap_poison();
@@ -2260,10 +2157,7 @@ pub(crate) fn is_identifier(text: &str) -> bool {
     IdClass::of_id(text).is_some()
 }
 
-/// The refusal for an argument that is not a target this tool knows. An id of this tool's shape
-/// says the tool no longer knows a surface by it, and gives the listing that mints ids of its
-/// class; anything else says what a target may be. Neither claims anything about an application's
-/// state.
+/// The refusal for an argument that is not a target this tool knows.
 pub(crate) fn unknown_identifier(arg: &str) -> anyhow::Error {
     let (what, next) = match IdClass::of_id(arg) {
         Some(IdClass::App) => (
@@ -2284,20 +2178,16 @@ pub(crate) fn unknown_identifier(arg: &str) -> anyhow::Error {
     )
 }
 
-/// Clear the state one turn owns, at agent-run end: element refs belong to the full observation they
-/// came from — replaced by the next one, and gone with the turn that minted them — so they never
-/// outlive the run. Stored ids, the remembered looks and the last observed or captured surface are
-/// deliberately kept: they last as long as the session, and [`end_session`] is what ends those.
+/// Clear the state one turn owns, at agent-run end: element refs never outlive the run. Stored ids,
+/// remembered looks and the last surface are kept — they last as long as the session.
 pub(crate) fn cleanup_turn(key: &str) {
     let mut guard = LAST_OBSERVATION.lock().unwrap_poison();
     guard.remove(key);
 }
 
-/// End everything a session minted: its application and window ids, the surface it last observed or
-/// captured, and every remembered look. This is the single statement of what a reset does, and the
-/// tool's `end_session` its single caller — reached only where the session store deletes the
-/// conversation, which every reset path goes through (`/clear`, the Sessions page, the maintainer's
-/// cleanup). A service restart ends the same state by ending the process.
+/// End everything a session minted: its ids, the last observed surface and every remembered look.
+/// The tool's `end_session` is the single caller, reached only where the session store deletes the
+/// conversation.
 pub(crate) fn end_session(key: &str) {
     TARGETS.lock().unwrap_poison().remove(key);
     LAST_SURFACE.lock().unwrap_poison().remove(key);
@@ -2341,8 +2231,8 @@ pub(crate) fn counts(root: &UiNode) -> Counts {
     counts
 }
 
-/// How close two positions must be to count as the same place. A few points absorbs the sub-pixel
-/// difference two reads of one control report, without hiding a reflow that moved it.
+/// How close two positions must be to count as the same place: enough to absorb sub-pixel noise,
+/// not a reflow.
 pub(crate) const POSITION_TOLERANCE: f64 = 2.0;
 
 #[must_use]
@@ -2366,8 +2256,7 @@ pub(crate) fn same_frame(a: &SurfaceGeometry, b: &SurfaceGeometry) -> bool {
 }
 
 /// Render the observation as an indented element tree with pre-order refs. The header carries the
-/// node/interactive totals ([`counts`]) and every ceiling the read hit — a tree that was cut short
-/// must never read as complete.
+/// totals and every ceiling the read hit.
 #[must_use]
 pub(crate) fn render_tree(obs: &Observation, counts: Counts) -> String {
     let mut tree = String::new();
@@ -2408,8 +2297,7 @@ fn surface_header(
 }
 
 /// One element as every view prints it: the same fields in the same order, with a ref when the view
-/// has one, and no line ending — so all views describe one element alike, and a change answer
-/// compares exactly what they print. Returns whether the value had to be cut to the display cap.
+/// has one.
 fn push_node_line(out: &mut String, node: &UiNode, depth: usize, reference: Option<usize>) -> bool {
     let indent = "  ".repeat(depth);
     let _ = write!(out, "{indent}");
@@ -2508,7 +2396,6 @@ fn path_text(path: &[usize]) -> String {
 
 const MAX_LISTED: usize = 12;
 
-/// The kinds present in a tree, most frequent first, for an answer that must name them.
 fn kinds_present<'a>(nodes: impl Iterator<Item = &'a UiNode>) -> String {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for node in nodes {
@@ -2535,9 +2422,8 @@ fn kinds_present<'a>(nodes: impl Iterator<Item = &'a UiNode>) -> String {
 }
 
 /// Render a narrow look over a remembered tree: the subtree beneath a ref, the levels to a depth,
-/// or a flat list of one kind — always stating that it covers part of the surface. `refs_valid`
-/// says whether the caller's live refs belong to this surface and turn; when not, no ref is printed
-/// (it would not resolve) and the answer says acting needs a fresh observation.
+/// or a flat list of one kind — always stating that it covers part of the surface. Without valid
+/// refs none is printed and the answer says acting needs a fresh observation.
 pub(crate) fn render_narrow(
     look: &Look,
     narrow: &Narrow,
@@ -2680,10 +2566,7 @@ fn locator_describe(locator: &Locator) -> String {
     }
 }
 
-/// One element as the observation prints it — the whole comparison key of a change answer. Two
-/// elements are the same when their kind and name match, paired in the order they appear, which is
-/// why a rename reads as one element gone and another appeared. Everything is borrowed from the
-/// tree.
+/// One element as the observation prints it — the comparison key of a change answer: kind and name.
 struct PrintedNode<'a> {
     node: &'a UiNode,
     kind: &'a str,
@@ -2763,9 +2646,7 @@ impl Changes<'_> {
 }
 
 /// Pair the trees by kind and name in the order they print, then classify each pair: an element
-/// with no position on either side can appear or disappear but never moved. The pairing is a queue
-/// per identity, linear in the size of the trees, so the answer holds no more than the two trees
-/// themselves.
+/// with no position on either side can appear or disappear but never moved.
 fn diff_trees<'a>(before: &'a [PrintedNode<'a>], after: &'a [PrintedNode<'a>]) -> Changes<'a> {
     type Identity<'a> = (&'a str, Option<&'a str>);
     let mut unpaired: HashMap<Identity<'_>, std::collections::VecDeque<(usize, &'a PrintedNode)>> =
@@ -2826,9 +2707,7 @@ pub(crate) fn render_changes(look: &Look, now: &Observation, counts: Counts) -> 
         &now.surface,
         counts,
     );
-    // The comparison states every ceiling the read it compares reached, exactly as the full
-    // observation would: a tree that was cut short must never read as a surface whose tail
-    // disappeared.
+    // The comparison states every ceiling the read it compares reached.
     let values_cut = after.iter().filter(|node| node.value_cut).count();
     for statement in now.truncation.statements(values_cut) {
         out.push_str(&statement);
@@ -3005,10 +2884,9 @@ pub(crate) enum LocatorMatch<'a> {
     NotFound,
 }
 
-/// Resolve a locator against a tree. The recorded child-index path is followed first; if it reaches
-/// a node matching the role+name (same matching rules as a search) it wins even when the search
-/// would match several nodes. Otherwise the tree is searched for role+name matches: exactly one is
-/// unique, more than one is ambiguous, and none is not-found.
+/// Resolve a locator against a tree. The recorded child-index path is followed first and wins when
+/// it reaches a node matching role+name. Otherwise the tree is searched: one match is unique, more
+/// is ambiguous, none is not-found.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
     expect(dead_code)
@@ -3028,9 +2906,8 @@ pub(crate) fn resolve_locator<'a>(root: &'a UiNode, locator: &Locator) -> Locato
     search_locator(root, locator)
 }
 
-/// Resolve a ref and confirm it is still the element the caller saw ([`confirm_locator`]) — the
-/// contract every backend's `act_on_element` follows before it sends. An `Err` is a refusal;
-/// nothing was sent.
+/// Resolve a ref and confirm it is still the element the caller saw — the contract every backend's
+/// `act_on_element` follows before it sends. An `Err` is a refusal; nothing was sent.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
     expect(dead_code)
@@ -3086,9 +2963,7 @@ fn node_at_path<'a>(root: &'a UiNode, path: &[usize]) -> Option<&'a UiNode> {
     Some(node)
 }
 
-/// Shared refusal for observing the `screen` target: an observation reads an accessibility surface,
-/// and the screen itself is read by a still — named only when stills work, since listing windows
-/// always does.
+/// Shared refusal for observing the `screen` target: the screen itself is read by a still.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
     expect(dead_code)
@@ -3156,10 +3031,8 @@ impl LocatorConfirmation {
     }
 }
 
-/// Whether a freshly read node is still the element the ref was minted for: the same kind, the same
-/// name and — against the surface, so a window that merely moved invalidates nothing — the same
-/// place. `Err` names what changed, and nothing was sent; this keeps a press off whatever reflowed
-/// there.
+/// Whether a freshly read node is still the element the ref was minted for: the same kind, name and
+/// place.
 pub(crate) fn confirm_locator(
     node: &UiNode,
     locator: &Locator,
@@ -3228,38 +3101,28 @@ impl FocusedElement {
 #[async_trait::async_trait]
 pub(crate) trait Backend: Send + Sync {
     fn is_supported(&self) -> bool;
-    /// Why this session cannot receive an interactive call — the state the owner has to change,
-    /// named in the error the model reads — or `None` when it can. Answer only from a signal the
-    /// platform publishes: `None` for a state it cannot tell, since a false refusal on a working
-    /// session is worse.
+    /// Why this session cannot receive an interactive call, or `None` when it can.
     async fn desktop_unavailable(&self) -> Option<String>;
-    /// Whether the window this target names sits on a desktop no display is showing — a macOS
-    /// Space, a Windows virtual desktop: `Some(true)` only when this platform positively
-    /// established that, `Some(false)` when it established the opposite, `None` when it cannot
-    /// tell. A false refusal on a window the person can see costs more than the failure it
-    /// prevents, so an unanswerable question leaves the call behaving as it always has. Asked at
-    /// the moment of acting, never cached per target: a window moves between desktops while the
-    /// session lives.
+    /// Whether the window this target names sits on a desktop no display is showing: `Some(true)`
+    /// only when this platform positively established that, `None` when it cannot tell — a false
+    /// refusal on a visible window costs more than the failure it prevents. Asked when acting,
+    /// never cached.
     async fn off_active_desktop(&self, _target: &TargetSpec) -> Option<bool> {
         None
     }
-    /// Prompt-free capture-channel probe (the screen-recording grant on macOS); cached with a TTL.
     async fn capture_available(&self) -> bool;
-    /// Actionable diagnosis for an unavailable capture channel (missing grant, or an OS too old).
     fn capture_unavailable_error(&self) -> anyhow::Error;
     async fn list_apps(&self) -> anyhow::Result<AppListing>;
     async fn list_windows(&self, app: Option<&AppInfo>) -> anyhow::Result<WindowListing>;
-    /// Whether the application these [`AppInfo`] name is still running: `Some(false)` only when this
-    /// platform positively established that it is not, `None` when it cannot tell. The `windows`
-    /// action asks it for an `a` id before listing, so an application that went away is reported as
+    /// Whether the application these [`AppInfo`] name is still running: `Some(false)` only when
+    /// this platform positively established that it is not, `None` when it cannot tell. The
+    /// `windows` action asks it before listing, so an application that went away is reported as
     /// gone rather than as one with no windows.
     async fn app_running(&self, _app: &AppInfo) -> Option<bool> {
         None
     }
     /// The concrete window a target names right now: an application id re-resolves to the window it
-    /// has focused, `Focused` to the frontmost application's. Every statement about a surface is
-    /// about one window, so an application address is made concrete before anything is recorded
-    /// about it.
+    /// has focused.
     async fn surface_window(&self, target: &TargetSpec) -> anyhow::Result<WindowInfo>;
     async fn surface_geometry(&self, target: &TargetSpec) -> anyhow::Result<SurfaceGeometry>;
     async fn observe(&self, target: &TargetSpec) -> anyhow::Result<Observation>;
@@ -3347,7 +3210,6 @@ mod tests {
         obs
     }
 
-    /// Every backend entry refuses the bounds it cannot honour before it starts work.
     #[test]
     fn raw_input_bounds_are_checked_at_the_backend_entry() {
         let refused = [
@@ -3547,8 +3409,7 @@ mod tests {
             UnderPoint::Clear
         );
         // The application is the same, but the window's own frame is unreadable (a menu-bar item, a
-        // Dock tile, an element whose window is not reported): only which of its windows is
-        // unknown.
+        // Dock tile).
         let unframed = WindowAtPoint {
             frame: None,
             ..dialog.clone()
@@ -3557,8 +3418,6 @@ mod tests {
             UnderPoint::classify(&addressed, Some(2), None, Some(&unframed)),
             UnderPoint::Clear
         );
-        // A window that cannot be attributed is the unknown case, never a silent clear: the click
-        // goes and the answer says it was not checked.
         let unattributed = WindowAtPoint {
             app_pid: None,
             ..other.clone()
@@ -3569,7 +3428,6 @@ mod tests {
                 UnderPoint::Unknown
             );
         }
-        // Nothing to check: the screen, or a platform that cannot answer.
         assert_eq!(
             UnderPoint::classify(&TargetSpec::Screen, None, None, None),
             UnderPoint::Screen
@@ -3633,14 +3491,12 @@ mod tests {
     #[test]
     fn capture_budget_follows_the_pixels_a_call_holds() {
         let budget = CaptureBudget::default();
-        // Each fits the ceiling alone; together they do not, which is the point of a per-call
-        // budget over a per-buffer one. Claims carry the accounting on their own — no buffer
-        // allocated here.
+        // Each fits the ceiling alone; together they do not — the point of a per-call budget over a
+        // per-buffer one.
         let half = u32::try_from(CAPTURE_BUDGET_PIXELS / 2).unwrap();
         let composite = budget.charge("the composite", half, 1).unwrap();
         let frame = budget.charge("a display frame", half, 1).unwrap();
         assert_eq!(budget.held(), CAPTURE_BUDGET_PIXELS);
-        // A full-size crop cannot join them, and the refusal names what the call already holds.
         let err = budget.charge("the zoom crop", half, 1).unwrap_err();
         assert!(err.to_string().contains("the zoom crop"), "{err}");
         assert!(err.to_string().contains("already holds 512 MiB"), "{err}");
@@ -3688,7 +3544,6 @@ mod tests {
         assert!(format!("{err}").contains("stale-element"));
     }
 
-    /// Only a surface a call confirmed gone is reported as gone; a running app keeps its id.
     #[test]
     fn only_a_surface_confirmed_gone_is_typed_as_gone() {
         assert!(is_surface_gone(&surface_gone("Beta")));
@@ -3727,7 +3582,6 @@ mod tests {
             assert_eq!(resolve_target(Some(&window_id)).unwrap(), window);
             assert_eq!(last_surface(), Some(window.clone()));
 
-            // Only the id whose surface a call confirmed gone stops resolving.
             forget_target(&window_id);
             assert!(resolve_target(Some(&window_id)).is_err());
             assert_eq!(resolve_target(Some(&app_id)).unwrap(), app);
@@ -3736,7 +3590,6 @@ mod tests {
             assert!(resolve_target(Some(&app_id)).is_err());
             assert_eq!(last_surface(), None);
 
-            // Numbering survives the reset, so a pre-reset id can never name a new surface.
             let fresh = store_app_targets(std::slice::from_ref(&app))[0].clone();
             assert_ne!(fresh, app_id);
             assert!(resolve_target(Some(&app_id)).is_err());
@@ -3749,7 +3602,6 @@ mod tests {
         in_session("target-identity-test", ids_follow_surfaces);
     }
 
-    /// Run `body` as a call inside a session: session state is stored only for a call that has one.
     fn in_session<T>(key: &'static str, body: impl FnOnce() -> T) -> T {
         crate::agent::CURRENT_TOOL_AGENT_ID.sync_scope(Some(key.to_string()), body)
     }
@@ -3774,8 +3626,7 @@ mod tests {
             "the id of a vanished window must not name its replacement"
         );
 
-        // A rename keeps the key, so the id still names the same window and the label follows it;
-        // the app name a backend reports can change with the title and must not mint a second id.
+        // A rename keeps the key, so the id still names the same window and the label follows it.
         let renamed = TargetSpec::Window {
             app_pid: Some(7),
             app_name: "Beta (renamed)".to_string(),
@@ -3794,8 +3645,6 @@ mod tests {
         let screen = surface(0.0, 0.0, 1440.0, 900.0);
         assert_eq!(a11y_scale(&screen, (1440, 900)), Some(1.0));
         assert_eq!(a11y_scale(&screen, (2880, 1800)), Some(2.0));
-        // A space larger than the capture, per-axis disagreement and empty extents are all
-        // refusals.
         assert_eq!(a11y_scale(&screen, (720, 450)), None);
         assert_eq!(a11y_scale(&screen, (2880, 900)), None);
         assert_eq!(a11y_scale(&surface(0.0, 0.0, 0.0, 0.0), (10, 10)), None);
@@ -3803,7 +3652,6 @@ mod tests {
         assert_eq!(scaled, surface(20.0, 40.0, 200.0, 100.0));
     }
 
-    /// The middle outcome is stated as delivered-but-unconfirmed, never as a failure to repeat.
     #[test]
     fn impact_text_states_the_middle_outcome_without_advice_to_retry() {
         assert_eq!(impact_text("clicked".to_string(), Impact::Done), "clicked");
@@ -3824,8 +3672,6 @@ mod tests {
         assert!(text.contains("act twice"), "{text}");
         assert!(!text.contains("retry"), "{text}");
 
-        // A note records one more fact without changing what the outcome says: done stays DoneWith,
-        // never Unconfirmed, and unconfirmed stays unconfirmed.
         let delivered = impact_note(Impact::Done, "the probe failed".to_string());
         assert!(
             matches!(&delivered, Impact::DoneWith(note) if note == "the probe failed"),

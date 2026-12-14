@@ -1,26 +1,19 @@
-//! Research-run cleanup: per-run temp folders, results archive, the raw shell-command dump, and
-//! the Sanitation-agent cleanup dispatch.
+//! Research-run cleanup: per-run temp folders, results archive, the raw shell-command dump and the
+//! Sanitation-agent cleanup dispatch.
 //!
-//! Every run's folder lives under `<temp_dir()>/mahbot-research/{job_id}` — inside the
-//! readonly-shell's allowed temp roots — and is created idempotently at dispatch and boot resume
-//! (lost prototypes are fail-open). [`release_run_folder`] is the single release point, invoked
-//! per-job from the completion tail and, dump-guarded, from the cancel sweep for folders with no
-//! cleanup intent. Orphaned folders are reclaimed only by the periodic temp cleaner's blunt 24-hour
-//! age rule (`crate::temp`); live run folders are protected by that cleaner's prompt instruction,
-//! never programmatically.
+//! A run's folder lives under `<temp_dir()>/mahbot-research/{job_id}`, inside the readonly-shell's
+//! allowed temp roots, created idempotently at dispatch and boot resume. [`release_run_folder`] is
+//! the single release point. Orphans go only to the periodic temp cleaner's blunt 24-hour age rule;
+//! a live run folder is protected by that cleaner's prompt instruction, never programmatically.
 //!
-//! At terminalization the run's raw shell commands (UNFILTERED — attribution is the cleanup
-//! agent's job) are dumped inside the run folder, and a Sanitation agent is dispatched with
-//! `src/prompt/research/cleanup.md` to clean artifacts attributable to the run OUTSIDE the folder.
-//! Its durable `research_cleanup` jobs row holds the folder until cleanup completes and survives a
-//! crash for boot resume (durability is separate from filesystem reclamation); the final response
-//! is only logged, there is no report archive.
+//! At terminalization the run's raw shell commands (UNFILTERED — attribution is the cleanup agent's
+//! job) are dumped in the run folder and a Sanitation agent is dispatched to clean artifacts
+//! outside it. Its durable `research_cleanup` jobs row holds the folder until cleanup completes and
+//! survives a crash for boot resume.
 //!
-//! `sweep_media` deletes generated/uploads files no media-keeping session mentions (keep-detection
-//! is session-based, except that a file a live run still owns is never a candidate) once their own
-//! mtime is a day old: a fresh artifact is never touched, and a stamp that cannot be read or lies
-//! in the future keeps the file. It is orthogonal to run cleanup and stays in the periodic cleanup
-//! loop.
+//! `sweep_media` deletes generated/uploads files no media-keeping session mentions, once their own
+//! mtime is a day old: a fresh artifact is never touched, and an unreadable or future stamp keeps
+//! the file.
 
 use crate::Workspace;
 use crate::config;
@@ -31,43 +24,33 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// Command-dump cap (bytes, soft — newest-wins) for the run's raw unfiltered shell history. The
-/// dump is intent for the Sanitation cleanup agent, not a report body, so the cap is generous.
+/// Command-dump cap (bytes, soft — newest-wins) for the run's raw shell commands.
 pub(crate) const COMMAND_DUMP_CAP_BYTES: usize = 10 * 1024 * 1024;
-/// Filename of the raw shell-command dump inside a run folder. Load-bearing: the cancel sweep
-/// spares a folder iff this file exists (see [`command_dump_exists`]) and the cleanup prompt
-/// receives its path.
+/// Filename of the raw shell-command dump inside a run folder.
 pub(crate) const COMMAND_DUMP_FILE: &str = "commands.dump";
-/// Per-tick media-keeping-session scan budget (bytes of session content): typical bases (~3 MB) fit
-/// in one tick, pathological growth is cut across ticks.
+/// Per-tick scan budget (bytes of session content) for the media-keeping scan.
 const MEDIA_SCAN_BUDGET_BYTES: usize = 10 * 1024 * 1024;
-/// Age floor for a media deletion: only a file whose OWN mtime is at least this old is a
-/// candidate. A batch of intermediates (video frames, conversion passes) is named only partly in
-/// the chat, so the rest must outlive the tick that produced them — accepted consequence: personal
-/// `generated`/`uploads` hold fresh media for a day.
+/// Age floor for a media deletion: only a file whose OWN mtime is at least this old is a candidate.
+/// A batch of intermediates (video frames, conversion passes) is named only partly in the chat, so
+/// the rest must outlive the tick that produced them; personal `generated`/`uploads` hold fresh
+/// media for a day as the accepted consequence.
 const MEDIA_MIN_AGE: Duration = Duration::from_hours(24);
-/// Video extensions for case-insensitive keep-matching.
 const MEDIA_VIDEO_EXTS: &[&str] = &[".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"];
-/// The top-level trees of a user's personal folder the sweep empties: everything a tool produces
-/// for the media sweep to collect lands under one of these.
+/// The top-level trees of a user's personal folder the sweep deletes from.
 pub(crate) const SWEPT_MEDIA_DIRS: [&str; 2] = ["generated", "uploads"];
 
-/// Base directory holding all per-run folders, under the daemon's private temp root (after the
-/// TMPDIR pin, `temp_dir()` IS the root) and inside the readonly-shell's allowed temp roots.
+/// Base directory holding all per-run folders, under the daemon's temp dir.
 #[must_use]
 fn research_root_base() -> PathBuf {
     std::env::temp_dir().join("mahbot-research")
 }
 
-/// Absolute per-run folder path for a job.
 #[must_use]
 pub(crate) fn run_root_path(job_id: &str) -> PathBuf {
     research_root_base().join(job_id)
 }
 
-/// Create the per-run folder (idempotent — never delete+recreate, so a boot resume keeps whatever
-/// survived) and return its CANONICAL absolute path; the Sanitation agent compares paths against
-/// that same canonical form.
+/// Create the per-run folder (idempotent — never delete+recreate).
 pub(crate) async fn ensure_run_root(job_id: &str) -> PathBuf {
     let path = run_root_path(job_id);
     if let Err(e) = tokio::fs::create_dir_all(&path).await {
@@ -77,9 +60,8 @@ pub(crate) async fn ensure_run_root(job_id: &str) -> PathBuf {
 }
 
 /// The run folder's canonical path in its PLAIN spelling, for callers that must not create it (a
-/// manual cancel must not resurrect a folder the temp cleaner already removed). Never the
-/// platform's verbatim prefix: this path reaches prompts, the run's workspace root and shell
-/// commands (see [`crate::util::strip_verbatim_prefix`]).
+/// manual cancel must not resurrect a folder the temp cleaner removed). Never the verbatim prefix:
+/// this path reaches prompts, the workspace root and shell commands.
 pub(crate) async fn canonical_run_root(job_id: &str) -> std::io::Result<PathBuf> {
     tokio::fs::canonicalize(run_root_path(job_id))
         .await
@@ -88,29 +70,26 @@ pub(crate) async fn canonical_run_root(job_id: &str) -> std::io::Result<PathBuf>
 
 /// Does the run's per-run folder exist? The boot-replay crash-window classifier: the cleanup tail
 /// removes the folder when cleanup completes, so absence on the replay path means cleanup already
-/// ran in a previous lifetime (see [`dispatch_cleanup_for_pending_envelope`]).
+/// ran in a previous lifetime.
 ///
-/// Fail-closed by design: an IO error reports absence, so no row is recreated and a crash-window
-/// cleanup never re-dispatchhes an LLM round for an ALREADY-completed run on every boot — the safe
-/// direction is leaking scratch to the temp cleaner.
+/// Fail-closed by design: an IO error reports absence, so no row is recreated — the safe direction
+/// is leaking scratch to the temp cleaner.
 async fn run_folder_exists(job_id: &str) -> bool {
     tokio::fs::try_exists(run_root_path(job_id))
         .await
         .unwrap_or(false)
 }
 
-/// Does the run folder hold its command dump (the cleanup intent)? The cancel-sweep folder-release
-/// guard: a folder with a dump must survive for the cleanup tail or the temp cleaner. Errors
-/// resolve to `true` — the OPPOSITE default of [`run_folder_exists`] — so an assumed dump never
-/// releases a folder uncleaned; only a genuine `Ok(false)` means "no dump".
+/// Does the run folder hold its command dump (the cleanup intent)? The cancel-sweep release guard:
+/// a folder with a dump must survive for the cleanup tail. Errors resolve to `true` — the OPPOSITE
+/// default of [`run_folder_exists`] — so only a genuine `Ok(false)` means "no dump".
 pub(crate) async fn command_dump_exists(job_id: &str) -> bool {
     tokio::fs::try_exists(run_root_path(job_id).join(COMMAND_DUMP_FILE))
         .await
         .unwrap_or(true)
 }
 
-/// Release a run's per-run folder and its search-engine state — the SOLE run-folder deleter. The
-/// registry entry goes first (dropping the picker), then the folder.
+/// Release a run's per-run folder and its search-engine state.
 pub(crate) async fn release_run_folder(job_id: &str) {
     if crate::workspace_index::registry_initialized() {
         crate::workspace_index::remove_engine(job_id);
@@ -118,7 +97,6 @@ pub(crate) async fn release_run_folder(job_id: &str) {
     let path = run_root_path(job_id);
     match tokio::fs::remove_dir_all(&path).await {
         Ok(()) => {}
-        // The folder only exists when the run actually created it.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             tracing::warn!(job = %job_id, error = %e, "Run-folder release: folder removal failed — left for the OS");
@@ -132,8 +110,7 @@ pub(crate) fn results_archive_path(job_id: &str) -> Option<PathBuf> {
     Some(results_dir()?.join(format!("{job_id}.md")))
 }
 
-/// The companion detail file next to the answer: `<storage_root>/research/results/{job_id}.detail.md`.
-/// It holds everything the run produced; the answer refers to it by this path.
+/// The companion detail file next to the answer.
 pub(crate) fn detail_archive_path(job_id: &str) -> Option<PathBuf> {
     Some(results_dir()?.join(format!("{job_id}.detail.md")))
 }
@@ -142,18 +119,15 @@ fn results_dir() -> Option<PathBuf> {
     Some(config::storage_root()?.join("research").join("results"))
 }
 
-/// Write the run's archived answer to the shared results-archive location. Overwrites idempotently
-/// on resume; a failed write is fail-open, never blocking terminalization. The root is
-/// [`config::storage_root`].
+/// Write the run's archived answer to the shared results archive.
 pub(crate) async fn write_results_md(job_id: &str, result: &str) {
     let content = format!("# Research {job_id}\n\n## Result\n\n{result}\n");
     let _ = write_archive(job_id, "results.md", results_archive_path(job_id), &content).await;
 }
 
-/// Write the run's detail file next to the answer — the untrimmed findings, sources, verification,
-/// worker-round output and run bookkeeping the answer defers to. Empty content writes nothing.
-/// Returns the path actually written: the answer refers to the detail file only when this is
-/// `Some`, so a failed write can never leave the answer pointing at a file that does not exist.
+/// Write the run's detail file next to the answer — the untrimmed findings, sources, verification
+/// and worker-round output the answer defers to. Empty content writes nothing. Returns the path
+/// actually written, so a failed write never leaves the answer pointing at a missing file.
 pub(crate) async fn write_detail_md(job_id: &str, detail: &str) -> Option<PathBuf> {
     if detail.trim().is_empty() {
         return None;
@@ -161,8 +135,7 @@ pub(crate) async fn write_detail_md(job_id: &str, detail: &str) -> Option<PathBu
     write_archive(job_id, "detail.md", detail_archive_path(job_id), detail).await
 }
 
-/// Write one archive file, returning the path on success. Fail-open: a missing config dir or a
-/// failed write only warns — terminalization is never blocked by it.
+/// Write one archive file, returning the path on success.
 async fn write_archive(
     job_id: &str,
     label: &str,
@@ -187,10 +160,9 @@ async fn write_archive(
     }
 }
 
-/// Extract every shell tool-call command from a session history. The canonical
-/// [`decoded_tool_calls`](crate::session::decoded_tool_calls) already un-nests provider-wrapped
-/// JSON arguments, so read them directly. Never fails: unreadable sessions contribute nothing
-/// (fail-open).
+/// Extract every shell tool-call command from a session history. Read
+/// [`crate::session::decoded_tool_calls`] directly — it already un-nests provider-wrapped
+/// arguments; an unreadable session contributes nothing.
 fn commands_from_history(history: &[crate::ChatMessage]) -> Vec<String> {
     let mut out = Vec::new();
     for msg in history {
@@ -198,11 +170,8 @@ fn commands_from_history(history: &[crate::ChatMessage]) -> Vec<String> {
             continue;
         };
         for call in calls {
-            // The persisted history holds the RAW model call — normalize the
-            // same way execution does. Gate on the NAME first (no arg clone
-            // for the common non-shell calls); shell calls then pay for the
-            // arg-key remap (`cmd`/`script` → `command` — a name-only match
-            // finds no `command` key in the raw args).
+            // The persisted history holds the RAW model call: gate on the NAME first, then pay for
+            // the arg-key remap (`cmd`/`script` → `command`).
             if crate::tools::normalize_tool_name(&call.name) != "shell" {
                 continue;
             }
@@ -216,12 +185,9 @@ fn commands_from_history(history: &[crate::ChatMessage]) -> Vec<String> {
 }
 
 /// Collect ALL shell commands from the persisted sessions of the given agents (incremental stage
-/// collection — early sessions of long runs are TTL'd, so the orchestrator collects right after
-/// each round). UNFILTERED: no zone classification, no write-intent patterns — the raw history IS
-/// the dump, and attribution is the Sanitation agent's job.
-///
-/// Multi-line commands don't round-trip through the line-oriented dump (a documented minor
-/// fidelity loss; the cap bounds the growth).
+/// collection — early sessions of long runs are TTL'd). UNFILTERED: the raw history IS the dump,
+/// and attribution is the Sanitation agent's job. Multi-line commands do not round-trip through the
+/// line-oriented dump — a documented minor fidelity loss.
 pub(crate) async fn collect_agent_shell_commands(agent_ids: &[String]) -> Vec<String> {
     let store = crate::session::store();
     let mut out = Vec::new();
@@ -232,8 +198,7 @@ pub(crate) async fn collect_agent_shell_commands(agent_ids: &[String]) -> Vec<St
     out
 }
 
-/// Deduplicate while preserving order, keeping the LAST occurrence of each
-/// command (newest wins when a command repeats across rounds).
+/// Deduplicate while preserving order, keeping the LAST occurrence.
 fn dedup_newest_wins(commands: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::with_capacity(commands.len());
     let mut out = Vec::with_capacity(commands.len());
@@ -248,11 +213,8 @@ fn dedup_newest_wins(commands: &[String]) -> Vec<String> {
 
 /// Cap a command list to [`COMMAND_DUMP_CAP_BYTES`], newest wins. A command larger than the cap is
 /// dropped ON ITS OWN — it could never fit, and dropping older fitting commands for it would lose
-/// the only reportable evidence. THE canonical helper: `ResearchState::capture_round` (in-memory
-/// bound) and `write_command_dump` (file bound) both call it, so the drop order cannot diverge.
+/// the only reportable evidence. THE canonical helper for every dump path.
 pub(crate) fn cap_command_dump(commands: &mut Vec<String>, cap: usize) {
-    // Drop oversized commands wherever they are (they can never fit), keeping
-    // the rest in order.
     commands.retain(|c| c.len() <= cap);
     let mut total: usize = commands.iter().map(String::len).sum();
     let mut drop = 0usize;
@@ -265,10 +227,7 @@ pub(crate) fn cap_command_dump(commands: &mut Vec<String>, cap: usize) {
     }
 }
 
-/// Write the raw command dump file INSIDE the run's per-run folder. Newest-wins,
-/// capped at [`COMMAND_DUMP_CAP_BYTES`]. Never creates the folder (callers
-/// ensure the run root exists); a missing folder is the normal end-state when
-/// a cancel sweep released it, so that is a debug, not a warning.
+/// Write the raw command dump file INSIDE the run's per-run folder.
 pub(crate) async fn write_command_dump(run_root: &Path, job_id: &str, commands: &[String]) {
     let path = run_root.join(COMMAND_DUMP_FILE);
     let mut deduped = dedup_newest_wins(commands);
@@ -283,12 +242,9 @@ pub(crate) async fn write_command_dump(run_root: &Path, job_id: &str, commands: 
     }
 }
 
-/// Read the command dump file back from the run folder. Crash-resume hook:
-/// `ResearchState.commands` is serde-skip so it loads empty after a crash;
-/// re-seeding from this file means the first post-resume capture MERGES the
-/// pre-crash history instead of overwriting it (early-round sessions are
-/// already TTL'd — the dump is the only surviving capture). Missing/unreadable
-/// dump → empty (fresh run or OS-swept folder — fail-open).
+/// Read the command dump file back from the run folder. Crash-resume hook: `ResearchState.commands`
+/// is serde-skip, so re-seeding from this file makes the first post-resume capture MERGE the
+/// pre-crash history instead of overwriting it (early-round sessions are already TTL'd).
 pub(crate) async fn read_command_dump(run_root: &Path) -> Vec<String> {
     let path = run_root.join(COMMAND_DUMP_FILE);
     match tokio::fs::read_to_string(&path).await {
@@ -297,14 +253,10 @@ pub(crate) async fn read_command_dump(run_root: &Path) -> Vec<String> {
     }
 }
 
-/// Filename of the worker-round reports inside a run folder. Written there rather than into the
-/// job-state blob (like the command dump): a worker response can be large and the blob is rewritten
-/// at every round checkpoint.
+/// Filename of the worker-round reports inside a run folder.
 const WORKER_REPORTS_FILE: &str = "worker-reports.json";
 
-/// Write the worker-round reports ("what was tested in practice") into the run folder. Never creates
-/// the folder (callers ensure the run root exists); a missing folder is the normal end-state when a
-/// cancel sweep released it, so that is a debug, not a warning.
+/// Write the worker-round reports ("what was tested in practice") into the run folder.
 pub(crate) async fn write_worker_reports(run_root: &Path, job_id: &str, reports: &[String]) {
     let path = run_root.join(WORKER_REPORTS_FILE);
     let content = serde_json::to_string(reports).unwrap_or_default();
@@ -318,8 +270,7 @@ pub(crate) async fn write_worker_reports(run_root: &Path, job_id: &str, reports:
 }
 
 /// Read the worker-round reports back from the run folder. Crash-resume hook:
-/// `ResearchState.worker_reports` is serde-skip, so a resumed run would otherwise lose them from the
-/// detail file. Missing/unreadable file → empty (fresh run or OS-swept folder — fail-open).
+/// `ResearchState.worker_reports` is serde-skip, so a resumed run would otherwise lose them.
 pub(crate) async fn read_worker_reports(run_root: &Path) -> Vec<String> {
     let path = run_root.join(WORKER_REPORTS_FILE);
     tokio::fs::read_to_string(&path)
@@ -329,13 +280,9 @@ pub(crate) async fn read_worker_reports(run_root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Dedicated task prompt for the research-cleanup Sanitation agent.
 const CLEANUP_PROMPT_KEY: &str = "research/cleanup.md";
 
-/// Build the cleanup task prompt: run id, per-run folder path, command dump
-/// path, workspace. The boundaries (never touch other runs' folders, the
-/// workspace repo, the live service, or other agents' active files; when in
-/// doubt, leave it) live in the prompt asset.
+/// Build the cleanup task prompt: run id, per-run folder path and the command dump.
 pub(crate) fn build_cleanup_prompt(
     job_id: &str,
     run_root: &Path,
@@ -353,10 +300,7 @@ pub(crate) fn build_cleanup_prompt(
     )
 }
 
-/// Dedup marker / folder-hold query: does a `research_cleanup` jobs row for
-/// this run exist? Shared by the dispatch dedup, the boot-replay crash-window
-/// hook, and tests (which pre-create the row to assert dedup without running
-/// the agent).
+/// Dedup marker / folder-hold query: does a `research_cleanup` row exist for this run?
 pub(crate) async fn research_cleanup_row_exists(
     conn: &crate::db::Connection,
     job_id: &str,
@@ -371,29 +315,15 @@ pub(crate) async fn research_cleanup_row_exists(
         .is_some())
 }
 
-/// Boot-replay crash-window hook: a pending research-completion envelope with
-/// NO `research_cleanup` jobs row means the daemon crashed between
-/// `complete_durable_job` and `dispatch_research_cleanup` — the cleanup agent
-/// was never dispatched. Creates the durable row ONLY (the dedup marker +
-/// folder-hold); the `research_cleanup` boot-scan arm — which runs AFTER the
-/// envelope replay in `recover_from_restart` — is the SOLE dispatcher for the
-/// actual agent (it sees the just-created row and resumes it, and
-/// `resume_research_cleanup` runs + terminalizes exactly like a fresh
-/// dispatch). Spawning the agent here would DOUBLE-run the same
-/// `cleanup_{run_id}` agent on this boot: the scan arm would register the same
-/// id via AgentRegistry, REPLACING and CANCELING this dispatch.
+/// Boot-replay crash-window hook: a pending research-completion envelope whose run folder is still
+/// present means the cleanup never ran (crash window) → recreate the row; a folder already gone
+/// means it completed in a previous lifetime while the envelope stayed undelivered → skip, so a
+/// per-boot duplicate cleanup round is impossible.
 ///
-/// Replay discriminator = run-folder existence (a crash-window classifier on
-/// this replay path only, NOT a dispatch condition — fresh dispatch stays
-/// unconditional): the cleanup tail removes the run folder when the cleanup
-/// completes, so a folder still present here means the cleanup never ran
-/// (crash window) → recreate the row; a folder already gone means the cleanup
-/// COMPLETED in a previous lifetime while the envelope stayed undelivered
-/// (dead target session; envelopes are never purged) → skip, preventing a
-/// per-boot duplicate cleanup LLM round for completed-but-undelivered runs.
-///
-/// Called from `recover_from_restart`'s pending-envelope replay, BEFORE the
-/// envelope is routed.
+/// Spawning here would DOUBLE-run the same `cleanup_{run_id}` agent: the boot-scan arm registers
+/// the same id via AgentRegistry, replacing and cancelling this dispatch. The folder test is a
+/// replay discriminator only, never a dispatch condition. Called from `recover_from_restart`,
+/// before the envelope is routed.
 pub(crate) async fn dispatch_cleanup_for_pending_envelope(
     job_id: &str,
     envelope: &crate::agent::message_router::AgentJob,
@@ -421,37 +351,25 @@ pub(crate) async fn dispatch_cleanup_for_pending_envelope(
     }
 }
 
-/// Create the durable `research_cleanup` jobs row for a run (dedup marker +
-/// folder-hold). Shared by the fresh terminalization dispatch, the
-/// boot-replay crash-window hook, and tests. Returns `Ok(Some(prompt))` when
-/// the row was created (the caller spawns the agent with that prompt), or
-/// `Ok(None)` when the row already exists (deduped — the boot-scan arm resumes
-/// the surviving row). Idempotent.
+/// Create the durable `research_cleanup` jobs row for a run (dedup marker + folder-hold), shared by
+/// the fresh dispatch, the boot-replay hook and tests. `Ok(Some(prompt))` when the row was created,
+/// `Ok(None)` when it already exists. Idempotent.
 async fn create_cleanup_job_row(job_id: &str, ws: &Workspace) -> Result<Option<String>> {
     let conn = &crate::session::store().conn;
-    // The row itself is the dedup marker: a surviving row means the cleanup is
-    // already in flight (crash between dispatch and completion) — no second
-    // agent is dispatched; the boot scan resumes the surviving row. The
-    // invariant: cleanup row exists ⟺ cleanup not finished.
+    // The row itself is the dedup marker: a surviving row means a cleanup is already pending.
     if research_cleanup_row_exists(conn, job_id).await? {
         tracing::info!(job = %job_id, "Research cleanup already dispatched — skipping");
         return Ok(None);
     }
 
     let run_root = ensure_run_root(job_id).await;
-    // `ensure_run_root` is idempotent (create_dir_all), so on the replay path
-    // — where `dispatch_cleanup_for_pending_envelope` just verified the folder
-    // exists — this is a no-op. It stays as a defensive recreate for the
-    // fresh path: the periodic temp cleaner between research terminalization
-    // and the cleanup dispatch would otherwise hand the agent a prompt pointing
-    // at a missing folder.
+    // `ensure_run_root` is idempotent, so on the replay path this is a no-op; it stays as a
+    // defensive recreate for the fresh path, where the temp cleaner could otherwise hand the agent
+    // a prompt pointing at a missing folder.
     let dump_path = run_root.join(COMMAND_DUMP_FILE);
     let prompt = build_cleanup_prompt(job_id, &run_root, &dump_path, ws);
 
-    // Durable jobs row: id == run_id (folder name) → the row holds the folder
-    // for the duration of the cleanup run. The row also makes the cleanup
-    // boot-resumable (recover_from_restart arm for kind "research_cleanup")
-    // and its failure visible (jobs table status).
+    // Durable jobs row: id == run_id (folder name) → the row holds the folder.
     crate::jobs::spawn_job(
         conn,
         job_id,
@@ -479,23 +397,11 @@ async fn create_cleanup_job_row(job_id: &str, ws: &Workspace) -> Result<Option<S
 
 /// Dispatch the Sanitation-role cleanup agent for a terminalized research run.
 ///
-/// Called at terminalization (all terminalization funnels through the
-/// terminalize_research tail). The cleanup runs FIRE-AND-FORGET (result
-/// delivery is never delayed) — the spawn itself lives in
-/// [`spawn_cleanup_agent`], which the cancelled-run handoff also calls
-/// directly; the run folder is held by the durable
-/// `research_cleanup` jobs row (id == run_id — the folder name) until the
-/// cleanup completes. Dispatch is UNCONDITIONAL: research completed + command
-/// dump created ⇒ cleanup runs. The row-exists dedup inside
-/// `create_cleanup_job_row` covers the crash window (a resumed run
-/// terminalizes again while its cleanup row survives).
-///
-/// Delete capability: Role::Sanitation's standard toolset (Read / Shell
-/// ReadOnly / stray_processes) already permits rm/mv/cp under the allowed temp roots —
-/// the readonly guard's TEMP_MUTATORS gate on the path, not the role. The
-/// cleanup agent therefore needs NO custom toolset. The `stray_processes` tool is
-/// present but unused here: this task authorizes removing files only, and
-/// `research/cleanup.md` says so plainly.
+/// Fire-and-forget: result delivery is never delayed; the spawn lives in [`spawn_cleanup_agent`].
+/// The run folder is held by the durable `research_cleanup` row until cleanup completes. Dispatch
+/// is UNCONDITIONAL, and the row-exists dedup inside `create_cleanup_job_row` covers the crash
+/// window. Delete capability comes from Role::Sanitation's standard toolset — the readonly guard's
+/// TEMP_MUTATORS gate on the path, not the role — so no custom toolset is needed.
 pub(crate) async fn dispatch_research_cleanup(
     job_id: &str,
     question: &str,
@@ -508,27 +414,14 @@ pub(crate) async fn dispatch_research_cleanup(
     Ok(())
 }
 
-/// Spawn the Sanitation-role cleanup agent fire-and-forget for a terminalized
-/// (or cancelled) research run whose `research_cleanup` jobs row already
-/// exists with `prompt` as its task.
+/// Spawn the Sanitation-role cleanup agent fire-and-forget for a terminalized (or cancelled) run
+/// whose `research_cleanup` row already exists with `prompt` as its task.
 ///
-/// Fire-and-forget: never block result delivery on the cleanup LLM round.
-/// Deliberately a raw tokio::spawn, NOT spawn_cancellable: the cleanup is
-/// not a background daemon task. NOTE: a raw spawn task does NOT survive
-/// process shutdown (it is dropped with the runtime) — the durability is
-/// the jobs row, which the boot scan resumes on the next start after a
-/// HARD crash (the drain ignores unregistered agents; if the process dies
-/// mid-run the row is the resume point and the folder stays held). A
-/// graceful-drain abort is different: `run_cleanup_agent_and_finish`
-/// terminalizes the row on EVERY exit path, so a drain-aborted cleanup is
-/// terminalized with its outside-folder scratch never cleaned and never
-/// retried — matching the pinned "terminalize on every exit path"
-/// decision; only hard crashes get the boot-resume retry.
-///
-/// `question` is the research question/task text, threaded observationally to
-/// the cleanup agent so the Running Agents view keeps the group's question
-/// header during the cleanup window (all other run members have deregistered
-/// by then). Purely presentational — never affects cleanup behavior.
+/// Deliberately a raw `tokio::spawn`, not `spawn_cancellable`: this is not a daemon task, and it
+/// does NOT survive process shutdown. Durability is the jobs row, which the boot scan resumes after
+/// a HARD crash; a graceful-drain abort is terminalized on every exit path instead, with its
+/// outside-folder scratch never cleaned and never retried (the pinned decision). `question` is
+/// threaded observationally only, so the Running Agents view keeps the group's question header.
 pub(crate) fn spawn_cleanup_agent(job_id: &str, question: &str, ws: &Workspace, prompt: &str) {
     let ws = ws.clone();
     let job_id_log = job_id.to_string();
@@ -543,15 +436,7 @@ pub(crate) fn spawn_cleanup_agent(job_id: &str, question: &str, ws: &Workspace, 
     tracing::info!(job = %job_id_log, agent = %agent_id_log, "Research cleanup agent spawned");
 }
 
-/// Run the cleanup agent and finish: log the outcome and release the run
-/// folder — folder first, row last — on EVERY exit path. The shared tail of
-/// the fresh dispatch and the boot-resume path — a divergence here would
-/// silently change one path's folder-release/terminalize behavior.
-///
-/// `question` is the research question for the Running Agents group label
-/// (fresh dispatch always has it; the boot-resume path only stores the
-/// cleanup prompt, so it passes `None` and the header degrades to the generic
-/// label — presentational only).
+/// Run the cleanup agent and finish: log the outcome and release the run folder.
 async fn run_cleanup_agent_and_finish(
     job_id: &str,
     question: Option<&str>,
@@ -574,11 +459,8 @@ async fn run_cleanup_agent_and_finish(
         ),
     )
     .await;
-    // The cleaner's final response is logged for observability (no archive
-    // append, no cleanup_report.md, no report consumer); on failure it is a
-    // visible failure signal in the log. A manual-cancel kill of the run is
-    // not a failure — the tail still releases the folder (double-release
-    // safe) and terminalizes the (already deleted) row (no-op).
+    // The cleaner's final response is logged for observability only. A manual-cancel kill is not a
+    // failure: the tail still releases the folder (double-release safe) and terminalizes the row.
     let report = if agent.is_cancelled() {
         "cancelled (manual research-run cancel)".to_string()
     } else {
@@ -601,16 +483,15 @@ async fn run_cleanup_agent_and_finish(
     // Release the folder — the sole deleter of folders WITH a dump (the dump-less cancel sweep,
     // guarded by [`command_dump_exists`], is the other release point): search-engine state, folder,
     // then row. Folder before row, so a crash between them leaves row + no folder, which boot
-    // resume converges from in one extra round. Invariant (up to that bounded sweep race): cleanup
+    // resume converges from in one extra round. Invariant, up to that bounded sweep race: cleanup
     // row exists ⟺ cleanup not finished.
     release_run_folder(job_id).await;
     let _ = crate::jobs::terminalize_job(&crate::session::store().conn, job_id).await;
 }
 
-/// Boot-scan resume of a `research_cleanup` job: re-dispatch the Sanitation agent with the stored
-/// task (the row survived a crash mid-cleanup). The jobs row still holds the folder — recreated
-/// empty if the crash hit the folder-release window — so cleanup completes and the folder is
-/// released exactly like a fresh dispatch.
+/// Boot-scan resume of a `research_cleanup` job: re-dispatch the agent with the stored task (the
+/// row survived a crash mid-cleanup). The row still holds the folder — recreated empty if the crash
+/// hit the release window — so cleanup completes and releases it like a fresh dispatch.
 pub(crate) async fn resume_research_cleanup(job_id: &str, ws: &Workspace) {
     let Some((caller, _role)) = crate::jobs::resume_job_preamble(
         &crate::session::store().conn,
@@ -620,46 +501,34 @@ pub(crate) async fn resume_research_cleanup(job_id: &str, ws: &Workspace) {
     )
     .await
     else {
-        // None = drain abort (the row and its hold on the folder STAY for the next boot) or a gone
-        // row (explicit abandon: its cancel sweep released what it could, leaving a dump-holding
-        // folder for the temp cleaner — nothing left to release here).
+        // None = drain abort: the row and its hold on the folder survive for the next boot.
         return;
     };
     let prompt = caller.task.clone();
-    // The row stores the cleanup prompt, not the research question — the
-    // group header falls back to the generic label on this path.
+    // The row stores the cleanup prompt, not the research question.
     run_cleanup_agent_and_finish(job_id, None, ws, &prompt).await;
 }
 
-/// Per-user keep-scan cursor (in-memory; a restart resets it — safe, since files only become
-/// deletion candidates after a full coverage pass within one process lifetime). A tokio Mutex: the
-/// sweep holds the guard across awaits (DB + fs) and the cleanup-loop future must stay `Send`.
+/// Per-user keep-scan cursor (in-memory; a restart resets it). A tokio Mutex: the guard is held
+/// across awaits (DB + fs), so the cleanup-loop future must stay `Send`.
 static MEDIA_CURSORS: tokio::sync::Mutex<Option<HashMap<String, MediaCursor>>> =
     tokio::sync::Mutex::const_new(None);
 
 #[derive(Default)]
 struct MediaCursor {
-    /// Agent id → `session_metadata.last_activity` at scan time, keyed by content VERSION
-    /// rather than index or bare id: a session whose content grew must be re-scanned before the
-    /// deletion pass — deleting against a stale keep-set is the unsafe direction. An unchanged
-    /// activity skips the DB re-read entirely, so the per-tick budget stays available for other
-    /// users. `last_activity` comes from [`crate::db::now`] (fractional-second precision when
-    /// non-zero), so an unchanged activity can hide a content append for well under a second.
+    /// Agent id → `session_metadata.last_activity` at scan time, keyed by content VERSION rather
+    /// than index or bare id: a session whose content grew must be re-scanned before the deletion
+    /// pass, since deleting against a stale keep-set is the unsafe direction.
     scanned: HashMap<String, String>,
-    /// Agent id → stripped content contribution. REPLACED on re-scan, never re-appended:
-    /// `last_activity` bumps on every append, so an active session would otherwise duplicate
-    /// its whole history into the keep-set each tick — daemon memory growth plus a premature
-    /// overflow-cap hit that permanently disables the user's sweep.
+    /// Agent id → stripped content contribution. REPLACED on re-scan, never re-appended: an active
+    /// session would otherwise duplicate its whole history into the keep-set each tick.
     session_content: HashMap<String, String>,
-    /// Rebuilt from `session_content` after each scan — the keep-set paths and basenames match
-    /// against.
     content: String,
-    /// Set when the accumulated content hit the hard cap: the keep-set is incomplete, so the
-    /// deletion pass is SKIPPED — never delete a file whose mention was not scanned.
+    /// Set when the accumulated content hit the hard cap: the set is incomplete, so the sweep is
+    /// disabled.
     overflowed: bool,
 }
 
-/// Reset the in-memory media-sweep cursors. Tests only — a restart clears the process global.
 #[cfg(test)]
 async fn reset_media_cursors() {
     if let Some(map) = MEDIA_CURSORS.lock().await.as_mut() {
@@ -667,8 +536,7 @@ async fn reset_media_cursors() {
     }
 }
 
-/// Strip `data:` URI blobs from session content — a data URI is never a file
-/// mention. Conservative: on regex trouble the blob stays (over-keep).
+/// Strip `data:` URI blobs from session content.
 fn strip_data_uris(content: &str) -> String {
     static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"data:[A-Za-z0-9+/=:;,._-]+").expect("data URI regex compiles")
@@ -676,15 +544,11 @@ fn strip_data_uris(content: &str) -> String {
     RE.replace_all(content, "").into_owned()
 }
 
-/// Recursively enumerate REGULAR files under `dir` (missing dir → empty).
-/// Entry-level symlinks are skipped ENTIRELY (no-follow): a symlinked
-/// directory planted inside generated/uploads must not be traversed — the
-/// deletion pass would otherwise collect (and later delete) real files
-/// OUTSIDE the userspace root, violating "never delete a file whose mention
-/// was not scanned" at the filesystem level. A top-level generated/uploads
-/// dir that is itself a symlink is guarded by the CALLER (`symlink_metadata`
-/// before the walk — `read_dir` would resolve it). Runs on the blocking pool
-/// — the sweep runs on the async runtime.
+/// Recursively enumerate REGULAR files under `dir` (missing dir → empty). Entry-level symlinks are
+/// skipped ENTIRELY: a symlinked directory planted inside generated/uploads must not be traversed,
+/// or the deletion pass would collect real files OUTSIDE the userspace root. A top-level
+/// generated/uploads dir that is itself a symlink is guarded by the caller (`read_dir` would
+/// resolve it). Runs on the blocking pool — the sweep runs on the async runtime.
 async fn list_files(dir: &Path) -> Vec<PathBuf> {
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
@@ -693,9 +557,7 @@ async fn list_files(dir: &Path) -> Vec<PathBuf> {
                 return;
             };
             for entry in rd.flatten() {
-                // `DirEntry::file_type` does NOT follow symlinks — a symlink
-                // reports as a symlink, not as its target's type, so both
-                // symlinked dirs and files are skipped by the two arms below.
+                // `DirEntry::file_type` does NOT follow symlinks.
                 let Ok(ft) = entry.file_type() else {
                     continue;
                 };
@@ -715,16 +577,12 @@ async fn list_files(dir: &Path) -> Vec<PathBuf> {
     .unwrap_or_default()
 }
 
-/// Media-keeping sessions for a user: the `session_metadata` rows (agent id +
-/// `last_activity`, most-recent-first — the activity doubles as the
-/// content-change signal for the scan cursor) whose role can generate or
-/// upload media into the user's own folder — `assistant` and `custom`. A
-/// custom role launched in the owner's personal folder writes its media into
-/// that folder's `generated`/`uploads` tree, so its sessions must keep those
-/// files alive exactly like the Assistant's. A DB error is returned, NOT
-/// swallowed as empty (an empty keep-set would trivially satisfy full coverage
-/// and delete every file); a row that fails to decode fails the whole read
-/// ([`crate::db::Connection::query_map_strict`]) for the same reason.
+/// Media-keeping sessions for a user: the `session_metadata` rows (agent id + `last_activity`,
+/// most-recent-first) whose role can generate or upload media into the user's own folder —
+/// `assistant` and `custom` — a custom role in the owner's personal folder writes into that
+/// folder's `generated`/`uploads` tree, so its sessions keep those files alive too. A DB error is
+/// returned, NOT swallowed as empty (an empty keep-set would satisfy full coverage and delete every
+/// file), and a row that fails to decode fails the whole read for the same reason.
 async fn media_keeping_session_ids(user_name: &str) -> anyhow::Result<Vec<(String, String)>> {
     crate::session::store()
         .conn
@@ -737,11 +595,9 @@ async fn media_keeping_session_ids(user_name: &str) -> anyhow::Result<Vec<(Strin
         .await
 }
 
-/// One media-keeping session's message content. A read failure must not
-/// masquerade as an empty session — and neither may a silently dropped bad row
-/// ([`crate::db::Connection::query_map_strict`] fails the read instead): the
-/// session still counts as scanned, so coverage would complete without its
-/// mentions in the keep-set and its files would be deleted.
+/// One media-keeping session's message content. A read failure must not masquerade as an empty
+/// session — nor may a silently dropped bad row: the session still counts as scanned, so coverage
+/// would complete without its mentions and its files would be deleted.
 async fn media_keeping_session_content(agent_id: &str) -> anyhow::Result<String> {
     let contents = crate::session::store()
         .conn
@@ -754,18 +610,15 @@ async fn media_keeping_session_content(agent_id: &str) -> anyhow::Result<String>
     Ok(contents.join("\n"))
 }
 
-/// Sweep generated/uploads under the userspaces root — production entry.
 pub async fn sweep_media() -> Result<u64> {
     sweep_media_at(&crate::users::userspaces_root()).await
 }
 
-/// Assistant-media sweep over an explicit userspaces root (injectable for tests).
 pub(crate) async fn sweep_media_at(userspaces_root: &Path) -> Result<u64> {
     sweep_media_at_budgeted(userspaces_root, MEDIA_SCAN_BUDGET_BYTES).await
 }
 
-/// Budgeted variant — tests inject a tiny per-tick budget to force the scan
-/// across multiple ticks (full-coverage gating).
+/// Budgeted variant — tests inject a tiny per-tick budget to drive the scan cursor.
 async fn sweep_media_at_budgeted(userspaces_root: &Path, budget_bytes: usize) -> Result<u64> {
     let mut deleted = 0u64;
     let mut budget = budget_bytes;
@@ -774,20 +627,14 @@ async fn sweep_media_at_budgeted(userspaces_root: &Path, budget_bytes: usize) ->
     let Ok(mut user_dirs) = tokio::fs::read_dir(userspaces_root).await else {
         return Ok(0);
     };
-    // Prune cursors of users whose userspace dir vanished — but only after a
-    // COMPLETE pass: a budget-exhausted or entry-error tick saw only a prefix
-    // of the dirs, so pruning against that partial set would drop live
-    // cursors (a re-scan is harmless, but the cursor's coverage state is
-    // real work thrown away).
+    // Prune cursors of users whose userspace dir vanished.
     let mut seen_users: HashSet<String> = HashSet::new();
     let mut complete_pass = true;
     loop {
         let user_entry = match user_dirs.next_entry().await {
             Ok(Some(e)) => e,
             Ok(None) => break,
-            // A single entry-read failure (OS temp race) must not abort the
-            // whole multi-user tick — skip it, consistent with the per-entry
-            // `continue` pattern used for file_type/metadata errors elsewhere.
+            // A single entry-read failure (OS temp race) must not fail the whole sweep.
             Err(e) => {
                 complete_pass = false;
                 tracing::warn!(error = %e, "Media sweep: read_dir entry failed — skipping");
@@ -796,8 +643,7 @@ async fn sweep_media_at_budgeted(userspaces_root: &Path, budget_bytes: usize) ->
         };
         let user_path = user_entry.path();
         let Ok(file_type) = user_entry.file_type().await else {
-            // Transient stat error — this user was never scanned, so the pass
-            // is NOT complete: pruning cursors now would drop a live one.
+            // Transient stat error — this user was never scanned.
             complete_pass = false;
             continue;
         };
@@ -809,17 +655,13 @@ async fn sweep_media_at_budgeted(userspaces_root: &Path, budget_bytes: usize) ->
             .and_then(|n| n.to_str())
             .map(std::string::ToString::to_string)
         else {
-            // Unrepresentable dir name — never scanned, so the pass is not
-            // complete (consistent with the entry-error and file_type-error
-            // arms above).
+            // Unrepresentable dir name — never scanned, so never swept.
             complete_pass = false;
             continue;
         };
         seen_users.insert(user_name.clone());
-        // NOTE: no overflowed early-skip here — sweep_user_media must run so
-        // the session-deletion reset (a /clear re-enables an overflowed user)
-        // can fire; the overflowed check happens AFTER that reset, inside
-        // sweep_user_media (returning before the scan/deletion phases).
+        // No overflowed early-skip here: `sweep_user_media` must run so the session-deletion reset
+        // (a /clear re-enables an overflowed user) can fire, and it checks overflow after that.
         if budget == 0 {
             complete_pass = false;
             break; // budget exhausted — continue on the next tick
@@ -839,21 +681,15 @@ async fn sweep_user_media(
     cursors: &mut HashMap<String, MediaCursor>,
 ) -> u64 {
     let cursor = cursors.entry(user_name.to_string()).or_default();
-    // Fail-open on DB trouble: a transient read failure must not be confused
-    // with "no media-keeping sessions" — the latter trivially satisfies
-    // coverage and would delete EVERY file. Skip the user for this tick instead.
+    // Fail-open on DB trouble: a transient read failure must not stop the sweep.
     let Ok(session_ids) = media_keeping_session_ids(user_name).await else {
         tracing::warn!(user = %user_name, "Media sweep: session query failed — user skipped for this tick");
         return 0;
     };
-    // A DELETED session (e.g. /clear) invalidates the accumulated keep-set:
-    // its mentions would otherwise keep files forever (accepted consequence:
-    // after /clear its files become sweep candidates). Reset the cursor so
-    // the remaining base is
-    // re-scanned from scratch — reorders/additions never reset (incremental).
-    // The overflowed flag is reset here too: a shrunk base can be re-scanned,
-    // so /clear must re-enable an overflowed user's sweep (without this, the
-    // flag would be permanently sticky for the process lifetime).
+    // A DELETED session (e.g. /clear) invalidates the accumulated keep-set: its mentions would
+    // otherwise keep files forever. Reset the cursor so the remaining base is re-scanned from
+    // scratch (reorders/additions never reset), and reset the overflowed flag too, so /clear
+    // re-enables an overflowed user's sweep.
     let ids_now: HashSet<&str> = session_ids.iter().map(|(id, _)| id.as_str()).collect();
     if cursor
         .scanned
@@ -865,32 +701,19 @@ async fn sweep_user_media(
         cursor.content.clear();
         cursor.overflowed = false;
     }
-    // No assistant sessions → nothing was ever scanned → deleting everything
-    // would violate the safe direction ("never delete a file whose mention
-    // was not scanned"). Keep the user's files. This deliberately conflicts
-    // with the accepted consequence that a /clear turns its files into sweep
-    // candidates: a FULL /clear (zero sessions) is indistinguishable from a
-    // brand-new user, so its files are kept too. Safe direction wins — never
-    // delete on no evidence; the rotation fires only when at least one
-    // session remains.
+    // No assistant sessions → nothing was ever scanned → delete nothing.
     if session_ids.is_empty() {
         tracing::debug!(user = %user_name, "Media sweep: no media-keeping sessions — files kept");
         return 0;
     }
-    // Overflowed keep-set (incomplete evidence): the safe direction is never
-    // deleting — skip the scan and deletion phases for this tick. The flag is
-    // only cleared by a session deletion above (a /clear re-enables the
-    // sweep); a content-shrink without deletion stays disabled.
+    // Overflowed keep-set (incomplete evidence): the safe direction is to delete nothing.
     if cursor.overflowed {
         return 0;
     }
 
-    // Scan phase: advance through the session base within the tick budget.
-    // Sessions whose activity is unchanged since the last scan are skipped
-    // WITHOUT a DB re-read — their mentions are already in the keep-set and
-    // the budget stays available for other users. `total` tracks the keep-set
-    // size incrementally (the content rebuild is deferred below, so
-    // `cursor.content.len()` would be stale across multiple changes in one tick).
+    // Scan phase: advance through the session base within the tick budget. An unchanged session is
+    // skipped without a DB re-read; `total` tracks the keep-set size incrementally, since
+    // `cursor.content.len()` is stale until the rebuild below.
     let mut total = cursor.content.len();
     let mut changed = false;
     for (id, activity) in &session_ids {
@@ -910,20 +733,14 @@ async fn sweep_user_media(
         };
         *budget = budget.saturating_sub(content.len());
         let stripped = strip_data_uris(&content);
-        // REPLACE this session's prior contribution (a grown re-scan must not
-        // re-append its whole history — last_activity bumps per append, so an
-        // active session would duplicate its mentions every tick and blow the
-        // cap without a real change to the keep-set).
+        // REPLACE this session's prior contribution (a grown session re-scans fully).
         let prior = cursor.session_content.get(id).map_or(0, String::len);
         let new_total = total - prior + stripped.len();
         if new_total > MEDIA_SCAN_BUDGET_BYTES * 4 {
-            // Hard cap on the accumulated keep-set. The set is now
-            // incomplete — mark overflowed so this user's sweep is
-            // disabled (dropping old content could delete mentioned
-            // files — the unsafe direction). Record the overflowing
-            // session in `scanned` too: a later /clear of it must
-            // trigger the deletion-reset (which clears `overflowed`),
-            // otherwise the flag stays permanently sticky.
+            // Hard cap on the accumulated keep-set: the set is now incomplete, so mark overflowed
+            // and disable this user's sweep (dropping old content could delete mentioned files).
+            // Record the overflowing session in `scanned` too, so a later /clear of it triggers the
+            // deletion-reset that clears the flag.
             cursor.overflowed = true;
             cursor.scanned.insert(id.clone(), activity.clone());
             break;
@@ -933,9 +750,7 @@ async fn sweep_user_media(
         cursor.scanned.insert(id.clone(), activity.clone());
         changed = true;
     }
-    // Rebuild the keep-set ONCE after the scan loop (a per-session rebuild is
-    // O(total) per change — quadratic across many changed sessions; bounded by
-    // the overflow cap but still a needless copy every tick).
+    // Rebuild the keep-set ONCE after the scan loop.
     if changed {
         cursor.content = cursor
             .session_content
@@ -944,36 +759,29 @@ async fn sweep_user_media(
             .collect::<Vec<_>>()
             .join("\n");
     }
-    // Full coverage only when EVERY session's stored activity matches the
-    // current one — a session whose content grew but was not yet re-scanned
-    // (tick budget ran out) leaves this false: the deletion pass must never
-    // run against a stale keep-set. Derived, never stored: a persisted flag
-    // would let a later early-skip path delete on a stale keep-set.
+    // Full coverage only when EVERY session's stored activity matches the current one — a session
+    // whose content grew but was not re-scanned leaves this false, so the deletion pass never runs
+    // against a stale keep-set. Derived, never stored: a persisted flag would let a later
+    // early-skip path delete on a stale keep-set.
     let covered = session_ids
         .iter()
         .all(|(id, activity)| cursor.scanned.get(id) == Some(activity));
 
-    // Deletion phase: only after FULL coverage AND a complete keep-set.
     if !covered || cursor.overflowed {
         return 0;
     }
     sweep_unmentioned_files(user_path, &cursor.content).await
 }
 
-/// The deletion phase of a covered user's sweep: remove every generated/uploads
-/// file no stored session mentions, no live run still owns, and whose own mtime is
-/// at least [`MEDIA_MIN_AGE`] old.
+/// The deletion phase of a covered user's sweep: remove every unmentioned, old enough file.
 async fn sweep_unmentioned_files(user_path: &Path, content: &str) -> u64 {
-    // Basename uniqueness across this user's generated+uploads UNION (exact,
-    // case-sensitive) — the only path for basename matching.
+    // Basename uniqueness across this user's generated+uploads union.
     let mut base_counts: HashMap<String, usize> = HashMap::new();
     let mut files: Vec<PathBuf> = Vec::new();
     for dir in SWEPT_MEDIA_DIRS {
         let d = user_path.join(dir);
-        // `symlink_metadata` (no-follow): a top-level generated/uploads that IS
-        // itself a symlink must not be traversed — `read_dir` resolves the
-        // top-level path, so the per-entry no-follow inside `list_files` cannot
-        // catch it (files outside the userspace root could be deleted).
+        // `symlink_metadata` (no-follow): a top-level generated/uploads symlink must not be walked.
+        // `read_dir` would resolve it, and the per-entry no-follow in `list_files` cannot catch it.
         let Ok(md) = tokio::fs::symlink_metadata(&d).await else {
             continue;
         };
@@ -987,13 +795,9 @@ async fn sweep_unmentioned_files(user_path: &Path, content: &str) -> u64 {
             files.push(f);
         }
     }
-    // Lowercase the keep-set ONCE — the video case-insensitive fallback reuses it
-    // for every file (no O(files × content) re-allocation).
+    // Lowercase the keep-set ONCE — the video case-insensitive match shares it.
     let content_lower = content.to_ascii_lowercase();
-    // One clock read for the pass. The age floor is checked BEFORE the keep-set
-    // scan (a young file's mention lookup would be wasted work) but AFTER the
-    // union count above: a fresh file still makes its basename ambiguous, so the
-    // mention rule for its older namesakes is unchanged.
+    // One clock read for the pass; the age floor is checked per file.
     let now = SystemTime::now();
     let mut deleted = 0u64;
     for f in files {
@@ -1003,8 +807,7 @@ async fn sweep_unmentioned_files(user_path: &Path, content: &str) -> u64 {
         if is_kept(&f, content, &content_lower, &base_counts) {
             continue;
         }
-        // A live run's file is named in no stored session yet; ask at the last
-        // moment before deleting it.
+        // A live run's file is named in no stored session yet: ask at the last moment.
         if f.file_name().is_some_and(is_live_spill_name) {
             continue;
         }
@@ -1018,9 +821,8 @@ async fn sweep_unmentioned_files(user_path: &Path, content: &str) -> u64 {
     deleted
 }
 
-/// Is `file` at least [`MEDIA_MIN_AGE`] old by its OWN mtime? Undatable means kept: a stamp the
-/// platform will not report, or one in the future (clock skew, a restored file), is not an age we
-/// can act on, and deleting what cannot be dated is the unsafe direction.
+/// Is `file` at least [`MEDIA_MIN_AGE`] old by its OWN mtime? An unreadable or future stamp keeps
+/// the file.
 async fn past_age_floor(file: &Path, now: SystemTime) -> bool {
     tokio::fs::symlink_metadata(file)
         .await
@@ -1030,16 +832,11 @@ async fn past_age_floor(file: &Path, now: SystemTime) -> bool {
         .is_some_and(|age| age >= MEDIA_MIN_AGE)
 }
 
-/// Keep-detection for one file: mentioned by basename when that basename is
-/// unique in the user's generated+uploads union. An AMBIGUOUS basename
-/// (duplicate across the union) is KEPT — the design's safe direction: a
-/// bare-basename mention cannot be attributed to one of the duplicates, so
-/// deleting either could destroy a mentioned file. Video extensions match
-/// case-insensitively (`content_lower` is the precomputed lowercase keep-set —
-/// shared by every file).
-/// Absolute-path mentions need no separate check: any path mention contains
-/// the file's basename (subsumed by the basename check), and ambiguous
-/// basenames are always kept by the rule above.
+/// Keep-detection for one file: mentioned by basename when that basename is unique in the user's
+/// generated+uploads union. An AMBIGUOUS basename is KEPT — a bare-basename mention cannot be
+/// attributed to one duplicate, so deleting either could destroy a mentioned file. Video extensions
+/// match case-insensitively. Absolute-path mentions need no separate check: any path mention
+/// contains the basename.
 fn is_kept(
     file: &Path,
     content: &str,
@@ -1055,8 +852,6 @@ fn is_kept(
     if content.contains(base) {
         return true;
     }
-    // Case-insensitive fallback for video extensions (suffixes are already
-    // dotted — no per-file format! allocation).
     let lower_base = base.to_ascii_lowercase();
     MEDIA_VIDEO_EXTS.iter().any(|e| lower_base.ends_with(e)) && content_lower.contains(&lower_base)
 }
@@ -1065,13 +860,10 @@ fn is_kept(
 mod tests {
     use super::*;
 
-    /// Open the sessions/board stores in a temp dir for sweep tests.
     async fn init_stores() {
         crate::util::test::init_management_test_stores().await;
     }
 
-    /// Media-sweep fixture: fresh stores + a temp userspaces root with the
-    /// user's generated/uploads dirs created. Returns the userspaces root.
     async fn media_fixture(user: &str) -> tempfile::TempDir {
         init_stores().await;
         let userspaces = tempfile::tempdir().unwrap();
@@ -1083,7 +875,6 @@ mod tests {
         userspaces
     }
 
-    /// Set a fixture's mtime — the sweep's only age input.
     fn set_mtime(path: &Path, when: SystemTime) {
         std::fs::OpenOptions::new()
             .write(true)
@@ -1093,7 +884,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Backdate a fixture past [`MEDIA_MIN_AGE`]: only then is it a deletion candidate.
     fn backdate(path: &Path) {
         set_mtime(
             path,
@@ -1101,8 +891,6 @@ mod tests {
         );
     }
 
-    /// Write placeholder files under `userspaces/{user}/generated`, backdated past the age floor
-    /// so each one is a deletion candidate.
     async fn write_gen_files(userspaces: &Path, user: &str, names: &[&str]) -> Vec<PathBuf> {
         let gdir = userspaces.join(user).join("generated");
         let mut out = Vec::with_capacity(names.len());
@@ -1128,7 +916,6 @@ mod tests {
         tokio::fs::write(&upload_orphan, "x").await.unwrap();
         backdate(&upload_orphan);
 
-        // One assistant session mentioning the first file by absolute path.
         let session = format!("[IMAGE:{}]", mentioned.canonicalize().unwrap().display());
         insert_assistant_session("assistant_a", "alice", &session).await;
 
@@ -1139,8 +926,6 @@ mod tests {
         assert!(!orphan.exists());
         assert!(!upload_orphan.exists());
 
-        // A second pass after a NEW assistant-session mention: the freshly
-        // mentioned orphan stays; the still-unmentioned image_3 is deleted.
         tokio::fs::write(&orphan, "x").await.unwrap();
         backdate(orphan);
         let image3 = files[0].parent().unwrap().join("image_3.png");
@@ -1169,10 +954,8 @@ mod tests {
         init_stores().await;
         crate::util::test::create_test_workspace("/tmp/test_ws_cleanup", "test_ws").await;
         let ws = crate::workspace::test_ws_named("/tmp/test_ws_cleanup", "test_ws");
-        // Pre-create the cleanup jobs row (what a first dispatch leaves
-        // behind). Dispatch must see the row and return BEFORE spawning the
-        // agent — this asserts the dedup without running a live LLM agent
-        // (a fire-and-forget agent would race the assertions below).
+        // Pre-create the cleanup jobs row (what a first dispatch leaves behind), so the dispatch
+        // returns before spawning and no live agent races the assertions below.
         crate::jobs::spawn_job(
             &crate::session::store().conn,
             "run_dedup",
@@ -1205,8 +988,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows[0].get::<i64>(0).unwrap(), 1, "single cleanup job row");
-        // No agent was spawned (dispatch returned at the dedup check) — no
-        // cleanup session may exist.
         let sessions = crate::session::store()
             .conn
             .query(
@@ -1220,13 +1001,11 @@ mod tests {
             0,
             "deduped dispatch must not spawn the cleanup agent"
         );
-        // Clean up the spawned job row so the test store stays tidy.
         crate::jobs::terminalize_job(&crate::session::store().conn, "run_dedup")
             .await
             .unwrap();
     }
 
-    /// Insert one assistant session (metadata + one message) for a user.
     async fn insert_assistant_session(agent_id: &str, user: &str, content: &str) {
         let conn = &crate::session::store().conn;
         let now = crate::db::now();
@@ -1256,8 +1035,6 @@ mod tests {
             &["f_a.png", "f_b.png", "f_c.png"],
         )
         .await;
-        // Each session mentions its own file; the per-tick budget (1 byte)
-        // fits exactly one session per tick.
         insert_assistant_session(
             "assistant_g1",
             "gates",
@@ -1272,14 +1049,10 @@ mod tests {
         .await;
         reset_media_cursors().await;
 
-        // Tick 1: only assistant_b (newest) is scanned — f_c is unmentioned but
-        // must NOT be deleted until the whole session base is covered.
         let n = sweep_media_at_budgeted(userspaces.path(), 1).await.unwrap();
         assert_eq!(n, 0, "no deletion before full coverage");
         assert!(files[2].exists());
 
-        // Tick 2: the remaining session is scanned, coverage completes, and
-        // only then does the deletion pass run.
         let n = sweep_media_at_budgeted(userspaces.path(), 1).await.unwrap();
         assert_eq!(n, 1, "unmentioned f_c deleted after full coverage");
         assert!(files[0].exists());
@@ -1302,8 +1075,6 @@ mod tests {
         let bf = bgen.join("bob_pic.png");
         tokio::fs::write(&bf, "x").await.unwrap();
         backdate(&bf);
-        // bob's sessions mention alice's a1 by absolute path — that must NOT
-        // keep alice's files (keep-sets are per-user).
         insert_assistant_session(
             "assistant_iso1",
             "pualice",
@@ -1358,7 +1129,6 @@ mod tests {
             &format!("[IMAGE:{}]", files[1].canonicalize().unwrap().display()),
         )
         .await;
-        // Deterministic scan order: grow2 is the newest session (scanned first).
         let conn = &crate::session::store().conn;
         conn.execute(
             "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = 'assistant_grow1'",
@@ -1368,7 +1138,6 @@ mod tests {
         .unwrap();
         reset_media_cursors().await;
 
-        // Tick 1 (budget 1 byte): scans the newest session (grow2) only.
         assert_eq!(
             sweep_media_at_budgeted(userspaces.path(), 1).await.unwrap(),
             0,
@@ -1376,10 +1145,7 @@ mod tests {
         );
         assert!(files[2].exists());
 
-        // grow2's content GROWS after it was scanned: a new file f_c is
-        // mentioned. Its last_activity bumps — the cursor must re-scan it
-        // before the deletion pass, or f_c (mentioned only in the new tail)
-        // would be deleted against the stale keep-set.
+        // grow2's content GROWS after it was scanned: a new version must be re-scanned.
         conn.execute(
             "INSERT INTO sessions (agent_id, role, content, created_at) \
              VALUES ('assistant_grow2', 'assistant', ?1, ?2)",
@@ -1397,9 +1163,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Tick 2 (budget 1 byte): grow2 (changed activity) is re-scanned —
-        // its new mention reaches the keep-set; grow1 is not yet scanned so
-        // coverage is incomplete and nothing is deleted.
+        // Tick 2 (budget 1 byte): grow2 (changed activity) is re-scanned first.
         assert_eq!(
             sweep_media_at_budgeted(userspaces.path(), 1).await.unwrap(),
             0
@@ -1408,10 +1172,7 @@ mod tests {
             files[2].exists(),
             "mention in the grown session not yet scanned"
         );
-        // Re-scan REPLACES the session's prior contribution instead of
-        // re-appending its whole history (last_activity bumps per append — an
-        // active session would otherwise duplicate its mentions every tick and
-        // blow the overflow cap): grow2's old mention appears exactly once.
+        // Re-scan REPLACES the session's prior contribution, never appends to it.
         let cursors = MEDIA_CURSORS.lock().await;
         let c = cursors
             .as_ref()
@@ -1425,7 +1186,6 @@ mod tests {
             "re-scan replaced, not re-appended"
         );
         drop(cursors);
-        // Tick 3: grow1 is scanned, coverage completes, and f_c is kept.
         assert_eq!(
             sweep_media_at_budgeted(userspaces.path(), 1).await.unwrap(),
             0,
@@ -1455,11 +1215,7 @@ mod tests {
         tokio::fs::write(&u, "x").await.unwrap();
         backdate(&g);
         backdate(&u);
-        // A bare basename mention is ambiguous (duplicate across the
-        // generated+uploads UNION) — the design's safe direction keeps BOTH:
-        // the mention cannot be
-        // attributed to one duplicate, so deleting either could destroy a
-        // mentioned file.
+        // A bare basename mention is ambiguous (duplicate across the union), so both are kept.
         insert_assistant_session("assistant_b1", "base", "here is pic.png").await;
         reset_media_cursors().await;
         let n = sweep_media_at(userspaces.path()).await.unwrap();
@@ -1467,9 +1223,6 @@ mod tests {
         assert!(g.exists());
         assert!(u.exists());
 
-        // An absolute mention of one duplicate still keeps the OTHER: its
-        // basename remains ambiguous across the union (the absolute path
-        // matching is per-file, the ambiguity rule is per-union).
         insert_assistant_session(
             "assistant_b2",
             "base",
@@ -1492,12 +1245,10 @@ mod tests {
     async fn sweep_media_does_not_follow_symlinks() {
         use std::os::unix::fs::symlink;
         let userspaces = media_fixture("sym").await;
-        // A symlinked directory INSIDE generated/ pointing OUTSIDE the
-        // userspace root: traversal must not follow it — the deletion pass
-        // would otherwise collect (and delete) real files outside the root,
-        // violating "never delete a file whose mention was not scanned" at
-        // the filesystem level. The symlink itself is also never a deletion
-        // candidate (skipped by the no-follow walk). The victim is backdated: a
+        // A symlinked directory INSIDE generated/ pointing OUTSIDE the userspace root: traversal
+        // must not follow it, or the deletion pass would collect real files outside the root,
+        // violating "never delete a file whose mention was not scanned". The symlink itself is
+        // never a deletion candidate (skipped by the no-follow walk). The victim is backdated: a
         // fresh one would be spared by the age floor, hiding a follow-walk.
         let outside = tempfile::tempdir().unwrap();
         let victim = outside.path().join("victim.png");
@@ -1509,10 +1260,6 @@ mod tests {
             .join("generated")
             .join("linked");
         symlink(outside.path(), &link).unwrap();
-        // An assistant session mentioning ONE real file: the deletion pass must
-        // actually run (the unmentioned file below is a candidate) — without
-        // sessions the empty-base guard short-circuits and the no-follow
-        // logic would never be exercised.
         let files = write_gen_files(userspaces.path(), "sym", &["kept.png", "orphan.png"]).await;
         insert_assistant_session(
             "assistant_sym",
@@ -1535,10 +1282,7 @@ mod tests {
     async fn sweep_media_skips_top_level_symlinked_dir() {
         use std::os::unix::fs::symlink;
         let userspaces = media_fixture("topsym").await;
-        // The generated/ dir ITSELF is a symlink to an outside tree: read_dir
-        // on the top-level path would resolve it, so the entry-level no-follow
-        // inside list_files cannot catch it — the symlink_metadata guard must.
-        // The victim is backdated so only that guard can keep it.
+        // The generated/ dir ITSELF is a symlink to an outside root: never walked.
         let outside = tempfile::tempdir().unwrap();
         let victim = outside.path().join("victim.png");
         tokio::fs::write(&victim, "x").await.unwrap();
@@ -1546,9 +1290,6 @@ mod tests {
         let gen_dir = userspaces.path().join("topsym").join("generated");
         tokio::fs::remove_dir_all(&gen_dir).await.unwrap();
         symlink(outside.path(), &gen_dir).unwrap();
-        // An assistant session mentioning ONE uploads file proves the deletion
-        // pass ran (the unmentioned orphan below is a candidate) while the
-        // symlinked generated/ tree stays untouched.
         let up = userspaces.path().join("topsym").join("uploads");
         let kept = up.join("kept.png");
         let orphan = up.join("orphan.png");

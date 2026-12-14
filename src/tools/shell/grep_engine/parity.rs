@@ -1,37 +1,26 @@
 //! The runtime locale-parity gate for the grep engine's fast served path.
 //!
-//! The engine's matching model is its own — Rust regex over UTF-8, with the C.UTF-8
-//! deltas the module header lists — while the search it stands in for is a locale-aware
-//! `grep` running in the environment the owner's terminal gives the agent's command
-//! ([`super::super::agent_env_pairs`]). That locale is unknown to the product, so the
-//! engine may no longer assume the `LC_ALL=C.UTF-8` it was written against and a serve
-//! decision cannot rest on the engine's own say-so.
+//! The engine matches by its own model — Rust regex over UTF-8 — while the search it stands in for
+//! is a locale-aware `grep` in the environment the owner's terminal gives the agent's command. That
+//! locale is unknown to the product, so a serve decision cannot rest on the engine's own say-so.
 //!
-//! This module publishes a coarse, runtime-measured verdict ([`Established`], read through
-//! [`serve_allowed`]) that the parent-side serve path consults on every member: the fast
-//! path may stand only where the product established, under the locale actually in effect,
-//! that the engine agrees with the real search for that member's shape ([`Need`]).
-//! Otherwise the real search runs; where there is no real search at all — Windows, or a
-//! unix environment whose search path resolves none — the fast path is the only search.
+//! [`serve_allowed`] publishes a runtime-measured verdict the parent-side serve path consults on
+//! every member: the fast path may stand only where the product established, under the locale in
+//! effect, that the engine agrees with the real search for that member's shape ([`Need`]).
+//! Otherwise the real search runs; where there is none — Windows, or a unix environment whose
+//! search path resolves none — the fast path is the only search.
 //!
-//! The verdict comes from a bounded differential battery ([`measure`]) over a byte-exact
-//! fixture: the same rows through the production parent path in-process and through the
-//! real `grep`/`sh` under the agent's environment, a capability being established only
-//! when every compared row agreed (stdout bytes and exit code; sorted record sets for
-//! recursive walks). Only booleans, counts and the probe's finding are logged — never a
-//! locale name, never anything else read from the environment.
+//! The verdict comes from a bounded differential battery ([`measure`]) over a byte-exact fixture:
+//! the same rows through the production parent path in-process and through the real `grep`/`sh`
+//! under the agent's environment. Only booleans, counts and the probe's finding are logged — never
+//! a locale name.
 //!
-//! The rows deliberately include the engine's approved deltas (Unicode simple case
-//! folding that makes `-i k` match KELVIN, ASCII-only POSIX classes, the C.UTF-8 reading
-//! of invalid UTF-8), so [`Need::General`] is *expected* to stay unestablished on a host
-//! whose `grep` folds case by lowercase comparison, and a `C` locale is expected to
-//! unestablish [`Need::Plain`] too. That is the point: the fast path kept for a shape is
-//! the shape this host's own search was measured to agree with.
+//! The rows deliberately include the engine's approved deltas, so [`Need::General`] is *expected*
+//! to stay unestablished on a host whose `grep` folds case by lowercase comparison — that is the
+//! point: the fast path kept for a shape is the shape this host's own search agreed with.
 //!
-//! A verdict belongs to the environment it was measured under: the refresher
-//! ([`refresh_if_environment_changed`]) drops the published one before measuring a changed
-//! environment — normally in the reader's own step, before the new environment is in place
-//! — so the window a battery takes is served fail-closed by the real search.
+//! A verdict belongs to the environment it was measured under: [`refresh_if_environment_changed`]
+//! drops the published one before measuring a changed environment.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Seek};
@@ -51,40 +40,30 @@ use super::{
     expand_glob, has_unquoted_glob, serve_into, serve_one_grep,
 };
 
-/// Deadline on one battery child: generous against the milliseconds a real `grep` or `sh`
-/// takes, and small enough that an owner-`PATH` program which never finishes cannot wedge
-/// the measurement, its blocking thread or the environment reader that waits for it.
+/// Deadline on one battery child: generous against the milliseconds a real `grep` or `sh` takes,
+/// and small enough that an owner-`PATH` program which never finishes cannot wedge the measurement.
 const BATTERY_SPAWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Cap on one battery child's stdout, both read back and writable before it is killed: far
-/// above anything a comparison needs, bounding what a runaway owner-`PATH` program can cost
-/// the reader's private temp root and memory.
+/// Cap on one battery child's stdout, both read back and writable before it is killed: bounding
+/// what a runaway owner-`PATH` program can cost the reader's private temp root and memory.
 const BATTERY_STDOUT_CAP: u64 = 1024 * 1024;
 
-/// The one thing a member's shape is judged by, deliberately coarse. A served search agrees
-/// with the real one either because its matching cannot involve a locale at all
-/// ([`Need::Plain`]) or because it can and the model was proven under the locale in effect
-/// ([`Need::General`]); glob operands and filters add a dimension of their own
-/// ([`Need::Glob`]) because the engine globs with libc `fnmatch` from a process that never
-/// calls `setlocale`, while the shell and grep glob under the locale they were handed.
+/// The one thing a member's shape is judged by, deliberately coarse. A served search agrees with
+/// the real one either because its matching cannot involve a locale at all ([`Need::Plain`]) or
+/// because it can and the model was proven under the locale in effect ([`Need::General`]); glob
+/// operands and filters add [`Need::Glob`] because the engine globs with libc `fnmatch` from a
+/// process that never calls `setlocale`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Need {
-    /// A literal, case-sensitive byte search: no `-i`, no `-w`, and no regex metacharacter
-    /// or backslash in any raw pattern. The one shape whose *engine-side* matching has no
-    /// locale input, so it is worth measuring rather than assuming — the real search does
-    /// not agree byte for byte under every locale (a `C` locale reads an invalid-UTF-8 line
-    /// the engine treats as a non-match).
+    /// A literal, case-sensitive byte search: no `-i`, no `-w`, and no regex metacharacter or
+    /// backslash in any raw pattern. The one shape whose engine-side matching has no locale input,
+    /// so it is worth measuring rather than assuming.
     Plain,
-    /// Everything else — case-insensitive matching, POSIX classes, `.`, brackets, `-w`: the
-    /// engine's model differs from a locale-aware grep's, so it needs a proof.
     General,
-    /// The operands carry an unquoted glob, or the member carries
-    /// `--include`/`--exclude`/`--exclude-dir` filters: `fnmatch` is locale-sensitive.
     Glob,
 }
 
 impl Need {
-    /// The capability's own word, used as the demotion's fallback reason.
     const fn capability(self) -> &'static str {
         match self {
             Need::Plain => "literal matching",
@@ -94,10 +73,9 @@ impl Need {
     }
 }
 
-/// The capabilities one member's shape needs: exactly one of [`Need::Plain`]/
-/// [`Need::General`], plus [`Need::Glob`] when its operands or filters carry a glob surface.
-/// Fail-closed by construction: anything the reading does not positively recognise as a
-/// byte-literal shape is [`Need::General`].
+/// The capabilities one member's shape needs: exactly one of [`Need::Plain`]/[`Need::General`],
+/// plus [`Need::Glob`] when its operands or filters carry a glob surface. Fail-closed by
+/// construction: anything not positively recognised as a byte-literal shape is [`Need::General`].
 #[must_use]
 pub(super) fn needs(parsed: &ParsedGrep, platform: ShellPlatform) -> Vec<Need> {
     let mut needs = Vec::with_capacity(2);
@@ -112,17 +90,14 @@ pub(super) fn needs(parsed: &ParsedGrep, platform: ShellPlatform) -> Vec<Need> {
     needs
 }
 
-/// Whether the member's matching cannot depend on either search's locale: every raw pattern
-/// is a literal in every dialect (`-F` by definition; otherwise a metacharacter or backslash
-/// disqualifies it) and no flag puts case or word boundaries between pattern and bytes.
-/// What the *engine* does with such a pattern has no locale input; what the real search does
-/// with it is what the battery measures before the fast path may stand.
+/// Whether the member's matching cannot depend on either search's locale: every raw pattern is a
+/// literal in every dialect and no flag puts case or word boundaries between pattern and bytes.
 fn is_byte_literal(parsed: &ParsedGrep) -> bool {
     if parsed.flags.i || parsed.flags.w {
         return false;
     }
-    // `-F` patterns are fixed strings whatever they contain; the engine escapes them into a
-    // literal matcher, and the real search compares bytes.
+    // `-F` patterns are fixed strings whatever they contain; the engine escapes them into a literal
+    // matcher, and the real search compares bytes.
     parsed.mode == MatchMode::Fixed
         || parsed.patterns.iter().all(|pattern| {
             !pattern.contains([
@@ -131,8 +106,7 @@ fn is_byte_literal(parsed: &ParsedGrep) -> bool {
         })
 }
 
-/// Whether the member carries a glob surface the shell would expand under its own locale:
-/// an unquoted glob in an operand token, or an include/exclude filter.
+/// Whether a glob surface reaches the shell: an unquoted operand glob or a filter.
 fn has_glob_surface(parsed: &ParsedGrep, platform: ShellPlatform) -> bool {
     !parsed.filters.is_empty()
         || !parsed.exclude_dir.is_empty()
@@ -142,8 +116,6 @@ fn has_glob_surface(parsed: &ParsedGrep, platform: ShellPlatform) -> bool {
             .any(|tok| has_unquoted_glob(tok, platform))
 }
 
-/// What the battery established for the locale it was measured under, one flag per [`Need`].
-/// `Default` is all false: fail-closed until measured.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Established {
     plain: bool,
@@ -169,18 +141,14 @@ impl Established {
     }
 }
 
-/// The verdict the serve path reads, lock-free, on every member.
 static ESTABLISHED: ArcSwapOption<Established> = ArcSwapOption::const_empty();
 
-// A per-thread verdict override, installed by test lanes: a lane publishing a verdict
-// describes its own runs only, and a process-global publish would race sibling lanes.
 #[cfg(test)]
 thread_local! {
     static TEST_VERDICT: std::cell::Cell<Option<Established>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// The verdict in effect: a test thread's override when installed, else the measured global.
 fn established() -> Established {
     #[cfg(test)]
     if let Some(verdict) = TEST_VERDICT.with(std::cell::Cell::get) {
@@ -193,14 +161,14 @@ fn publish(verdict: Established) {
     ESTABLISHED.store(Some(Arc::new(verdict)));
 }
 
-// Whether the calling thread is inside the battery's own row building. The battery builds
-// each row's spec through the production parent path, which consults this same gate: without
-// the flag, a fail-closed verdict would demote the very rows the verdict is measured from.
+// Whether the calling thread is inside the battery's own row building. The battery builds each
+// row's spec through the production parent path, which consults this same gate: without the flag, a
+// fail-closed verdict would demote the very rows the verdict is measured from.
 thread_local! {
     static MEASURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Suspends the gate for its lifetime; the drop covers a panic, so a thread is never left open.
+/// Suspends the gate for its lifetime; `Drop` also covers a panic, so no thread is left open.
 struct Measuring;
 
 impl Measuring {
@@ -216,24 +184,21 @@ impl Drop for Measuring {
     }
 }
 
-/// The environment the verdict in effect was measured for: set by [`record`] with the
-/// verdict, cleared by [`invalidate_verdict_for`] before a command can see the new
-/// environment. Every access holds this lock, and the value never leaves the process.
+/// The environment the verdict in effect was measured for: set by [`record`] with the verdict,
+/// cleared by [`invalidate_verdict_for`] before a command can see the new environment. The value
+/// never leaves the process.
 static LAST_MEASURED: Mutex<Option<EnvKey>> = Mutex::new(None);
 
-/// What "the locale in effect" is read from: the whole environment an agent's command would
-/// get, in a canonical order, so the same environment always produces the same key.
+/// What "the locale in effect" is read from: the whole environment an agent's command would get, in
+/// a canonical order, so the same environment always produces the same key.
 ///
-/// Not just `LC_ALL`/`LC_CTYPE`/`LANG`: a GNU grep reads `POSIXLY_CORRECT`, and `PATH`
-/// decides *which* grep the comparison ran. A verdict therefore stands for as long as this
-/// key does — replacing a program the environment does not name (the owner's `grep` under
-/// an unchanged `PATH`) is not noticed until the environment moves.
+/// Not just `LC_ALL`/`LC_CTYPE`/`LANG`: a GNU grep reads `POSIXLY_CORRECT`, and `PATH` decides
+/// which grep the comparison ran. Replacing a program the environment does not name is not noticed
+/// until the environment moves.
 #[derive(PartialEq, Eq)]
 struct EnvKey(Vec<(OsString, OsString)>);
 
 impl EnvKey {
-    /// The key of an environment pair list, canonically ordered, so an identical environment
-    /// delivered in a different order keeps the verdict it was measured for.
     fn new(env: &[(OsString, OsString)]) -> Self {
         let mut pairs = env.to_vec();
         pairs.sort();
@@ -241,18 +206,15 @@ impl EnvKey {
     }
 }
 
-/// Whether the fast path may stand for a member needing `needs` on `platform`.
-///
-/// `Ok(())` only when every need was established for the environment in effect; the `Err`
-/// is the unmet capability's word, recorded as the demotion's reason. On Windows there is
-/// no real search: the fast path stands and no battery is ever run, a behaviour drivable
-/// from any host because the platform arrives as the caller's own value.
+/// Whether the fast path may stand for a member needing `needs` on `platform`: `Ok(())` only when
+/// every need was established for the environment in effect; the `Err` is the unmet capability's
+/// word. On Windows there is no real search, so the fast path stands.
 pub(super) fn serve_allowed(needs: &[Need], platform: ShellPlatform) -> Result<(), &'static str> {
     if platform == ShellPlatform::Windows {
         return Ok(());
     }
-    // The battery's rows run through the production serve path: they must not be gated by
-    // the verdict being measured (see [`Measuring`]).
+    // The battery's rows run through the production serve path: they must not be gated by the
+    // verdict being measured (see [`Measuring`]).
     if MEASURING.with(std::cell::Cell::get) {
         return Ok(());
     }
@@ -263,32 +225,21 @@ pub(super) fn serve_allowed(needs: &[Need], platform: ShellPlatform) -> Result<(
         .map_or(Ok(()), |need| Err(need.capability()))
 }
 
-/// Re-measure the verdict when the environment an agent's command runs under differs from
-/// the one the published verdict was measured for.
+/// Re-measure the verdict when the environment an agent's command runs under differs from the one
+/// the published verdict was measured for.
 ///
-/// Blocking — the battery runs the real search — so callers hand it to a blocking pool; the
-/// environment reader is the trigger. An environment already measured returns `true` without
-/// measuring, the common case; nothing read from the environment is ever logged.
+/// Blocking — the battery runs the real search — so callers hand it to a blocking pool. An
+/// environment already measured returns `true` without measuring.
 ///
-/// The verdict for the previous environment is dropped before the new one is measured, so
-/// the two never mix: while the battery runs the fast path is closed and the real search
-/// answers. A run that produced no verdict claims nothing — no key is kept and the gate
-/// stays closed — so a transient failure is measured again by the next refresh rather than
-/// closing the fast path for the life of the process; a shutdown starts no measurement and
-/// stops one in flight at its next row boundary.
-///
-/// Returns whether a verdict for the environment in effect stands afterwards. `env` must be
-/// the pairs a command gets right now — the same list [`invalidate_verdict_for`] was given,
-/// or [`super::super::agent_env_pairs`] — so the verdict, the key it is filed under and what
-/// a command runs under cannot drift apart.
+/// The verdict for the previous environment is dropped before the new one is measured, so the two
+/// never mix: while the battery runs the fast path is closed. A run that produced no verdict claims
+/// nothing, so a transient failure is measured again by the next refresh.
 pub(crate) fn refresh_if_environment_changed(env: &[(OsString, OsString)]) -> bool {
-    // On Windows there is no real search, so there is nothing to measure; the reader checks
-    // the platform too, so a failed read there does not ask the pool for this `false`.
     if cfg!(windows) {
         return false;
     }
-    // Nothing new starts during a shutdown, and a running battery stops at its next row
-    // boundary, so the reader's join is bounded by [`BATTERY_SPAWN_TIMEOUT`].
+    // Nothing new starts during a shutdown, and a running battery stops at its next row boundary,
+    // so the reader's join is bounded by [`BATTERY_SPAWN_TIMEOUT`].
     if crate::shutdown::aborting() {
         return ESTABLISHED.load().is_some();
     }
@@ -296,16 +247,14 @@ pub(crate) fn refresh_if_environment_changed(env: &[(OsString, OsString)]) -> bo
     if LAST_MEASURED.lock().unwrap_poison().as_ref() == Some(&key) {
         return true;
     }
-    // Fail-closed for the window the battery takes; the reader has normally done this
-    // already, and this covers any other way the environment moved.
+    // Fail-closed for the window the battery takes; the reader has normally done this already.
     ESTABLISHED.store(None);
     record(key, measure(env))
 }
 
-/// Drop the verdict in effect when the environment commands are about to get is not the one
-/// it was measured for. The reader calls this with the environment a fresh read will publish,
-/// in the step *before* it publishes, so a command served in between still sees the old
-/// environment — the one the verdict belongs to. Nothing is measured here.
+/// Drop the verdict in effect when the environment commands are about to get is not the one it was
+/// measured for. The reader calls this in the step *before* it publishes, so a command served in
+/// between still sees the environment the verdict belongs to. Nothing is measured here.
 pub(crate) fn invalidate_verdict_for(env: &[(OsString, OsString)]) {
     if cfg!(windows) {
         return;
@@ -319,9 +268,6 @@ pub(crate) fn invalidate_verdict_for(env: &[(OsString, OsString)]) {
     *last = None;
 }
 
-/// Record a measurement's outcome for `key`, and report whether a verdict is in effect
-/// afterwards. A measured verdict is published with the key it was measured for; a run that
-/// produced none clears both the key and the gate, so the next refresh measures again.
 fn record(key: EnvKey, verdict: Option<Established>) -> bool {
     let mut last = LAST_MEASURED.lock().unwrap_poison();
     if let Some(verdict) = verdict {
@@ -335,10 +281,6 @@ fn record(key: EnvKey, verdict: Option<Established>) -> bool {
     }
 }
 
-/// Install a verdict for the calling thread. The in-crate lanes that exercise the served path
-/// are about the engine's equivalence proof against the locale those lanes pin, not about the
-/// runtime gate, which has its own tests below; the per-thread override keeps a lane from
-/// racing a sibling lane's publish.
 #[cfg(test)]
 pub(super) fn publish_for_test(verdict: (bool, bool, bool)) {
     TEST_VERDICT.with(|cell| {
@@ -350,26 +292,23 @@ pub(super) fn publish_for_test(verdict: (bool, bool, bool)) {
     });
 }
 
-/// The battery's tallies, and the verdict they fold into.
 #[derive(Default)]
 struct Battery {
-    /// The capabilities this run proved. `None` when nothing usable was measured (an unusable
-    /// probe, or a row that had to be compared and could not be): the run establishes nothing.
+    /// The capabilities this run proved. `None` when nothing usable was measured: the run
+    /// establishes nothing.
     verdict: Option<Established>,
-    /// Rows attempted / compared / skipped / not measurable, as the record reports them.
     rows: usize,
     compared: usize,
     skipped: usize,
-    /// Rows meant to be compared but not (one side did not run). Counted apart from skipped
-    /// rows, because such a row is evidence of *nothing* and must not let a group be
-    /// established from the rows that did run.
+    /// Rows meant to be compared but not (one side did not run). Counted apart from skipped rows,
+    /// because such a row is evidence of *nothing* and must not let a group be established from the
+    /// rows that did run.
     unmeasured: usize,
     real_search: Probe,
 }
 
-/// One capability's row tally. A capability is established only when at least one row was
-/// compared and no row failed; a row that could not be compared is counted on the battery,
-/// where it stops a verdict being folded from a partial run (see [`Battery::fold`]).
+/// One capability's row tally. A capability is established only when at least one row was compared
+/// and no row failed; a row that could not be compared is counted on the battery.
 #[derive(Default)]
 struct Group {
     compared: usize,
@@ -377,9 +316,8 @@ struct Group {
 }
 
 impl Battery {
-    /// Fold a run's groups into its verdict: every capability from its own group, and nothing
-    /// at all when a row that had to be compared could not be — such a run claims nothing, so
-    /// the next read measures again rather than one transient failure keeping the real search.
+    /// Fold a run's groups into its verdict: every capability from its own group, and nothing at
+    /// all when a row that had to be compared could not be.
     fn fold(&mut self, plain: &Group, general: &Group, glob: &Group) {
         if self.unmeasured > 0 {
             return;
@@ -392,15 +330,12 @@ impl Battery {
     }
 }
 
-/// What one row's comparison came to.
 #[derive(Clone, Copy)]
 enum RowOutcome {
-    /// Both sides ran and agreed, or disagreed.
     Compared(bool),
-    /// No parity question: the engine cannot serve this shape, or the row does not apply here.
     Skipped,
     /// The row had to be compared and could not be: one side did not run. Claims nothing about
-    /// its capability — counted on the battery, which then folds no verdict at all.
+    /// parity.
     Unmeasured,
 }
 
@@ -423,10 +358,9 @@ impl Group {
     }
 }
 
-/// Measure every capability under `env`, with nothing allowed to panic out of the run: a
-/// fixture that cannot be built, a panic inside, a probe that could not be run or a row that
-/// had to be compared and could not yields no verdict at all, and only booleans and counts
-/// are logged. `None` is "no verdict could be taken", as opposed to establishing nothing.
+/// Measure every capability under `env`, with nothing allowed to panic out of the run: a fixture
+/// that cannot be built, a panic inside, a probe that could not be run or a row that had to be
+/// compared and could not yields no verdict at all, and only booleans and counts are logged.
 fn measure(env: &[(OsString, OsString)]) -> Option<Established> {
     let started = Instant::now();
     let Some(fixture) = Fixture::create() else {
@@ -455,10 +389,9 @@ fn measure(env: &[(OsString, OsString)]) -> Option<Established> {
     verdict
 }
 
-/// Run every row and fold the verdict. A host with no real search answers immediately — the
-/// fast path is the only search, so it stands for every capability — while a probe that could
-/// not be *run* establishes nothing, leaving the caller's fail-closed default. A shutdown
-/// begun mid-run stops the rows at the next boundary, with the same effect.
+/// Run every row and fold the verdict. A host with no real search answers immediately — the fast
+/// path is the only search, so it stands for every capability — while a probe that could not be
+/// *run* establishes nothing. A shutdown begun mid-run stops the rows at the next boundary.
 fn run_battery(fixture: &Fixture, env: &[(OsString, OsString)]) -> Battery {
     let mut battery = Battery {
         real_search: real_search_exists(fixture, env),
@@ -473,8 +406,7 @@ fn run_battery(fixture: &Fixture, env: &[(OsString, OsString)]) -> Battery {
         Probe::Present => {}
     }
 
-    // A shutdown stops the battery at the next row boundary: the reader's join waits for the
-    // whole run. The rows not run are not claimed, so the gate stays closed.
+    // A shutdown stops the battery at the next row boundary: the reader's join waits for the run.
     let mut plain = Group::default();
     for row in plain_rows(fixture) {
         if crate::shutdown::aborting() {
@@ -505,14 +437,12 @@ fn run_battery(fixture: &Fixture, env: &[(OsString, OsString)]) -> Battery {
         compare_grep_row(fixture, env, &filter_row(fixture)),
     );
 
-    // A row that could not be compared is evidence of nothing, and such a run is not a verdict
-    // for this environment (see [`Battery::fold`]).
+    // A row that could not be compared is evidence of nothing, and such a run is not a verdict.
     battery.fold(&plain, &general, &glob);
     battery
 }
 
-/// One differential row: the verb-first argv both sides receive, plus whether the row's stdout
-/// compares as a sorted record set (recursive walks only — the parallel walk is an approved one).
+/// One row: verb-first argv, and whether stdout compares as a sorted set (recursive walks only).
 struct Row {
     argv: Vec<String>,
     sorted: bool,
@@ -529,8 +459,7 @@ impl Row {
     }
 }
 
-/// The literal shapes: byte matching over the ascii, unicode, invalid-UTF-8 and binary fixtures,
-/// every flag that adds no case or word boundary, one two-file row, and one clean recursive walk.
+/// The literal shapes: byte matching over the ascii, unicode, invalid-UTF-8 and binary fixtures.
 fn plain_rows(fixture: &Fixture) -> Vec<Row> {
     let a = fixture.abs("a.txt");
     let b = fixture.abs("b.txt");
@@ -561,8 +490,7 @@ fn plain_rows(fixture: &Fixture) -> Vec<Row> {
 }
 
 /// The shapes a locale reaches into: Unicode case folding over tricky code points, POSIX classes
-/// against non-ASCII data, `.` over multibyte data, an accented bracket set, a word boundary, and
-/// `-i` over the invalid-UTF-8 and binary fixtures.
+/// and the regex metacharacters.
 fn general_rows(fixture: &Fixture) -> Vec<Row> {
     let a = fixture.abs("a.txt");
     let uni = fixture.abs("uni.txt");
@@ -587,12 +515,10 @@ fn general_rows(fixture: &Fixture) -> Vec<Row> {
     ]
 }
 
-/// The glob operands the glob rows expand. The names tree holds an ASCII-uppercase name, an
-/// accented pair and a plain name, so collation and character classes can disagree.
 const GLOB_PATTERNS: &[&str] = &["*.txt", "?.txt", "[à]*.txt", "[a-z]*.txt", "[!a]*.txt"];
 
 /// The filter row: `--include`'s `fnmatch` is read by the engine from a process that never calls
-/// `setlocale`, and by the real search under the locale in effect.
+/// `setlocale`.
 fn filter_row(fixture: &Fixture) -> Row {
     Row::new(
         &[
@@ -606,10 +532,9 @@ fn filter_row(fixture: &Fixture) -> Row {
     )
 }
 
-/// Compare one grep row end to end: same argv, same environment, engine in-process against
-/// the real search. A shape the engine cannot serve is no parity question
-/// ([`RowOutcome::Skipped`]), while a real search that did not run says nothing about the row
-/// ([`RowOutcome::Unmeasured`]), so the capability stays fail-closed.
+/// Compare one grep row end to end: same argv, same environment, engine in-process against the real
+/// search. A shape the engine cannot serve is no parity question ([`RowOutcome::Skipped`]), while a
+/// real search that did not run says nothing about the row ([`RowOutcome::Unmeasured`]).
 fn compare_grep_row(fixture: &Fixture, env: &[(OsString, OsString)], row: &Row) -> RowOutcome {
     let Some(spec) = spec_for(&segment_text(&row.argv), fixture, ShellPlatform::Unix) else {
         return RowOutcome::Skipped;
@@ -629,11 +554,11 @@ fn compare_grep_row(fixture: &Fixture, env: &[(OsString, OsString)], row: &Row) 
     ))
 }
 
-/// Build the spec the production parent path builds for `segment`, so the comparison
-/// exercises the served shape rather than a hand-built one; `None` when that path refuses.
-/// One deliberate deviation: `allow_single` is `true` (the Windows production value), which
-/// bypasses the unix single-file perf gate — a single-file lookup is exactly a shape the
-/// engine must be held to. The call suspends the gate for its duration (see [`Measuring`]).
+/// Build the spec the production parent path builds for `segment`, so the comparison exercises the
+/// served shape rather than a hand-built one; `None` when that path refuses.
+///
+/// One deliberate deviation: `allow_single` is `true`, which bypasses the unix single-file perf
+/// gate.
 fn spec_for(segment: &str, fixture: &Fixture, platform: ShellPlatform) -> Option<EngineSpec> {
     let _measuring = Measuring::enter();
     serve_one_grep(
@@ -655,9 +580,6 @@ fn spec_for(segment: &str, fixture: &Fixture, platform: ShellPlatform) -> Option
     .map(|(spec, _redirects)| spec)
 }
 
-/// Compare [`expand_glob`] with the shell's own expansion of the same operand: same members,
-/// same order. As in [`compare_grep_row`], a shape the engine cannot serve is no parity
-/// question and a shell that did not run is nothing to measure.
 fn compare_glob_row(fixture: &Fixture, env: &[(OsString, OsString)], pattern: &str) -> RowOutcome {
     let Some(engine) = expand_glob(pattern, &fixture.names, ShellPlatform::Unix).ok() else {
         return RowOutcome::Skipped;
@@ -668,9 +590,8 @@ fn compare_glob_row(fixture: &Fixture, env: &[(OsString, OsString)], pattern: &s
     RowOutcome::Compared(engine == shell)
 }
 
-/// The shell's own expansion of one glob operand, one name per line:
-/// `sh -c 'printf "%s\n" <pattern>'` under the agent's environment, cwd = the names tree.
-/// `None` when `sh` could not be run at all, which measures nothing.
+/// The shell's own expansion of one glob operand, one name per line: `sh -c 'printf "%s\n"
+/// <pattern>'` under the agent's environment, cwd = the names tree.
 fn shell_glob(
     pattern: &str,
     fixture: &Fixture,
@@ -690,10 +611,8 @@ fn shell_glob(
     )
 }
 
-/// Run the real search by name with the agent's environment applied and the fixture root as cwd.
 fn real_search(argv: &[String], env: &[(OsString, OsString)], cwd: &Path) -> Child {
     let Some((verb, operands)) = argv.split_first() else {
-        // No program name at all: nothing ran, so nothing was measured.
         return Child::Unusable;
     };
     let mut cmd = agent_command(verb, env, cwd);
@@ -701,16 +620,12 @@ fn real_search(argv: &[String], env: &[(OsString, OsString)], cwd: &Path) -> Chi
     bounded_output(&mut cmd)
 }
 
-/// A command with the agent's environment applied whole (nothing inherited), run in `cwd`,
-/// with stdin and stderr taken away: the battery runs the owner's own programs unattended in
-/// the background, so nothing may read the daemon's stdin or spill into its stderr. Stdout is
-/// the row's capture ([`bounded_output`]).
+/// A command with the agent's environment applied whole (nothing inherited), run in `cwd`, with
+/// stdin and stderr taken away: the battery runs the owner's own programs unattended, so nothing
+/// may read the daemon's stdin or spill into its stderr.
 ///
-/// The program is named by the path that environment's search list resolves it to
-/// ([`crate::tools::shell::program_command`]), which is why `cwd` sits here: an empty or
-/// relative search entry resolves against it and an unresolvable name stays bare, leaving
-/// [`Child::Missing`] unchanged. The window guarantee `tools::shell::tree` documents holds too.
-/// The battery never runs on Windows.
+/// The program is named by the path that environment's search list resolves it to, which is why
+/// `cwd` sits here.
 fn agent_command(program: &str, env: &[(OsString, OsString)], cwd: &Path) -> Command {
     let mut cmd = crate::tools::shell::program_command(program, env, Some(cwd));
     cmd.stdin(std::process::Stdio::null())
@@ -718,30 +633,20 @@ fn agent_command(program: &str, env: &[(OsString, OsString)], cwd: &Path) -> Com
     cmd
 }
 
-/// One battery child's result: its stdout and exit code, or why it produced neither. The two
-/// failure arms are what [`real_search_exists`] needs — "not installed here" is not "could not
-/// be started".
 enum Child {
-    /// Ran to completion inside the deadline.
     Ran(Vec<u8>, i32),
-    /// Nothing in this environment's search path resolves to it: the program is not installed.
     Missing,
-    /// No usable result: it could not be started for another reason, failed to be waited on, or
-    /// outlived [`BATTERY_SPAWN_TIMEOUT`] and was killed.
     Unusable,
 }
 
 /// Run one battery child to completion under a deadline, and hand back what it wrote.
 ///
-/// The deadline keeps the battery — and the environment reader that hands the measurement to a
-/// blocking pool and waits for it — from depending on a program the owner's `PATH` resolves: a
-/// `grep` that hangs would otherwise wedge a blocking thread and stop every later read.
+/// The deadline keeps the battery — and the environment reader that waits for it — from depending
+/// on a program the owner's `PATH` resolves: a `grep` that hangs would otherwise wedge a blocking
+/// thread.
 ///
-/// The child's stdout is a file, not a pipe, which is what makes the deadline cover the whole
-/// row: a pipe must be read to EOF, and an EOF a stray holder of the write end never produces
-/// would block this thread for good. A killed child is handed to [`reap`]. The capture is
-/// capped at [`BATTERY_STDOUT_CAP`], and a child already past it is killed rather than waited
-/// for. (Its stdout is still not a terminal.)
+/// The child's stdout is a file, not a pipe: a pipe must be read to EOF, and an EOF a stray holder
+/// of the write end never produces would block this thread for good.
 fn bounded_output(cmd: &mut Command) -> Child {
     let Ok(sink) = tempfile::tempfile_in(crate::temp::shell_tmpdir()) else {
         return Child::Unusable;
@@ -794,11 +699,8 @@ fn bounded_output(cmd: &mut Command) -> Child {
     Child::Ran(out, status.code().unwrap_or(-1))
 }
 
-/// Kill a battery child and collect it, under the same bound as the row it belongs to.
-///
-/// The wait is bounded for the row's reason: a child that survives SIGKILL must not park the
-/// blocking thread the environment reader joins. One still running at the bound is left to
-/// the OS rather than waited for.
+/// Kill a battery child and collect it, under the same bound as the row it belongs to: a child that
+/// survives SIGKILL must not park the blocking thread the environment reader joins.
 fn reap(child: &mut std::process::Child) {
     let _ = child.kill();
     let deadline = std::time::Instant::now() + BATTERY_SPAWN_TIMEOUT;
@@ -811,9 +713,9 @@ fn reap(child: &mut std::process::Child) {
     }
 }
 
-/// Whether a real search exists here at all. Three-way, because "nothing on this system to
-/// compare against" is a verdict of its own — the fast path is then the only search and
-/// stands — while a probe that could not be *run* must leave the verdict fail-closed.
+/// Whether a real search exists here at all. Three-way, because "nothing on this system to compare
+/// against" is a verdict of its own — the fast path is then the only search and stands — while a
+/// probe that could not be *run* must leave the verdict fail-closed.
 fn real_search_exists(fixture: &Fixture, env: &[(OsString, OsString)]) -> Probe {
     let argv = [
         "grep".to_string(),
@@ -827,20 +729,16 @@ fn real_search_exists(fixture: &Fixture, env: &[(OsString, OsString)]) -> Probe 
     }
 }
 
-/// What [`real_search_exists`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Probe {
-    /// The real search ran: the battery compares against it.
     Present,
-    /// Nothing here resolves to a real search: the fast path is the only search and stands.
     Absent,
-    /// The probe itself could not be run. Not evidence of absence: nothing is established.
     #[default]
     Unknown,
 }
 
-/// Run one spec in-process as the existing lanes do: the production matcher builder, a buffer
-/// sink standing in for the capture pipe, and empty stdin. `None` when the matcher cannot build.
+/// Run one spec in-process as the existing lanes do: the production matcher builder, a buffer for
+/// its output.
 fn engine_run(spec: &EngineSpec) -> Option<(Vec<u8>, i32)> {
     let matcher = build_matcher(&spec.patterns, spec.mode, &spec.flags).ok()?;
     let mut out = Output::new(OutputSink::Buffer(Vec::new()), StdoutDest::of(spec, true));
@@ -850,7 +748,6 @@ fn engine_run(spec: &EngineSpec) -> Option<(Vec<u8>, i32)> {
     Some((bytes, code))
 }
 
-/// Byte-exact stdout plus an equal exit code, relaxed to sorted record sets for recursive rows.
 fn equivalent(engine: &[u8], engine_code: i32, real: &[u8], real_code: i32, sorted: bool) -> bool {
     if engine_code != real_code {
         return false;
@@ -862,7 +759,6 @@ fn equivalent(engine: &[u8], engine_code: i32, real: &[u8], real_code: i32, sort
     }
 }
 
-/// The non-empty records of a search result, byte-sorted.
 fn sorted_lines(bytes: &[u8]) -> Vec<&[u8]> {
     let mut records: Vec<&[u8]> = bytes
         .split(|&b| b == b'\n')
@@ -872,8 +768,7 @@ fn sorted_lines(bytes: &[u8]) -> Vec<&[u8]> {
     records
 }
 
-/// The shell segment the parent-side reader is handed for a row: the same argv words,
-/// shell-quoted, so the tokenizer sees the spellings the real search receives.
+/// The shell segment the parent-side reader is handed for a row: the same argv words, quoted.
 fn segment_text(argv: &[String]) -> String {
     argv.iter()
         .map(|word| shell_quote(word))
@@ -881,7 +776,6 @@ fn segment_text(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// The byte-exact fixture the battery searches: a scratch tree under the shell temp root.
 struct Fixture {
     _tmp: tempfile::TempDir,
     root: PathBuf,
@@ -890,17 +784,15 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Build the fixture tree inside [`crate::temp::shell_tmpdir`]. `None` when the directory
-    /// or any fixture file cannot be created — the caller stays fail-closed.
+    /// Build the fixture tree inside [`crate::temp::shell_tmpdir`]; `None` when the directory or
+    /// any fixture file cannot be created, which leaves the caller fail-closed.
     fn create() -> Option<Self> {
         let tmp = tempfile::tempdir_in(crate::temp::shell_tmpdir()).ok()?;
         let root = tmp.path().to_path_buf();
         std::fs::create_dir_all(root.join("dir/sub")).ok()?;
         std::fs::create_dir_all(root.join("names")).ok()?;
         std::fs::create_dir_all(root.join("home")).ok()?;
-        // Byte-exact: the rows depend on these code points and invalid bytes, not on any
-        // encoding a writer might apply. The `dir/` tree has no hidden entries, no ignore files
-        // and no binary files, so the rg-default walk exclusions cannot cause a difference.
+        // Byte-exact: the rows depend on these code points and invalid bytes, not on any locale.
         let files: &[(&str, &[u8])] = &[
             ("a.txt", b"alpha\nbeta\nneedle\n"),
             ("b.txt", b"needle\nother\n"),
@@ -930,7 +822,6 @@ impl Fixture {
         })
     }
 
-    /// An operand spelled absolutely (so both sides print the same `file:` prefix).
     fn abs(&self, rel: &str) -> String {
         self.root.join(rel).to_string_lossy().into_owned()
     }
@@ -941,8 +832,6 @@ mod tests {
     use super::super::{Fallback, PipelineCtx, serve_one_grep};
     use super::*;
 
-    /// Each row outcome lands in its own tally, and a run that could not compare a row it had
-    /// to folds no verdict at all — so the next read measures again.
     #[test]
     fn a_run_with_a_row_it_could_not_compare_folds_no_verdict() {
         let mut battery = Battery::default();
@@ -977,12 +866,9 @@ mod tests {
         );
     }
 
-    /// The verdict and the key it was measured for move together: a verdict is in effect only
-    /// while its environment is, and a measurement that produced none claims nothing — so a
-    /// transient failure cannot leave the gate closed for the life of the process.
-    ///
-    /// Driven directly, because a real measurement spawns the owner's own programs.
-    /// `#[serial]`: the verdict and its key are process-global.
+    /// The verdict and the key it was measured for move together: a verdict is in effect only while
+    /// the environment in effect is the one it was measured for. `#[serial]`: both are
+    /// process-global.
     #[cfg(unix)]
     #[serial_test::serial(shell_env)]
     #[test]
@@ -990,10 +876,9 @@ mod tests {
         let in_effect = || EnvKey::new(&crate::tools::shell::agent_env_pairs());
         let other = [(OsString::from("ONE"), OsString::from("two"))];
         // The gate itself, not `established()`: the latter prefers the test-only per-thread
-        // override, and this lane is about the process-global verdict.
+        // override.
         let gate = || ESTABLISHED.load().as_deref().copied().unwrap_or_default();
 
-        // A measured environment is in effect; looking again at the *same* one measures nothing.
         assert!(record(in_effect(), Some(Established::all())));
         assert_eq!(gate(), Established::all());
         assert!(
@@ -1001,30 +886,25 @@ mod tests {
             "an environment measured with a verdict is a no-op"
         );
 
-        // A run that produced no verdict claims nothing: the gate closes and no key is left.
         assert!(!record(in_effect(), None));
         assert_eq!(gate(), Established::default());
         assert!(LAST_MEASURED.lock().unwrap_poison().is_none());
 
-        // An environment that is not the measured one drops the verdict and leaves no key.
         assert!(record(EnvKey::new(&other), Some(Established::all())));
         assert_eq!(gate(), Established::all());
         invalidate_verdict_for(&crate::tools::shell::agent_env_pairs());
         assert_eq!(gate(), Established::default());
         assert!(LAST_MEASURED.lock().unwrap_poison().is_none());
 
-        // An environment that *is* the measured one keeps its verdict.
         assert!(record(EnvKey::new(&other), Some(Established::all())));
         invalidate_verdict_for(&other);
         assert_eq!(gate(), Established::all());
         assert!(LAST_MEASURED.lock().unwrap_poison().as_ref() == Some(&EnvKey::new(&other)));
 
-        // Leave the process as this lane found it.
         ESTABLISHED.store(None);
         *LAST_MEASURED.lock().unwrap_poison() = None;
     }
 
-    /// The gate demotes every capability that was not established, naming the unmet one.
     #[test]
     fn the_gate_demotes_what_was_not_established() {
         publish_for_test((false, false, false));
@@ -1056,8 +936,6 @@ mod tests {
         );
     }
 
-    /// A host with no real search: the battery establishes every capability rather than leaving
-    /// the fail-closed default a probe that could not be *run* leaves in place.
     #[cfg(unix)]
     #[test]
     fn a_host_without_a_real_search_establishes_every_capability() {
@@ -1077,8 +955,6 @@ mod tests {
         assert_eq!(battery.rows, 0, "nothing was compared");
     }
 
-    /// The gate never fires on Windows: the fast path is the only search and stands however the
-    /// verdict stands. The platform is a value, so this is drivable from this host.
     #[test]
     fn a_windows_member_is_served_however_the_verdict_stands() {
         publish_for_test((false, false, false));

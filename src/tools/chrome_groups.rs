@@ -1,19 +1,15 @@
 //! What a browser step leaves behind in Chrome's tab groups: the agent's group is named and
 //! collapsed, and the command line's own tabs are kept out of it.
 //!
-//! chrome-use opens every tab it creates in the browser's tab group for that session's
-//! project (`✦ <project>`), and adding a tab to a group expands it. Each frontend leaves its
-//! groups collapsed afterwards: [`settle`] after an agent's step (collapse, then name the
-//! group through chrome-use's own `session name` — the one naming path, because it moves the
-//! project record the next agent tab is placed by), [`leave_command_line_tabs`] after a
-//! command-line step that created a tab (taken out of the group before the result is out),
-//! and [`collapse_own_groups`] after any other command-line step.
+//! chrome-use opens every tab it creates in the browser's tab group for that session's project (`✦
+//! <project>`), and adding a tab to a group expands it. Each frontend leaves its groups collapsed
+//! afterwards: [`settle`] after an agent's step (collapse, then name the group through chrome-use's
+//! own `session name` — the one naming path, since it moves the project record the next agent tab
+//! is placed by), [`leave_command_line_tabs`] after a command-line step that created a tab, and
+//! [`collapse_own_groups`] after any other one.
 //!
-//! The command line's tails report nothing: whatever a leg did not manage is silent, because
-//! the condition has no effect on the next step. Only [`settle`] answers a [`Note`].
-//!
-//! The verbs covered are the ones whose opened tab can be established: `open` (by reading the
-//! session's tabs before the step) and `click` (whose reply names it).
+//! Only [`settle`] answers a [`Note`]; the tails are silent. The verbs covered are `open` (its tabs
+//! read before the step) and `click` (its reply names the tab).
 
 use super::chrome_daemon::{NoVerdict, run_cli_json_at};
 use serde_json::{Value, json};
@@ -21,22 +17,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The label the agent's tab group is named with, the mark included: chrome-use may append a
-/// suffix, so a title that starts with this string reads the name.
+/// The agent's tab-group label, mark included; chrome-use may append a suffix, so match the prefix.
 const AGENT_GROUP_TITLE: &str = "✦ agents";
 
-/// The mark chrome-use puts in front of a project group's title: what tells a group it minted from
-/// one the owner made.
 const PROJECT_MARK: &str = "✦ ";
 
-/// The budget one stage of a tail's chrome-use calls shares: cosmetic work riding a step's
-/// return costs a bounded wait, never the step.
+/// The budget one stage of a tail's chrome-use calls shares: cosmetic work riding a step's return
+/// costs a bounded wait, never the step.
 const TAIL_BUDGET: Duration = Duration::from_secs(5);
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// A tail's trouble as the Issues view keys it — the failing leg's own reason plus the line
-/// the owner reads. Only [`settle`] answers one.
+/// A tail's trouble as the Issues view keys it — the failing leg's own reason plus the line the
+/// owner reads. Only [`settle`] answers one.
 pub(crate) struct Note {
     pub(crate) reason: &'static str,
     pub(crate) detail: String,
@@ -46,24 +39,20 @@ const TABS_UNREAD_REASON: &str = "chrome-tabs:tabs-unread";
 const GROUP_NOT_COLLAPSED_REASON: &str = "chrome-tabs:group-not-collapsed";
 const GROUP_NOT_NAMED_REASON: &str = "chrome-tabs:agent-group-not-named";
 
-/// What a command-line step hands its tail about the tab it created.
 pub(crate) enum Opened<'a> {
-    /// `open` names no tab in its reply: the tabs it created are the session's created tabs that
-    /// were not there when the step started.
     Baseline(&'a BTreeSet<i64>),
-    /// `click` names the tab the page opened, by the session's own tab id.
     Tab(&'a str),
 }
 
-/// Leave the agent's tab group named and collapsed after one step. Answers the first leg that
-/// did not work; a step's own result never carries it.
+/// Leave the agent's tab group named and collapsed after one step; answers the first leg that did
+/// not work.
 pub(crate) async fn settle(cli: &Path, session: &str) -> Option<Note> {
     let tabs = match own_rows(cli, session).await {
         Ok(tabs) => tabs,
         Err(reason) => return answered(cli, session, Some(unread(&reason))).await,
     };
-    // The collapse comes first and on its own budget: it is what the owner sees, so a slow or
-    // refused naming stage can never cost it.
+    // The collapse comes first and on its own budget: it is what the owner sees, so a slow naming
+    // stage cannot cost it.
     let (mut trouble, states) = collapse_each(cli, session, groups_of(&tabs)).await;
     if let Some(group) = placement_group(&tabs)
         && let Some(state) = states.get(&group)
@@ -78,14 +67,14 @@ pub(crate) async fn settle(cli: &Path, session: &str) -> Option<Note> {
     answered(cli, session, trouble).await
 }
 
-/// Leave a command-line step's own tab as an ordinary tab: taken out of the group chrome-use
-/// put it in, with this session's groups collapsed again. Silent by design.
+/// Leave a command-line step's own tab as an ordinary tab: taken out of the group, with this
+/// session's groups collapsed again. Silent by design.
 pub(crate) async fn leave_command_line_tabs(cli: &Path, session: &str, opened: Opened<'_>) {
     let Ok(tabs) = own_rows(cli, session).await else {
         return;
     };
-    // The collapse only needs the listing; the move needs the created-row decision too, so an
-    // answer that refuses that decision costs the move and never the collapse.
+    // The collapse only needs the listing; the move needs the created-row decision too, so a
+    // refused answer costs the move, never the collapse.
     let groups = groups_of(&tabs);
     let targets: Vec<OwnTab> = match opened {
         Opened::Baseline(before) => created_of(tabs)
@@ -94,7 +83,7 @@ pub(crate) async fn leave_command_line_tabs(cli: &Path, session: &str, opened: O
             .filter(|tab| tab.group.is_some() && !before.contains(&tab.tab))
             .collect(),
         // The reply names the tab, so this leg needs no ownership answer: only the relay's word
-        // that it was adopted (the owner's) keeps it where it is.
+        // that it was adopted keeps it where it is.
         Opened::Tab(id) => tabs
             .into_iter()
             .filter(|tab| tab.group.is_some() && tab.session_tab.as_deref() == Some(id))
@@ -107,9 +96,8 @@ pub(crate) async fn leave_command_line_tabs(cli: &Path, session: &str, opened: O
     collapse_each(cli, session, groups).await;
 }
 
-/// Leave the groups of a named-session command-line step collapsed, as the command always has:
-/// every group this session's own tabs sit in. Runs after the envelope, so its reads cost the
-/// caller nothing.
+/// Leave the groups of a named-session command-line step collapsed, as the command always has;
+/// runs after the envelope, so its reads cost the caller nothing.
 pub(crate) async fn collapse_own_groups(cli: &Path, session: &str) {
     let Ok(tabs) = own_rows(cli, session).await else {
         return;
@@ -118,8 +106,7 @@ pub(crate) async fn collapse_own_groups(cli: &Path, session: &str) {
 }
 
 /// The tabs a session has created itself, for an `open` step's baseline: `None` when the answer
-/// could not be read or named no ownership decision, which costs the moving. A tab the session
-/// adopted is not its own, so it is no part of the answer.
+/// could not be read or named no ownership decision.
 pub(crate) async fn created_tabs(cli: &Path, session: &str) -> Option<BTreeSet<i64>> {
     let tabs = own_rows(cli, session).await.ok()?;
     Some(
@@ -131,13 +118,10 @@ pub(crate) async fn created_tabs(cli: &Path, session: &str) -> Option<BTreeSet<i
     )
 }
 
-/// This session's own tabs by `tab list --all`, or the answer the tail could not read — the
-/// prologue every tail starts with.
 async fn own_rows(cli: &Path, session: &str) -> Result<Vec<OwnTab>, NoVerdict> {
     list(cli, session, Instant::now() + TAIL_BUDGET).await
 }
 
-/// The tail's own note for a `tab list --all` answer it could not read.
 fn unread(reason: &NoVerdict) -> Note {
     Note {
         reason: TABS_UNREAD_REASON,
@@ -145,11 +129,9 @@ fn unread(reason: &NoVerdict) -> Note {
     }
 }
 
-/// [`settle`]'s answer to its caller: the trouble it met, unless the browser side has no
-/// `extension call` door at all — an extension absent, disabled or older than that door. That is a
-/// fact about the host, and the product's once-only issue for it is the release sweep's
-/// ([`crate::tools::chrome_release`]), so no step repeats it. The check is one chrome-use call on
-/// [`CALL_TIMEOUT`], not a tail stage's budget: it rides a leg that already failed.
+/// [`settle`]'s answer: the trouble it met, unless the browser side has no `extension call` door at
+/// all (an extension absent, disabled or older) — a fact about the host whose once-only issue the
+/// release sweep files, so no step repeats it.
 async fn answered(cli: &Path, session: &str, trouble: Option<Note>) -> Option<Note> {
     let trouble = trouble?;
     let doorless = crate::tools::chrome_tabs::ownership_door_missing(
@@ -161,9 +143,8 @@ async fn answered(cli: &Path, session: &str, trouble: Option<Note>) -> Option<No
     (!doorless).then_some(trouble)
 }
 
-/// Collapse every group in `groups` that is not collapsed, reading each one first so a group the
-/// browser no longer has is nothing to do. Its own stage budget. Answers the first trouble and
-/// the live state read for every remaining group.
+/// Collapse every group in `groups` that is not collapsed, reading each first so a group the
+/// browser no longer has is nothing to do. Answers the first trouble and the state read.
 async fn collapse_each(
     cli: &Path,
     session: &str,
@@ -175,7 +156,6 @@ async fn collapse_each(
     for group in groups {
         let state = match group_state(cli, session, group, deadline).await {
             Ok(Some(state)) => state,
-            // The group is gone from the browser — the tabs this step took out were its last.
             Ok(None) => continue,
             Err(detail) => {
                 trouble.get_or_insert(Note {
@@ -198,23 +178,19 @@ async fn collapse_each(
     (trouble, states)
 }
 
-/// Whether the group still needs the name. Only a group chrome-use minted is renamed — its
-/// project groups carry [`PROJECT_MARK`], while a group the owner made keeps its title. A title
-/// starting with the name counts as named (chrome-use may append a suffix); a group titled
-/// after its session is older chrome-use's per-session group and is left titled too.
+/// Whether the group still needs the name. Only a group chrome-use minted is renamed — its project
+/// groups carry [`PROJECT_MARK`], while the owner's keep their title; one titled after its session
+/// is older chrome-use's per-session group.
 fn nameable(state: &GroupState) -> bool {
     match state.title.as_deref() {
         Some(title) => title.starts_with(PROJECT_MARK) && !title.starts_with(AGENT_GROUP_TITLE),
-        // No title in the answer: nothing to compare, so the name is attempted — a group that
-        // already reads it is chrome-use's verdict to give.
         None => true,
     }
 }
 
-/// Name the agent's group through chrome-use's own `session name` — the only naming path,
-/// because it moves the project record the next agent tab is placed by. Its own stage budget.
-/// The call's verdict is read too: a browser side whose extension cannot retitle an open group
-/// accepts the label without renaming, which is answered as trouble.
+/// Name the agent's group through chrome-use's own `session name` — the only naming path, because
+/// it moves the project record the next agent tab is placed by. Its verdict is read too: an
+/// extension that cannot retitle an open group accepts the label without renaming.
 async fn name_group(cli: &Path, session: &str) -> Option<String> {
     match call(
         cli,
@@ -226,8 +202,6 @@ async fn name_group(cli: &Path, session: &str) -> Option<String> {
     {
         Ok(answer) => match renamed(&answer) {
             Some(true) => None,
-            // chrome-use's own verdict: an extension that cannot retitle an open group answers
-            // this, and the group still reads its project's name.
             Some(false) => Some(format!(
                 "the browser did not rename the agent group to {AGENT_GROUP_TITLE}"
             )),
@@ -243,8 +217,8 @@ async fn name_group(cli: &Path, session: &str) -> Option<String> {
     }
 }
 
-/// chrome-use's own verdict on a `session name` call, as its flat reply carries it
-/// (`{"name":…,"ok":true,"renamedExistingGroup":…}`). `None` when the answer does not say.
+/// chrome-use's own verdict on a `session name` call (`renamedExistingGroup`); `None` when the
+/// answer does not say.
 fn renamed(answer: &Value) -> Option<bool> {
     answer
         .get("renamedExistingGroup")
@@ -252,7 +226,7 @@ fn renamed(answer: &Value) -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
-/// Write `collapsed: true` on `group` and answer the first reason the write did not take. A
+/// Write `collapsed: true` on `group`, answering the first reason the write did not take; a
 /// refusal is answered, never raised.
 async fn write_collapsed(
     cli: &Path,
@@ -289,8 +263,7 @@ async fn write_collapsed(
     }
 }
 
-/// Take the tabs a step created out of their groups. Best-effort and silent: a refusal leaves
-/// the tab in its group until the session is closed.
+/// Take the tabs a step created out of their groups; best-effort, a refusal leaves them grouped.
 async fn ungroup(cli: &Path, session: &str, opened: &[OwnTab], deadline: Instant) {
     let ids: Vec<i64> = opened.iter().map(|tab| tab.tab).collect();
     let args = json!([ids]).to_string();
@@ -303,8 +276,8 @@ async fn ungroup(cli: &Path, session: &str, opened: &[OwnTab], deadline: Instant
     .await;
 }
 
-/// One `tab list --all` row this session owns: the Chrome tab id, the session's own id (`t1`),
-/// its group, and the relay's word for how the session came by it.
+/// One `tab list --all` row this session owns: the Chrome tab id, the session's own id, its group,
+/// and the relay's word for how the session came by it.
 struct OwnTab {
     tab: i64,
     session_tab: Option<String>,
@@ -312,8 +285,7 @@ struct OwnTab {
     created: Option<bool>,
 }
 
-/// The rows of an answer that belong to THIS session: the owner's tabs and other sessions' are
-/// never part of a tail's decision. An owned row the answer cannot place refuses the answer.
+/// The rows of an answer that belong to THIS session — the owner's and other sessions' never count.
 fn own_tabs(envelope: &Value) -> Result<Vec<OwnTab>, NoVerdict> {
     envelope
         .pointer("/data/browserTabs")
@@ -347,8 +319,6 @@ fn own_tab(row: &Value) -> Result<OwnTab, NoVerdict> {
     })
 }
 
-/// The tabs a row set says this session created. An adopted tab is the session's to drive but
-/// not to move, and a row that does not say refuses the whole answer.
 fn created_of(tabs: Vec<OwnTab>) -> Result<Vec<OwnTab>, NoVerdict> {
     let mut created = Vec::new();
     for tab in tabs {
@@ -361,8 +331,6 @@ fn created_of(tabs: Vec<OwnTab>) -> Result<Vec<OwnTab>, NoVerdict> {
     Ok(created)
 }
 
-/// The group chrome-use placed this session in: the one most of its created tabs sit in. A tab
-/// the owner later drags into their own group does not move that decision.
 fn placement_group(tabs: &[OwnTab]) -> Option<i64> {
     let says_created = tabs.iter().any(|tab| tab.created == Some(true));
     let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
@@ -373,8 +341,7 @@ fn placement_group(tabs: &[OwnTab]) -> Option<i64> {
             *counts.entry(group).or_default() += 1;
         }
     }
-    // The most common group; a tie goes to the lower id, which is only reachable once the owner
-    // has spread the session's tabs over groups.
+    // The most common group; a tie goes to the lower id.
     let mut best: Option<(usize, i64)> = None;
     for (group, count) in counts {
         if best.is_none_or(|(top, _)| count > top) {
@@ -392,8 +359,6 @@ fn groups_of(tabs: &[OwnTab]) -> Vec<i64> {
         .collect()
 }
 
-/// The live state a write is decided from: the title the owner reads, when the answer carries one,
-/// and whether the group is collapsed.
 struct GroupState {
     title: Option<String>,
     collapsed: bool,
@@ -415,9 +380,8 @@ fn group_state_of(envelope: &Value) -> Result<GroupState, NoVerdict> {
     })
 }
 
-/// Ask the relay what `group` is right now: `None` when the browser does not have that group any
-/// more — the one answer a tail reads as nothing to do — and `Err` for every other answer it could
-/// not read, a refusal included: only the group's absence means an absent group.
+/// Ask the relay what `group` is right now: `None` when the browser no longer has it, and `Err` for
+/// every other answer, a refusal included.
 async fn group_state(
     cli: &Path,
     session: &str,
@@ -448,8 +412,8 @@ async fn group_state(
         .map_err(|reason| unreadable(&reason))
 }
 
-/// Whether a refused `tabGroups.get` is the browser saying the group is gone. chrome-use's own
-/// wording for it, recorded live: `tabGroups.get: No group with id: <id>`.
+/// Whether a refused `tabGroups.get` is the browser saying the group is gone: `tabGroups.get: No
+/// group with id: <id>`.
 fn group_gone(reason: &NoVerdict) -> bool {
     matches!(reason, NoVerdict::Reported(msg) if msg.contains("No group with id"))
 }
@@ -483,10 +447,9 @@ mod tests {
         }
     }
 
-    /// Only THIS session's grouped tabs are read: the owner's tabs, another session's tabs and
-    /// ungrouped tabs (`groupId` absent, null or `-1`) are never part of a tail's answer, the
-    /// session's own tab id comes through with each row, and a row of ours the answer cannot place
-    /// refuses the whole answer rather than hiding a group.
+    /// Only THIS session's grouped tabs are read: the owner's, another session's and ungrouped ones
+    /// (`groupId` absent, null or `-1`) are never part of a tail's answer, and a row of ours the
+    /// answer cannot place refuses the whole answer rather than hiding a group.
     #[test]
     fn only_this_sessions_own_tabs_are_read() {
         let envelope = json!({
@@ -529,8 +492,8 @@ mod tests {
         }
     }
 
-    /// The rows a command-line tail may move are exactly the tabs THIS session created: an adopted
-    /// tab is the owner's, and a created row with no usable id refuses the answer.
+    /// The rows a command-line tail may move are exactly the tabs THIS session created; a created
+    /// row with no usable id refuses the answer.
     #[test]
     fn created_rows_are_this_sessions_own_and_nothing_else() {
         let envelope = json!({
@@ -565,8 +528,7 @@ mod tests {
         }
     }
 
-    /// A placement is where most of the session's created tabs sit: a tie goes to the lower id, and
-    /// an answer naming no created tab falls back to every tab of the session's own.
+    /// A placement is where most of the session's created tabs sit: a tie goes to the lower id.
     #[test]
     fn a_sessions_placement_is_the_group_most_created_tabs_sit_in() {
         let tabs = [

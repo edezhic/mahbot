@@ -1,13 +1,12 @@
-//! Per-endpoint data-sharing policy for the OpenRouter benchmark: does using this endpoint require
-//! a non-default setting that lets the provider share the prompts — train on them, or publish them?
+//! Per-endpoint data-sharing policy for the OpenRouter benchmark: does this endpoint require opting
+//! into letting the provider share the prompts?
 //!
 //! No documented OpenRouter resource (`/models`, `/models/{author}/{slug}/endpoints`, `/key`)
-//! carries that policy, so the source is the model page payload: the undocumented, unversioned
-//! Next.js RSC document at `https://openrouter.ai/{model}`, whose endpoint blocks carry a
-//! `data_policy` object (`training`, `trainingOpenRouter`, `canPublish`, and retention fields that
-//! are not this axis) beside the endpoint's `provider_slug` — the same slug the endpoints API
-//! reports as an endpoint `tag`. The column is neutral: it says what has to be switched on to use
-//! the endpoint at this price, never whether the endpoint is good, safe or recommended.
+//! carries it, so it is read from the model page's undocumented Next.js RSC document at
+//! `https://openrouter.ai/{model}`: each endpoint block's `data_policy` (`training`,
+//! `trainingOpenRouter`, `canPublish`) beside the `provider_slug` the endpoints API reports as a
+//! `tag`. The column is neutral: what must be switched on to use the endpoint at this price, not
+//! whether it is safe.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -18,47 +17,42 @@ use serde_json::Value;
 
 use crate::util::http::install_crypto_provider;
 
-/// The `source` value of a snapshot whose page could not be read, or that carried nothing usable.
+/// The `source` of a snapshot whose page could not be read or was unusable.
 pub(crate) const UNAVAILABLE: &str = "unavailable";
 
 const PAGE_BASE: &str = "https://openrouter.ai";
 
-/// One decoded `self.__next_f.push([1,"…"])` payload literal: a JSON string, so escaped quotes,
-/// newlines and backslashes are the only way its content can look; `\\.` swallows each escape
-/// pair so a `\"` inside the payload cannot end the literal early.
+/// One decoded `self.__next_f.push([1,"…"])` payload literal; `\\.` swallows each escape pair, so
+/// a `\"` inside the payload cannot end the literal early.
 static PAYLOAD_CHUNK: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"self\.__next_f\.push\(\[1,\s*("(?:[^"\\]|\\.)*")"#)
         .expect("the RSC payload-literal regex compiles")
 });
 
-/// Either a block's slug or the start of its policy object. One pass over the payload sees both in
-/// document order, which is what pairs a `data_policy` with the slug that precedes it.
+/// A block's slug or the start of its policy object, paired by one document-order pass.
 static PAYLOAD_MARKER: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#""provider_slug"\s*:\s*"([^"]*)"|"data_policy"\s*:\s*\{"#)
         .expect("the data-policy marker regex compiles")
 });
 
-/// One provider slug's strictest policy reading.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PolicyEntry {
-    /// The payload's `provider_slug`; a benchmark row's endpoint tag is matched against it.
+    /// The payload's `provider_slug`, matched against a row's endpoint tag.
     pub tag: String,
-    /// Any block for this slug states `training` or `trainingOpenRouter`; `None` when no block
-    /// stated either.
+    /// Any block stated `training` or `trainingOpenRouter`.
     pub trains: Option<bool>,
-    /// Any block for this slug states `canPublish`; `None` when no block stated it.
+    /// Any block stated `canPublish`.
     pub publishes: Option<bool>,
 }
 
-/// The privacy snapshot of one run.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PrivacySnapshot {
-    /// The canonical model id the page was read for; `None` when the source was unavailable.
+    /// The model id the page was read for.
     pub source: Option<String>,
     pub entries: Vec<PolicyEntry>,
 }
 
-/// Whether a benchmark row's endpoint requires opting into data sharing.
+/// Whether a row's endpoint requires opting into data sharing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OptIn {
     Yes,
@@ -86,19 +80,15 @@ impl PrivacySnapshot {
         }
     }
 
-    /// The `source` the artifacts carry: the model id, or [`UNAVAILABLE`].
+    /// The model id, or [`UNAVAILABLE`].
     #[must_use]
     pub(crate) fn source_label(&self) -> &str {
         self.source.as_deref().unwrap_or(UNAVAILABLE)
     }
 
-    /// The reading for a benchmark row's endpoint tag.
-    ///
-    /// The entry is the LONGEST one whose tag equals the row's tag or is a whole-segment prefix of
-    /// it (the row continues with `/` right after the entry tag) — never a partial-word prefix, so
-    /// `acme` does not answer for `acme-other`. A known `true` settles the row on its own, so a
-    /// block whose training flag is `true` and whose publishing flag is missing reads
-    /// [`OptIn::Yes`].
+    /// The reading for a row's endpoint tag: the LONGEST entry whose tag equals it or is a
+    /// whole-segment prefix (never `acme` for `acme-other`). A known `true` settles the row on its
+    /// own ([`OptIn::Yes`]).
     #[must_use]
     pub(crate) fn value_for(&self, tag: &str) -> OptIn {
         let Some(entry) = self.entry_for(tag) else {
@@ -111,7 +101,6 @@ impl PrivacySnapshot {
         }
     }
 
-    /// The entry [`Self::value_for`] reads, or `None` when no entry answers `tag`.
     fn entry_for(&self, tag: &str) -> Option<&PolicyEntry> {
         self.entries
             .iter()
@@ -125,8 +114,7 @@ impl PrivacySnapshot {
     }
 }
 
-/// Fetch the model page and extract its per-slug policy entries. Never fails: any failure
-/// degrades to [`PrivacySnapshot::unavailable`].
+/// Fetch the page's per-slug entries; any failure degrades to [`PrivacySnapshot::unavailable`].
 pub(crate) async fn resolve(model: &str, endpoint_tags: &[String]) -> PrivacySnapshot {
     let Some(entries) = fetch_entries(model).await else {
         return PrivacySnapshot::unavailable();
@@ -134,8 +122,7 @@ pub(crate) async fn resolve(model: &str, endpoint_tags: &[String]) -> PrivacySna
     settle(model.to_string(), entries, endpoint_tags)
 }
 
-/// The page URL for a model identifier. Segments are percent-encoded by `path_segments_mut`, the
-/// way the endpoints path does it; an id without a slash routes with an empty slug.
+/// The page URL for a model id; an id without a slash routes with an empty slug.
 #[must_use]
 fn page_url(model: &str) -> String {
     let (author, slug) = model.split_once('/').unwrap_or((model, ""));
@@ -147,11 +134,8 @@ fn page_url(model: &str) -> String {
     url.to_string()
 }
 
-/// Turn parsed entries into the run's snapshot: a source that produced no entry, or no block for
-/// any of the run's endpoint tags, is `unavailable` — a dead source must never look like a run
-/// where everything happened to be fine. A page whose blocks resolve no endpoint is the
-/// unavailable case; a page whose blocks resolve but state no training/publishing flag is not
-/// (those rows are `unknown`, which is a row's answer, not the source's).
+/// A source that produced no entry, or no block for a run endpoint tag, is `unavailable`: a dead
+/// source must never look like a run where all was fine.
 fn settle(source: String, entries: Vec<PolicyEntry>, endpoint_tags: &[String]) -> PrivacySnapshot {
     let snapshot = PrivacySnapshot {
         source: Some(source),
@@ -168,10 +152,10 @@ fn settle(source: String, entries: Vec<PolicyEntry>, endpoint_tags: &[String]) -
 }
 
 /// GET the model page and parse it. `None` carries no detail because the snapshot is the report's
-/// only channel; the reason goes to stderr, because this command runs before the log is live and a
-/// dead source otherwise shows up as a bare `unavailable`.
+/// only channel: the reason goes to stderr, before the log is live, or a dead source reads as a
+/// bare `unavailable`.
 async fn fetch_entries(model: &str) -> Option<Vec<PolicyEntry>> {
-    // reqwest 0.13 ships rustls without a default provider; the client cannot be built before it.
+    // reqwest 0.13 ships rustls without a default provider; the client needs it first.
     install_crypto_provider();
     let url = page_url(model);
     let client = match reqwest::Client::builder()
@@ -207,13 +191,12 @@ async fn fetch_entries(model: &str) -> Option<Vec<PolicyEntry>> {
     }
 }
 
-/// The run continues on an unavailable privacy source, so the reason is a warning, not an error.
+/// The run continues on an unavailable source, so this warns rather than errors.
 fn warn_unavailable(url: &str, reason: &dyn std::fmt::Display) {
     eprintln!("Warning: privacy policy source unavailable for {url}: {reason}");
 }
 
-/// Decode the RSC payload out of a model page, or hand back the document as-is when no chunk
-/// decodes (a plain page simply yields no blocks).
+/// Decode the RSC payload, or hand back the document when no chunk decodes.
 fn payload_text(text: &str) -> Cow<'_, str> {
     let mut decoded = String::new();
     let mut any = false;
@@ -233,10 +216,8 @@ fn payload_text(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Every `(slug, data_policy)` pair the payload carries, in document order. A block without a
-/// preceding slug is skipped: the flags alone name no endpoint. The object is parsed by
-/// `serde_json` itself, so a `}` inside a value cannot end it early and a payload cut off
-/// mid-object simply ends the walk.
+/// Every `(slug, data_policy)` pair in document order; a block without a preceding slug is skipped.
+/// `serde_json` ends the object, so a `}` in a value cannot end it early.
 fn policy_blocks(payload: &str) -> Vec<(String, Value)> {
     let mut blocks = Vec::new();
     let mut slug: Option<&str> = None;
@@ -259,8 +240,8 @@ fn policy_blocks(payload: &str) -> Vec<(String, Value)> {
     blocks
 }
 
-/// The first complete JSON value at the start of `text` — the same first-value `serde_json` parse
-/// as `chrome::contract::parse_first`, over a `&str` slice.
+/// The first complete JSON value at the start of `text` — the same first-value parse as
+/// `chrome::contract::parse_first`, over a `&str` slice.
 fn first_json_value(text: &str) -> Option<Value> {
     serde_json::Deserializer::from_str(text)
         .into_iter::<Value>()
@@ -268,20 +249,16 @@ fn first_json_value(text: &str) -> Option<Value> {
         .ok()
 }
 
-/// One policy flag, or `None` when the block does not state it as a boolean: a missing key, a
-/// `null` and a non-boolean value all read as "not stated", so a shape change degrades to
-/// `unknown` instead of to `false`.
+/// One policy flag, or `None` when not stated as a boolean: a shape change degrades to `unknown`.
 fn flag(policy: &Value, key: &str) -> Option<bool> {
     policy.get(key).and_then(Value::as_bool)
 }
 
-/// One axis folded across every block that carries a slug.
 #[derive(Default)]
 struct Axis {
-    /// Some block stated `true` — the strictest reading wins, whatever the other blocks say.
+    /// Some block stated `true`; the strictest reading wins.
     any_true: bool,
-    /// Some block left the flag null, missing or non-boolean. A false claim about the axis needs
-    /// every block to state `false`, so one unstated flag keeps the whole axis `None` — never `no`.
+    /// A `false` claim needs every block false, so one unstated flag keeps the axis `None`.
     any_unstated: bool,
 }
 
@@ -310,9 +287,8 @@ struct Axes {
     publishes: Axis,
 }
 
-/// Aggregate the page's policy blocks into one entry per provider slug, sorted by tag so the
-/// snapshot and the tests are deterministic. Retention fields are not an axis: blocks that differ
-/// only in `retainsPrompts`/`retentionDays` are the same reading, so they must not produce `None`.
+/// One entry per slug, sorted by tag so the snapshot and the tests are deterministic; retention
+/// fields are not an axis.
 fn parse_entries(text: &str) -> Vec<PolicyEntry> {
     let payload = payload_text(text);
     let mut by_slug: BTreeMap<String, Axes> = BTreeMap::new();
@@ -336,8 +312,7 @@ fn parse_entries(text: &str) -> Vec<PolicyEntry> {
 mod tests {
     use super::*;
 
-    /// The committed capture of `deepseek/deepseek-v4.1-flash-1017`: 101 policy blocks over 49
-    /// provider slugs, plus the provider-level copies that must not be read.
+    /// The committed capture of `deepseek/deepseek-v4.1-flash-1017`: 101 blocks over 49 slugs.
     const FIXTURE: &str = include_str!("fixtures/model_page.html");
 
     const FIXTURE_TAGS: [&str; 49] = [
@@ -417,7 +392,6 @@ mod tests {
         assert_eq!(deepseek.trains, Some(true));
         assert_eq!(deepseek.publishes, Some(false));
         assert_eq!(snapshot.value_for("deepseek/fp8"), OptIn::Yes);
-        // A row the page never mentioned is unknown, never "no".
         assert_eq!(snapshot.value_for("not-a-provider"), OptIn::Unknown);
     }
 
@@ -432,7 +406,6 @@ mod tests {
         assert_eq!(snapshot.value_for("acme/fp8/priority"), OptIn::Yes);
         assert_eq!(snapshot.value_for("acme/fp8"), OptIn::Yes);
         assert_eq!(snapshot.value_for("acme"), OptIn::No);
-        // No partial-word prefix: `acme` does not answer for `acme-other` or `acmefp8`.
         assert_eq!(snapshot.value_for("acme-other"), OptIn::Unknown);
         assert_eq!(snapshot.value_for("acmefp8"), OptIn::Unknown);
     }
@@ -449,8 +422,7 @@ mod tests {
         assert_eq!(entries[0].publishes, Some(false));
     }
 
-    /// `no` needs every flag of the axis stated false: a null or absent one keeps the axis
-    /// unknown, because that is the flag that might allow training.
+    /// `no` needs every flag stated false; one null or absent keeps the axis unknown.
     #[test]
     fn an_unsettled_training_flag_keeps_the_axis_unknown() {
         for payload in [
@@ -481,9 +453,7 @@ mod tests {
         assert_eq!(entries[0].publishes, Some(false));
     }
 
-    /// A page whose blocks DO resolve the endpoints, but state no training/publishing flag, is a
-    /// live source with `unknown` rows — never an unavailable source, which would drop the
-    /// entries and claim the fetch failed.
+    /// Blocks that resolve but state no flag are `unknown`, not an unavailable source.
     #[test]
     fn a_resolved_block_without_flags_is_unknown_not_unavailable() {
         let payload = r#"{"provider_slug":"acme","data_policy":{"retainsPrompts":true}}"#;

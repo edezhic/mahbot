@@ -1,26 +1,16 @@
-//! Per-account identity, workspace preference, and channel bindings, in two tables of the
-//! consolidated domain database (`core.db`): `users` (canonical identity — `name`,
-//! `selected_workspace`, `granted_tools`) and `user_channels` (bindings mapping a
-//! channel+identifier to an account, with that channel's `reply_target` routing address).
-//! What an identifier may be is the product's policy, kept beside the account store — Telegram's
-//! is [`telegram`].
+//! Per-account identity, workspace preference and channel bindings, in two tables of the
+//! consolidated database (`core.db`): `users` (`name`, `selected_workspace`, `granted_tools`) and
+//! `user_channels` (a channel+identifier bound to an account, with its `reply_target`).
 //!
-//! Account identity is independent of any external channel: changing a Telegram
-//! `@username` changes nothing. Accounts come from Settings → Users or the assistant's
-//! `mahbot_config` tool, and channels are bound explicitly.
+//! Identity is independent of any channel: changing a Telegram `@username` changes nothing.
 //!
-//! The admin is the one account named [`ADMIN_USER_NAME`] ([`is_admin_name`]); every other
-//! account is a guest. Every account routes to the single Assistant, so no account stores
-//! a role selection.
+//! The admin is the one account named [`ADMIN_USER_NAME`] ([`is_admin_name`]); every other is a
+//! guest, and all route to the single Assistant, so none stores a role.
 //!
-//! A name is the account's identity AND its personal-workspace folder, so a name about to
-//! become a new account is refused when an existing account's or the admin's name is the
-//! same once case and Unicode composition are ignored ([`name_taken_message`]). Only a
-//! genuinely new name is judged; a stored account keeps its name.
-//!
-//! A NULL `selected_workspace` means a personal workspace at `~/.mahbot/userspaces/<name>/`
-//! — computed on the fly, no `workspaces` row, no board pipeline, maintainer or
-//! diagnostics discovery.
+//! A name is the identity AND the personal-workspace folder, so a new name is refused when it
+//! collides with an existing one once case and Unicode composition are ignored. A NULL
+//! `selected_workspace` means `~/.mahbot/userspaces/<name>/`, computed on the fly — no
+//! `workspaces` row, no board pipeline, maintainer or diagnostics discovery.
 
 use crate::Role;
 use crate::Workspace;
@@ -33,16 +23,12 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use tracing::{error, warn};
 
-/// The product's Telegram account-binding policy.
 pub(crate) mod telegram;
 
-/// Who a sender is, on the channel the message arrived on: each channel's binding policy decides,
-/// and the product keeps one — Telegram's is [`telegram`]. A channel it keeps no policy for
-/// resolves nobody, so its messages carry no account.
 pub(crate) use telegram::resolve_sender;
 
-/// The app's own admin account — the single owner identity the desktop GUI always acts as. Seeded
-/// idempotently by [`UserStore::ensure_admin_user`].
+/// The app's own admin account, the single owner identity the GUI acts as; seeded by
+/// [`UserStore::ensure_admin_user`].
 pub(crate) const ADMIN_USER_NAME: &str = "admin";
 
 crate::define_store! {
@@ -51,17 +37,13 @@ crate::define_store! {
     expect = "USER_STORE not initialized — call init_all_stores() first",
 }
 
-/// The global store, or `None` while boot has not brought it up.
-///
-/// The failure reports run inside the bring-up itself — [`UserStore::ensure_admin_user`] creates
-/// the admin's personal workspace before [`USER_STORE`] is set — so they must ask rather than
-/// [`store`], which panics.
+/// The global store, or `None` while boot has not brought it up: the bring-up's own failure reports
+/// need it before [`USER_STORE`] is set, and [`store`] panics.
 #[must_use]
 pub(crate) fn store_if_ready() -> Option<&'static UserStore> {
     USER_STORE.get()
 }
 
-// users table (3-column SELECT: name, selected_workspace, granted_tools)
 crate::columns! {
     USERS_COLUMNS [USERS] {
         NAME                => "name",
@@ -70,7 +52,6 @@ crate::columns! {
     }
 }
 
-// user_channels table (3-column SELECT: channel, identifier, reply_target)
 crate::columns! {
     USER_CHANNEL_COLUMNS [UC] {
         CHANNEL      => "channel",
@@ -79,23 +60,17 @@ crate::columns! {
     }
 }
 
-/// The row is in place when [`UserStore::add_user`] returns `Ok`; its personal workspace folder is
-/// a second thing that call tries to create, and the name rule or the platform can refuse it.
-/// Callers report both halves, so a partial creation is never answered as a whole success.
+/// The row is in place when [`UserStore::add_user`] returns `Ok`; the personal folder is a second
+/// thing that call tries, which the name rule or the platform can refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddUserOutcome {
-    /// The account and its personal workspace folder are both in place.
     Complete,
-    /// In place, but its folder could not be created — also reported out of band.
     WithoutPersonalWorkspace,
 }
 
 impl UserStore {
-    /// Auto-create the admin account if this is a fresh database.
-    ///
-    /// Runs idempotently from [`crate::db::init_all_stores`] and each isolated user store
-    /// open, and is the ONLY path that may create the reserved admin name; every user-facing
-    /// path refuses it ([`refuse_admin_name`]).
+    /// Auto-create the admin account on a fresh database: idempotent, and the ONLY path that may
+    /// create the reserved name ([`refuse_admin_name`]).
     pub(crate) async fn ensure_admin_user(&self) -> Result<()> {
         if !self.user_exists(ADMIN_USER_NAME).await? {
             self.add_user(ADMIN_USER_NAME).await?;
@@ -103,20 +78,16 @@ impl UserStore {
         Ok(())
     }
 
-    /// The seeding path for the admin and for guest callers, who must refuse the reserved
-    /// admin name first ([`refuse_admin_name`]) and pass the collision rule
-    /// ([`UserStore::refuse_colliding_name`]). Also creates the personal workspace directory
-    /// under `~/.mahbot/userspaces/<name>/` with `git init`; a failure there is reported out
-    /// of band and named by the returned [`AddUserOutcome`], never by an `Err` — the account
+    /// The seeding path for the admin and for guest callers, who must refuse the reserved name
+    /// first and pass the collision rule. Also creates the personal folder with `git init`; a
+    /// failure there is reported out of band by [`AddUserOutcome`], never as an `Err` — the account
     /// exists whatever happened. Idempotent: re-adding preserves stored preferences.
     pub async fn add_user(&self, name: &str) -> Result<AddUserOutcome> {
-        // Only a name that becomes a new account's folder must satisfy the folder rule: a
-        // stored account is never re-judged, and its missing folder is created by
-        // [`ensure_personal_workspace`], which applies the rule when it does.
+        // Only a name that becomes a new account's folder satisfies the folder rule: a stored
+        // account is never re-judged.
         if !self.user_exists(name).await? {
             validate_folder_name(name)?;
-            // The admin's own name is exempt: bootstrapping the owner account must never
-            // fail, and every user-facing path refuses that name first.
+            // The admin's own name is exempt: bootstrapping the owner must never fail.
             if !is_admin_name(name) {
                 self.refuse_colliding_name(name).await?;
             }
@@ -127,9 +98,8 @@ impl UserStore {
                 db::params![name],
             )
             .await?;
-        // A failed folder creation (the rule refusing the name, or the platform the
-        // directory) is reported out of band, never silently skipped — the account exists
-        // either way, and the caller is told which half it got.
+        // A failed folder creation is reported out of band, never silently skipped — the caller is
+        // told which half it got.
         if let Err(e) = ensure_personal_workspace(name).await {
             self.report_personal_workspace_failure(name, &e).await;
             return Ok(AddUserOutcome::WithoutPersonalWorkspace);
@@ -137,19 +107,13 @@ impl UserStore {
         Ok(AddUserOutcome::Complete)
     }
 
-    /// Refuse a name about to become a NEW account when, with case and Unicode composition
-    /// ignored ([`collides_with_existing`]), it is an existing account's or the admin's name:
-    /// macOS resolves such spellings to one folder, and Windows (case-insensitive by default)
-    /// the case difference alone, so the new account would read and write the other's files.
-    ///
-    /// The comparison covers every stored name plus the reserved admin name, whose row
-    /// [`UserStore::ensure_admin_user`] may not have seeded yet. The rule is the same on
-    /// every platform — it is about which account is meant, not the volume this process runs on.
+    /// Refuse a name about to become a NEW account when, with case and Unicode composition ignored
+    /// ([`collides_with_existing`]), it is an existing account's or the admin's name: macOS
+    /// resolves such spellings to one folder and Windows the case alone.
     async fn refuse_colliding_name(&self, name: &str) -> Result<()> {
         let names = self.user_names().await?;
-        // A stored name byte-identical to this one is the idempotent re-add of
-        // an account that already exists — the one thing this rule never judges
-        // — so it is no collision however the two reads interleave.
+        // A byte-identical stored name is the idempotent re-add — the one thing this rule never
+        // judges — so it is no collision however the reads interleave.
         let judged = names
             .iter()
             .map(String::as_str)
@@ -160,16 +124,10 @@ impl UserStore {
         Ok(())
     }
 
-    /// Report a personal workspace whose folder could not be created: a
-    /// failure-level record, plus a message on the channels the account is bound to
-    /// (or, when the account has none, the admin's), so the owner is told
-    /// rather than left with a workspace that silently never exists. The
-    /// account itself survives — this is a complaint, not a refusal to serve.
-    ///
-    /// The search tool retries its account's folder on every call, so each of
-    /// the two reports is claimed once per process; the owner's message is
-    /// claimed only where a send is actually attempted, so a failure with nowhere to go still
-    /// reaches the owner once a channel is up.
+    /// Report a personal workspace whose folder could not be created: a failure-level record plus a
+    /// message on the account's channels (or the admin's), so the owner is told rather than left
+    /// with a workspace that never exists. The account survives — a complaint, not a refusal. Each
+    /// report is claimed once per process.
     pub(crate) async fn report_personal_workspace_failure(
         &self,
         name: &str,
@@ -183,9 +141,8 @@ impl UserStore {
                 "Personal workspace folder could not be created"
             );
         }
-        // Read the bindings through `self`, never the global store: this can run inside
-        // USER_STORE's own bring-up, where `store()` would panic. A report with nowhere to go
-        // must not spend the owner's one message, so reachability is settled first.
+        // Read bindings through `self`, never the global store: this can run inside USER_STORE's
+        // bring-up, where `store()` panics.
         let Some((owner, bindings)) = self.owner_report_recipient(name).await else {
             return;
         };
@@ -203,25 +160,21 @@ impl UserStore {
         }
     }
 
-    /// Where `name`'s workspace failure is reported: the account's own bindings when one of them
-    /// can take a message now, else the admin's. `None` when neither can — the channel registry is
-    /// not up, no binding has an address, or the store read failed — so the claim is not spent and
-    /// a later attempt still reaches the owner.
+    /// Where `name`'s workspace failure is reported: its own bindings when one can take a message
+    /// now, else the admin's; `None` when neither can.
     async fn owner_report_recipient<'a>(
         &self,
         name: &'a str,
     ) -> Option<(&'a str, Vec<ChannelBinding>)> {
         crate::channels::CHANNEL_REGISTRY.get()?;
-        // The account's own channels first, then the admin's — a guest whose account cannot be
-        // reached is reported to whoever runs the machine.
+        // The account's own channels first, then the admin's.
         let candidates: &[&str] = if name == ADMIN_USER_NAME {
             &[name]
         } else {
             &[name, ADMIN_USER_NAME]
         };
         for candidate in candidates {
-            // A read that failed falls through rather than ending the search: the other candidate
-            // may still be reachable, and the failure is already logged.
+            // A failed read falls through: the other candidate may still be reachable.
             let Some(bindings) = self.report_bindings(candidate).await else {
                 continue;
             };
@@ -232,10 +185,8 @@ impl UserStore {
         None
     }
 
-    /// The channels a workspace-failure report can be addressed to, `None` when the read failed.
-    ///
-    /// A failed read is logged rather than answered as "no bindings": the owner is owed the
-    /// difference between an account with nowhere to write and a store that could not be asked.
+    /// The channels a workspace-failure report can be addressed to, `None` when the read failed: a
+    /// failed read is not "no bindings".
     async fn report_bindings(&self, name: &str) -> Option<Vec<ChannelBinding>> {
         match self.get_user_channels(name).await {
             Ok(bindings) => Some(bindings),
@@ -250,8 +201,7 @@ impl UserStore {
         }
     }
 
-    /// Delete an account and all their child rows (channel bindings). Channel bindings are an
-    /// account's only child rows, so nothing else needs a cascade.
+    /// Delete an account and its channel bindings — its only child rows.
     pub async fn delete_user(&self, name: &str) -> Result<()> {
         let tx = self.conn.begin_tx().await?;
         tx.execute(
@@ -265,9 +215,6 @@ impl UserStore {
         Ok(())
     }
 
-    /// Fetch a single nullable column from the account's row, if it exists.
-    ///
-    /// A NULL column and a missing row both yield `None`.
     async fn user_column(&self, column: &str, user_name: &str) -> Result<Option<String>> {
         self.conn
             .query_optional(
@@ -290,8 +237,6 @@ impl UserStore {
         Ok(!rows.is_empty())
     }
 
-    /// Every stored account name, byte-exact as stored — what a name about to
-    /// become a new account is compared against.
     async fn user_names(&self) -> Result<Vec<String>> {
         let rows = self
             .conn
@@ -304,10 +249,8 @@ impl UserStore {
         Ok(names)
     }
 
-    /// `(channel, identifier)` with that channel's own spelling of the identifier. INSERT OR
-    /// REPLACE, so a pair already bound to another user is silently reassigned; a channel whose
-    /// values carry a policy of their own validates first and then reaches this (Telegram's is
-    /// [`crate::users::telegram`]).
+    /// `(channel, identifier)` in that channel's own spelling. INSERT OR REPLACE, so a pair bound
+    /// elsewhere is reassigned.
     pub async fn bind_channel(
         &self,
         user_name: &str,
@@ -373,8 +316,7 @@ impl UserStore {
 
     async fn user_entry_from_row(&self, row: &db::Row) -> Result<UserRecordEntry> {
         let name: String = row.get(COL_USERS_NAME)?;
-        // A failed channel read must not render as "no binding": carry the failure beside the
-        // record so the GUI can surface it instead of offering to bind.
+        // A failed channel read must not render as "no binding": carry it beside the record.
         let (channels, channels_error) = match self.get_user_channels(&name).await {
             Ok(channels) => (channels, None),
             Err(e) => (Vec::new(), Some(e.to_string())),
@@ -391,7 +333,7 @@ impl UserStore {
     }
 
     /// Shared listing body: run `suffix` (everything after `FROM users`) and collect one
-    /// [`UserRecordEntry`] per row with channel bindings.
+    /// [`UserRecordEntry`] per row with its channel bindings.
     async fn list_users_where(
         &self,
         suffix: &str,
@@ -406,8 +348,6 @@ impl UserStore {
         Ok(users)
     }
 
-    /// Find a single account by exact name, returning their full record with channel bindings.
-    /// Returns `None` if no such account exists.
     pub async fn find_by_name(&self, user_name: &str) -> Result<Option<UserRecord>> {
         self.list_users_where("WHERE name = ?1", db::params![user_name])
             .await
@@ -418,9 +358,8 @@ impl UserStore {
         self.list_users_where("", db::params![]).await
     }
 
-    /// Set the account's selected managed workspace, beside [`Self::set_image_gen_model`] /
-    /// [`Self::set_video_model`]. `None` clears the column — the account's personal workspace
-    /// (computed on the fly); `Some(name)` selects that managed workspace.
+    /// Set the account's selected managed workspace. `None` clears the column — the account's
+    /// personal workspace (computed on the fly); `Some(name)` selects that managed workspace.
     pub(crate) async fn set_selected_workspace(
         &self,
         name: &str,
@@ -432,8 +371,6 @@ impl UserStore {
         Ok(())
     }
 
-    /// Set the user's active image-generation model (their picker choice in a chat). An
-    /// empty/whitespace value resolves to the default at read time.
     pub async fn set_image_gen_model(&self, name: &str, model: &str) -> Result<()> {
         let tx = self.conn.begin_tx().await?;
         upsert_user_column(&tx, name, "image_gen_model", Some(model)).await?;
@@ -441,8 +378,6 @@ impl UserStore {
         Ok(())
     }
 
-    /// Set the user's active video model (their picker choice in a chat). An empty/whitespace
-    /// value resolves to the default at read time.
     pub async fn set_video_model(&self, name: &str, model: &str) -> Result<()> {
         let tx = self.conn.begin_tx().await?;
         upsert_user_column(&tx, name, "video_model", Some(model)).await?;
@@ -455,8 +390,8 @@ impl UserStore {
         self.user_column("memory_inventory_day", name).await
     }
 
-    /// Record the day the memory inventory asked this account. Written before
-    /// the message is handed over, so a restart cannot ask twice that day.
+    /// Record the day the memory inventory asked; written before the message goes out, so a restart
+    /// cannot ask twice.
     pub(crate) async fn set_memory_inventory_day(&self, name: &str, day: &str) -> Result<()> {
         let tx = self.conn.begin_tx().await?;
         upsert_user_column(&tx, name, "memory_inventory_day", Some(day)).await?;
@@ -464,17 +399,14 @@ impl UserStore {
         Ok(())
     }
 
-    /// The tools granted to `user_name`, byte-sorted; empty when the user has no grants or
-    /// no row.
     pub(crate) async fn get_grants(&self, user_name: &str) -> Result<Vec<String>> {
         Ok(parse_grants(
             self.user_column("granted_tools", user_name).await?,
         ))
     }
 
-    /// Grant the tool `tool` to `user_name`. Granting is idempotent, and a grant never
-    /// inserts a users row (a ghost user would appear in the GUI), so the caller reports the
-    /// missing user itself.
+    /// Grant `tool` to `user_name`: idempotent, and never inserts a users row (a ghost user would
+    /// show in the GUI).
     pub(crate) async fn add_grant(&self, user_name: &str, tool: &str) -> Result<GrantChange> {
         self.update_grants(user_name, |grants| {
             if grants.iter().any(|g| g == tool) {
@@ -486,9 +418,9 @@ impl UserStore {
         .await
     }
 
-    /// Revoke the tool `tool` from `user_name`. Idempotent: an absent grant is a silent
-    /// no-op. The result tells the caller which of the three cases it hit, so it can report a
-    /// missing user instead of a false confirmation — a revoke never inserts a row either.
+    /// Revoke `tool` from `user_name`: idempotent, and the result tells the caller which of the
+    /// three cases it hit, so a missing user is reported instead of a false confirmation — a revoke
+    /// never inserts a row either.
     pub(crate) async fn remove_grant(&self, user_name: &str, tool: &str) -> Result<GrantChange> {
         self.update_grants(user_name, |grants| {
             let before = grants.len();
@@ -498,9 +430,8 @@ impl UserStore {
         .await
     }
 
-    /// Every user with at least one granted tool, ordered by user name. The empty-list
-    /// filter runs in Rust rather than SQL: `[]` and an unparseable value are both empty sets, and
-    /// the users table is tiny.
+    /// Every user with at least one granted tool, by name. The empty-list filter runs in Rust: the
+    /// table is tiny.
     pub(crate) async fn list_grants(&self) -> Result<Vec<(String, Vec<String>)>> {
         let rows = self
             .conn
@@ -521,10 +452,8 @@ impl UserStore {
             .collect())
     }
 
-    /// Read-modify-write the `users.granted_tools` set for `user_name` in one transaction. `mutate`
-    /// edits the parsed, sorted set; returning `false` skips the write (the caller's idempotent
-    /// no-op). A missing row is left untouched, never inserted — the caller reports that from the
-    /// returned [`GrantChange`] instead.
+    /// Read-modify-write the `users.granted_tools` set in one transaction; `false` skips the write.
+    /// A missing row is left untouched, reported from the returned [`GrantChange`].
     async fn update_grants(
         &self,
         user_name: &str,
@@ -546,8 +475,7 @@ impl UserStore {
             tx.rollback().await?;
             return Ok(GrantChange::Unchanged);
         }
-        // The closures only add or remove one name, so a push is the one thing that can break
-        // the parsed set's sorted order.
+        // A push is the one thing that can break the parsed set's sorted order.
         grants.sort();
         tx.execute(
             "UPDATE users SET granted_tools = ?1 WHERE name = ?2",
@@ -559,8 +487,8 @@ impl UserStore {
     }
 }
 
-/// The cause, and the single remedy: an account whose name the rule refuses keeps its name —
-/// there is no rename — so it has to be removed and added again.
+/// The cause, and the single remedy: the name cannot be renamed, so the account has to be removed
+/// and added again.
 fn owner_message(name: &str, error: &anyhow::Error) -> String {
     let cause = if let Some(problem) = crate::util::folder_name::folder_name_problem(name) {
         format!(
@@ -581,9 +509,8 @@ fn owner_message(name: &str, error: &anyhow::Error) -> String {
     )
 }
 
-/// What a caller's answer says about an account whose personal workspace folder could not be
-/// created: the part that did not happen, and nothing more — no cause and no remedy, because
-/// another writer can create the folder later.
+/// What the caller's answer says about a folder that could not be created: the part that did not
+/// happen, no cause and no remedy — another writer can create it later.
 #[must_use]
 pub(crate) fn missing_personal_workspace_note(name: &str) -> String {
     format!(
@@ -592,14 +519,13 @@ pub(crate) fn missing_personal_workspace_note(name: &str) -> String {
     )
 }
 
-/// Claimed once per process and separately per medium, so a report with no way to go out does
-/// not spend the other's; the key is per medium, account and cause. `"log"` and `"owner"` are
-/// the two media.
+/// Claimed once per process and per medium, so a report with no way out does not spend the other's;
+/// keyed per medium, account and cause.
 static REPORTED_WORKSPACE_FAILURES: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// Whether this report has not gone out yet, claiming it for `medium` if so. Called only where
-/// the report is actually made, so a claim is never spent on an attempt with nowhere to go.
+/// Whether the report has not gone out yet, claiming it for `medium` if so; called only where the
+/// report is actually made.
 fn claim_report(name: &str, error: &anyhow::Error, medium: &str) -> bool {
     REPORTED_WORKSPACE_FAILURES
         .lock()
@@ -611,14 +537,12 @@ fn claim_report(name: &str, error: &anyhow::Error, medium: &str) -> bool {
 pub(crate) enum GrantChange {
     /// No such `users` row — nothing was written, and none is inserted.
     NoUser,
-    /// The row exists and already held the requested state — nothing written.
     Unchanged,
-    /// The row exists and its grant set changed.
     Changed,
 }
 
-/// Parse the `users.granted_tools` JSON array column. A NULL, empty or unparseable value yields an
-/// empty list (fail-closed: unknown grants are no grants).
+/// Parse the `users.granted_tools` JSON array; NULL, empty or unparseable yields an empty list
+/// (unknown grants are no grants).
 fn parse_grants(raw: Option<String>) -> Vec<String> {
     let mut grants = raw
         .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
@@ -650,21 +574,16 @@ async fn upsert_user_column(
 
 #[derive(Debug, Clone)]
 pub struct UserRecord {
-    /// The canonical account name. When it is [`ADMIN_USER_NAME`], this is the admin account.
     pub name: String,
-    /// Selected managed workspace name, NULL = personal workspace.
     pub selected_workspace: Option<String>,
-    /// The `users.granted_tools` JSON array, byte-sorted; empty when none. A grant recorded for
-    /// the admin is carried and listed like any other; only the account-management card omits it,
-    /// the whole catalogue being implicitly available to the admin.
+    /// The `users.granted_tools` JSON array, byte-sorted; a grant recorded for the admin is listed
+    /// like any other.
     pub granted_tools: Vec<String>,
     pub channels: Vec<ChannelBinding>,
 }
 
-/// One `users` row together with the outcome of its channel-binding read. The domain [`UserRecord`]
-/// is channel-empty both when the account has no bindings and when the read failed, so a surface
-/// that renders bindings needs the outcome to tell the two apart; it travels beside the record, not
-/// inside it.
+/// One `users` row plus the outcome of its channel read: the domain record is channel-empty both
+/// for no bindings and for a failed read.
 #[derive(Debug, Clone)]
 pub struct UserRecordEntry {
     pub record: UserRecord,
@@ -672,18 +591,15 @@ pub struct UserRecordEntry {
     pub channels_error: Option<String>,
 }
 
-/// An account is the admin exactly when its name is [`ADMIN_USER_NAME`] — no stored token, flag
-/// or kind ever marks one. Sync callers (GUI state) apply it to a name they hold; a bare,
-/// untrusted name goes through [`is_admin`], which backs the same test with the row.
+/// An account is the admin exactly when its name is [`ADMIN_USER_NAME`] — no stored flag marks one;
+/// a bare untrusted name goes through [`is_admin`].
 #[must_use]
 pub(crate) fn is_admin_name(name: &str) -> bool {
     name == ADMIN_USER_NAME
 }
 
-/// Refuse the reserved admin name on a user-facing account path: only
-/// [`UserStore::ensure_admin_user`] may create the admin account, and the name IS the admin marker,
-/// so binding a channel to it would address the admin. [`UserStore::add_user`] exempts the same
-/// name from the collision rule, for that one seeding path.
+/// Refuse the reserved admin name on a user-facing path: only [`UserStore::ensure_admin_user`] may
+/// create it, and the name IS the admin marker.
 pub(crate) fn refuse_admin_name(name: &str) -> Result<()> {
     if is_admin_name(name) {
         anyhow::bail!(
@@ -693,16 +609,14 @@ pub(crate) fn refuse_admin_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The message every taken-name refusal carries — the exact duplicate and the case/composition
-/// collision alike, so a surface reports both the same way.
+/// The message every taken-name refusal carries, so a surface reports both cases the same way.
 pub(crate) fn name_taken_message(name: &str) -> String {
     format!("A user named '{name}' already exists")
 }
 
-/// The one place the collision rule lives, judged by [`UserStore::add_user`] and the desktop's
-/// add-user dialog. `existing` is the caller's reading of the stored names; the reserved admin name
-/// counts whether or not its row is in that reading. A byte-identical name collides here too — the
-/// store's exemption of the idempotent re-add is its own policy, applied at its call site.
+/// The one place the collision rule lives, judged by [`UserStore::add_user`] and the add-user
+/// dialog. The reserved admin name counts whether or not its row is in `existing`, and a
+/// byte-identical name collides too — the store's re-add exemption is its own call-site policy.
 pub(crate) fn collides_with_existing<'a>(
     name: &str,
     existing: impl IntoIterator<Item = &'a str>,
@@ -716,8 +630,8 @@ pub(crate) fn collides_with_existing<'a>(
 /// The name is the only unbounded part of the taken-name line, so this keeps it one line.
 const MAX_NAME_IN_REFUSAL_CHARS: usize = 24;
 
-/// `name` as the taken-name line may spell it: its first [`MAX_NAME_IN_REFUSAL_CHARS`] characters,
-/// then an ellipsis if there were more.
+/// `name` as the taken-name line may spell it: the first [`MAX_NAME_IN_REFUSAL_CHARS`], then an
+/// ellipsis.
 fn one_line_name(name: &str) -> String {
     match name.char_indices().nth(MAX_NAME_IN_REFUSAL_CHARS) {
         Some((end, _)) => format!("{}…", &name[..end]),
@@ -725,10 +639,8 @@ fn one_line_name(name: &str) -> String {
     }
 }
 
-/// The refusals the creation path applies, in order — the reserved admin name and the folder
-/// rule ([`validate_new_user_name`]), then the collision ([`collides_with_existing`]) — so a
-/// name the dialog judges unusable never reaches the store. `None` exactly when the name is one
-/// to create a new account with.
+/// The refusals the creation path applies, in order: the reserved admin name and the folder rule,
+/// then the collision. `None` when the name may create an account.
 pub(crate) fn new_account_name_problem<'a>(
     name: &str,
     existing: impl IntoIterator<Item = &'a str>,
@@ -747,8 +659,8 @@ pub(crate) fn new_account_name_problem<'a>(
     None
 }
 
-/// The name is the folder's name verbatim, so it must be creatable on every platform the
-/// product runs on (see [`crate::util::folder_name`]).
+/// The name is the folder's name verbatim, so it must be creatable on every platform
+/// ([`crate::util::folder_name`]).
 fn validate_folder_name(name: &str) -> Result<()> {
     let Some(problem) = crate::util::folder_name::folder_name_problem(name) else {
         return Ok(());
@@ -760,9 +672,8 @@ fn validate_folder_name(name: &str) -> Result<()> {
     );
 }
 
-/// The reserved admin name ([`refuse_admin_name`]) and the folder rule
-/// ([`validate_folder_name`]). The third — collision with an existing name — needs the store
-/// and lives in [`UserStore::add_user`], the funnel every creation path goes through.
+/// The reserved admin name and the folder rule; the collision needs the store and lives in
+/// [`UserStore::add_user`].
 pub(crate) fn validate_new_user_name(name: &str) -> Result<()> {
     refuse_admin_name(name)?;
     validate_folder_name(name)
@@ -770,20 +681,14 @@ pub(crate) fn validate_new_user_name(name: &str) -> Result<()> {
 
 #[derive(Debug, Clone)]
 pub struct ChannelBinding {
-    /// The channel type (the name its transport registers under).
     pub channel: String,
-    /// The channel-specific identifier (e.g. a chat nickname, or a numeric id).
     pub identifier: String,
-    /// Routing address for replies on this channel (e.g. a chat id and thread).
     pub reply_target: Option<String>,
 }
 
-/// The userspaces root, `<storage_root>/userspaces`: the single resolution point, shared by
-/// [`personal_workspace_path`] and `research_cleanup::sweep_media` so both always agree.
-///
-/// Always a path, because a workspace path cannot represent "no root": it is
-/// [`crate::config::storage_root`] when that resolves, else [`fallback_storage_root`] — which is
-/// why this wrapper, and not the general statement, carries the last resort.
+/// The userspaces root, `<storage_root>/userspaces`: one resolution point, shared by
+/// [`personal_workspace_path`] and the media sweep. Always a path, because a workspace path cannot
+/// say "no root": the storage root when it resolves, else [`fallback_storage_root`].
 #[must_use]
 pub(crate) fn userspaces_root() -> PathBuf {
     crate::config::storage_root()
@@ -791,19 +696,16 @@ pub(crate) fn userspaces_root() -> PathBuf {
         .join("userspaces")
 }
 
-/// The last resort for a caller that must have a path: the OS temporary directory, under the
-/// product's own leaf. The leaf stays `mahbot_userspaces` rather than a bare `userspaces` because
-/// the temporary directory is shared with every other program, and a generic name there is one
-/// another program may already own.
+/// The last resort: the OS temp directory under the leaf `mahbot_userspaces` — a generic name in a
+/// shared directory may belong to another program.
 fn fallback_storage_root() -> PathBuf {
     std::env::temp_dir().join("mahbot_userspaces")
 }
 
-/// Non-empty, no path separators, not a dot entry. Applied on both sides: the read-side callers
-/// (the `<workspace-structure>` picture, the compaction dump, the change report) before touching
-/// an existing folder, and [`ensure_personal_workspace`] before creating one, so a stored name
-/// can never address the userspaces root or another account's directory. A new account's name is
-/// refused outright by [`validate_folder_name`], the stricter cross-platform rule.
+/// Non-empty, no separators, not a dot entry. Applied on the read side and before creating a
+/// folder, so a stored name can never address the userspaces root or another account's directory.
+/// A new account's name is refused outright by [`validate_folder_name`], the stricter
+/// cross-platform rule.
 #[must_use]
 pub(crate) fn is_valid_personal_user_name(user_name: &str) -> bool {
     !user_name.trim().is_empty()
@@ -811,30 +713,21 @@ pub(crate) fn is_valid_personal_user_name(user_name: &str) -> bool {
         && !matches!(user_name, "." | "..")
 }
 
-/// `<storage_root>/userspaces/<name>/`, computed on the fly — personal workspaces have no
-/// `workspaces` row.
 #[must_use]
 pub fn personal_workspace_path(user_name: &str) -> PathBuf {
     userspaces_root().join(user_name)
 }
 
-/// The prefix of a personal workspace's synthetic name (`personal:{user}`). Personal workspaces are
-/// not `workspaces` rows, so a row carrying this prefix is a legacy leftover rather than a managed
-/// workspace.
 const PERSONAL_WORKSPACE_PREFIX: &str = "personal:";
 
-/// `personal:{user_name}`: the single search-engine key shared by agent side and dashboard.
 #[must_use]
 pub fn personal_workspace_name(user_name: &str) -> String {
     format!("{PERSONAL_WORKSPACE_PREFIX}{user_name}")
 }
 
-/// Creates the directory if missing and runs `git init` only when no repo is present yet
-/// (idempotent otherwise).
-///
-/// `Err` when the name cannot be a folder name on every platform, or the platform refuses to
-/// create the directory. Nothing is ever created outside `userspaces/`; the caller reports the
-/// failure. A `git init` failure stays a warning — it leaves a usable directory behind.
+/// Creates the directory if missing and runs `git init` only when no repo is present. `Err` when
+/// the name cannot be a folder name everywhere or the platform refuses; a `git init` failure only
+/// warns.
 pub(crate) async fn ensure_personal_workspace(name: &str) -> Result<()> {
     // Containment: a name resolving outside its own folder never reaches the filesystem.
     if !is_valid_personal_user_name(name) {
@@ -842,9 +735,8 @@ pub(crate) async fn ensure_personal_workspace(name: &str) -> Result<()> {
     }
     let path = personal_workspace_path(name);
     if !path.is_dir() {
-        // The cross-platform rule, applied where a folder is about to be created: a stored name
-        // only THIS platform would accept keeps the folder it already has. Writers inside an
-        // account's folder bring it into being with their own `create_dir_all`.
+        // The cross-platform rule where a folder is about to be created: a stored name only THIS
+        // platform accepts keeps its folder.
         validate_folder_name(name)?;
         tokio::fs::create_dir_all(&path)
             .await
@@ -855,24 +747,20 @@ pub(crate) async fn ensure_personal_workspace(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Active image-gen model for `user_name`: the user's explicit picker choice, or the hardcoded
-/// default when unset/unresolvable.
 pub async fn resolve_image_gen_model(user_name: &str) -> String {
     resolve_user_model_column(user_name, "image_gen_model")
         .await
         .unwrap_or_else(|| crate::config::DEFAULT_IMAGE_GEN_MODEL.to_string())
 }
 
-/// Active video model for `user_name`: the user's explicit picker choice, or the hardcoded default
-/// when unset/unresolvable.
 pub async fn resolve_video_model(user_name: &str) -> String {
     resolve_user_model_column(user_name, "video_model")
         .await
         .unwrap_or_else(|| crate::config::DEFAULT_VIDEO_MODEL.to_string())
 }
 
-/// A single-column SELECT, because this is a per-tool-call hot path (no full `UserRecord` load).
-/// `None` — user missing, column unset, or a DB error (logged; fail-open to the default).
+/// A single-column SELECT: a per-tool-call hot path. `None` on a missing user, an unset column or a
+/// DB error, which is logged and fails open to the default.
 async fn resolve_user_model_column(user_name: &str, column: &str) -> Option<String> {
     match store().user_column(column, user_name).await {
         Ok(value) => value
@@ -885,15 +773,12 @@ async fn resolve_user_model_column(user_name: &str, column: &str) -> Option<Stri
     }
 }
 
-/// Resolve the account's admin-aware selected workspace name — THE single admin-aware resolution
-/// primitive, shared by message routing and the GUI (boot restore, reverse-sync).
+/// The account's admin-aware selected workspace name — the single resolution primitive, shared by
+/// routing and the GUI.
 ///
-/// Workspace membership is admin-only: the admin gets their stored selection (a legacy personal
-/// value normalizes to `personal:{user}`); a guest ALWAYS gets their `personal:{user}` name,
-/// never a managed workspace (a managed selection is clamped with a warning — defence in depth
-/// against rogue re-attachment). A NULL `selected_workspace` and a missing row both yield
-/// `personal:{user}`; `None` is reserved for a failed read (warned), and the caller then applies
-/// its own answer without writing one back.
+/// Membership is admin-only: the admin gets their stored selection, a guest ALWAYS
+/// `personal:{user}`, a managed selection clamped with a warning. NULL and a missing row yield
+/// `personal:{user}`; `None` is a failed read.
 pub(crate) async fn resolve_selected_workspace_name(user_name: &str) -> Option<String> {
     let stored = match store().get_selected_workspace_name(user_name).await {
         Ok(stored) => stored,
@@ -920,9 +805,8 @@ pub(crate) async fn resolve_selected_workspace_name(user_name: &str) -> Option<S
     Some(personal_workspace_name(user_name))
 }
 
-/// The first managed name in the footer picker's order (`workspaces.name`, ascending). Start-up
-/// and a deletion share this one rule, so a restart never changes the active project. A personal
-/// workspace is never a candidate.
+/// The first managed name in the picker's order; start-up and a deletion share it, so a restart
+/// never changes the active project.
 #[must_use]
 pub(crate) fn fallback_workspace_name<'a>(
     names: impl IntoIterator<Item = &'a str>,
@@ -933,13 +817,8 @@ pub(crate) fn fallback_workspace_name<'a>(
         .min()
 }
 
-/// Every `workspaces` row except a personal space, in the footer picker's order
-/// (`workspaces.name`, already ordered by the store). A personal workspace is never included:
-/// those are not `workspaces` rows, and a legacy row named `personal:{user}` is filtered out.
-///
-/// Two consumers: the Assistant's `workspace` tool (the whole set for `list`/`board`/`pause`/
-/// `resume`, and the set a ticket id's workspace prefix must belong to), and the path tool's
-/// admin write policy, which refuses a write inside any managed workspace.
+/// Every `workspaces` row except a personal space, in the picker's order. Consumers: the
+/// Assistant's `workspace` tool and the path tool's admin write policy.
 pub async fn managed_workspaces() -> Result<Vec<Workspace>> {
     let store = crate::workspace::WORKSPACES
         .get()
@@ -952,9 +831,8 @@ pub async fn managed_workspaces() -> Result<Vec<Workspace>> {
         .collect())
 }
 
-/// Resolves through [`resolve_selected_workspace_name`]: the admin gets their stored workspace
-/// (managed or personal), a guest always their personal one. `None` (a read failure) yields the
-/// personal workspace.
+/// [`resolve_selected_workspace_name`] plus the workspace; `None` (a failed read) yields the
+/// personal one.
 async fn get_workspace(user_name: &str) -> Result<Option<Workspace>> {
     match resolve_selected_workspace_name(user_name).await {
         Some(ws_name) => resolve_workspace(&ws_name).await,
@@ -962,25 +840,13 @@ async fn get_workspace(user_name: &str) -> Result<Option<Workspace>> {
     }
 }
 
-/// Synthesizing a personal workspace (`personal:{user}`) when the name is not in the
-/// `workspaces` table: personal workspaces are NOT stored there — they live at
-/// `~/.mahbot/userspaces/<user>/` as ephemeral [`Workspace`] structs.
-///
-/// An absolute path to an existing directory is also a legal name
-/// (`crate::workspace::synthesize_from_path`): a custom-role launch may name any folder. A path
-/// that is a *managed* workspace's own folder resolves to that workspace, so the launch runs
-/// with its notes, pause state and search engine instead of a second, path-named area over the
-/// same tree. Any other path is addressed by the canonical path itself; a managed workspace with
-/// that name (checked first) still wins.
-///
-/// `Ok(None)` when the workspace genuinely does not exist (and is not a personal or directory
-/// workspace), `Err` on database errors. Shared by the message router and the boot resume path
-/// so both treat synthetic personal workspaces identically.
+/// Synthesize a personal workspace (`personal:{user}`) for a name that is not a `workspaces` row:
+/// those live at `~/.mahbot/userspaces/<user>/` as ephemeral [`Workspace`] structs. An absolute
+/// path to an existing directory is also a legal name, and a managed workspace's own folder
+/// resolves to that workspace. `Ok(None)` when it genuinely does not exist.
 pub async fn resolve_workspace(workspace_name: &str) -> Result<Option<Workspace>> {
     if let Some(ws) = crate::workspace::get_by_name(workspace_name).await? {
-        // A managed row whose name looks personal can only be a legacy row (`validate_name`
-        // rejects ':'), so `personal:{user}` shadows the key; log it so the operator can clean
-        // it up.
+        // A managed row whose name looks personal can only be a legacy row; log it for cleanup.
         if is_personal_workspace(&ws.name) {
             warn!(
                 workspace_name = %ws.name,
@@ -1002,8 +868,6 @@ pub async fn resolve_workspace(workspace_name: &str) -> Result<Option<Workspace>
     }
 }
 
-/// Build a `Workspace` struct for a personal workspace. Has no diagnostics, no maintenance, no
-/// discovery — minimal defaults.
 #[must_use]
 pub(crate) fn personal_workspace_struct(user_name: &str) -> Workspace {
     let mut ws = Workspace::from_path(&personal_workspace_path(user_name));
@@ -1012,8 +876,6 @@ pub(crate) fn personal_workspace_struct(user_name: &str) -> Workspace {
     ws
 }
 
-/// Resolve the workspace for a user, falling back to a personal workspace if `get_workspace` fails
-/// or returns `None`.
 pub async fn resolve_workspace_for_user_name(user_name: &str) -> Workspace {
     match get_workspace(user_name).await {
         Ok(Some(ws)) => ws,
@@ -1041,11 +903,9 @@ fn is_pinned_role(role: Role) -> bool {
     matches!(role, Role::Assistant)
 }
 
-/// A pinned role (Assistant) must never run outside the envelope user's OWN personal
-/// workspace, whatever a producer stored: a non-personal workspace is re-pinned to
-/// `personal:{user}`, and another user's personal workspace to the envelope user's own. `None`
-/// means the routing must be refused outright — a pinned role with an empty `user_name` has no
-/// identity to pin to, and running it unpinned is never acceptable. Non-pinned roles pass through.
+/// A pinned role (the Assistant) must never run outside the envelope user's OWN personal workspace:
+/// a non-personal workspace is re-pinned, another user's personal one too, and `None` refuses the
+/// routing — an empty `user_name` has no identity to pin to.
 #[must_use]
 pub(crate) fn enforce_personal_pinning(
     role: Role,
@@ -1061,20 +921,18 @@ pub(crate) fn enforce_personal_pinning(
     Some(personal_workspace_name(user_name))
 }
 
-/// The Assistant always works in the user's personal workspace regardless of the selected one,
-/// giving path-dependent callers (enrichment uploads, generated-media writes) its filesystem
-/// path; other roles pass through. An empty `user_name` disables pinning, so callers must pass a
-/// resolvable user (the voice path passes [`ADMIN_USER_NAME`]).
-///
-/// Accepted (no migration): media written before pinning to a managed workspace's
-/// `uploads/`/`generated/` stays there and is no longer reachable by Assistant tools.
+/// The Assistant always works in the user's personal workspace, giving path-dependent callers its
+/// filesystem path; other roles pass through. An empty `user_name` disables pinning, so a caller
+/// must pass a resolvable user (the voice path passes [`ADMIN_USER_NAME`]). Accepted: media written
+/// before pinning into a managed workspace's `uploads/`/`generated/` stays there, unreachable by
+/// Assistant tools.
 #[must_use]
 pub fn effective_workspace_for_role(role: Role, ws: Workspace, user_name: &str) -> Workspace {
     if !is_pinned_role(role) {
         return ws;
     }
-    // Asymmetric with `enforce_personal_pinning`: an already-personal name stays as-is, even
-    // when it names another user, where the enforcer re-pins it.
+    // Asymmetric with `enforce_personal_pinning`: an already-personal name stays, even another
+    // user's.
     if is_personal_workspace(&ws.name) {
         return ws;
     }
@@ -1089,11 +947,8 @@ pub fn effective_workspace_for_role(role: Role, ws: Workspace, user_name: &str) 
     personal_workspace_struct(user_name)
 }
 
-/// Resolve the (role, workspace) an account's messages route to and their session lives in — the
-/// same resolution as routing, so the ClearChat action and the chat `/clear` command always clear
-/// the actual recipient:
-/// the account's selected workspace with Assistant pinning applied, and the Assistant role, every
-/// account's only role, which the session-key builders consume alongside it.
+/// The (role, workspace) an account's messages route to — the same resolution as routing, so
+/// ClearChat clears the actual recipient.
 pub async fn resolve_session_target(user_name: &str) -> (Role, Workspace) {
     let ws = resolve_workspace_for_user_name(user_name).await;
     (
@@ -1132,11 +987,9 @@ pub async fn resolve_user_by_reply_target(channel: &str, target: &str) -> Option
         })
 }
 
-/// Exactly when the name is the admin's ([`is_admin_name`]) AND `store` holds its row. A failed
-/// read is reported, so a caller deciding a grant can tell "not the admin" from "could not ask".
-///
-/// No store yet answers `false`: that is boot's ordering, not a failed read, and nothing is the
-/// admin before the store exists.
+/// Exactly when the name is the admin's AND `store` holds its row. A failed read is reported, so a
+/// caller can tell "not the admin" from "could not ask"; no store yet answers `false`, which is
+/// boot's ordering rather than a failed read.
 async fn is_admin_in(store: Option<&UserStore>, user_name: &str) -> Result<bool> {
     if !is_admin_name(user_name) {
         return Ok(false);
@@ -1147,9 +1000,8 @@ async fn is_admin_in(store: Option<&UserStore>, user_name: &str) -> Result<bool>
     store.user_exists(user_name).await
 }
 
-/// Whether `user_name` is the admin account — [`is_admin_in`] bound to the process-global account
-/// store, with a failed read answered `false`, for the call sites whose answer cannot wait. The
-/// answer never defaults to admin rights.
+/// Whether `user_name` is the admin — [`is_admin_in`] on the global store, a failed read answering
+/// `false`. Never defaults to admin rights.
 pub async fn is_admin(user_name: &str) -> bool {
     is_admin_in(USER_STORE.get(), user_name)
         .await
@@ -1159,8 +1011,7 @@ pub async fn is_admin(user_name: &str) -> bool {
         })
 }
 
-/// The tools granted to `user_name`, with a failed read reported rather than answered as "no
-/// grants".
+/// The tools granted to `user_name`; a failed read is reported, not answered as "no grants".
 pub(crate) async fn granted_tools_checked(user_name: &str) -> Result<Vec<String>> {
     let Some(store) = USER_STORE.get() else {
         return Ok(Vec::new());
@@ -1168,7 +1019,6 @@ pub(crate) async fn granted_tools_checked(user_name: &str) -> Result<Vec<String>
     store.get_grants(user_name).await
 }
 
-/// Render a grant list for display: `a, b`, or `none` when empty.
 #[must_use]
 fn format_grants(grants: &[String]) -> String {
     if grants.is_empty() {
@@ -1178,9 +1028,8 @@ fn format_grants(grants: &[String]) -> String {
     }
 }
 
-/// [`format_grants`] for the owner-facing surfaces, which must not present an entry the list does
-/// not act on as a permission: a stored name that can never act is named on a second line, with the
-/// way out.
+/// [`format_grants`] for owner-facing surfaces: a stored name that can never act is named on a
+/// second line, with the way out.
 #[must_use]
 pub(crate) fn render_grants(grants: &[String]) -> String {
     let inert: Vec<&str> = grants
@@ -1199,7 +1048,6 @@ pub(crate) fn render_grants(grants: &[String]) -> String {
     }
 }
 
-/// Update reply_target for a channel binding (called on every incoming message).
 pub async fn update_channel_contact(
     channel: &str,
     identifier: &str,
@@ -1210,14 +1058,11 @@ pub async fn update_channel_contact(
         .await
 }
 
-/// The user name for a `personal:` workspace name (`personal:{user}`), or `None` when the name is
-/// not a personal workspace.
 #[must_use]
 pub fn personal_user_name(workspace_name: &str) -> Option<&str> {
     workspace_name.strip_prefix(PERSONAL_WORKSPACE_PREFIX)
 }
 
-/// A personal workspace's name carries the `personal:` prefix.
 #[must_use]
 pub fn is_personal_workspace(workspace_name: &str) -> bool {
     personal_user_name(workspace_name).is_some()
@@ -1227,14 +1072,9 @@ pub fn is_personal_workspace(workspace_name: &str) -> bool {
 pub(crate) mod test_util {
     use super::*;
 
-    /// Safe to call multiple times: [`init_test_stores`] initializes every global store, and
-    /// this supplements USER_STORE with telegram-specific accounts and bindings.
     pub(crate) async fn init_test_store() {
         crate::util::test::init_test_stores().await;
 
-        // Supplement USER_STORE with telegram-specific test accounts and
-        // bindings.  Both `add_user` (INSERT OR IGNORE) and `bind_channel`
-        // (INSERT OR REPLACE) are idempotent.
         if let Some(store) = USER_STORE.get() {
             store
                 .add_user("alice")
@@ -1255,13 +1095,8 @@ pub(crate) mod test_util {
         }
     }
 
-    /// Run `body`, restoring the shared seeded admin row's `selected_workspace`
-    /// to the value it had on entry — including when `body` panics, so a failed
-    /// assertion cannot leak a test-only workspace into the sibling tests
-    /// serialized on `gui_admin_workspace`, which read this shared row.
-    ///
-    /// Unwinding by hand rather than with a `Drop` guard: the restore awaits the
-    /// store, which no destructor can do.
+    /// Run `body`, restoring the shared admin row's `selected_workspace` afterwards, including on a
+    /// panic, so a failed assertion cannot leak a test-only workspace into the sibling tests.
     pub(crate) async fn with_admin_workspace_restored<F>(body: F)
     where
         F: std::future::Future<Output = ()>,
@@ -1283,15 +1118,11 @@ pub(crate) mod test_util {
         }
     }
 
-    /// Run `body` with the given `(path, name)` fixtures seeded into the shared
-    /// workspace store, deleting each row afterwards — including when `body`
-    /// panics, so a failed assertion cannot leak a test-only workspace into the
-    /// sibling tests that share this process-global store. The seeding is inside
-    /// the guard too, so a fixture that is already there cannot leave the rows
-    /// seeded before it behind.
-    ///
-    /// Unwinding by hand, like [`with_admin_workspace_restored`]: the cleanup
-    /// awaits the store, which no destructor can do.
+    /// Run `body` with the given `(path, name)` fixtures seeded into the shared workspace store,
+    /// deleting each row afterwards, including on a panic, so a failed assertion cannot leak a
+    /// test-only workspace into sibling tests that share the process-global store; the seeding is
+    /// inside the guard too. Unwinding by hand, like [`with_admin_workspace_restored`]: the cleanup
+    /// awaits the store.
     pub(crate) async fn with_test_workspaces<F>(workspaces: &[(&str, &str)], body: F)
     where
         F: std::future::Future<Output = ()>,
@@ -1322,8 +1153,8 @@ pub(crate) mod test_util {
 mod tests {
     use super::*;
 
-    /// The admin test is the account's name, backed by the account's own row:
-    /// a guest name, a name with no row, and a missing store are never the admin.
+    /// The admin test is the name, backed by the row: a guest name, a missing row and a missing
+    /// store are never the admin.
     #[tokio::test]
     async fn admin_test_is_the_account_name_backed_by_its_row() {
         let (store, _dir) = crate::open_test_store!(UserStore, "user");
@@ -1357,9 +1188,7 @@ mod tests {
         );
     }
 
-    /// A name the platform cannot turn into a folder is refused before its row
-    /// exists, and never relocates the personal workspace: the userspaces root
-    /// gains nothing outside itself.
+    /// A name the platform cannot turn into a folder is refused before its row exists.
     #[tokio::test]
     async fn add_user_refuses_a_name_that_cannot_be_a_folder() {
         crate::util::test::init_test_stores().await;
@@ -1381,15 +1210,12 @@ mod tests {
         );
     }
 
-    /// A new name that is an existing account's or the admin's name once case
-    /// and Unicode composition are ignored is refused the way an exact
-    /// duplicate is, and leaves nothing behind: no row, no folder.
+    /// A name colliding with an existing account's or the admin's once case and composition are
+    /// ignored is refused as an exact duplicate is.
     #[tokio::test]
     async fn add_user_refuses_a_name_an_existing_one_matches_ignoring_case_and_composition() {
         let (store, _dir) = crate::open_test_store!(UserStore, "user");
-        // Names no other test holds: the userspaces root is shared by every test
-        // in this process, and a folder another test created first would be the
-        // one this test's assertions read back.
+        // Names no other test holds: the userspaces root is shared by every test in this process.
         let composed = "Caf\u{e9}Collide";
         let decomposed = "Cafe\u{301}Collide";
         let ligature = "Liga\u{fb03}Collide";
@@ -1398,10 +1224,8 @@ mod tests {
         store.add_user("stra\u{df}eCollide").await.unwrap();
         store.add_user(ligature).await.unwrap();
 
-        // Every difference the comparison must ignore: case, Unicode
-        // composition, and the full case folding this volume itself applies —
-        // `ß` and `ss` are one letter, and so are a three-character fold's
-        // `ﬃ` and `ffi`; plus the admin's own name.
+        // Every difference the comparison ignores: case, Unicode composition, and the volume's own
+        // full case folding.
         for colliding in [
             "alicecollide",
             "ALICECOLLIDE",
@@ -1424,11 +1248,8 @@ mod tests {
             );
         }
 
-        // Nothing half-created: no row (asserted above), and no folder of its
-        // own. On this case-insensitive volume a folder created for a refused
-        // spelling would BE the accepted account's folder, so what is checked
-        // here is the entry names — the accepted spellings kept verbatim, and no
-        // refused spelling an entry, which is what a case-sensitive host shows.
+        // Nothing half-created: no row and no folder. On a case-insensitive volume a refused
+        // spelling's folder would BE the accepted one, so the entry names are checked.
         let folders = userspace_folder_names();
         for accepted in ["AliceCollide", composed, "stra\u{df}eCollide", ligature] {
             assert!(
@@ -1448,9 +1269,8 @@ mod tests {
             );
         }
 
-        // Only the equivalences the volume itself applies are ignored: a name
-        // matching nothing under them is still accepted, verbatim, and gets its
-        // folder like any other.
+        // Only the volume's own equivalences are ignored; anything else is accepted verbatim, with
+        // its folder.
         store.add_user("AliceCollide2").await.unwrap();
         assert!(
             userspace_folder_names()
@@ -1460,21 +1280,15 @@ mod tests {
         );
     }
 
-    /// The owner's own name is never refused and a stored account is never
-    /// re-judged: the reserved name is refused for a case variant that is not
-    /// the owner even with no row of its own to compare against, bootstrapping
-    /// the owner succeeds beside a guest holding such a variant, and completing
-    /// that stored guest is accepted — the rule judges only names it is about to create.
+    /// The owner's name is never refused and a stored account is never re-judged: only names about
+    /// to be created are judged.
     #[tokio::test]
     async fn add_user_never_refuses_the_admin_or_a_stored_name() {
         let (store, _dir) = crate::open_test_store!(UserStore, "user");
-        // The store's own bring-up seeded the owner; the rule is judged for it
-        // exactly when its row is absent.
         store.delete_user(ADMIN_USER_NAME).await.unwrap();
 
-        // A case variant of the reserved name is not the owner, and is refused
-        // by the reserved name itself — which is in the comparison set whether or
-        // not its row exists.
+        // A case variant of the reserved name is not the owner, and is refused by the reserved name
+        // itself.
         let err = store.add_user("Admin").await.unwrap_err().to_string();
         assert_eq!(
             err,
@@ -1482,9 +1296,6 @@ mod tests {
             "the reserved owner name must collide even with no row of its own"
         );
 
-        // A pre-existing installation can hold a guest whose name is a case
-        // variant of the owner's, inserted directly because `add_user` now
-        // refuses to create it — which is the point.
         store
             .conn
             .execute(
@@ -1494,8 +1305,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Bootstrap beside it: the reserved name is exempt, so the owner row is
-        // created rather than refused, and the start-up is never blocked.
         store.ensure_admin_user().await.unwrap();
         assert!(
             store.user_exists(ADMIN_USER_NAME).await.unwrap(),
@@ -1509,8 +1318,8 @@ mod tests {
         );
     }
 
-    /// The personal-folder names present in the userspaces root, spelled as the
-    /// filesystem stores them.
+    /// The personal-folder names present in the userspaces root, spelled as the filesystem stores
+    /// them.
     fn userspace_folder_names() -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(userspaces_root()) else {
             return Vec::new();
@@ -1528,8 +1337,7 @@ mod tests {
         crate::util::test::init_test_stores().await;
         let store = store();
 
-        // add_user creates the account; deleting it removes the channel
-        // bindings and the account row — the only child rows an account has.
+        // Deleting the account removes its only child rows, the channel bindings.
         store.add_user("doomed").await.unwrap();
         store.delete_user("doomed").await.unwrap();
         assert!(
@@ -1550,9 +1358,8 @@ mod tests {
         );
     }
 
-    /// Custom-tool grants round-trip through the `users.granted_tools` JSON
-    /// column: byte-sorted, deduped, idempotent, and never a reason to insert a
-    /// user row.
+    /// Custom-tool grants round-trip through the JSON column: byte-sorted, deduped, never inserting
+    /// a row.
     #[tokio::test]
     async fn grant_storage_round_trip() {
         crate::util::test::init_test_stores().await;
@@ -1578,7 +1385,6 @@ mod tests {
             .unwrap();
         assert_eq!(stored.as_deref(), Some(r#"["alpha","zeta"]"#));
 
-        // Granting twice is a no-op; the parsed record carries the grants.
         assert_eq!(
             store.add_grant(user, "alpha").await.unwrap(),
             GrantChange::Unchanged,
@@ -1598,8 +1404,7 @@ mod tests {
             vec!["alpha".to_string(), "zeta".to_string()]
         );
 
-        // Revoking an absent grant — or revoking from a user without a row —
-        // is a silent no-op.
+        // Revoking an absent grant — or revoking from a user without a row — is a silent no-op.
         assert_eq!(
             store.remove_grant(user, "absent").await.unwrap(),
             GrantChange::Unchanged,
@@ -1618,8 +1423,7 @@ mod tests {
             vec!["alpha".to_string(), "zeta".to_string()]
         );
 
-        // Granting to a user without a row reports the missing row instead of
-        // creating one.
+        // Granting to a user without a row reports the missing row instead of creating one.
         assert_eq!(
             store.add_grant("grant_ghost_user", "alpha").await.unwrap(),
             GrantChange::NoUser,
@@ -1634,9 +1438,7 @@ mod tests {
             "a failed grant must not leave a ghost user row"
         );
 
-        // list_grants lists every user with grants, ordered by user name — the
-        // store is process-wide, so this asserts this user's own entry rather
-        // than the list being exactly it.
+        // The store is process-wide, so this asserts this user's own entry, not the whole list.
         let listed = store.list_grants().await.unwrap();
         assert!(
             listed.contains(&(
@@ -1651,16 +1453,12 @@ mod tests {
         );
     }
 
-    /// A pinned role always resolves to the account's own personal workspace —
-    /// whose folder is that account's folder under the userspaces root — and
-    /// re-pins from a project or another user's personal workspace; non-pinned
-    /// roles pass through, and a pinned role with no user has no personal
-    /// identity to pin to.
+    /// A pinned role always resolves to the account's own personal workspace, re-pinning from a
+    /// project or another user's; non-pinned roles pass through.
     #[test]
     fn enforce_personal_pinning_repins_pinned_roles_and_refuses_empty_user() {
-        // The resolution itself: the personal workspace keeps the account's
-        // name and folder, an already-personal one passes through, and an empty
-        // user disables pinning.
+        // The resolution itself: the account's name and folder, an already-personal one passing
+        // through.
         let project = Workspace {
             name: "ws1".to_string(),
             ..Default::default()
@@ -1685,28 +1483,23 @@ mod tests {
             "ws1"
         );
 
-        // Pinned roles in a non-personal workspace re-pin to the user's personal.
         assert_eq!(
             enforce_personal_pinning(Role::Assistant, "proj-ws", "alice"),
             Some("personal:alice".to_string())
         );
-        // The user's own personal workspace resolves to itself.
         assert_eq!(
             enforce_personal_pinning(Role::Assistant, "personal:alice", "alice"),
             Some("personal:alice".to_string())
         );
-        // Another user's personal workspace is re-pinned to the envelope
-        // user's own personal workspace (pinned roles are always own-personal).
+        // Another user's personal workspace re-pins to the envelope user's own.
         assert_eq!(
             enforce_personal_pinning(Role::Assistant, "personal:bob", "alice"),
             Some("personal:alice".to_string())
         );
-        // Non-pinned roles pass through unchanged even with an empty user.
         assert_eq!(
             enforce_personal_pinning(Role::Engineer, "proj-ws", ""),
             Some("proj-ws".to_string())
         );
-        // Pinned role with empty user has no personal identity — refuse.
         assert_eq!(
             enforce_personal_pinning(Role::Assistant, "proj-ws", ""),
             None
@@ -1721,8 +1514,7 @@ mod tests {
         crate::util::test::create_test_workspace("/tmp/resolve_admin_aware_ws", "ws_admin_aware")
             .await;
 
-        // A guest with a managed selection that exists in the table is still
-        // clamped to the personal workspace (never a managed one).
+        // A guest's managed selection is still clamped to the personal workspace.
         store
             .set_selected_workspace("u_managed", Some("ws_admin_aware"))
             .await
@@ -1730,7 +1522,6 @@ mod tests {
         let ws = resolve_workspace_for_user_name("u_managed").await;
         assert_eq!(ws.name, "personal:u_managed");
 
-        // The admin with a managed selection that exists keeps the managed workspace.
         crate::users::test_util::with_admin_workspace_restored(async {
             store
                 .set_selected_workspace(ADMIN_USER_NAME, Some("ws_admin_aware"))

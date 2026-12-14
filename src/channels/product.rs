@@ -1,20 +1,14 @@
 //! The product's answer to the channel interface: the services a channel is handed.
 //!
-//! [`contract`](crate::channels::contract) declares what a channel needs; this module is what the
-//! product answers with. Nothing here is reachable from the channel side — a channel receives the
-//! bundle at construction and never looks a service up itself — so a channel can move into a
+//! [`contract`](crate::channels::contract) declares what a channel needs; this is what the product
+//! answers with. Nothing here is reachable from the channel side, so a channel can move into a
 //! package of its own without reaching back.
 //!
-//! The services are the product's own: the intake record over [`crate::intake_ledger`], staging and
-//! the one containment rule over [`crate::staging`] and [`crate::tools::path`], outbound http over
-//! [`crate::util::http`], the channel's own configuration over [`crate::config`], who a sender is
-//! over [`crate::users`], the control-plane answers over the board, sessions, the update flow and
-//! the Issues view, delivery over [`crate::channels`]' own middle, and the wind-down over
-//! [`crate::shutdown`]. The relay is the one the caller supplies, because it is a service of the
-//! product's own and which one answers is the caller's business.
+//! The services are the product's own: intake, staging, http, configuration, users, control-plane,
+//! delivery and wind-down; the relay is the caller's to supply.
 //!
-//! Nothing here opens a store or reads the configuration: a handle resolves its target when it is
-//! used, so the bundle can be built before the boot has anything to give.
+//! Nothing here opens a store or reads the configuration: a handle resolves its target when used,
+//! so the bundle can be built before the boot has anything to give.
 
 use crate::channels::{
     Accounts, BurstRecord, ChannelCredential, ChannelMessage, ChannelServices, GenerationKind,
@@ -29,15 +23,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The services the channel `channel` is handed: its intake record over the product's store, the
-/// local relay `relay` answers for, staging, outbound http, its configuration, who a sender is, the
-/// control-plane answers, delivery and the wind-down.
+/// The services a channel is handed, with `relay` answering locally.
 #[must_use]
 pub(crate) fn services(channel: &'static str, relay: Arc<dyn LocalRelay>) -> ChannelServices {
     services_over(channel, Arc::new(Ledger::Product), relay)
 }
 
-/// The same bundle over the intake record the caller supplies.
+/// The same bundle over the caller's intake record.
 #[must_use]
 pub(crate) fn services_over(
     channel: &'static str,
@@ -57,19 +49,16 @@ pub(crate) fn services_over(
     }
 }
 
-/// The product's intake record over `store`: a check's own in a test.
+/// The intake record over a test's own store.
 #[cfg(test)]
 #[must_use]
 pub(crate) fn ledger(store: &crate::intake_ledger::IntakeLedgerStore) -> Arc<dyn IntakeLedger> {
     Arc::new(Ledger::Store(store.clone()))
 }
 
-/// The intake record.
 enum Ledger {
-    /// The product's own store, resolved when it is used: the bundle is built before the boot has
-    /// opened anything, so it must not reach for the store at construction.
+    /// Resolved when used, since the bundle is built before boot opens anything.
     Product,
-    /// A store the caller brought.
     #[cfg(test)]
     Store(crate::intake_ledger::IntakeLedgerStore),
 }
@@ -109,8 +98,7 @@ impl IntakeLedger for Ledger {
     }
 }
 
-/// One run's handle onto the ledger: the product's own [`crate::intake_ledger::Intake`], under the
-/// names the interface gives it.
+/// One run's handle onto the ledger.
 struct Journal(crate::intake_ledger::Intake);
 
 #[async_trait]
@@ -140,10 +128,10 @@ impl IntakeJournal for Journal {
     }
 }
 
-/// Staging, and the containment rule every channel applies.
+/// Staging and its containment rule.
 struct Files;
 
-/// The product's control-plane answers, for a check that parses a message without a channel.
+/// The product's control-plane answers.
 #[cfg(test)]
 pub(crate) fn operations() -> &'static dyn Operations {
     static OPERATIONS: ProductOperations = ProductOperations;
@@ -164,8 +152,7 @@ impl Staging for Files {
     }
 }
 
-/// The product's outbound http. A client is memoised on the bound it was built for, so a listener
-/// rebuilt on a credential change shares the pools the first one opened.
+/// Outbound http; a client is memoised per bound.
 #[derive(Default)]
 struct Http(std::sync::Mutex<std::collections::HashMap<(Duration, bool), reqwest::Client>>);
 
@@ -209,8 +196,7 @@ impl OutboundHttp for Http {
     }
 }
 
-/// The credential of one channel, as the product stores it: the value the claim that channel
-/// installed at boot names, so this needs no idea which channel that is or which key it owns.
+/// A channel's stored credential.
 pub(crate) struct Credential(&'static str);
 
 impl Credential {
@@ -225,7 +211,7 @@ impl ChannelCredential for Credential {
     }
 }
 
-/// Who a sender is, as the product decides it.
+/// Who a sender is.
 struct ProductAccounts;
 
 #[async_trait]
@@ -249,14 +235,12 @@ impl Accounts for ProductAccounts {
         if account.is_admin() {
             menu.push(MenuCommand::Board);
             menu.push(MenuCommand::Archive);
-            // `/update` is global (the single admin) and offered only when the shared availability
-            // cache confirms an update — always for a copy built from sources.
+            // `/update` is global, offered only when the shared cache confirms one.
             if crate::self_update::should_show_update(crate::self_update::update_availability()) {
                 menu.push(MenuCommand::Update);
             }
         }
-        // A picker follows its tool: an account without the grant is not offered a choice it
-        // cannot act on.
+        // A picker follows its tool: no grant, no choice offered.
         if account.holds(media_tool(GenerationKind::Image)) {
             menu.push(MenuCommand::ImageModels);
         }
@@ -268,7 +252,6 @@ impl Accounts for ProductAccounts {
     }
 }
 
-/// The built-in tool a model picker picks for.
 fn media_tool(kind: GenerationKind) -> &'static str {
     match kind {
         GenerationKind::Image => ModelKind::Image.tool(),
@@ -276,8 +259,7 @@ fn media_tool(kind: GenerationKind) -> &'static str {
     }
 }
 
-/// The refusal when `user_name` may not pick a model of `kind`, or `None` when they may — the same
-/// grant the agent's catalogue and its model block read, for the command and its buttons alike.
+/// The refusal when `user_name` may not pick a model of `kind`.
 async fn media_pick_refusal(user_name: &str, kind: GenerationKind) -> Option<String> {
     let account = AccountTools::of(user_name).await;
     let capability = match kind {
@@ -288,7 +270,7 @@ async fn media_pick_refusal(user_name: &str, kind: GenerationKind) -> Option<Str
         .then(|| format!("This command needs {capability}, which is not granted to your account."))
 }
 
-/// The product's answers to the channel's control plane.
+/// The control plane's answers.
 struct ProductOperations;
 
 #[async_trait]
@@ -313,8 +295,7 @@ impl Operations for ProductOperations {
         if !crate::users::is_admin(user_name).await {
             return crate::self_update::ADMIN_ONLY_CMD_MSG.to_string();
         }
-        // `/archive foo` used to be read as a workspace-scoped archive with a stray argument. The
-        // command has no target at all, so the refusal says so — in the spelling it was typed.
+        // `/archive foo` has no target, so the refusal says so in the spelling typed.
         if stray {
             return crate::pipeline::board::archive_stray_refusal(command);
         }
@@ -462,20 +443,15 @@ impl Operations for ProductOperations {
     }
 }
 
-/// The Issues-view record a refused media marker leaves: the path as written and why.
+/// The Issues-view record a refused media marker leaves.
 const MARKER_REFUSED_MESSAGE: &str = "a media marker was refused";
-/// The Issues-view record a marker delivered through a directory repair leaves: the path as
-/// written and where it was delivered from.
+/// The record a directory repair's delivery leaves.
 const MARKER_REPAIRED_MESSAGE: &str = "a media marker's directory was repaired";
-/// What the record's `target` column names — the surface that reported it.
+/// What `target` names: the reporting surface.
 const MARKER_ISSUE_TARGET: &str = "media-marker";
 
-/// The workspace a recorded problem belongs to: the root holding `path` — a relative target
-/// resolves against the first root that has it, so a relayed marker belongs to the workspace it came
-/// from. Empty when no root holds it: a path outside every workspace is recorded with no workspace,
-/// never attributed to one that does not contain it. The path is lexically normalized first, so a
-/// `..` cannot smuggle an outside path into a workspace's count. [`crate::logs`] normalises a path to
-/// the workspace's name.
+/// The workspace holding `path`, or empty when no root does: a relative target resolves against the
+/// first root that has it, and the path is normalised first so `..` cannot smuggle it in.
 fn workspace_of(path: &Path, roots: &[PathBuf]) -> String {
     let normalized = crate::tools::path::normalize_path(path);
     roots
@@ -565,9 +541,7 @@ impl WindDown for ProductWindDown {
 mod tests {
     use super::*;
 
-    /// The admin gate on the two all-workspace commands is the product's, and it answers before
-    /// anything is read: a non-admin is refused both, and neither the listing nor the mutation
-    /// runs.
+    /// The admin gate answers before anything is read: a non-admin gets neither command.
     #[tokio::test]
     async fn a_non_admin_is_refused_both_all_workspace_commands() {
         for answer in [
@@ -579,9 +553,8 @@ mod tests {
         }
     }
 
-    /// A model picker is offered only to an account whose grant list holds the tool it picks for:
-    /// the owner holds both unconditionally, a guest neither until one is granted. The menu and the
-    /// command's own check read the same predicate, so what is offered is what will open.
+    /// A picker is offered only to an account whose grant holds its tool; the command's own check
+    /// reads the same predicate.
     #[tokio::test]
     async fn a_model_picker_is_offered_only_to_an_account_holding_its_tool() {
         let _store = crate::util::test::STORE_LOCK.lock().await;

@@ -1,23 +1,15 @@
-//! The one rule for a name the product turns into a folder: it must be creatable on every
-//! platform the product runs on, and the storage it builds portable between them. So the rule is
-//! the strict intersection of every platform's limits, applied identically everywhere rather than
-//! switched per platform.
+//! The one rule for a name the product turns into a folder: the strict intersection of every
+//! platform's limits, applied identically everywhere; an accepted name is used verbatim, since
+//! callers read the folder name back as what it was built from.
 //!
-//! Only the impossible is refused; an accepted name is used verbatim, because callers read the
-//! folder name back as the name it was built from.
-//!
-//! The rule bounds one path component, not a whole path: the standard library re-issues an
-//! over-long absolute path in verbatim form for every filesystem call (`tokio::fs` delegates to
-//! it), which lifts Windows' classic 260-character ceiling.
+//! It bounds one path component, not a whole path: the standard library re-issues an over-long
+//! absolute path in verbatim form, lifting Windows' classic 260-character ceiling.
 
-/// The tightest per-component limit among the platforms. A byte count is the safe side: a name's
-/// UTF-8 byte count is never below its UTF-16 code-unit count, so a name within this many bytes is
-/// within the other platforms' 255-unit component limit too.
+/// The tightest per-component limit; UTF-8 bytes are never fewer than UTF-16 units, so bytes are
+/// the safe side.
 const MAX_NAME_BYTES: usize = 255;
 
-/// Windows' reserved device names, which address a device instead of a file in every directory:
-/// the documented set, the superscript COM¹/COM²/COM³ and LPT¹/²/³ spellings, and the console
-/// names. A fixed list, not a pattern.
+/// Windows' reserved device names, which address a device in every directory; a fixed list.
 const RESERVED_DEVICE_NAMES: [&str; 30] = [
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "com¹", "com²",
@@ -31,8 +23,7 @@ pub(crate) fn folder_name_problem(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return Some("it is empty");
     }
-    // Every dot-only name also ends in a dot — this branch exists for its message, which names
-    // the real problem instead of the last character.
+    // Dot-only names also end in a dot; this branch exists for its message.
     if name.chars().all(|c| c == '.') {
         return Some("it consists only of dots");
     }
@@ -57,8 +48,7 @@ pub(crate) fn folder_name_problem(name: &str) -> Option<&'static str> {
     None
 }
 
-/// Case-insensitive, and stopping at the name's first dot: the platform treats a device name
-/// followed by an extension as the device itself (`NUL.txt` is `NUL`).
+/// Case-insensitive, stopping at the first dot: the platform treats `NUL.txt` as `NUL`.
 fn is_reserved_device_name(name: &str) -> bool {
     let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
     RESERVED_DEVICE_NAMES.contains(&stem.to_lowercase().as_str())
@@ -68,9 +58,7 @@ fn is_reserved_device_name(name: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The rule accepts exactly the names every platform can hold: each refused name fails on at
-    /// least one of them, each accepted one is creatable everywhere, and accepted names are never
-    /// rewritten, so a name let through reaches the filesystem byte-identically.
+    /// The rule accepts exactly the names every platform can hold.
     #[test]
     fn folder_name_rule_is_the_cross_platform_intersection() {
         let too_long = "x".repeat(MAX_NAME_BYTES + 1);

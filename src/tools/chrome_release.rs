@@ -1,19 +1,15 @@
 //! Chrome sessions and tab records runs leave behind: the ended-run releases, the live run's own
 //! tab cap, and the per-agent tab record that cap counts from.
 //!
-//! chrome-use ≥1.5.101 preserves external Chrome tabs across daemon idle recycling, and a run
-//! cannot close its own in its tail — that tail is skipped when its future is dropped — so every
-//! run end queues its names from `RunEndCleanup`'s `Drop` and the `chrome-run-releases` task closes
-//! them out of band through the browser extension ([`crate::tools::chrome_tabs::close_sessions`]),
-//! not chrome-use's endpoint-bound `session stop`.
+//! A run cannot close its own tabs in its tail — that tail is skipped when its future is dropped —
+//! so every run end queues its names from `RunEndCleanup`'s `Drop` and the `chrome-run-releases`
+//! task closes them out of band through the extension
+//! ([`crate::tools::chrome_tabs::close_sessions`]), not chrome-use's endpoint-bound `session stop`.
 //!
-//! A record ends only when the browser says every name is gone, when the record's routes cannot
-//! close the rest ([`record_disposition`]), or when the cap evicts it — the record is lost, never a
-//! tab. Leftovers no record names are reclaimed by a sweep of live `AGENT_TAB_PREFIX` groups
+//! A record ends only when the browser says every name is gone, when its routes cannot close the
+//! rest ([`record_disposition`]), or when the cap evicts it — the record is lost, never a tab.
+//! Leftovers no record names go to a sweep of live `AGENT_TAB_PREFIX` groups
 //! ([`reclaim_unfinished`]) that never runs on a timer and leaves [`ProtectedNamespaces`] alone.
-//!
-//! Reports name a run wherever durable state or [`EVICTED_RUNS`] does, and never blame the owner's
-//! own tabs for what cannot be attributed ([`NO_OWNERSHIP_DOOR_REASON`]).
 
 use super::chrome_daemon::cli_path;
 use super::chrome_tabs::{self, RetryLeg, TabOutcome};
@@ -32,33 +28,28 @@ const RELEASE_RETRY_BASE: Duration = Duration::from_secs(5);
 const RELEASE_RETRY_CAP: Duration = Duration::from_mins(30);
 /// Answers that this run's close left the tabs standing, before the close route concludes.
 const MAX_LEFT_OPEN_ATTEMPTS: u32 = 3;
-/// How long a held release waits, and the only bound on a run that never comes back: a restart
-/// inside the window re-mints the hold from its own boot ([`restored_eligibility`]).
+/// How long a held release waits, and the only bound on a run that never comes back; a restart
+/// re-mints it ([`restored_eligibility`]).
 pub(crate) const RELEASE_HOLD_REDRIVEN_RUN: Duration = Duration::from_mins(30);
 /// Which run ends hold their release back: a drain/shutdown cut and a workspace pause, after which
-/// the same run is normally rebuilt under its own durable id, so its resumed segment must still
-/// find its tabs. Nothing checks that a run is re-driven, so a run nothing comes back for pays the
-/// hold as latency; `internal_cancel` is deliberately not held, which is why every attempt
-/// re-checks per name. The hold is a floor: a namespace a non-terminalized job still names is left
-/// alone anyway.
+/// the run is normally rebuilt under its own durable id. `internal_cancel` is deliberately not
+/// held, so every attempt re-checks per name; the hold is a floor.
 pub(crate) fn holds_run_end(classification: &str) -> bool {
     matches!(classification, "drain" | "shutdown" | "pause")
 }
 
 /// Floor on a restored record's eligibility: the runs the daemon re-drives at boot register after
-/// the release task restores; a held record is re-minted to its whole hold instead.
+/// the restore.
 const RELEASE_BOOT_GRACE: Duration = Duration::from_mins(1);
 /// Durable record of the queue: a file, not a DB row, because the hand-off runs from a `Drop`.
 const RELEASE_FILE_NAME: &str = "chrome-run-releases.json";
-/// Hard cap on queued releases: a burst of runs ending while the browser side is down must not
-/// accumulate without bound, so a record is evicted to make room ([`evict_oldest`]). Eviction
-/// closes nothing and loses a record, never a tab — the reclaim sweep owns those tabs from its next
-/// ask on and reports them itself, naming the run [`EVICTED_RUNS`] remembers.
+/// Hard cap on queued releases: a burst of ends while the browser side is down must not grow
+/// without bound, so the oldest unheld record is evicted ([`evict_oldest`]) — a record lost, never
+/// a tab.
 const MAX_PENDING_RELEASES: usize = 256;
 /// How long an evicted record's run is remembered for the sweep's report (see [`EVICTED_RUNS`]).
 const EVICTED_RUN_TTL: Duration = Duration::from_hours(1);
-/// Last-chance release budget on the shutdown/self-update path, below what one close pass may need
-/// ([`crate::chrome::SESSION_STOP_TIMEOUT`]), so a slow pass is cut off and left for the next boot.
+/// Last-chance release budget on the shutdown/self-update path, below what one close pass may need.
 const SHUTDOWN_RELEASE_FLUSH_BUDGET: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -101,11 +92,8 @@ struct EvictedRun {
 }
 
 static PENDING_RELEASES: OnceLock<Mutex<VecDeque<PendingRunRelease>>> = OnceLock::new();
-/// The records passes in flight took out of the queue, tagged with their [`ReleasePass`] id.
-/// [`persist_pending_releases`] writes them too, so a persist can never publish a file that loses a
-/// batch a pass is mid-way through; each pass unparks exactly its own, since passes may overlap. An
-/// entry outlives its pass only through a panic inside a finish closure, and it stays parked so the
-/// next boot restores it.
+/// The records passes in flight took out of the queue, tagged with their [`ReleasePass`] id;
+/// [`persist_pending_releases`] writes them too, so a persist never loses one.
 static PARKED_RELEASES: OnceLock<Mutex<Vec<(u64, PendingRunRelease)>>> = OnceLock::new();
 /// Source of [`ReleasePass`] ids, unique within one process.
 static NEXT_PASS_ID: AtomicU64 = AtomicU64::new(0);
@@ -141,8 +129,8 @@ fn evicted_runs() -> &'static Mutex<VecDeque<EvictedRun>> {
     EVICTED_RUNS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-/// Mark a run's namespace as live: an earlier record's release must never close a session a live
-/// run re-attached. Empty namespaces (the shared non-agent instance) are ignored.
+/// Mark a run's namespace live: an earlier record's release must never close a session a live run
+/// re-attached. Empty namespaces are ignored.
 pub(crate) fn register_run_namespace(namespace: &str) {
     if namespace.is_empty() {
         return;
@@ -186,7 +174,7 @@ enum Eligibility {
     /// The incoming pair wins: a run end is the most recent statement about the run.
     RunEnd,
     /// The later deadline wins, so a pass putting records back cannot undercut an eligibility that
-    /// arrived while it was in flight; a stale hold can win this way, by at most the hold.
+    /// arrived while it was in flight.
     Retry,
 }
 
@@ -234,8 +222,8 @@ fn evict_oldest(queue: &mut VecDeque<PendingRunRelease>) -> Option<PendingRunRel
     queue.remove(index)
 }
 
-/// Remember the run an evicted record came from, so the sweep's report can name it. Bounded like
-/// the queue: entries past [`EVICTED_RUN_TTL`], and past the queue's own cap, go.
+/// Remember the run an evicted record came from, so the sweep's report can name it; entries past
+/// [`EVICTED_RUN_TTL`] go.
 fn remember_evicted_run(namespace: &str, run: &str) {
     let now = Instant::now();
     let mut runs = evicted_runs().lock().unwrap_poison();
@@ -266,8 +254,8 @@ fn evicted_run(namespace: &str) -> Option<String> {
         .map(|entry| entry.run.clone())
 }
 
-/// Queue a record, merging into the record already queued for the same run — the union of the names
-/// and the higher counts — instead of keeping two; `eligibility` resolves which pair wins.
+/// Queue a record, merging into the one already queued for the same run — the union of the names,
+/// the higher counts — instead of keeping two.
 fn merge_record(entry: PendingRunRelease, eligibility: Eligibility) {
     // A record without a namespace is never queued: records are merged, and matched against the
     // live runs, by it.
@@ -289,8 +277,7 @@ fn merge_record(entry: PendingRunRelease, eligibility: Eligibility) {
     drop(queue);
     for record in evicted {
         // Logged, not reported: the sweep owns these tabs from its next ask on and reports them
-        // itself (see [`MAX_PENDING_RELEASES`]), with the run carried by the memory below. Armed
-        // here because an eviction need not come from a run end.
+        // itself. Armed here because an eviction need not come from a run end.
         remember_evicted_run(&record.namespace, &record.run);
         arm_reclaim_at(Instant::now() + STUCK_REVISIT);
         info!(
@@ -302,11 +289,9 @@ fn merge_record(entry: PendingRunRelease, eligibility: Eligibility) {
     }
 }
 
-/// Hand a run's ended-session record over for release. `held` is [`holds_run_end`]'s verdict; `run`
-/// is the agent id, carried so a report can name the run. Sync and panic-free so it can run from a
-/// `Drop`, and durable: the write below is what makes the release outlive this process. The names
-/// are snapshotted here (`ChromeTool` records a session before dispatching), and a later run of the
-/// same durable id re-attaches them, which the live-namespace guard covers.
+/// Hand a run's ended-session record over for release. `held` is [`holds_run_end`]'s verdict, `run`
+/// the agent id a report names. Sync and panic-free so it can run from a `Drop`, and durable: the
+/// write below outlives this process.
 pub(crate) fn queue_run_session_release(
     sessions: &super::chrome::ChromeRunSessions,
     held: bool,
@@ -347,15 +332,14 @@ fn queue_run_session_release_after(
     );
     persist_pending_releases();
     // The run end is what brings a crashed run's leftover to light — a crash leaves exactly the
-    // names no record has — and the pass that closes this record has already opened the session the
-    // sweep reads in. A run that queued nothing must not arm one.
+    // names no record has. A run that queued nothing must not arm the sweep.
     schedule_reclaim_now();
     release_wake().notify_one();
 }
 
-/// Restore the records a previous process left queued, once, at the start of
-/// [`run_session_release_queue`]: a pending release is retried rather than lost, a held record
-/// survives the restart it waits for with its attempt count, and an unreadable file is ignored.
+/// Restore the records a previous process left queued, once: a pending release is retried rather
+/// than lost, a held record survives the restart with its attempt count, and an unreadable file is
+/// ignored.
 fn restore_pending_releases() {
     let Some(path) = release_settings().store else {
         return;
@@ -409,10 +393,8 @@ fn restore_pending_releases() {
     }
 }
 
-/// Drop the per-agent tab records no live run, no held release record and no resumable job claims
-/// any more ([`crate::tools::chrome_tab_ledger`]). One durable read per boot, and fail-closed: a
-/// read that could not be made prunes nothing, since deleting a record is not a step a missing
-/// answer may authorize.
+/// Drop the per-agent tab records no live run, no held release record and no resumable job claims.
+/// Fail-closed: a read that could not be made prunes nothing.
 async fn prune_tab_records() {
     let Some(durable) = durable_resume_namespaces_checked().await else {
         return;
@@ -422,11 +404,9 @@ async fn prune_tab_records() {
     crate::tools::chrome_tab_ledger::prune(|namespace| protected.contains(namespace));
 }
 
-/// Write the whole queue — plus what the passes in flight hold ([`PARKED_RELEASES`]) — to the
-/// record file (compact JSON, atomic tmp+rename), both locks held across the write because two
-/// persists sharing one `.json.tmp` could publish a torn file. Fail-open: no storage root, a failed
-/// write or a nameless record leaves the previous file in place, never an empty one that would read
-/// as a drained queue.
+/// Write the whole queue — plus what passes in flight hold ([`PARKED_RELEASES`]) — to the record
+/// file (atomic tmp+rename), both locks held so two persists cannot publish a torn file. Fail-open:
+/// a failed write leaves the previous file, never an empty one that would read as drained.
 fn persist_pending_releases() {
     let Some(path) = release_settings().store else {
         return;
@@ -434,7 +414,7 @@ fn persist_pending_releases() {
     let parked = parked_releases().lock().unwrap_poison();
     let queue = pending_releases().lock().unwrap_poison();
     // Indexed by namespace rather than searched per record: the fold runs over the whole queue
-    // every pass, which is where the queue's size is paid for quadratically.
+    // every pass, which is where its size is paid for quadratically.
     let mut folded: Vec<PendingRunRelease> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for record in queue.iter().chain(parked.iter().map(|(_, record)| record)) {
@@ -477,7 +457,7 @@ fn epoch_secs() -> u64 {
 }
 
 /// Absolute epoch-seconds deadline for a record's remaining eligibility — what the file stores,
-/// since an `Instant` dies with the process that minted it.
+/// since an `Instant` dies with its process.
 fn eligibility_deadline(next_attempt_at: Instant) -> u64 {
     epoch_secs().saturating_add(
         next_attempt_at
@@ -486,9 +466,9 @@ fn eligibility_deadline(next_attempt_at: Instant) -> u64 {
     )
 }
 
-/// A persisted record as this process's eligibility instant. A held record re-mints its whole hold
-/// from THIS boot; every other is floored at the boot grace and clamped to the ladder's cap, since
-/// a further-out deadline would panic the add and take the release task down for the whole boot.
+/// A persisted record as this process's eligibility instant: a held one re-mints its whole hold
+/// from THIS boot, every other is floored at the boot grace and clamped to the ladder's cap, since
+/// a further-out deadline would panic the add.
 fn restored_eligibility(deadline: u64, held: bool) -> Instant {
     if held {
         return Instant::now() + RELEASE_HOLD_REDRIVEN_RUN;
@@ -499,15 +479,14 @@ fn restored_eligibility(deadline: u64, held: bool) -> Instant {
 }
 
 /// Release-queue driver (spawned as `chrome-run-releases`), restoring what a previous process left
-/// queued before it takes its first pass.
+/// queued before its first pass.
 pub async fn run_session_release_queue() {
     release_queue(crate::shutdown::shutdown_token()).await;
 }
 
 /// The loop against an explicit token, so a test can drive the real entry point: wake on an
-/// enqueue, on a live run's tracker going away, or on the next deadline, whichever comes first. It
-/// does not gate passes on `shutdown::aborting()` — every pass releases runs that already ended, so
-/// there is nothing a drain protects from it.
+/// enqueue, on a live run's tracker going away, or on the next deadline. It does not gate passes on
+/// `shutdown::aborting()` — every pass releases runs that already ended.
 async fn release_queue(shutdown: CancellationToken) {
     restore_pending_releases();
     // The restored records are in the queue above, so their namespaces count as protected here: the
@@ -523,8 +502,6 @@ async fn release_queue(shutdown: CancellationToken) {
     }
 }
 
-/// The driver's wait: until the next deadline, or forever when there is none — the loop is then
-/// woken by an enqueue, a live run's tracker going away, or shutdown.
 async fn wait_for_release_work() {
     match next_release_deadline() {
         Some(deadline) => {
@@ -535,10 +512,8 @@ async fn wait_for_release_work() {
 }
 
 /// When the release task must run again: the earliest queued retry not owned by a live run, the
-/// sweep's scheduled ask ([`ReclaimSchedule::next_at`]) and the let-go queue's retry, whichever
-/// comes first; `None` when none exists, and the loop then waits on a wake alone. There is no
-/// standing interval — each is an event's ask or a leftover's own retry, spaced by the same capped
-/// ladder.
+/// sweep's ask and the let-go queue's retry, whichever comes first; `None` when none exists, and
+/// the loop then waits on a wake alone.
 fn next_release_deadline() -> Option<Instant> {
     let sweep = reclaim_schedule().lock().unwrap_poison().next_at;
     pending_releases()
@@ -554,9 +529,7 @@ fn next_release_deadline() -> Option<Instant> {
         .min()
 }
 
-/// Take the records a pass may attempt: those whose hold or backoff elapsed, skipping any whose
-/// namespace a live run still owns ([`register_run_namespace`]), and any durable state still names
-/// for a resumable job ([`ProtectedNamespaces`]).
+/// Take the records a pass may attempt: those whose hold or retry elapsed and no live run owns.
 fn take_releasable() -> Vec<PendingRunRelease> {
     let now = Instant::now();
     let mut queue = pending_releases().lock().unwrap_poison();
@@ -565,8 +538,8 @@ fn take_releasable() -> Vec<PendingRunRelease> {
     while let Some(mut entry) = queue.pop_front() {
         let releasable = !run_namespace_is_live(&entry.namespace) && entry.next_attempt_at <= now;
         if releasable {
-            // A held record taken here has spent its hold, so it goes back ordinary: from now on it
-            // is a rung of the retry ladder and nothing protects it as if a run could return.
+            // A held record taken here has spent its hold, so it goes back ordinary: from here on
+            // it is a rung of the ladder.
             entry.held = false;
             taken.push(entry);
         } else {
@@ -578,22 +551,20 @@ fn take_releasable() -> Vec<PendingRunRelease> {
 }
 
 struct RecordDisposition {
-    /// Names the browser did not settle (`Retry`) or the pass never asked about (no binary to ask):
-    /// the record stays queued for exactly these.
+    /// Names the browser did not settle (`Retry`) or the pass never asked about: the record stays
+    /// queued for exactly these.
     retry: Vec<String>,
     /// Retried names the browser ANSWERED for and did not remove ([`RetryLeg::LeftOpen`]) — kept
     /// apart because their answer is what the record counts and reports.
     left_open: Vec<String>,
     /// Names the record is done with: not the extension's to remove, or left standing
-    /// [`MAX_LEFT_OPEN_ATTEMPTS`] times. Reported with the run, then dropped — the reclaim sweep
-    /// keeps examining their group at [`STUCK_REVISIT`].
+    /// [`MAX_LEFT_OPEN_ATTEMPTS`] times. Reported with the run, then dropped.
     unclosable: Vec<String>,
 }
 
-/// Decide one record's fate from the pass's answers: a name settled as gone is dropped, one that is
-/// not the extension's to remove is a leftover to report, one answered for and left open is retried
-/// and reported, and anything else stays queued. A record's own count concludes the left-open
-/// names: at most one such answer per pass, at [`MAX_LEFT_OPEN_ATTEMPTS`], never reset.
+/// Decide one record's fate: a name settled gone is dropped, one not the extension's to remove is a
+/// leftover, one answered for and left open is retried and reported, anything else stays queued. At
+/// most one left-open answer per pass counts, never reset.
 fn record_disposition(
     entry: &mut PendingRunRelease,
     outcomes: &HashMap<String, TabOutcome>,
@@ -636,8 +607,8 @@ fn record_disposition(
 }
 
 /// The records one release pass took out of the queue, parked ([`PARKED_RELEASES`]) under the
-/// pass's id so the durable file still describes them: a record out of both would be stranded — the
-/// failure this mechanism exists to prevent. `Drop` puts back whatever it did not reconcile.
+/// pass's id so the durable file still describes them: a record out of both would be stranded.
+/// `Drop` puts back what it did not reconcile.
 struct ReleasePass {
     /// This pass's identity in [`PARKED_RELEASES`]: it unparks its own records, never a peer's.
     id: u64,
@@ -649,8 +620,7 @@ struct ReleasePass {
 
 impl ReleasePass {
     /// The records a pass may attempt, or `None` when nothing is due. They stay parked while the
-    /// pass holds them out of the queue, and the parked lock is held across the pop too, so a
-    /// persist never sees them in neither.
+    /// pass holds them, and the parked lock is held across the pop too.
     fn take() -> Option<Self> {
         let mut parked = parked_releases().lock().unwrap_poison();
         let records = take_releasable();
@@ -675,7 +645,7 @@ impl ReleasePass {
         mut finish: impl FnMut(PendingRunRelease, RecordDisposition),
     ) {
         // Popped one at a time, so a panic in `finish` still leaves the records it never reached
-        // for the `Drop` guard. `finish` must not panic: only the parking keeps the record alive.
+        // for the `Drop` guard.
         while let Some(mut entry) = self.records.pop() {
             self.in_flight = Some(entry.namespace.clone());
             let disposition = record_disposition(&mut entry, outcomes);
@@ -687,8 +657,7 @@ impl ReleasePass {
     }
 
     /// Stop parking this pass's records: the ones `finish` dropped are gone and the ones it
-    /// re-queued are back in the queue, which is what the file carries. `keep` is the namespace a
-    /// mid-panic `finish` held, the one record that must stay parked.
+    /// re-queued are back in the queue. `keep` is the namespace a mid-panic `finish` held.
     fn unpark(&self, keep: Option<&str>) {
         parked_releases()
             .lock()
@@ -702,9 +671,8 @@ impl Drop for ReleasePass {
         if self.reconciled {
             return;
         }
-        // The pass never finished: every record not yet handed to `finish` is put back (`Retry`
-        // cannot shorten an eligibility that arrived meanwhile) and unparked, so the file carries
-        // it again.
+        // The pass never finished: every record not yet handed to `finish` is put back and
+        // unparked.
         for entry in self.records.drain(..) {
             merge_record(entry, Eligibility::Retry);
         }
@@ -714,8 +682,8 @@ impl Drop for ReleasePass {
     }
 }
 
-/// One pass over the due records plus the reclaim sweep: [`attempt_pass`] does the work, this only
-/// collects the sweep's names, reads the durable resume set once and reports what stayed open.
+/// One pass over the due records plus the reclaim sweep: [`attempt_pass`] does the work; this
+/// collects the sweep's names and reports what stayed open.
 async fn release_due() {
     let cli = release_cli();
     let deadline = Instant::now() + release_settings().attempt_timeout;
@@ -730,8 +698,7 @@ async fn release_due() {
         Vec::new()
     };
     let mut protected = ProtectedNamespaces::snapshot(&durable);
-    // The session this pass runs the reclaim sweep's browser reads in ([`read_session`]); the close
-    // reads each profile's groups through one of their own names.
+    // The session this pass runs the reclaim sweep's reads in ([`read_session`]).
     let session = read_session(pass.as_ref());
     let ask = reclaim_names(cli.as_deref(), &session, &protected, deadline, sweep_due).await;
     let issues = attempt_pass(cli.as_deref(), pass, &ask, &mut protected, deadline).await;
@@ -739,12 +706,7 @@ async fn release_due() {
 }
 
 /// The session the reclaim sweep's profile-blind read runs in: a name the work itself already has,
-/// so a pass with one opens no page of its own. The records the pass took come first — those are the
-/// tabs being closed — then the first name any queued or parked record carries, which is the run's
-/// own session. A page our read opens in that group is removed by the record's own close, unless the
-/// namespace is protected then. [`OWN_SESSION`] is what is left for a pass with no name to borrow:
-/// our own scratch group. (The close itself reads each profile's groups in one of their own names —
-/// [`crate::tools::chrome_tabs::close_sessions`].)
+/// so the pass opens no page of its own. [`OWN_SESSION`] is left for a pass with no name to borrow.
 fn read_session(pass: Option<&ReleasePass>) -> String {
     if let Some(name) = pass
         .and_then(|pass| pass.records.first())
@@ -764,10 +726,8 @@ fn read_session(pass: Option<&ReleasePass>) -> String {
 }
 
 /// Close the browser's tabs for `names`, except the ones a run may own again right now. `protected`
-/// is refreshed here with the live map and the held records as they are immediately before the
-/// close: the sweep above spends a browser read (seconds), and a run that registers in that window
-/// owns its tabs. (`close_sessions` re-asks at each act — see
-/// [`crate::tools::chrome_tabs::OwnedAgain`].)
+/// is refreshed here, immediately before the close: the sweep above spends a browser read
+/// (seconds), and a run that registers in that window owns its tabs.
 async fn close_unprotected(
     cli: Option<&Path>,
     names: &[String],
@@ -784,7 +744,7 @@ async fn close_unprotected(
         .cloned()
         .collect();
     // What the close asks right before each act: the live map and the held records as they are
-    // then. The durable half is what the pass snapshotted once and cannot change inside one pass.
+    // then.
     let owned_again = ProtectedNamespaces::protects_live_or_held;
     chrome_tabs::close_sessions(cli, &unprotected, deadline, &owned_again)
         .await
@@ -792,11 +752,10 @@ async fn close_unprotected(
         .collect()
 }
 
-/// Close one tab of a LIVE agent run because the run went over its per-agent tab cap, and say
-/// whether the browser confirmed the group is gone. Only `session` is asked for and matched
-/// exactly, so no other run's tabs and none of the owner's can be touched; the caller's namespace
-/// is exempt from the live-run guard, or every eviction would be a no-op. Off the agent's path,
-/// bounded by [`ATTEMPT_TIMEOUT`].
+/// Close one tab of a LIVE agent run that went over its per-agent tab cap, and say whether the
+/// browser confirmed the group gone. Only `session` is asked for, matched exactly, so no other
+/// run's tabs and none of the owner's can be touched; the caller's namespace is exempt from the
+/// live-run guard. Off the agent's path, bounded by [`ATTEMPT_TIMEOUT`].
 pub(crate) async fn evict_agent_tab(namespace: &str, session: &str) -> bool {
     let Some(cli) = release_cli() else {
         return false;
@@ -816,17 +775,14 @@ pub(crate) async fn evict_agent_tab(namespace: &str, session: &str) -> bool {
         .is_some_and(|(_, outcome)| matches!(outcome, chrome_tabs::TabOutcome::Gone));
     if gone {
         // The group is gone, but chrome-use's session record still pins the tab it created, and the
-        // name must stay good for a new page: retire the record, or a later `open` on the name
-        // fails on a target the relay no longer holds. A stop that does not settle is asked once
-        // more — this runs off the agent's path, so the retry costs nothing. Past that, the run's
-        // own release retires the record; the let-go queue cannot stop a live run's session.
+        // name must stay good for a new page: retire the record, or a later `open` fails on a
+        // target the relay no longer holds.
         for _ in 0..2 {
             let outcome = chrome_tabs::forget_settled_sessions(
                 &cli,
                 std::slice::from_ref(&name),
-                // The eviction's own deadline, not a fresh one: a stop is spawned with the whole
-                // bound only when the budget still holds it, so `tried` keeps meaning the helper
-                // answered.
+                // The eviction's own deadline, not a fresh one: a stop gets the whole bound only
+                // when the budget still holds it.
                 deadline,
                 &|_: &str| false,
             )
@@ -839,10 +795,8 @@ pub(crate) async fn evict_agent_tab(namespace: &str, session: &str) -> bool {
     gone
 }
 
-/// Hand the sessions the browser confirmed gone to the let-go step: those tabs are closed, so the
-/// session ended, and its chrome-use record, its daemon and its profile pin end with it. A name a run
-/// owns again by the time the browser answered is left to that run's own release — a run
-/// re-dispatched while the close ran registers now, and its tabs must not be let go under it.
+/// Hand the sessions the browser confirmed gone to the let-go step: those tabs are closed, so their
+/// chrome-use records and profile pins end with them.
 async fn let_go_gone(
     cli: Option<&Path>,
     names: &[String],
@@ -869,23 +823,18 @@ async fn let_go_gone(
 /// when its let-go was not confirmed, and never a run's tab.
 ///
 /// [`LetGoOutcome`]'s classes decide: a stop not settled is charged another attempt, one given no
-/// whole bound keeps its rung, one a run owns again leaves the queue (its own end hands over its
-/// release), and [`chrome_tabs::OWN_SESSION`] waits for the call holding it and is dropped by
-/// neither bound. The wait is the highest rung held, floored at one whole stop when anything was
-/// deferred ([`BUSY_FORGET_FLOOR`]). The queue is never taken out of its slot, so an overlapping
-/// pass takes no names with it.
+/// whole bound keeps its rung, one a run owns again leaves the queue, and
+/// [`chrome_tabs::OWN_SESSION`] waits for the call holding it.
 async fn forget_settled(cli: &Path, just_settled: &[String], deadline: Instant) {
     let mut todo: Vec<(String, u32)> = pending_forget().lock().unwrap_poison().clone();
-    // The names this pass takes out of the live queue, read BEFORE the cap below trims them: a
-    // queued name the cap drops must not be written back by the merge at the end, or the cap would
-    // be undone and the queue would churn instead of settling on the oldest names.
+    // The names this pass takes out of the live queue, read BEFORE the cap trims them: a name the
+    // cap drops must not be written back by the merge at the end.
     let snapshot: HashSet<String> = todo.iter().map(|(name, _)| name.clone()).collect();
     // First-seen wins, so a name already waiting keeps the attempts it has run up.
     todo.extend(just_settled.iter().map(|name| (name.clone(), 0)));
     dedupe_and_bound_forgotten(&mut todo);
     if todo.is_empty() {
-        // Nothing to try. Only a queue that is still empty loses its retry — a pass that overlapped
-        // this one armed its own for whatever it queued.
+        // Nothing to try. Only a queue that is still empty loses its retry.
         let queue = pending_forget().lock().unwrap_poison();
         if queue.is_empty() {
             *forget_retry().lock().unwrap_poison() = None;
@@ -897,19 +846,16 @@ async fn forget_settled(cli: &Path, just_settled: &[String], deadline: Instant) 
     // let-go step must never race one.
     let owned_again = ProtectedNamespaces::protects_live_or_held;
     let left = chrome_tabs::forget_settled_sessions(cli, &names, deadline, &owned_again).await;
-    // A name this pass let go is a session that ended, so its profile pin ends with it — one store
-    // pass for the whole set. The helper's own answer says which names those were.
+    // A name this pass let go is a session that ended, so its profile pin ends with it.
     crate::chrome::profile::forget_all(left.settled.iter().map(String::as_str));
     let mut kept: Vec<(String, u32)> = Vec::new();
     for (name, attempts) in todo {
         if left.owned.contains(&name) {
-            // A name a run owns again leaves this queue instead of climbing it: its own end hands
-            // over its own release, so nothing here is waiting for us.
+            // A name a run owns again leaves this queue instead of climbing it.
             continue;
         }
         if left.deferred.contains(&name) || left.busy.contains(&name) {
-            // Nothing was asked of the helper — no whole bound fitted, or a call of ours held the
-            // session — so nothing is charged and the rung stays as it is.
+            // Nothing was asked of the helper, so nothing is charged and the rung stays as it is.
             kept.push((name, attempts));
             continue;
         }
@@ -917,8 +863,7 @@ async fn forget_settled(cli: &Path, just_settled: &[String], deadline: Instant) 
             continue; // let go: the helper stopped the session and dropped its record
         }
         let attempts = attempts.saturating_add(1);
-        // The one name the bound never drops is this module's own scratch session (see
-        // [`MAX_FORGET_ATTEMPTS`]).
+        // The one name the bound never drops is this module's own scratch session.
         if attempts >= MAX_FORGET_ATTEMPTS && name != chrome_tabs::OWN_SESSION {
             info!(
                 session = %name,
@@ -931,14 +876,11 @@ async fn forget_settled(cli: &Path, just_settled: &[String], deadline: Instant) 
         }
         kept.push((name, attempts));
     }
-    // What is left drives its own retry ([`forget_retry_at`]): a session the helper would not stop
-    // is tried again without an event arming one, and once nothing is left nothing is scheduled.
+    // What is left drives its own retry ([`forget_retry_at`]).
     let deferred_behind_call = !left.busy.is_empty();
     let mut queue = pending_forget().lock().unwrap_poison();
     // What the pass leaves: the names it held, minus what it let go or found a run owning again,
-    // plus whatever an overlapping pass queued while the stops ran — the snapshot tells the two
-    // apart, so the cap's own dropped names are not added back. The queue was never taken out, so
-    // nothing else may be removed, and a count only ever climbs.
+    // plus whatever an overlapping pass queued.
     let mut merged = kept;
     merged.extend(
         queue
@@ -956,8 +898,7 @@ async fn forget_settled(cli: &Path, just_settled: &[String], deadline: Instant) 
     let most_attempts = queue.iter().map(|(_, attempts)| *attempts).max();
     let retry_at = most_attempts.map(|attempts| Instant::now() + release_backoff(attempts));
     *forget_retry().lock().unwrap_poison() = if deferred_behind_call {
-        // Nothing is owed until the call holding the session is done, and waking at the base gap
-        // would only bring the driver back to defer again (see [`BUSY_FORGET_FLOOR`]).
+        // Nothing is owed until the call holding the session is done.
         let floor = Instant::now() + BUSY_FORGET_FLOOR;
         Some(retry_at.map_or(floor, |at| at.max(floor)))
     } else {
@@ -966,10 +907,8 @@ async fn forget_settled(cli: &Path, just_settled: &[String], deadline: Instant) 
 }
 
 /// Put `name` in the let-go queue for the driver's next attempt, keeping the place and attempts a
-/// name already has, and arm the queue's own retry deadline so a name queued by a pass whose tail
-/// runs out still has an attempt behind it. While no chrome-use binary resolves no pass runs the
-/// queue at all, so such a name waits for the next event — all a pass with no binary could do
-/// anyway.
+/// name already has, and arm the queue's retry deadline. While no chrome-use binary resolves no
+/// pass runs the queue, so such a name waits for the next event.
 fn queue_forget(name: &str) {
     let mut queue = pending_forget().lock().unwrap_poison();
     if queue.iter().any(|(queued, _)| queued == name) {
@@ -980,41 +919,35 @@ fn queue_forget(name: &str) {
     *forget_retry().lock().unwrap_poison() = Some(Instant::now() + release_backoff(0));
 }
 
-/// When the let-go queue must be tried again; `None` while it is empty — a queue whose work is done
-/// schedules nothing.
+/// When the let-go queue must be tried again; `None` while it is empty.
 static FORGET_RETRY: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 fn forget_retry() -> &'static Mutex<Option<Instant>> {
     FORGET_RETRY.get_or_init(|| Mutex::new(None))
 }
 
-/// The queue's own retry deadline, as [`next_release_deadline`] reads it: `None` while no
-/// chrome-use binary is resolvable, because no pass can run the queue then. A deadline left over
-/// from before the binary went away (a self-update swap, a removed install) would otherwise read as
-/// due for the rest of the process and spin the driver. The stored deadline stays where it is, and
-/// nothing wakes the driver for this alone.
+/// The queue's own retry deadline: `None` while no chrome-use binary is resolvable, because a
+/// deadline left over from before the binary went away would read as due forever and spin the
+/// driver.
 fn forget_retry_at() -> Option<Instant> {
     release_cli()?;
     *forget_retry().lock().unwrap_poison()
 }
 
-/// Cap on the sessions waiting to be let go: a burst the helper will not stop must not grow the
-/// queue without bound, so past the cap the oldest names go — chrome-use's own `~/.chrome-use`
-/// bookkeeping, never a run's tab and never this module's own scratch session. Each stop is a
-/// session daemon being shut down, so the queue is what keeps a burst waiting its turn.
+/// Cap on the sessions waiting to be let go: past it the oldest names go — chrome-use's own
+/// bookkeeping, never a run's tab and never this module's scratch session.
 const MAX_PENDING_FORGET: usize = 64;
 /// Floor on the wake the queue arms when a pass found a call of ours still running in a name's
 /// session ([`crate::tools::chrome_tabs::LetGoOutcome::busy`]): the pass holding it spends one
 /// whole `session stop` right after, so waking at the base gap would only defer again.
 const BUSY_FORGET_FLOOR: Duration = crate::chrome::SESSION_STOP_TIMEOUT;
 /// How many attempts may fail to let one session go before it leaves the queue with one `info!`.
-/// That trace is not a row the Issues view is owed — the scratch session's own row is filed by
-/// `chrome_tabs`'s caller. [`chrome_tabs::OWN_SESSION`] is the one name the bound never drops: what
-/// it leaves is a group in the owner's strip, so the queue's own deadline retries it.
+/// [`chrome_tabs::OWN_SESSION`] is the one name the bound never drops: what it leaves is a group in
+/// the owner's strip.
 const MAX_FORGET_ATTEMPTS: u32 = 5;
 
 /// Keep `names` in first-seen order without repeats, bounded by [`MAX_PENDING_FORGET`]: what the
-/// cap drops is chrome-use's per-session bookkeeping — never a run's tab.
+/// cap drops is chrome-use's own bookkeeping.
 fn dedupe_and_bound_forgotten(names: &mut Vec<(String, u32)>) {
     let mut seen: HashSet<String> = HashSet::with_capacity(names.len());
     names.retain(|(name, _)| seen.insert(name.clone()));
@@ -1073,10 +1006,7 @@ fn record_names(pass: &ReleasePass) -> Vec<String> {
 }
 
 /// What the reclaim sweep's names came to: how many it closed, and the reports the rest owe. A
-/// reclaimed group belongs to no record, so its namespace comes from the group's own session name
-/// and its run from [`evicted_run`]. A name the browser did not settle is remembered as stuck with
-/// its revisit armed, and an ask that answered nothing keeps one armed too. All answered leaves the
-/// ladder at its floor.
+/// reclaimed group's namespace comes from its own session name, its run from [`evicted_run`].
 fn reclaim_issues(
     reclaim: &[String],
     answered: bool,
@@ -1111,7 +1041,7 @@ fn reclaim_issues(
         }
     }
     // One ask, one rung: the sweep's failure is the pass, not how many names went unanswered. All
-    // settled leaves the ladder at its floor; a failed read charged it itself.
+    // settled leaves the ladder at its floor.
     if silent {
         reclaim_unfinished();
     } else if answered {
@@ -1121,7 +1051,7 @@ fn reclaim_issues(
 }
 
 /// Remember that nothing here is worth asking about `namespace` for a while: the entry expires
-/// after [`STUCK_REVISIT`], and its revisit stays armed so a recovered browser is looked at again.
+/// after [`STUCK_REVISIT`], with its revisit armed.
 fn park_stuck(namespace: &str) {
     stuck_namespaces()
         .lock()
@@ -1130,7 +1060,6 @@ fn park_stuck(namespace: &str) {
     schedule_reclaim_revisit();
 }
 
-/// One report about a reclaimed group: namespace from the name, run from [`evicted_run`].
 fn reclaimed_issue(name: &str, namespace: &str, kind: IssueKind) -> Issue {
     Issue {
         kind,
@@ -1140,12 +1069,9 @@ fn reclaimed_issue(name: &str, namespace: &str, kind: IssueKind) -> Issue {
     }
 }
 
-/// Let go of this product's own browser-read session ([`chrome_tabs::OWN_SESSION`]) if a pass of
-/// ours used it, and surface the one state that is ours: `false` from
-/// [`chrome_tabs::release_own_session`] means the browser did not confirm the scratch group gone —
-/// a read may itself have failed — and the row says that. An unconfirmed let-go is queued for the
-/// graceful `session stop` the let-go step runs a few lines later, the route that closes the tabs
-/// the extension's ledger no longer reaches.
+/// Let go of this product's own browser-read session ([`chrome_tabs::OWN_SESSION`]) if a pass used
+/// it, and surface the one state that is ours: `false` means the browser did not confirm the
+/// scratch group gone. An unconfirmed let-go is queued for the graceful `session stop`.
 async fn let_go_own_session(cli: &Path, deadline: Instant) {
     if chrome_tabs::release_own_session(cli, deadline).await {
         return;
@@ -1172,8 +1098,7 @@ async fn let_go_own_session(cli: &Path, deadline: Instant) {
 }
 
 /// One row for a host whose browser answers settle nothing this route acts on — filed at most once,
-/// only after such an answer happened, since it settles no name and must not stay a `debug!` that
-/// ages out.
+/// only after such an answer happened.
 async fn report_unreadable_answers() {
     if !chrome_tabs::saw_unreadable_answer() {
         return;
@@ -1196,8 +1121,7 @@ async fn report_unreadable_answers() {
 }
 
 /// Drop the tab record of a release that concluded with every name confirmed gone — unless the run
-/// came alive again while the pass ran. A release with unclosable leftovers keeps its entry: its
-/// tabs may stand.
+/// came alive again while the pass ran.
 fn conclude_released_record(namespace: &str) {
     if ProtectedNamespaces::protects_live_or_held(namespace) {
         return;
@@ -1205,11 +1129,9 @@ fn conclude_released_record(namespace: &str) {
     crate::tools::chrome_tab_ledger::forget_namespace(namespace);
 }
 
-/// One pass over the records a [`ReleasePass`] took plus the names the reclaim sweep found: every
-/// name goes to the browser in one batched call, its answers decide each record's fate, and the
-/// reports the Issues view is owed come back. [`ReleasePass`] puts back what the pass could not
-/// finish. This product's own browser-read session, if used, is let go right after the close —
-/// before the let-go step, which can spend what is left of the budget on children of its own.
+/// One pass over the records a [`ReleasePass`] took plus the reclaim sweep's names: every name goes
+/// to the browser in one batched call, its answers decide each record's fate, and the owed reports
+/// come back.
 async fn attempt_pass(
     cli: Option<&Path>,
     mut pass: Option<ReleasePass>,
@@ -1219,8 +1141,6 @@ async fn attempt_pass(
 ) -> Vec<Issue> {
     let names = pass_names(ask, pass.as_ref());
     if names.is_empty() {
-        // Nothing due and nothing to reclaim: only the let-go steps, and the answered ask resets
-        // the ladder.
         if ask.answered {
             reset_reclaim_failures();
         }
@@ -1241,8 +1161,8 @@ async fn attempt_pass(
         let_go_own_session(cli, deadline).await;
     }
 
-    // Let go of the settled sessions' chrome-use records and daemons — the close leaves both
-    // behind — but never a name a run owns again by the time the browser answered.
+    // Let go of the settled sessions' chrome-use records and daemons — the close leaves both behind
+    // — but never a name a run owns again by the time the browser answered.
     let_go_gone(cli, &names, &outcomes, deadline).await;
 
     let mut issues: Vec<Issue> = Vec::new();
@@ -1258,7 +1178,6 @@ async fn attempt_pass(
     if let Some(pass) = pass.as_mut() {
         pass.reconcile(&outcomes, |mut entry, disposition| {
             let unclosable = disposition.unclosable.len();
-            // One row per name, the kind being the browser's own answer about it.
             let reported = disposition
                 .unclosable
                 .into_iter()
@@ -1324,18 +1243,12 @@ async fn attempt_pass(
 }
 
 /// Last-chance pass for the shutdown and self-update paths: spends at most `budget` closing every
-/// record whose hold/retry elapsed, then returns. It runs no reclaim sweep and files no leftover
-/// row — the next boot owns both — though it can owe the row for this module's own scratch session,
-/// and reaches the let-go queue too (best-effort: the budget is below one whole stop). A held
-/// record waits for a run the restart may re-drive, and the retry ladder's count is not charged; a
-/// left-open answer the browser gave is, so a repeated one still concludes, and the record is kept
-/// for the next boot to report.
+/// record whose hold/retry elapsed, then returns. No reclaim sweep, no leftover row — the next boot
+/// owns both — though it can owe the row for our own scratch session.
 async fn flush_pending_run_releases(budget: Duration) {
     let deadline = Instant::now() + budget;
     let cli = release_cli();
     let Some(mut pass) = ReleasePass::take() else {
-        // No record is due, but the let-go queue may still hold a name: its last chance before
-        // exit.
         if let Some(cli) = cli.as_deref() {
             forget_settled(cli, &[], deadline).await;
         }
@@ -1346,17 +1259,14 @@ async fn flush_pending_run_releases(budget: Duration) {
     let mut protected = ProtectedNamespaces::snapshot(&durable);
     let outcomes = close_unprotected(cli.as_deref(), &names, &mut protected, deadline).await;
     if let Some(cli) = cli.as_deref() {
-        // This product's own session, if the pass used it, goes before the process does.
         let_go_own_session(cli, deadline).await;
-        // A session whose tabs the browser confirmed gone ended here, so its let-go and its profile
-        // pin end with it — a shutdown must not leave a pin for the idle prune. The budget is below
-        // one whole stop, so the stop is best-effort.
+        // A session whose tabs the browser confirmed gone ended here, so its let-go and profile pin
+        // end with it — a shutdown must not leave a pin for the idle prune.
         let_go_gone(Some(cli), &names, &outcomes, deadline).await;
     }
     let mut released = 0usize;
     let mut still_open = 0usize;
     pass.reconcile(&outcomes, |mut entry, disposition| {
-        // Only a `Gone` answer is settled; anything else stays in the record for the next boot.
         let keep: Vec<String> = disposition
             .retry
             .into_iter()
@@ -1378,17 +1288,14 @@ async fn flush_pending_run_releases(budget: Duration) {
 }
 
 /// The chrome half of a shutdown, called by both shutdown paths: release what ended runs left
-/// queued, and close nothing else — a session ends by its own lifetime or an explicit `session
-/// stop`.
+/// queued, and close nothing else.
 pub async fn flush_ended_run_chrome_releases() {
     flush_pending_run_releases(SHUTDOWN_RELEASE_FLUSH_BUDGET).await;
 }
 
 /// Names of the live agent tab groups the sweep owns this pass: every group titled under
 /// [`AGENT_TAB_PREFIX`] whose namespace no run may still own and none that already got a verdict
-/// ([`stuck`]). `due` is the caller's own read of [`reclaim_due`], taken before the pass. Only the
-/// names a queue or parked record still holds are left to that record ([`claimed_names`]); a name
-/// the record dropped is the sweep's again, so a recovered browser still gets its group closed.
+/// ([`stuck`]). `due` is the caller's own read of [`reclaim_due`], taken before the pass.
 async fn reclaim_names(
     cli: Option<&Path>,
     session: &str,
@@ -1399,19 +1306,14 @@ async fn reclaim_names(
     if !due {
         return ReclaimAsk::unanswered();
     }
-    // Every due sweep, before the browser is read: a verdict expires with its window even when
-    // unread.
     prune_stuck();
     let Some(cli) = cli else {
-        // No binary right now: the owed ask goes up the ladder rather than standing at once.
         reclaim_unfinished();
         return ReclaimAsk::unanswered();
     };
-    // Built directly rather than through the live/held pair: it keeps a second driver off record
-    // names.
     let claimed = claimed_names();
     // One pass per pinned profile: a group lives in its session's profile, and an `extension call`
-    // reaches only the profile its own session is bound to.
+    // reaches only that profile.
     let mut names = Vec::new();
     let mut answered = false;
     let mut failure = None;
@@ -1452,8 +1354,6 @@ async fn reclaim_names(
         }
     } else {
         reclaim_unfinished();
-        // No ownership door: the sweep cannot enumerate groups, and the Issues view is owed
-        // that.
         if chrome_tabs::ownership_door_missing(cli, session, deadline).await {
             report_once(
                 NO_DOOR_MESSAGE,
@@ -1489,10 +1389,8 @@ impl ReclaimAsk {
 }
 
 /// When the reclaim sweep may ask the browser again, and how many consecutive asks it could not get
-/// answered. `next_at` is `Some` exactly while something is unfinished or an event armed one;
-/// `failures` is the ladder rung a failed ask is spaced by, kept so a downed browser is not
-/// re-shovelled. The schedule starts with NOTHING armed: a start that finds nothing pending must
-/// not open a page, and nothing here is timed.
+/// answered. `next_at` is `Some` exactly while something is unfinished or an event armed one; the
+/// schedule starts with NOTHING armed.
 #[derive(Default)]
 struct ReclaimSchedule {
     next_at: Option<Instant>,
@@ -1503,7 +1401,6 @@ fn reclaim_schedule() -> &'static Mutex<ReclaimSchedule> {
     RECLAIM.get_or_init(|| Mutex::new(ReclaimSchedule::default()))
 }
 
-/// Arm an ask at `at`, keeping whichever ask is already sooner.
 fn arm_reclaim_at(at: Instant) {
     let mut schedule = reclaim_schedule().lock().unwrap_poison();
     schedule.next_at = Some(schedule.next_at.map_or(at, |old| old.min(at)));
@@ -1521,26 +1418,22 @@ fn next_reclaim_revisit() -> Option<Instant> {
         .min()
 }
 
-/// Arm an ask now: a run end queued names, leaving the failure count to space the next ask.
 fn schedule_reclaim_now() {
     arm_reclaim_at(Instant::now());
 }
 
-/// Arm a revisit [`STUCK_REVISIT`] away: a leftover the sweep could not close is owed another look.
 fn schedule_reclaim_revisit() {
     arm_reclaim_at(Instant::now() + STUCK_REVISIT);
 }
 
 /// How long a namespace the sweep concluded nothing can close is left alone before the full close
-/// is tried again: a verdict saves a stop per name plus two reads on every sweep, and still
-/// expires.
+/// is tried again.
 const STUCK_REVISIT: Duration = Duration::from_mins(30);
 
 fn stuck_namespaces() -> &'static Mutex<HashMap<String, Instant>> {
     STUCK_NAMESPACES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Whether the sweep may skip `namespace`: a verdict was reached less than [`STUCK_REVISIT`] ago.
 fn stuck(namespace: &str) -> bool {
     let mut stuck = stuck_namespaces().lock().unwrap_poison();
     match stuck.get(namespace) {
@@ -1553,7 +1446,6 @@ fn stuck(namespace: &str) -> bool {
     }
 }
 
-/// Drop the verdicts whose [`STUCK_REVISIT`] window passed, so one never read again still expires.
 fn prune_stuck() {
     let now = Instant::now();
     stuck_namespaces()
@@ -1563,13 +1455,9 @@ fn prune_stuck() {
 }
 
 /// Whether the sweep may ask the browser this pass: only once the ask the schedule carries is due.
-/// Nothing arms one by itself, so it exists only while something is unfinished or an event armed
-/// one.
 fn reclaim_due() -> bool {
     let mut schedule = reclaim_schedule().lock().unwrap_poison();
     match schedule.next_at {
-        // The pass that takes an ask runs it: clearing it here keeps one armed meanwhile for the
-        // next wake.
         Some(at) if at <= Instant::now() => {
             schedule.next_at = None;
             true
@@ -1578,8 +1466,7 @@ fn reclaim_due() -> bool {
     }
 }
 
-/// A clean ask: only what the sweep's own leftovers owe stays scheduled — the earliest parked
-/// revisit. Deriving it from the verdicts lets a revisit survive a clean ask in between.
+/// A clean ask: only the earliest parked revisit stays scheduled, derived from the verdicts.
 fn reclaim_answered() {
     let revisit = next_reclaim_revisit();
     let mut schedule = reclaim_schedule().lock().unwrap_poison();
@@ -1588,14 +1475,10 @@ fn reclaim_answered() {
     }
 }
 
-/// Leave the ladder at its floor: the last ask was answered and nothing of the sweep's is
-/// unfinished.
 fn reset_reclaim_failures() {
     reclaim_schedule().lock().unwrap_poison().failures = 0;
 }
 
-/// Charge the ladder and space the next ask by it, capped at [`RELEASE_RETRY_CAP`], keeping a
-/// sooner ask.
 fn reclaim_unfinished() {
     let failures = {
         let mut schedule = reclaim_schedule().lock().unwrap_poison();
@@ -1606,11 +1489,9 @@ fn reclaim_unfinished() {
 }
 
 /// Namespaces durable state says a run may still be rebuilt under: the roster agent ids of every
-/// job not yet terminalized, minus the slots that already finished. A cut round resumes IN PLACE
-/// from its stored roster, so its remaining slots come back under the very chrome namespaces they
-/// had. Nothing else durable does this: a parallel round's ids carry a random suffix, and a session
-/// pin is continuity for the SESSION, not a promise the run comes back. Fail-open: no store or a
-/// failed read is a `debug!`.
+/// job not yet terminalized, minus finished slots. A cut round resumes IN PLACE, so its remaining
+/// slots come back under the same chrome namespaces. Fail-open: no store or a failed read is a
+/// `debug!`.
 async fn durable_resume_namespaces() -> Vec<String> {
     durable_resume_namespaces_checked()
         .await
@@ -1618,7 +1499,7 @@ async fn durable_resume_namespaces() -> Vec<String> {
 }
 
 /// [`durable_resume_namespaces`], but `None` when no answer could be made: a caller that DELETES
-/// durable state must not read a failed read as "nothing claims this" ([`prune_tab_records`]).
+/// durable state must not read a failed read as "nothing claims this".
 async fn durable_resume_namespaces_checked() -> Option<Vec<String>> {
     let store = crate::session::SESSIONS.get()?;
     match crate::jobs::resumable_roster_agent_ids(&store.conn).await {
@@ -1639,7 +1520,7 @@ async fn durable_resume_namespaces_checked() -> Option<Vec<String>> {
 }
 
 /// The session names every record queued or in a pass still holds — matched EXACTLY, because record
-/// names ARE the physical session names. A name the record still carries is left to its own pass.
+/// names ARE the physical session names.
 fn claimed_names() -> HashSet<String> {
     let parked = parked_releases().lock().unwrap_poison();
     let queue = pending_releases().lock().unwrap_poison();
@@ -1650,22 +1531,15 @@ fn claimed_names() -> HashSet<String> {
         .collect()
 }
 
-/// The namespaces a close must leave alone, snapshotted once per pass: every run live right now,
-/// every queued record still inside its hold, and `durable` — the ids of a not-yet-terminalized
-/// job's unfinished slots. The live half is re-read before the close and at every act; the durable
-/// half is bounded by the stale-job purge, where a frozen job is purge-immune. Members are
-/// namespaces, matched as a prefix.
+/// The namespaces a close must leave alone, snapshotted once per pass: every run live now, every
+/// queued record inside its hold, and `durable` — a not-yet-terminalized job's unfinished slots.
 struct ProtectedNamespaces {
     namespaces: Vec<String>,
 }
 
 impl ProtectedNamespaces {
-    /// Every namespace a close must leave alone this pass: the live map, the held records,
-    /// `durable`.
     fn snapshot(durable: &[String]) -> Self {
         let now = Instant::now();
-        // Each lock is taken alone: `take_releasable` holds the queue lock while reading the live
-        // map.
         let live: Vec<String> = live_run_namespaces()
             .lock()
             .unwrap_poison()
@@ -1685,13 +1559,10 @@ impl ProtectedNamespaces {
         protected
     }
 
-    /// The live map and the held records only — the set a step that must not race a run re-reads in
-    /// one go.
     fn live_and_held() -> Self {
         Self::snapshot(&[])
     }
 
-    /// Whether the LIVE map or a HELD record protects `name` now — what a close asks at each act.
     fn protects_live_or_held(name: &str) -> bool {
         let live = live_run_namespaces().lock().unwrap_poison();
         if live
@@ -1713,8 +1584,6 @@ impl ProtectedNamespaces {
         self.namespaces.extend(Self::live_and_held().namespaces);
     }
 
-    /// Whether `name` belongs to a namespace some run may still own — also asked of a namespace
-    /// itself.
     fn contains(&self, name: &str) -> bool {
         self.namespaces
             .iter()
@@ -1722,7 +1591,6 @@ impl ProtectedNamespaces {
     }
 }
 
-/// Whether `name` belongs to `prefix`; an empty prefix matches nothing.
 fn names_a_namespace(prefix: &str, name: &str) -> bool {
     !prefix.is_empty() && name.starts_with(prefix)
 }
@@ -1733,25 +1601,20 @@ const LEFTOVER_MESSAGE: &str = "agent-run browser tabs could not be closed autom
 /// The report for a close the browser answered for and did not make (see [`RetryLeg::LeftOpen`]).
 const LEFT_OPEN_MESSAGE: &str =
     "agent-run browser tabs were left open: the browser answered for them and did not close them";
-/// The report for a host whose browser side has no ownership door (see chrome_tabs' Honest limits):
-/// a fact about the host, not a leftover of any run. The listing every read runs on is missing, so
-/// a record's names are left to chrome-use's own `session stop`; nothing is named and no close is
-/// claimed to have failed.
+/// The report for a host whose browser side has no ownership door: a fact about the host, not a
+/// leftover of any run — nothing is named and no close is claimed to have failed.
 const NO_DOOR_MESSAGE: &str = "the browser side here cannot list agent-run tab groups, so \
                                leftovers no record names cannot be closed";
 /// The report for this module's own scratch group a let-go could not confirm gone: the one visible
-/// tab this product can leave in the owner's strip, so it is surfaced rather than accepted quietly
-/// — but the reads that look for the group can fail, so the row says only that the release was not
-/// CONFIRMED. It is the one name neither queue bound drops, so it is retried on the queue's own
-/// capped deadline while the process lives, and the session sweeps own its family across a restart.
+/// tab this product can leave in the owner's strip. The row says only that the release was not
+/// CONFIRMED, since the reads that look for the group can fail.
 const OWN_SESSION_MESSAGE: &str =
     "the product's own browser-read session could not be confirmed released";
 /// Why that report is filed: a property of the module's own session, not of any run.
 const OWN_SESSION_REASON: &str = "chrome-tabs:own-session";
 /// Why a tab is reported as unclosable: its ledger lost it, it was never this session's, or the
-/// browser answered this run's close and left it standing ([`MAX_LEFT_OPEN_ATTEMPTS`] passes) —
-/// only ever said of a repeated answer. Every row states what the product could NOT do, never what
-/// the browser holds now.
+/// browser answered this run's close and left it standing. Every row states what the product could
+/// NOT do.
 const UNCLOSABLE_DETAIL: &str = "the product could not close these tabs and keeps retrying \
                                  them: the browser extension answered that it does not hold \
                                  them as its own (it lost its ledger — updated, re-installed or \
@@ -1762,19 +1625,15 @@ const UNCLOSABLE_DETAIL: &str = "the product could not close these tabs and keep
 const LEFT_OPEN_DETAIL: &str = "the browser extension answered this run's close and the tabs \
                                 were left standing: it refused the removal as not its own to \
                                 make, or answered it while the tabs still stood";
-/// The reason a host with no ownership door is reported under: a property of the host, so no
-/// namespace.
 const NO_OWNERSHIP_DOOR_REASON: &str = "chrome-tabs:no-ownership-door";
-/// The report for a host whose browser answers this route cannot decide from
-/// ([`chrome_tabs::saw_unreadable_answer`]): the door is there and an answer came back, but nothing
-/// in it settles a name. It claims neither a failed close nor a host no route can settle, and names
-/// nothing.
+/// The report for a host whose browser answers this route cannot decide from: the door is there and
+/// an answer came back, but nothing in it settles a name.
 const UNREADABLE_MESSAGE: &str = "the browser's answers gave this cleanup no decision it could act on, so no name was concluded from them";
 /// Why that report is filed: a fact about the host rather than about any one run or name.
 const UNREADABLE_REASON: &str = "chrome-tabs:unreadable-answer";
 /// Cap on the joined `session` field of a report, so one wide leftover group cannot bloat the row.
 const SESSION_NAMES_MAX_CHARS: usize = 300;
-/// Reasons already reported in THIS process, so a re-read leftover costs no store read.
+/// Reasons already reported in THIS process, so a re-read leftover never reports twice.
 static REPORTED_REASONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn reported_reasons() -> &'static Mutex<HashSet<String>> {
@@ -1784,9 +1643,7 @@ fn reported_reasons() -> &'static Mutex<HashSet<String>> {
 /// Which fact one report carries: the first ends its record's retries, the second keeps retrying.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IssueKind {
-    /// The record's routes are done with these tabs: reported with the run, examined by the sweep.
     Unclosable,
-    /// The browser answered and left the tabs: the record keeps retrying them.
     LeftOpen,
 }
 
@@ -1798,8 +1655,8 @@ impl IssueKind {
         }
     }
 
-    /// The reason prefix this kind's rows are deduped on. One reason per namespace, so a repeated
-    /// pass over the same run is a duplicate, not news.
+    /// The reason prefix this kind's rows are deduped on: one per namespace, so a repeated pass
+    /// over the same run is a duplicate, not news.
     fn reason_prefix(self) -> &'static str {
         match self {
             Self::Unclosable => "chrome-tabs:",
@@ -1807,7 +1664,6 @@ impl IssueKind {
         }
     }
 
-    /// One sentence per kind: every name of a group ran into the same fact.
     fn detail(self) -> &'static str {
         match self {
             Self::Unclosable => UNCLOSABLE_DETAIL,
@@ -1831,7 +1687,6 @@ struct IssueGroup {
     kind: IssueKind,
     namespace: String,
     run: String,
-    /// The session names, in first-seen order.
     names: Vec<String>,
 }
 
@@ -1871,14 +1726,12 @@ async fn report_issues(issues: Vec<Issue>) {
 }
 
 /// Tell the Issues view one fact, once: the in-process set spares a re-reading sweep, and a reason
-/// is marked only after the write landed. Fail-open — a fact lost to a down store is reported again
-/// by the next pass that reads it, and the process never stops closing tabs over a broken log
-/// store.
+/// is marked only after the write landed. Fail-open — a fact lost to a down store is reported
+/// again.
 async fn report_once(message: &str, reason: &str, fields: serde_json::Value) {
     if reported_reasons().lock().unwrap_poison().contains(reason) {
         return;
     }
-    // The seam captures the same `(message, reason, fields)` the real writer takes.
     #[cfg(test)]
     if let Some(sink) = release_settings().issues {
         sink.lock()
@@ -1888,14 +1741,12 @@ async fn report_once(message: &str, reason: &str, fields: serde_json::Value) {
     }
     if matches!(
         crate::logs::record_issue_once(message, reason, ISSUE_TARGET, fields).await,
-        // A reason the store already holds is as good as written: the fact is in the view.
         crate::logs::IssueWrite::Written | crate::logs::IssueWrite::AlreadyRecorded
     ) {
         mark_reported(reason);
     }
 }
 
-/// Remember that `reason` has been reported, sparing the next pass the store read.
 fn mark_reported(reason: &str) {
     reported_reasons()
         .lock()
@@ -1903,35 +1754,27 @@ fn mark_reported(reason: &str) {
         .insert(reason.to_string());
 }
 
-/// Test seam: when set, issue reports land here instead of the Issues store.
 #[cfg(test)]
 type CapturedIssues = std::sync::Arc<Mutex<Vec<(String, String, serde_json::Value)>>>;
 
 /// The whole budget of one close attempt — a release pass or one cap eviction: two phases of
 /// browser reads ([`READ_PHASE_RESERVE`] each) and one `session stop` between. The removal call and
-/// its verification reads have no reserve, so on a slow pass those names stay retries, settled by a
-/// later pass.
-///
-/// [`READ_PHASE_RESERVE`]: crate::tools::chrome_tabs::READ_PHASE_RESERVE
+/// its verification reads have no reserve.
 const ATTEMPT_TIMEOUT: Duration = crate::tools::chrome_tabs::READ_PHASE_RESERVE
     .saturating_mul(2)
     .saturating_add(crate::chrome::SESSION_STOP_TIMEOUT);
 
 /// Every knob of the release path — one accessor so a test seam swaps the whole set at once. A
-/// release build compiles no seam state and always reads the constants above plus the storage root;
-/// the binary is resolved on demand by [`release_cli`], so a `Drop`-driven enqueue, a persist or a
-/// restore never probes for it.
+/// release build compiles no seam state; the binary is resolved on demand by [`release_cli`].
 #[derive(Clone, Debug)]
 struct ReleaseSettings {
     attempt_timeout: Duration,
     retry_base: Duration,
     boot_grace: Duration,
-    /// The durable record file (`None` = nothing to write it to; see [`RELEASE_FILE_NAME`]).
+    /// The durable record file; `None` = nothing to write it to (see [`RELEASE_FILE_NAME`]).
     store: Option<PathBuf>,
-    /// Stub binary the release tests spawn in place of the real `chrome-use`.
     #[cfg(test)]
     cli: Option<PathBuf>,
-    /// The sink [`report_once`] writes to under test (see [`CapturedIssues`]).
     #[cfg(test)]
     issues: Option<CapturedIssues>,
 }
@@ -1956,8 +1799,7 @@ fn release_settings() -> ReleaseSettings {
 }
 
 /// The `chrome-use` binary a release pass spawns, resolved once per pass from the [`cli_path`]
-/// probe. An installed test seam decides on its own, so a test can put the path in a self-update
-/// swap window.
+/// probe. An installed test seam decides on its own.
 fn release_cli() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(settings) = test_release_settings() {
@@ -1974,8 +1816,6 @@ fn test_release_settings() -> Option<ReleaseSettings> {
     RELEASE_SETTINGS.lock().unwrap_poison().clone()
 }
 
-/// Install release seams (a stub `chrome-use` plus shortened timings), returning the previous
-/// value.
 #[cfg(test)]
 fn swap_release_settings(settings: ReleaseSettings) -> Option<ReleaseSettings> {
     RELEASE_SETTINGS.lock().unwrap_poison().replace(settings)
@@ -1986,7 +1826,6 @@ fn restore_release_settings(previous: Option<ReleaseSettings>) {
     *RELEASE_SETTINGS.lock().unwrap_poison() = previous;
 }
 
-/// Gap before retry `attempts`: base doubling per attempt, capped.
 fn release_backoff(attempts: u32) -> Duration {
     release_settings()
         .retry_base
@@ -2011,7 +1850,6 @@ fn pending_releases_snapshot() -> Vec<(Vec<String>, u32, Duration)> {
         .collect()
 }
 
-/// Test-only: the queued records as `(names, attempts)`, the shape most assertions pin.
 #[cfg(test)]
 pub(crate) fn pending_names_and_attempts() -> Vec<(Vec<String>, u32)> {
     pending_releases_snapshot()
@@ -2028,8 +1866,6 @@ pub(crate) fn pending_release_delays() -> Vec<Duration> {
         .collect()
 }
 
-/// Test-only: empty everything the release path holds in memory — queues, schedule, verdicts,
-/// latches.
 #[cfg(test)]
 pub(crate) fn clear_pending_releases() {
     // Parked first, the order [`ReleasePass::take`] acquires them in, so no lock cycle can form.
@@ -2045,8 +1881,6 @@ pub(crate) fn clear_pending_releases() {
     crate::tools::chrome_tabs::reset_unreadable_answer();
 }
 
-/// Keeps the release path from writing the record file while it lives, so no test leaves records
-/// behind.
 #[cfg(test)]
 pub(crate) struct NoReleaseStore(Option<ReleaseSettings>);
 
@@ -2065,7 +1899,6 @@ impl Drop for NoReleaseStore {
     }
 }
 
-/// Unix only: every test drives the release stub through a `sh` child.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -2076,17 +1909,12 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    /// Re-arm the attempt bound of the settings a [`ReleaseGuard`] installed, so a later pass does
-    /// not race a cold stub spawn.
     fn widen_attempt_bound(attempt_timeout: Duration) {
         let mut settings = release_settings();
         settings.attempt_timeout = attempt_timeout;
         swap_release_settings(settings);
     }
 
-    /// Age every queued record's eligibility past now: what a pass sees once a hold or a boot grace
-    /// has elapsed, reached the way this module reaches every other elapse — by back-dating the
-    /// stored instant rather than sleeping the window out.
     fn spend_eligibility() {
         let now = Instant::now();
         for record in pending_releases().lock().unwrap_poison().iter_mut() {
@@ -2105,9 +1933,6 @@ mod tests {
         names
     }
 
-    /// The `left_open` count of each queued record — the browser's repeated answer that a close
-    /// left the tabs standing (see [`MAX_LEFT_OPEN_ATTEMPTS`]), which
-    /// [`pending_names_and_attempts`] leaves out.
     fn pending_left_open() -> Vec<u32> {
         pending_releases()
             .lock()
@@ -2117,15 +1942,11 @@ mod tests {
             .collect()
     }
 
-    /// The browser state the stub answers from, one line per tab and per group: `tab <id> <groupId>
-    /// <owned>` and `group <id> <title>`.
     fn write_browser_state(path: &Path, names: &[String], owned: bool) {
         let each: Vec<(&str, bool)> = names.iter().map(|name| (name.as_str(), owned)).collect();
         write_browser_state_each(path, &each);
     }
 
-    /// As [`write_browser_state`], one ownership flag per group: the shape a record's close sees
-    /// when one of its names is a leftover no route can close while another is closeable.
     fn write_browser_state_each(path: &Path, owned: &[(&str, bool)]) {
         let index = |i: usize| i64::try_from(i).expect("a small test index");
         let mut lines: Vec<String> = owned
@@ -2146,22 +1967,16 @@ mod tests {
                 .enumerate()
                 .map(|(i, (name, _))| format!("group {} {name}", 10 + index(i))),
         );
-        // A trailing newline matters: the stub reads this file with `read` loops, and `read`
-        // reports EOF without setting the last line when the file does not end in one.
+        // A trailing newline matters: the stub reads this file with `read` loops, which reports EOF
+        // without setting the last line.
         fs::write(path, format!("{}\n", lines.join("\n"))).expect("write browser state");
     }
 
-    /// The stub `chrome-use` itself: answers the extension protocol from the `state.json` beside
-    /// it, records argv to the `log` beside it, and takes its behaviour from the `mode` beside it:
-    /// `refuse` (structured error, never the extension's own refusal sentence), `remove-sentence`
-    /// (`tabs.remove` fails with that sentence), `remove-transient` (the same, never reaching the
-    /// browser), `silent`, `keep` (answers and leaves its tabs open), `amnesia-once`,
-    /// `garbled-answer`, `stop-refused`, `no-extension`, `disabled-extension`, and
-    /// `ledger-unreadable` (a crafted shape whose status reads as no extension while the group
-    /// query still answers, reaching the door-less fallback; its `session stop` refuses one name).
-    ///
-    /// It finds those files through its own `$0`, so its text is the same for every guard — see
-    /// [`stub_template`] for why that text is written once and linked.
+    /// The stub `chrome-use`: answers the extension protocol from the `state.json` beside it,
+    /// records argv to the `log` beside it, and takes its behaviour from the `mode` beside it —
+    /// `refuse`, `remove-sentence`, `remove-transient`, `silent`, `keep` (answers and leaves its
+    /// tabs open), `amnesia-once`, `garbled-answer`, `stop-refused`, `no-extension`,
+    /// `disabled-extension`, or `ledger-unreadable`. It finds those files through its own `$0`.
     fn stub_script() -> &'static str {
         r#"#!/bin/sh
 dir=${0%/*}
@@ -2322,13 +2137,9 @@ exit 0
 "#
     }
 
-    /// The one copy of [`stub_script`] this test process writes, in the shared test root.
-    ///
-    /// Each guard hard-links it into its own directory instead of writing a fresh executable:
-    /// macOS runs a first-exec assessment on a new executable inode (~0.3 s, cached per inode
-    /// afterwards), and a hard link keeps the inode — so the lane pays that once per test process
-    /// rather than once per guard. The script reads its per-guard `mode`, `log`, `state.json` and
-    /// `mark` from its own `$0`, so the same text serves every guard.
+    /// The one copy of [`stub_script`] this test process writes: each guard hard-links it, because
+    /// macOS runs a first-exec assessment on a new executable inode (~0.3 s) and a hard link keeps
+    /// the inode.
     fn stub_template() -> &'static Path {
         static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
         TEMPLATE.get_or_init(|| {
@@ -2341,27 +2152,22 @@ exit 0
         })
     }
 
-    /// A stub `chrome-use`, the [`ReleaseSettings`] pointing at it, a private record file and a
-    /// browser-state file.
     struct ReleaseGuard {
         state: PathBuf,
         mode: PathBuf,
         log: PathBuf,
         issues: CapturedIssues,
         previous: Option<ReleaseSettings>,
-        // Holds the stub binary, the record file and the state file for the guard's lifetime.
+        /// Holds the stub binary, the record file and the state file for the guard's lifetime.
         dir: tempfile::TempDir,
     }
 
     impl ReleaseGuard {
-        // Install the stub settings with no boot grace (every restored record is eligible at once)
-        // and warm the spawn path once.
         async fn install(attempt_timeout: Duration) -> Self {
             Self::install_with(attempt_timeout, Duration::ZERO).await
         }
 
-        // `boot_grace` is the floor a restored record's eligibility gets — a test injects a short
-        // one instead of waiting a real minute.
+        /// `boot_grace` is a restored record's eligibility floor, short in a test.
         async fn install_with(attempt_timeout: Duration, boot_grace: Duration) -> Self {
             let dir = tempfile::tempdir().expect("release stub dir");
             let cli = dir.path().join("chrome-use");
@@ -2415,13 +2221,10 @@ exit 0
             fs::write(path, mode).expect("write release mode");
         }
 
-        // Write the browser state the stub answers from, one group per name.
         fn write_state(&self, names: &[String], owned: bool) {
             write_browser_state(&self.state, names, owned);
         }
 
-        // Put the release path in the window a managed self-update swap creates: chrome-use
-        // resolves to nothing.
         #[expect(
             clippy::unused_self,
             reason = "called as a guard method so every seam installs the same way"
@@ -2432,7 +2235,6 @@ exit 0
             swap_release_settings(settings);
         }
 
-        // One line per stub invocation (the argv the release path built).
         fn log_lines(&self) -> Vec<String> {
             fs::read_to_string(&self.log)
                 .unwrap_or_default()
@@ -2441,13 +2243,10 @@ exit 0
                 .collect()
         }
 
-        // Whether any invocation's argv contained `needle`.
         fn invoked(&self, needle: &str) -> bool {
             self.log_lines().iter().any(|line| line.contains(needle))
         }
 
-        // The tab ids the release path asked `tabs.remove` for, in the order asked — what the close
-        // demanded of the browser, not what the browser answered.
         fn removed_tab_ids(&self) -> Vec<i64> {
             self.log_lines()
                 .iter()
@@ -2468,8 +2267,7 @@ exit 0
                 .collect()
         }
 
-        // Whether the only things the release path asked the browser were reads: no record was
-        // attempted, nothing was closed, and no record's session was stopped.
+        /// Whether the release path only read: nothing attempted, closed or session-stopped.
         fn only_swept(&self) -> bool {
             self.log_lines().iter().all(|line| {
                 !line.contains("tabs.remove")
@@ -2490,7 +2288,6 @@ exit 0
             self.issues.lock().unwrap_poison().clear();
         }
 
-        // The guard's own durable record file (never the real `~/.mahbot` one).
         fn store_path(&self) -> PathBuf {
             self.dir.path().join(RELEASE_FILE_NAME)
         }
@@ -2503,14 +2300,10 @@ exit 0
         }
     }
 
-    /// Seed one ended run's record through the production tracker (dropped, as a real run's tracker
-    /// is at run end) and hand it over, eligible at once.
     fn queue_names(agent_id: &str, names: &[&str]) {
         queue_names_with_hold(agent_id, names, Duration::ZERO);
     }
 
-    /// As [`queue_names`], with the hold the run-end hand-off would have passed
-    /// ([`RELEASE_HOLD_REDRIVEN_RUN`] for a run that resumes under its own id).
     fn queue_names_with_hold(agent_id: &str, names: &[&str], hold: Duration) {
         let sessions = ChromeRunSessions::for_run(agent_id);
         for name in run_session_names(agent_id, names) {
@@ -2519,8 +2312,6 @@ exit 0
         queue_run_session_release_after(&sessions, hold, agent_id);
     }
 
-    /// Physical names as a run records them: the tracker's namespace plus each logical name — the
-    /// shape the durable record file carries.
     fn run_session_names(agent_id: &str, logical: &[&str]) -> Vec<String> {
         let ns = ChromeRunSessions::for_run(agent_id).namespace().to_string();
         logical.iter().map(|name| format!("{ns}{name}")).collect()
@@ -2529,8 +2320,6 @@ exit 0
     #[tokio::test]
     #[serial_test::serial(chrome_release)]
     async fn the_browsers_own_answers_settle_each_release_record() {
-        // An ended run's record is dropped once the browser's own answer says every one of its
-        // names is gone, and the close went through the browser's extension.
         {
             let case = "a verified release empties the record";
             let guard = ReleaseGuard::install(ATTEMPT_TIMEOUT).await;
@@ -2571,8 +2360,6 @@ exit 0
                 guard.log_lines()
             );
         }
-        // A record whose groups the browser no longer holds is dropped — no `tabs.remove` is even
-        // needed for it.
         {
             let case = "a record the browser reports gone is dropped";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
@@ -2587,8 +2374,8 @@ exit 0
             assert!(!guard.invoked("extension call tabs.remove"), "case {case}");
         }
         // The `refuse` stub answers a structured error to EVERY call, so the browser never settles
-        // the record: it stays queued past five attempts and is never dropped from the durable file
-        // — there is no attempt cap on a record the browser did not answer for.
+        // the record: it stays queued past five attempts — there is no attempt cap on a record the
+        // browser did not answer for.
         {
             let case = "a record the browser never settles stays queued past five attempts";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
@@ -2626,21 +2413,14 @@ exit 0
                 "case {case}: the record file still describes it — nothing drops an unanswered record from the queue"
             );
         }
-        // A record the browser reports as not the extension's to remove is reported on the Issues
-        // view once and dropped: the queue never re-asks those names, and the reclaim pass keeps
-        // re-reading the browser for such a group anyway.
         {
             let case = "a record the browser reports as not ours is reported once and dropped";
-            // The shipped pass budget: the planning reads, a stop's full bound and the
-            // confirmation's read reserve, which is what the confirmation step needs to run its
-            // stop at all.
             let guard = ReleaseGuard::install(ATTEMPT_TIMEOUT).await;
             let namespace = ChromeRunSessions::for_run("run-unclosable")
                 .namespace()
                 .to_string();
             let names = run_session_names("run-unclosable", &["agent-tab-u-default"]);
             let session = names[0].clone();
-            // The group is live and holds a tab, but the extension does not own it.
             guard.write_state(&names, false);
             queue_names("run-unclosable", &["agent-tab-u-default"]);
 
@@ -2670,21 +2450,14 @@ exit 0
                 guard.log_lines()
             );
 
-            // A second pass has nothing left to report.
             release_due().await;
             assert_eq!(guard.issues().len(), 1, "case {case}: and never again");
         }
-        // An empty ledger is one browser answer, not a verdict on its own: the extension's storage
-        // read is not reported to us, so a swallowed one hands back exactly what a lost ledger
-        // does.
         {
             let case = "a transient empty ledger does not write a run off";
-            // The shipped pass budget, so the pass reaches the confirmation's second read rather
-            // than being cut off before it.
             let guard = ReleaseGuard::install(ATTEMPT_TIMEOUT).await;
             let names = run_session_names("run-amnesia", &["agent-tab-a-default"]);
             guard.write_state(&names, true);
-            // The first ledger read comes back empty, every later one is the real ledger.
             guard.set_mode("amnesia-once");
             queue_names("run-amnesia", &["agent-tab-a-default"]);
 
@@ -2707,10 +2480,6 @@ exit 0
             );
             assert!(guard.invoked("extension call tabs.remove"), "case {case}");
         }
-        // A browser that answers and leaves its own tabs open is a contradiction between two of its
-        // own answers, not a verdict from one pass: the record keeps retrying, and the
-        // answered-and-left-open name is told durably — once, with the run it came from — rather
-        // than ageing out as a `debug!` line nobody ever sees.
         {
             let case = "a close the browser leaves open is reported once and still retried";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
@@ -2764,11 +2533,9 @@ exit 0
                 "case {case}: the retry ladder still moves"
             );
         }
-        // The extension's own ownership-refusal sentence, relayed under `tabs.remove`, is the only
-        // failing leg that counts as the browser answering about the tabs — so it reaches the very
-        // conclusion a kept tab does: after [`MAX_LEFT_OPEN_ATTEMPTS`] passes the record stops
-        // retrying, and the leftover is reported with the run it came from (the reclaim sweep keeps
-        // examining its group).
+        // The extension's own ownership-refusal sentence is the only failing leg that counts as the
+        // browser answering: after [`MAX_LEFT_OPEN_ATTEMPTS`] passes the record stops retrying and
+        // the leftover is reported with its run.
         {
             let case = "a remove the extension refuses concludes after the cap";
             let guard = ReleaseGuard::install(ATTEMPT_TIMEOUT).await;
@@ -2821,10 +2588,6 @@ exit 0
                 "case {case}: the browser's own answer was told early, before the cap: {issues:?}"
             );
         }
-        // A `tabs.remove` leg that failed before the browser answered — here a relay that is not
-        // connected — is NOT the browser answering for the tabs: it never increments `left_open`,
-        // so no pass count ever concludes the record, and neither a left-open nor a leftover row is
-        // filed for it.
         {
             let case = "a transient remove failure is never counted as an answer";
             let guard = ReleaseGuard::install(ATTEMPT_TIMEOUT).await;
@@ -2870,16 +2633,10 @@ exit 0
     #[tokio::test]
     #[serial_test::serial(chrome_release)]
     async fn the_cap_evicts_only_an_unheld_record() {
-        // The queue cap is kept and the record an overflow drops is the oldest unheld one: it is
-        // logged, its run is remembered so the sweep's report of the tabs can still name it, and
-        // the tabs themselves are left to the reclaim sweep, which owns an `agent-tab-*` group no
-        // live run, no record and no resumable job claims.
         {
             let case = "an overflow eviction drops the oldest unheld record";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
             clear_pending_releases();
-            // A full queue has to be seeded to prove the cap, and every seed writes the whole queue
-            // back to the record file — O(n²) in a way this case asserts nothing about.
             {
                 let _off = no_release_store();
                 for i in 0..MAX_PENDING_RELEASES {
@@ -2889,7 +2646,6 @@ exit 0
             guard.clear_issues();
 
             queue_names("run-evict-overflow", &["agent-tab-e-overflow"]);
-            // No binary: the pass deals with the eviction without attempting 256 closes.
             guard.set_binary_absent();
             release_due().await;
 
@@ -2925,14 +2681,10 @@ exit 0
             );
             clear_pending_releases();
         }
-        // The run an eviction remembered is what the sweep's own report names: the evicted record
-        // cannot name its tabs any more, so a leftover it could not close would otherwise be
-        // reported with no run at all.
         {
             let case = "an evicted records run is named by the sweeps report";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
             clear_pending_releases();
-            // As above: the full queue is the fixture, not the record file.
             {
                 let _off = no_release_store();
                 for i in 0..MAX_PENDING_RELEASES {
@@ -2940,8 +2692,6 @@ exit 0
                 }
             }
             queue_names("run-evict-overflow", &["agent-tab-e-overflow"]);
-            // The evicted record's group is live, and the browser answers the sweep's close by
-            // leaving its own tab standing — an answer the sweep reports.
             let evicted = run_session_names("run-evict-0", &["agent-tab-e-default"]);
             guard.write_state(&evicted, true);
             guard.set_mode("keep");
@@ -2965,10 +2715,6 @@ exit 0
             );
             clear_pending_releases();
         }
-        // The attribution an eviction leaves is what the sweep's own report carries — the record
-        // cannot name its tabs any more, so a leftover it could not close would otherwise be
-        // reported with no run at all — and it is bounded: a stale entry is not read, and the
-        // newest entry for a namespace is the one a re-eviction leaves.
         {
             let case = "an evicted run is remembered for the sweeps report";
             clear_pending_releases();
@@ -2993,7 +2739,6 @@ exit 0
             );
             assert_eq!(evicted_run("agent-tab-z-"), None, "case {case}");
 
-            // A remembered run expires with its window rather than with the process.
             let stale = Instant::now()
                 .checked_sub(EVICTED_RUN_TTL)
                 .expect("the process clock reaches back an hour");
@@ -3011,10 +2756,6 @@ exit 0
             );
             clear_pending_releases();
         }
-        // The cap never takes a record that is still inside its hold: one that is not always goes
-        // first, and with every record inside a hold nothing is evicted at all — dropping one would
-        // lose the tabs of a run that may still come back to them, which is worse than a queue that
-        // grows until one of those holds elapses.
         {
             let case = "eviction prefers an unheld record over a held one";
             let record = |held: bool, until: Instant| PendingRunRelease {
@@ -3044,8 +2785,6 @@ exit 0
                 "case {case}: a hold that has elapsed is evictable again"
             );
         }
-        // A full queue of held records grows instead of losing one: the cap is what bounds a burst
-        // of ends, and it never outweighs the tabs of a run that may still come back.
         {
             let case = "the queue cap never evicts a held record";
             clear_pending_releases();
@@ -3075,8 +2814,6 @@ exit 0
     #[tokio::test]
     #[serial_test::serial(chrome_release)]
     async fn an_attempt_that_could_not_reach_the_browser_keeps_the_record_queued() {
-        // A close pass that outlives its attempt bound is one failed attempt: the name stays
-        // queued, and the shorter bound is cut off without waiting the stub out.
         {
             let case = "a timed out release counts as one failed attempt";
             let guard = ReleaseGuard::install(Duration::from_secs(1)).await;
@@ -3095,8 +2832,6 @@ exit 0
                 "case {case}: a timed-out attempt is one failed attempt, and the name stays queued"
             );
 
-            // The short bound has served its purpose; the success that follows must not race a cold
-            // or loaded stub spawn.
             guard.set_mode("ok");
             widen_attempt_bound(ATTEMPT_TIMEOUT);
             release_due().await;
@@ -3105,9 +2840,6 @@ exit 0
                 "case {case}: dropped on the next pass, when the browser answers"
             );
         }
-        // With no chrome-use to run, a due release is skipped rather than failed — the record stays
-        // queued and nothing is spawned — but it is still charged the ladder so the driver cannot
-        // spin on it.
         {
             let case = "a release with no chrome use binary keeps the record queued";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
@@ -3128,12 +2860,9 @@ exit 0
         }
     }
 
-    /// A queued record survives the process that queued it.
     #[tokio::test]
     #[serial_test::serial(chrome_release)]
     async fn a_persisted_record_is_restored_and_released() {
-        // A record queued by one process is retried by the next: the write at enqueue/after-a-pass
-        // is all the durable state, and restoring it brings back the names AND the attempt count.
         {
             let case = "a queued release survives the process that queued it";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
@@ -3149,7 +2878,6 @@ exit 0
                 "case {case}: one unanswered pass, re-queued"
             );
 
-            // Everything the process held in memory is gone; the file is what a restart has left.
             clear_pending_releases();
             assert!(pending_releases_snapshot().is_empty(), "case {case}");
 
@@ -3163,9 +2891,6 @@ exit 0
                 "case {case}: names and attempt count restored from the record file"
             );
         }
-        // A record file that cannot be read — or that carries an absurd deadline — is never fatal:
-        // an unreadable one restores nothing, and a parseable one whose deadline is absurd is
-        // restored with it clamped rather than trusted.
         {
             let case = "a corrupt record file is ignored";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
@@ -3179,8 +2904,6 @@ exit 0
                 "case {case}: a corrupt file restores nothing and fails nothing"
             );
 
-            // Parseable but absurd input: unlike the invalid file above it IS restored, with its
-            // deadline clamped rather than trusted (the add would panic on it).
             fs::write(
                 guard.store_path(),
                 r#"[{"namespace":"agent-tab-absurd-","names":["agent-tab-absurd-default"],"next_attempt_at":18446744073709551615}]"#,
@@ -3201,9 +2924,6 @@ exit 0
             );
             clear_pending_releases();
 
-            // An entry the queue itself would refuse — no namespace, or no names — is not restored,
-            // and must not count as restored either: a start with nothing actually queued asks the
-            // browser nothing at all.
             fs::write(
                 guard.store_path(),
                 r#"[{"namespace":"","names":["agent-tab-ns-less-default"]},
@@ -3222,9 +2942,6 @@ exit 0
                 "case {case}: and none of them arms a read: a start with no work opens no page"
             );
         }
-        // The record file is this queue's own state, not input to be judged: a record naming
-        // sessions outside the family this queue opens is restored with those names untouched, and
-        // the browser's answer settles them like any other.
         {
             let case = "a restored record releases its names exactly as written";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
@@ -3261,9 +2978,6 @@ exit 0
             );
             clear_pending_releases();
         }
-        // A restored record waits out the boot grace before anything may be attempted — the runs
-        // the daemon re-drives at boot are built after this restore, so the live-namespace guard
-        // cannot protect them yet.
         {
             let case = "a restored release waits out the boot grace";
             let grace = Duration::from_millis(400);
@@ -3284,8 +2998,6 @@ exit 0
                 guard.log_lines()
             );
 
-            // The grace has elapsed: the stored eligibility is back-dated, the way this module
-            // ages every other instant, instead of sleeping it out.
             spend_eligibility();
             release_due().await;
             assert!(
@@ -3297,9 +3009,6 @@ exit 0
                 "case {case}"
             );
         }
-        // A held record is skipped untried until its hold elapses (the unheld end is covered
-        // above), and the run-end merge rule lets a later, unheld end of the same namespace release
-        // it without waiting that hold out.
         {
             let case = "a held redriven run release waits out its hold";
             let hold = Duration::from_millis(400);
@@ -3318,7 +3027,6 @@ exit 0
                 guard.log_lines()
             );
 
-            // The hold has elapsed — back-dated, not slept out.
             spend_eligibility();
             release_due().await;
             assert!(
@@ -3327,8 +3035,6 @@ exit 0
             );
             guard.clear_log();
 
-            // Same namespace, queued held first, then re-queued unheld: the shorter eligibility
-            // must win, so the re-queue is not blocked by the hold set.
             queue_names_with_hold("run-shrunk", &["agent-tab-s-default"], hold * 4);
             queue_names("run-shrunk", &["agent-tab-s-default"]);
             release_due().await;
@@ -3339,10 +3045,6 @@ exit 0
         }
     }
 
-    /// A record whose run is live again is skipped untried — that run owns the sessions — and
-    /// becomes releasable the moment it is gone; a run resumed while a pass is in flight has
-    /// already re-attached the very same names, so the close set is re-checked per name right
-    /// before the browser is asked.
     #[tokio::test]
     #[serial_test::serial(chrome_release)]
     async fn a_live_run_keeps_its_own_sessions() {
@@ -3377,21 +3079,13 @@ exit 0
                 "case {case}"
             );
         }
-        // A run resumed while a pass is in flight has already re-attached the very same names, so
-        // the close set is re-checked per name right before the browser is asked: a name a live run
-        // owns again is left out of the close and its record keeps it rather than closing the
-        // session out from under the run — unless the browser holds no group of that title any
-        // more, which is settled gone whoever owns it.
         {
             let case = "a run that comes back mid pass keeps its sessions";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
             let names = run_session_names("run-midpass", &["agent-tab-m-default"]);
             guard.write_state(&names, true);
-            // The record a pass would have taken just before the run came back.
             queue_names("run-midpass", &["agent-tab-m-default"]);
             let pass = ReleasePass::take().expect("the record is due before the run comes back");
-            // The same durable id is re-dispatched inside the pass window and re-attaches the very
-            // same names.
             let live = ChromeRunSessions::for_run("run-midpass");
 
             let cli = release_cli();
@@ -3419,13 +3113,9 @@ exit 0
         }
     }
 
-    /// The shutdown flush spends its budget on the records whose hold (or retry backoff) elapsed
-    /// and leaves the held ones alone: a held record waits for a run the restart may re-drive, and
-    /// being durable it is picked up next boot.
     #[tokio::test]
     #[serial_test::serial(chrome_release)]
     async fn the_shutdown_flush_releases_the_queue_within_its_budget() {
-        // The held record's hold outlasts the whole test: no sleeping.
         let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
         queue_names("run-flush", &["agent-tab-f-default"]);
         queue_names_with_hold(
@@ -3434,7 +3124,6 @@ exit 0
             Duration::from_hours(1),
         );
 
-        // A silent browser side cannot hold the shutdown flush past its budget.
         guard.set_mode("silent");
         let started = Instant::now();
         flush_pending_run_releases(Duration::from_millis(500)).await;
@@ -3465,15 +3154,11 @@ exit 0
         );
     }
 
-    /// The boot prune drops a namespace no live run, no held release record and no resumable job
-    /// claims, and keeps one a live run holds.
     #[tokio::test]
     #[serial_test::serial(chrome_release, chrome_tabs)]
     async fn a_namespace_no_run_claims_is_dropped_at_boot() {
         crate::util::test::init_test_stores().await;
         let ledger = chrome_tab_ledger::TestLedgerGuard::install();
-        // A real run namespace, registered only for the call that minted the name (dropping the
-        // tracker deregisters it): none of the claims the prune protects applies to it.
         let namespace = ChromeRunSessions::for_run("prune-orphan")
             .namespace()
             .to_string();
@@ -3488,7 +3173,6 @@ exit 0
             "no run claims the namespace: its record is dropped"
         );
 
-        // With the run live again the record survives the same prune.
         let live = ChromeRunSessions::for_run("prune-orphan");
         assert!(
             chrome_tab_ledger::note_addressed(&namespace, "tab", true).is_none(),

@@ -1,11 +1,9 @@
-//! Global registry of running agents with cancellation support. Also tracks in-flight non-agent
-//! (single-shot utility) LLM calls — consolidation, research-orchestration passes, joint-verdict
-//! synthesis — which register here on start and remove themselves through a RAII guard. Calls
-//! originating inside an agent run never register; agents are tracked separately in
-//! [`AGENT_REGISTRY`], and in-agent utility calls surface on the agent's card as an activity label
-//! ([`AgentRegistry::activity_started`]). The call tracking is purely observational — no
-//! cancellation semantics, no effect on behavior, retries or results. Every mutation that changes
-//! the live view publishes
+//! Global registry of running agents with cancellation support, plus in-flight non-agent
+//! (single-shot utility) LLM calls — consolidation, research orchestration, joint-verdict synthesis
+//! — which register on start and remove themselves through a RAII guard. Calls made inside an agent
+//! run never register: agents are tracked separately in [`AGENT_REGISTRY`], and such a call shows
+//! on the agent's card as an activity label ([`AgentRegistry::activity_started`]). The tracking is
+//! purely observational. Every mutation that changes the live view publishes
 //! [`RuntimeEvent::Registries`](crate::runtime_events::RuntimeEvent::Registries) so the GUI
 //! re-renders.
 
@@ -21,29 +19,17 @@ use crate::util::UnwrapPoison;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-/// Monotonically increasing generation counter for registry entries, so
-/// [`deregister`](AgentRegistry::deregister) can detect stale entries: a new agent registered
-/// under the same `agent_id` (the Manager interrupt-and-resume pattern) leaves the old
-/// entry's generation unmatched, and the old entry cannot remove the replacement.
+/// Monotonically increasing generation counter, so [`deregister`](AgentRegistry::deregister) can
+/// detect stale entries left by a replacement agent under the same `agent_id`.
 static NEXT_ENTRY_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// Grouping key for the Running Agents live view: the DIRECT PARENT INVOCATION a running work
-/// item belongs to.
-///
-/// - [`Ticket`](ParentKey::Ticket) — the agents on one ticket plus LLM calls belonging to its
-///   own work (the joint-verdict synthesis of a verification round).
-/// - [`AnalyzeRound`](ParentKey::AnalyzeRound) — the parallel analysts of one round plus its
-///   consolidation call (members share the round key).
-/// - [`Research`](ParentKey::Research) — sub-agents and orchestrator calls of one research
-///   run (members share the durable job id).
-/// - [`Launch`](ParentKey::Launch) — one branch launch, keyed by the launch's agent id (one
-///   launch is one conversation).
-/// - [`Chain`](ParentKey::Chain) — one `send` chain, keyed by its own id: every step of the chain
-///   groups here, including while a step waits in a conversation's queue, so the owner can stop
-///   that chain without touching another chain's step in the same conversation.
+/// Grouping key for the Running Agents live view: the DIRECT PARENT INVOCATION a running work item
+/// belongs to — [`Ticket`](ParentKey::Ticket), [`AnalyzeRound`](ParentKey::AnalyzeRound),
+/// [`Research`](ParentKey::Research), [`Launch`](ParentKey::Launch) for one branch launch, and
+/// [`Chain`](ParentKey::Chain) for one `send` chain.
 ///
 /// `None` means a workspace singleton (manager / maintainer / discovery / direct chat) or, for
-/// non-agent calls, genuinely unattributable orchestrator work.
+/// non-agent calls, unattributable orchestrator work.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum ParentKey {
     Ticket(String),
@@ -54,7 +40,6 @@ pub enum ParentKey {
 }
 
 impl ParentKey {
-    /// The kind token the group key is built from.
     #[must_use]
     fn token(&self) -> &'static str {
         match self {
@@ -66,8 +51,7 @@ impl ParentKey {
         }
     }
 
-    /// The payload this run is keyed by (ticket id, round key, run key, launch agent id, chain
-    /// id) — the one spelling of a parent key's own value.
+    /// The payload this run is keyed by.
     #[must_use]
     pub(crate) fn key(&self) -> &str {
         match self {
@@ -79,22 +63,18 @@ impl ParentKey {
         }
     }
 
-    /// The group key this run belongs to — the one identity folder occupancy and group
-    /// cancellation share.
+    /// The group key this run belongs to — the one identity folder occupancy and cancellation
+    /// share.
     #[must_use]
     pub(crate) fn group(&self) -> String {
         format!("{}:{}", self.token(), self.key())
     }
 }
 
-/// One tool call in the GUI's session-ledger projection (`session_view`) — the payload of a
-/// ledger tool block, consumed by the session views and the Running Agents cards.
+/// One tool call in the GUI's session-ledger projection (`session_view`).
 ///
-/// `args` holds the arguments as STRUCTURED key-value pairs with FULL, untruncated values:
-/// the Running Agents view shows exactly what the agent passed, secrets included (the user
-/// wants complete visibility). Pairs come from the JSON argument object at decode time:
-/// strings verbatim, nested values compact-JSON-stringified, non-object arguments collapsed
-/// to a single `("args", …)` pair.
+/// `args` holds STRUCTURED pairs with FULL, untruncated values: the view shows exactly what the
+/// agent passed, secrets included.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RunningTool {
     pub name: String,
@@ -102,8 +82,6 @@ pub(crate) struct RunningTool {
 }
 
 impl RunningTool {
-    /// Build a `RunningTool` from a decoded native-history tool call: full argument pairs from
-    /// the call's JSON arguments.
     pub(crate) fn from_tool_call(call: &crate::ToolCall) -> Self {
         Self {
             name: call.name.clone(),
@@ -117,73 +95,58 @@ impl RunningTool {
 pub struct AgentHandle {
     pub agent_id: String,
     pub role: String,
-    /// The custom role's name when this run is one, snapshotted at registration — the role token
-    /// alone is the generic `custom`, which tells the owner nothing about who is running.
+    /// The custom role's name when this run is one: the `custom` token alone tells the owner
+    /// nothing.
     pub role_name: Option<String>,
     pub ticket_id: Option<String>,
-    /// Filesystem path of the workspace (not the name) — distinct from `workspace_name`, and
-    /// not used for display: the only reader is
-    /// [`cancel_by_role_and_workspace_path`](AgentRegistry::cancel_by_role_and_workspace_path).
+    /// Filesystem path of the workspace, read only by [`cancel_by_role_and_workspace_path`].
     pub workspace_path: String,
-    /// Workspace NAME — the identifier the board database and the dashboard's workspace map
-    /// use. Displayed on cards and group headers, and used for paused-state lookups.
+    /// Workspace NAME — the identifier the board database and the dashboard use.
     pub workspace_name: String,
-    /// Grouping key for the Running Agents view — see [`ParentKey`].
     pub parent_key: Option<ParentKey>,
-    /// Human-readable label for the DIRECT PARENT INVOCATION this agent belongs to (ticket
-    /// title / analyze question / research question), shown on the group header. `None` for
-    /// workspace singletons. Purely presentational.
+    /// Label for the DIRECT PARENT INVOCATION, shown on the group header.
     pub parent_label: Option<String>,
     pub started_at: DateTime<Utc>,
-    /// Registry generation for this run — the Running Agents page keys expanded state by
-    /// (agent_id, generation) so a recycled agent_id never inherits a stale expansion.
+    /// Registry generation, so the page's expanded state never survives a recycled `agent_id`.
     pub generation: u64,
-    /// Live activity indicator for non-tool LLM phases inside this agent (e.g. "extracting",
-    /// "transcribing"), taken at `list()` time. `None` between phases.
+    /// Live activity label for non-tool LLM phases, taken at `list()` time.
     pub activity: Option<String>,
-    /// Whether a workspace-pause freeze was signalled for this run, taken at `list()` time. A
-    /// frozen agent stops at its next LLM round boundary, so it is not working: the Sessions
-    /// page keeps its row in place instead of pinning it to the top.
+    /// Whether a workspace-pause freeze was signalled: a frozen agent stops at its next round
+    /// boundary, so its Sessions row stays in place.
     pub paused: bool,
-    /// Whether this run takes the workspace folder's single-writer hold, decided at registration:
-    /// a staffed stage's own tools decide, which its role name cannot say.
+    /// Whether this run takes the folder's single-writer hold, decided at registration by what the
+    /// staffed role's tools are.
     pub holds_folder: bool,
 }
 
 impl AgentHandle {
-    /// The group this run belongs to — see [`group_key`], which is the one spelling of it.
+    /// The group this run belongs to — see [`group_key`].
     #[must_use]
     pub(crate) fn group(&self) -> String {
         group_key(self.parent_key.as_ref(), &self.agent_id)
     }
 }
 
-/// The caller's identity for the warning row a tool makes about itself. The agent id is
-/// [`crate::agent::CURRENT_TOOL_AGENT_ID`]'s and is read from there, never carried twice. `None`
-/// outside an agent run.
+/// The caller's identity for the warning row a tool makes about itself.
 #[derive(Clone, Debug)]
 pub(crate) struct AgentTracking {
     pub role: String,
-    /// The ticket the run works on — empty when it has none. The log row's ticket scope for a
-    /// record that never travels through the agent's span.
+    /// The ticket the run works on — empty when it has none.
     pub ticket: String,
 }
 
 struct AgentEntry {
     generation: u64,
     handle: AgentHandle,
-    /// Everything that can stop this run — the same handle the agent holds, so a sweep fires the
-    /// run's own token and its obedience of a pause is recorded once. See [`crate::stop::Stop`].
+    /// Everything that can stop this run — the same handle the agent holds. See
+    /// [`crate::stop::Stop`].
     stop: Arc<crate::stop::Stop>,
-    /// Live activity label for the non-tool LLM phase currently running inside this agent;
-    /// `None` between phases. Single slot: an agent runs sequentially. Snapshot into
-    /// [`AgentHandle::activity`] by `list()`.
+    /// Live activity label for the non-tool LLM phase inside this agent; single slot.
     activity: Option<String>,
 }
 
-/// Flatten a tool's JSON arguments into structured key-value display pairs: object arguments
-/// become one pair per key (in iteration order), anything else collapses to a single
-/// `("args", …)` pair. Values are full — see [`RunningTool`].
+/// Flatten a tool's JSON arguments into display pairs: object arguments become one pair per key,
+/// anything else collapses to `("args", …)`. Values are full.
 fn tool_arg_pairs(args: &serde_json::Value) -> Vec<(String, String)> {
     match args {
         serde_json::Value::Object(map) => map
@@ -194,8 +157,7 @@ fn tool_arg_pairs(args: &serde_json::Value) -> Vec<(String, String)> {
     }
 }
 
-/// Render one JSON argument value as a display string: strings verbatim, everything else as
-/// compact JSON.
+/// Render one JSON argument value: strings verbatim, everything else as compact JSON.
 fn json_value_to_display_string(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
@@ -203,10 +165,8 @@ fn json_value_to_display_string(v: &serde_json::Value) -> String {
     }
 }
 
-/// How long a registration may keep holding its folder. A run that outlives this is a leak — a
-/// panicked task or a leaked `Arc` that never deregistered — and letting it hold the folder would
-/// stall the workspace's pipeline, and every launch into it, for the life of the process. Real
-/// rounds finish well inside it.
+/// How long a registration may keep holding its folder. A run that outlives this is a leak, and
+/// letting it hold the folder would stall the pipeline for the life of the process.
 const FOLDER_HOLD_CEILING: chrono::Duration = chrono::Duration::hours(6);
 
 #[derive(Default)]
@@ -217,12 +177,7 @@ pub struct AgentRegistry {
 impl AgentRegistry {
     /// Register an agent entry and return the generation counter.
     ///
-    /// Used by [`crate::Agent::new`], where deregistration is handled by [`crate::Agent::drop`]
-    /// instead of a guard. `role_name` is the custom role behind a `custom` token, for display.
-    /// `parent_label` is the parent invocation's human-readable label, and
-    /// `stop` the run's own stop, stored so a sweep can fire it by agent id without knowing the
-    /// run. `holds_folder` is the run's own folder-hold verdict, computed by the caller from what
-    /// the role actually is — see [`crate::Agent::new`].
+    /// Used by [`crate::Agent::new`], where [`crate::Agent::drop`] deregisters instead of a guard.
     #[expect(clippy::too_many_arguments)] // one positional arg per handle field; callers use literals
     pub(crate) fn register(
         &self,
@@ -270,10 +225,8 @@ impl AgentRegistry {
         generation
     }
 
-    /// Cut the turn an urgent user message interrupted: fire the interrupt of the agent
-    /// running under `agent_id`, if any. Not a cancellation — the token is the turn's own, so
-    /// the run settles its in-flight tool calls and finalizes its session. A concluded turn, or
-    /// no run at all, has nothing to cut.
+    /// Cut the turn an urgent user message interrupted. Not a cancellation: the token is the turn's
+    /// own, so the run settles its in-flight tool calls and finalizes its session.
     pub fn interrupt(&self, agent_id: &str) {
         let map = self.inner.lock().unwrap_poison();
         if let Some(entry) = map.get(agent_id) {
@@ -281,13 +234,8 @@ impl AgentRegistry {
         }
     }
 
-    /// Register a live activity label on a running agent's card (e.g. "extracting",
-    /// "transcribing"). Purely observational — no cancellation semantics.
-    ///
-    /// The returned guard clears the label on drop (guaranteed on completion, failure and task
-    /// cancellation). Generation-gated both ways: a stale guard can never mutate a replacement
-    /// agent's card. Single slot: a second registration overwrites the label, and both guards
-    /// clear on drop.
+    /// Register a live activity label on a running agent's card. The returned guard clears it on
+    /// drop, generation-gated both ways, so a stale guard cannot touch a replacement agent.
     pub(crate) fn activity_started(
         &self,
         agent_id: &str,
@@ -309,8 +257,7 @@ impl AgentRegistry {
         }
     }
 
-    /// Clear the entry's live activity label. No-op when the agent is gone or the generation
-    /// no longer matches.
+    /// Clear the entry's live activity label; no-op when the generation no longer matches.
     fn activity_finished(&self, agent_id: &str, generation: u64) {
         let mut map = self.inner.lock().unwrap_poison();
         if let Some(entry) = map.get_mut(agent_id)
@@ -321,10 +268,8 @@ impl AgentRegistry {
         }
     }
 
-    /// Cancel a specific agent by agent_id, removing it from the registry. Prefer
-    /// [`cancel_by_ticket_id`](AgentRegistry::cancel_by_ticket_id) or
-    /// [`cancel_by_role_and_workspace_path`](AgentRegistry::cancel_by_role_and_workspace_path):
-    /// those match on a stable predicate, while this bypasses the generation safety check.
+    /// Cancel a specific agent by agent_id. Prefer the `cancel_by_*` predicates, which match on a
+    /// stable key instead of bypassing the generation safety check.
     fn cancel(&self, agent_id: &str) {
         let mut map = self.inner.lock().unwrap_poison();
         if let Some(entry) = map.remove(agent_id) {
@@ -333,13 +278,8 @@ impl AgentRegistry {
         }
     }
 
-    /// Cancel all agents matching a predicate.
-    ///
-    /// # Lock-ordering invariant
-    ///
-    /// The predicate is evaluated while the lock is held, then the lock is released and
-    /// cancellation proceeds without it — `cancel` acquires the same lock. Any future
-    /// `cancel_by_*` method MUST follow this pattern or risk deadlock.
+    /// The lock-ordering invariant every `cancel_by_*` method must follow: no lock held while
+    /// `cancel` runs, or the two deadlock.
     fn cancel_matching<F>(&self, predicate: F)
     where
         F: Fn(&AgentEntry) -> bool,
@@ -361,18 +301,13 @@ impl AgentRegistry {
         self.cancel_matching(|entry| entry.handle.ticket_id.as_deref() == Some(ticket_id));
     }
 
-    /// Cancel every agent a pause stops in a `workspace_name` as a workspace-pause (strict freeze):
-    /// sets the pause-stop flag on each WITHOUT firing its cancel token, so its current round
-    /// finishes and it stops cooperatively at the next LLM round boundary. The flag lets the
-    /// failure classifier treat a frozen run as a FREEZE (leave the ticket for unpause), not a
-    /// failure or a cancellation.
+    /// Cancel every agent a pause stops in `workspace_name` as a workspace-pause (strict freeze):
+    /// sets the pause-stop flag WITHOUT firing its cancel token, so the current round finishes and
+    /// the run stops cooperatively at the next round boundary. The flag lets the failure classifier
+    /// treat a frozen run as a FREEZE (leave the ticket for unpause), not a failure.
     ///
-    /// Every round on a ticket is reached — the reading analysis and verification stages included —
-    /// as is a branch launch, a chain step and the maintainer, whether or not any of them holds the
-    /// folder; the hold is narrower, and a pause is not. Reading outside a ticket never stops on a
-    /// freeze: a discovery pass, the `analyze` tool's rounds and a research run's analysts run on,
-    /// and the Manager's triage is exempt, because the notice that explains the pause has to be
-    /// deliverable.
+    /// A freeze is wider than the folder's hold: reading outside a ticket never stops, and the
+    /// Manager's triage is exempt because the pause notice has to be deliverable.
     pub fn cancel_by_workspace_pause(&self, workspace_name: &str) {
         let mut changed = false;
         {
@@ -383,16 +318,15 @@ impl AgentRegistry {
                 }
             }
         }
-        // No cancel token fired: the pause is cooperative — each agent stops at the next LLM
-        // round boundary. The publish is what lets a live view show the freeze (the registry's
-        // membership did not change).
+        // No token fired: each agent stops at the next round boundary. The publish lets a live view
+        // show the freeze.
         if changed {
             publish(RuntimeEvent::Registries);
         }
     }
 
-    /// Clear the cooperative pause-stop flag for every agent in a workspace, so an agent that
-    /// was mid-round when the pause fired does not bail "frozen" after the resume.
+    /// Clear the pause-stop flag for every agent in a workspace, so an agent mid-round when the
+    /// pause fired does not bail "frozen" after the resume.
     pub fn clear_workspace_pause(&self, workspace_name: &str) {
         let mut changed = false;
         {
@@ -408,19 +342,15 @@ impl AgentRegistry {
         }
     }
 
-    /// Cancel all agents running for a specific role within a specific workspace path — used
-    /// when maintenance is disabled for a workspace.
+    /// Cancel all agents running for a role within a workspace path.
     pub fn cancel_by_role_and_workspace_path(&self, role: &str, ws_path: &str) {
         self.cancel_matching(|entry| {
             entry.handle.role == role && entry.handle.workspace_path == ws_path
         });
     }
 
-    /// Cancel every agent belonging to a direct parent invocation (ticket / analyze round /
-    /// research run) as a group — the GUI's research stop and the analyze tool's cancel action.
-    ///
-    /// Follows the lock-ordering invariant documented on
-    /// [`cancel_matching`](AgentRegistry::cancel_matching).
+    /// Cancel every agent of a direct parent invocation as a group. Follows the lock-ordering
+    /// invariant of [`cancel_matching`].
     pub fn cancel_by_parent_key(&self, parent: &ParentKey) {
         let parent = parent.clone();
         self.cancel_matching(move |entry| entry.handle.parent_key.as_ref() == Some(&parent));
@@ -441,9 +371,8 @@ impl AgentRegistry {
             .collect()
     }
 
-    /// The SQL predicate matching `column` against every agent running in this process, with its
-    /// parameters — the one form both purges use to spare a live session, whatever its traffic.
-    /// `None` when nothing runs, so the caller's SQL carries no dangling clause.
+    /// The SQL predicate matching `column` against every agent running here, with its parameters;
+    /// `None` when nothing runs.
     pub(crate) fn live_agent_in(column: &str) -> (Option<String>, Vec<crate::db::Value>) {
         let live: Vec<String> = AGENT_REGISTRY
             .list()
@@ -460,21 +389,16 @@ impl AgentRegistry {
         )
     }
 
-    /// The agent holding `folder` for a group other than `excluded_groups` — the single-writer
-    /// rule every launch, the pipeline's development claim and the owner-facing status consult.
-    /// Only an agent that edits the tree holds; a reading run is never found here. Path equality is
-    /// component-based, so a stored trailing separator is not a different folder.
+    /// The agent holding `folder` for another group — the single-writer rule. Only an editing agent
+    /// holds; path equality is component-based.
     #[must_use]
     pub fn folder_holder(&self, folder: &Path, excluded_groups: &[&str]) -> Option<AgentHandle> {
         Self::holder_among(self.list(), folder, excluded_groups)
     }
 
-    /// The same rule over a snapshot the caller already holds, so a listing that has to read the
-    /// registry for another reason scans it once.
-    ///
-    /// A registration older than [`FOLDER_HOLD_CEILING`] no longer holds anything: an agent that
-    /// died without dropping (a panicked task, a leaked `Arc`) must not block a folder for the life
-    /// of the process, and no real run lasts that long.
+    /// The same rule over a snapshot the caller already holds. A registration older than
+    /// [`FOLDER_HOLD_CEILING`] holds nothing: an agent that died without dropping must not block a
+    /// folder for the life of the process.
     #[must_use]
     pub fn holder_among(
         agents: Vec<AgentHandle>,
@@ -510,8 +434,7 @@ impl AgentRegistry {
         }
     }
 
-    /// Remove a registry entry only if its generation still matches — [`crate::Agent::drop`]
-    /// deregisters through this.
+    /// Remove a registry entry only if its generation still matches.
     pub fn deregister(&self, agent_id: &str, generation: u64) {
         let mut map = self.inner.lock().unwrap_poison();
         if let Some(entry) = map.get(agent_id)
@@ -522,9 +445,7 @@ impl AgentRegistry {
         }
     }
 
-    /// Take or release the folder's single-writer hold for a run that is still alive, returning
-    /// what it was. A stage that waits for its analysis holds nothing: the registration outlives
-    /// the turn, and an owner's editor may write in the folder while the stage waits.
+    /// Take or release the folder's single-writer hold for a live run.
     pub(crate) fn set_folder_hold(&self, agent_id: &str, generation: u64, holds: bool) -> bool {
         let mut map = self.inner.lock().unwrap_poison();
         let Some(entry) = map.get_mut(agent_id) else {
@@ -542,8 +463,7 @@ impl AgentRegistry {
     }
 }
 
-/// RAII guard: clears the agent's live activity label on drop. Creation and removal are both
-/// generation-gated, so a stale guard can never clear the replacement agent's card.
+/// RAII guard: clears the agent's live activity label on drop, generation-gated both ways.
 pub(crate) struct ActivityGuard {
     agent_id: String,
     generation: u64,
@@ -555,52 +475,38 @@ impl Drop for ActivityGuard {
     }
 }
 
-/// The group key of one run, from its parent invocation: the one identity folder occupancy and
-/// group cancellation share. A run with no parent invocation — a direct chat, a discovery or
-/// maintenance pass, a command-line dispatch — is its own group. Whether that group holds the
-/// workspace folder is not decided here: the run records its own verdict at registration
-/// ([`AgentHandle::holds_folder`]), asking [`crate::work_unit::holds_folder_for`] of its work and
-/// role — with [`crate::work_unit::role_edits_tree`], or the custom role's own tools when a stage is
-/// staffed — so a parentless reader — the discovery pass, the maintainer, the Manager's own triage —
-/// holds nothing, and so does a reading round under a ticket. A synchronous round inside a stage
-/// round inherits its caller's key through
-/// [`CURRENT_TOOL_PARENT_KEY`](crate::agent::CURRENT_TOOL_PARENT_KEY), so it is part of that work
-/// rather than a second writer; a *launched* worker or custom branch registers as
-/// [`ParentKey::Launch`] and is therefore its own group — the second writer the launch rule refuses.
+/// The group key of one run, from its parent invocation; a run with no parent invocation is its own
+/// group. Whether that group holds the folder is decided at registration
+/// ([`AgentHandle::holds_folder`]), so a parentless reader holds nothing. A synchronous round
+/// inside a stage round inherits its caller's key through
+/// [`CURRENT_TOOL_PARENT_KEY`](crate::agent::CURRENT_TOOL_PARENT_KEY) rather than becoming a second
+/// writer; a *launched* branch is its own group — the second writer the launch rule refuses.
 pub(crate) fn group_key(parent: Option<&ParentKey>, agent_id: &str) -> String {
     parent.map_or_else(|| format!("agent:{agent_id}"), ParentKey::group)
 }
 
-/// Whether a workspace freeze stops this run — [`crate::work_unit::stops_on_pause`] asked of a
-/// registry entry. A pause stops every round on a ticket, the reading analysis and verification
-/// stages included, which is where it is wider than the folder's hold.
+/// Whether a workspace freeze stops this run — [`crate::work_unit::stops_on_pause`] of a registry
+/// entry.
 fn stops_on_pause(agent: &AgentHandle) -> bool {
     crate::work_unit::stops_on_pause(agent.parent_key.as_ref(), &agent.role)
 }
 
 pub static AGENT_REGISTRY: LazyLock<AgentRegistry> = LazyLock::new(AgentRegistry::default);
 
-/// Monotonically increasing entry id — each guard removes exactly its own entry on drop,
-/// regardless of drop order.
+/// Monotonically increasing entry id — each guard removes exactly its own entry on drop.
 static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Public snapshot of one in-flight call — serializable, no internals exposed.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct NonAgentCallHandle {
-    /// Call kind — the same purpose string the call's `ChatRequestMeta` uses (e.g.
-    /// `"consolidate"`, `"synthesis"`, `"cli_command"`).
+    /// Call kind — the purpose string the call's `ChatRequestMeta` uses.
     pub kind: &'static str,
     pub workspace: String,
     pub started_at: DateTime<Utc>,
-    /// Grouping key for the Running Agents view. `None` means the call is genuinely
-    /// unattributable (workspace-scoped section with a distinct marker).
+    /// Grouping key for the Running Agents view; `None` means the call is unattributable.
     pub parent_key: Option<ParentKey>,
-    /// Human-readable label for the DIRECT PARENT INVOCATION this call belongs to, shown on
-    /// the group header. Purely presentational.
+    /// Label for the DIRECT PARENT INVOCATION this call belongs to.
     pub parent_label: Option<String>,
-    /// True when this entry is a whole-operation lifetime guard (the research orchestrator
-    /// holds one for the entire run): it renders inside its group as a run-lifetime indicator,
-    /// not as a transient LLM-call card.
+    /// True for a whole-operation lifetime guard, which renders as a run-lifetime indicator.
     pub run_lifetime: bool,
 }
 
@@ -610,12 +516,9 @@ pub(crate) struct NonAgentCallRegistry {
 }
 
 impl NonAgentCallRegistry {
-    /// Register an in-flight non-agent LLM call and return the RAII guard that removes it on
-    /// drop — cleanup is guaranteed on completion, failure and task cancellation.
-    ///
-    /// `parent` attaches the call to its DIRECT PARENT INVOCATION for the grouping (`None`
-    /// renders in the unattributable section), `parent_label` is that invocation's label, and
-    /// `run_lifetime` marks whole-operation guards (research orchestrator).
+    /// Register an in-flight non-agent LLM call and return the RAII guard that removes it on drop.
+    /// `parent` attaches it to its DIRECT PARENT INVOCATION; `run_lifetime` marks whole-operation
+    /// guards.
     pub fn register(
         &'static self,
         kind: &'static str,
@@ -650,9 +553,8 @@ impl NonAgentCallRegistry {
             .collect()
     }
 
-    /// Remove every in-flight call belonging to a direct parent invocation. Purely
-    /// observational — the guards' drops become no-ops. Used by the manual-cancel paths so the
-    /// group disappears immediately instead of lingering until its task returns.
+    /// Remove every in-flight call of a parent invocation, so the group disappears immediately. The
+    /// guards' drops become no-ops.
     pub fn remove_by_parent_key(&self, parent: &ParentKey) {
         let parent = parent.clone();
         let mut map = self.inner.lock().unwrap_poison();
@@ -663,8 +565,7 @@ impl NonAgentCallRegistry {
         }
     }
 
-    /// Remove a single in-flight call by id — the guard drop's sole removal point, so a guard
-    /// whose entry already went with [`Self::remove_by_parent_key`] is a no-op.
+    /// Remove a single in-flight call by id — the guard drop's sole removal point.
     fn remove_one(&self, id: u64) {
         let removed = self.inner.lock().unwrap_poison().remove(&id).is_some();
         if removed {
@@ -688,12 +589,8 @@ impl Drop for NonAgentCallGuard {
 pub(crate) static NON_AGENT_CALLS: LazyLock<NonAgentCallRegistry> =
     LazyLock::new(NonAgentCallRegistry::default);
 
-/// Static human-readable label for a non-agent call kind — the single source of truth for
-/// every place a raw kind string would otherwise surface.
-///
-/// The mapping is deliberately EXHAUSTIVE over every kind registered today; unknown kinds fall
-/// back to `"Other LLM work"`, the same wording as the unattributed section, so a raw
-/// snake_case name can never leak onto the page.
+/// Static label for a non-agent call kind. EXHAUSTIVE over every kind registered today, with an
+/// `"Other LLM work"` fallback, so a raw snake_case name never leaks.
 #[must_use]
 pub(crate) fn call_kind_label(kind: &str) -> &'static str {
     match kind {
@@ -709,8 +606,7 @@ pub(crate) fn call_kind_label(kind: &str) -> &'static str {
         "research_orchestrator" => "Research orchestrator",
         "chain" => "Chained send",
         "extract" => "Answer extraction",
-        // The provider transcription path is gone, but the rows it left are not: they keep their
-        // label on the page.
+        // The provider transcription path is gone, but the rows it left are not.
         "media_transcription" => "Media transcription",
         "cli_command" => "Command line",
         _ => "Other LLM work",
@@ -721,8 +617,6 @@ pub(crate) fn call_kind_label(kind: &str) -> &'static str {
 mod tests {
     use super::*;
 
-    /// Register a bare agent in the GLOBAL registry and return its generation counter. Each
-    /// test uses a unique agent_id (via [`crate::generate_suffix`]).
     fn register_test_agent(agent_id: &str, ws_path: &str) -> u64 {
         let ws = crate::Workspace {
             name: agent_id.to_string(),
@@ -802,9 +696,7 @@ mod tests {
         let _ = (gen_a1, gen_a2);
     }
 
-    /// A registration older than the ceiling no longer holds its folder: a run that died without
-    /// deregistering must not stall the workspace's pipeline, and every launch into it, for the
-    /// life of the process.
+    /// A registration older than the ceiling no longer holds its folder.
     #[test]
     fn a_stale_registration_no_longer_holds_its_folder() {
         let folder = Path::new("/tmp/ws_stale_hold");
@@ -871,7 +763,6 @@ mod tests {
             "a cut is not a cancellation of the agent"
         );
 
-        // A concluded or never-registered turn has nothing to cut, and saying so is not an error.
         AGENT_REGISTRY.deregister(&agent_id, generation);
         AGENT_REGISTRY.interrupt(&agent_id);
     }
@@ -915,14 +806,12 @@ mod tests {
                 .any(|h| h.parent_key == Some(ParentKey::Research("runB".to_string()))),
             "runB call still visible"
         );
-        // The guards' drops are now no-ops — they must not panic and must not disturb
-        // anything else.
+        // The guards' drops are now no-ops — they must not panic.
         drop(run_a1);
         drop(run_a2);
         drop(run_b);
     }
 
-    /// Register one agent for the folder-hold and freeze tests, returning its generation.
     fn register_role(
         agent_id: &str,
         role: crate::Role,
@@ -939,8 +828,8 @@ mod tests {
         crate::util::test::register_running_agent(agent_id, role, &ws, ticket, parent)
     }
 
-    /// One folder, one writer: every role that writes holds it, a round the holder dispatched is
-    /// the same group and so not a second writer, and a launched branch — its own group — is.
+    /// One folder, one writer: every writing role holds it, a dispatched round is the same group,
+    /// and a launched branch is a second writer.
     #[tokio::test]
     async fn the_folder_hold_covers_every_writer_and_shares_one_group() {
         let suffix = crate::generate_suffix();
@@ -957,8 +846,6 @@ mod tests {
             Some("t1"),
             Some(ParentKey::Ticket("t1".to_string())),
         );
-        // The round the engineer dispatched: it inherits the caller's group through the
-        // task-locals, so it registers with the same parent key and the same ticket id.
         let round_gen = register_role(
             &round,
             crate::Role::Worker,
@@ -969,8 +856,6 @@ mod tests {
         );
         let path = std::path::Path::new(&folder);
 
-        // The inheritance the round's registration relies on: a dispatched round reads its group
-        // off the caller's task-locals, so it lands in the caller's group rather than its own.
         let inherited = crate::agent::CURRENT_TOOL_AGENT_ID
             .scope(Some(round.clone()), async {
                 crate::agent::CURRENT_TOOL_PARENT_KEY
@@ -1019,10 +904,8 @@ mod tests {
         );
     }
 
-    /// A freeze reaches every round a ticket holds, the reading analysis and verification stages
-    /// included, and a branch started without a ticket; the Manager's triage is the one exemption,
-    /// because the notice that explains the pause must be delivered. Reading outside a ticket is not
-    /// stopped at all: a discovery pass and a separately launched analysis run on.
+    /// A freeze reaches every round a ticket holds and a branch started without one; the Manager's
+    /// triage is exempt, because the notice explaining the pause must be delivered.
     #[test]
     fn a_pause_reaches_every_ticket_round_and_no_free_reader() {
         let suffix = crate::generate_suffix();

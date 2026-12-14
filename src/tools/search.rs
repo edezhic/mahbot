@@ -1,6 +1,5 @@
-//! Backed by `fff-search` — an indexed search engine with fuzzy file name matching,
-//! content grep, constraint filtering and pagination. All agents searching one workspace
-//! share a single engine instance managed by [`crate::workspace_index`].
+//! Indexed search over `fff-search`, with one engine instance per workspace shared by all agents
+//! ([`crate::workspace_index`]).
 
 use crate::Tool;
 use crate::workspace_index;
@@ -16,21 +15,12 @@ use std::sync::LazyLock;
 const DEFAULT_MAX_RESULTS: usize = 50;
 const MAX_RESULTS_LIMIT: usize = 500;
 
-/// Canonical list of argument aliases for the `"query"` key: `"pattern"`, `"search"`,
-/// `"search_term"` and `"grep_search"`. The single source of truth for [`normalize_search_args`]
-/// and [`resolve_query`].
-///
-/// The iteration order is alias priority — the first alias present wins.
-/// [`resolve_query`] intentionally excludes `"grep_search"` (see its doc): do not change the
-/// ordering without updating both callers' priority semantics.
+/// Argument aliases for `"query"`, in priority order (the first present wins); the single source of
+/// truth for [`normalize_search_args`] and [`resolve_query`]. [`resolve_query`] intentionally
+/// excludes `grep_search`: do not change the ordering without updating both callers.
 pub(crate) const QUERY_ALIAS_KEYS: &[&str] = &["pattern", "search", "search_term", "grep_search"];
 
-/// Valid parameter keys (schema + normalization aliases), used for unknown-parameter
-/// detection in the execute path: the schema keys (`mode`, `query`, `grep_mode`,
-/// `case_sensitive`, `max_results`, `offset`, `context_lines`), the query aliases
-/// ([`QUERY_ALIAS_KEYS`]), the constraint params (`path`, `ext`) and `file_pattern`.
-///
-/// Built via [`LazyLock`] so a new alias propagates here automatically.
+/// Valid parameter keys, for unknown-parameter detection; a new alias propagates via [`LazyLock`].
 static KNOWN_KEYS: LazyLock<Vec<&str>> = LazyLock::new(|| {
     let mut keys = vec![
         "mode",
@@ -46,7 +36,7 @@ static KNOWN_KEYS: LazyLock<Vec<&str>> = LazyLock::new(|| {
     keys
 });
 
-/// Repair common agent mistakes in search tool arguments before execution.
+/// Repair common agent mistakes.
 fn normalize_search_args(args: &mut serde_json::Value) {
     let Some(obj) = args.as_object_mut() else {
         return;
@@ -111,14 +101,11 @@ fn normalize_search_args(args: &mut serde_json::Value) {
     }
 }
 
-/// Normalize search arguments by resolving the effective query string: `"pattern"` as an
-/// alias for `"query"`, a standalone `"path"` as a trailing-slash segment constraint, and a
-/// standalone `"ext"` as a glob extension constraint. `None` when no query components
-/// are present.
+/// The effective query: `"pattern"` as an alias for `"query"`, a standalone `"path"` as a segment
+/// constraint, a standalone `"ext"` as an extension constraint.
 fn resolve_query(args: &serde_json::Value) -> Option<String> {
     let raw_query = super::get_opt_str(args, "query").or_else(|| {
-        // grep_search is intentionally excluded — it is only a normalization alias, consumed by
-        // normalize_search_args, not a query alias resolve_query recognizes.
+        // grep_search is only a normalization alias, not one resolve_query recognizes.
         QUERY_ALIAS_KEYS
             .iter()
             .filter(|k| **k != "grep_search")
@@ -135,7 +122,7 @@ fn resolve_query(args: &serde_json::Value) -> Option<String> {
     let ext_constraint = super::get_opt_str(args, "ext")
         .filter(|e| !e.is_empty())
         .map(|e| {
-            // Strip leading dots and asterisks (agents may copy-paste from docs)
+            // Strip leading dots and asterisks agents copy from docs.
             let trimmed = e.trim_start_matches(['.', '*']);
             format!("*.{trimmed}")
         });
@@ -160,8 +147,7 @@ fn resolve_query(args: &serde_json::Value) -> Option<String> {
     if query.is_empty() { None } else { Some(query) }
 }
 
-/// Resolve a workspace's search engine, ensuring the background scan has finished (or
-/// timed out). A completed-but-empty index is not an error — the watcher fills it.
+/// A workspace's search engine, ensuring its background scan finished.
 async fn resolve_workspace_engine(
     ws: &crate::Workspace,
 ) -> anyhow::Result<std::sync::Arc<workspace_index::SearchEngineEntry>> {
@@ -170,8 +156,7 @@ async fn resolve_workspace_engine(
         .map_err(|e| anyhow::anyhow!(e))
 }
 
-/// Unified workspace search tool: `mode = "files"` is fuzzy file/path name search
-/// (replaces `glob`) and `mode = "grep"` file content search (replaces `rg`).
+/// Workspace search: `files` matches names, `grep` matches contents.
 #[derive(Default)]
 pub struct SearchTool;
 
@@ -202,8 +187,8 @@ impl SearchTool {
         output
     }
 
-    /// Run a single fuzzy file search, returning owned relative paths and match/file counts.
-    /// Path mapping happens inside because `SearchResult` borrows from the picker.
+    /// One fuzzy file search: relative paths and counts. Path mapping happens here because
+    /// `SearchResult` borrows from the picker.
     fn fuzzy_file_search(
         entry: &workspace_index::SearchEngineEntry,
         query: &str,
@@ -265,7 +250,7 @@ impl SearchTool {
         diag
     }
 
-    /// Workspace file search helper for other tools (e.g. read path recovery).
+    /// Workspace file search for other tools, e.g. read path recovery.
     pub(crate) async fn find_file_paths(
         ws: &crate::Workspace,
         query: &str,
@@ -309,16 +294,14 @@ impl SearchTool {
         let grep_opts = GrepSearchOptions {
             mode: grep_mode,
             smart_case: !case_sensitive,
-            // The explicit case mode overrides `smart_case` when set, so this stays `None`: the
-            // tool's `case_sensitive` argument keeps deciding.
+            // The explicit case mode overrides `smart_case`, so this stays `None`.
             casing: None,
             max_file_size: super::MAX_FILE_SIZE_BYTES,
             max_matches_per_file: 100,
             file_offset: offset,
             page_limit: max_results,
             time_budget_ms: 10_000, // 10 seconds
-            // The budget stays dormant until the search has matched something: a zero-match query
-            // scans the whole index.
+            // The budget stays dormant until something matches.
             enforce_time_budget: false,
             before_context: context_lines,
             after_context: context_lines,
@@ -350,15 +333,13 @@ impl SearchTool {
             ));
         }
 
-        // Format output (mirrors rg-style: file:line:content with context)
+        // Output in rg style: file:line:content with context.
         let mut output = String::new();
 
-        // Group matches by file_index so we can group them per file
         let mut last_file_index: Option<usize> = None;
         for grep_match in &result.matches {
             let rel_path = result.files[grep_match.file_index].relative_path(picker);
 
-            // Separate match groups from different files with a blank line
             if let Some(last) = last_file_index
                 && last != grep_match.file_index
             {
@@ -392,7 +373,6 @@ impl SearchTool {
             result.files_with_matches
         );
 
-        // Pagination hint: surface next_file_offset for correct file-based pagination
         if result.next_file_offset > 0 {
             let _ = write!(
                 output,
@@ -458,9 +438,7 @@ impl Tool for SearchTool {
     }
 
     fn side_effects(&self) -> bool {
-        // The lazily git-init of a personal workspace is a one-time idempotent setup that never
-        // mutates content and cannot conflict with parallel read-only tools, so search stays
-        // groupable; a folder that cannot be created is reported to its owner.
+        // The lazy git-init is idempotent and read-only, so search stays groupable.
         false
     }
 
@@ -469,8 +447,8 @@ impl Tool for SearchTool {
         ws: &crate::Workspace,
         mut args: serde_json::Value,
     ) -> anyhow::Result<String> {
-        // Personal workspaces have no `workspaces` row and may lack a git repo (the indexer scans
-        // normal content fine without one, but a repo ensures dot-prefixed content is indexed).
+        // Personal workspaces have no `workspaces` row and may lack a git repo, though a repo
+        // ensures dot-prefixed content is indexed.
         if crate::users::is_personal_workspace(&ws.name)
             && let Some(user) = crate::users::personal_user_name(&ws.name)
             && let Err(e) = crate::users::ensure_personal_workspace(user).await
@@ -495,10 +473,8 @@ impl Tool for SearchTool {
             )
         })?;
 
-        // The Rust `regex` crate does not support lookahead/lookbehind; detecting them before
-        // dispatch prevents a silent plain-text fallback that would return wrong results.
-        // Substring scanning may false-positive on patterns like [(?=)], but such patterns are
-        // vanishingly rare in agent-generated regex.
+        // The Rust `regex` crate has no lookaround; detecting it prevents a silent plain-text
+        // fallback with wrong results.
         if mode == "grep" {
             let grep_mode = super::get_opt_str(&args, "grep_mode").unwrap_or("fuzzy");
             if grep_mode == "regex"
@@ -513,8 +489,7 @@ impl Tool for SearchTool {
             }
         }
 
-        // Schema keys + normalization aliases that are valid in args; any other top-level key is
-        // an agent mistake worth warning about.
+        // Schema keys and aliases valid in args; any other top-level key is an agent mistake.
         let unknown_keys: Vec<&str> = args
             .as_object()
             .map(|obj| {
@@ -571,8 +546,7 @@ impl Tool for SearchTool {
             _ => anyhow::bail!("Invalid mode '{mode}'. Allowed values: 'files', 'grep'."),
         };
 
-        // Append unknown parameter warning to the result (after the main output,
-        // so it doesn't disrupt valid results)
+        // Append the unknown-parameter warning after the main output.
         if let Some(warning) = unknown_param_warning {
             output.push_str(&warning);
         }
@@ -581,9 +555,7 @@ impl Tool for SearchTool {
     }
 }
 
-/// Format a single constraint to human-readable text: the `Constraint` enum's `Debug` is
-/// machine-oriented, while this produces agent-friendly inline-query labels (`*.rs`,
-/// `src/`, `!*.md`).
+/// Format a constraint for the agent: the enum's `Debug` is machine-oriented.
 fn format_constraint(constraint: &Constraint<'_>) -> String {
     match constraint {
         Constraint::Extension(s) => format!("*.{s}"),
@@ -614,8 +586,7 @@ fn format_constraints(constraints: &[Constraint<'_>]) -> String {
         .join(", ")
 }
 
-/// Build diagnostic output for a zero-result grep search (kept out of `search_greps` to stay
-/// under the clippy `too_many_lines` threshold).
+/// Diagnostic output for a zero-result grep.
 fn build_grep_zero_diag(
     query: &str,
     result: &fff_search::grep::GrepResult<'_>,
@@ -666,8 +637,7 @@ fn build_grep_zero_diag(
             total = result.filtered_file_count
         );
     } else if result.next_file_offset > 0 {
-        // More files to search but this offset yielded no matches: the offset landed in a gap
-        // between matching files.
+        // More files to search, but the offset landed in a gap between matching files.
         let _ = writeln!(
             diag,
             "  ℹ offset={} covered the searched range but found no matches — \
@@ -712,7 +682,6 @@ mod tests {
         assert_eq!(result.as_deref(), expected, "case '{name}' failed");
     }
 
-    /// Every query alias and constraint combination in one table.
     #[expect(clippy::too_many_lines)] // one row per alias, constraint and empty-query spelling
     #[test]
     fn resolve_query_cases() {
@@ -870,7 +839,6 @@ mod tests {
         }
     }
 
-    /// Lock the zero-result diagnostics format (byte-identical output).
     #[test]
     fn format_files_zero_result_cases() {
         struct ZeroResultCase {

@@ -1,8 +1,5 @@
-//! Settings page — dynamic configuration editor.
-//!
-//! Edits the [`crate::config::CONFIG`] snapshot and persists each field when its value
-//! settles (debounced text inputs, immediate toggles and pickers). Also manages
-//! workspaces, users, custom tools and custom roles, each with its modal dialogs.
+//! Settings page — dynamic configuration editor over the [`crate::config::CONFIG`] snapshot, plus
+//! workspaces, users, custom tools and custom roles.
 
 use crate::Workspace;
 use crate::audio::output::Unplayable;
@@ -47,12 +44,10 @@ use super::users;
 use super::widgets;
 use super::workspaces;
 
-/// Parse a newline-separated model list (the shared config parser).
 fn parse_models(raw: Option<&str>) -> Vec<String> {
     raw.map_or_else(Vec::new, crate::config::parse_newline_list)
 }
 
-/// Add the buffer's trimmed model to the list unless present, then clear the buffer.
 fn add_model_to_list(input: &mut SingleLineEditorState, list: &mut Option<String>) {
     let model = input.text().trim().to_string();
     if !model.is_empty() {
@@ -86,8 +81,6 @@ fn remove_model_from_list(model: &str, list: &mut Option<String>) {
     };
 }
 
-/// Build one model-picker entry row: the name and [`widgets::compact_x_button`], both
-/// taking the width they are given so the name wraps instead of pushing the button out.
 fn model_entry_row(target: ModelPickerTarget, model: String) -> Element<'static, SettingsMessage> {
     let mut entry = row![
         text(model.clone())
@@ -110,8 +103,6 @@ fn model_entry_row(target: ModelPickerTarget, model: String) -> Element<'static,
     entry.align_y(Alignment::Center).width(Length::Fill).into()
 }
 
-/// A model picker: one row per model with a remove button, plus an add row. The per-user
-/// active selection is not shown here.
 fn model_picker_list<'a>(
     target: ModelPickerTarget,
     models_field: Option<&'a str>,
@@ -174,7 +165,6 @@ fn model_picker_list<'a>(
     col.into()
 }
 
-/// A mode's short name, sized to sit beside its controls in a half-width column.
 fn mode_name(mode: Mode) -> &'static str {
     match mode {
         Mode::Cloud => "Cloud",
@@ -182,12 +172,10 @@ fn mode_name(mode: Mode) -> &'static str {
     }
 }
 
-/// The mode line, or `None` when there is nothing to report: a healthy local server is
-/// silent. Installing, starting, a switch in flight and every failure do say something.
 fn telegram_line(status: &telegram_bot_api::Status) -> Option<String> {
     let mode = mode_name(status.serving);
     let switching = status.target != status.serving;
-    // Healthy is silence — installed, answering, nothing under way; a switch in flight is not.
+    // Healthy is silence — installed, answering, nothing under way.
     if status.serving == Mode::Local
         && !switching
         && !status.migrating
@@ -197,7 +185,6 @@ fn telegram_line(status: &telegram_bot_api::Status) -> Option<String> {
         return None;
     }
     let state = if switching {
-        // Where a pending switch is taking the bot is the news; the named mode serves until then.
         Some(format!("switching to {}…", mode_name(status.target)))
     } else if status.last_error.is_some() {
         // A failure is the whole message: a state word would misdescribe it.
@@ -207,7 +194,6 @@ fn telegram_line(status: &telegram_bot_api::Status) -> Option<String> {
     } else if status.health == Health::Down {
         Some("not running".to_string())
     } else {
-        // Installing or starting, or a cut-over switch still bringing the bot up on this side.
         Some("installing or starting…".to_string())
     };
     let mut line = match state {
@@ -215,7 +201,6 @@ fn telegram_line(status: &telegram_bot_api::Status) -> Option<String> {
         None => mode.to_string(),
     };
     if let Some(reason) = status.last_error.as_deref() {
-        // The reason lives in the status snapshot — for a blocked switch, the journal's cause.
         line.push_str(" — ");
         line.push_str(reason);
     }
@@ -259,7 +244,6 @@ fn picker_list_field<'a>(
     }
 }
 
-/// A picker target's `config:` field key, the persisted form of [`picker_list_field`].
 fn picker_list_key(t: ModelPickerTarget) -> &'static str {
     match t {
         ModelPickerTarget::ImageGen => CONFIG_FIELD_IMAGE_GEN_MODELS,
@@ -267,8 +251,7 @@ fn picker_list_key(t: ModelPickerTarget) -> &'static str {
     }
 }
 
-/// Whether a field belongs to the Models popup: a failed save there reopens it, so its
-/// inline error is never hidden behind a closed window.
+/// Whether a field belongs to the Models popup: a failed save reopens it.
 fn is_model_setting_field(field: &str) -> bool {
     field.starts_with("routing_order:")
         || matches!(
@@ -295,76 +278,64 @@ pub enum PasswordTarget {
 #[derive(Debug, Clone)]
 #[expect(private_interfaces)] // CustomToolsMsg wraps pub(crate) CustomToolsMessage
 pub enum SettingsMessage {
-    /// A generic editable config field, keyed by its snake_case config key (as in
-    /// [`crate::config::ConfigData::set_string_field`]): staged at once, persisted when it settles.
     ConfigField {
         key: &'static str,
         value: String,
     },
-    /// A field value settled and should be persisted now. `field` is the canonical id
-    /// (`config:<key>`, `routing_order:<model>`), `generation` the counter captured at
-    /// staging: a mismatch makes the settle stale, so out-of-order writes cannot land.
+    /// A settled field to persist: `field` is the canonical id (`config:<key>`,
+    /// `routing_order:<model>`), `generation` the counter captured at staging. A mismatch makes the
+    /// settle stale, so out-of-order writes cannot land.
     ConfigFieldSettled {
         field: String,
         value: String,
         generation: u64,
     },
-    /// Settle a field now (Enter on a text input) instead of waiting for the debounce.
     ConfigFieldSettleNow {
         field: String,
     },
-    /// An async persist finished. `Ok` carries the canonical value (trimmed, `None` → `""`)
-    /// and an optional non-fatal warning; the handler applies it only if its generation is
-    /// still current, and drops a stale result.
+    /// An async persist finished: `Ok` carries the canonical value (trimmed, `None` → `""`) and an
+    /// optional non-fatal warning; the handler applies it only if its generation is still current.
     ConfigFieldSaveResult {
         field: String,
         generation: u64,
         result: Result<crate::config::PersistOutcome, String>,
     },
-    /// Toggle the custom chat-endpoint section: ON only reveals its fields (nothing is staged
-    /// or persisted); OFF reverts to OpenRouter, settling the endpoint with `""` to clear both.
+    /// Toggle the custom chat-endpoint section: ON only reveals its fields; OFF reverts to
+    /// OpenRouter.
     CustomEndpointToggle(bool),
     ModelRoutingOrder {
         model: String,
         action: EditorAction,
     },
-    /// A shared-editor action on a stateless config text field, whose buffer lives in
-    /// [`SettingsState::field_editors`] keyed by `config:<key>`: the text is staged as a
-    /// [`ConfigField`], settling at once on [`EditorAction::Submit`].
+    /// A shared-editor action on a stateless config text field, buffered in
+    /// [`SettingsState::field_editors`]: the text is staged as a `ConfigField`, settling at once on
+    /// [`EditorAction::Submit`].
     ConfigFieldAction {
         key: &'static str,
         action: EditorAction,
     },
-    /// A shared-editor action on a masked config field; the eye toggle is handled apart.
     PasswordFieldAction {
         key: &'static str,
         action: EditorAction,
     },
     TogglePasswordVisibility(PasswordTarget),
-    /// The Autolaunch switch: apply the decision to the system's own registration.
     AutolaunchToggle(bool),
-    /// The system's answer to a read of its login registration, tagged with the click count it
-    /// was taken under: the OS's own answer and the mask that overrides it — both unknown rather
-    /// than off when the read failed.
+    /// The system's answer to a read of its login registration, tagged with the click count it was
+    /// taken under.
     AutolaunchRead {
         epoch: u64,
         read: crate::autostart::LoginRead,
     },
-    /// An apply's result: the state the system reports afterwards (`None` = could not tell).
     AutolaunchApplied(Result<Option<bool>, String>),
     OpenTelegramCredentials,
     CloseTelegramCredentials,
     TelegramApiIdInput(EditorAction),
     TelegramApiHashInput(EditorAction),
-    /// Save the pair, then switch to the local server; refused while a save or switch runs.
     SubmitTelegramCredentials,
     RequestSwitchToCloud,
     DismissSwitchToCloud,
     ConfirmSwitchToCloud,
-    /// Re-attempt the pending switch: its direction comes from the journal, so a retry can
-    /// only repeat what the owner asked for.
     RetrySwitch,
-    /// The result of a save-and-switch this page started; `target` says where a failure belongs.
     TelegramSwitchResult {
         target: Mode,
         result: Result<(), String>,
@@ -382,24 +353,17 @@ pub enum SettingsMessage {
     AddUserResult(Result<crate::users::AddUserOutcome, String>),
     CustomToolsMsg(custom_tools::CustomToolsMessage),
     CustomRolesMsg(custom_roles::CustomRolesMessage),
-    /// Turn one MCP connection on or off from the status list.
     McpToggle {
         server: String,
         enabled: bool,
     },
-    /// Arm the removal of one MCP connection from the status list; the confirmation is the second
-    /// click, like every other destructive action on this page.
     McpRemove {
         server: String,
     },
-    /// The confirmed removal of an MCP connection.
     McpRemoveConfirm {
         server: String,
     },
-    /// Disarm the removal.
     McpRemoveCancel,
-    /// An MCP action finished: its error, if any, goes to the page's banner. The snapshot itself is
-    /// rebuilt by the store-revision subscriber, which repaints the page.
     McpDone(Option<String>),
     OpenModelsPopup,
     /// Close the Models popup — not a cancel: text inside its settle window keeps saving.
@@ -414,25 +378,18 @@ pub enum SettingsMessage {
         model: String,
         ok: Result<(), String>,
     },
-    /// Toggle voice assistant on/off (immediately activates/deactivates the pipeline).
     VoiceToggle(bool),
-    /// The persist's result: the `u64` generation drops results from superseded toggles
-    /// (compared against [`SettingsState::voice_toggle_gen`]).
+    /// The voice toggle's persist result: `voice_toggle_gen` drops a superseded reply.
     VoiceToggleResult(u64, Result<(), String>),
     StartVoiceEnrollment,
     CancelVoiceEnrollment,
-    /// Retry loading voice models after a [`VoiceStatus::ModelError`].
     RetryVoiceModels,
-    /// Toggle speech output on/off (persisted to config DB).
     TtsToggle(bool),
-    /// The persist's result: the `u64` generation drops results from superseded toggles
-    /// (compared against [`SettingsState::tts_toggle_gen`]).
+    /// The TTS toggle's persist result: `tts_toggle_gen` drops a superseded reply.
     TtsToggleResult(u64, Result<(), String>),
-    /// Retry the synthesiser's model load after a failure.
     TtsRetryModels,
 }
 
-/// The row's one control, naming itself on hover: it opens the workspace's combined settings.
 const WORKSPACE_SETTINGS_TOOLTIP: &str = "Workspace settings";
 
 fn workspace_settings_message(workspace: &str) -> SettingsMessage {
@@ -441,7 +398,6 @@ fn workspace_settings_message(workspace: &str) -> SettingsMessage {
     ))
 }
 
-/// The row's one control: a gear before the name, icon only, naming itself on hover.
 fn workspace_settings_button(workspace: &str) -> Element<'static, SettingsMessage> {
     widgets::icon_tooltip_button(
         lucide::settings()
@@ -455,10 +411,8 @@ fn workspace_settings_button(workspace: &str) -> Element<'static, SettingsMessag
     )
 }
 
-/// Debounce for text inputs: persist once typing pauses this long, or at once on Enter.
 const SETTLE_MS: u64 = 700;
 
-/// Config keys rendered as free-text inputs, persisted only after the value settles.
 const TEXT_INPUT_KEYS: &[&str] = &[
     CONFIG_KEY_PROVIDER_KEY,
     CONFIG_KEY_PROVIDER_ENDPOINT,
@@ -470,7 +424,6 @@ const TEXT_INPUT_KEYS: &[&str] = &[
     CONFIG_KEY_WORKER_MODEL,
 ];
 
-/// Config keys rendered as discrete controls, persisted at once on change.
 const IMMEDIATE_KEYS: &[&str] = &[CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_AUTOUPDATE];
 
 const CONFIG_FIELD_PROVIDER_ENDPOINT: &str = "config:provider_endpoint";
@@ -480,7 +433,6 @@ const CONFIG_FIELD_IMAGE_GEN_MODELS: &str = "config:image_gen_models";
 const CONFIG_FIELD_VIDEO_MODELS: &str = "config:video_models";
 const CONFIG_FIELD_AUTOUPDATE: &str = "config:autoupdate";
 
-/// A model's saved provider priority list from a config snapshot.
 fn routing_order_of(config: &ConfigData, model: &str) -> Option<String> {
     config
         .model_routings
@@ -490,63 +442,51 @@ fn routing_order_of(config: &ConfigData, model: &str) -> Option<String> {
 }
 
 pub struct SettingsState {
-    /// Current editable snapshot, loaded from CONFIG each refresh.
     config: ConfigData,
-    /// Per-field generation counters keyed by canonical field id, bumped on every stage: a
-    /// settle or persist result whose generation no longer matches is stale and dropped.
+    /// Per-field generation counters: a stale settle or persist result is dropped.
     field_gen: HashMap<String, u64>,
-    /// Fields with a persist in flight. One persist per field at a time keeps the DB write
-    /// order — generations protect the UI snapshot, not write ordering.
+    /// Fields with a persist in flight: one per field keeps the DB write order — generations
+    /// protect the snapshot only.
     in_flight_persists: HashSet<String>,
-    /// Values queued while a field's persist is in flight, with the generation they were
-    /// queued at: flushed with that generation, so a newer staged edit still wins.
+    /// Values queued while a persist is in flight, with the generation they were queued at.
     pending_persists: HashMap<String, (String, u64)>,
     /// Per-field inline errors from rejected settles (invalid values are never persisted).
     field_errors: HashMap<String, String>,
-    /// Inline warning from the last custom-endpoint save (non-fatal — an unreachable endpoint
-    /// saved anyway). Only that arm warns, so a single slot suffices.
+    /// Inline warning from the last custom-endpoint save (non-fatal: an unreachable endpoint saved
+    /// anyway).
     endpoint_warning: Option<String>,
-    /// Last error shown in the bottom banner: endpoint saves, Autolaunch changes, voice/TTS.
+    /// Last error shown in the page's error banner: endpoint saves, Autolaunch changes, voice/TTS.
     error: Option<String>,
-    /// Per-field presentation/undo state for stateless config fields, keyed by canonical field
-    /// id so `view(&self)` stays immutable; re-synced on refresh, inserted lazily by handlers.
+    /// Per-field presentation/undo state, keyed by field id so `view(&self)` stays immutable.
     field_editors: HashMap<String, SingleLineEditorState>,
     /// Never-panicking render fallback for [`Self::field_editor`]; every key is pre-populated.
     empty_field_editor: SingleLineEditorState,
     password_visible: HashSet<PasswordTarget>,
-    /// Whether the user revealed the custom-endpoint section this session (UI-only). An active
-    /// endpoint keeps it open without this flag; a failed save closes it, so the toggle never
-    /// shows ON while the runtime stays on OpenRouter.
+    /// Whether the user revealed the custom-endpoint section this session (UI-only); a failed save
+    /// closes it, so the toggle never shows ON while the runtime stays on OpenRouter.
     custom_revealed: bool,
-    /// Whether the Models popup is open. Held, not derived: a save that fails after the owner
-    /// closed it reopens it with its inline error.
+    /// Whether the Models popup is open. Held, not derived: a failed save reopens it.
     models_popup_open: bool,
 
-    /// What the system reports about starting the product at login — the switch's shown state,
-    /// not the config decision. `None` while unknown: before a read answers, or after a failure.
+    /// What the system reports about starting at login — not the config decision; `None` while
+    /// unknown.
     autolaunch: Option<bool>,
-    /// Whether an apply is running. One at a time, and the switch is inert meanwhile: a click
-    /// made then is lost, which keeps one apply from overtaking another.
+    /// Whether an apply is running. One at a time, and the switch is inert meanwhile.
     autolaunch_applying: bool,
-    /// Bumped by every Autolaunch click. A read carries the count it was taken under, so a late
-    /// answer is discarded instead of painting the state the click replaced.
+    /// Bumped by every Autolaunch click, so a late read answer is discarded.
     autolaunch_epoch: u64,
-    /// The hint under the switch, from the same read that answered it: a masked host says why
-    /// nothing registers and what undoes the mask.
+    /// The hint under the switch, from the same read: a masked host says why nothing registers.
     autolaunch_hint: String,
 
-    /// Whether the api_id/api_hash dialog is open.
     telegram_credentials_open: bool,
-    /// api_id field of the credentials dialog, seeded from CONFIG; its own buffer so an
-    /// abandoned edit is not staged into the config snapshot before submit.
+    /// api_id field of the credentials dialog, its own buffer so an abandoned edit is not staged.
     telegram_api_id_input: SingleLineEditorState,
-    /// api_hash field of the credentials dialog, rendered masked (masking is render-only).
+    /// api_hash field of the dialog, rendered masked (masking is render-only).
     telegram_api_hash_input: SingleLineEditorState,
     /// Inline error in the credentials dialog: a rejected save or a refused switch, never a value.
     telegram_credentials_error: Option<String>,
     confirm_switch_to_cloud: bool,
-    /// A save-and-switch this page started is in flight — from the click until the request
-    /// returns, so a double submit cannot start two switches.
+    /// A save-and-switch this page started is in flight, so a double submit cannot start two.
     telegram_switch_busy: bool,
 
     pub(crate) workspaces_state: workspaces::WorkspacesState,
@@ -560,46 +500,37 @@ pub struct SettingsState {
     add_user_sender: SingleLineEditorState,
     add_user_adding: bool,
 
-    /// The read-only list of custom tool files (see [`custom_tools`]).
     pub(crate) custom_tools_state: custom_tools::CustomToolsState,
 
-    /// The admin-defined custom roles, their create/edit window and their
-    /// deletion (see [`custom_roles`]).
     pub(crate) custom_roles_state: custom_roles::CustomRolesState,
 
     /// The MCP connection whose Remove was clicked once: the second click is the confirmation.
     mcp_remove_target: Option<String>,
 
-    /// Text input buffers for model pickers, indexed by [`ModelPickerTarget::idx`].
     model_picker_inputs: [SingleLineEditorState; ModelPickerTarget::COUNT],
 
     /// Generation counter for voice toggles: bumped before each one, so stale results drop.
     voice_toggle_gen: u64,
 
-    /// Generation counter for speech-output toggles: bumped before each one, so stale results
-    /// drop.
+    /// Generation counter for speech-output toggles, so stale results drop.
     tts_toggle_gen: u64,
 }
 
-/// The custom-role prompt editor's resizing range: it grows with its text up to the maximum
-/// and gives that height back down to the minimum when the window runs out of room.
 const CUSTOM_ROLE_PROMPT_MIN_HEIGHT: f32 = 120.0;
 const CUSTOM_ROLE_PROMPT_MAX_HEIGHT: f32 = 280.0;
 
-/// Space the tools section keeps under the prompt editor: the branching field, the tool
-/// list's label and a few rows. The editor shrinks to its own minimum first.
+/// Space the tools section keeps under the prompt editor: the branching field, label, a few rows.
 const CUSTOM_ROLE_TOOLS_MIN_HEIGHT: f32 = 146.0;
 
-/// The behaviours the custom-role window's picker offers, in order: labels come from
+/// The behaviours the custom-role window's picker offers, in order: labels from
 /// [`CustomRoleBehavior`]'s `Display`, the stored value from `as_str()`.
 const BEHAVIORS: [CustomRoleBehavior; 2] =
     [CustomRoleBehavior::Continuous, CustomRoleBehavior::OneOff];
 
 impl SettingsState {
     pub fn new() -> Self {
-        // The field editors are seeded from `self.config` (see `resync_field_editors`), so the
-        // editable config and the editors always reflect one snapshot: two independent CONFIG
-        // reads could seed routing editors for a model set that does not match `config`.
+        // The field editors are seeded from `self.config`, so both reflect one snapshot: two
+        // independent `CONFIG` reads could seed editors for a model set `config` does not hold.
         let mut state = Self {
             config: CONFIG.snapshot(),
             field_gen: HashMap::new(),
@@ -643,10 +574,8 @@ impl SettingsState {
         state
     }
 
-    /// Reload the editable snapshot from CONFIG and read what the system reports about
-    /// Autolaunch. Inline errors are cleared, but pending debounced settles are not — a value
-    /// typed before navigating away must still be persisted. The read runs off the update
-    /// thread, so it is started rather than awaited.
+    /// Reload the snapshot from CONFIG and read the Autolaunch state; pending debounced settles
+    /// survive.
     pub fn refresh(&mut self) -> Task<SettingsMessage> {
         self.config = CONFIG.snapshot();
         self.error = None;
@@ -660,8 +589,6 @@ impl SettingsState {
         Task::none()
     }
 
-    /// Start a read of the system's registration, tagged with the click count it was taken
-    /// under so a later click supersedes it. The state is unknown until the answer is in.
     fn read_system_autolaunch(&mut self) -> Task<SettingsMessage> {
         self.autolaunch = None;
         let epoch = self.autolaunch_epoch;
@@ -670,9 +597,8 @@ impl SettingsState {
         })
     }
 
-    /// Re-sync every field editor from the snapshot, on construction and page entry. A value
-    /// identical to what the editor already shows is not rewritten (that would reset the caret
-    /// and undo stack).
+    /// Re-sync every field editor from the snapshot. An identical value is not rewritten (that
+    /// would reset the caret and undo stack).
     fn resync_field_editors(&mut self) {
         for key in TEXT_INPUT_KEYS {
             let field = format!("config:{key}");
@@ -693,11 +619,9 @@ impl SettingsState {
         self.resync_routing_editors();
     }
 
-    /// Re-sync the routing-order editors for the two routable slots (manager + worker), the set
-    /// [`Self::routing_group`] renders: create a missing editor, and write the saved order into
-    /// an editor showing something else — the saved order is the display's only source. The
-    /// editors are first created before the config is read from the DB, so an editor created
-    /// against the empty default must still be corrected once the saved value arrives.
+    /// Re-sync the routing-order editors for the two routable slots (manager + worker) that
+    /// [`Self::routing_group`] renders: create a missing one, and correct one created before the
+    /// config was read. The saved order is the display's only source.
     fn resync_routing_editors(&mut self) {
         for model in routing_slots(&self.config) {
             let field = format!("routing_order:{model}");
@@ -713,10 +637,8 @@ impl SettingsState {
         }
     }
 
-    /// Push the canonical value for a field id into its editor (if created), after a persist or
-    /// the endpoint toggle-off cascade. The rewrite is skipped when the editor already shows
-    /// that value: rewriting identical text would snap the caret to (0,0) and drop the undo
-    /// stack. A genuinely different value (whitespace trimmed on save) still rewrites.
+    /// Push the canonical value for a field id into its editor. An identical value is not rewritten
+    /// — that would snap the caret and drop the undo stack.
     fn resync_field_editor(&mut self, field: &str) {
         if let Some(value) = self.staged_value(field) {
             if let Some(editor) = self.field_editors.get_mut(field) {
@@ -728,23 +650,18 @@ impl SettingsState {
         }
     }
 
-    /// Borrow the per-field editor for a rendered stateless config field. Every key is
-    /// pre-populated, so the empty fallback is a pure safety net.
     fn field_editor(&self, key: &str) -> &SingleLineEditorState {
         self.field_editors
             .get(key)
             .unwrap_or(&self.empty_field_editor)
     }
 
-    /// Mutable variant of [`Self::field_editor`], inserting the field from `initial` if new.
     fn field_editor_mut(&mut self, key: &str, initial: &str) -> &mut SingleLineEditorState {
         self.field_editors
             .entry(key.to_string())
             .or_insert_with(|| SingleLineEditorState::new(initial))
     }
 
-    /// Apply an [`EditorAction`] to a stateless `config:<key>` field's editor and stage the
-    /// text: non-submit edits arm the debounce, [`EditorAction::Submit`] settles at once.
     fn handle_field_action(
         &mut self,
         key: &'static str,
@@ -766,10 +683,8 @@ impl SettingsState {
         }
     }
 
-    /// Apply an editor action to a field's buffer, returning the resulting text and whether the
-    /// buffer changed at all. A key that leaves the text as it was (Backspace at the start of a
-    /// field, Delete at its end) stages nothing: it must never settle into a persist of the
-    /// value that is already saved.
+    /// Apply an editor action to a field's buffer, returning the text and whether it changed. A
+    /// no-op key must never settle into a persist.
     fn apply_field_action(&mut self, field: &str, action: EditorAction) -> (String, bool) {
         let initial = self.staged_value(field).unwrap_or_default();
         let editor = self.field_editor_mut(field, &initial);
@@ -780,9 +695,7 @@ impl SettingsState {
         (after, changed)
     }
 
-    /// Whether a genuinely non-default custom endpoint is staged or persisted (normalized —
-    /// trivial variants of the default OpenRouter URL never count). One predicate for the key
-    /// highlight, the toggle state and the routing section's visibility.
+    /// Whether a genuinely non-default custom endpoint is staged or persisted.
     fn custom_endpoint_active_ui(&self) -> bool {
         crate::config::is_custom_endpoint(&crate::config::effective_chat_endpoint(&self.config))
     }
@@ -800,24 +713,22 @@ impl SettingsState {
         self.add_user_adding = false;
     }
 
-    /// Mirror a config value into both `self.config` and the global `CONFIG`, so a refresh()
-    /// cannot revert the change.
+    /// Mirror a config value into both `self.config` and `CONFIG`, so a refresh() cannot revert it.
     fn set_both(&mut self, key: &str, value: &str) {
         let _ = self.config.set_string_field(key, value);
         let _ = crate::config::CONFIG.set_string_field(key, value);
     }
 
-    /// Mirror a toggle as `"true"`/`""` (the empty string keeps the `non_empty` accessor
-    /// collapsing to None = disabled).
+    /// Mirror a toggle as `"true"`/`""` — the empty string keeps the `non_empty` accessor
+    /// collapsing to `None`, i.e. disabled.
     fn set_toggle(&mut self, key: &str, enabled: bool) {
         self.set_both(key, if enabled { "true" } else { "" });
     }
 
     /// Shared voice/speech-output toggle arm: mirror, bump the generation, then hand the switch to
-    /// the shared side effect ([`crate::settings`]) — the route from the terminal and the tool runs
-    /// the same one. The effect settles the stored row first and moves the pipeline second, one
-    /// switch at a time, so a failure moves nothing and two rapid toggles cannot leave the pipeline
-    /// disagreeing with what is stored; the generation only decides whose result may be shown.
+    /// the shared side effect ([`crate::settings`]). The effect settles the stored row first and
+    /// the pipeline second, so a failure moves nothing and two rapid toggles cannot leave the
+    /// pipeline disagreeing with what is stored.
     fn run_toggle(
         &mut self,
         key: &'static str,
@@ -834,7 +745,7 @@ impl SettingsState {
     }
 
     /// Shared voice/speech-output result arm: stale generations are ignored; a DB error reverts
-    /// both snapshots and the pipeline via `on_revert`.
+    /// both snapshots and the pipeline.
     fn handle_toggle_result(
         &mut self,
         key: &str,
@@ -844,13 +755,11 @@ impl SettingsState {
         get_enabled: fn(&ConfigData) -> &Option<String>,
         on_revert: fn(bool),
     ) -> Task<SettingsMessage> {
-        // Ignore results from a superseded toggle (user toggled again mid-write).
+        // Ignore results from a superseded toggle.
         if g != get_gen(self) {
             return Task::none();
         }
         match result {
-            // The switch landed; whether the pipeline could act on it is the answer's to report,
-            // not the window's — the window shows the switch itself.
             Ok(()) => Task::none(),
             Err(e) => {
                 self.error = Some(e);
@@ -871,8 +780,6 @@ impl SettingsState {
         *g
     }
 
-    /// The staged value of a canonical field id, read from the editable snapshot (Enter and
-    /// submit settles). Only text fields reach this: discrete controls settle with their value.
     fn staged_value(&self, field: &str) -> Option<String> {
         if let Some(key) = field.strip_prefix("config:") {
             return self.config.get_string_field(key).map(String::from);
@@ -883,9 +790,8 @@ impl SettingsState {
         None
     }
 
-    /// Schedule a settle for a field: bump its generation, then emit
-    /// `ConfigFieldSettled` after `delay_ms`. The bumped generation is captured
-    /// into the settle message so a stale settle is dropped by its handler.
+    /// Schedule a settle for a field: bump its generation, then emit `ConfigFieldSettled` after
+    /// `delay_ms`, so a stale settle is dropped.
     fn schedule_settle(
         &mut self,
         field: &str,
@@ -904,14 +810,12 @@ impl SettingsState {
         )
     }
 
-    /// Schedule an immediate (delay-0) settle for a field.
     fn settle_now(&mut self, field: &str, value: String) -> Task<SettingsMessage> {
         self.schedule_settle(field, value, 0)
     }
 
-    /// Spawn the async persist for a settled field, carrying the generation at which the value
-    /// settled (or was queued) so a stale result is dropped — never the current one. The
-    /// canonical value the persist returns re-syncs the display snapshot.
+    /// Spawn the async persist for a settled field, carrying the generation at which it settled so
+    /// a stale result is dropped.
     fn spawn_field_persist(field: String, value: String, generation: u64) -> Task<SettingsMessage> {
         let f_async = field.clone();
         let v_async = value;
@@ -929,9 +833,6 @@ impl SettingsState {
         )
     }
 
-    /// Re-sync one persisted column of a routing row: `value` is the canonical persisted value;
-    /// `None` (a failed persist rolling back a discrete control) reads the column back from
-    /// CONFIG; a row the persist deleted is dropped from the snapshot.
     fn sync_field(&mut self, field: &str, value: Option<&str>) {
         if let Some(model) = field.strip_prefix("routing_order:") {
             let order = value.and_then(crate::config::trimmed_or_none).or_else(|| {
@@ -955,15 +856,14 @@ impl SettingsState {
             let _ = self
                 .config
                 .set_string_field(key, value.as_deref().unwrap_or_default());
-            // A model change re-keys the routing rows: sync the routing editors so the rows
-            // render without a missing-editor panic.
+            // A model change re-keys the routing rows: sync the routing editors so the rows render
+            // without a missing-editor panic.
             if matches!(key, CONFIG_KEY_MANAGER_MODEL | CONFIG_KEY_WORKER_MODEL) {
                 self.resync_routing_editors();
             }
         }
     }
 
-    /// Drop a routing row from the snapshot when the persist deleted it from the DB/CONFIG.
     fn drop_routing_row_if_cleared(&mut self, model: &str) {
         if crate::config::CONFIG.model_routing_by_key(model).is_none() {
             self.config
@@ -973,16 +873,15 @@ impl SettingsState {
     }
 
     /// Sync a field's snapshot and editor with the last persisted value: `None` reverts it (a
-    /// failed persist on a discrete control), `Some(value)` applies the canonical value, which
-    /// wins over a refresh that raced the persist.
+    /// failed persist on a discrete control), `Some(value)` applies the canonical value, which wins
+    /// over a refresh that raced the persist.
     fn sync_persisted(&mut self, field: &str, value: Option<&str>) {
         self.sync_field(field, value);
         self.resync_field_editor(field);
     }
 
-    /// Whether a failed persist rolls the control back to the last persisted value: discrete
-    /// controls revert, free-text inputs keep the typed value so it can be corrected. The
-    /// endpoint field is discrete — it defines the provider mode, which the UI must not misstate.
+    /// Whether a failed persist rolls the control back: discrete controls revert, free text keeps
+    /// the typed value for correction.
     fn field_reverts_on_error(field: &str) -> bool {
         matches!(
             field,
@@ -994,7 +893,6 @@ impl SettingsState {
         )
     }
 
-    /// Persist a model-picker's list at once (add/remove is discrete) and clear its inline error.
     fn persist_picker_list(&mut self, target: ModelPickerTarget) -> Task<SettingsMessage> {
         let field = picker_list_key(target);
         let value = picker_list_field(&target, &mut self.config)
@@ -1009,24 +907,20 @@ impl SettingsState {
         match msg {
             SettingsMessage::ConfigField { key, value } => {
                 let _ = self.config.set_string_field(key, &value);
-                // A model change re-keys the routing rows: sync the routing editors before the
-                // next render, so a mid-keystroke name keeps its row.
+                // A model change re-keys the routing rows: sync the routing editors before the next
+                // render, so a mid-keystroke name keeps its row.
                 if matches!(key, CONFIG_KEY_MANAGER_MODEL | CONFIG_KEY_WORKER_MODEL) {
                     self.resync_routing_editors();
                 }
                 let field = format!("config:{key}");
                 self.field_errors.remove(&field);
                 if TEXT_INPUT_KEYS.contains(&key) {
-                    // Text input: persist only after the value settles.
                     self.schedule_settle(&field, value, SETTLE_MS)
                 } else if IMMEDIATE_KEYS.contains(&key) {
-                    // Toggles / pick lists are discrete: persist right away.
                     self.settle_now(&field, value)
                 } else {
-                    // No settle path for this key: the value would stage
-                    // forever and never persist — exactly the silent-edit-loss
-                    // this design removes. Every rendered config field must be
-                    // classified in TEXT_INPUT_KEYS or IMMEDIATE_KEYS.
+                    // No settle path for this key: the value would stage forever — the silent edit
+                    // loss this design removes.
                     tracing::warn!(
                         key,
                         "settings: unclassified config field staged but not persisted"
@@ -1043,16 +937,14 @@ impl SettingsState {
                 value,
                 generation,
             } => {
-                // Drop settles superseded by a newer edit for the same field
-                // (the user typed/toggled again while the timer was running).
+                // Drop settles superseded by a newer edit for the same field (the user
+                // typed/toggled again while the timer was running).
                 if generation != self.field_gen.get(&field).copied().unwrap_or(0) {
                     return Task::none();
                 }
-                // Serialize persists per field: if one is already in flight,
-                // queue the newest value instead of spawning a second persist
-                // — two concurrent persists for the same field could complete
-                // out of order and the older value would land last in the DB
-                // while the UI shows the newer one.
+                // Serialize persists per field: one in flight, the newest value queued — two
+                // concurrent persists could complete out of order and the older value would land
+                // last.
                 if self.in_flight_persists.contains(&field) {
                     self.pending_persists.insert(field, (value, generation));
                     return Task::none();
@@ -1065,9 +957,8 @@ impl SettingsState {
                 generation,
                 result,
             } => {
-                // A completed persist frees the field; a value queued while it was in
-                // flight is flushed now — it is the user's latest edit and must be
-                // persisted regardless of this result's age.
+                // A completed persist frees the field; a value queued while it was in flight is
+                // flushed now — it is the user's latest edit.
                 let pending = if self.in_flight_persists.remove(&field) {
                     self.pending_persists.remove(&field)
                 } else {
@@ -1075,9 +966,8 @@ impl SettingsState {
                 };
                 if let Some((pending_value, queued_generation)) = pending {
                     self.in_flight_persists.insert(field.clone());
-                    // Flush with the generation the value was queued at, NOT the current one: if
-                    // a newer edit was staged since, this result is dropped as stale while the
-                    // value itself still lands.
+                    // Flush with the generation the value was queued at, NOT the current one: a
+                    // newer edit drops this result as stale while the value still lands.
                     return Self::spawn_field_persist(field, pending_value, queued_generation);
                 }
                 // Ignore results from a superseded persist.
@@ -1088,15 +978,14 @@ impl SettingsState {
                     Ok(outcome) => {
                         self.field_errors.remove(&field);
                         self.sync_persisted(&field, Some(&outcome.value));
-                        // Wake the availability loop for a tick: Autoupdate back on must take
-                        // effect now, not up to ten minutes from now.
+                        // Wake the availability loop: Autoupdate back on must take effect now.
                         if field == CONFIG_FIELD_AUTOUPDATE
                             && crate::config::flag_on(Some(outcome.value.as_str()))
                         {
                             crate::self_update::nudge_update_tick();
                         }
-                        // The endpoint arm's warning has a slot of its own: a post-write failure
-                        // that leaves the save standing is logged by the persist layer instead.
+                        // The endpoint arm's warning has its own slot; a post-write failure that
+                        // leaves the save standing is logged by the persist layer.
                         if field == CONFIG_FIELD_PROVIDER_ENDPOINT {
                             self.endpoint_warning = outcome.warning;
                         }
@@ -1107,22 +996,18 @@ impl SettingsState {
                         if field == CONFIG_FIELD_PROVIDER_ENDPOINT {
                             self.endpoint_warning = None;
                         }
-                        // The model settings live in a popup: a failed save there reopens it with
-                        // its inline error.
                         if is_model_setting_field(&field) {
                             self.models_popup_open = true;
                         }
                         if Self::field_reverts_on_error(&field) {
-                            // Discrete controls roll back to the last persisted value; free text
-                            // keeps the typed value for correction.
                             self.sync_persisted(&field, None);
-                            // A failed endpoint save changed nothing: close the revealed section
-                            // so the toggle cannot show ON while the runtime stays on OpenRouter.
+                            // A failed endpoint save changed nothing: close the revealed section so
+                            // the toggle cannot show ON while the runtime stays on OpenRouter.
                             if field == CONFIG_FIELD_PROVIDER_ENDPOINT {
                                 self.custom_revealed = false;
                                 self.error = Some(e);
-                                // Toggle-off clears both endpoint fields as one action: a failed
-                                // persist restores the key field too, so no half-reverted setup.
+                                // Toggle-off clears both endpoint fields as one action, so no
+                                // half-reverted setup.
                                 self.sync_persisted(CONFIG_FIELD_PROVIDER_ENDPOINT_KEY, None);
                             }
                         }
@@ -1132,15 +1017,14 @@ impl SettingsState {
             }
             SettingsMessage::CustomEndpointToggle(true) => {
                 // ON only reveals: nothing is persisted, and the endpoint activates only when a
-                // genuinely non-default URL settles, so a reveal never leaves a spurious row.
+                // non-default URL settles.
                 self.custom_revealed = true;
                 self.field_errors.remove(CONFIG_FIELD_PROVIDER_ENDPOINT);
                 Task::none()
             }
             SettingsMessage::CustomEndpointToggle(false) => {
-                // OFF reverts to OpenRouter: bump both generations (dropping pending settles),
-                // clear both from the snapshot, then settle the endpoint with `""` so the
-                // persist path deletes the key row.
+                // OFF reverts to OpenRouter: bump both generations, clear both from the snapshot,
+                // then settle the endpoint with `""` so the persist deletes the row.
                 self.custom_revealed = false;
                 let endpoint_field = CONFIG_FIELD_PROVIDER_ENDPOINT;
                 let key_field = CONFIG_FIELD_PROVIDER_ENDPOINT_KEY;
@@ -1212,10 +1096,8 @@ impl SettingsState {
                 )
             }
             SettingsMessage::AutolaunchRead { epoch, read } => {
-                // Only the answer to the newest read counts: one taken before the
-                // owner's last click would paint the state that click already
-                // replaced. A read that could not run leaves the state unknown,
-                // which is not "off".
+                // Only the newest read counts: an older answer would paint the state the click
+                // already replaced. A failed read is unknown, not "off".
                 if epoch == self.autolaunch_epoch {
                     self.autolaunch = read.registered;
                     self.autolaunch_hint = crate::settings::autolaunch_hint(read.mask);
@@ -1227,24 +1109,20 @@ impl SettingsState {
                 match result {
                     Ok(state) => {
                         self.autolaunch = state;
-                        // The apply succeeded, so no mask stands: the switch's refusal would have
-                        // been the answer otherwise.
                         self.autolaunch_hint = crate::settings::autolaunch_hint(None);
                         Task::none()
                     }
                     Err(e) => {
                         self.error = Some(e);
-                        // The failed write leaves the system's state unknown; read
-                        // it rather than asserting the state it may not have.
+                        // The failed write leaves the state unknown; read it rather than assert it.
                         self.read_system_autolaunch()
                     }
                 }
             }
 
             SettingsMessage::OpenTelegramCredentials => {
-                // Seed from what is on file, so a correction starts from the
-                // pair already saved — this dialog is the only place it is ever
-                // shown, and always masked. An empty pair simply seeds empty.
+                // Seed from what is on file, so a correction starts from the saved pair — shown
+                // only here, always masked.
                 self.telegram_api_id_input
                     .set_text(CONFIG.telegram_api_id().as_deref().unwrap_or_default());
                 self.telegram_api_hash_input
@@ -1264,8 +1142,7 @@ impl SettingsState {
                 apply_simple_editor_action(&mut self.telegram_api_hash_input, action)
             }
             SettingsMessage::SubmitTelegramCredentials => {
-                // One switch at a time: the request behind this button journals
-                // a migration, and a second one would interleave the two.
+                // One switch at a time: a second would interleave two journaled migrations.
                 if self.telegram_switch_busy {
                     return Task::none();
                 }
@@ -1274,7 +1151,6 @@ impl SettingsState {
                 let (id_error, hash_error) =
                     telegram_bot_api::credential_problems(&api_id, &api_hash);
                 if id_error.is_some() || hash_error.is_some() {
-                    // Both messages are already inline under their fields; nothing is saved.
                     return Task::none();
                 }
                 self.telegram_switch_busy = true;
@@ -1320,8 +1196,7 @@ impl SettingsState {
                 if self.telegram_switch_busy {
                     return Task::none();
                 }
-                // The direction comes from the journal, so a retry repeats what was asked for — a
-                // blocked revert stays a revert.
+                // The direction comes from the journal, so a retry repeats what was asked for.
                 let target = telegram_bot_api::status().target;
                 self.telegram_switch_busy = true;
                 Task::perform(
@@ -1337,7 +1212,6 @@ impl SettingsState {
             SettingsMessage::TelegramSwitchResult { target, result } => {
                 self.telegram_switch_busy = false;
                 match (target, result) {
-                    // The local switch is journaled and runs in the background; the dialog is done.
                     (Mode::Local, Ok(())) => {
                         self.telegram_credentials_open = false;
                         self.telegram_credentials_error = None;
@@ -1349,7 +1223,6 @@ impl SettingsState {
                         self.telegram_credentials_open = true;
                         self.telegram_credentials_error = Some(e);
                     }
-                    // The back-to-cloud switch reports on the banner; its confirmation is gone.
                     (Mode::Cloud, Ok(())) => {}
                     (Mode::Cloud, Err(e)) => {
                         self.error = Some(format!("The bot could not return to the cloud: {e}"));
@@ -1358,8 +1231,8 @@ impl SettingsState {
                 Task::none()
             }
 
-            // The gate (an unscoreable enrolment) lives in the shared side effect, so the refusal
-            // reaches the same error surface the revert already handles.
+            // The gate lives in the shared side effect, so the refusal reaches the same error
+            // surface as the revert.
             SettingsMessage::VoiceToggle(enabled) => self.run_toggle(
                 CONFIG_KEY_VOICE_ENABLED,
                 enabled,
@@ -1449,10 +1322,6 @@ impl SettingsState {
                 let name = self.add_workspace_name.text();
                 let path = self.add_workspace_path.text();
                 Task::perform(
-                    // Adding activates the new workspace: the Dashboard
-                    // turns this result into the active one (see
-                    // `process_settings_message`), so the addition is all
-                    // this task does.
                     async move {
                         crate::workspace::store()
                             .add(&name, &path)
@@ -1464,8 +1333,6 @@ impl SettingsState {
             }
             SettingsMessage::AddWorkspaceResult(Ok(_ws)) => {
                 self.close_add_workspace_modal();
-                // The list refresh is handled by the Dashboard's shared-map
-                // reload on this same result (see process_settings_message).
                 Task::none()
             }
             SettingsMessage::AddWorkspaceResult(Err(e)) => {
@@ -1497,14 +1364,11 @@ impl SettingsState {
                 Task::perform(
                     async move {
                         let store = users::user_store()?;
-                        // The dialog already refuses every name it can judge;
-                        // what is left here is the fallback for a race or a
-                        // store error. The Settings bypass has no way to
-                        // complete a leftover unbound row, so a duplicate would
-                        // silently no-op (INSERT OR IGNORE) while reporting
-                        // success. A name that only matches by case or Unicode
-                        // composition passes this and is refused by `add_user`,
-                        // with the same message.
+                        // The dialog already refuses every name it can judge; this is the fallback
+                        // for a race or a store error. The Settings bypass cannot complete a
+                        // leftover unbound row, so a duplicate would silently no-op while
+                        // reporting success; a name matching only by case or Unicode composition
+                        // passes this and is refused by `add_user`.
                         crate::users::validate_new_user_name(&sender).map_err(|e| e.to_string())?;
                         if store
                             .user_exists(&sender)
@@ -1520,9 +1384,8 @@ impl SettingsState {
                 )
             }
             SettingsMessage::AddUserResult(Ok(outcome)) => {
-                // The account is added either way; a personal workspace folder
-                // that was not created must not read as a whole success, so it
-                // is told as a warning beside the refreshed list.
+                // The account is added either way; a missing personal workspace folder is a
+                // warning, never a whole success.
                 let name = self.add_user_sender.text();
                 self.close_add_user_modal();
                 let refresh = self.users_state.refresh().map(SettingsMessage::UserMsg);
@@ -1556,8 +1419,6 @@ impl SettingsState {
                 .update(msg)
                 .map(SettingsMessage::CustomRolesMsg),
 
-            // The MCP status list's two actions. Each mutation rebuilds the in-memory snapshot the
-            // view reads; an error is the page's own banner, like every other settings action.
             SettingsMessage::McpToggle { server, enabled } => Task::perform(
                 async move {
                     crate::mcp::set_enabled(&server, enabled)
@@ -1601,7 +1462,7 @@ impl SettingsState {
                     }
                     (t, ModelPickerAction::AddModel) => match t {
                         // Image-gen additions are validated against the catalog (fail-open when
-                        // it is unavailable); the input buffer is kept on rejection.
+                        // unavailable); the input is kept on rejection.
                         ModelPickerTarget::ImageGen => {
                             let model = self.model_picker_inputs[t.idx()].text().trim().to_string();
                             if model.is_empty() {
@@ -1648,11 +1509,9 @@ impl SettingsState {
                     if self.model_picker_inputs[target.idx()].text().trim() == model {
                         self.model_picker_inputs[target.idx()].clear();
                     }
-                    // Persist silently — no success toast.
                     self.persist_picker_list(target)
                 }
                 Err(e) => {
-                    // Inline error on the picker, no toast; its popup reopens if it was closed.
                     let key = picker_list_key(target);
                     self.field_errors
                         .insert(key.to_string(), format!("Model `{model}` rejected: {e}"));
@@ -1672,8 +1531,8 @@ impl SettingsState {
         }
     }
 
-    /// The page's own dialogs, in the order Escape closes them. One list, so [`Self::escape`] and
-    /// [`Self::dialog_open`] cannot disagree about which flags count.
+    /// The page's own dialogs, in the order Escape closes them: one list, so [`Self::escape`] and
+    /// [`Self::dialog_open`] cannot disagree.
     fn dialogs(&self) -> [bool; 5] {
         [
             self.show_add_workspace_modal,
@@ -1684,11 +1543,10 @@ impl SettingsState {
         ]
     }
 
-    /// Escape: close the topmost dialog, in the page's own precedence order. `true` when one was
-    /// open — a dialog that refuses to close (unsaved edits) is still one.
+    /// Escape: close the topmost dialog in the page's own order; `true` when one was open.
     pub(crate) fn escape(&mut self) -> (bool, Task<SettingsMessage>) {
         // The users table's inline bind row is cleared the same way but is not a dialog, so it
-        // counts as closed here without holding the window's chords.
+        // counts as closed here.
         let open = self.dialog_open() || self.users_state.editing_binding();
         let [add_workspace, add_user, telegram, cloud, models] = self.dialogs();
         if add_workspace {
@@ -1702,8 +1560,6 @@ impl SettingsState {
         } else if models {
             self.models_popup_open = false;
         } else {
-            // The last tier, matching render_modal_overlay: the custom-tools details
-            // window, the custom-roles editor and its delete dialog, and the modals.
             self.custom_tools_state.close_details();
             self.custom_roles_state.close_dialogs();
             return (
@@ -1740,7 +1596,6 @@ impl SettingsState {
 
         let roles_section = self.custom_roles_section();
 
-        // Existing config sections (left column), Application first when it is offered.
         let mut config_sections = Column::new();
         if let Some(application) = self.application_section() {
             config_sections = config_sections
@@ -1752,20 +1607,17 @@ impl SettingsState {
             .push(Space::new().height(16))
             .push(self.integrations_section())
             .push(Space::new().height(16));
-        // Audio section: wake word and speech output.
         let config_sections = config_sections
             .push(self.audio_section())
             .push(Space::new().height(16));
-        // Users section — directly under Audio, and always before About.
+        // Users, directly under Audio and always before About.
         let config_sections = config_sections
             .push(self.users_section())
             .push(Space::new().height(16))
             .push(Self::about_section());
 
-        // Two strict 50/50 columns sharing ONE outer vertical scroll (`vscroll`
-        // below). Both columns are `FillPortion(1)` inside a single row, so the
-        // taller column naturally defines the page length; column separation
-        // comes only from the right column's internal left padding (no spacer element).
+        // Two strict 50/50 columns sharing ONE outer vertical scroll: both `FillPortion(1)` in one
+        // row, so the taller column sets the page length.
         let left_col = config_sections;
         let right_col = column![
             ws_section,
@@ -1777,7 +1629,6 @@ impl SettingsState {
 
         let mut content = column![];
 
-        // Page-level error banner, above both columns.
         if let Some(ref err) = self.error {
             content = content.push(widgets::error_banner_fill(err));
             content = content.push(Space::new().height(8));
@@ -1795,13 +1646,9 @@ impl SettingsState {
 
         let scroll = widgets::vscroll(content);
 
-        // The dialog layer sits above the padded page, so its backdrop dims the whole page area.
-        // Every change persists automatically — hence no floating Save button.
         widgets::page_with_dialog(scroll, self.render_modal_overlay())
     }
 
-    /// The workspaces section; rows expand the outer Settings scrollable naturally. `map_error`
-    /// is the Dashboard's workspace-map read failure, so both render one state bit.
     #[expect(clippy::too_many_lines)]
     fn workspaces_section<'a>(
         &'a self,
@@ -1839,9 +1686,7 @@ impl SettingsState {
                             "Status",
                         ),
                         // An unconfirmed profile is the workspace waiting, so the row says it
-                        // beside the status it is not — the pipeline starts nothing until the
-                        // owner confirms. A confirmed profile this build cannot read is the
-                        // other state the owner must see: the workspace runs on the default.
+                        // beside the status it is not.
                         match ws.profile_states.get(&ws_item.name) {
                             Some(crate::workspace_profile::ProfileState::Unconfirmed) => {
                                 Some(widgets::tooltip_hint(
@@ -1871,11 +1716,8 @@ impl SettingsState {
                             }
                             _ => None,
                         },
-                        // The path hugs the row's right edge, clipped at the
-                        // left when it is too long for the column: the
-                        // paragraph's own right alignment keeps both cases
-                        // true (`Wrapping::None` keeps it on one line at any
-                        // width — iced text has no ellipsis).
+                        // The path hugs the row's right edge, clipped at the left when too long
+                        // (`Wrapping::None` — iced text has no ellipsis).
                         container(
                             text(&ws_item.path)
                                 .size(theme::TEXT_12)
@@ -1894,8 +1736,8 @@ impl SettingsState {
                 .padding(theme::PAD_8)
                 .style(theme::surface_card_style);
 
-                // Right-click context menu (Re-analyze / Delete). The card's buttons still work:
-                // ContextMenu forwards all events to the underlay first; only right-clicks open it.
+                // Right-click menu; the card's buttons still work: ContextMenu forwards events to
+                // the underlay first.
                 let ws_row: Element<'_, SettingsMessage> = ContextMenu::new(
                     ws_row,
                     vec![
@@ -1920,8 +1762,6 @@ impl SettingsState {
                 .into();
                 rows = rows.push(ws_row);
 
-                // Inline two-step delete confirmation, armed by the context menu's "Delete" item.
-                // It lives below the card and reuses the delete_confirm_button machinery.
                 if ws.delete_target.as_ref() == Some(&ws_item.name) {
                     let confirm = delete_confirm_button(
                         SettingsMessage::WorkspaceMsg(
@@ -1984,7 +1824,6 @@ impl SettingsState {
                                 &us.bind_input.buffer,
                                 "@username or id",
                                 false,
-                                // Fills the left segment; the label and Cancel button floor it.
                                 Length::Fill,
                                 Some(Id::from(format!("bind_input:{}", user.name))),
                                 |action| {
@@ -2023,7 +1862,6 @@ impl SettingsState {
                             .align_y(Alignment::Center)
                             .into()
                     } else if let Some(bound) = telegram_binding {
-                        // Bound — a passive label: muted send icon, the identifier as stored.
                         let display = telegram::label(&bound.identifier);
                         row![
                             lucide::send::<iced::Theme, iced::Renderer>()
@@ -2083,7 +1921,7 @@ impl SettingsState {
 
                 let mut card_body = Column::new().spacing(theme::SPACE_2).push(segment);
                 // The admin holds the whole catalogue implicitly, so a grant line would misstate
-                // what they can call; a user granted nothing gets no line at all.
+                // what they can call.
                 if !is_admin && !user.granted_tools.is_empty() {
                     card_body = card_body.push(
                         text(format!(
@@ -2102,9 +1940,8 @@ impl SettingsState {
                     .padding(theme::PAD_8)
                     .style(theme::surface_card_style);
 
-                // Right-click context menu (Delete). The card's controls still work: ContextMenu
-                // forwards events to the underlay first; only right-clicks open it. The admin is
-                // exempt — an empty menu would render a hollow box.
+                // Right-click menu (Delete); the card's controls still work. The admin is exempt —
+                // an empty menu renders a hollow box.
                 let user_row: Element<'_, SettingsMessage> = if is_admin {
                     user_row.into()
                 } else {
@@ -2135,7 +1972,6 @@ impl SettingsState {
         let mut rows = Column::new().spacing(theme::SPACE_4);
         rows = widgets::push_error_banner(rows, tools.list.error());
 
-        // The empty line stands in only for a successfully read, genuinely empty folder.
         if tools.list.entries().is_empty() && tools.list.loaded() && tools.list.error().is_none() {
             rows = rows.push(
                 text("No custom tools.")
@@ -2151,8 +1987,8 @@ impl SettingsState {
         section("Custom Tools", rows)
     }
 
-    /// One custom tool: a small card with the tool's name, plus a warning glyph when its file
-    /// cannot be read or parsed. The card is the click target.
+    /// One custom tool: a card with the tool's name, plus a warning glyph when its file cannot be
+    /// read.
     fn custom_tool_card(listing: &ToolListing) -> Element<'_, SettingsMessage> {
         let mut label = Row::new()
             .spacing(theme::SPACE_4)
@@ -2185,8 +2021,6 @@ impl SettingsState {
         .into()
     }
 
-    /// The read-only details window for one tool: name, description and every parameter, or
-    /// the "not usable" statement. Nothing is actioned here but closing the window.
     fn custom_tool_dialog(tool: &ToolListing) -> Element<'_, SettingsMessage> {
         let mut body = Column::new().spacing(theme::SPACE_6);
         match tool {
@@ -2245,7 +2079,6 @@ impl SettingsState {
                     SettingsMessage::CustomToolsMsg(custom_tools::CustomToolsMessage::CloseDetails),
                 ),
                 Space::new().height(16),
-                // Sized to the details and capped; longer content scrolls inside the window.
                 container(widgets::vscroll_sized(body, Length::Fill, Length::Shrink))
                     .max_height(320.0),
             ]
@@ -2257,16 +2090,12 @@ impl SettingsState {
         .into()
     }
 
-    /// Render the custom roles area for the Settings page: the "Add role"
-    /// header action, the list's error banner and one card per record.
     fn custom_roles_section(&self) -> Element<'_, SettingsMessage> {
         let roles = &self.custom_roles_state;
 
         let mut rows = Column::new().spacing(theme::SPACE_4);
         rows = widgets::push_error_banner(rows, roles.error.as_deref());
 
-        // The empty line stands in only for a successfully read, genuinely
-        // empty list: a failed read keeps its banner instead.
         if roles.roles.is_empty() && roles.loaded && roles.error.is_none() {
             rows = rows.push(
                 text("No custom roles.")
@@ -2289,8 +2118,7 @@ impl SettingsState {
         )
     }
 
-    /// One custom role: its name, behaviour label and tool count, with its two actions. The
-    /// prompt is deliberately absent — it belongs in the editor, not on a card.
+    /// One custom role: name, behaviour label, tool count and two actions; the prompt is not here.
     fn custom_role_card(role: &CustomRole) -> Element<'_, SettingsMessage> {
         let card_body = Column::new()
             .spacing(theme::SPACE_2)
@@ -2335,16 +2163,13 @@ impl SettingsState {
         .into()
     }
 
-    /// The custom-role create/edit window: name, prompt editor, branching picker, tool picker
-    /// and the window's own error line.
     fn custom_role_editor_window(
         editor: &custom_roles::RoleEditor,
     ) -> Element<'_, SettingsMessage> {
         let is_new = editor.original.is_none();
         let mut middle = Column::new().spacing(theme::SPACE_8);
 
-        // Editing never renames: the name is a static row and submit targets the record by the
-        // name it was opened on.
+        // Editing never renames: the name is a static row, and submit targets the record by it.
         if let Some(original) = &editor.original {
             middle = middle.push(field_row(
                 "Name",
@@ -2354,7 +2179,7 @@ impl SettingsState {
         }
 
         // The body gets the room between the fields and the footer; `Shrink` keeps the dialog at
-        // the body's own height. The reported size still has the footer in it.
+        // the body's height.
         middle = middle.push(
             responsive(move |size| Self::custom_role_body(editor, size.height))
                 .height(Length::Shrink),
@@ -2400,21 +2225,20 @@ impl SettingsState {
             .0
     }
 
-    /// What [`modal_dialog`] lays out under its middle slot: a 16px gap and the footer's row.
     fn dialog_footer_height() -> f32 {
         theme::SPACE_16
             + Self::text_line_height(theme::TEXT_13)
             + 2.0 * iced::widget::button::DEFAULT_PADDING.y()
     }
 
-    /// The room a failed save's error line takes under the body: the 8px gap and two lines of
-    /// its 12px text, since save errors are sentences that wrap.
+    /// The room a failed save's error line takes under the body: the 8px gap and two lines of 12px
+    /// text.
     fn custom_role_error_height() -> f32 {
         theme::SPACE_8 + 2.0 * Self::text_line_height(theme::TEXT_12)
     }
 
-    /// The custom-role window's body: no taller than its content and never past the room
-    /// `reported` measures, with the tool list scrolling inside itself when its rows do not fit.
+    /// The custom-role window's body: never past the room `reported` measures, the tool list
+    /// scrolling inside.
     fn custom_role_body(
         editor: &custom_roles::RoleEditor,
         reported: f32,
@@ -2432,7 +2256,6 @@ impl SettingsState {
             .spacing(theme::SPACE_8)
             .push(Self::custom_role_prompt(editor, prompt_max));
 
-        // How the role branches when a launch names no branch.
         let behavior_pick = pick_list(BEHAVIORS, Some(editor.behavior), |behavior| {
             SettingsMessage::CustomRolesMsg(custom_roles::CustomRolesMessage::SetBehavior(behavior))
         })
@@ -2449,8 +2272,6 @@ impl SettingsState {
             .into()
     }
 
-    /// The prompt editor: the administrator's instructions, the whole definition of the role,
-    /// grown to `max_height`.
     fn custom_role_prompt(
         editor: &custom_roles::RoleEditor,
         max_height: f32,
@@ -2474,11 +2295,8 @@ impl SettingsState {
         .into()
     }
 
-    /// The custom-role tool list: the window's catalogue plus any stored name this installation
-    /// cannot serve right now, marked unavailable, then one row per custom-tool script. A tool with
-    /// a kind vocabulary renders one checkbox per kind (granted iff one is checked); an
-    /// unserviceable name stays offered so it can be removed, and a script that has gone keeps its
-    /// own name rather than collapsing into an unknown tool.
+    /// The custom-role tool list: the catalogue plus any stored name this installation cannot
+    /// serve, then one row per script.
     fn custom_role_tool_picker(editor: &custom_roles::RoleEditor) -> Element<'_, SettingsMessage> {
         let mut tool_rows = Column::new().spacing(theme::SPACE_2);
 
@@ -2505,7 +2323,6 @@ impl SettingsState {
                 .then(|| crate::tools::grants::kinds_of(&label))
                 .flatten()
             {
-                // A tool with a kind vocabulary: one checkbox per kind, granted iff one is checked.
                 Some(vocab) => {
                     let held = editor.held_kinds(&label);
                     tool_rows = tool_rows.push(
@@ -2536,7 +2353,6 @@ impl SettingsState {
                         );
                     }
                 }
-                // A kindless tool (or an unavailable stored name): one checkbox.
                 None => {
                     tool_rows = tool_rows.push(
                         checkbox(editor.tools.iter().any(|tool| tool == &label))
@@ -2553,7 +2369,6 @@ impl SettingsState {
             }
         }
 
-        // The shared folder's scripts, each its own choice.
         for row in Self::custom_role_script_rows(editor) {
             tool_rows = tool_rows.push(row);
         }
@@ -2568,9 +2383,6 @@ impl SettingsState {
         .into()
     }
 
-    /// The script rows of the custom-role picker: the scripts present now, then any the record
-    /// still holds whose file has gone — each its own choice, and a gone one keeps its own name
-    /// rather than collapsing into an unknown tool.
     fn custom_role_script_rows(
         editor: &custom_roles::RoleEditor,
     ) -> Vec<Element<'_, SettingsMessage>> {
@@ -2624,7 +2436,6 @@ impl SettingsState {
         rows
     }
 
-    /// The custom-role delete confirmation: what the record's removal takes with it.
     fn custom_role_delete_dialog(name: &str) -> Element<'_, SettingsMessage> {
         dialog::confirm_dialog(
             dialog::dialog_title(format!("Delete custom role {name}?")),
@@ -2650,8 +2461,6 @@ impl SettingsState {
         .into()
     }
 
-    /// The overlay the custom roles area owns — the create/edit window or the delete
-    /// confirmation. The overlay chain takes `Option`s, so closed is `None`.
     fn custom_roles_modal(&self) -> Option<Element<'_, SettingsMessage>> {
         if let Some(editor) = &self.custom_roles_state.editor {
             let dialog = Self::custom_role_editor_window(editor);
@@ -2672,8 +2481,6 @@ impl SettingsState {
         None
     }
 
-    /// The combined workspace settings dialog: the diagnostics commands above the profile, one
-    /// scroll for both.
     fn settings_dialog(editor: &workspaces::WorkspaceSettings) -> Element<'_, SettingsMessage> {
         let body = column![
             row![
@@ -2722,8 +2529,6 @@ impl SettingsState {
         .into()
     }
 
-    /// The diagnostics half: one labelled editor per command category, a failed save reported in
-    /// place, and the re-discover/save actions.
     fn settings_diagnostics_section(
         editor: &workspaces::WorkspaceSettings,
     ) -> Element<'_, SettingsMessage> {
@@ -2810,10 +2615,8 @@ impl SettingsState {
         rows_col.into()
     }
 
-    /// The profile half: one block per stage — what runs it, the picker that changes it, and for
-    /// verification's roles the list in force beside the owner's own criteria. A document this
-    /// build cannot read shows its error and the whole-profile reset alone. A refusal is reported
-    /// in place and leaves the owner's values where they are.
+    /// The profile half: one block per stage — what runs it, the picker that changes it, and the
+    /// list in force.
     fn settings_profile_section(
         editor: &workspaces::WorkspaceSettings,
     ) -> Element<'_, SettingsMessage> {
@@ -2893,8 +2696,6 @@ impl SettingsState {
         body.into()
     }
 
-    /// One stage of the profile half: the label, what runs it and where that came from, the
-    /// picker, and — for verification's roles — the list in force above the owner's own criteria.
     fn profile_slot_block(slot: &workspaces::SlotEditor) -> Element<'_, SettingsMessage> {
         let selected = slot
             .options
@@ -2935,8 +2736,8 @@ impl SettingsState {
         );
 
         if let Some(field) = &slot.criteria {
-            // The limit is judged on the trimmed text, so the counter measures the same thing —
-            // a trailing newline must not read as over the bound.
+            // The limit is judged on the trimmed text, so the counter measures the same thing — a
+            // trailing newline must not read as over the bound.
             let bytes = field.buffer.text().trim().len();
             block = block.push(
                 row![
@@ -3000,8 +2801,6 @@ impl SettingsState {
             .into()
     }
 
-    /// The Settings modal overlay: whichever dialog is open, or a type-stable placeholder.
-    /// Escape dismisses them in this order of precedence.
     fn render_modal_overlay(&self) -> Element<'_, SettingsMessage> {
         if self.show_add_workspace_modal {
             let dialog = self.add_workspace_dialog();
@@ -3041,13 +2840,10 @@ impl SettingsState {
             let dialog = Self::switch_to_cloud_dialog();
             widgets::modal_backdrop(dialog, SettingsMessage::DismissSwitchToCloud, 0.5)
         } else {
-            // Keep Stack widget type stable
             widgets::no_dialog()
         }
     }
 
-    /// The user-deletion confirmation. Its text states what the delete removes (the user row
-    /// and all channel bindings) and what it preserves (sessions, chat history, files).
     fn user_delete_dialog(user_name: &str) -> Element<'_, SettingsMessage> {
         dialog::confirm_dialog(
             dialog::dialog_title(format!("Delete user {user_name}?")),
@@ -3100,8 +2896,6 @@ impl SettingsState {
         )
     }
 
-    /// The add-user modal. The account name becomes that account's personal-workspace folder,
-    /// so an unusable name is refused right under the field.
     fn add_user_dialog(&self) -> Element<'_, SettingsMessage> {
         let name = self.add_user_sender.text();
         let problem = if name.is_empty() {
@@ -3116,7 +2910,6 @@ impl SettingsState {
             )
         };
         let submit_enabled = !name.is_empty() && problem.is_none();
-        // The slot is always filled: a lone space lays out at a one-line message's height.
         let line = problem.unwrap_or_else(|| " ".to_string());
         modal_dialog(
             "Add User".to_string(),
@@ -3159,7 +2952,6 @@ impl SettingsState {
         )
     }
 
-    /// A plain-text config field's editor without the label row, for self-laid-out fields.
     fn config_text_editor<'a>(
         &'a self,
         placeholder: &'static str,
@@ -3176,8 +2968,6 @@ impl SettingsState {
         )
     }
 
-    /// A model-slot config field: it takes the whole column width, with the group's role list
-    /// as its hint above it, at the field's left edge.
     fn config_model_slot_field<'a>(
         &'a self,
         placeholder: &'static str,
@@ -3224,13 +3014,11 @@ impl SettingsState {
         )
     }
 
-    /// The Application section: start with the login and update by itself. Each row is offered
-    /// only where it can do something; no row at all means no section.
     fn application_section(&self) -> Option<Element<'_, SettingsMessage>> {
         let mut rows: Vec<Element<'_, SettingsMessage>> = Vec::new();
         if crate::settings::autolaunch_available() {
-            // The switch reports the system and nothing else, so an unknown state says so instead
-            // of asserting "off".
+            // The switch reports the system, so an unknown state says so instead of asserting
+            // "off".
             let control: Element<'_, SettingsMessage> = match self.autolaunch {
                 Some(state) => {
                     let switch = toggler(state).style(theme::toggler_style);
@@ -3274,9 +3062,8 @@ impl SettingsState {
     }
 
     fn provider_section(&self) -> Element<'_, SettingsMessage> {
-        // The API key field is highlighted until a valid key is present, computed per render from
-        // the editable snapshot. With a genuinely custom endpoint active the key is only needed
-        // for media, so the field is not highlighted.
+        // The API key field is highlighted until a valid key is present; with a custom endpoint it
+        // is only needed for media.
         let custom_active = self.custom_endpoint_active_ui();
         let api_key_unset = !custom_active
             && self
@@ -3284,8 +3071,6 @@ impl SettingsState {
                 .provider_key
                 .as_deref()
                 .is_none_or(|key| key.trim().is_empty());
-        // Open when a custom endpoint is active OR the user revealed it this session. The toggle
-        // tracks the section's visibility, so OFF means default mode with the section closed.
         let custom_section_open = custom_active || self.custom_revealed;
 
         let mut rows: Vec<Element<'_, SettingsMessage>> = vec![
@@ -3307,8 +3092,8 @@ impl SettingsState {
         ];
 
         if custom_section_open {
-            // Endpoint URL — free text, settled on Enter / debounce. An
-            // unreachable endpoint still saves (with an inline warning).
+            // Endpoint URL — free text, settled on Enter / debounce; an unreachable endpoint still
+            // saves, with a warning.
             let mut endpoint_row = self.config_text_field(
                 "Endpoint URL",
                 "https://openrouter.ai/api/v1",
@@ -3321,7 +3106,6 @@ impl SettingsState {
             }
             rows.push(endpoint_row);
 
-            // Endpoint key (optional) — only ever sent to the custom endpoint.
             rows.push(self.config_password_field(
                 "Endpoint key (optional)",
                 PasswordTarget::EndpointKey,
@@ -3336,8 +3120,6 @@ impl SettingsState {
             Column::with_children(rows)
                 .spacing(theme::SPACE_4)
                 .push(Space::new().height(theme::SPACE_4))
-                // The model slots, the model lists and the provider priority lists live only in
-                // the popup this opens.
                 .push(
                     button(text("Models settings").size(theme::TEXT_12))
                         .style(theme::button_secondary)
@@ -3346,9 +3128,6 @@ impl SettingsState {
         )
     }
 
-    /// The model settings: the two model slots, their provider priority lists, and the two model
-    /// lists, with their add/remove controls and inline errors. Rendered only inside the
-    /// Models settings popup.
     fn models_body(&self) -> Column<'_, SettingsMessage> {
         let mut body = column![
             self.config_model_slot_field(
@@ -3412,8 +3191,6 @@ impl SettingsState {
             ))
     }
 
-    /// The Models settings popup: the model body kept within the room the window leaves under
-    /// the heading and scrolled inside itself past that, so the lists cannot grow it.
     fn models_dialog(&self) -> Element<'_, SettingsMessage> {
         let body = responsive(|size| {
             container(widgets::vscroll_sized(
@@ -3441,28 +3218,17 @@ impl SettingsState {
         .into()
     }
 
-    // One 'Audio' section: Wake Word Detection with its enrollment controls, and Text to Speech.
-    // Each row carries its toggle, an inline status and a hover hint.
-
     fn audio_section(&self) -> Element<'_, SettingsMessage> {
         let column = Self::wake_word_rows(Column::new());
         let column = column.push(self.tts_row());
         section("Audio", column)
     }
 
-    /// The speech-output row: the toggle, and the engine's state — ready, loading, released, or a
-    /// failure with its retry.
-    ///
-    /// What the machine can actually play outranks the engine: a host with no audio at all, or a
-    /// device that has gone away, is what the person can act on, and both are read whatever the
-    /// engine is doing — released for being idle, or not loaded yet — so the row cannot claim
-    /// speech works while nothing can be played. The engine's own state is reported again once the
-    /// device is back. A failed load is the exception: its retry is the one control the row can
-    /// offer, so it keeps the row with the device reported beside it.
+    /// The speech-output row: the toggle and the engine's state. What the machine can play outranks
+    /// the engine.
     fn tts_row(&self) -> Element<'_, SettingsMessage> {
         let enabled = crate::config::flag_opt_in(self.config.tts_enabled.as_deref());
-        // Read only when the switch is on: the answer costs a library probe and the device lock,
-        // and an off switch claims nothing about either.
+        // Read only when the switch is on: the answer costs a library probe and the device lock.
         let unplayable = enabled.then(unplayable_reason).flatten();
         let status: Element<'_, SettingsMessage> =
             match tts_status(enabled, crate::speech::synth::state(), unplayable) {
@@ -3499,12 +3265,10 @@ impl SettingsState {
     fn wake_word_rows(mut column: Column<'_, SettingsMessage>) -> Column<'_, SettingsMessage> {
         let status = crate::audio::voice::get_status();
         // A stored enrolment the engine cannot score forces the toggle off, whatever the config
-        // snapshot still says, and keeps the re-enrol button offered even after a failed attempt.
+        // says, and keeps re-enrol offered.
         let needs_reenroll = crate::audio::voice::enrollment_unusable();
         let voice_enabled = crate::audio::voice::is_enabled() && !needs_reenroll;
 
-        // Live status: voice status changes are broadcast as runtime-change events, so the
-        // rendered pipeline state is current after each one.
         let wake_status: Element<'_, SettingsMessage> = match status.clone() {
             crate::audio::voice::VoiceStatus::Disabled => disabled_status(),
             crate::audio::voice::VoiceStatus::LoadingModels => status_label("Loading models…"),
@@ -3551,8 +3315,7 @@ impl SettingsState {
             "Listen for the command",
         );
 
-        // Re-enrolment is the only path left when the stored record cannot be used: the toggle is
-        // off, so the button is offered while the status asks for it.
+        // Re-enrolment is the only path when the stored record cannot be used.
         let enroll_btn: Option<Element<'_, SettingsMessage>> = (voice_enabled || needs_reenroll)
             .then(|| {
                 container(
@@ -3564,7 +3327,6 @@ impl SettingsState {
                 .into()
             });
 
-        // Multi-line enrollment progress plus Cancel during active enrollment.
         let enrollment_ui: Option<Element<'_, SettingsMessage>> = match status {
             crate::audio::voice::VoiceStatus::Enrolling {
                 sample,
@@ -3736,10 +3498,6 @@ impl SettingsState {
         section("Integrations", integrations)
     }
 
-    /// The MCP status list: per connection, its name, state, tool count, last error, and the two
-    /// actions — disable/enable and remove. Nothing else; adding, signing in and per-tool
-    /// switching are the assistant's work through the command line. Remove is armed by its first
-    /// click, like every other destructive action on this page.
     fn mcp_servers_section(&self) -> Element<'_, SettingsMessage> {
         let servers = crate::mcp::status_snapshot();
         let mut column = Column::new().spacing(theme::SPACE_8).width(Length::Fill);
@@ -3770,7 +3528,7 @@ impl SettingsState {
                 );
             if let Some(error) = &server.last_error {
                 // A connection awaiting a sign-in carries an instruction, not a failure: the login
-                // command is not an error and must not be painted as one.
+                // command must not be painted as an error.
                 let awaiting = server.state == crate::mcp::ServerState::AwaitingSignIn;
                 line = line.push(text(error.clone()).size(theme::TEXT_12).color(if awaiting {
                     theme::TEXT_MUTED
@@ -3807,17 +3565,13 @@ impl SettingsState {
         section("MCP servers", column)
     }
 
-    /// The Telegram Bot API mode area: one line carrying the mode serving the bot, what it is
-    /// doing and the controls this state allows — or nothing at all. The state is read at render
-    /// time; every change publishes a runtime event the dashboard repaints on.
     fn telegram_bot_api_area(&self) -> Option<Element<'_, SettingsMessage>> {
         CONFIG.telegram_bot_token()?;
         let status = telegram_bot_api::status();
-        // A switch in flight, or a request this page just started: `busy` disables the controls
-        // that would start a second one. A blocked switch is not busy by this definition.
+        // `busy` disables the controls that would start a second switch; a blocked switch is not
+        // busy.
         let busy = self.telegram_switch_busy || (status.migrating && status.blocked.is_none());
 
-        // Silence is the whole report of a working local setup: not even an empty row.
         let state = telegram_line(&status)?;
 
         let mut summary = text(state).size(theme::TEXT_13).width(Length::Fill);
@@ -3831,21 +3585,18 @@ impl SettingsState {
             .width(Length::Fill)
             .push(summary);
         if busy {
-            // The line reports progress, so the dot alone is enough beside the text.
             line = line.push(super::activity_dot());
         }
         Some(line.push(self.telegram_line_controls(&status, busy)).into())
     }
 
-    /// The controls carried by the mode line, each rendered only in the states it resolves:
-    /// the way into the local mode, the repair a blocked switch needs, the way back to cloud.
     fn telegram_line_controls(
         &self,
         status: &telegram_bot_api::Status,
         busy: bool,
     ) -> Element<'static, SettingsMessage> {
-        // Telegram refused the pasted pair — the switch blocks on the same test, and only that
-        // outcome is fixed by entering the pair again.
+        // Telegram refused the pasted pair — the switch blocks on the same test, and only that is
+        // fixed by re-entering it.
         let rejected = status.target == Mode::Local
             && status
                 .last_error
@@ -3867,16 +3618,12 @@ impl SettingsState {
             .spacing(theme::SPACE_8)
             .align_y(Alignment::Center);
 
-        // The way in is always on the cloud line, disabled rather than removed while a switch is
-        // under way; a switch heading local carries its own retry instead.
         if status.serving == Mode::Cloud && !status.migrating {
             controls = controls.push(control(
                 "Use a local Bot API server",
                 (!busy).then_some(SettingsMessage::OpenTelegramCredentials),
             ));
         }
-        // The repair: a refused pair goes through the same dialog, whose submit resumes the
-        // switch; every other cause is re-run as the direction the journal holds.
         if !busy && status.migrating {
             controls = controls.push(if rejected {
                 credentials_again()
@@ -3893,8 +3640,6 @@ impl SettingsState {
             // Settled on the local server with a pair that cannot work: the dialog is the way on.
             controls = controls.push(credentials_again());
         }
-        // The way out is offered for a local-server failure and nothing else: a working setup
-        // needs no way back, nor does a switch that has not failed.
         if telegram_escape(status) {
             controls = controls.push(control(
                 "Return to the cloud",
@@ -3904,8 +3649,8 @@ impl SettingsState {
         controls.into()
     }
 
-    /// The api_id/api_hash dialog. Its body is [`modal_dialog`]'s `middle` because each field
-    /// carries a hint and its validator's message, which [`credentials_dialog_field`] builds.
+    /// The api_id/api_hash dialog. Its body is [`modal_dialog`]'s `middle`, because each field
+    /// carries a hint and its validator's message that [`credentials_dialog_field`] builds.
     fn telegram_credentials_dialog(&self) -> Element<'_, SettingsMessage> {
         let api_id = self.telegram_api_id_input.text();
         let api_hash = self.telegram_api_hash_input.text();
@@ -3914,9 +3659,8 @@ impl SettingsState {
         // The shape check only gates the button: nothing starts until the owner submits.
         let ready = !busy && id_error.is_none() && hash_error.is_none();
 
-        // Both halves of the pair are secrets and are rendered masked: this
-        // dialog is the only place either is ever shown, and never unmasked
-        // without the eye toggle.
+        // Both halves of the pair are secrets, rendered masked: never unmasked without the eye
+        // toggle.
         let id_input = widgets::password_field_editor(
             &self.telegram_api_id_input.buffer,
             "1234567",
@@ -3982,7 +3726,6 @@ impl SettingsState {
         )
     }
 
-    /// The confirmation for giving up the local server — the one action here that deletes.
     fn switch_to_cloud_dialog() -> Element<'static, SettingsMessage> {
         dialog::confirm_dialog(
             dialog::dialog_title("Switch back to the cloud Bot API?"),
@@ -4003,9 +3746,7 @@ impl SettingsState {
         .into()
     }
 
-    /// About block — version and how this copy of it was obtained, on one line.
     fn about_section() -> Element<'static, SettingsMessage> {
-        // Bound once, so the classification is asked for one value per render.
         let mode = crate::self_update::update_mode();
         let origin = match mode {
             crate::self_update::UpdateMode::Downloaded => "Downloaded copy",
@@ -4023,8 +3764,8 @@ impl SettingsState {
         .into()
     }
 
-    /// The provider priority rows: the saved priority list per routable model slot. None while
-    /// a custom chat endpoint is in use — priority is then a no-op.
+    /// The provider priority rows: the saved list per routable model slot. None while a custom chat
+    /// endpoint is in use.
     fn routing_group(&self) -> Option<Element<'_, SettingsMessage>> {
         if self.custom_endpoint_active_ui() {
             return None;
@@ -4039,7 +3780,6 @@ impl SettingsState {
                     field: field.clone(),
                 };
                 let order_error = self.field_errors.get(&field).map(String::as_str);
-                // Placeholder: the provider an empty field falls back to, as the request carries.
                 let order_input: Element<'_, SettingsMessage> = widgets::single_line_editor(
                     &self.field_editor(&field).buffer,
                     crate::config::default_model_routing(&model).unwrap_or(""),
@@ -4059,7 +3799,6 @@ impl SettingsState {
                 );
 
                 let row = column![
-                    // Model name label (read-only), the same face as the image and video rows.
                     text(model)
                         .size(theme::TEXT_12)
                         .width(Length::Fill)
@@ -4120,7 +3859,6 @@ fn section_impl<'a>(
     .into()
 }
 
-/// Left pad aligning inline messages with a field row's input column (180px label + 8px).
 const FIELD_ROW_INLINE_PAD: f32 = 188.0;
 
 fn field_row<'a>(
@@ -4131,8 +3869,6 @@ fn field_row<'a>(
     field_row_with_error(label, input, hint, None)
 }
 
-/// Small inline status label in the given color, indented to align with the input column —
-/// the shared body of [`inline_error`], [`inline_warning`] and the role-list hint.
 fn inline_label<'a>(
     msg: impl IntoFragment<'a>,
     left_pad: f32,
@@ -4147,13 +3883,10 @@ fn status_label<'a>(msg: impl IntoFragment<'a>) -> Element<'a, SettingsMessage> 
     Text::new(msg).size(theme::TEXT_13).into()
 }
 
-/// The inline error label under a control, in the error color. It takes a borrowed or an
-/// owned message: a field's shape problem is computed at render time.
 fn inline_error<'a>(err: impl IntoFragment<'a>, left_pad: f32) -> Element<'a, SettingsMessage> {
     inline_label(err, left_pad, theme::STATUS_ERROR)
 }
 
-/// The inline warning label under a control: non-fatal, the value was still saved.
 fn inline_warning(msg: &str, left_pad: f32) -> Element<'_, SettingsMessage> {
     inline_label(msg, left_pad, theme::STATUS_WARNING)
 }
@@ -4165,25 +3898,16 @@ fn disabled_status() -> Element<'static, SettingsMessage> {
         .into()
 }
 
-/// What the speech row says about the engine and the machine: the row's one precedence rule, kept
-/// apart from the widgets so it can be checked without building them.
 #[derive(Debug, PartialEq, Eq)]
 enum TtsStatus {
-    /// The switch is off: nothing is claimed about the engine or the device.
     Disabled,
-    /// Nothing can be played, for this reason.
     Unplayable(&'static str),
-    /// The model failed to load — the retry control — with the device's reason beside it when there
-    /// is one.
     Failed(Option<&'static str>),
-    /// The engine's own state.
     Engine(&'static str),
 }
 
-/// What the machine can play outranks the engine, so the row never claims speech works while
-/// nothing can be played — whatever the engine is doing, released for being idle or not loaded yet.
-/// A failed load is the one exception: its retry is the only control the row can offer, so it keeps
-/// the row and the device is reported beside it.
+/// What the machine can play outranks the engine: the row never claims speech works while nothing
+/// can be played.
 fn tts_status(enabled: bool, engine: ModelState, unplayable: Option<&'static str>) -> TtsStatus {
     match (enabled, engine, unplayable) {
         (false, ..) => TtsStatus::Disabled,
@@ -4197,16 +3921,15 @@ fn tts_status(enabled: bool, engine: ModelState, unplayable: Option<&'static str
     }
 }
 
-/// Why nothing can be played out of this machine right now, in the speech row's own words: the host
-/// has no audio at all, or the output device is gone. `None` while the device is open, and before
-/// the first open — nothing is known then, so nothing is claimed.
+/// Why nothing can be played, in the speech row's own words. `None` while the device is open, and
+/// before the first open.
 fn unplayable_reason() -> Option<&'static str> {
     crate::audio::no_audio_on_host()
         .or_else(|| crate::audio::output::audio_output_unplayable().and_then(Unplayable::row_text))
 }
 
-/// A hover hint over the whole strip of a settings row: the row is stretched to the column
-/// so the hint answers the title, the toggle, the status and the empty tail alike.
+/// A hover hint over the whole strip of a settings row, stretched to the column so it answers
+/// title, toggle, status and tail alike.
 fn row_hint<'a>(
     row: Element<'a, SettingsMessage>,
     hint: &'static str,
@@ -4278,8 +4001,6 @@ fn enrollment_status_column(status: String) -> Element<'static, SettingsMessage>
         .into()
 }
 
-/// Like [`field_row`], with an optional inline error rendered under the
-/// input (aligned with the input column) in the error color.
 fn field_row_with_error<'a>(
     label: &'static str,
     input: Element<'a, SettingsMessage>,
@@ -4326,7 +4047,6 @@ fn credentials_dialog_field<'a>(
     col.into()
 }
 
-/// The inline "Delete? Yes / No" row shown below a workspace card that is the delete target.
 fn delete_confirm_button<'a>(
     on_confirm: SettingsMessage,
     on_cancel: SettingsMessage,
@@ -4347,9 +4067,8 @@ fn delete_confirm_button<'a>(
     .into()
 }
 
-/// Dispatch a settled field to its per-field persistence function, keyed by
-/// `config:<key>` (string fields) or `routing_order:<model>` (per-model rows). Returns
-/// the canonical persisted value.
+/// Dispatch a settled field to its persistence function, keyed by `config:<key>` or
+/// `routing_order:<model>`.
 async fn persist_settled_field(
     field: &str,
     value: &str,
@@ -4371,9 +4090,8 @@ const BUSY_ADDING: &str = "Adding…";
 const BUSY_SAVING: &str = "Saving…";
 const BUSY_SWITCHING: &str = "Switching…";
 
-/// Save a pasted api_id/api_hash pair and ask for the switch to the local server — the credentials
-/// dialog's own step. api_id is written first and a failed save stops before the request, with the
-/// id put back so a half-pair never lands; the error names the field that failed, never a value.
+/// Save a pasted api_id/api_hash pair and ask for the switch to the local server. api_id goes
+/// first; a failed save stops before the request, naming the field and never a value.
 async fn save_telegram_credentials_and_switch_local(
     api_id: &str,
     api_hash: &str,
@@ -4408,17 +4126,15 @@ struct DialogField<'a> {
     label: &'static str,
     placeholder: &'static str,
     value: &'a super::editor_widget::EditorBuffer,
-    /// Stable widget id for the field (unique across fields on the page).
     id: &'static str,
-    /// Function pointer for the shared-editor `on_action` handler: one `&[DialogField]` holds
-    /// fields with different handlers, and a `fn` pointer keeps the slice homogeneous.
+    /// The shared-editor `on_action` handler as a `fn` pointer, so one `&[DialogField]` can hold
+    /// fields with different handlers.
     on_input: fn(EditorAction) -> SettingsMessage,
 }
 
-/// A reusable modal dialog: heading with the corner close cross, optional field rows,
-/// optional `middle` content, then a submit footer. `busy` is the label the submit button
-/// shows while the action is in flight (disabled while set or while `submit_enabled` is
-/// false). Layout: heading, spacer(16), rows (8px apart), spacer(16), middle, spacer(16), footer.
+/// A reusable modal dialog: heading with the close cross, optional field rows, optional `middle`,
+/// then a submit footer. `busy` is the label the submit button shows while the action is in flight;
+/// the button is disabled while it is set or while `submit_enabled` is false.
 #[expect(clippy::too_many_arguments)]
 fn modal_dialog<'a>(
     title: String,
@@ -4484,9 +4200,7 @@ fn modal_dialog<'a>(
 mod tests {
     use super::*;
 
-    /// Parameterised by message constructors and field accessors so the same 7-scenario
-    /// sequence (toggle ON, stale result, DB error revert, re-toggle, successful persist,
-    /// stale-old-gen, toggle OFF + revert) runs once per toggle.
+    /// Parameterised by constructors and accessors so one scenario sequence serves both toggles.
     fn assert_toggle_gen_counter_and_rollback(
         toggle_on: impl Fn(bool) -> SettingsMessage,
         toggle_result: impl Fn(u64, Result<(), String>) -> SettingsMessage,
@@ -4575,17 +4289,14 @@ mod tests {
     #[test]
     #[serial_test::serial(voice)] // touches the process-global audio::voice pipeline via init_global()
     fn voice_toggle_generation_counter_and_rollback() {
-        // The revert arm of `handle_toggle_result` calls `sync_voice_state`, which accesses the
-        // voice pipeline globals. Initialise the pipeline state (no-op if already initialised by
-        // another test — `OnceCell::set` only succeeds once).
+        // The revert arm calls `sync_voice_state`, which touches the voice pipeline globals:
+        // initialise them (a no-op if another test did).
         assert_toggle_gen_counter_and_rollback(
             SettingsMessage::VoiceToggle,
             SettingsMessage::VoiceToggleResult,
             |c| &c.voice_enabled,
             |s| s.voice_toggle_gen,
             |s| {
-                // Clear any pre-existing voice_enabled from the snapshot to avoid
-                // test isolation issues (other tests may have set it in global CONFIG).
                 let _ = s.config.set_string_field("voice_enabled", "");
                 s.config.normalize();
                 let _ = crate::audio::voice::init_global();
@@ -4593,11 +4304,8 @@ mod tests {
         );
     }
 
-    /// Every config key rendered by the Settings page must be a real config
-    /// field: `TEXT_INPUT_KEYS ∪ IMMEDIATE_KEYS ⊆ ConfigData::string_fields()`.
-    /// A key outside the vocabulary would stage forever or persist an
-    /// orphaned row with no visible error — this cheap guard catches a
-    /// typo'd or removed field the moment the array drifts.
+    /// Every config key rendered here must be a real config field (`TEXT_INPUT_KEYS ∪
+    /// IMMEDIATE_KEYS ⊆ ConfigData::string_fields()`), or it stages forever.
     #[test]
     fn settings_config_keys_are_real_config_fields() {
         let known: Vec<&'static str> = ConfigData::STRUCT_FIELDS_DEFAULT
@@ -4613,9 +4321,7 @@ mod tests {
         }
     }
 
-    /// Closing the Models settings popup is not a cancel, but a model save that
-    /// fails afterwards reopens it — its inline error is never hidden behind a
-    /// closed window. A failure for any other field leaves the popup closed.
+    /// Closing the Models popup is not a cancel, but a model save that fails afterwards reopens it.
     #[test]
     fn a_failed_model_save_reopens_the_closed_models_popup() {
         let mut state = SettingsState::new();

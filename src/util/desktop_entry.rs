@@ -1,11 +1,9 @@
-//! An `Exec` field value, shared by the two desktop entries the product writes:
-//! the launcher entry and the autostart entry.
+//! An `Exec` field value for the launcher and autostart entries.
 
 use std::path::Path;
 
-/// A path as an `Exec` argument: quoted, with the characters the desktop entry specification
-/// reserves inside a quoted argument escaped and `%` doubled — it introduces a field code there,
-/// and a literal one is written `%%`. The file can sit anywhere, spaces and percentages included.
+/// A quoted `Exec` argument: reserved characters escaped and `%` doubled — it starts a field code,
+/// so a literal one is `%%`.
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), expect(dead_code))]
 pub(crate) fn exec_argument(path: &Path) -> String {
     let path = path.to_string_lossy();

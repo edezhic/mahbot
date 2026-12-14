@@ -1,10 +1,7 @@
-//! One place for the chrome-use response envelope parsing, shared by the interactive
-//! `chrome` tool and the `mahbot chrome` CLI.
-//!
-//! chrome-use answers `--json` commands with either the classic `success` key or the newer `ok`
-//! key, so [`ChromeResponse`] is the single structural parser every frontend shares, and
-//! [`ChromeResponse::verdict`] applies the shared failure precedence so the two paths cannot
-//! drift. The `mahbot chrome` stdout contract ([`SCHEMA_VERSION`], [`OutKind`],
+//! The chrome-use envelope parsing, shared by the `chrome` tool and the `mahbot chrome` CLI:
+//! chrome-use answers with a classic `success` key or a newer `ok` key, so [`ChromeResponse`] is
+//! the single parser and [`ChromeResponse::verdict`] the shared failure precedence, so the two
+//! cannot drift. The `mahbot chrome` stdout contract ([`SCHEMA_VERSION`], [`OutKind`],
 //! [`OutEnvelope`]) lives here too.
 
 use regex::Regex;
@@ -12,40 +9,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-/// Response from chrome-use `--json` commands — the ONE structural envelope parser every
-/// chrome frontend shares. There is no schema-version marker in chrome-use and the envelope
-/// even varies within one binary (`session list` answers `ok:true`, everything else
-/// `success:true`), so tolerance is structural: every field is [`Option`].
+/// Response from chrome-use `--json` commands — the ONE envelope parser. There is no schema-version
+/// marker and the envelope varies within one binary (`session list` answers `ok:true`, everything
+/// else `success:true`), so tolerance is structural: every field is [`Option`].
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ChromeResponse {
-    /// Classic `success` envelope key — absent on newer `ok`-keyed envelopes.
     #[serde(default)]
     pub(crate) success: Option<bool>,
-    /// Latest chrome-use envelopes replace `success` with `ok` on some commands.
     #[serde(default)]
     pub(crate) ok: Option<bool>,
     pub(crate) data: Option<Value>,
     pub(crate) error: Option<String>,
-    /// Stable error-envelope code (v1.5.78+) — present on structured errors.
     pub(crate) code: Option<String>,
-    /// `retryable` flag on structured error envelopes, surfaced to the agent as a retry hint.
     #[serde(default)]
     pub(crate) retryable: Option<bool>,
     /// Any other top-level keys, so chrome-use's degraded-success `warning` field is visible
-    /// wherever it puts it ([`chrome_use_warning`]).
+    /// ([`chrome_use_warning`]).
     #[serde(flatten)]
     pub(crate) extra: serde_json::Map<String, Value>,
 }
 
 impl ChromeResponse {
-    /// Success gate accepting both the classic `success: true` and the `ok: true` envelope.
     pub(crate) fn is_success(&self) -> bool {
         envelope_success(self.success, self.ok)
     }
 
-    /// Tri-state verdict: `Some(true)` when either key reports success, `Some(false)` when
-    /// either reports failure, `None` when the payload carries no verdict key (callers own their
-    /// default: strict / tolerance-first / error-first).
+    /// Tri-state verdict: `Some(true)` on success, `Some(false)` on failure, `None` when no verdict
+    /// key is present.
     pub(crate) fn verdict(&self) -> Option<bool> {
         if self.success.is_none() && self.ok.is_none() {
             return None;
@@ -53,16 +43,15 @@ impl ChromeResponse {
         Some(self.is_success())
     }
 
-    /// The single `Value`-path parse entry: unknown keys are captured in `extra` and any
-    /// non-object or unparseable payload yields a default response.
+    /// The single `Value`-path parse entry: unknown keys land in `extra`, and a non-object payload
+    /// yields a default.
     #[must_use]
     pub(crate) fn from_value(v: &Value) -> Self {
         serde_json::from_value(v.clone()).unwrap_or_default()
     }
 
     /// Tolerance-first membership check over a `session list` envelope: only an explicit failure
-    /// verdict rules the target out. Handles both shapes — latest
-    /// `{"ok":true,"sessions":[{"name":..}]}` and legacy `{"data":{"sessions":["name"]}}`.
+    /// rules the target out. Handles the `sessions` and legacy `data.sessions` shapes.
     #[must_use]
     pub(crate) fn lists_session(&self, target: &str) -> bool {
         if self.verdict() == Some(false) {
@@ -82,9 +71,8 @@ impl ChromeResponse {
     }
 }
 
-/// The Chrome tab id one row of a `tab list --all` answer names: the row's own `chromeTabId`, or
-/// the id the relay's `handle` carries (`chrome-tab:<id>`). Any other shape is a row a caller cannot
-/// act on.
+/// The Chrome tab id one row of a `tab list --all` answer names: the row's `chromeTabId`, or the id
+/// the relay's `handle` carries (`chrome-tab:<id>`).
 #[must_use]
 pub(crate) fn tab_id_of(row: &Value) -> Option<i64> {
     row.get("chromeTabId").and_then(Value::as_i64).or_else(|| {
@@ -96,10 +84,9 @@ pub(crate) fn tab_id_of(row: &Value) -> Option<i64> {
     })
 }
 
-/// chrome-use's `warning` field — the degraded-success signal for `type` (the page rewrote or
-/// filtered the text) and `press` (the key reached nothing). It rides inside `data` or at the
-/// envelope top level (the flattened `extra` map), and chrome-use emits it ONLY on a degraded
-/// exit-0 success, so its presence means "the action may not have taken effect".
+/// chrome-use's `warning` field — the degraded-success signal for `type` and `press`, inside `data`
+/// or at the top level. It appears ONLY on a degraded exit-0 success, so its presence means the
+/// action may not have taken effect.
 pub(crate) fn chrome_use_warning(resp: &ChromeResponse) -> Option<Value> {
     let sources: [Option<&serde_json::Map<String, Value>>; 2] = [
         Some(&resp.extra),
@@ -111,27 +98,23 @@ pub(crate) fn chrome_use_warning(resp: &ChromeResponse) -> Option<Value> {
         .find_map(|map| map.get("warning").cloned())
 }
 
-/// A warning's text as it is shown to a caller: a plain string unquoted, any other value as its
-/// JSON.
+/// A warning's text as shown to a caller: a plain string unquoted, any other value as its JSON.
 pub(crate) fn warning_text(warning: &Value) -> String {
     warning
         .as_str()
         .map_or_else(|| warning.to_string(), str::to_string)
 }
 
-/// Stable fragments of chrome-use's browser-replacement note, attached to a command it ran in a
-/// browser it launched ITSELF. Matched as fragments rather than one whole sentence: the
-/// parenthesized reason is chrome-use's own diagnosis and drifts with it.
+/// Stable fragments of chrome-use's browser-replacement note, matched as fragments: the
+/// parenthesized reason drifts.
 const SELF_LAUNCHED_BROWSER_PHRASES: [&str; 2] =
     ["previous browser is gone", "a fresh one was launched"];
 
-/// The browser-replacement note on a chrome-use envelope: `Some(text)` when this command ran in
-/// a browser chrome-use launched itself instead of the owner's real one.
-///
-/// Deliberately distinct from the degraded-success warnings the same field carries: those mean
-/// the action may not have taken effect in the browser the model was driving, this one means the
-/// browser was not the owner's at all, so callers must report it as a plain failure
-/// ([`self_launched_browser_error`]).
+/// The browser-replacement note: `Some(text)` when the command ran in a browser chrome-use launched
+/// itself, so the browser was not the owner's and callers report it as a plain failure
+/// ([`self_launched_browser_error`]). Deliberately distinct from the degraded-success warnings the
+/// same field carries: those mean the action may not have taken effect, this one that the browser
+/// was not the owner's at all.
 #[must_use]
 pub(crate) fn self_launched_browser_note(resp: &ChromeResponse) -> Option<String> {
     let warning = chrome_use_warning(resp)?;
@@ -150,12 +133,9 @@ pub(crate) fn self_launched_browser_note(resp: &ChromeResponse) -> Option<String
 const SELF_LAUNCHED_BROWSER_PREFIX: &str =
     "chrome-use launched a browser of its own for this command";
 
-/// The failure a call whose envelope carried [`self_launched_browser_note`] gets: the tool's own
-/// note, what it means, and — per audience — what to do next.
-///
-/// This is NOT the daemon-down path: the daemon and relay may be perfectly healthy, and what was
-/// lost is the connection to the owner's real browser, so the call must never be reported as a
-/// quiet success and the daemon must not be marked unhealthy for it.
+/// The failure a call whose envelope carried [`self_launched_browser_note`] gets. NOT the
+/// daemon-down path: the daemon and relay may be healthy, so the call must never be a quiet success
+/// and the daemon must not be marked unhealthy.
 #[must_use]
 fn self_launched_browser_diagnosis(note: &str) -> String {
     format!(
@@ -166,8 +146,7 @@ fn self_launched_browser_diagnosis(note: &str) -> String {
     )
 }
 
-/// The tool's copy of the diagnosis, for the agent: retry, then hand the diagnosis over as it
-/// came — repairing the extension or the relay is the owner's side.
+/// The tool's copy: retry, then hand the diagnosis over as it came.
 #[must_use]
 pub(crate) fn self_launched_browser_error(note: &str) -> String {
     format!(
@@ -177,8 +156,7 @@ pub(crate) fn self_launched_browser_error(note: &str) -> String {
     )
 }
 
-/// The CLI's copy of the diagnosis, for the person reading the failure: it keeps the repair path
-/// the tool's copy deliberately leaves out.
+/// The CLI's copy, keeping the repair path the tool's copy leaves out.
 #[must_use]
 pub(crate) fn self_launched_browser_cli_error(note: &str) -> String {
     format!(
@@ -188,15 +166,13 @@ pub(crate) fn self_launched_browser_cli_error(note: &str) -> String {
     )
 }
 
-/// Whether `message` is the failure [`self_launched_browser_error`] built.
 #[must_use]
 pub(crate) fn is_self_launched_browser_error(message: &str) -> bool {
     message.starts_with(SELF_LAUNCHED_BROWSER_PREFIX)
 }
 
-/// The failure text for output the product had to cut off, either at the bytes it collects
-/// ([`crate::chrome::spawn::PIPE_READ_CAP`]) or when the collection window ended mid-stream:
-/// that is a different fact from chrome-use answering something malformed.
+/// The failure text for output the product had to cut off, at the byte cap
+/// ([`crate::chrome::spawn::PIPE_READ_CAP`]) or when the window ended mid-stream.
 #[must_use]
 pub(crate) fn truncated_output_error() -> String {
     format!(
@@ -209,12 +185,8 @@ pub(crate) fn truncated_output_error() -> String {
     )
 }
 
-/// Parse the FIRST JSON value chrome-use wrote, ignoring anything after it — the ONE reading of
-/// a chrome-use answer.
-///
-/// A process the command left behind can write into the inherited output channel after
-/// chrome-use's own answer, and those trailing bytes must not turn a finished command's answer
-/// into malformed output.
+/// Parse the FIRST JSON value chrome-use wrote: a leftover process can write into the inherited
+/// channel afterwards, and those bytes must not turn a finished answer into malformed output.
 pub(crate) fn parse_first<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     serde_json::Deserializer::from_slice(bytes)
         .into_iter::<T>()
@@ -222,13 +194,9 @@ pub(crate) fn parse_first<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Optio
         .ok()
 }
 
-/// The note a caller appends to a chrome-use result whose child exited while a process it left
-/// behind still held the call's output channel
-/// ([`crate::chrome::spawn::CliOutput::leftover_pipes`]) — on a FAILING result too, where the
-/// failure stays the failure.
-///
-/// What still runs is chrome-use's OWN helper, the daemon it starts for the session, which
-/// chrome-use stops on its own idle timeout — so a caller that leaves it alone loses nothing.
+/// The note a caller appends when a leftover process still held the call's output channel
+/// ([`crate::chrome::spawn::CliOutput::leftover_pipes`]) — on a failing result too. The helper it
+/// names stops on its own idle timeout.
 #[must_use]
 pub(crate) fn chrome_leftover_pipe_note(session: &str) -> String {
     format!(
@@ -240,31 +208,25 @@ pub(crate) fn chrome_leftover_pipe_note(session: &str) -> String {
     )
 }
 
-/// The `session stop` command that addresses chrome-use session `session`'s leftover helper —
-/// the recipe [`chrome_leftover_pipe_note`] embeds and the durable record carries as `detail`.
-///
-/// The name is rendered bare, and that is safe: both producers and chrome-use's own
-/// `validation::is_valid_session_name` restrict it to `[A-Za-z0-9_-]`, characters that are inert
-/// in a shell, and the names are prefix-anchored — so the recipe cannot be turned into a
-/// different command by a name. Quoting is deliberately not used: the recipe is run by the
-/// agent's shell, which may be `cmd.exe`, where the unix single-quote form would become part of
-/// the argument. `--force` is part of it because the interactive tool's sessions live under the
+/// The `session stop` command addressing chrome-use session `session`'s leftover helper — the
+/// recipe [`chrome_leftover_pipe_note`] embeds. The name is rendered bare and that is safe:
+/// producers and chrome-use restrict it to `[A-Za-z0-9_-]`; quoting is not used, as the recipe may
+/// run in `cmd.exe`. `--force` is part of it because the interactive tool's sessions live under the
 /// protected `agent-tab-*` prefix.
 #[must_use]
 pub(crate) fn chrome_session_stop_command(session: &str) -> String {
     format!("mahbot chrome session stop {session} --force")
 }
 
-/// Core envelope-success predicate with failure precedence: an explicit `false` on either key
-/// loses over a contradicting success key, and a payload with neither key is not a success.
+/// Core success predicate: an explicit `false` on either key loses, and a payload with neither key
+/// is not a success.
 fn envelope_success(success: Option<bool>, ok: Option<bool>) -> bool {
     !(success == Some(false) || ok == Some(false)) && (success == Some(true) || ok == Some(true))
 }
 
-/// Extract textual content from a chrome-use snapshot response `data` field: a plain string
-/// (`snapshot -c`), an object with `text` (`get_text`), `result` (`eval`) or `content`
-/// (`get_text`), or the `origin`/`refs`/`snapshot` shape of `snapshot --json`. `None` when none
-/// of these match (the caller falls back).
+/// Extract textual content from a snapshot `data` field: a plain string, or an object with `text`,
+/// `result`, `content`, or the `snapshot` shape. `None` when none of these match, and the caller
+/// falls back.
 pub(crate) fn extract_snapshot_text(data: &serde_json::Value) -> Option<String> {
     data.as_str().map(String::from).or_else(|| {
         ["text", "result", "content", "snapshot"]
@@ -273,8 +235,8 @@ pub(crate) fn extract_snapshot_text(data: &serde_json::Value) -> Option<String> 
     })
 }
 
-/// Unwrap the actual JS result from an eval response: `data = {origin, result}` with BOTH keys
-/// is that wrapper, every other shape passes through.
+/// Unwrap the JS result from an eval response: `data = {origin, result}` with both keys is the
+/// wrapper.
 pub(crate) fn eval_result(resp: &ChromeResponse) -> Option<&Value> {
     resp.data
         .as_ref()
@@ -284,23 +246,19 @@ pub(crate) fn eval_result(resp: &ChromeResponse) -> Option<&Value> {
         })
 }
 
-/// The ONE error-page probe eval, shared by the CLI `open` action and the interactive tool:
-/// always a JSON verdict string, reporting whether the tab committed to a Chrome error page and,
-/// best-effort, the net error token from `div.error-code` — empty until the neterror script
-/// renders it, so callers must keep the generic fallback.
+/// The ONE error-page probe eval, shared by the CLI `open` action and the tool: a JSON verdict on
+/// whether the tab committed to a Chrome error page, plus the net error token from
+/// `div.error-code` — empty until the neterror script renders it, so callers must keep the
+/// generic fallback.
 pub(crate) const ERROR_PAGE_PROBE_JS: &str = "JSON.stringify({err: location.protocol === 'chrome-error:', code: (document.querySelector('.error-code') || {}).textContent || ''})";
 
-/// Parsed [`ERROR_PAGE_PROBE_JS`] verdict.
 #[derive(Debug, PartialEq)]
 pub(crate) struct ErrorPageProbe {
-    /// The tab conclusively sits on a Chrome error page.
     pub(crate) is_error_page: bool,
-    /// The net error token (`ERR_*` / `DNS_*`) read from `div.error-code`, when recognizable.
     pub(crate) code: Option<String>,
 }
 
-/// Parse an error-page probe response. `None` = inconclusive (callers treat the probe as passed,
-/// never as a network failure).
+/// Parse an error-page probe response. `None` = inconclusive (callers treat the probe as passed).
 pub(crate) fn parse_error_page_probe(resp: &ChromeResponse) -> Option<ErrorPageProbe> {
     let data = eval_result(resp)?;
     let verdict = if let Some(text) = extract_snapshot_text(data) {
@@ -335,7 +293,6 @@ pub(crate) fn eval_count(resp: &ChromeResponse) -> Option<u64> {
         .or_else(|| data.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
 }
 
-/// Trim `rows` to `limit` while reporting the honest `total`. Returns `(trimmed, total, returned)`.
 fn trim_extract_rows(rows: Vec<Value>, limit: Option<usize>) -> (Vec<Value>, usize, usize) {
     let total = rows.len();
     let returned = limit.map_or(total, |l| l.min(total));
@@ -343,9 +300,8 @@ fn trim_extract_rows(rows: Vec<Value>, limit: Option<usize>) -> (Vec<Value>, usi
     (trimmed, total, returned)
 }
 
-/// Rows from a chrome-use `extract --json` response `data` field:
-/// `data = {extracted: [...], count, origin, meta}`. Tolerance: a plain array passes through, a
-/// bare object is a single-object extract and becomes a one-element list.
+/// Rows from an `extract --json` `data` field: `{extracted: […], count, origin, meta}`; a bare
+/// object becomes a one-element list.
 fn extract_rows(data: &Value) -> Vec<Value> {
     match data {
         Value::Object(o) => match o.get("extracted") {
@@ -359,8 +315,8 @@ fn extract_rows(data: &Value) -> Vec<Value> {
     }
 }
 
-/// The ONE extract output contract for both frontends: `data` carries the (possibly trimmed)
-/// rows, `total` the honest full count, and `returned` appears only when a `limit` was applied.
+/// The ONE extract output contract: `data` carries the (possibly trimmed) rows, `total` the honest
+/// count, `returned` only when a `limit` applied.
 #[must_use]
 pub(crate) fn extract_output(data: &Value, limit: Option<usize>) -> Value {
     let (trimmed, total, returned) = trim_extract_rows(extract_rows(data), limit);
@@ -371,21 +327,17 @@ pub(crate) fn extract_output(data: &Value, limit: Option<usize>) -> Value {
     payload
 }
 
-/// A parsed `expect` verdict. `pass` is the authoritative tri-state anchor: `None` from
-/// [`expect_outcome`] means the payload was not an expect verdict at all.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ExpectOutcome {
     pub(crate) pass: bool,
-    /// The observed value chrome-use evaluated — `None` when absent.
     pub(crate) actual: Option<Value>,
-    /// chrome-use sets `timedOut: true` when the condition never held within the deadline. mahbot
-    /// never passes --no-wait, so a false verdict arrives folded into `timedOut`; a bare
-    /// `pass:false` is defensive against a future grammar change.
+    /// chrome-use sets `timedOut: true` when the condition never held. mahbot never passes
+    /// --no-wait, so a false verdict arrives folded into `timedOut`; a bare `pass:false` is
+    /// defensive.
     pub(crate) timed_out: bool,
 }
 
-/// Parse the `expect` verdict out of a response `data` value. `None` when the payload carries no
-/// boolean `pass` key.
+/// Parse the `expect` verdict out of a `data` value. `None` when it carries no boolean `pass` key.
 #[must_use]
 pub(crate) fn expect_outcome(data: &Value) -> Option<ExpectOutcome> {
     let obj = data.as_object()?;
@@ -403,8 +355,8 @@ pub(crate) fn expect_outcome(data: &Value) -> Option<ExpectOutcome> {
 /// `mahbot chrome` stdout envelope schema version.
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
-/// Failure/success classification of one CLI step — drives the emitted `kind` and the exit code
-/// (site problems are rc 1 and schedulable; environment problems are rc 2 and need a human).
+/// Classification of one CLI step — drives the emitted `kind` and the exit code (site problems rc
+/// 1, environment problems rc 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutKind {
     Ok,
@@ -417,15 +369,12 @@ pub(crate) enum OutKind {
     Environment,
     Usage,
     /// A tab is already working in a different Chrome profile than the one named. Distinct from
-    /// `Usage` (the name is fine) and from `Environment` (nothing about the host is broken): the
-    /// caller must use a new session or the profile the tab is in. Decided before dispatch from the
-    /// helper's own report for the session, and re-checked from that report after the step, so a
-    /// helper that quietly bound elsewhere can never pass as success.
+    /// `Usage` and `Environment`: the caller must use a new session or the tab's profile, and it is
+    /// re-checked after the step.
     Conflict,
 }
 
 impl OutKind {
-    /// Stable `kind` string emitted on the envelope.
     #[must_use]
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -442,9 +391,8 @@ impl OutKind {
         }
     }
 
-    /// Process exit code for this kind: site/data problems rc 1 and retryable, environment
-    /// problems rc 2, usage rc 3. A profile conflict shares the environment class (the caller has
-    /// to decide), but keeps its own `kind`.
+    /// Exit code for this kind: site/data problems rc 1, environment rc 2, usage rc 3. A profile
+    /// conflict shares the environment class.
     #[must_use]
     pub(crate) const fn exit_code(self) -> i32 {
         match self {
@@ -456,24 +404,21 @@ impl OutKind {
     }
 }
 
-// Failure signatures live here (not in chrome_daemon) so the interpretation layer stays
-// dependency-free: chrome_daemon imports them back, and both frontends classify through this
-// module without any frontend-to-frontend coupling.
+// Failure signatures live here, not in chrome_daemon, so the interpretation layer stays
+// dependency-free and both frontends classify without frontend coupling.
 
-/// Per-session wedge signature: the session's CDP attach is unresponsive and every command on
-/// that named session times out while the daemon and relay may be healthy. These texts are
-/// DaemonWedge signals and MUST keep triggering the watchdog's auto-recovery; the CLI uses this
-/// matcher directly to attach the wedge-specific hint.
+/// Per-session wedge signature: the CDP attach is unresponsive and every command on that session
+/// times out while daemon and relay may be healthy. A DaemonWedge signal, and MUST keep triggering
+/// the watchdog's auto-recovery.
 pub(crate) fn is_session_unresponsive_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("session unresponsive")
         || lower.contains("cdp session is unresponsive after attaching")
 }
 
-/// Detect the daemon-unavailable signature chrome-use produces when its background daemon is dead
-/// or wedged: the CLI hangs in its own 5-retry loop and eventually reports "daemon may be busy or
-/// unresponsive". Also covers the 1.5.8x-era texts and — via [`is_session_unresponsive_error`] —
-/// the session-wedge texts.
+/// Detect the daemon-unavailable signature: its daemon is dead or wedged and the CLI eventually
+/// reports "daemon may be busy or unresponsive". Covers the 1.5.8x-era texts and the session-wedge
+/// texts.
 pub(crate) fn is_daemon_unavailable_error(msg: &str) -> bool {
     // The session-wedge texts are also DaemonWedge signals for the watchdog's auto-recovery.
     if is_session_unresponsive_error(msg) {
@@ -490,8 +435,8 @@ pub(crate) fn is_daemon_unavailable_error(msg: &str) -> bool {
         || lower.contains("failed to connect:")
 }
 
-/// Relay-side failure signature — the daemon is alive but cannot drive Chrome through the
-/// extension relay. A wedge clears on restart; a relay drop needs the extension to republish.
+/// Relay-side failure signature: the daemon is alive but cannot drive Chrome through the relay. A
+/// wedge clears on restart; a relay drop needs the extension to republish.
 pub(crate) fn is_relay_unavailable_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("relay isn't connected")
@@ -501,18 +446,14 @@ pub(crate) fn is_relay_unavailable_error(msg: &str) -> bool {
         || lower.contains("could not drive your chrome")
 }
 
-/// Stable error-envelope `code` values that are unambiguously daemon-side. The coarse
-/// `connection_failed` code is shared with page-level navigation failures, so the message-text
-/// matcher stays the source of truth for those.
+/// Stable error-envelope `code` values that are unambiguously daemon-side. `connection_failed` is
+/// shared with page-level failures, so the text matcher stays the source of truth.
 pub(crate) fn is_daemon_unavailable_code(code: Option<&str>) -> bool {
     matches!(code, Some("browser_not_launched"))
 }
 
-/// Structural failures of a call that never left the product for the owner's browser: the relay
-/// signature, the daemon signature (which folds in the session-wedge texts), "browser not
-/// launched", "requires ab-connect" and "only works over the extension relay". Everything the
-/// browser may have run before the failure is NOT here — [`unreached_browser_error`] is that
-/// wider class.
+/// Structural failures of a call that never left the product: the relay and daemon signatures,
+/// "browser not launched", "requires ab-connect" and "only works over the extension relay".
 pub(crate) fn never_dispatched_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     is_relay_unavailable_error(msg)
@@ -533,12 +474,9 @@ pub(crate) fn unreached_browser_error(msg: &str) -> bool {
         || lower.contains("target closed")
 }
 
-/// Error signatures of a leftover tab the daemon can no longer re-drive: its binding went stale
-/// while the extension keeps the attach, and the extension never re-attaches `about:` URLs. Its
-/// session has to move to another name, while the tab itself is the session's and the product
-/// closes it. An orphan the extension fully dropped never produces these. The "relay lost it"
-/// variant is a permanent orphan; "navigated across processes" is a recoverable OAuth/SSO
-/// retarget and must stay OUT.
+/// Error signatures of a leftover tab the daemon can no longer re-drive: its binding went stale and
+/// the extension never re-attaches `about:` URLs. "Navigated across processes" is a recoverable
+/// OAuth/SSO retarget and must stay OUT.
 pub(crate) fn is_unreachable_tab_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("can no longer be resolved")
@@ -550,9 +488,8 @@ pub(crate) fn is_unreachable_tab_error(msg: &str) -> bool {
         || lower.contains("the relay lost it")
 }
 
-/// Actionable error for a real call that hit an orphaned tab: the daemon and relay are up, only
-/// the session's tab is unreachable. Fail fast without marking the daemon unhealthy — recovery
-/// cannot fix a Chrome-side orphan — and without asking anyone to close it.
+/// Actionable error for a call that hit an orphaned tab: daemon and relay are up, only the tab is
+/// unreachable. Fail fast without marking the daemon unhealthy.
 pub(crate) fn unreachable_tab_message(error: &str) -> String {
     format!(
         "{error}. The chrome-use extension lost its debugger attach to this tab and never \
@@ -564,8 +501,7 @@ pub(crate) fn unreachable_tab_message(error: &str) -> String {
 }
 
 /// Which frontend reads a rewritten refusal: the agent tool addresses a `tab`, the command line a
-/// `session`. A profile diagnostic is worded for its reader rather than carrying one frontend's
-/// term into the other.
+/// `session`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reader {
     Tool,
@@ -573,7 +509,6 @@ pub(crate) enum Reader {
 }
 
 impl Reader {
-    /// What this reader calls the thing a profile pin belongs to.
     pub(crate) const fn noun(self) -> &'static str {
         match self {
             Self::Tool => "tab",
@@ -582,12 +517,9 @@ impl Reader {
     }
 }
 
-/// chrome-use's session-binding refusal when it names two DIFFERENT Chrome profiles: the bound
-/// profile and the one the call asked for. The text embeds the bound and the requested relay
-/// endpoints, each followed by the Chrome profile it belongs to (`… (Chrome profile Default); … is
-/// Chrome profile Profile 8. Cannot switch …`), so the two ids decide. The same profile on both
-/// sides is a relay-endpoint rebind — the relay-recovery path's business — and yields `None`. The
-/// bound id is returned (the first the helper names).
+/// chrome-use's session-binding refusal naming two DIFFERENT Chrome profiles: the text embeds both
+/// relay endpoints with their profiles, so the two ids decide. The same profile on both sides is a
+/// relay-endpoint rebind and yields `None`; the bound id is returned (the first the helper names).
 fn profile_switch(msg: &str) -> Option<String> {
     if !msg
         .to_ascii_lowercase()
@@ -600,8 +532,6 @@ fn profile_switch(msg: &str) -> Option<String> {
     ids.iter().any(|id| *id != bound).then(|| bound.to_string())
 }
 
-/// The Chrome profile ids the helper names in a binding refusal, in the order it names them. The
-/// marker is matched case-insensitively, but each id is returned as the helper spelled it.
 fn profile_ids(msg: &str) -> Vec<&str> {
     const MARKER: &str = "chrome profile ";
     let lower = msg.to_ascii_lowercase();
@@ -610,7 +540,6 @@ fn profile_ids(msg: &str) -> Vec<&str> {
     while let Some(found) = lower[at..].find(MARKER) {
         let start = at + found + MARKER.len();
         let after = &msg[start..];
-        // The id ends at the closing bracket, the next clause, or a sentence period.
         let end = after
             .char_indices()
             .find(|(i, c)| match c {
@@ -631,10 +560,9 @@ fn profile_ids(msg: &str) -> Vec<&str> {
     ids
 }
 
-/// The one wording for a profile conflict, for its reader. `subject` names the tab/session when
-/// the caller knows its display name (`None` says "this tab/session"); `actual` and `named` are
-/// profile descriptions (`"Your Chrome" (Profile 8)`), `named` absent when only the helper's id is
-/// known. The helper's own advice ("start a new session with --session …") is never relayed.
+/// The one wording for a profile conflict. `subject` names the tab/session when known; `actual` and
+/// `named` are profile descriptions (`"Your Chrome" (Profile 8)`), `named` absent when only the
+/// helper's id is known. The helper's advice is never relayed.
 pub(crate) fn profile_conflict_message(
     reader: Reader,
     subject: Option<&str>,
@@ -658,14 +586,12 @@ pub(crate) fn profile_conflict_message(
     }
 }
 
-/// chrome-use's advice for a profile that is not connected (it names `chrome-use connect
-/// --browser …`, a verb this product does not have). Rewritten in product terms; the condition is
-/// an environment one (the pinned profile cannot be reached right now).
+/// chrome-use's advice for a profile that is not connected (it names a verb this product lacks),
+/// rewritten in product terms.
 fn is_profile_unavailable_advice(msg: &str) -> bool {
     msg.to_ascii_lowercase().contains("connect --browser")
 }
 
-/// The product-terms rewrite of a helper profile-unavailable advice.
 fn profile_unavailable_message(reader: Reader) -> String {
     format!(
         "the Chrome profile this {} is pinned to is not reachable right now. The product brings a \
@@ -675,11 +601,10 @@ fn profile_unavailable_message(reader: Reader) -> String {
     )
 }
 
-/// Classify a chrome-use step failure and word the message the caller sees — one decision, so a
-/// message can never carry one kind's wording under another kind's name. Environment signatures win
-/// because rc 2 must not be masked by a page-level wrapper text. The profile-specific arms apply
-/// only when a profile is in force (`profile`): a profile-blind call keeps the classification and
-/// the verbatim text it had before profiles existed.
+/// Classify a step failure and word the message the caller sees — one decision, so a message can
+/// never carry one kind's wording under another kind's name. Environment signatures win, as rc 2
+/// must not be masked by page-level text. The profile-specific arms apply only when a profile is in
+/// force (`profile`); a profile-blind call keeps the classification and the verbatim text.
 pub(crate) fn classify_call_failure(
     code: Option<&str>,
     error: &str,
@@ -691,9 +616,6 @@ pub(crate) fn classify_call_failure(
     {
         return (OutKind::Environment, error.to_string());
     }
-    // The profile conditions are recognised HERE, with the text they are shown as: the helper's
-    // advice ("start a new session with --session …", "chrome-use connect --browser …") is never
-    // relayed, and one message can never carry one kind's wording under another kind's name.
     if let Some(reader) = profile {
         if let Some(actual) = profile_switch(error) {
             let text = profile_conflict_message(reader, None, &format!("\"{actual}\""), None);
@@ -707,16 +629,13 @@ pub(crate) fn classify_call_failure(
     (kind, reword(kind, error))
 }
 
-/// The page-level half of the classification: what a failure that is not about the helper's
-/// environment or the profile came to.
 fn classify_page_failure(code: Option<&str>, error: &str) -> OutKind {
     if error.contains("net::ERR_") || code == Some("connection_failed") {
         return OutKind::Network;
     }
-    // chrome-use's internal action timeout. Chrome-side deadlines equal the declared budget and
-    // the mahbot-side kill rides KILL_SLACK above them, so chrome-use's phrased timeout is
-    // normally the one reported. Matched by its specific phrasings rather than a bare "timed out"
-    // substring, so an unrecognized connect-timeout still classifies as Error.
+    // chrome-use's internal action timeout. Chrome-side deadlines equal the declared budget and the
+    // mahbot kill rides KILL_SLACK above them. Matched by its phrasings, so an unrecognized
+    // connect-timeout still classifies as Error.
     let lower = error.to_ascii_lowercase();
     if code == Some("timeout")
         || lower.contains("timed out after")
@@ -730,8 +649,8 @@ fn classify_page_failure(code: Option<&str>, error: &str) -> OutKind {
     OutKind::Error
 }
 
-/// Canonical net error token extracted from chrome-side text: the `net::ERR_*` prefix form on CDP
-/// `errorText` and the bare `ERR_*`/`DNS_*` form Chrome renders both canonicalize to the token.
+/// Canonical net error token: the `net::ERR_*` form on CDP `errorText` and the bare `ERR_*`/`DNS_*`
+/// form both canonicalize to it.
 pub(crate) fn extract_net_error_code(text: &str) -> Option<String> {
     static NET_ERROR_CODE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:net::)?\b(ERR_[A-Z0-9_]+|DNS_[A-Z0-9_]+)").expect("valid net error regex")
@@ -742,9 +661,8 @@ pub(crate) fn extract_net_error_code(text: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
-/// Coarse cause phrase for a net error token: DNS failures, refused connections, everything else
-/// shares one "unreachable or failed" bucket. `ERR_NAME_NOT_RESOLVED` counts as DNS: it is the
-/// code chrome-use surfaces via CDP errorText.
+/// Coarse cause phrase for a net error token: DNS failures, refused connections, everything else in
+/// one bucket. `ERR_NAME_NOT_RESOLVED` counts as DNS.
 pub(crate) fn net_error_phrase(code: &str) -> &'static str {
     if code.starts_with("DNS_") || code == "ERR_NAME_NOT_RESOLVED" {
         "DNS resolution failure"
@@ -756,14 +674,11 @@ pub(crate) fn net_error_phrase(code: &str) -> &'static str {
 }
 
 /// Start of the canned remediation hint chrome-use appends to some timeout failures; everything
-/// from it to the end of the message is stripped by [`classify_call_failure`].
+/// from it on is stripped.
 const STALE_RELAY_HINT_MARKER: &str = "Hint: the session's browser connection is unresponsive";
 
-/// The message side of the classification: a Timeout-classified message loses chrome-use's canned
-/// stale-relay hint ("the session's browser connection is unresponsive … Reconnect with `connect`"),
-/// which is wrong on mahbot's surface — there is no `connect` verb and the connection is usually
-/// healthy. Every other message is left verbatim; the profile rewrites happened where the kind was
-/// decided. The hint wording is chrome-use's: if a release rephrases it the strip degrades to a
+/// The message side: a Timeout-classified message loses chrome-use's canned stale-relay hint, which
+/// is wrong here (there is no `connect` verb). If a release rephrases it the strip degrades to a
 /// no-op.
 fn reword(kind: OutKind, message: &str) -> String {
     if kind != OutKind::Timeout {
@@ -778,18 +693,16 @@ fn reword(kind: OutKind, message: &str) -> String {
     }
 }
 
-/// Remediation appended to `wait` condition timeouts in BOTH frontends, after the honest
-/// chrome-use text — one source so the CLI and the tool never drift.
+/// Remediation appended to `wait` condition timeouts in BOTH frontends, after the honest chrome-use
+/// text, so the CLI and the tool never drift.
 pub(crate) const WAIT_TIMEOUT_NOTE: &str = " — the target never appeared within the deadline; consider verifying the \
      selector/text/URL or allowing more time";
 
-/// Same for `expect` (whose cause text already names the deadline).
 pub(crate) const EXPECT_TIMEOUT_NOTE: &str =
     " — consider verifying the condition or allowing more time";
 
-/// Append the condition-timeout remediation to `message` when `kind` is Timeout and `message` is
-/// chrome-use's own phrased text — an empty message is the mahbot-side deadline kill and carries
-/// its own factual text. No-op for every other action.
+/// Append the condition-timeout remediation when `kind` is Timeout and `message` is chrome-use's
+/// own text; an empty message is the mahbot-side kill.
 pub(crate) fn with_condition_timeout_note(action: &str, kind: OutKind, message: &mut String) {
     let note = match (kind, action) {
         (OutKind::Timeout, "wait") => Some(WAIT_TIMEOUT_NOTE),
@@ -812,7 +725,6 @@ pub(crate) struct OutEnvelope {
 }
 
 impl OutEnvelope {
-    /// Serialize to the single-line stdout envelope JSON.
     #[must_use]
     pub(crate) fn to_json(&self) -> String {
         #[derive(Serialize)]
@@ -834,7 +746,6 @@ impl OutEnvelope {
         serde_json::to_string(&wire).expect("OutEnvelope serialization cannot fail")
     }
 
-    /// Write the envelope to stdout as exactly one line.
     pub(crate) fn emit(&self) {
         println!("{}", self.to_json());
     }
@@ -858,8 +769,6 @@ mod tests {
             serde_json::from_str(r#"{"success":false}"#).expect("tolerant deserialize");
         assert!(!failed.is_success());
 
-        // Failure precedence — an explicit false on either key loses over a contradicting
-        // success key.
         let mixed: ChromeResponse =
             serde_json::from_str(r#"{"success":false,"ok":true}"#).expect("tolerant deserialize");
         assert!(!mixed.is_success());
@@ -869,8 +778,6 @@ mod tests {
     fn self_launched_browser_note_matches_the_replacement_warning_only() {
         let note =
             |v: serde_json::Value| self_launched_browser_note(&ChromeResponse::from_value(&v));
-        // The replacement note itself, top-level and inside data — the drift the
-        // matcher tolerates is its parenthesized reason.
         assert!(
             note(serde_json::json!({
                 "success": true,
@@ -885,9 +792,8 @@ mod tests {
             }))
             .is_some()
         );
-        // The degraded-success warnings keep today's behaviour: a `type`
-        // read-back mismatch and a key-listener note are not browser
-        // replacement, and a clean envelope carries nothing at all.
+        // The degraded-success warnings keep today's behaviour: a `type` read-back mismatch and a
+        // key-listener note are not browser replacement.
         assert!(
             note(serde_json::json!({
                 "success": true,
@@ -911,7 +817,6 @@ mod tests {
         let pinned = |code: Option<&str>, error: &str| {
             classify_call_failure(code, error, Some(Reader::Cli)).0
         };
-        // Environment signatures win (rc 2 must not be masked by page text).
         assert_eq!(
             blind(None, "daemon may be busy or unresponsive"),
             OutKind::Environment
@@ -921,39 +826,29 @@ mod tests {
             OutKind::Environment
         );
         assert_eq!(blind(None, "relay isn't connected"), OutKind::Environment);
-        // Site-level network failures.
         assert_eq!(blind(None, "net::ERR_NAME_NOT_RESOLVED"), OutKind::Network);
         assert_eq!(
             blind(Some("connection_failed"), "connection refused"),
             OutKind::Network
         );
-        // chrome-use's internal action timeout (AGENT_BROWSER_DEFAULT_TIMEOUT)
-        // — kind timeout, rc 1. Chrome-side deadlines equal the declared
-        // budget (the mahbot kill rides KILL_SLACK above), but the
-        // classifier still catches it for every verb.
+        // chrome-use's internal action timeout — kind timeout, rc 1.
         assert_eq!(
             blind(None, "Wait timed out after 15000ms"),
             OutKind::Timeout
         );
         assert_eq!(blind(None, "waitFor timed out: .submit"), OutKind::Timeout);
-        // Not-found selectors.
         assert_eq!(
             blind(Some("element_not_found"), "whatever"),
             OutKind::NotFound
         );
         assert_eq!(blind(None, "Element not found"), OutKind::NotFound);
-        // Everything else is a generic step failure.
         assert_eq!(blind(None, "some random issue"), OutKind::Error);
         assert_eq!(blind(Some("other_code"), "some issue"), OutKind::Error);
-        // The helper's real 1.5.292 profile-switch refusal: both sides name their Chrome profile,
-        // and the ids differ — a conflict, never a generic failure.
         let switch = "Session 'x' is already bound to profile/endpoint ws://127.0.0.1:59962/abc \
                       (Chrome profile Default); ws://127.0.0.1:55745/def is Chrome profile Profile \
                       8. Cannot switch to 'Profile 8' on an existing session. Start a new session \
                       with --session <name>.";
         assert_eq!(pinned(None, switch), OutKind::Conflict);
-        // A relay ENDPOINT rebind names the SAME profile on both sides: the relay-recovery path's
-        // business, not a profile conflict.
         assert_ne!(
             pinned(
                 None,
@@ -963,7 +858,6 @@ mod tests {
             ),
             OutKind::Conflict
         );
-        // A profile that is not reachable is an environment condition when a profile is in force.
         assert_eq!(
             pinned(
                 None,
@@ -971,8 +865,6 @@ mod tests {
             ),
             OutKind::Environment
         );
-        // A profile-blind call keeps the classification it had before profiles existed: the
-        // helper's advice is not reclassified.
         assert_eq!(
             blind(
                 None,
@@ -982,16 +874,12 @@ mod tests {
         );
     }
 
-    /// The classification decides the text too: a timeout message loses the canned stale-relay hint,
-    /// a profile diagnostic becomes the product-terms text, and any other message is left alone.
+    /// The classification decides the text too: a timeout message loses the canned hint, a profile
+    /// diagnostic becomes the product-terms text.
     #[test]
     fn classify_call_failure_rewrites_profiles_and_strips_the_stale_relay_hint() {
         {
             let case = "timeout message strips stale relay hint";
-            // Timeout-classified message with the canned hint → hint stripped
-            // (including the separator period before the hint sentence), honest
-            // prefix ("Wait timed out after 15000ms") kept. A Timeout message
-            // without the marker is unchanged.
             for (input, expected) in [
                 (
                     "Wait timed out after 15000ms. Hint: the session's browser connection \
@@ -1014,9 +902,6 @@ mod tests {
 
         {
             let case = "a message without a timeout phrasing is left alone";
-            // The hint with NO timeout phrasing → not Timeout, so untouched; an
-            // Environment-classified relay message and an Error-classified message
-            // carrying the hint are left verbatim too.
             let hint = "Hint: the session's browser connection is unresponsive (likely a stale \
                         relay/service-worker mid-session). Reconnect with `connect`, or close the session \
                         and reopen it.";
@@ -1039,9 +924,6 @@ mod tests {
         }
 
         {
-            // A helper profile-switch refusal becomes the product-terms conflict naming the
-            // profile the tab is actually in, worded for its reader; a profile-unavailable advice
-            // becomes the environment text. A profile-blind call is left verbatim.
             let switch = "Session 'x' is already bound to profile/endpoint ws://a (Chrome profile \
                           Default); ws://b is Chrome profile Profile 8. Cannot switch.";
             let (kind, conflict) = classify_call_failure(None, switch, Some(Reader::Cli));
@@ -1081,7 +963,6 @@ mod tests {
         ] {
             assert!(is_unreachable_tab_error(msg), "should detect: {msg}");
         }
-        // The recoverable OAuth/SSO retarget is not a tab-attach problem.
         assert!(!is_unreachable_tab_error(
             "the tab this command was driving is gone — it navigated across processes"
         ));
@@ -1116,7 +997,6 @@ mod tests {
         ] {
             assert!(unreached_browser_error(msg), "should detect: {msg}");
         }
-        // The extension's own ownership refusal IS the browser answering, never an unreached class.
         assert!(!unreached_browser_error(
             "call: tabs.remove refused — tab 7 is not owned by this relay \
              (agent-created or adopted tabs only)"

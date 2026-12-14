@@ -1,9 +1,8 @@
 //! Files the desktop chat composer attaches to a message.
 //!
-//! A send stages them the way an inbound channel's media is staged — bytes copied into
-//! one directory under [`crate::staging::root`] — so the message carries the same
-//! `[IMAGE:…]` / `[VIDEO:…]` / `[FILE:…]` markers and `attachment_dirs` entry, and
-//! `channels::enrich_message` hands it to the agent with no channel-side special case.
+//! A send stages them as inbound media is staged — bytes copied into one directory under
+//! [`crate::staging::root`] — so the message carries the same `[IMAGE:…]` / `[VIDEO:…]` /
+//! `[FILE:…]` markers and `attachment_dirs` entry, with no channel-side special case.
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -26,8 +25,7 @@ const PREVIEW_HEIGHT: f32 = 72.0;
 const PREVIEW_MIN_WIDTH: f32 = 48.0;
 const PREVIEW_MAX_WIDTH: f32 = 160.0;
 
-/// Pixels a preview is decoded at per tile pixel: twice the tile keeps it sharp on a HiDPI display
-/// while the retained RGBA stays tiny.
+/// Pixels a preview is decoded at per tile pixel: twice the tile keeps it sharp.
 const PREVIEW_SCALE: f32 = 2.0;
 
 const PREVIEW_RADIUS: f32 = 4.0;
@@ -36,28 +34,22 @@ const MAX_CACHED_PREVIEWS: usize = 64;
 
 #[derive(Debug)]
 pub(crate) enum Refusal {
-    /// Not a file the user offered — a folder (dropping one is out of scope), a device, or a name
-    /// that is not UTF-8. Nothing to report.
+    /// Not a file the user offered — a folder, a device or a non-UTF-8 name.
     Ignored,
     TooLarge(String),
 }
 
-/// One file the composer holds for the next send, before anything is written.
 #[derive(Debug, Clone)]
 pub struct Attachment {
     pub name: String,
-    /// The bytes to deliver, read only when the message is sent.
     pub source: Source,
     pub kind: Kind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// A raster the receive path routes on the `[IMAGE:…]` marker.
     Image,
-    /// A clip whose `[VIDEO:…]` marker makes the enrichment pass read its timeline.
     Video,
-    /// An opaque workspace file, delivered as `[FILE:…]`.
     File,
 }
 
@@ -75,15 +67,13 @@ impl Kind {
 pub enum Source {
     File(PathBuf),
     /// Encoded image bytes with no file behind them — a pasted image, which only the macOS
-    /// pasteboard can hand over. Held as iced's own byte-backed handle, so the paste keeps one
-    /// stable identity for its preview.
+    /// pasteboard can hand over.
     #[cfg(target_os = "macos")]
     Bytes(image::Handle),
 }
 
-/// Turn dropped or copied paths into attachments, naming the ones the size cap turned away so an
-/// intake can tell the user. A folder, a device or a nameless path is skipped silently — there is
-/// nothing the user meant to attach.
+/// Turn dropped or copied paths into attachments, naming the ones the size cap turned away; a
+/// folder, a device or a nameless path is skipped.
 pub(crate) fn intake(paths: impl IntoIterator<Item = PathBuf>) -> (Vec<Attachment>, Vec<String>) {
     let mut attachments = Vec::new();
     let mut refused = Vec::new();
@@ -98,8 +88,8 @@ pub(crate) fn intake(paths: impl IntoIterator<Item = PathBuf>) -> (Vec<Attachmen
 }
 
 impl Attachment {
-    /// An attachment for a regular file. A file can grow between attaching and sending, so
-    /// [`stage`] applies the same cap again.
+    /// An attachment for a regular file; it can grow before the send, so [`stage`] re-applies the
+    /// cap.
     pub(crate) fn from_path(path: &Path) -> Result<Self, Refusal> {
         let (Some(metadata), Some(name)) = (
             path.metadata().ok().filter(std::fs::Metadata::is_file),
@@ -110,8 +100,8 @@ impl Attachment {
         if metadata.len() > crate::util::FILE_MAX_BYTES {
             return Err(Refusal::TooLarge(too_large(name)));
         }
-        // The delivery picture set decides — the same one the receive path routes by: an image here
-        // must be an image there, or delivery refuses it.
+        // The delivery picture set decides, as on the receive path: an image here must be one
+        // there.
         let kind = if crate::util::has_extension(path, crate::util::DELIVERABLE_IMAGE_EXTENSIONS) {
             Kind::Image
         } else if crate::util::is_video_extension(path) {
@@ -150,8 +140,6 @@ pub(crate) async fn stage(attachments: &[Attachment]) -> Result<Staged, String> 
     if let Err(error) = tokio::fs::create_dir_all(&root).await {
         return Err(format!("Could not create the attachment folder: {error}"));
     }
-    // The clock names the directory, and the claim keeps two sends apart if it repeats — it also
-    // gives this send a directory of its own to clean up.
     let base = crate::staging::dir_name(
         "gui",
         i64::try_from(crate::util::unix_millis()).unwrap_or(i64::MAX),
@@ -184,9 +172,8 @@ pub(crate) async fn stage(attachments: &[Attachment]) -> Result<Staged, String> 
     })
 }
 
-/// Remove the staging directories of a send that never reached the pipeline, so a retry does not
-/// leave the first copy behind in the temp root. Asynchronous because a clear can land while a
-/// large staging copy is still running.
+/// Remove the staging directories of a send that never reached the pipeline, so a retry leaves no
+/// copy.
 pub(crate) async fn discard(dirs: &[String]) {
     let root = crate::staging::root();
     for dir in dirs {
@@ -194,8 +181,8 @@ pub(crate) async fn discard(dirs: &[String]) {
     }
 }
 
-/// Copy one attachment into `dir`, refusing anything over the product's file cap. The returned path
-/// is absolute — it is what the marker names.
+/// Copy one attachment into `dir`, refusing anything over the file cap; the path is what the marker
+/// names.
 #[cfg(target_os = "macos")]
 async fn write_attachment(dir: &Path, attachment: &Attachment) -> Result<PathBuf, String> {
     match &attachment.source {
@@ -211,8 +198,6 @@ async fn write_attachment(dir: &Path, attachment: &Attachment) -> Result<PathBuf
     copy_file(dir, attachment, source).await
 }
 
-/// Copy `source` into `dir` under the attachment's own name, refusing anything over the product's
-/// file cap.
 async fn copy_file(dir: &Path, attachment: &Attachment, source: &Path) -> Result<PathBuf, String> {
     let size = tokio::fs::metadata(source)
         .await
@@ -221,7 +206,6 @@ async fn copy_file(dir: &Path, attachment: &Attachment, source: &Path) -> Result
     if size > crate::util::FILE_MAX_BYTES {
         return Err(too_large(&attachment.name));
     }
-    // The claim creates the leaf, so the copy cannot land on another attachment's file.
     let (file, path) = crate::util::create_unique_file(dir, &leaf_name(&attachment.name))
         .await
         .map_err(|error| format!("Could not attach {}: {error}", attachment.name))?;
@@ -232,8 +216,6 @@ async fn copy_file(dir: &Path, attachment: &Attachment, source: &Path) -> Result
         .map_err(|error| format!("Could not attach {}: {error}", attachment.name))
 }
 
-/// Write pasted image `bytes` into `dir` under the attachment's own name, refusing anything over
-/// the product's file cap.
 #[cfg(target_os = "macos")]
 async fn write_bytes(dir: &Path, attachment: &Attachment, bytes: &[u8]) -> Result<PathBuf, String> {
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > crate::util::FILE_MAX_BYTES {
@@ -251,9 +233,7 @@ fn too_large(name: &str) -> String {
     )
 }
 
-/// A single plain path component for `raw`: marker- and path-safe, and never a directory step. Two
-/// attachments of one name stay apart through the claim itself
-/// ([`crate::util::create_unique_file`]'s `_<n>` suffix).
+/// A single plain path component for `raw`: marker- and path-safe, never a directory step.
 fn leaf_name(raw: &str) -> String {
     let sanitized = crate::util::neutralized_name(raw);
     if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
@@ -270,11 +250,9 @@ static FILE_PREVIEWS: LazyLock<Mutex<BoundedLruCache<PathBuf, CachedImage>>> =
 static PASTED_PREVIEWS: LazyLock<Mutex<BoundedLruCache<iced::advanced::image::Id, CachedImage>>> =
     LazyLock::new(|| Mutex::new(BoundedLruCache::with_capacity(MAX_CACHED_PREVIEWS)));
 
-/// The tile-sized preview of a picture attachment, decoded and cached the first time its tile is
-/// drawn: iced's handle, and the width the tile takes at [`PREVIEW_HEIGHT`]. `None` for a document
-/// — and for a picture that is gone or is not a raster this product decodes — which [`chip`] then
-/// draws as a file. Never touches [`Attachment::kind`], so what is sent does not depend on whether
-/// the picture happens to decode.
+/// The tile-sized preview of a picture attachment, decoded and cached on first draw: iced's handle
+/// and the width at [`PREVIEW_HEIGHT`]. `None` for a document or an undecodable picture, which
+/// [`chip`] draws as a file; never touches [`Attachment::kind`].
 #[expect(
     clippy::cast_precision_loss,
     reason = "a tile is a couple of hundred pixels wide"
@@ -285,8 +263,7 @@ fn preview(attachment: &Attachment) -> Option<(image::Handle, f32)> {
     }
     let handle = match &attachment.source {
         Source::File(path) => {
-            // The file can move or grow between attaching and sending, so the cap is read from it
-            // again here.
+            // It can move or grow before the send, so the cap is read again.
             let metadata = std::fs::metadata(path).ok()?;
             if !metadata.is_file() || metadata.len() > crate::util::FILE_MAX_BYTES {
                 return None;
@@ -333,9 +310,8 @@ fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, filled.into_rgba8().into_raw()))
 }
 
-/// The composer chip for one attachment: a picture tile when it can be previewed, and the file chip
-/// (document glyph, shortened name, removal control) for a document or a picture that cannot.
-/// `remove` publishes the removal.
+/// The composer chip for one attachment: a picture tile when it can be previewed, else the file
+/// chip.
 pub(crate) fn chip<'a, M: Clone + 'a>(attachment: &'a Attachment, remove: M) -> Element<'a, M> {
     match preview(attachment) {
         Some((handle, width)) => picture_tile(handle, width, &attachment.name, remove),
@@ -412,8 +388,8 @@ mod tests {
     use super::*;
     use image_crate::ImageEncoder as _;
 
-    /// The composer classifies by the delivery picture set, so an attachment is a picture exactly
-    /// when delivery delivers one. gif, bmp and heic/heif have no local codec, so none is a picture.
+    /// The composer classifies by the delivery picture set: an attachment is a picture exactly when
+    /// delivery delivers one.
     #[test]
     fn an_attachment_is_a_picture_exactly_when_delivery_delivers_one() {
         let dir = tempfile::tempdir().unwrap();

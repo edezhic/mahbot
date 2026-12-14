@@ -1,28 +1,19 @@
 //! OAuth for a remote connection: PKCE over a fixed loopback listener, the server's own discovery
-//! documents, and the registration order the protocol prescribes.
+//! documents, and the protocol's registration order.
 //!
-//! Discovery reads the protected resource's own document — at the well-known location for the
-//! resource's path, then at the origin root — and takes the authorization server and the rights to
-//! ask for from that one document, so the server and the rights never come from different places.
-//! The authorization server's metadata supplies scopes only when that document names none.
+//! The resource document supplies both the authorization server and the rights, so the two never
+//! come from different places; the server's metadata supplies scopes only when it names none.
+//! Deviations are deliberate: a `WWW-Authenticate` address is not followed, since some servers only
+//! yield it by calling a real tool on the owner's data; `resource` is not validated; and the whole
+//! advertised scope set is requested, the consent screen being where the owner narrows it.
 //!
-//! Three deviations from the protocol's guidance are deliberate. The address a refused request
-//! names in `WWW-Authenticate` is not a discovery step: on some servers that header is only
-//! obtainable by calling a real tool, which would mean working on the owner's data to find out how
-//! to sign in. The resource document's `resource` field is not validated, and the whole advertised
-//! scope set is requested rather than a least-privilege subset — the consent screen is where the
-//! owner narrows it, and trimming it here would silently deny the server rights it needs.
+//! Registration order: pre-registered client, client metadata document, dynamic registration.
 //!
-//! The order is: a pre-registered client if one was supplied, then the client metadata document,
-//! then dynamic registration. When none of the three is accepted the command reports what the
-//! server requires and stops — the assistant then creates what it needs or tells the owner what
-//! only he can do.
-//!
-//! The flow lives in the running product, not in the assistant's turn: `login` binds the listener,
-//! starts the flow and returns the address at once, and a later `status` reports it while it runs.
-//! Signing in never damages a connection: no connection state is written and no live connection is
-//! dropped before the flow succeeds, so a server that works without authorization keeps working
-//! through a sign-in and through a flow that cannot start or ends without tokens.
+//! The flow lives in the running product: `login` binds the listener, starts the flow and returns
+//! the address at once, a later `status` reporting it while it runs. Signing in never damages a
+//! connection: nothing is written and no live connection dropped before it succeeds, so a server
+//! that works without authorization keeps working through a sign-in that fails or ends without
+//! tokens.
 
 use std::time::Duration;
 
@@ -34,13 +25,10 @@ use sha2::{Digest as _, Sha256};
 use super::store::{self, ServerKind, ServerRow, ServerState};
 use super::{credentials, transport};
 
-/// How long the listener waits for the browser to come back.
 const FLOW_TIMEOUT: Duration = Duration::from_mins(10);
 
-/// The token request's bound.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A prepared authorization request.
 struct Prepared {
     authorization_endpoint: String,
     token_endpoint: String,
@@ -52,8 +40,6 @@ struct Prepared {
     state: String,
 }
 
-/// The record a credential command — `login`, `logout` — may work on: a remote connection that is
-/// not switched off.
 async fn remote_connection(name: &str) -> Result<ServerRow> {
     let row = store::store().require(name).await?;
     anyhow::ensure!(
@@ -68,26 +54,17 @@ async fn remote_connection(name: &str) -> Result<ServerRow> {
     Ok(row)
 }
 
-/// Start a sign-in. Returns the address to open at once; the flow continues in the running product.
-///
-/// No connection state is written and no live connection is dropped before the flow succeeds: a
-/// connection that works — anonymously, with a static token, or already signed in — keeps working
-/// while the sign-in runs, and a flow that cannot start or ends without tokens leaves it as usable
-/// as it was.
+/// Start a sign-in and return the address at once; the flow runs in the product.
 pub(crate) async fn login(name: &str) -> Result<String> {
     let row = remote_connection(name).await?;
-    // One sign-in at a time. The guard releases the slot on every early return, and once it is
-    // moved into the spawned flow, when the flow ends.
+    // One sign-in at a time; the guard frees the slot on return and when the flow ends.
     let Some((id, cancel)) = super::begin_sign_in(name) else {
         anyhow::bail!("a sign-in is already in progress — finish it or wait for it to expire");
     };
     let slot = SignInSlot(name.to_string(), id);
-    // The record and the credential this sign-in belongs to: an owner action that changes either
-    // while the flow runs — a sign-out, a disable, a removal, a reconfiguration, a replacement
-    // token — owns the state, and the write below carries this claim.
+    // An owner action during the flow owns the state; the write below carries this claim.
     let owner = store::WriteClaim::background(&row);
-    // Bind the fixed port BEFORE returning, so a taken port is reported to the caller rather than
-    // discovered by a background flow.
+    // Bind the fixed port first, so a taken port reaches the caller.
     let listener = tokio::net::TcpListener::bind((super::CALLBACK_HOST, super::CALLBACK_PORT))
         .await
         .with_context(|| {
@@ -98,12 +75,10 @@ pub(crate) async fn login(name: &str) -> Result<String> {
                 super::CALLBACK_PORT
             )
         })?;
-    // A server that publishes no authorization metadata cannot be signed in to at all: the command
-    // says so and the connection is untouched, still usable if it was.
+    // No authorization metadata means no sign-in: the connection stays untouched.
     let prepared = prepare(name, &row, &owner).await?;
     let url = authorization_url(&row.target, &prepared)?;
-    // An owner action that landed while the request was being prepared owns the connection: this
-    // flow could only fail at its token write, so it is not started at all.
+    // An owner action during preparation owns the connection.
     anyhow::ensure!(
         store::claim_holds(&owner).await,
         "'{name}' changed while the sign-in was starting — try again"
@@ -121,27 +96,23 @@ pub(crate) async fn login(name: &str) -> Result<String> {
             )),
         };
         match outcome {
-            // A flow the owner cancelled is not this task's to report: the canceller (`logout`,
-            // `remove`, `disable`) has already left the record as it wants it.
+            // A cancelled flow is not this task's to report: the canceller (`logout`, `remove`,
+            // `disable`) has already left the record as it wants it.
             Ok(()) if !cancel.is_cancelled() => {
-                // The tokens are written, and the live connection still carries the credential they
-                // replace: the next call starts the server again with the new one. A connection the
-                // owner changed while the flow ran is left alone — the write carries the claim.
+                // The live connection carries the replaced credential: dropping it makes the next
+                // call restart the server.
                 if !store::claim_holds(&owner).await {
                     return;
                 }
-                // The whole cached connection goes, pacing included: what it carried and what its
-                // failures paced belong to the credential this sign-in replaced.
+                // Pacing goes too: it belongs to the replaced credential.
                 super::client::forget_all(&server).await;
                 let _ = store::store()
                     .set_state(&owner, ServerState::NotStarted, None)
                     .await;
-                // The credential this connection now holds is a new one: a start that began with
-                // the old one — and has not answered yet — must not write its verdict afterwards.
+                // A start with the old credential must not write its verdict.
                 credentials::bump_epoch(&server);
             }
-            // Nothing was written, so the record, the credentials and the live connection are the
-            // ones the flow found: a server that works without authorization keeps working.
+            // Nothing was written: the connection is as the flow found it.
             Err(error) if !cancel.is_cancelled() => {
                 tracing::warn!(server = %server, error = %error, "the MCP sign-in did not complete");
             }
@@ -151,7 +122,6 @@ pub(crate) async fn login(name: &str) -> Result<String> {
     Ok(url)
 }
 
-/// Holds the single sign-in slot until the flow it was created for ends.
 struct SignInSlot(String, u64);
 
 impl Drop for SignInSlot {
@@ -160,29 +130,22 @@ impl Drop for SignInSlot {
     }
 }
 
-/// What a sign-out did, for the answer the command prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SignedOut {
-    /// The connection held credentials and they are dropped: it is not started, so the next call
-    /// reconnects.
+    /// Credentials dropped: the next call reconnects.
     Credentials,
-    /// The connection held nothing, so nothing about it changed.
     Nothing,
-    /// The connection held nothing; the sign-in that was running was stopped.
     SignInStopped,
 }
 
-/// Drop every credential a remote connection holds — its OAuth tokens and any static token — and
-/// stop a sign-in still running for it.
-///
-/// A connection holding nothing is left exactly as it is: a server that needs no sign-in keeps
-/// working, and the answer says there was nothing to drop. After a real sign-out the connection is
-/// `not started`, so the next call reconnects with what is left: whether the server then demands
-/// authorization is that call's discovery, never this command's assertion.
+/// Drop every credential the connection holds — OAuth tokens and any static token — and stop a
+/// running sign-in. A connection holding nothing is left as it is; after a real sign-out it is
+/// `not started`, so the next call reconnects and discovers for itself whether authorization is
+/// demanded.
 pub(crate) async fn logout(name: &str) -> Result<SignedOut> {
     remote_connection(name).await?;
-    // A flow still running must not complete a sign-in the owner just signed out of, and a start
-    // or refresh already in flight must not write the credential this sign-out drops back.
+    // A running flow must not complete the sign-in, nor an in-flight refresh write the dropped
+    // credential back.
     let signing_in = super::cancel_sign_in(name);
     if !credentials::load(name).await?.holds_a_credential() {
         return Ok(if signing_in {
@@ -195,8 +158,7 @@ pub(crate) async fn logout(name: &str) -> Result<SignedOut> {
     let owner = store::WriteClaim::action(name);
     credentials::clear_tokens(&owner).await?;
     credentials::clear_field(&owner, "token").await?;
-    // A live connection carries the credential this sign-out drops: it must not keep serving calls
-    // behind a record that says the connection holds nothing.
+    // The live connection still carries the dropped credential.
     super::client::forget_all(name).await;
     store::store()
         .set_state(&owner, ServerState::NotStarted, None)
@@ -204,13 +166,9 @@ pub(crate) async fn logout(name: &str) -> Result<SignedOut> {
     Ok(SignedOut::Credentials)
 }
 
-/// The access token a request carries, refreshing an expired one and writing the fresh one back.
-/// `None` means the connection needs no credential. The token alone: the transport adds the
-/// `Bearer` scheme itself, so a prefixed value would reach the server as `Bearer Bearer …`.
-///
-/// A static token and an OAuth token are alternatives, never a pair: writing one clears the other
-/// (`update --token` drops the OAuth tokens, a completed sign-in drops the static one), so the
-/// precedence below never decides between two live credentials.
+/// The access token a request carries, refreshing an expired one and writing it back; `None` when
+/// the connection needs no credential. The bare token — the transport adds `Bearer`. A static token
+/// and an OAuth token are alternatives, never a pair.
 pub(crate) async fn access_token(
     owner: &store::WriteClaim,
     credentials: &credentials::Credentials,
@@ -231,22 +189,18 @@ pub(crate) async fn access_token(
     anyhow::bail!("{}", super::sign_in_required(owner.name()))
 }
 
-/// Whether the access token this connection stores has run out — or is close enough that a request
-/// would reach the server after it has. The one rule both the start that refreshes and the live
-/// connection that must be reopened read.
+/// Whether the stored access token has run out, or is close enough that a request would reach the
+/// server after it has.
 pub(crate) fn expired(credentials: &credentials::Credentials) -> bool {
     expired_at(credentials.access_token.as_deref(), credentials.expires_at)
 }
 
-/// [`expired`] for a credential held in memory, as a live connection holds the one it carries.
 pub(crate) fn expired_at(access_token: Option<&str>, expires_at: Option<i64>) -> bool {
     access_token.is_some() && expires_at.is_some_and(|expires_at| unix_now() + 60 >= expires_at)
 }
 
-/// Renew the access token the connection holds, whatever the record's expiry says: a server that
-/// refuses a token before it is due has revoked it. `false` when there is nothing to renew with —
-/// the caller then reports the refusal as the sign-in it is. The credential set is the caller's,
-/// already read for its own decision.
+/// Renew the access token whatever the record's expiry says: a server that refuses a token before
+/// it is due has revoked it. `false` when there is nothing to renew with.
 pub(crate) async fn renew(
     owner: &store::WriteClaim,
     credentials: &credentials::Credentials,
@@ -258,9 +212,8 @@ pub(crate) async fn renew(
     Ok(true)
 }
 
-/// Exchange a refresh token for a new access token, writing both back — if the connection is still
-/// the one this refresh began with. A sign-out, a replacement token, a removal or a target change
-/// that landed while the request was in flight owns the credentials.
+/// Exchange a refresh token for a new access token, writing both back only for the connection this
+/// refresh began with.
 async fn refresh(owner: &store::WriteClaim, credentials: &credentials::Credentials) -> Result<()> {
     let name = owner.name();
     let (Some(refresh_token), Some(token_endpoint)) =
@@ -289,20 +242,18 @@ async fn refresh(owner: &store::WriteClaim, credentials: &credentials::Credentia
         .context("the token refresh could not be sent")?;
     if !response.status().is_success() {
         let status = response.status();
-        // Only a refused grant means the sign-in is over. A transient server error or a rate limit
-        // leaves the credential in place: dropping it would force a full sign-in for a hiccup.
+        // Only a refused grant ends the sign-in; a transient error or rate limit leaves the
+        // credential.
         if !refusal_ends_the_sign_in(status.as_u16()) {
             anyhow::bail!("the token refresh was refused by the server ({status}) — try again");
         }
-        // A sign-out, a replacement token or a target change that landed while the request was in
-        // flight owns the state; this failure must not replace it with an expiry of its own.
+        // An owner action during the request owns the state; this failure must not write an expiry
+        // of its own.
         if !store::claim_holds(owner).await {
             anyhow::bail!("the connection's credentials changed before the refresh finished");
         }
         credentials::clear_tokens(owner).await?;
-        // The tokens are gone, so only a login fixes this connection: the awaiting-sign-in state a
-        // call cannot change, with the reason opening on the sentence every surface gives a script
-        // to match on.
+        // Only a login fixes this now; the reason opens on the sentence scripts match.
         let reason = format!("{} again", super::sign_in_required(name));
         store::store()
             .set_state(owner, ServerState::AwaitingSignIn, Some(&reason))
@@ -313,18 +264,16 @@ async fn refresh(owner: &store::WriteClaim, credentials: &credentials::Credentia
         .json()
         .await
         .context("the token refresh answered no JSON")?;
-    // A connection signed out, disabled, reconfigured or removed while the refresh was in flight
-    // must not write its tokens back: they would recreate the credential the owner just dropped,
-    // or carry the old host's token to a new target. The write itself carries the same claim, so a
-    // check that misses this one cannot let the tokens through either.
+    // A connection signed out, disabled, reconfigured or removed during the refresh must not write
+    // its tokens back: they would recreate the dropped credential or reach a new target.
     if !store::claim_holds(owner).await {
         anyhow::bail!("the connection's credentials changed before the tokens were written");
     }
     write_token_response(owner, &body, token_endpoint).await
 }
 
-/// Whether a token endpoint's answer ends the sign-in. A refused grant does; a transient server
-/// error or a rate limit does not — the credential stays and the next call tries again.
+/// Whether a token endpoint's answer ends the sign-in: a refused grant does, a transient error or a
+/// rate limit does not.
 fn refusal_ends_the_sign_in(status: u16) -> bool {
     matches!(status, 400 | 401 | 403)
 }
@@ -356,7 +305,6 @@ async fn write_token_response(
     Ok(())
 }
 
-/// Discover the server's metadata, choose a client, and build the PKCE request.
 async fn prepare(name: &str, row: &ServerRow, owner: &store::WriteClaim) -> Result<Prepared> {
     let existing = credentials::load(name).await?;
     let client = crate::util::http::build_no_redirect_http_client(HTTP_TIMEOUT);
@@ -385,8 +333,6 @@ async fn prepare(name: &str, row: &ServerRow, owner: &store::WriteClaim) -> Resu
     })
 }
 
-/// What a sign-in's discovery found: the authorization server's endpoints, the metadata a client
-/// choice reads, and the rights to ask for.
 struct Discovered {
     metadata: Value,
     authorization_endpoint: String,
@@ -394,13 +340,13 @@ struct Discovered {
     scopes: Option<String>,
 }
 
-/// Find the authorization server and the rights to ask for: the resource's own document first, its
-/// named authorization server's metadata second.
+/// Find the authorization server and the rights: the resource document first, the named server's
+/// metadata second.
 async fn discover(client: &reqwest::Client, server_url: &str) -> Result<Discovered> {
     let resource_urls = resource_document_urls(server_url);
     let found = resource_document(client, &resource_urls).await;
-    // A document that names no authorization server is not one, so a server that publishes nothing
-    // usable keeps the origin — its own host — as the authorization server, as it always had.
+    // A document naming no authorization server is not one: a server publishing nothing usable
+    // keeps its origin.
     let issuer = found
         .as_ref()
         .and_then(|(_, document)| issuer_of(document))
@@ -426,9 +372,8 @@ async fn discover(client: &reqwest::Client, server_url: &str) -> Result<Discover
     })
 }
 
-/// Where a resource's own document may be: the well-known location for its path — RFC 9728 §3.1
-/// inserts it before the path — then the origin root, which is all a server mounted at the root
-/// publishes. A trailing slash is dropped from the path, which is the form servers publish it in.
+/// Where a resource's document may be: the well-known location for its path (RFC 9728 §3.1), then
+/// the origin root, which is all a root-mounted server publishes.
 fn resource_document_urls(server_url: &str) -> Vec<String> {
     let root = format!(
         "{}/.well-known/oauth-protected-resource",
@@ -445,9 +390,8 @@ fn resource_document_urls(server_url: &str) -> Vec<String> {
     }
 }
 
-/// The protected resource's document, at the first location that answers with one naming an
-/// authorization server. A document that answers without one is not this server's document, and its
-/// scopes are not read either: the server and the rights come from one place.
+/// The resource's document, at the first location answering with one naming an authorization
+/// server; one that answers without is not this server's and its scopes are not read.
 async fn resource_document(client: &reqwest::Client, urls: &[String]) -> Option<(String, Value)> {
     for url in urls {
         if let Some(document) = get_json(client, url).await
@@ -466,7 +410,6 @@ fn issuer_of(document: &Value) -> Option<&str> {
         .as_str()
 }
 
-/// The authorization server's metadata locations, in the order they are tried.
 fn authorization_metadata_urls(issuer: &str) -> Vec<String> {
     let issuer = issuer.trim_end_matches('/');
     [
@@ -477,8 +420,8 @@ fn authorization_metadata_urls(issuer: &str) -> Vec<String> {
     .to_vec()
 }
 
-/// The authorization server's metadata: the first location that answers with the two endpoints a
-/// sign-in needs, which are the fields it must carry.
+/// The authorization server's metadata: the first location answering with the two endpoints a
+/// sign-in needs.
 async fn authorization_metadata(
     client: &reqwest::Client,
     urls: &[String],
@@ -501,10 +444,8 @@ fn endpoints_of(metadata: &Value) -> Option<(String, String)> {
     ))
 }
 
-/// The refusal for a discovery that found nothing. It names every address that was tried — the
-/// resource document's and the authorization server's — so a server whose own document is fine but
-/// whose named authorization server publishes nothing is not reported as if the server were at
-/// fault.
+/// The refusal for a discovery that found nothing, naming every address tried — the resource's and
+/// the server's — so a silent authorization server is not reported as the server's fault.
 fn discovery_refusal(
     server_url: &str,
     resource_document: Option<&str>,
@@ -529,8 +470,8 @@ fn discovery_refusal(
     }
 }
 
-/// The registration order: a pre-registered client, then the client metadata document, then
-/// dynamic registration, then asking.
+/// The registration order: a pre-registered client, then the client metadata document, then dynamic
+/// registration, then asking.
 async fn choose_client(
     client: &reqwest::Client,
     metadata: &Value,
@@ -559,9 +500,8 @@ async fn choose_client(
                 .context("dynamic client registration answered no JSON")?;
             if let Some(client_id) = answer["client_id"].as_str() {
                 let secret = answer["client_secret"].as_str().map(str::to_string);
-                // Store the registration so a later login reuses it. A registration the owner
-                // removed or reconfigured the connection out from under meanwhile is not written:
-                // the write carries this sign-in's claim.
+                // Store the registration so a later login reuses it; the write carries this
+                // sign-in's claim.
                 credentials::save_static(owner, None, Some(client_id), secret.as_deref()).await?;
                 return Ok((client_id.to_string(), secret));
             }
@@ -574,8 +514,6 @@ async fn choose_client(
     )
 }
 
-/// The rights to ask for: the resource document's, or the authorization server's when it names
-/// none.
 fn scopes_of_documents(resource: Option<&Value>, server: &Value) -> Option<String> {
     resource.and_then(scopes_of).or_else(|| scopes_of(server))
 }
@@ -601,10 +539,8 @@ fn authorization_url(server_url: &str, prepared: &Prepared) -> Result<String> {
         query.append_pair("code_challenge", &prepared.challenge);
         query.append_pair("code_challenge_method", "S256");
         query.append_pair("state", &prepared.state);
-        // Long-lived access, so the connection outlives the first hour: `access_type=offline` is how
-        // Google issues a refresh token at all, and `prompt=consent` asks again on every sign-in so
-        // a returning connection receives one too. An authorization server ignores a parameter it
-        // does not know (RFC 6749 §3.1), so neither is gated on the provider.
+        // `access_type=offline` is how Google issues a refresh token at all; unknown parameters are
+        // ignored (RFC 6749 §3.1), so neither is gated on the provider.
         query.append_pair("access_type", "offline");
         query.append_pair("prompt", "consent");
         query.append_pair("resource", server_url);
@@ -615,9 +551,9 @@ fn authorization_url(server_url: &str, prepared: &Prepared) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// Wait for the browser's callback, verify the state, exchange the code and write the tokens. A
-/// request that is not the callback — a preconnect, a reload, a favicon — is answered and the flow
-/// keeps waiting, within the same window.
+/// Wait for the callback, verify the state, exchange the code and write the tokens. A request that
+/// is not the callback — a preconnect, a reload, a favicon — is answered and the flow keeps
+/// waiting.
 async fn flow(
     owner: &store::WriteClaim,
     listener: tokio::net::TcpListener,
@@ -663,8 +599,8 @@ async fn flow(
             let _ = respond(&mut stream, "404 Not Found", "Not the sign-in callback.").await;
             continue;
         }
-        // The page tells the browser the truth: the sign-in counts only once its state is the one
-        // this flow issued and the flow was not cancelled while the browser was away.
+        // The page tells the browser the truth: the sign-in counts only if the state is the one
+        // this flow issued and the flow was not cancelled.
         let ours = state.as_deref() == Some(prepared.state.as_str()) && !cancel.is_cancelled();
         let body = if ours && error.is_none() {
             "MahBot is signed in. You can close this window."
@@ -674,9 +610,7 @@ async fn flow(
         let _ = respond(&mut stream, "200 OK", body).await;
 
         if !ours {
-            // A stray request — a stale tab, a reload of an older flow's address, anything else on
-            // the loopback port — is not this flow's answer: the page above already told the
-            // browser the sign-in was not completed, and this flow keeps waiting for its own.
+            // A stray request on the loopback port is not this flow's answer; the page said so.
             continue;
         }
         if let Some(error) = error {
@@ -687,7 +621,6 @@ async fn flow(
     }
 }
 
-/// Answer one callback request and close it.
 async fn respond(
     stream: &mut tokio::net::TcpStream,
     status: &str,
@@ -737,15 +670,13 @@ async fn exchange(
         .json()
         .await
         .context("the token answer was no JSON")?;
-    // A sign-in signed out, disabled, removed or reconfigured while the token request was in
-    // flight must not write its tokens back: they would belong to a connection that no longer
-    // wants them. The token write carries the same claim, so this check is the reason the caller
-    // gets, not the only thing standing between the answer and the record.
+    // A sign-in signed out, disabled, removed or reconfigured during the token request must not
+    // write its tokens back; the token write carries the same claim, so this check is the reason
+    // the caller gets.
     if cancel.is_cancelled() || !store::claim_holds(owner).await {
         anyhow::bail!("the sign-in was cancelled before its tokens were written");
     }
-    // A static token and an OAuth token are alternatives: the sign-in replaces the static
-    // credential the connection was using.
+    // A static token and an OAuth token are alternatives: the sign-in replaces the static one.
     write_token_response(owner, &body, &prepared.token_endpoint).await?;
     credentials::clear_field(owner, "token").await.map(|_| ())
 }
@@ -799,8 +730,7 @@ fn unix_now() -> i64 {
 mod tests {
     use super::*;
 
-    /// A refused grant ends the sign-in; a transient server error or a rate limit leaves the
-    /// credential in place, so a hiccup does not cost the owner a full sign-in.
+    /// A refused grant ends the sign-in; a transient error or rate limit leaves the credential.
     #[test]
     fn only_a_refused_grant_ends_the_sign_in() {
         for status in [400, 401, 403] {
@@ -814,9 +744,8 @@ mod tests {
         }
     }
 
-    /// A token is renewed a minute before it runs out — a request made after the expiry would be
-    /// refused — and a sign-in can be renewed only while the store holds a refresh token, the
-    /// endpoint that issued it and the client it was issued to.
+    /// A token is renewed a minute before it runs out; a sign-in only while the store holds a
+    /// refresh token, its endpoint and its client.
     #[test]
     fn only_a_token_about_to_run_out_is_renewed() {
         let mut credentials = credentials::Credentials {
@@ -831,21 +760,15 @@ mod tests {
         assert!(!expired(&credentials));
         credentials.expires_at = Some(unix_now() + 30);
         assert!(expired(&credentials), "a minute of margin");
-        // A server that declares no expiry cannot be second-guessed.
         credentials.expires_at = None;
         assert!(!expired(&credentials));
-        // A static token is replaced by its owner, never renewed by the product.
         credentials.token = Some("static".to_string());
         assert!(!credentials.renewable());
-        // A connection carrying no token — a local server — is never due for renewal, however its
-        // expiry reads.
         assert!(!expired_at(None, Some(0)));
     }
 
-    /// A sign-out drops every credential and moves the connection's credential generation, so a
-    /// start or a token refresh already in flight cannot write the credential it began with back —
-    /// and a flow still running for the connection is cancelled. The state is one the next call
-    /// reconnects from: never `awaiting sign-in` with an instruction the server may not need.
+    /// A sign-out drops every credential and bumps the generation, so an in-flight write cannot
+    /// restore it, and a running flow is cancelled.
     #[tokio::test]
     async fn a_sign_out_drops_the_credentials_and_invalidates_what_was_in_flight() {
         crate::util::test::init_test_stores().await;
@@ -908,8 +831,7 @@ mod tests {
         let _ = store.remove(name).await;
     }
 
-    /// The refusals both credential commands keep: a local server has no sign-in, and a disabled
-    /// connection is not reachable at all.
+    /// Both refusals: a local server has no sign-in, and a disabled connection is unreachable.
     #[tokio::test]
     async fn a_credential_command_refuses_a_local_or_disabled_connection() {
         crate::util::test::init_test_stores().await;
@@ -948,7 +870,6 @@ mod tests {
             .await
             .expect_err("a disabled server");
         assert!(error.to_string().contains("is disabled"), "{error}");
-        // A sign-in is refused by the same two rules, before it binds a port or writes anything.
         let error = super::login(local).await.expect_err("a local server");
         assert!(error.to_string().contains("needs no sign-in"), "{error}");
         let error = super::login(disabled).await.expect_err("a disabled server");
@@ -958,8 +879,8 @@ mod tests {
         }
     }
 
-    /// The authorization request asks for long-lived access and for consent on every sign-in, so a
-    /// returning connection receives a refresh token too.
+    /// Long-lived access and consent on every sign-in, so a returning connection gets a refresh
+    /// token too.
     #[test]
     fn the_authorization_request_asks_for_a_refresh_token_and_consent() {
         let prepared = Prepared {

@@ -1,12 +1,9 @@
-//! Generic single-flight, endpoint-keyed, TTL-cached fetch for the OpenRouter model catalogs,
-//! shared by the image and video catalog clients so their cache/backoff behavior cannot drift.
-//! Also hosts the shared envelope parser ([`parse_envelope`]).
+//! Single-flight, endpoint-keyed, TTL-cached fetch for the OpenRouter model catalogs, shared by the
+//! image and video clients so their cache/backoff behavior cannot drift.
 //!
-//! Fetched once per endpoint and reused for [`CATALOG_TTL`]. A failed fetch — including a
-//! timeout — is stored as a negative cache for [`CATALOG_RETRY_BACKOFF`] and degrades to
-//! fail-open: [`Catalog::get`] returns `None` and callers proceed without capability data. A
-//! capability check may force a refresh on a membership miss ([`Catalog::refresh_for_miss`],
-//! cooldown-bounded); a plain [`Catalog::get`] never refreshes.
+//! A failed fetch — timeout included — is a negative cache for [`CATALOG_RETRY_BACKOFF`] and
+//! degrades to fail-open: [`Catalog::get`] returns `None`. Only a membership miss forces a refresh
+//! ([`Catalog::refresh_for_miss`], cooldown-bounded).
 
 use crate::util::UnwrapPoison;
 use serde_json::Value;
@@ -18,19 +15,14 @@ use std::time::{Duration, Instant};
 /// How long a fetched catalog is considered fresh.
 const CATALOG_TTL: Duration = Duration::from_hours(24);
 
-/// Backoff before retrying a failed catalog fetch (negative cache).
+/// Backoff before retrying a failed fetch (negative cache).
 const CATALOG_RETRY_BACKOFF: Duration = Duration::from_mins(1);
 
-/// Bounds a single catalog fetch so a hung provider never stalls a caller beyond this window. A
-/// timeout is recorded as a failure, so the negative-cache backoff applies.
-///
-/// This is also a fail-open cutoff for slow-but-working providers. Accepted: a bounded
-/// first-message latency is worth more than a slow catalog.
+/// Bounds a single fetch so a hung provider never stalls a caller; a timeout counts as a failure,
+/// so the backoff applies. It is also a fail-open cutoff for slow-but-working providers.
 const CATALOG_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A single catalog fetch: URL → response body. Production resolves to
-/// [`crate::util::http::get_json_from_provider`]; tests install a scripted fetch. A fn pointer
-/// keeps `Catalog` const-constructible.
+/// A single fetch: URL → response body; a fn pointer keeps `Catalog` const-constructible.
 pub(crate) type FetchFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>;
 pub(crate) type FetchFn = fn(url: &str, label: &str) -> FetchFuture;
 
@@ -40,13 +32,12 @@ fn fetch_from_provider(url: &str, label: &str) -> FetchFuture {
     Box::pin(async move { crate::util::http::get_json_from_provider(&url, &label).await })
 }
 
-/// Parse a `{ "data": [...] }` catalog envelope into a model map; the per-entry parser is
-/// supplied by each client (field shapes differ). `label` feeds the error strings and must match
-/// the client's [`Catalog::new`] label.
+/// Parse a `{ "data": [...] }` envelope into a model map; `label` must match the client's
+/// [`Catalog::new`] label.
 ///
 /// # Errors
 ///
-/// - Missing/invalid `data` array or an empty model set.
+/// Missing/invalid `data` or an empty model set.
 pub(crate) fn parse_envelope<T>(
     body: &Value,
     label: &str,
@@ -71,7 +62,6 @@ pub(crate) fn parse_envelope<T>(
 struct CacheEntry<T> {
     endpoint: String,
     fetched_at: Instant,
-    /// `None` = a failed fetch (negative cache for the backoff window).
     catalog: Option<Arc<T>>,
 }
 
@@ -83,18 +73,13 @@ enum Lookup<T> {
 
 /// An endpoint-keyed catalog with a single-flight fetch and negative backoff.
 pub(crate) struct Catalog<T> {
-    /// URL path suffix appended to the provider base URL, e.g. `/images/models`.
     path: &'static str,
-    /// Human-readable label used in fetch error logs.
     label: &'static str,
     parse: fn(&Value) -> anyhow::Result<T>,
-    /// Injected fetch transport — [`fetch_from_provider`] in production, a scripted one in tests.
     fetch: FetchFn,
     cache: OnceLock<RwLock<Option<CacheEntry<T>>>>,
-    /// Serializes concurrent fetches — one network call however many callers arrive at once.
+    /// Serializes fetches — one network call however many callers arrive at once.
     fetch_lock: OnceLock<tokio::sync::Mutex<()>>,
-    /// Per-endpoint timestamp of the last miss-triggered refresh attempt, for
-    /// the cooldown.
     last_miss_refresh: OnceLock<RwLock<Option<(String, Instant)>>>,
 }
 
@@ -115,15 +100,15 @@ impl<T> Catalog<T> {
         }
     }
 
-    /// Test-only: replace the fetch transport with a scripted one.
+    /// Test-only: a scripted fetch transport.
     #[cfg(test)]
     pub(crate) const fn with_fetch(mut self, fetch: FetchFn) -> Self {
         self.fetch = fetch;
         self
     }
 
-    /// The cached catalog for `endpoint` if fresh, otherwise fetch it (single-flight). `None`
-    /// (fail-open) when unavailable — retried after the negative-cache backoff.
+    /// The cached catalog if fresh, else fetch it (single-flight); `None` (fail-open) when
+    /// unavailable.
     pub(crate) async fn get(&self, endpoint: &str) -> Option<Arc<T>> {
         let base = crate::providers::ensure_base_url(endpoint);
         match self.lookup(&base) {
@@ -140,8 +125,7 @@ impl<T> Catalog<T> {
         self.fetch_and_store(base).await
     }
 
-    /// Fetch the catalog for the already-normalized `base` (bypassing the cache check) and store
-    /// the outcome: fresh catalog on success, negative cache on failure.
+    /// Fetch `base` (bypassing the cache check) and store the outcome: catalog or negative cache.
     async fn fetch_and_store(&self, base: String) -> Option<Arc<T>> {
         let url = format!("{base}{}", self.path);
         let fetched =
@@ -179,17 +163,14 @@ impl<T> Catalog<T> {
         }
     }
 
-    /// Forced refresh for a capability-check membership miss: the model id is absent from the
-    /// cached snapshot, so the snapshot may predate the model's listing. Atomic (acquires the
-    /// fetch lock), bypasses the TTL check, and is bounded by a per-endpoint cooldown
-    /// ([`CATALOG_RETRY_BACKOFF`]): inside the window no refetch happens and the last snapshot is
-    /// returned as-is, so an absence confirmed by a fresh fetch stands. `None` when the fetch
-    /// failed (fail-open — the caller must not reject on a stale catalog).
+    /// Forced refresh for a membership miss: the snapshot may predate the model's listing. Bypasses
+    /// the TTL, bounded by a per-endpoint cooldown ([`CATALOG_RETRY_BACKOFF`]): inside the window
+    /// the last snapshot stands. `None` when the fetch failed — never reject on stale.
     pub(crate) async fn refresh_for_miss(&self, endpoint: &str) -> Option<Arc<T>> {
         let base = crate::providers::ensure_base_url(endpoint);
         let _guard = self.fetch_lock().await;
         if self.miss_refresh_in_cooldown(&base) {
-            // Cooldown window: re-check against the last fetched snapshot.
+            // Cooldown: re-check against the last snapshot.
             return match self.lookup(&base) {
                 Lookup::Fresh(catalog) => Some(catalog),
                 _ => None,
@@ -252,13 +233,11 @@ impl<T> Catalog<T> {
             .await
     }
 
-    /// Test-only: seed the cache directly (no network).
     #[cfg(test)]
     pub(crate) fn seed(&self, endpoint: &str, catalog: Option<Arc<T>>) {
         self.seed_at(endpoint, catalog, Instant::now());
     }
 
-    /// Test-only: seed the cache with an explicit fetch time (e.g. an expired backoff window).
     #[cfg(test)]
     pub(crate) fn seed_at(&self, endpoint: &str, catalog: Option<Arc<T>>, fetched_at: Instant) {
         *self.cache_lock().write().unwrap_poison() = Some(CacheEntry {
@@ -268,7 +247,6 @@ impl<T> Catalog<T> {
         });
     }
 
-    /// Test-only: classify the current lookup state for `endpoint`.
     #[cfg(test)]
     pub(crate) fn lookup_state(&self, endpoint: &str) -> LookupState {
         match self.lookup(endpoint) {
@@ -279,7 +257,6 @@ impl<T> Catalog<T> {
     }
 }
 
-/// Test-only: [`Lookup`] stripped of the payload.
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LookupState {
@@ -309,12 +286,10 @@ mod tests {
         let endpoint = "https://openrouter.ai/api/v1";
         let other = "https://other.example/api/v1";
 
-        // Fresh catalog → Fresh; a different provider endpoint → Miss.
         catalog.seed(endpoint, Some(Arc::new(FakeCatalog)));
         assert_eq!(catalog.lookup_state(endpoint), LookupState::Fresh);
         assert_eq!(catalog.lookup_state(other), LookupState::Miss);
 
-        // Failed fetch → Backoff inside the window, Miss once it expires.
         catalog.seed(endpoint, None);
         assert_eq!(catalog.lookup_state(endpoint), LookupState::Backoff);
         catalog.seed_at(
@@ -336,20 +311,16 @@ mod tests {
                 .map(|id| (id.to_string(), ()))
         }
 
-        // Missing `data` → exact error string (label literal verbatim).
         let err = parse_envelope(&json!({}), "Image models catalog", parse_id).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Image models catalog response missing `data` array"
         );
-        // Non-array `data` → same error.
         assert!(parse_envelope(&json!({"data": {}}), "Image models catalog", parse_id).is_err());
 
-        // Empty model set → exact error string.
         let err =
             parse_envelope(&json!({"data": []}), "Video models catalog", parse_id).unwrap_err();
         assert_eq!(err.to_string(), "Video models catalog contained no models");
-        // All entries skipped by the per-entry parser → same error.
         assert!(
             parse_envelope(
                 &json!({"data": [{"name": "x"}]}),
@@ -359,7 +330,6 @@ mod tests {
             .is_err()
         );
 
-        // Success path maps parsed entries.
         let models = parse_envelope(
             &json!({"data": [{"id": "m1"}, {"id": "m2"}]}),
             "Fake models catalog",

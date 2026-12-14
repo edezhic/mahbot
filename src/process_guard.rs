@@ -1,52 +1,25 @@
 //! Windows: refuse termination of the running service to the ordinary context.
 //!
-//! An agent's shell runs as the same account as the service, so `taskkill /F /IM mahbot.exe`,
-//! `Stop-Process -Name mahbot -Force` and `wmic process … call terminate` all end a healthy
-//! instance. Once the service owns the storage root — and before any agent work runs — it replaces
-//! the access control list on **its own process object** with an explicit one:
-//!
-//! - the account it runs as keeps every right it has today except `PROCESS_TERMINATE`, so an
-//!   attempt that must open the process to end it is refused, while everything else still works:
-//!   the liveness query, the shell's memory ceiling over a run's tree, and a handle a parent
-//!   already holds from the spawn it made;
-//! - `SYSTEM` and the built-in `Administrators` group keep full access, so log-off, shutdown and
-//!   restart still end the service, and an elevated administrator can always end a wedged
-//!   instance;
-//! - nothing else is granted, and the list is protected from inheritance, so no group grant from
-//!   the token's default descriptor leaves the process killable behind a denied user entry.
-//!
-//! A *deny* entry is the wrong shape: a deny ACE is matched before allow ACEs and matches every
-//! token carrying the account, so denying the account the right would also deny the elevated
+//! An agent's shell runs as the service's account, so `taskkill /F /IM mahbot.exe` ends a healthy
+//! instance. Once the service owns the storage root it replaces the access list on its own process
+//! object: the owning account keeps every right except `PROCESS_TERMINATE` (the liveness query and
+//! the shell's memory ceiling keep working), `SYSTEM` and `Administrators` keep full access,
+//! nothing else is granted and inheritance is off — no group grant from the token's default
+//! descriptor leaves the process killable. A *deny* entry would also deny the elevated
 //! token an administrator ends the process with.
 //!
-//! # What this is not
-//!
-//! - Not interception: the attempt is refused by the access check, before anything runs. An
-//!   administrator's kill and the system's at a session end still go through, and so does a kill
-//!   through a handle opened before the list was applied.
-//! - Not a sandbox and not a privilege change: no token, integrity level, AppContainer or account
-//!   is touched, and every other right over the process — suspending it, writing to it, reading
-//!   it — stays as it was.
-//! - Not a barrier against the owner's own rights: the list carries no `OWNER RIGHTS` entry, so
-//!   the owning account keeps the implicit `READ_CONTROL` and `WRITE_DAC` and can re-permission
-//!   the process and then end it. Accepted, and why the log line claims only what was applied.
-//! - Not a cover for the rest of the product: only the process that holds the instance lock
-//!   applies it, so CLI front-ends and the verbs dispatched before that lock stay killable, and a
-//!   job object the shell holds still ends the whole tree it contains.
-//! - Not a refusal where the ordinary context already carries administrative authority: an
-//!   elevated installation hands its agent shells an elevated token, and on an account without a
-//!   split token (UAC disabled, the built-in Administrator) the ordinary context is an
-//!   administrator. Accepted: the grant that keeps a wedged instance removable is the same one
-//!   that context matches.
-//! - Windows only. macOS and Linux keep what they have: an agent's shell can still `kill` the
-//!   service there. Threads are outside a process object's list, so `THREAD_TERMINATE` on one of
-//!   the service's threads still ends it.
+//! Not interception — an administrator's kill, a session end and a kill through an earlier handle
+//! still go through. Not a sandbox: no token or account is touched. Not a barrier against the
+//! owner: with no `OWNER RIGHTS` entry it keeps `WRITE_DAC` and can re-permission, then end it. Not
+//! a cover for the rest: only the instance-lock holder applies it. Not a refusal where the ordinary
+//! context is already administrative (elevated token, UAC off): that grant is what keeps a wedged
+//! instance removable. Windows only: elsewhere `kill` works, and `THREAD_TERMINATE` on a service
+//! thread still ends it.
 
 use tracing::{info, warn};
 
 /// What [`apply`] did, for the start-up line [`Report::log`] writes once the logs store can hold
-/// it: `Ok` — the process's own list now withholds termination from the owning account; `Err` —
-/// the attempt failed and the service runs exactly as it did before this module existed.
+/// it: `Ok` — termination is now withheld from the owning account; `Err` — nothing changed.
 #[derive(Clone, Debug)]
 pub struct Report(Result<(), String>);
 
@@ -54,9 +27,8 @@ pub struct Report(Result<(), String>);
 #[cfg(any(windows, test))]
 const PROCESS_TERMINATE: u32 = 0x0001;
 
-/// `PROCESS_ALL_ACCESS` — everything, which the administrative trustees keep and the ordinary
-/// context keeps except termination. Spelled out rather than taken from the platform so the shape
-/// is testable on every platform; the Windows build asserts the two agree.
+/// `PROCESS_ALL_ACCESS` — spelled out so the shape is testable everywhere; the Windows build
+/// asserts they agree.
 #[cfg(any(windows, test))]
 const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
 
@@ -67,21 +39,19 @@ const _: () = assert!(
     "the spelled-out access masks must match the platform's"
 );
 
-/// The trustees of the service's own process, and the whole of them.
+/// The trustees of the service's own process.
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trustee {
     /// The account the service runs as — the context an agent's shell runs in too.
     OwningUser,
-    /// The system: log-off, shutdown and restart must always reach the process.
+    /// Log-off, shutdown and restart must always reach the process.
     LocalSystem,
-    /// The machine's administrators: a wedged instance must always be removable.
+    /// A wedged instance must always be removable.
     Administrators,
 }
 
-/// The access each trustee is granted. Termination is cleared from the owning account's grant and
-/// from nothing else: it keeps the query and read rights the product's own checks use (the
-/// liveness query, the shell's memory ceiling) and every other right it has today.
+/// Termination is cleared from the owning account's grant and nothing else.
 #[cfg(any(windows, test))]
 fn grants() -> [(Trustee, u32); 3] {
     [
@@ -91,10 +61,8 @@ fn grants() -> [(Trustee, u32); 3] {
     ]
 }
 
-/// Refuse termination of this process to the ordinary context. Called once, after the instance owns
-/// the storage root and before any agent work runs; a failure is recorded, never raised, so the
-/// service starts exactly as it would have without this module. `None` where the platform has no
-/// such mechanism: nothing was attempted and nothing is said.
+/// Called once, after the instance owns the storage root; a failure is recorded, never raised.
+/// `None` where the platform has no mechanism.
 #[must_use]
 pub fn apply() -> Option<Report> {
     #[cfg(windows)]
@@ -105,8 +73,7 @@ pub fn apply() -> Option<Report> {
 }
 
 impl Report {
-    /// The start-up line: an ordinary one for the applied list, a warning (the issues view) when it
-    /// could not be applied.
+    /// The start-up line: ordinary when applied, a warning when not.
     pub fn log(&self) {
         match &self.0 {
             Ok(()) => info!(
@@ -140,8 +107,7 @@ fn restrict_termination() -> Result<(), String> {
     let administrators = Sid::well_known(Sid::ADMINISTRATORS)?;
     let user = Sid::of_current_user()?;
 
-    // Built after every SID exists and never moved afterwards: each entry points into the buffer
-    // that owns its SID.
+    // Each entry points into the buffer owning its SID; neither may move.
     let entries: Vec<EXPLICIT_ACCESS_W> = grants()
         .into_iter()
         .map(|(trustee, mask)| {
@@ -166,7 +132,7 @@ fn restrict_termination() -> Result<(), String> {
         .collect();
 
     let mut acl: *mut ACL = std::ptr::null_mut();
-    // SAFETY: every entry points at a SID owned above, all of which outlive the call.
+    // SAFETY: every entry points at a SID owned above, alive across the call.
     let built = unsafe {
         SetEntriesInAclW(
             u32::try_from(entries.len()).expect("three entries"),
@@ -178,8 +144,7 @@ fn restrict_termination() -> Result<(), String> {
     if built != ERROR_SUCCESS {
         return Err(format!("SetEntriesInAclW: {}", error_text(built)));
     }
-    // SAFETY: `acl` is the list the call above just allocated; the process pseudo-handle always
-    // carries full access to this process, WRITE_DAC included.
+    // SAFETY: `acl` was just allocated; the pseudo-handle carries full access, WRITE_DAC included.
     let applied = unsafe {
         SetSecurityInfo(
             GetCurrentProcess(),
@@ -199,7 +164,7 @@ fn restrict_termination() -> Result<(), String> {
     Ok(())
 }
 
-/// A Win32 error code as the message the system has for it.
+/// A Win32 error code as the system's message for it.
 #[cfg(windows)]
 fn error_text(code: u32) -> String {
     std::io::Error::from_raw_os_error(code.cast_signed()).to_string()
@@ -223,8 +188,7 @@ impl Sid {
 
         let mut bytes = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
         let mut len = SECURITY_MAX_SID_SIZE;
-        // SAFETY: the buffer is `SECURITY_MAX_SID_SIZE` bytes — what `len` reports — and the call
-        // writes at most that.
+        // SAFETY: the buffer is `SECURITY_MAX_SID_SIZE` bytes and the call writes at most that.
         let created = unsafe {
             CreateWellKnownSid(
                 kind,
@@ -258,7 +222,7 @@ impl Sid {
         })
     }
 
-    /// The SID itself, for an access entry to point at. Read-only: the entries are input.
+    /// The SID, for an access entry to point at.
     fn ptr(&self) -> windows_sys::Win32::Security::PSID {
         self.bytes.as_ptr() as windows_sys::Win32::Security::PSID
     }
@@ -268,11 +232,8 @@ impl Sid {
 mod tests {
     use super::*;
 
-    /// Termination is withheld from the owning account and kept by the two trustees that must
-    /// always be able to end a wedged instance and to reach the process at a session end — and
-    /// nothing else is withheld: the query and read rights the product's own checks open the
-    /// service with are kept. Asserted over every grant, so a fourth trustee cannot quietly carry
-    /// the right.
+    /// Termination is withheld from the owning account alone — over every grant, so a fourth
+    /// trustee cannot carry it.
     #[test]
     fn termination_is_the_only_right_the_owning_account_loses() {
         for (trustee, mask) in grants() {

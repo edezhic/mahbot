@@ -1,6 +1,5 @@
-//! A [`cosmic_text::Buffer`]-backed text buffer with cursor and selection tracking, plus
-//! the iced widget that renders and edits it. Shared by every GUI text surface (editor,
-//! diff viewer, board, home, settings, git, workspaces, users, logs) via `widgets.rs`.
+//! A [`cosmic_text::Buffer`]-backed text buffer with cursor and selection tracking, plus the iced
+//! widget that renders and edits it; shared by every GUI text surface.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -20,13 +19,10 @@ use super::text_rendering::{
 use crate::util::UnwrapPoison;
 use crate::util::is_word_char;
 
-/// Number of lines to scroll when paging up or down. Both directions use
-/// the same value so that page-up and page-down undo each other.
 const PAGE_SCROLL_LINES: usize = 40;
 
-/// Vertical overflow smaller than this is not scrollable: layout arithmetic on an exactly
-/// fitting box leaves a fraction of a pixel behind, and a box that cannot move by a visible
-/// amount must not take the wheel from the page behind it.
+/// Vertical overflow below this is not scrollable: layout arithmetic on an exactly fitting box
+/// leaves a fraction of a pixel behind.
 const MIN_SCROLL_OVERFLOW: f32 = 0.5;
 
 #[derive(Debug, Clone)]
@@ -62,13 +58,12 @@ pub enum EnterBehavior {
 pub enum EditorAction {
     Insert(char),
     Enter,
-    /// Submit the field (bare Enter in submit mode). Not an edit action.
+    /// Submit the field (bare Enter in submit mode); not an edit action.
     Submit,
     Backspace,
     Delete,
     Paste(String),
-    /// A paste with attachments enabled (the chat composer's); `refused` names what could
-    /// not attach, phrased for the user. Not an edit action — the page owns the list.
+    /// A paste with attachments enabled; `refused` names what could not attach. Not an edit action.
     PasteAttachments {
         attachments: Vec<super::attachment::Attachment>,
         refused: Vec<String>,
@@ -77,20 +72,17 @@ pub enum EditorAction {
         line: usize,
         col: usize,
     },
-    /// Extend the selection to an absolute (line, column).
     SelectTo {
         line: usize,
         col: usize,
     },
     Move {
         direction: CursorMove,
-        /// `true` extends the selection instead of moving the cursor.
         select: bool,
     },
     DeleteWordBack,
     DeleteWordForward,
     SelectAll,
-    /// Select the word at the given position (double-click).
     SelectWordAt {
         line: usize,
         col: usize,
@@ -103,19 +95,13 @@ pub enum EditorAction {
     DuplicateLine,
     MoveLineUp,
     MoveLineDown,
-    /// Undo the last edit. Not an edit action and not a cursor movement —
-    /// handled by the parent's undo stack.
+    /// Undo the last edit; handled by the parent's undo stack.
     Undo,
-    /// Redo a previously undone edit. Not an edit action and not a cursor
-    /// movement — handled by the parent's undo stack.
+    /// Redo a previously undone edit; handled by the parent's undo stack.
     Redo,
-    /// Move keyboard focus to the next focusable widget (single-line Tab).
-    /// Not an edit action, not a cursor movement, and not a text change —
-    /// the page maps it to `iced::widget::operation::focus_next()`.
+    /// Single-line Tab: focus moves next; the page maps it to `focus_next()`.
     FocusNext,
-    /// Move keyboard focus to the previous focusable widget (single-line
-    /// Shift+Tab). Not an edit action, not a cursor movement, and not a text
-    /// change — the page maps it to `iced::widget::operation::focus_previous()`.
+    /// Single-line Shift+Tab: focus moves previous; the page maps it to `focus_previous()`.
     FocusPrevious,
 }
 
@@ -141,15 +127,12 @@ impl EditorAction {
         )
     }
 
-    /// Equivalent to [`is_edit_action`](Self::is_edit_action) but also counts undo/redo,
-    /// which restore prior text: callers that re-run debounced searches on a text change
-    /// must include them.
+    /// [`is_edit_action`](Self::is_edit_action) plus undo/redo, which restore prior text.
     #[must_use]
     pub const fn changes_text(&self) -> bool {
         self.is_edit_action() || matches!(self, Self::Undo | Self::Redo)
     }
 
-    /// Returns `true` if this action moves the cursor (including extending selection).
     #[must_use]
     const fn is_cursor_movement(&self) -> bool {
         matches!(
@@ -163,9 +146,8 @@ impl EditorAction {
     }
 }
 
-/// Manual cursor and selection tracking over [`cosmic_text::Buffer`]. Every mutating method
-/// takes `&self` and uses interior mutability (`Cell`/`RefCell`), so the buffer can be used
-/// throughout Iced's widget tree without `&mut`.
+/// Manual cursor and selection tracking over [`cosmic_text::Buffer`], mutable through `&self`
+/// (interior mutability) so it works throughout Iced's widget tree.
 pub struct EditorBuffer {
     buffer: RefCell<cosmic_text::Buffer>,
     cursor_line: Cell<usize>,
@@ -173,21 +155,15 @@ pub struct EditorBuffer {
     sel_line: Cell<usize>,
     sel_col: Cell<usize>,
     has_selection: Cell<bool>,
-    /// Language for syntax highlighting. When `Some` and text is within
-    /// `MAX_HIGHLIGHT_SIZE`, tree-sitter highlighting is applied when
-    /// setting text.
+    /// Syntax-highlighting language; applied when text is within `MAX_HIGHLIGHT_SIZE`.
     language: Option<HighlightLanguage>,
-    /// File extension for fallback comment prefix lookup (e.g., `"yaml"`,
-    /// `"yml"`, `"dockerfile"`) when `language` is `None` or has no line
-    /// comment syntax.
+    /// File extension for fallback comment-prefix lookup when `language` has no line syntax.
     file_extension: RefCell<Option<String>>,
-    /// When `true`, the buffer is a single-line field: `\n`/`\r` are never
-    /// inserted and Enter becomes a submit/no-op.
+    /// Single-line field: `\n`/`\r` are never inserted and Enter becomes submit/no-op.
     single_line: Cell<bool>,
 }
 
-/// Strip `\n`/`\r` from `text` for single-line mode (returns the input
-/// unchanged when no newline characters are present).
+/// Strip `\n`/`\r` from `text` for single-line mode.
 fn sanitize_single_line(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\n') || text.contains('\r') {
         std::borrow::Cow::Owned(text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect())
@@ -196,18 +172,15 @@ fn sanitize_single_line(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Replace every non-newline character with `•`, preserving the character
-/// count and line structure so masked glyphs align 1:1 with the real buffer.
 fn mask_text(text: &str) -> String {
     text.chars()
         .map(|c| if matches!(c, '\n' | '\r') { c } else { '•' })
         .collect()
 }
 
-/// A masked (all-`•`) render buffer preserving the character count and line structure, so
-/// the dots align 1:1 with the real buffer's cursor/selection coordinates. Takes the source
-/// as `&cosmic_text::Buffer` — the deref of the `RefMut` held by `EditorWidget::layout` — so
-/// it can never re-borrow the `RefCell` (which panics as "already mutably borrowed").
+/// A masked (all-`•`) render buffer preserving the character count and line structure, so the dots
+/// align 1:1 with the real buffer. It takes a `&cosmic_text::Buffer` so it can never re-borrow the
+/// `RefCell`.
 fn build_masked_render_buffer(
     font_sys: &mut cosmic_text::FontSystem,
     source: &cosmic_text::Buffer,
@@ -220,8 +193,6 @@ fn build_masked_render_buffer(
     let masked_text = mask_text(&buffer_text(source));
     let mut mbuffer = cosmic_text::Buffer::new(font_sys, font_metrics());
     EditorBuffer::set_buffer_text_highlighted(&mut mbuffer, font_sys, &masked_text, None);
-    // Single-line secret fields must not wrap either, so the masked dots
-    // stay aligned with the real (non-wrapping) buffer layout.
     if single_line {
         mbuffer.set_wrap(font_sys, cosmic_text::Wrap::None);
     }
@@ -237,8 +208,7 @@ fn build_masked_render_buffer(
 }
 
 impl EditorBuffer {
-    /// With `language` set and the text within `MAX_HIGHLIGHT_SIZE`, syntax highlighting
-    /// comes from tree-sitter; otherwise the default attributes are used.
+    /// Tree-sitter highlighting when `language` is set and the text fits; else default attributes.
     #[must_use]
     pub fn with_text(text: &str, language: Option<HighlightLanguage>) -> Self {
         let buffer = with_font_system(|font_sys| {
@@ -264,13 +234,11 @@ impl EditorBuffer {
         let language = path_ref.to_str().and_then(HighlightLanguage::from_path);
         let content = Self::with_text(text, language);
         content.set_file_extension(path_ref.extension().and_then(|e| e.to_str()));
-        // File-backed editors are always multi-line.
         content.set_single_line(false);
         content
     }
 
-    /// Set the file extension for fallback comment prefix lookup. The extension should be the file
-    /// extension without the dot.
+    /// Set the file extension (without the dot) for fallback comment-prefix lookup.
     fn set_file_extension(&self, ext: Option<&str>) {
         *self.file_extension.borrow_mut() = ext.map(String::from);
     }
@@ -315,8 +283,7 @@ impl EditorBuffer {
             .all(|line| line.text().is_empty())
     }
 
-    /// Single-line mode: the buffer never contains `\n`/`\r` — existing newlines are
-    /// stripped and later insertions (paste, Enter) filtered. Disabling is a no-op.
+    /// Single-line mode: existing newlines are stripped and later insertions filtered.
     pub fn set_single_line(&self, single_line: bool) {
         if self.single_line.get() == single_line {
             return;
@@ -414,9 +381,8 @@ impl EditorBuffer {
             | EditorAction::FocusNext
             | EditorAction::FocusPrevious
             | EditorAction::PasteAttachments { .. } => {
-                // Submit belongs to the parent; Undo/Redo to the undo stack in
-                // `common::apply_editor_action`; focus actions never touch the buffer; pasted
-                // attachments belong to the page's list.
+                // Submit belongs to the parent; Undo/Redo to `common::apply_editor_action`; focus
+                // actions never touch the buffer; pasted attachments belong to the page.
             }
             EditorAction::Backspace => self.do_backspace(),
             EditorAction::Delete => self.do_delete(),
@@ -431,9 +397,7 @@ impl EditorBuffer {
                 let line = line.min(max_line);
                 let col = self.clamp_col_to_line(line, col);
                 if line == self.cursor_line.get() && col == self.cursor_col.get() {
-                    // Duplicate SelectTo at the current endpoint (e.g. repeated
-                    // CursorMoved during drag) must not clear an existing
-                    // non-empty selection.
+                    // A duplicate SelectTo at the current endpoint must not clear a real selection.
                     if self.has_selection.get()
                         && (self.sel_line.get() != self.cursor_line.get()
                             || self.sel_col.get() != self.cursor_col.get())
@@ -454,7 +418,6 @@ impl EditorBuffer {
                 let byte_offset = line_col_to_byte_offset(&text_buf, line, col);
                 let (word_start, word_end) = word_bounds_at(&text_buf, byte_offset);
                 if word_start == word_end {
-                    // Zero-width (whitespace, newline, end-of-text) → fall through to MoveTo.
                     self.move_to(line, col);
                 } else {
                     let (anchor_line, anchor_col) = byte_offset_to_line_col(&text_buf, word_start);
@@ -506,9 +469,6 @@ impl EditorBuffer {
         self.line_char_len(line).min(col)
     }
 
-    /// With `language` set and `text` within `MAX_HIGHLIGHT_SIZE`, parses with tree-sitter
-    /// and applies per-span colours via [`cosmic_text::Buffer::set_rich_text`]; otherwise
-    /// falls back to plain `set_text`.
     fn set_buffer_text_highlighted(
         buffer: &mut cosmic_text::Buffer,
         font_sys: &mut cosmic_text::FontSystem,
@@ -527,10 +487,8 @@ impl EditorBuffer {
                     cosmic_text::Shaping::Advanced,
                     None,
                 );
-                // `set_rich_text` (unlike `set_text`) appends no empty line for a trailing
-                // newline, so the line count would differ and cursor clamping in `edit_text()`
-                // would make Enter at end-of-file insert *before* the last line. Mirror
-                // `set_text`: append an empty trailing line with `LineEnding::None`.
+                // `set_rich_text` appends no empty line for a trailing newline, which would make
+                // Enter at end-of-file insert *before* the last line; mirror `set_text`.
                 if text.ends_with('\n')
                     && buffer
                         .lines
@@ -547,7 +505,6 @@ impl EditorBuffer {
                 return;
             }
         }
-        // Fallback for large files or no language
         buffer.set_text(
             font_sys,
             text,
@@ -562,7 +519,6 @@ impl EditorBuffer {
         let cc = self.cursor_col.get();
         let sl = self.sel_line.get();
         let sc = self.sel_col.get();
-        // Normalise: compare by (line, col) lexicographically
         if cl < sl || (cl == sl && cc < sc) {
             (cl, cc, sl, sc)
         } else {
@@ -570,8 +526,7 @@ impl EditorBuffer {
         }
     }
 
-    /// Clamp the selection range to valid line boundaries. Returns `None` when the start line is
-    /// past the end of the buffer.
+    /// Clamp the selection to valid line boundaries; `None` when the start line is past the end.
     fn clamped_selection_range(&self) -> Option<(usize, usize, usize, usize)> {
         let (sl, sc, el, ec) = self.selection_range();
         let line_count = self.line_count();
@@ -582,9 +537,7 @@ impl EditorBuffer {
         Some((sl, sc, el, ec))
     }
 
-    /// Returns `(start_line, end_line)` from the current selection, or
-    /// `(cursor_line, cursor_line)` if there is no selection.
-    /// Returns `None` when the buffer is empty or the selection is invalid.
+    /// `(start_line, end_line)`, or the cursor line when there is no selection; `None` when empty.
     fn selected_line_range(&self) -> Option<(usize, usize)> {
         if self.line_count() == 0 {
             return None;
@@ -599,8 +552,7 @@ impl EditorBuffer {
         }
     }
 
-    /// Delete the currently selected text and return the byte range that
-    /// was removed. If there is no selection, returns `None`.
+    /// Delete the selection and return the removed byte range; `None` with no selection.
     fn delete_selection_get_range(&self) -> Option<(usize, usize)> {
         if !self.has_selection.get() {
             return None;
@@ -629,17 +581,14 @@ impl EditorBuffer {
         }
     }
 
-    /// Helper: apply a text edit that replaces a byte range. The closure
-    /// receives the byte offset and can return an optional new cursor
-    /// (line, col). If the closure returns `None`, cursor is not adjusted.
+    /// Apply an edit replacing a byte range; the closure may return a new `(line, col)` cursor.
     fn edit_text(&self, f: impl FnOnce(&str) -> (String, Option<(usize, usize)>)) {
         let text_buf = self.text();
         let (new_text, new_cursor) = f(&text_buf);
         if new_text == text_buf {
             return;
         }
-        // Save cursor position before re-highlighting (set_rich_text may
-        // reshape the buffer internals).
+        // set_rich_text may reshape the buffer internals, so save and restore the cursor.
         let saved_line = self.cursor_line.get();
         let saved_col = self.cursor_col.get();
         let saved_has_sel = self.has_selection.get();
@@ -652,7 +601,6 @@ impl EditorBuffer {
             Self::set_buffer_text_highlighted(&mut buffer, font_sys, &new_text, language);
         });
 
-        // Restore cursor/selection after re-highlighting.
         self.cursor_line.set(saved_line);
         self.cursor_col.set(saved_col);
         self.has_selection.set(saved_has_sel);
@@ -670,11 +618,9 @@ impl EditorBuffer {
     }
 
     fn do_insert(&self, c: char) {
-        // In single-line mode a newline/CR is discarded (Enter is a submit).
         if self.single_line.get() && matches!(c, '\n' | '\r') {
             return;
         }
-        // If there's a selection, replace it.
         let sel_range = self.delete_selection_get_range();
         self.edit_text(|text| {
             let mut new_text = text.to_string();
@@ -694,16 +640,14 @@ impl EditorBuffer {
         });
     }
 
-    /// Insert a newline at cursor, preserving the leading whitespace of the
-    /// current line (auto-indent). No-op in single-line mode.
+    /// Insert a newline at the cursor, preserving the leading whitespace. No-op in single-line
+    /// mode.
     fn do_enter(&self) {
         if self.single_line.get() {
             return;
         }
         let sel_range = self.delete_selection_get_range();
 
-        // Determine the "current line" after selection removal: if a selection
-        // existed, `delete_selection_get_range` resets cursor to its start.
         let current_line = self.cursor_line.get();
         let leading_ws = self
             .buffer
@@ -753,7 +697,6 @@ impl EditorBuffer {
             new_text.replace_range(prev_boundary..offset, "");
 
             let (new_line, new_col) = if deleted == "\n" {
-                // Moved up from start of line: go to end of previous line
                 let new_cl = cl.saturating_sub(1);
                 let prev_line_text = self.line_char_len(new_cl);
                 (new_cl, prev_line_text)
@@ -810,14 +753,12 @@ impl EditorBuffer {
 
     fn do_indent(&self) {
         if self.has_selection.get() {
-            // Multi-line indent: prepend a tab to each line in the selection.
             let Some((sl, _sc, el, _ec)) = self.clamped_selection_range() else {
                 return;
             };
 
             self.edit_text(|text| {
                 let mut new_text = text.to_string();
-                // Insert tabs at the start of each line in [sl, el].
                 for line_idx in sl..=el {
                     let offset = line_col_to_byte_offset(&new_text, line_idx, 0);
                     new_text.insert(offset, '\t');
@@ -825,8 +766,6 @@ impl EditorBuffer {
                 (new_text, None)
             });
 
-            // Shift cursor and anchor columns right on indented lines (col 0
-            // stays at line start, which becomes the new tab).
             let cl = self.cursor_line.get();
             let cc = self.cursor_col.get();
             if (sl..=el).contains(&cl) && cc > 0 {
@@ -856,8 +795,7 @@ impl EditorBuffer {
         }
     }
 
-    /// Remove leading whitespace from the current line, or outdent each
-    /// line in the selection.
+    /// Remove leading whitespace from the current line, or outdent every selected line.
     fn do_unindent(&self) {
         if self.has_selection.get() {
             let Some((sl, _sc, el, _ec)) = self.clamped_selection_range() else {
@@ -868,8 +806,7 @@ impl EditorBuffer {
             self.edit_text(|text| {
                 let mut new_text = text.to_string();
 
-                // Process lines bottom-up so byte offsets stay valid for
-                // earlier lines when we remove from later lines.
+                // Bottom-up, so byte offsets of earlier lines stay valid.
                 for line_idx in (sl..=el).rev() {
                     let line_text = new_text.lines().nth(line_idx).unwrap_or("").to_string();
                     let leading_count = line_text
@@ -934,9 +871,8 @@ impl EditorBuffer {
         }
     }
 
-    /// If `extend_selection`, the current position is recorded as the anchor first. The
-    /// `compute` closure returns the target `(line, col)`, or `None` to abort (e.g. at a
-    /// document boundary).
+    /// With `extend_selection` the current position becomes the anchor; `compute` returns the
+    /// target `(line, col)` or `None` to abort.
     fn with_cursor_movement(
         &self,
         extend_selection: bool,
@@ -1086,7 +1022,6 @@ impl EditorBuffer {
         });
     }
 
-    /// Clear selection when anchor and cursor coincide (zero-width range).
     fn normalize_selection(&self) {
         if self.has_selection.get()
             && self.sel_line.get() == self.cursor_line.get()
@@ -1101,8 +1036,8 @@ impl EditorBuffer {
             return;
         }
 
-        // Early guard: cursor at document start → no text before cursor, no-op.
-        // Equivalent to `offset == 0` but avoids allocating `self.text()`.
+        // At the document start there is nothing to delete; checking the position avoids
+        // allocating `self.text()`.
         if self.cursor_line.get() == 0 && self.cursor_col.get() == 0 {
             return;
         }
@@ -1136,8 +1071,7 @@ impl EditorBuffer {
         });
     }
 
-    /// Uses the prefix determined by the file language. With a selection, every line it
-    /// touches is commented; leading whitespace is preserved.
+    /// Comments every line the selection touches with the language's prefix; indentation is kept.
     fn do_toggle_line_comment(&self) {
         let ext = self.file_extension();
         let Some(prefix) = line_comment_prefix(self.language, ext.as_deref()) else {
@@ -1194,9 +1128,7 @@ impl EditorBuffer {
         let text = self.text();
         let (cl, cc) = (self.cursor_line.get(), self.cursor_col.get());
         if let Some(pair) = find_matching_bracket(&text, cl, cc) {
-            // pair is ((open_line, open_col), (close_line, close_col)).
-            // If cursor is on/near the opening bracket → jump to close.
-            // If cursor is on/near the closing bracket → jump to open.
+            // On the opening bracket jump to the close, on the closing one jump to the open.
             let ((ol, oc), (close_l, close_c)) = pair;
             let at_open = cl == ol && (cc == oc || cc == oc + 1 || (cc > 0 && cc - 1 == oc));
             let at_close = cl == close_l && cc == close_c;
@@ -1206,11 +1138,8 @@ impl EditorBuffer {
             } else if at_close {
                 self.move_to(ol, oc + 1);
             }
-            // If neither, still try: jump to the matching position that is
-            // farther from the current cursor (prefer the other end).
+            // Otherwise jump to the end farther from the cursor.
             else {
-                // Determine which end of the pair is farther using
-                // saturating absolute difference (no signed cast needed).
                 let open_dist = cl.abs_diff(ol) + cc.abs_diff(oc);
                 let close_dist = cl.abs_diff(close_l) + cc.abs_diff(close_c);
                 if open_dist <= close_dist {
@@ -1222,8 +1151,7 @@ impl EditorBuffer {
         }
     }
 
-    /// The cursor lands at the start of the line that followed the deleted content, or on
-    /// the new last line when that was the last.
+    /// The cursor lands on the line that followed the deleted content, or the new last line.
     fn do_delete_line(&self) {
         let line_count = self.line_count();
         if line_count == 0 {
@@ -1234,9 +1162,7 @@ impl EditorBuffer {
             return;
         };
 
-        // We'll replace the range from start of start_line to start of
-        // the line after end_line (or end of file). This effectively removes
-        // the entire line(s).
+        // Replace from the start of start_line to the start of the line after end_line.
         self.edit_text(|text| {
             let mut new_text = text.to_string();
             let start_off = line_col_to_byte_offset(text, start_line, 0);
@@ -1246,12 +1172,9 @@ impl EditorBuffer {
                 text.len()
             };
 
-            // If this is the last line and there's a preceding newline,
-            // remove the preceding newline too (preserve file structure).
+            // On the last line, remove the preceding newline too to preserve file structure.
             let adjusted_end = if end_line + 1 >= line_count && start_line > 0 {
-                // Remove the newline before the last line.
                 let prev_line_end = line_col_to_byte_offset(text, start_line, 0).saturating_sub(1);
-                // Check if it's a \r\n situation
                 if prev_line_end > 0
                     && text.as_bytes().get(prev_line_end) == Some(&b'\n')
                     && text.as_bytes().get(prev_line_end.saturating_sub(1)) == Some(&b'\r')
@@ -1266,7 +1189,6 @@ impl EditorBuffer {
                 start_off
             };
 
-            // If deleting the only line, just clear it.
             if line_count == 1 {
                 new_text.clear();
                 return (new_text, Some((0, 0)));
@@ -1274,15 +1196,13 @@ impl EditorBuffer {
 
             new_text.replace_range(adjusted_end..end_off, "");
 
-            // Determine new cursor: same line index as start_line if possible.
             let new_line_count = new_text.lines().count().max(1);
             let target_line = start_line.min(new_line_count.saturating_sub(1));
             (new_text, Some((target_line, 0)))
         });
     }
 
-    /// The copy goes after the last selected line (or the current one), with the cursor at
-    /// the start of the first duplicated line.
+    /// The copy goes after the last selected line, cursor on the first duplicate.
     fn do_duplicate_line(&self) {
         let line_count = self.line_count();
         if line_count == 0 {
@@ -1297,18 +1217,14 @@ impl EditorBuffer {
             let mut new_text = text.to_string();
             let line_ending = detect_line_ending(text).as_str();
 
-            // Get the text of the lines to duplicate.
             let duplicated: String = if end_line + 1 < line_count {
-                // Lines start at start_line, end at end_line (inclusive).
                 let start_off = line_col_to_byte_offset(text, start_line, 0);
                 let end_off = line_col_to_byte_offset(text, end_line + 1, 0);
                 text[start_off..end_off].to_string()
             } else {
-                // Last line(s) — may not have a trailing newline.
                 let start_off = line_col_to_byte_offset(text, start_line, 0);
                 let dup_text = text[start_off..].to_string();
-                // Prepend a newline so the duplicated content appears on a new
-                // line after the original last line.
+                // Prepend a newline so the duplicate lands on a line of its own.
                 if !text.ends_with(line_ending) {
                     format!("{line_ending}{dup_text}")
                 } else {
@@ -1316,7 +1232,6 @@ impl EditorBuffer {
                 }
             };
 
-            // Insert after end_line.
             let insert_off = if end_line + 1 < line_count {
                 line_col_to_byte_offset(text, end_line + 1, 0)
             } else {
@@ -1330,8 +1245,7 @@ impl EditorBuffer {
         });
     }
 
-    /// Move the current line (or selected lines) up or down by one. No-op at the buffer boundaries;
-    /// the cursor lands on the moved block's first line in both directions.
+    /// Move the current line (or selected lines) up or down by one; no-op at the boundaries.
     fn do_move_line(&self, up: bool) {
         let line_count = self.line_count();
         if line_count <= 1 {
@@ -1392,16 +1306,14 @@ impl super::common::UndoableText for EditorBuffer {
     }
 }
 
-/// Maximum number of characters to scan in each direction when finding
-/// matching brackets. Prevents frame drops on large files.
+/// Scan bound when finding matching brackets, so a large file cannot drop frames.
 const BRACKET_SCAN_LIMIT: usize = 20_000;
 
-/// Result of bracket matching: the (line, col) of the opening bracket and
-/// the (line, col) of the closing bracket.
+/// The opening and closing bracket positions, as `(line, col)`.
 pub type BracketPair = ((usize, usize), (usize, usize));
 
-/// Checks the character *before* the cursor for `(`, `[`, `{` and the one *at* it for
-/// `)`, `]`, `}`, scanning outward with a depth counter bounded by `BRACKET_SCAN_LIMIT`.
+/// Checks the character *before* the cursor for `(`, `[`, `{` and the one *at* it for `)`, `]`,
+/// `}`, scanning outward with a depth counter bounded by `BRACKET_SCAN_LIMIT`.
 #[must_use]
 pub fn find_matching_bracket(
     text: &str,
@@ -1411,7 +1323,6 @@ pub fn find_matching_bracket(
     let offset = line_col_to_byte_offset(text, cursor_line, cursor_col);
     let bytes = text.as_bytes();
 
-    // Check character *before* cursor — cursor is right after an opening bracket.
     if offset > 0 {
         let c = bytes[offset - 1];
         let (open, close) = match c {
@@ -1422,7 +1333,6 @@ pub fn find_matching_bracket(
         };
 
         if open != 0 {
-            // Scan forward for matching close.
             let mut depth = 1u32;
             let search_end = (offset + BRACKET_SCAN_LIMIT).min(bytes.len());
             for (i, &b) in bytes[offset..search_end].iter().enumerate() {
@@ -1441,7 +1351,6 @@ pub fn find_matching_bracket(
         }
     }
 
-    // Check character *at* cursor — cursor is right before a closing bracket.
     if let Some(&c) = bytes.get(offset) {
         let (open, close) = match c {
             b')' => (b'(', b')'),
@@ -1468,12 +1377,10 @@ pub fn find_matching_bracket(
     None
 }
 
-/// `None` for languages with no standard line-comment syntax (JSON, HTML, Markdown) and for
-/// an unknown language with no extension hint. `HighlightLanguage` comes first, with an
-/// extension fallback for YAML (which has no variant yet).
+/// `None` for languages with no standard line-comment syntax (JSON, HTML, Markdown) and unknown
+/// languages with no extension hint.
 #[must_use]
 fn line_comment_prefix(lang: Option<HighlightLanguage>, ext: Option<&str>) -> Option<&'static str> {
-    // Prefer the HighlightLanguage match.
     if let Some(lang) = lang {
         return match lang {
             HighlightLanguage::Rust
@@ -1488,14 +1395,12 @@ fn line_comment_prefix(lang: Option<HighlightLanguage>, ext: Option<&str>) -> Op
             | HighlightLanguage::Bash
             | HighlightLanguage::Toml => Some("#"),
             HighlightLanguage::Sql => Some("--"),
-            // JSON, HTML, Markdown have no standard line comment.
             HighlightLanguage::Json | HighlightLanguage::Html | HighlightLanguage::Markdown => {
                 return None;
             }
         };
     }
 
-    // Fallback: match by extension for languages not in HighlightLanguage.
     if let Some(ext) = ext {
         return match ext {
             "yaml" | "yml" | "dockerfile" | "makefile" | "mak" | "cmake" => Some("#"),
@@ -1506,8 +1411,8 @@ fn line_comment_prefix(lang: Option<HighlightLanguage>, ext: Option<&str>) -> Op
     None
 }
 
-/// Covers every byte of `text` with no gaps; gaps between tree-sitter captures take the
-/// default colour. The spans borrow from `text`, so the caller must keep it alive.
+/// Covers every byte of `text` with no gaps; gaps between captures take the default colour, and the
+/// spans borrow from `text`.
 fn build_rich_spans<'a>(
     text: &'a str,
     highlights: &FileHighlights,
@@ -1517,9 +1422,7 @@ fn build_rich_spans<'a>(
     let mut byte_pos = 0usize;
 
     for line_spans in &highlights.spans {
-        // Find the start of this line in text
         let line_start = byte_pos;
-        // Find the end of this line (including \n if present)
         let line_end = text[byte_pos..]
             .find('\n')
             .map_or(text.len(), |nl| byte_pos + nl + 1);
@@ -1539,8 +1442,7 @@ fn build_rich_spans<'a>(
     fill_rich_spans(text, spans, base_attrs)
 }
 
-/// Extract full text from a [`cosmic_text::Buffer`] by joining lines with
-/// newline characters.
+/// Join a buffer's lines with newlines into full text.
 fn buffer_text(buffer: &cosmic_text::Buffer) -> String {
     let mut result = String::with_capacity(buffer.lines.iter().map(|l| l.text().len() + 1).sum());
     for (i, line) in buffer.lines.iter().enumerate() {
@@ -1552,8 +1454,7 @@ fn buffer_text(buffer: &cosmic_text::Buffer) -> String {
     result
 }
 
-/// Convert a character-based (line, column) pair to a byte offset into
-/// the given text.
+/// Convert a character-based `(line, column)` to a byte offset into `text`.
 fn line_col_to_byte_offset(text: &str, line: usize, col: usize) -> usize {
     let mut current_line = 0;
     let mut byte_offset = 0;
@@ -1651,7 +1552,7 @@ fn has_trailing_newline(text: &str) -> bool {
     text.ends_with('\n')
 }
 
-/// Detect the line ending convention (LF vs CRLF) by scanning the first 64 KiB.
+/// Detect LF vs CRLF by scanning the first 64 KiB.
 #[must_use]
 pub(crate) fn detect_line_ending(text: &str) -> LineEnding {
     let bytes = text.as_bytes();
@@ -1696,16 +1597,14 @@ fn fix_line_endings(
     }
 }
 
-/// Convert a byte offset into a (line, column) pair, where column is
-/// character-based (not byte-based).
+/// Convert a byte offset into a `(line, column)`, the column character-based.
 pub(crate) fn byte_offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
     let offset = offset.min(text.len());
     let (line, line_start) = byte_line_and_start(text, offset);
     (line, text[line_start..offset].chars().count())
 }
 
-/// Convert a character-based column on a single line to a byte offset within
-/// that line's text. Used when passing indices to `cosmic_text::Cursor`.
+/// Convert a character-based column to a byte offset in that line (for `cosmic_text::Cursor`).
 fn char_col_to_byte_offset_in_line(line_text: &str, char_col: usize) -> usize {
     line_text.chars().take(char_col).map(char::len_utf8).sum()
 }
@@ -1714,8 +1613,7 @@ fn byte_col_to_char_col_in_line(line_text: &str, byte_col: usize) -> usize {
     line_text[..byte_col.min(line_text.len())].chars().count()
 }
 
-/// Byte range `[start, end)` covering the single character at `char_col` on
-/// `line_text`, or an empty range at the line end if `char_col` is past EOF.
+/// Byte range of the character at `char_col`, empty at the line end past EOF.
 fn char_col_to_byte_range_in_line(line_text: &str, char_col: usize) -> (usize, usize) {
     let start = char_col_to_byte_offset_in_line(line_text, char_col);
     let end = line_text[start..]
@@ -1727,11 +1625,8 @@ fn char_col_to_byte_range_in_line(line_text: &str, char_col: usize) -> (usize, u
 
 fn find_word_start(text: &str, offset: usize) -> usize {
     let offset = offset.min(text.len());
-    // Skip non-word chars and whitespace immediately before offset
     let mut pos = offset;
 
-    // Skip whitespace and non-word chars going backwards (`is_word_char` is
-    // alphanumeric-or-underscore, so every whitespace char is non-word).
     while pos > 0 {
         match text[..pos].chars().last() {
             Some(ch) if !is_word_char(ch) => pos -= ch.len_utf8(),
@@ -1739,7 +1634,6 @@ fn find_word_start(text: &str, offset: usize) -> usize {
         }
     }
 
-    // Now skip alphanumeric chars going backwards to find word start
     while pos > 0 {
         let c = text[..pos].chars().last();
         match c {
@@ -1796,25 +1690,21 @@ fn find_word_end(text: &str, offset: usize) -> usize {
     pos
 }
 
-/// Expands outward from the click point: over word characters it grows both ways within the
-/// line, on punctuation it is a single character, and on whitespace or at the end it is zero-width.
+/// Grows both ways over word characters, is one character on punctuation, zero-width on whitespace.
 fn word_bounds_at(text: &str, byte_offset: usize) -> (usize, usize) {
     let len = text.len();
 
-    // Past end of text → zero-width.
     if byte_offset >= len {
         return (len, len);
     }
 
     let first_char = text[byte_offset..].chars().next().unwrap();
 
-    // Newline acts as a boundary — zero-width.
     if first_char == '\n' {
         return (byte_offset, byte_offset);
     }
 
     if is_word_char(first_char) {
-        // Expand backward over word chars (stop at newlines or non-word chars).
         let mut start = byte_offset;
         loop {
             if start == 0 {
@@ -1827,7 +1717,6 @@ fn word_bounds_at(text: &str, byte_offset: usize) -> (usize, usize) {
             start -= c.len_utf8();
         }
 
-        // Expand forward over word chars.
         let mut end = byte_offset + first_char.len_utf8();
         while end < len {
             let c = text[end..].chars().next().unwrap();
@@ -1839,10 +1728,8 @@ fn word_bounds_at(text: &str, byte_offset: usize) -> (usize, usize) {
 
         (start, end)
     } else if first_char.is_whitespace() {
-        // Whitespace → zero-width (caller falls through to MoveTo).
         (byte_offset, byte_offset)
     } else {
-        // Punctuation → single character.
         (byte_offset, byte_offset + first_char.len_utf8())
     }
 }
@@ -1863,9 +1750,7 @@ use std::time::Duration;
 
 use super::theme;
 
-/// `None` when the mouse is outside the text area (in the gutter or padding). The coordinate
-/// preamble is [`cursor_to_buffer_coords`]'s; going through `borrow_buffer` to reach the
-/// buffer does not change the transformation.
+/// `None` when the mouse is outside the text area (in the gutter or padding).
 fn hit_test(
     buffer: &EditorBuffer,
     layout: Layout<'_>,
@@ -1876,18 +1761,14 @@ fn hit_test(
 ) -> Option<(usize, usize)> {
     let (buf_x, buf_y) = cursor_to_buffer_coords(layout, cursor, gutter_width, padding, padding)?;
     let buf = buffer.borrow_buffer();
-    // `buf_x` is viewport-relative, but glyph positions are unscrolled buffer coordinates
-    // (the renderer applies horizontal scroll). Add `scroll_x` (0.0 for the code editor) to map
-    // the click back.
+    // `buf_x` is viewport-relative while glyph positions are unscrolled, so add `scroll_x`.
     let hit = buf.hit(buf_x + scroll_x, buf_y)?;
     let line_text = buf.lines.get(hit.line).map_or("", |l| l.text());
     let col = byte_col_to_char_col_in_line(line_text, hit.index);
     Some((hit.line, col))
 }
 
-/// When a logical line wraps, returns the visual row whose glyph range contains `cursor_col`,
-/// falling back to the line's last run when the cursor is past every glyph (or in the margin
-/// after a wrapped line's end).
+/// The visual row containing `cursor_col` on a wrapped line, else the line's last run.
 fn find_cursor_run<'a>(
     runs: impl Iterator<Item = cosmic_text::LayoutRun<'a>>,
     cursor_line: usize,
@@ -1901,9 +1782,8 @@ fn find_cursor_run<'a>(
             }
             continue;
         }
-        // `start`/`end` are byte offsets while `cursor_col` is a character count. `<=` on
-        // `last.end` keeps a cursor on an exact visual-row boundary with the previous run,
-        // preserving horizontal position when moving Up/Down across wrapped rows.
+        // `start`/`end` are bytes, `cursor_col` characters; `<=` keeps a boundary cursor with the
+        // previous run.
         if let (Some(first), Some(last)) = (run.glyphs.first(), run.glyphs.last()) {
             let first_char = byte_col_to_char_col_in_line(run.text, first.start);
             let last_char = byte_col_to_char_col_in_line(run.text, last.end);
@@ -1913,55 +1793,40 @@ fn find_cursor_run<'a>(
         }
         last_for_line = Some(run);
     }
-    // Fallback: cursor at or past end of line — use last run
     last_for_line
 }
 
-/// Persistent state stored in `widget::Tree::State`.
 struct EditorWidgetState {
-    /// The `Arc<Buffer>` must live across frames for fill_raw to work.
+    /// Must live across frames for fill_raw to work.
     buffer_for_render: Option<Arc<cosmic_text::Buffer>>,
     last_blink: std::time::Instant,
-    /// Current vertical scroll offset in pixels.
     scroll_y: f32,
-    /// Maximum allowed vertical scroll offset; 0 when the text fits the box.
     max_scroll_y: f32,
-    /// Current horizontal scroll offset in pixels (single-line mode only).
+    /// Current horizontal scroll offset in pixels — single-line mode only.
     scroll_x: f32,
-    /// Maximum allowed horizontal scroll offset (single-line mode only).
+    /// Maximum horizontal scroll offset in pixels — single-line mode only.
     max_scroll_x: f32,
-    /// Cached gutter width in pixels (computed per frame in layout).
     gutter_width: f32,
     mouse_held: bool,
-    /// Whether auto-scroll-to-cursor is active. Disabled by manual wheel
-    /// scrolling, re-enabled by keyboard cursor movement.
+    /// Auto-scroll-to-cursor; wheel scrolling disables it, keyboard movement re-enables it.
     auto_scroll_enabled: bool,
     last_click_time: Option<std::time::Instant>,
-    /// (line, col) of the last mouse click, used for double-click proximity check.
+    /// (line, col) of the last click, for the double-click proximity check.
     last_click_pos: Option<(usize, usize)>,
-    /// Text from the most recent IME Commit, if any. Used to suppress the
-    /// duplicate `KeyPressed.text` that follows on some platforms (Linux/IBus).
-    /// Cleared after suppression or when a non-matching key event arrives.
+    /// Text of the most recent IME Commit, suppressing the duplicate `KeyPressed.text` some
+    /// platforms send after it.
     ime_commit_suppress: Option<String>,
-    /// Last active buffer key (typically file path) — used to reset scroll
-    /// and interaction state when switching tabs.
+    /// Last active buffer key; a change resets scroll and interaction state.
     last_buffer_key: Option<String>,
-    /// Tracks the current keyboard modifiers (shift, ctrl, alt, etc.).
-    /// Updated from `ModifiersChanged` events. Used to detect shift+click
-    /// for extending the selection.
+    /// Current keyboard modifiers, for shift+click selection.
     modifiers: keyboard::Modifiers,
-    /// Whether this widget is currently focused (only meaningful when the
-    /// widget has a focus id). Set by Iced's focus operations.
+    /// Whether this widget is focused (only meaningful with a focus id).
     is_focused: bool,
-    /// Whether the OS window is currently focused. Gates IME enablement.
     is_window_focused: bool,
-    /// Keyed on non-empty `Preedit` content, not on `Opened`. While true all
-    /// `KeyPressed` handling is skipped so intermediate composition keystrokes do not
-    /// leak into the buffer; only the final `Commit` inserts text.
+    /// Keyed on non-empty `Preedit` content, not `Opened`: while true every `KeyPressed` is skipped
+    /// so composition keystrokes do not leak into the buffer.
     is_composing: bool,
-    /// The current IME preedit text, reported to the runtime via
-    /// `request_input_method` for the over-the-spot overlay. `None` when no
-    /// composition is active.
+    /// The preedit text reported via `request_input_method`; `None` when no composition is active.
     preedit: Option<input_method::Preedit>,
 }
 
@@ -2001,33 +1866,26 @@ impl iced::advanced::widget::operation::focusable::Focusable for EditorWidgetSta
 
     fn unfocus(&mut self) {
         self.is_focused = false;
-        // The OS may deliver no `Closed` to a now-inactive widget, so clear the composition
-        // here — a stale `is_composing`/`preedit` on refocus would suppress every keystroke.
+        // The OS may deliver no `Closed`, so clear the composition here — a stale `is_composing`
+        // would suppress every keystroke on refocus.
         self.is_composing = false;
         self.preedit = None;
     }
 }
 
-/// A custom Iced widget that renders an [`EditorBuffer`] using `fill_raw`,
-/// with line numbers, syntax highlighting, selection, and cursor.
+/// A custom Iced widget rendering an [`EditorBuffer`] with line numbers, highlighting, selection
+/// and cursor.
 pub struct EditorWidget<'a> {
     buffer: &'a EditorBuffer,
     padding: f32,
-    /// When `true`, skip all keyboard event processing (e.g. when the
-    /// file-tree panel or find/replace bar has focus).
+    /// Skip all keyboard processing (another panel or the find bar has focus).
     ignore_keyboard: bool,
-    /// Find match highlights: `Vec<(line, byte_col_start, byte_col_end)>`.
-    /// Set fresh each frame from the editor page's find/replace state.
-    /// Empty/none when no find bar is open or no matches exist.
+    /// Find highlights, set fresh each frame; an empty `Vec` hides them.
     matches: Option<Vec<(usize, usize, usize)>>,
-    /// Index of the currently-focused match within `matches`.
-    /// Used to render the current match with a stronger highlight color.
+    /// The focused match's index, drawn in a stronger colour.
     match_current_idx: usize,
-    /// Matching bracket pair to highlight, if any.
-    /// Each element is `(line, col)`.
     bracket_pair: Option<((usize, usize), (usize, usize))>,
-    /// Identity of the active buffer (typically file path). When this
-    /// changes, widget scroll and interaction state are reset.
+    /// Active buffer identity; a change resets widget scroll and interaction state.
     buffer_key: Option<&'a str>,
     single_line: bool,
     masked: bool,
@@ -2035,27 +1893,17 @@ pub struct EditorWidget<'a> {
     code_mode: bool,
     enter: EnterBehavior,
     placeholder: Option<Cow<'a, str>>,
-    /// Minimum widget height for auto-sizing prose modes (`None` → the
-    /// widget fills its container as a code editor).
+    /// Minimum height for auto-sizing prose modes; `None` fills the container.
     min_height: Option<f32>,
-    /// Maximum widget height for auto-sizing prose modes (`None` → the
-    /// widget fills its container as a code editor).
+    /// Maximum height for auto-sizing prose modes; `None` fills the container.
     max_height: Option<f32>,
-    /// Fill the widget bounds with this color. `None` draws a transparent
-    /// background so the surrounding container's background/border shows.
+    /// Fill colour; `None` draws a transparent background.
     background: Option<Color>,
     /// When set, the widget is click-to-focus and processes keyboard/IME only while focused.
-    /// In single-line mode Tab emits a focus action the page maps to
-    /// `operation::focus_next`/`focus_previous`; the code editor keeps Tab→Indent itself.
-    /// Unset for the full-page code editor, which gates the keyboard through
-    /// [`EditorWidget::ignore_keyboard`] instead.
     focus_id: Option<iced::widget::Id>,
-    /// Paste can attach the clipboard's copied files or image data; text pastes
-    /// as it always does when the clipboard carries no attachment. Set by the
-    /// chat composer alone.
+    /// Paste may attach the clipboard's files or image data; plain text pastes as always.
     attachments_on_paste: bool,
-    /// The page names its own shortcuts, so the widget keeps no list; every other key is
-    /// captured, so a field over another widget owns the keyboard.
+    /// The page names its own shortcuts, so the widget keeps no list.
     passthrough: fn(&keyboard::Key, keyboard::Modifiers, key::Physical) -> bool,
 }
 
@@ -2084,34 +1932,29 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// Set the field background color. `None` draws a transparent background
-    /// so the surrounding container's background/border shows through.
     #[must_use]
     pub const fn background(mut self, background: Option<Color>) -> Self {
         self.background = background;
         self
     }
 
-    /// Makes the widget click-to-focus and gates keyboard processing on focus; multiple
-    /// fields in one view each need a unique id.
+    /// Click-to-focus; each field in one view needs a unique id.
     #[must_use]
     pub fn id(mut self, id: impl Into<iced::widget::Id>) -> Self {
         self.focus_id = Some(id.into());
         self
     }
 
-    /// Read clipboard files or images as attachments on paste. A paste that
-    /// finds none falls back to the text clipboard, and one that attaches
-    /// nothing still says why ([`EditorAction::PasteAttachments`]'s `refused`).
+    /// Read clipboard files or images as attachments on paste; a paste that finds none falls back
+    /// to the text clipboard.
     #[must_use]
     pub const fn attachments_on_paste(mut self, on: bool) -> Self {
         self.attachments_on_paste = on;
         self
     }
 
-    /// Every field the dashboard builds passes [`super::is_dashboard_shortcut`] — the same
-    /// predicate the listener filters on, so the two cannot drift; a page owning its own
-    /// keyboard leaves the default, which captures everything.
+    /// Every dashboard field passes [`super::is_dashboard_shortcut`], the same predicate the
+    /// listener filters on, so the two cannot drift.
     #[must_use]
     pub const fn keyboard_passthrough(
         mut self,
@@ -2121,17 +1964,15 @@ impl<'a> EditorWidget<'a> {
         self
     }
 
-    /// Copied files first, then text, then image data: text outranks an image because a
-    /// spreadsheet cell or word-processor selection puts both on the pasteboard and the text
-    /// is what was meant, while a screenshot carries no text at all.
+    /// Copied files first, then text, then image data: a spreadsheet cell or word-processor
+    /// selection puts both on the pasteboard and the text is what was meant.
     fn paste_clipboard(
         clipboard: &mut dyn iced::advanced::Clipboard,
         shell: &mut iced::advanced::Shell<'_, EditorAction>,
     ) {
         use iced::advanced::clipboard::Kind;
 
-        // Copied files are unambiguous: nothing else on the pasteboard competes
-        // with them, and reading them costs no decoding.
+        // Copied files are unambiguous and cost no decoding.
         let (files, refused) = super::pasteboard::read_files();
         if !files.is_empty() || !refused.is_empty() {
             shell.publish(EditorAction::PasteAttachments {
@@ -2171,17 +2012,13 @@ impl<'a> EditorWidget<'a> {
         self
     }
 
-    /// When `true`, skip all keyboard event processing.
-    /// Set this when another UI element (tree panel, find/replace bar)
-    /// has keyboard focus and should receive the events instead.
     #[must_use]
     pub const fn ignore_keyboard(mut self, ignore: bool) -> Self {
         self.ignore_keyboard = ignore;
         self
     }
 
-    /// `current_idx` is the focused match's index (drawn in a stronger colour); an empty
-    /// `Vec` hides all highlights.
+    /// `current_idx` is drawn stronger; an empty `Vec` hides all highlights.
     #[must_use]
     pub fn matches(mut self, matches: Vec<(usize, usize, usize)>, current_idx: usize) -> Self {
         self.matches = if matches.is_empty() {
@@ -2193,16 +2030,13 @@ impl<'a> EditorWidget<'a> {
         self
     }
 
-    /// Set the matching bracket pair to highlight.
-    /// `pair` is `((open_line, open_col), (close_line, close_col))`.
-    /// Pass `None` to hide bracket highlighting.
+    /// `pair` is `((open_line, open_col), (close_line, close_col))`; `None` hides the highlight.
     #[must_use]
     pub const fn bracket_pair(mut self, pair: Option<((usize, usize), (usize, usize))>) -> Self {
         self.bracket_pair = pair;
         self
     }
 
-    /// Set the buffer identity key used to detect tab switches.
     #[must_use]
     pub const fn buffer_key(mut self, key: Option<&'a str>) -> Self {
         self.buffer_key = key;
@@ -2215,7 +2049,7 @@ impl<'a> EditorWidget<'a> {
         self
     }
 
-    /// Mask the rendered glyphs with `•` (copy still returns plaintext).
+    /// Mask the glyphs with `•` (copy still returns plaintext).
     #[must_use]
     pub const fn masked(mut self, masked: bool) -> Self {
         self.masked = masked;
@@ -2228,7 +2062,6 @@ impl<'a> EditorWidget<'a> {
         self
     }
 
-    /// Enable code-editor hotkeys (line comment, bracket jump, line ops, etc.).
     #[must_use]
     pub const fn code_mode(mut self, code_mode: bool) -> Self {
         self.code_mode = code_mode;
@@ -2247,25 +2080,24 @@ impl<'a> EditorWidget<'a> {
         self
     }
 
-    /// With `max_height`, the widget lays out at `(total_height + 2·padding).clamp(min, max)`
-    /// instead of filling its container, with internal scroll.
+    /// With `max_height` the widget lays out at `(total_height + 2·padding).clamp(min, max)` with
+    /// internal scroll instead of filling its container.
     #[must_use]
     pub const fn min_height(mut self, min_height: f32) -> Self {
         self.min_height = Some(min_height);
         self
     }
 
-    /// With `min_height`, the widget lays out at `(total_height + 2·padding).clamp(min, max)`
-    /// instead of filling its container, with internal scroll.
+    /// With `min_height` the widget lays out at `(total_height + 2·padding).clamp(min, max)` with
+    /// internal scroll instead of filling its container.
     #[must_use]
     pub const fn max_height(mut self, max_height: f32) -> Self {
         self.max_height = Some(max_height);
         self
     }
 
-    /// Active iff the window is focused, the widget is not masked, not ignoring the keyboard,
-    /// and either focused or the full-page code editor. Only the active surface reports
-    /// `Enabled` — iced's `InputMethod::merge` keeps the first one.
+    /// Active iff the window is focused, the widget is not masked or ignoring the keyboard, and
+    /// focused or the full-page editor; only the active surface reports `Enabled`.
     fn is_active_surface(&self, state: &EditorWidgetState) -> bool {
         if !state.is_window_focused || self.masked || self.ignore_keyboard {
             return false;
@@ -2276,9 +2108,7 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// Only the surface owning the keyboard draws it: a focus-id field while it (and the
-    /// window) has focus, or the always-active code editor. Unlike [`is_active_surface`], a
-    /// masked field still shows its caret.
+    /// Only the keyboard-owning surface draws it: a focused focus-id field, or the code editor.
     fn should_draw_cursor(&self, state: &EditorWidgetState) -> bool {
         if !state.is_window_focused || self.ignore_keyboard {
             return false;
@@ -2289,9 +2119,8 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// Only valid during [`window::Event::RedrawRequested`], when
-    /// `Shell::request_input_method` is honored. The active surface reports `Enabled` even
-    /// when not composing — that is what opens the OS IME.
+    /// Only valid during [`window::Event::RedrawRequested`], when `request_input_method` is
+    /// honored.
     fn input_method<'b>(
         &self,
         state: &'b EditorWidgetState,
@@ -2327,13 +2156,11 @@ impl<'a> EditorWidget<'a> {
         }
     }
 
-    /// `layout()` runs after events, but scroll handling only calls `invalidate_layout()`, so
-    /// the buffer still has the pre-scroll shape when the next event arrives; without this
-    /// reshape, hit-tests use stale positions and auto-scroll jumps to the wrong line.
+    /// `layout()` runs after events but scroll handling only calls `invalidate_layout()`, so the
+    /// buffer still has the pre-scroll shape when the next event arrives; without this reshape,
+    /// hit-tests use stale positions.
     ///
-    /// # Panics
-    /// `f` must not re-borrow the contents (`borrow`/`text`); `cursor()` is safe, reading only
-    /// `Cell` fields.
+    /// # Panics `f` must not re-borrow the contents (`borrow`/`text`); `cursor()` is safe.
     fn with_viewport_shaped<R>(
         &self,
         layout: &Layout<'_>,
@@ -2362,9 +2189,8 @@ impl<'a> EditorWidget<'a> {
     }
 }
 
-/// Single-line fields never wrap and are one visual line tall (`line_height + 2·padding`);
-/// multi-line prose clamps the content to `[min_height, max_height]`; the code editor (no
-/// `single_line`, no min/max) fills its container.
+/// Single-line fields never wrap and are one visual line tall; multi-line prose clamps to
+/// `[min_height, max_height]`; the code editor fills its container.
 fn autosize_height(
     single_line: bool,
     line_height: f32,
@@ -2383,8 +2209,7 @@ fn autosize_height(
     let eff_max = max_height.or(single_line_h);
     if eff_min.is_some() || eff_max.is_some() {
         let max_h = eff_max.map_or(container_height, |h| h.min(container_height));
-        // Guard against min > max when the available container is tighter
-        // than min_height (clamp panics if min > max).
+        // Guard against min > max (clamp panics) when the container is tighter than min_height.
         let min_h = eff_min.unwrap_or(0.0).min(max_h);
         (content_height + 2.0 * padding).clamp(min_h, max_h)
     } else {
@@ -2440,7 +2265,6 @@ where
 
         let state = tree.state.downcast_mut::<EditorWidgetState>();
 
-        // Reset scroll/interaction state when the active buffer changes (tab switch).
         let current_key = self.buffer_key.map(str::to_string);
         if state.last_buffer_key != current_key {
             state.scroll_y = 0.0;
@@ -2474,9 +2298,9 @@ where
         let font_sys = guard.raw();
         let mut buffer = self.buffer.borrow_buffer_mut();
 
-        // Single-line fields must never wrap: a long value is one overflowing run, scrolled
-        // horizontally. Otherwise restore the default wrap and clear `scroll_x`, so a buffer
-        // reused from a single-line frame cannot leak scrolling state.
+        // Single-line fields never wrap: a long value is one overflowing run, scrolled
+        // horizontally. Otherwise restore the default wrap and clear `scroll_x`, so a buffer reused
+        // from a single-line frame cannot leak its scroll state.
         if self.single_line {
             buffer.set_wrap(font_sys, cosmic_text::Wrap::None);
         } else {
@@ -2495,14 +2319,10 @@ where
         );
 
         let metrics = font_metrics();
-        // Count visual lines, including wrapped ones: the source line count would stop
-        // scrolling short of files whose wrapped lines pass the viewport. `line_layout()` is
-        // cached, so this is near-free after the first shape. Each source line is capped at
-        // MAX_VISUAL_LINES_PER_SOURCE against a pathologically long one.
+        // Count visual lines, wrapped ones included, or scrolling stops short of long files; each
+        // source line is capped at MAX_VISUAL_LINES_PER_SOURCE.
         let total_height = compute_total_height(&mut buffer, font_sys, metrics);
 
-        // Single-line fields resolve to one line; multi-line prose clamps to [min, max]; the
-        // code editor fills the container.
         let desired_h = autosize_height(
             self.single_line,
             metrics.line_height,
@@ -2514,8 +2334,7 @@ where
         );
         if (desired_h - bounds.height).abs() > f32::EPSILON {
             bounds.height = desired_h;
-            // Recompute the text area for the new height and re-shape so the
-            // scroll range/auto-scroll use the visible area.
+            // Re-shape for the new height so the scroll range uses the visible area.
             let text_rect = text_area_rect(
                 Rectangle::new(Point::ORIGIN, bounds),
                 self.padding,
@@ -2550,7 +2369,6 @@ where
                 }
                 cursor_in_view = true;
             }
-            // Fallback: cursor is far outside the shaped range — estimate position
             if !cursor_in_view {
                 let est_y = cursor.line as f32 * metrics.line_height;
                 if est_y < state.scroll_y {
@@ -2561,11 +2379,8 @@ where
             }
         }
 
-        // Single-line fields never wrap, so long values overflow the text
-        // area horizontally. Track the widest shaped line and auto-scroll
-        // the horizontal viewport so the cursor stays in view. This block
-        // is a no-op for non-single-line buffers (`scroll_x` stays 0.0 and
-        // `max_scroll_x` remains 0.0), keeping the code-editor path intact.
+        // Single-line fields never wrap, so long values overflow horizontally: track the widest
+        // shaped line and auto-scroll to keep the cursor visible. A no-op otherwise.
         if self.single_line {
             let mut max_content_width: f32 = 0.0;
             for i in 0..buffer.lines.len() {
@@ -2582,7 +2397,6 @@ where
             if state.auto_scroll_enabled {
                 if let Some(run) = find_cursor_run(buffer.layout_runs(), cursor.line, cursor.column)
                 {
-                    // Cursor x-offset within the (unscrolled) buffer line.
                     let cursor_x = run
                         .glyphs
                         .iter()
@@ -2591,11 +2405,9 @@ where
                             || run.glyphs.last().map_or(0.0, |last| last.x + last.w),
                             |g| g.x,
                         );
-                    // Cursor left of viewport → scroll so it is visible.
                     if cursor_x < state.scroll_x {
                         state.scroll_x = cursor_x;
                     }
-                    // Cursor right of viewport → scroll so it is visible.
                     let caret_w = 2.0;
                     if cursor_x + caret_w > state.scroll_x + text_area_width {
                         state.scroll_x = cursor_x + caret_w - text_area_width;
@@ -2605,8 +2417,7 @@ where
             state.scroll_x = state.scroll_x.clamp(0.0, state.max_scroll_x);
         }
 
-        // `total_height` (computed above) is unchanged by the auto-size
-        // clamp re-shape — wrapping depends only on the (fixed) text width.
+        // `total_height` is unchanged by the clamp: wrapping depends only on the text width.
         let overflow = total_height - text_area_height;
         state.max_scroll_y = if overflow > MIN_SCROLL_OVERFLOW {
             overflow
@@ -2615,7 +2426,6 @@ where
         };
         state.scroll_y = state.scroll_y.clamp(0.0, state.max_scroll_y);
 
-        // Re-apply scroll if auto-scroll changed it
         if (state.scroll_y - old_scroll_y).abs() > f32::EPSILON
             || (state.scroll_x - old_scroll_x).abs() > f32::EPSILON
         {
@@ -2627,8 +2437,8 @@ where
             buffer.shape_until_scroll(font_sys, false);
         }
 
-        // In masked mode the shaped buffer is a separate all-`•` buffer (same char count and
-        // line structure); see `build_masked_render_buffer` for why it must not re-borrow.
+        // In masked mode the shaped buffer is a separate all-`•` buffer; see
+        // `build_masked_render_buffer`.
         let render_buffer = if self.masked {
             build_masked_render_buffer(
                 font_sys,
@@ -2643,8 +2453,7 @@ where
             buffer.clone()
         };
 
-        // Clone the shaped buffer into an Arc and store for fill_raw
-        // This keeps the buffer alive across frames during rendering
+        // Stored as an Arc so it stays alive across frames during rendering.
         let arc = Arc::new(render_buffer);
         state.buffer_for_render = Some(arc);
         drop(buffer);
@@ -2673,9 +2482,7 @@ where
         let text_area_width = text_rect.width;
         let text_area_height = text_rect.height;
 
-        // Use the buffer Arc that was prepared in layout()
         let buffer_for_draw = state.buffer_for_render.clone().unwrap_or_else(|| {
-            // Fallback: create a fresh buffer if layout wasn't called
             with_font_system(|font_sys| {
                 let mut buffer = self.buffer.borrow_buffer_mut();
                 reshape_and_shape(
@@ -2692,8 +2499,8 @@ where
 
         let text_geo = TextGeometry {
             clip: text_rect,
-            // Single-line mode scrolls horizontally: shift the render origin left so the
-            // overflow scrolls inside the fixed clip rectangle.
+            // Single-line mode scrolls horizontally: shift the render origin left so the overflow
+            // scrolls inside the fixed clip rectangle.
             x: text_x - state.scroll_x,
             y: text_y,
         };
@@ -2752,9 +2559,7 @@ where
         let state = tree.state.downcast_mut::<EditorWidgetState>();
 
         match event {
-            // Text taller than the box owns the wheel, so the page behind does
-            // not scroll too; a field that fits has nothing to scroll here and
-            // leaves the wheel to the page untouched.
+            // Text taller than the box owns the wheel; a field that fits leaves it to the page.
             Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) => {
                 if state.max_scroll_y == 0.0 || cursor.position_in(layout.bounds()).is_none() {
                     return;
@@ -2772,20 +2577,16 @@ where
             }
 
             Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
-                // Focusable fields: a click inside this widget focuses it; a
-                // click elsewhere unfocuses it (each widget in the view does
-                // the same check against its own bounds).
+                // Focusable fields: a click inside focuses this widget, one elsewhere unfocuses it.
                 if self.focus_id.is_some() {
                     let inside = cursor.position_in(layout.bounds()).is_some();
                     state.is_focused = inside;
                     if inside {
-                        // The field takes the text-selection shortcuts over:
-                        // a transcript block must not also select or copy.
+                        // The field takes the text-selection shortcuts, so a transcript block must
+                        // not also select or copy.
                         super::selectable::deactivate();
                     }
                 }
-                // Re-shape the buffer with the current scroll BEFORE hit-test
-                // (see `with_viewport_shaped`).
                 self.with_viewport_shaped(&layout, state, |_| ());
 
                 if let Some((line, col)) = hit_test(
@@ -2797,7 +2598,6 @@ where
                     state.scroll_x,
                 ) {
                     state.mouse_held = true;
-                    // Reset blink so cursor becomes visible immediately after click.
                     state.last_blink = std::time::Instant::now();
                     state.auto_scroll_enabled = true;
 
@@ -2811,14 +2611,12 @@ where
                         _ => false,
                     };
 
-                    // Always update tracking for double-click detection.
                     state.last_click_time = Some(now);
                     state.last_click_pos = Some((line, col));
 
                     if is_double_click {
                         if state.modifiers.shift() {
-                            // Shift+double-click: extend existing selection to include the
-                            // word at the click position (word-boundary selection).
+                            // Shift+double-click: extend the selection to the clicked word.
                             let text_buf = self.buffer.text();
                             let byte_offset = line_col_to_byte_offset(&text_buf, line, col);
                             let (word_start, word_end) = word_bounds_at(&text_buf, byte_offset);
@@ -2828,8 +2626,6 @@ where
                                 let (end_line, end_col) =
                                     byte_offset_to_line_col(&text_buf, word_end);
 
-                                // Determine which word boundary to extend to based on
-                                // the anchor position relative to the word.
                                 let cur = self.buffer.cursor();
                                 let anchor_byte = cur.selection.as_ref().map_or_else(
                                     || line_col_to_byte_offset(&text_buf, cur.line, cur.column),
@@ -2837,24 +2633,18 @@ where
                                 );
 
                                 if anchor_byte < word_start {
-                                    // Anchor is before the word — extend to word
-                                    // end to include the full word.
                                     shell.publish(EditorAction::SelectTo {
                                         line: end_line,
                                         col: end_col,
                                     });
                                 } else if anchor_byte >= word_end {
-                                    // Anchor is after the word — extend to word
-                                    // start to include the full word.
                                     shell.publish(EditorAction::SelectTo {
                                         line: start_line,
                                         col: start_col,
                                     });
                                 } else {
-                                    // The anchor is inside the word: select the whole word by
-                                    // resetting the cursor to its start and extending to its end.
-                                    // Relies on Iced draining queued `publish()` messages in
-                                    // order between platform events (as ButtonReleased below).
+                                    // Anchor inside the word: select it whole, relying on Iced
+                                    // draining queued `publish()` messages in order.
                                     shell.publish(EditorAction::MoveTo {
                                         line: start_line,
                                         col: start_col,
@@ -2865,15 +2655,13 @@ where
                                     });
                                 }
                             } else {
-                                // Zero-width word (whitespace) — fall back to regular
-                                // shift+click behaviour.
                                 shell.publish(EditorAction::SelectTo { line, col });
                             }
                         } else {
                             shell.publish(EditorAction::SelectWordAt { line, col });
                         }
-                        // Clear mouse_held so intermediate CursorMoved events
-                        // don't trigger SelectTo and truncate the word/word-boundary selection.
+                        // Clear mouse_held so CursorMoved events cannot truncate the word
+                        // selection.
                         state.mouse_held = false;
                     } else if state.modifiers.shift() {
                         shell.publish(EditorAction::SelectTo { line, col });
@@ -2882,26 +2670,18 @@ where
                     }
                 } else {
                     state.mouse_held = false;
-                    // Gutter/padding click — clear double-click tracking.
                     state.last_click_time = None;
                     state.last_click_pos = None;
                 }
-                // Request redraw to keep the cursor blinking.
                 shell.request_redraw();
             }
 
             Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
                 state.mouse_held = false;
 
-                // Fix 1: clear the zero-width selection sub-pixel mouse jitter creates.
-                // Between ButtonPressed (publishing MoveTo) and ButtonReleased, CursorMoved
-                // fires even for no real movement, publishing SelectTo with anchor == cursor;
-                // `has_selection` would then suppress the caret in both the blink loop and
-                // draw(). A real drag keeps anchor != cursor and survives.
-                //
-                // ASSUMPTION: Iced 0.14 drains `shell.publish()` between platform events, so
-                // `cursor()` reflects MoveTo/SelectTo already applied. If it ever batched, this
-                // check is a harmless no-op and Fix 2 takes over as the sole recovery path.
+                // Between ButtonPressed (MoveTo) and ButtonReleased, CursorMoved fires for no real
+                // movement and publishes SelectTo with anchor == cursor, which would suppress the
+                // caret. ASSUMPTION: Iced 0.14 drains `shell.publish()` between platform events.
                 let cursor_state = self.buffer.cursor();
                 if let Some(ref anchor) = cursor_state.selection {
                     if anchor.line == cursor_state.line && anchor.column == cursor_state.column {
@@ -2912,7 +2692,6 @@ where
                     }
                 }
 
-                // Kickstart the blink cycle now that selection has ended.
                 shell.request_redraw();
             }
 
@@ -2926,7 +2705,6 @@ where
                     state.scroll_x,
                 ) {
                     shell.publish(EditorAction::SelectTo { line, col });
-                    // Keep the redraw cycle alive while dragging to select.
                     shell.request_redraw();
                 }
             }
@@ -2942,30 +2720,26 @@ where
                 text,
                 ..
             }) => {
-                // Skip keyboard processing when another UI element has
-                // keyboard focus (tree panel, quick-open, etc.).
+                // Skip keyboard processing when another UI element has keyboard focus.
                 if self.ignore_keyboard {
-                    // Find/replace inputs, the tree panel and modal overlays block every
-                    // editor key, so navigation cannot move the code cursor while they edit.
+                    // Find/replace inputs, the tree panel and modal overlays block every editor
+                    // key.
                     return;
                 }
-                // When a focus id is set, only process keys while focused so
-                // multiple fields in one view (e.g. the settings page) do not
-                // steal each other's keystrokes.
+                // With a focus id, only process keys while focused, so fields do not steal each
+                // other's keystrokes.
                 if self.focus_id.is_some() && !state.is_focused {
                     return;
                 }
-                // A focused input owns the keyboard exclusively: capture the event so it never
-                // reaches a widget beneath it (the code editor under a modal's commit field).
-                // The page's own shortcuts stay uncaptured and reach `keyboard::listen`.
+                // A focused input owns the keyboard: capture the event so it never reaches a widget
+                // beneath it. The page's own shortcuts stay uncaptured.
                 if self.focus_id.is_some()
                     && !(self.passthrough)(key_press, *modifiers, *physical_key)
                 {
                     shell.capture_event();
                 }
                 // An active IME composition owns the keyboard: skipping key handling keeps
-                // intermediate keystrokes out of the buffer. The result arrives via `Commit`,
-                // and the composition ends on `Closed` / an empty `Preedit`.
+                // intermediate keystrokes out of the buffer; the result arrives via `Commit`.
                 if state.is_composing {
                     return;
                 }
@@ -2975,8 +2749,8 @@ where
                     state.last_blink = std::time::Instant::now();
                 }
 
-                // On macOS, only Cmd (not Ctrl) triggers clipboard shortcuts;
-                // Ctrl+C/X/V are terminal control characters.
+                // On macOS only Cmd triggers clipboard shortcuts; Ctrl+C/X/V are control
+                // characters.
                 if super::detect_keyboard_mods(*modifiers).is_text_platform_mod() {
                     if let Some(latin) = key_press.to_latin(*physical_key) {
                         match latin {
@@ -3011,8 +2785,7 @@ where
                     }
                 }
 
-                // On wrapped lines ArrowUp/Down move one visual row — plain arrows through
-                // visual navigation, Shift+Up/Down extending it.
+                // On wrapped lines ArrowUp/Down move one visual row, Shift+Up/Down extending it.
                 {
                     let platform_mod =
                         super::detect_keyboard_mods(*modifiers).is_nav_platform_mod();
@@ -3042,8 +2815,7 @@ where
                                         |g| g.x,
                                     );
 
-                                // Target y is one line above/below the
-                                // current visual row
+                                // Target y is one line above/below the current visual row
                                 let target_y = if is_arrow_up {
                                     run.line_top - 1.0
                                 } else {
@@ -3057,8 +2829,7 @@ where
                                     (hit.line, col)
                                 })
                             } else {
-                                // Cursor not in any shaped run — use
-                                // estimated y position
+                                // Cursor not in any shaped run — use estimated y position
                                 #[expect(clippy::cast_precision_loss)]
                                 let est_y =
                                     cursor.line as f32 * metrics.line_height - state.scroll_y;
@@ -3081,15 +2852,13 @@ where
                             publish_move_or_select(shell, shift, target_line, target_col);
                             return;
                         }
-                        // If hit() returned None (target outside shaped area),
-                        // fall through to map_key_to_action which does logical
-                        // line movement — this triggers auto-scroll.
+                        // `None` from hit() falls through to logical line movement (and
+                        // auto-scroll).
                     }
                 }
 
-                // On wrapped lines, Cmd+Left/Right implement a two-press
-                // behavior: first press goes to the visual row boundary,
-                // second press goes to the logical line start/end.
+                // On wrapped lines Cmd+Left/Right are two-press: first to the visual row boundary,
+                // then to the logical line start/end.
                 {
                     let platform_mod =
                         super::detect_keyboard_mods(*modifiers).is_nav_platform_mod();
@@ -3124,16 +2893,14 @@ where
                                 });
 
                                 if is_cmd_left {
-                                    // Two presses: at the visual row start, go to column 0 of
-                                    // the logical line; otherwise to the visual row start.
+                                    // At the visual row start, go to column 0 of the logical line.
                                     if cursor.column == visual_start {
                                         (cursor.line, 0)
                                     } else {
                                         (cursor.line, visual_start)
                                     }
                                 } else {
-                                    // Two presses: at the visual row end, go to the logical line
-                                    // end; otherwise to the visual row end.
+                                    // At the visual row end, go to the logical line end.
                                     if cursor.column == visual_end {
                                         (cursor.line, line_len)
                                     } else {
@@ -3147,30 +2914,17 @@ where
                             publish_move_or_select(shell, shift, target_line, target_col);
                             return;
                         }
-                        // If find_cursor_run returned None (cursor outside
-                        // shaped area), fall through to map_key_to_action which
-                        // does logical line movement — this triggers auto-scroll.
+                        // `None` falls through to logical line movement (and auto-scroll).
                     }
                 }
 
-                // `text` is the primary source for insertion (dead keys, IME, AltGr). Skip it
-                // right after an IME Commit, since some platforms send both Commit and
-                // `KeyPressed.text` for one composition.
+                // `text` is the primary source for insertion (dead keys, IME, AltGr); skip it right
+                // after an IME Commit, since some platforms send both.
 
-                // When a platform modifier is held, this is a keyboard
-                // shortcut — skip character insertion so the event reaches
-                // both map_key_to_action() (SelectAll, ToggleLineComment,
-                // DuplicateLine, DeleteLine, JumpToMatchingBracket) and
-                // the subscription handler in editor.rs (Save, Undo, Find,
-                // etc.). Without this guard, the shortcut letter leaks into
-                // the text buffer while also firing the action.
-                //
-                // On macOS, only Cmd (not Ctrl) is the platform modifier;
-                // Ctrl triggers emacs-style shortcuts (Ctrl+B/F/A/E etc.)
-                // and terminal control characters.
-                // On non-macOS, both Ctrl and Cmd are platform modifiers;
-                // Ctrl+Alt (AltGr) is excluded because it produces text
-                // characters for international layouts.
+                // With a platform modifier held this is a shortcut: skip character insertion so the
+                // event reaches `map_key_to_action()` and the subscription handler. On macOS only
+                // Cmd is that modifier; elsewhere Ctrl and Cmd are, but Ctrl+Alt (AltGr) is
+                // excluded.
                 if !super::detect_keyboard_mods(*modifiers).is_text_platform_mod() {
                     if let Some(committed) = text {
                         if !committed.is_empty() {
@@ -3190,18 +2944,11 @@ where
                                     shell.request_redraw();
                                     return;
                                 }
-                                // Control character (Backspace, Enter, Tab, Escape,
-                                // and potentially Delete) — fall through to
-                                // map_key_to_action which maps these Named keys to
-                                // the corresponding EditorAction. These keys produce
-                                // control characters via winit's Key::to_text()
-                                // (e.g. Backspace → '\x08', Enter → '\r', Tab →
-                                // '\t', Escape → '\x1b'). On some platforms Delete
-                                // may produce '\x7f' (DEL) which is also a control
-                                // character and needs the same fallthrough.
+                                // Control characters (Backspace, Enter, Tab, Escape, maybe Delete)
+                                // fall through to `map_key_to_action`, which maps these Named keys.
                             } else {
-                                // Multi-codepoint grapheme clusters (emoji
-                                // ZWJ sequences, flags, etc.) use Paste.
+                                // Multi-codepoint grapheme clusters (emoji ZWJ sequences, flags,
+                                // etc.) use Paste.
                                 shell.publish(EditorAction::Paste(committed.to_string()));
                                 shell.invalidate_layout();
                                 shell.request_redraw();
@@ -3221,38 +2968,29 @@ where
                     self.enter,
                 );
                 if let Some(ref action) = action {
-                    // Cursor-movement actions re-enable auto-scroll (catches emacs
-                    // shortcuts that aren't Named keys).
+                    // Cursor movement re-enables auto-scroll (catches emacs shortcuts).
                     let is_cursor_move = action.is_cursor_movement();
                     if is_cursor_move {
                         state.auto_scroll_enabled = true;
                         state.last_blink = std::time::Instant::now();
                     }
                     shell.publish(action.clone());
-                    // Invalidate layout after any action so the auto-scroll
-                    // logic in layout() runs and adjusts the scroll offset to
-                    // bring the cursor into view if it moved off-screen.
+                    // Invalidate layout so layout()'s auto-scroll brings the cursor into view.
                     shell.invalidate_layout();
-                    // Request redraw so the cursor blink state is refreshed
-                    // after any keystroke (cursor moves and blink resets).
+                    // Request redraw to refresh the blink state after a keystroke.
                     shell.request_redraw();
                 }
             }
 
             Event::InputMethod(ime_event) => {
-                // Only the active surface consumes IME events; masked/disabled
-                // fields and non-focused widgets ignore them (no preedit leak,
-                // and the defensive commit guard for masked fields).
+                // Only the active surface consumes IME events.
                 if !self.is_active_surface(state) {
                     return;
                 }
                 match ime_event {
                     input_method::Event::Opened => {
-                        // IME enabled, but no composition yet: do NOT set
-                        // `is_composing` (keyed on actual preedit content).
-                        // On Wayland `set_ime_allowed(true)` emits this
-                        // synchronously, so keying on it would suppress all
-                        // ASCII text for the whole focused period.
+                        // IME enabled but no composition yet: do NOT set `is_composing`. On Wayland
+                        // this arrives synchronously and would suppress all ASCII text.
                         state.preedit = Some(input_method::Preedit::new());
                         shell.request_redraw();
                     }
@@ -3262,10 +3000,8 @@ where
                         shell.request_redraw();
                     }
                     input_method::Event::Preedit(content, selection) => {
-                        // `is_composing` tracks an active composition, keyed on
-                        // non-empty preedit content (not `Opened`). An empty
-                        // preedit means the composition was cleared — either
-                        // right before a `Commit` or as a cancellation.
+                        // An empty preedit means the composition was cleared — before a `Commit` or
+                        // as a cancellation.
                         let empty = content.is_empty();
                         state.is_composing = !empty;
                         state.preedit = if empty {
@@ -3281,9 +3017,8 @@ where
                     }
                     input_method::Event::Commit(committed) => {
                         state.is_composing = false;
-                        // Clear preedit defensively: not every platform sends the
-                        // empty-Preedit-before-Commit ordering that iced's
-                        // `text_editor` relies on.
+                        // Clear preedit defensively: not every platform sends the empty-Preedit-
+                        // before-Commit ordering iced relies on.
                         state.preedit = None;
                         if committed.is_empty() {
                             return;
@@ -3308,10 +3043,8 @@ where
                 shell.request_redraw();
             }
 
-            // A stale shift/ctrl state must not persist when the OS window
-            // loses focus mid-click; clear it so the next click after
-            // refocusing starts from a clean modifier baseline. IME state is
-            // cleared so a stale composition does not persist across focus.
+            // Clear the modifiers and IME state when the OS window loses focus, so the next click
+            // starts from a clean baseline and no stale composition persists.
             Event::Window(window::Event::Unfocused) => {
                 state.is_window_focused = false;
                 state.is_composing = false;
@@ -3324,37 +3057,28 @@ where
                 let elapsed_ms =
                     u64::try_from(now.duration_since(state.last_blink).as_millis()).unwrap_or(0);
                 let ms_into_cycle = elapsed_ms % 1000;
-                // 500 ms visible / 500 ms hidden — toggle every 500 ms.
+                // 500 ms visible, 500 ms hidden.
                 let ms_until_toggle = if ms_into_cycle < 500 {
                     500 - ms_into_cycle
                 } else {
                     1000 - ms_into_cycle
                 };
                 let next = now + Duration::from_millis(ms_until_toggle + 1);
-                // Schedule the next blink toggle. `request_redraw_at` is
-                // sufficient: it arms the event-loop wake-up and the resulting
-                // draw() evaluates the blink state (computed from wall-clock
-                // time in draw_cursor). Adding `request_redraw()` here would
-                // cancel this At schedule and re-arm a per-frame redraw loop.
-                // A hidden window draws nothing (see `gui::app_window`), so the blink
-                // is not armed for one: the first frame it draws after coming
-                // back re-arms it.
+                // `request_redraw_at` arms the wake-up and draw() evaluates the blink state; adding
+                // `request_redraw()` would cancel the schedule and re-arm a per-frame loop. A
+                // hidden window draws nothing, so its blink is not armed; the first frame after it
+                // returns re-arms it.
                 if !super::app_window::hidden() {
                     shell.request_redraw_at(window::RedrawRequest::At(next));
                 }
-                // Clear stale composition state when this widget is no longer
-                // the active surface (focus moved away, a find bar / modal
-                // opened over the code editor). Otherwise `is_composing`
-                // would suppress all typed characters and the stale `preedit`
-                // would be re-shown when focus returns.
+                // Clear composition state when this widget is no longer the active surface, or a
+                // stale `is_composing` would suppress every typed character.
                 if !self.is_active_surface(state) {
                     state.is_composing = false;
                     state.preedit = None;
                 }
-                // Report the IME request so the runtime may open the OS input
-                // method and render the over-the-spot preedit overlay. Only
-                // the active surface reports `Enabled`; `InputMethod::merge`
-                // keeps the first `Enabled` in widget order.
+                // Report the IME request so the runtime may open the OS input method; only the
+                // active surface reports `Enabled`, and `InputMethod::merge` keeps the first.
                 shell.request_input_method(&self.input_method(state, layout.bounds()));
             }
 
@@ -3374,14 +3098,9 @@ where
     }
 }
 
-/// Interaction reported by [`EditorWidget`] at a cursor position.
-///
-/// The editor claims [`mouse::Interaction::Text`] only while the cursor is
-/// over its own bounds, matching iced's `text_editor`/`text_input`. Reporting
-/// it unconditionally would make the editor claim the cursor across the whole
-/// window, so iced's `Stack` levitates the cursor over any modal backdrop's
-/// `mouse_area`, which then bails and never delivers the click — breaking
-/// click-outside-to-close for modals embedding an editor.
+/// Interaction reported by [`EditorWidget`] at a cursor position. The editor claims
+/// [`mouse::Interaction::Text`] only over its own bounds: claiming it unconditionally would
+/// levitate the cursor over a modal backdrop and break click-outside-to-close.
 fn editor_mouse_interaction(cursor: mouse::Cursor, bounds: Rectangle) -> mouse::Interaction {
     if cursor.is_over(bounds) {
         mouse::Interaction::Text
@@ -3390,8 +3109,7 @@ fn editor_mouse_interaction(cursor: mouse::Cursor, bounds: Rectangle) -> mouse::
     }
 }
 
-/// Publish a MoveTo/SelectTo action for programmatic cursor movement and
-/// refresh layout/redraw so auto-scroll brings the new cursor into view.
+/// Publish a MoveTo/SelectTo action and refresh layout/redraw so auto-scroll shows the cursor.
 fn publish_move_or_select(
     shell: &mut Shell<'_, EditorAction>,
     shift: bool,
@@ -3407,13 +3125,9 @@ fn publish_move_or_select(
     shell.request_redraw();
 }
 
-/// Geometry parameters for text-drawing functions, derived from the
-/// computed `text_rect` in [`Widget::draw`].
-///
-/// All five `draw_*` functions that render text content share these three
-/// values, which are always computed together from a single `text_rect`.
+/// Geometry for the text-drawing functions, derived from the computed `text_rect` and shared by all
+/// five `draw_*` functions.
 struct TextGeometry {
-    /// The clipping rectangle for text content (same as `text_rect`).
     clip: Rectangle,
     x: f32,
     y: f32,
@@ -3472,8 +3186,8 @@ where
     let metrics = font_metrics();
     let placeholder_text = iced::advanced::text::Text {
         content: text.to_string(),
-        // A hint is one line, and the width it is shaped at is the width it
-        // wraps at: only the clip decides how much of it shows.
+        // A hint is one line, shaped at the width it wraps at; only the clip decides how much
+        // shows.
         bounds: Size::new(f32::MAX, metrics.line_height),
         size: iced::Pixels(metrics.font_size),
         line_height: iced::advanced::text::LineHeight::Relative(1.3),
@@ -3491,8 +3205,7 @@ where
     );
 }
 
-/// Draw find match highlight backgrounds behind text. Rendered before selection so selection teal
-/// appears on top.
+/// Draw find-match backgrounds before selection, so the selection teal appears on top.
 fn draw_find_match_highlights<Renderer>(
     renderer: &mut Renderer,
     buffer: &cosmic_text::Buffer,
@@ -3502,10 +3215,7 @@ fn draw_find_match_highlights<Renderer>(
 ) where
     Renderer: iced::advanced::Renderer,
 {
-    // Match highlights are drawn BEFORE selection so selection
-    // (ACCENT_DIM teal) renders on top of match highlights.
-    // Text is drawn AFTER both via fill_raw, so highlights
-    // appear as background tints behind the glyphs.
+    // Before selection (teal) and before fill_raw's text, so they read as background tints.
     if let Some(matches) = matches {
         for (i, &(match_line, col_start, col_end)) in matches.iter().enumerate() {
             let color = if i == match_current_idx {
@@ -3513,8 +3223,6 @@ fn draw_find_match_highlights<Renderer>(
             } else {
                 theme::FIND_MATCH_DIM
             };
-            // Match may span multiple visual runs on soft-wrapped lines —
-            // scan all runs for this logical line.
             let filter = move |run: &cosmic_text::LayoutRun| {
                 (run.line_i == match_line)
                     .then_some(((match_line, col_start), (match_line, col_end)))
@@ -3539,8 +3247,7 @@ fn draw_bracket_match_highlights<Renderer>(
         for &(b_line, b_col) in &[(open_line, open_col), (close_line, close_col)] {
             let line_text = buffer.lines.get(b_line).map_or("", |l| l.text());
             let (byte_start, byte_end) = char_col_to_byte_range_in_line(line_text, b_col);
-            // Highlight one character at the bracket position; break after
-            // the first matching run (the char lives in a single run).
+            // One character per bracket; break after the first matching run.
             let filter = move |run: &cosmic_text::LayoutRun| {
                 (run.line_i == b_line).then_some(((b_line, byte_start), (b_line, byte_end)))
             };
@@ -3602,14 +3309,9 @@ fn draw_selection<Renderer>(
     }
 }
 
-/// Compute the caret rectangle at the given `(line, col)` in the text area's
-/// coordinate space, accounting for the widget's internal scroll.
-///
-/// `fallback_x` is the x position used when no layout run is found for the
-/// cursor (a degenerate case). The drawn caret passes `0.0` (which leaves it
-/// outside the clip so it is not drawn — the original `draw_cursor`
-/// behavior); the IME request passes `geo.x` so the overlay is positioned in
-/// the text area rather than at the widget's absolute left edge.
+/// Compute the caret rectangle at `(line, col)` in the text area, accounting for internal scroll.
+/// `fallback_x` is used when no layout run is found: the drawn caret passes `0.0` (outside the
+/// clip) and the IME request `geo.x`.
 fn cursor_rect(
     buffer: &cosmic_text::Buffer,
     geo: &TextGeometry,
@@ -3640,8 +3342,7 @@ fn cursor_rect(
     }
 }
 
-/// Anchor for the IME request: the caret, or the selection start when a
-/// selection is active (the caret end not drawn by `draw_cursor`).
+/// Anchor for the IME request: the caret, or the selection start when one is active.
 fn ime_caret_rect(
     buffer: &cosmic_text::Buffer,
     geo: &TextGeometry,
@@ -3687,8 +3388,7 @@ fn draw_cursor<Renderer>(
     }
 }
 
-/// Returns `true` if the key is a cursor-movement key (arrow keys,
-/// Home, End, PageUp, PageDown).
+/// Whether the key is a cursor-movement key (arrows, Home, End, PageUp, PageDown).
 const fn is_cursor_movement_key(key: &key::Key) -> bool {
     matches!(
         key,
@@ -3705,12 +3405,8 @@ const fn is_cursor_movement_key(key: &key::Key) -> bool {
     )
 }
 
-/// Map a keyboard key + modifiers to an [`EditorAction`].
-///
-/// `has_text` is `true` when the `KeyPressed` event carried a non-empty
-/// `text` field (dead key / IME / AltGr composition). Only used for
-/// distinguishing AltGr from shortcuts on non-macOS — character insertion
-/// itself is handled in `on_event`.
+/// Map a key + modifiers to an [`EditorAction`]. `has_text` is true when the event carried text
+/// (dead key / IME / AltGr), used only to tell AltGr from shortcuts on non-macOS.
 #[expect(clippy::too_many_lines)]
 fn map_key_to_action(
     key: &key::Key,
@@ -3721,18 +3417,13 @@ fn map_key_to_action(
     code_mode: bool,
     enter: EnterBehavior,
 ) -> Option<EditorAction> {
-    // On macOS, platform shortcuts use Cmd only, not Ctrl.
-    // Ctrl is reserved for emacs-style shortcuts (Ctrl+F/B/A/E/etc.)
-    // and terminal conventions. On other platforms, Ctrl triggers
-    // platform shortcuts alongside the Windows/Super key.
+    // On macOS platform shortcuts use Cmd only; Ctrl is emacs-style. Elsewhere both trigger them.
     let km = super::detect_keyboard_mods(modifiers);
     let platform_mod = km.is_nav_platform_mod();
     let shift = modifiers.shift();
     let alt = modifiers.alt();
 
-    // On non-macOS, AltGr (Ctrl+Alt) produces text — treat it as character
-    // input, not a shortcut. `.altgr_active` is always false on macOS, and a
-    // keypress with no text is never character input.
+    // On non-macOS AltGr (Ctrl+Alt) produces text, so it is character input, not a shortcut.
     let altgr_active = km.altgr_active && has_text;
 
     let mv = |dir, sel| {
@@ -3781,13 +3472,9 @@ fn map_key_to_action(
                 (key::Named::Backspace, true, false, false) => Some(EditorAction::DeleteWordBack),
                 (key::Named::Delete, true, false, false) => Some(EditorAction::DeleteWordForward),
 
-                // Enter / Shift+Enter behaviour depends on the widget mode:
-                // single-line fields submit (or no-op), multi-line fields either
-                // insert a newline or submit based on `enter`. Shift+Enter always
-                // inserts a newline in multi-line submit mode. The find/replace
-                // bar has its own Shift+Enter binding (FindPrev) handled at the
-                // subscription level in editor.rs; that path is unaffected.
-                // (Alt+Enter and platform-mod+Enter stay unbound below.)
+                // Enter/Shift+Enter depend on the mode: single-line fields submit, multi-line ones
+                // insert or submit per `enter`; Shift+Enter always inserts in multi-line submit
+                // mode.
                 (key::Named::Enter, false, shift, false) => {
                     if single_line {
                         if shift {
@@ -3809,15 +3496,9 @@ fn map_key_to_action(
                 // Space — defensive: some platforms may deliver space as Named
                 (key::Named::Space, false, false, false) => Some(EditorAction::Insert(' ')),
 
-                // Tab / Shift+Tab
-                // NOTE: On macOS, Ctrl+Tab and Ctrl+Shift+Tab should NOT trigger
-                // Indent/Unindent since the editor.rs subscription uses Ctrl+Tab
-                // for tab switching and Ctrl+Shift+Tab for reverse tab switching.
-                // The control() guard prevents that conflict. The code editor owns
-                // Tab→Indent itself; single-line fields instead emit a focus-only
-                // action that the page maps to `operation::focus_next` /
-                // `focus_previous` (emitted only when the field is actually
-                // focused, courtesy of the on_event focus gate below).
+                // Tab / Shift+Tab. macOS Ctrl+Tab belongs to the page's tab switching, so the
+                // control() guard keeps it from Indent; single-line fields emit a focus-only
+                // action.
                 (key::Named::Tab, false, false, false)
                     if !modifiers.control() && single_line && !code_mode =>
                 {
@@ -3844,8 +3525,7 @@ fn map_key_to_action(
         }
         key::Key::Unidentified => None,
         key::Key::Character(ch) => {
-            // All shortcut matching uses to_latin() to work with any
-            // keyboard layout (Cyrillic, Greek, etc.).
+            // Match on `to_latin()` so any keyboard layout (Cyrillic, Greek) works.
             let latin = key.to_latin(physical_key);
 
             // Mac-specific emacs shortcuts (Ctrl, not Cmd). Code-only.
@@ -3867,9 +3547,7 @@ fn map_key_to_action(
                 }
             }
 
-            // SelectAll via platform mod + A
-            // Guard: !altgr_active prevents AltGr+A (on non-macOS) from
-            // triggering SelectAll.
+            // SelectAll via platform mod + A; `!altgr_active` keeps AltGr+A from triggering it.
             if !altgr_active && latin == Some('a') && platform_mod && !shift {
                 return Some(EditorAction::SelectAll);
             }
@@ -3890,9 +3568,8 @@ fn map_key_to_action(
                 return Some(EditorAction::DuplicateLine);
             }
 
-            // Undo / Redo via platform mod + Z / Shift + Z. Non-code mode only:
-            // the code editor keeps its own subscription-driven undo. Gated on
-            // `!code_mode` so the code-editor path is untouched.
+            // Undo / Redo via platform mod + Z / Shift+Z, non-code mode only (the code editor has
+            // its own subscription-driven undo).
             if !code_mode && !altgr_active && latin == Some('z') {
                 if km.is_shortcut_platform_mod() {
                     if shift {
@@ -3902,11 +3579,10 @@ fn map_key_to_action(
                 }
             }
 
-            // Fallback: character input with no non-Shift modifier. Use the character from the
-            // event, not `key.to_latin()`, which maps Cyrillic/Greek/CJK to their physical-key
-            // Latin equivalents. `!modifiers.control()` keeps macOS Ctrl-only combos from
-            // falling through after the emacs block; elsewhere `platform_mod` already includes
-            // `control()`, so it is redundant but harmless.
+            // Character input with no non-Shift modifier: use the event's character, not
+            // `key.to_latin()`, which maps Cyrillic/Greek/CJK to their physical Latin keys.
+            // `!modifiers.control()` keeps macOS Ctrl-only combos from falling through; elsewhere
+            // `platform_mod` already covers it.
             if !platform_mod && !modifiers.control() {
                 if let Some(c) = ch.chars().next() {
                     if !c.is_control() {

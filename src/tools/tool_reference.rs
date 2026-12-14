@@ -1,38 +1,28 @@
-//! The on-demand detail behind every tool's short standing description.
-//!
-//! A tool's standing description answers three things only — how to use it, why, and what it
-//! returns — and ends with one pointer here. Everything else (output vocabulary, per-action
-//! nuance, edge cases) lives in `src/prompt/reference/{tool}.md`, fetched whole by this tool.
-//! One shared entry point rather than a `reference` action on thirty tools: the model is told
-//! about exactly one way to ask, and adding the detail costs one optional argument.
-//!
-//! The text arrives whole — [`Tool::preserve_full_output`] — because the output budget would
-//! otherwise truncate a reference mid-sentence.
+//! The on-demand detail behind every tool's short standing description: everything else lives in
+//! `src/prompt/reference/{tool}.md`, fetched whole so the budget cannot truncate it mid-sentence.
+//! One shared entry point rather than a `reference` action on thirty tools: the model is told about
+//! exactly one way to ask, and adding the detail costs one optional argument.
 use serde_json::json;
 
 use crate::Tool;
 
-/// The asset directory the references live in, under the embedded prompt assets.
+/// The asset directory the references live in.
 const PREFIX: &str = "reference/";
 
-/// The one pointer asset a composed description ends with, filled with the tool's own name, so
-/// every tool asks the same way.
+/// The pointer asset a composed description ends with.
 const POINTER_ASSET: &str = "tool/reference_pointer.md";
 
-/// Tools that already answer for themselves: their own `reference` action returns their detail,
-/// so the shared entry point refuses to become a second route to the same text.
+/// Tools whose own `reference` action returns their detail.
 const SELF_SERVING: &[&str] = &["mahbot_config", "workspace", "hyperframes"];
 
-/// The reference text of one tool, or `None` when that tool keeps none here.
 #[must_use]
 pub(crate) fn text(tool: &str) -> Option<String> {
     crate::prompt::prompt_asset(&format!("{PREFIX}{tool}.md"))
         .map(|text| text.trim_end().to_owned())
 }
 
-/// The tool name a model's argument names: surrounding whitespace, quotes, backticks and a
-/// trailing sentence mark are not part of it, and a legacy alias (`read_file`) resolves to the
-/// tool that answers for it.
+/// The tool name an argument names: quotes and a trailing sentence mark stripped, a legacy alias
+/// resolved.
 #[must_use]
 pub(crate) fn resolve(tool: &str) -> String {
     let bare = tool.trim().trim_matches(|c: char| {
@@ -41,8 +31,7 @@ pub(crate) fn resolve(tool: &str) -> String {
     crate::tools::normalize_tool_name(&bare.to_ascii_lowercase()).to_owned()
 }
 
-/// The line a standing description ends with: the one route to that tool's detail. Rendered from
-/// one asset, and shown as the arguments themselves, so a model can pass what it reads unchanged.
+/// The line a standing description ends with: one asset, shown as the arguments themselves.
 #[must_use]
 pub(crate) fn pointer(tool: &str) -> String {
     crate::prompt::substitute(
@@ -53,18 +42,13 @@ pub(crate) fn pointer(tool: &str) -> String {
     .to_owned()
 }
 
-/// Whether a tool keeps its detail in `src/prompt/reference/{name}.md`: everything but this tool
-/// and the three that answer for themselves. A tool whose description is `standing` must have
-/// that asset.
+/// Whether a tool keeps its detail in `src/prompt/reference/{name}.md`.
 #[must_use]
 pub(crate) fn keeps_detail(tool: &str) -> bool {
     tool != ReferenceTool::NAME && !SELF_SERVING.contains(&tool)
 }
 
-/// A tool's standing description: its own text, then that pointer. Generated here rather than
-/// written into each asset, so every tool asks the same way and the wording lives in one place. A
-/// tool that answers for itself carries its own pointer instead, and this one has nothing behind
-/// itself to point at.
+/// A tool's standing description: its own text, then that pointer.
 #[must_use]
 pub(crate) fn standing(tool: &str, body: &str) -> String {
     let body = body.trim_end();
@@ -75,27 +59,20 @@ pub(crate) fn standing(tool: &str, body: &str) -> String {
 }
 
 pub(crate) struct ReferenceTool {
-    /// The tools the caller holds — the only references it may ask for. Handing out the detail of
-    /// a capability a role's toolset withholds would document what that role cannot do.
+    /// The tools the caller holds — the only references it may ask for.
     holders: Vec<&'static str>,
-    /// Whether this caller's `send` takes the owner's own arguments, `extract` and `for`. The
-    /// shared `send` reference documents neither, so their detail is appended only for a holder
-    /// that can pass them: a holder without them reads everything it can reach and learns nothing
-    /// of either.
+    /// Whether this caller's `send` takes the owner's own `extract` and `for`.
     owner_arguments: bool,
 }
 
-/// The detail a holder of the owner's own `send` arguments may read on top of the shared
-/// reference, by tool, in the order it is appended. Kept as a table so the rule reads as
-/// deliberate: the shared `send` reference names neither argument, and only a caller whose
-/// toolset declares them is handed these assets.
+/// The detail a holder of the owner's own `send` arguments may read on top.
 const ARGUMENT_DETAIL: &[(&str, &[&str])] = &[(
     "send",
     &["reference/send_extract.md", "reference/send_for.md"],
 )];
 
 impl ReferenceTool {
-    /// This tool's own name: it keeps no detail behind itself, so it asks no pointer of its own.
+    /// This tool's own name.
     pub(crate) const NAME: &'static str = "reference";
 
     #[must_use]
@@ -106,8 +83,7 @@ impl ReferenceTool {
         }
     }
 
-    /// One tool's reference, with the detail only a holder of the owner's own arguments may read
-    /// appended.
+    /// One tool's reference, scoped to the caller's arguments.
     fn scoped(&self, tool: &str, text: String) -> String {
         let Some((_, assets)) = ARGUMENT_DETAIL.iter().find(|(name, _)| *name == tool) else {
             return text;
@@ -120,8 +96,7 @@ impl ReferenceTool {
         })
     }
 
-    /// The index an argument-less call answers with: the names this caller can ask for, so
-    /// discovery never needs a guess. A tool that answers for itself is not one of them.
+    /// The index an argument-less call answers with.
     fn index(&self) -> String {
         let names = self.askable();
         if names.is_empty() {
@@ -133,7 +108,6 @@ impl ReferenceTool {
         )
     }
 
-    /// The holders that keep their detail here.
     fn askable(&self) -> Vec<&'static str> {
         self.holders
             .iter()
@@ -165,12 +139,12 @@ impl Tool for ReferenceTool {
         false
     }
 
-    /// A reference is read to be followed, not skimmed: the ~5 KB budget would cut it mid-rule.
+    /// A reference is read to be followed: the ~5 KB budget would cut it.
     fn preserve_full_output(&self) -> bool {
         true
     }
 
-    /// A set holding nothing to offer is not advertised: its index would name no tool.
+    /// A set with nothing to offer is not advertised: its index would name no tool.
     fn is_advertised(&self) -> bool {
         self.holders.iter().any(|name| keeps_detail(name))
     }
@@ -188,8 +162,7 @@ impl Tool for ReferenceTool {
             &args,
             "this tool takes only `tool`",
         )?;
-        // A provider padding an optional argument sends `null` for it; that, an empty name and a
-        // name that is only punctuation are all the omitted argument, not a lookup.
+        // A provider padding an optional argument sends `null`, which is the omitted argument.
         let Some(named) = args.get("tool").filter(|value| !value.is_null()) else {
             return Ok(self.index());
         };
@@ -205,8 +178,7 @@ impl Tool for ReferenceTool {
                 "`reference` is this tool: call it with no `tool` for the index of names"
             );
         }
-        // The holder check comes first: a tool this caller does not have is never named, even
-        // when it would answer for itself.
+        // The holder check comes first: a tool this caller lacks is never named.
         if !self.holders.contains(&tool.as_str()) {
             anyhow::bail!("no reference for `{tool}` — {}", self.index());
         }
@@ -231,8 +203,7 @@ mod tests {
     use crate::Role;
     use crate::tools::WebSearchTool;
 
-    /// Every tool the product can offer, unfiltered — `is_advertised` is a runtime filter, not a
-    /// property of the set — plus the configured `web_search`, which no static set holds.
+    /// Every tool the product can offer, unfiltered, plus the configured `web_search`.
     fn all_tools() -> Vec<Box<dyn Tool>> {
         let ws = crate::workspace::test_ws("reference");
         let mut by_name: BTreeMap<&'static str, Box<dyn Tool>> = BTreeMap::new();
@@ -240,7 +211,6 @@ mod tests {
             if role == Role::Custom {
                 continue;
             }
-            // The owner's account builds the widest set; every other role ignores it.
             for tool in role.tools(&ws, &AccountTools::admin(), Arc::default()) {
                 by_name.insert(tool.name(), tool);
             }
@@ -255,9 +225,7 @@ mod tests {
         by_name.into_values().collect()
     }
 
-    /// A tool whose description points at the reference must have a non-empty asset behind it: a
-    /// misnamed, missing or emptied `reference/{name}.md` would ship a dead pointer or a blank
-    /// answer.
+    /// A tool that points at the reference must have a non-empty asset behind it.
     #[test]
     fn every_tool_that_points_at_a_reference_has_one() {
         for tool in all_tools() {
@@ -289,8 +257,7 @@ mod tests {
         }
     }
 
-    /// The self-serving list is the schemas' own statement, not a list to keep by hand: a tool
-    /// declaring a `reference` action answers for itself, and one that does not cannot.
+    /// The self-serving list is the schemas' own statement.
     #[test]
     fn the_self_serving_list_matches_the_schemas() {
         let mut declared = Vec::new();
@@ -309,8 +276,7 @@ mod tests {
         );
     }
 
-    /// A reference is only handed to a holder of that tool: a role's toolset withholds a
-    /// capability by withholding its tool, and its documentation goes with it.
+    /// A reference is handed only to a holder of that tool.
     #[tokio::test]
     async fn the_reference_is_scoped_to_the_callers_tools() {
         let ws = crate::workspace::test_ws("reference");
@@ -345,17 +311,13 @@ mod tests {
             );
         }
 
-        // A set with nothing to offer — empty, or only tools that answer for themselves — is not
-        // advertised at all: its index would name no tool.
+        // A set with nothing to offer is not advertised at all.
         assert!(!ReferenceTool::new(Vec::new(), false).is_advertised());
         assert!(!ReferenceTool::new(vec!["workspace"], false).is_advertised());
         assert!(engineer.is_advertised());
     }
 
-    /// The owner's argument detail reaches only a holder whose `send` takes those arguments: the
-    /// shared `send` reference documents neither `extract` nor `for` — nor where a chain step that
-    /// names no folder works — so a holder without them reads everything it can reach and learns
-    /// nothing of any of it.
+    /// The owner's argument detail reaches only a holder whose `send` takes those arguments.
     #[tokio::test]
     async fn the_argument_detail_reaches_only_a_holder_that_can_use_it() {
         let ws = crate::workspace::test_ws("reference");
@@ -373,7 +335,7 @@ mod tests {
             .execute(&ws, serde_json::json!({"tool": "send"}))
             .await
             .expect("a held tool's reference arrives");
-        // Every asset the table keeps for `send`, in order, appended whole to the shared reference.
+        // Every asset the table keeps for `send`, in order.
         let mut expected = plain;
         for asset in ARGUMENT_DETAIL.iter().flat_map(|(_, assets)| *assets) {
             expected.push_str("\n\n");

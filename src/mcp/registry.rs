@@ -1,16 +1,13 @@
 //! The official MCP registry: a search over `registry.modelcontextprotocol.io` and the listing the
-//! command line prints.
+//! command line prints — one line per server, the latest version only, followed by a ready-to-run
+//! `add` line where this product can add the server. An SSE-only server is named as the retired
+//! transport it speaks; a package type this product does not run is named with the command that
+//! runs it.
 //!
-//! The listing is one line per server — the search asks for the latest version only — followed by a
-//! ready-to-run `add` line, but only where this product can actually add the server. An SSE-only
-//! server is named as the retired transport it speaks instead of being printed as a command `add`
-//! would refuse. A package type is a publisher's free string, so a type this product does not run
-//! is named with the command that runs it.
-//!
-//! The `add` line carries what the registry declares the server needs: its arguments (the runner's
-//! own, then the package's), the environment variables it requires, and the package version those
-//! declarations belong to. A line missing any of them hands the assistant a connection that cannot
-//! start, or one that describes a different version than it installs.
+//! The `add` line carries what the registry declares the server needs — its arguments (the runner's
+//! own, then the package's), the required environment variables, and the version they belong to. A
+//! line missing any of them hands the assistant a connection that cannot start, or one describing a
+//! different version than it installs.
 
 use std::fmt::Write as _;
 
@@ -19,18 +16,16 @@ use serde_json::Value;
 
 use super::render::one_line;
 
-/// The registry's search endpoint.
 const SEARCH_URL: &str = "https://registry.modelcontextprotocol.io/v0/servers";
 
-/// How many results to ask for.
 const LIMIT: &str = "10";
 
 pub(crate) async fn search(query: &str) -> Result<String> {
     let mut url = url::Url::parse(SEARCH_URL).context("the registry address")?;
     url.query_pairs_mut()
         .append_pair("search", query)
-        // One record per server: without this the registry answers one per published version,
-        // ordered by version text, so the declarations read would be the oldest version's.
+        // One record per server: the registry otherwise answers one per version, so the
+        // declarations read would be the oldest's.
         .append_pair("version", "latest")
         .append_pair("limit", LIMIT);
     let client = crate::util::http::build_http_client(std::time::Duration::from_secs(30));
@@ -51,7 +46,6 @@ pub(crate) async fn search(query: &str) -> Result<String> {
     Ok(render(&body, query))
 }
 
-/// The listing one registry answer renders to.
 fn render(body: &Value, query: &str) -> String {
     let servers = body["servers"].as_array().cloned().unwrap_or_default();
     if servers.is_empty() {
@@ -61,8 +55,7 @@ fn render(body: &Value, query: &str) -> String {
     let mut out = String::new();
     for entry in servers {
         let server = entry.get("server").unwrap_or(&entry);
-        // Publisher-controlled text is one line: a newline could forge a second `add:` line the
-        // assistant is told to run.
+        // Publisher-controlled text is one line: a newline could forge a second `add:` line.
         let name = one_line(server["name"].as_str().unwrap_or("(unnamed)"));
         if !seen.insert(name.clone()) {
             continue;
@@ -99,8 +92,8 @@ fn render(body: &Value, query: &str) -> String {
         } else if let Some(remote) = remotes.and_then(|remotes| remotes.first())
             && let Some(url) = remote["url"].as_str()
         {
-            // Only a `sse` remote is the retired transport by name; any other kind is a transport
-            // this client does not speak either, and the reason says which.
+            // Only a `sse` remote is the retired transport by name; any other kind is one this
+            // client does not speak.
             let kind = remote["type"].as_str().unwrap_or("unknown");
             if kind == "sse" {
                 let _ = writeln!(
@@ -117,8 +110,7 @@ fn render(body: &Value, query: &str) -> String {
                 );
             }
         } else if let Some(packages) = server["packages"].as_array() {
-            // A server may publish several packages: the first one this product can add is the
-            // line, and only when none can be added is the first reason printed.
+            // The first addable package is the line; only when none is does the first reason print.
             let mut addable: Option<(String, &Value)> = None;
             let mut reason: Option<String> = None;
             for package in packages {
@@ -139,8 +131,7 @@ fn render(body: &Value, query: &str) -> String {
                     let _ = writeln!(out, "  then fill what only you can: {}", missing.join(", "));
                 }
             } else if let Some(reason) = reason {
-                // Why none of the packages gets a line, in its own words: a registry type this
-                // product does not run is a different answer from an argument it cannot spell.
+                // Why none of the packages gets a line, in its own words.
                 let _ = writeln!(out, "  ({reason})");
             }
         }
@@ -148,9 +139,8 @@ fn render(body: &Value, query: &str) -> String {
     out.trim_end().to_string()
 }
 
-/// Why a Streamable HTTP remote cannot be added as printed, or `None` when it can. `add` refuses a
-/// URL its grammar cannot parse or its screen rejects, and this client sends one header — a bearer
-/// `Authorization` — so a different required header leaves a connection that cannot authenticate.
+/// Why a Streamable HTTP remote cannot be added as printed, or `None`: `add` refuses a URL it
+/// cannot parse or screen, and this client sends only a bearer `Authorization`.
 fn remote_problem(remote: &Value) -> Option<String> {
     let url = remote["url"].as_str().unwrap_or_default();
     if url.contains('{') || url.contains('}') || url::Url::parse(url).is_err() {
@@ -159,7 +149,6 @@ fn remote_problem(remote: &Value) -> Option<String> {
             one_line(url)
         ));
     }
-    // The one screen `add` applies, so a URL it would refuse is never printed as a command.
     if let Err(error) = super::transport::validate_server_url(url) {
         return Some(one_line(&error.to_string()));
     }
@@ -173,7 +162,6 @@ fn remote_problem(remote: &Value) -> Option<String> {
         })
 }
 
-/// The names of the headers a remote declares as required.
 fn required_headers(remote: &Value) -> impl Iterator<Item = &str> {
     remote["headers"]
         .as_array()
@@ -183,30 +171,23 @@ fn required_headers(remote: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|header| header["name"].as_str())
 }
 
-/// Whether a remote declares the one header this client can send.
 fn needs_authorization(remote: &Value) -> bool {
     required_headers(remote).any(|name| name.eq_ignore_ascii_case("authorization"))
 }
 
-/// What a registry package's `add` line is, or why this product cannot print one.
 pub(crate) enum AddLine {
-    /// The command, every word quoted for the shell.
     Command(String),
-    /// The sentence a search result prints instead.
     Unavailable(String),
 }
 
-/// The sentence a package gets when one of its declared arguments begins with the escape itself: no
-/// spelling the command line reads back as that value exists.
 const INEXPRESSIBLE_ARGUMENT: &str =
     "a declared argument begins with `./@`, which the command line cannot read back as itself";
 
 /// The `add` line for one registry package, every word quoted for the shell — or the sentence to
 /// print instead, when this product does not run the package or cannot spell one of its arguments
-/// the way the command line reads it back. The target is the runner (`uvx`) or the npm package the
-/// product's own bun runs, pinned to the version the declarations describe; the arguments are the
-/// ones the registry declares, the runner's first, and the environment is every variable the
-/// server requires.
+/// the way the command line reads it back. The target is the runner or the npm package, pinned to
+/// the version the declarations describe; the arguments are the ones the registry declares, the
+/// runner's first, and the environment is every variable the server requires.
 pub(crate) fn package_add_line(short: &str, package: &Value) -> AddLine {
     // A publisher's type is a free string — `npm`, `pypi`, `oci`, `mcpb`, anything — so it is
     // named as written and never spelled into an article.
@@ -218,7 +199,7 @@ pub(crate) fn package_add_line(short: &str, package: &Value) -> AddLine {
         return not_addable(kind, "with no identifier to install");
     };
     // An unpinned `bun x`/`uvx` fetches whatever is latest, whose arguments and environment may
-    // differ from the ones this line is built from.
+    // differ from this line's.
     let version = package["version"]
         .as_str()
         .filter(|version| !version.is_empty() && *version != "latest");
@@ -231,9 +212,8 @@ pub(crate) fn package_add_line(short: &str, package: &Value) -> AddLine {
         "--server".to_string(),
         short.to_string(),
     ];
-    // The declared arguments, in the order the command line must carry them: `bun x
-    // <package>@<version> <args>` — the package is the target, so every argument follows it — or
-    // `uvx <runtime args> <package>==<version> <package args>`, the runner's own flags first.
+    // The declared arguments in the order the command line must carry them: `bun x <pkg>@<version>
+    // <args>`, or `uvx <runtime args> <pkg>==<version> <package args>`.
     let arguments: Vec<String> = match kind {
         "npm" => {
             words.push("--target".to_string());
@@ -279,8 +259,8 @@ pub(crate) fn package_add_line(short: &str, package: &Value) -> AddLine {
     )
 }
 
-/// The sentence a package gets when this product has no command to print for it: the publisher's
-/// own type, read as written, the reason it has none, and the command that adds one by hand.
+/// The sentence a package gets when this product has no command to print: the publisher's type, the
+/// reason, and the command that adds one by hand.
 fn not_addable(kind: &str, cause: &str) -> AddLine {
     AddLine::Unavailable(format!(
         "the registry lists this package as `{}`, {cause} — add the command that runs it with \
@@ -289,14 +269,12 @@ fn not_addable(kind: &str, cause: &str) -> AddLine {
     ))
 }
 
-/// One `--arg` value as the command line reads it back, or `None` when it cannot be spelled. `--arg`
-/// has a file form — an occurrence beginning with `@` names a file holding the entries — so a value
-/// that begins with `@` is escaped the way that grammar spells it. A value that itself begins `./@`
-/// cannot be expressed, because the escape would strip it: no line is printed that would run
-/// differently from what it says.
+/// One `--arg` value as the command line reads it back, or `None` when it cannot be spelled.
+/// `--arg` has a file form — a value beginning with `@` names a file holding the entries — so a
+/// value that begins with `@` is escaped the way that grammar spells it. A value that itself
+/// begins `./@` cannot be expressed, because the escape would strip it: no line is printed that
+/// would run differently from what it says.
 fn argument_word(value: &str) -> Option<String> {
-    // Replaced before the escape is chosen: a newline before the `@` would otherwise be hidden
-    // inside the quoting and read as the file form anyway.
     let value = unbroken(value);
     if value.starts_with("./@") {
         return None;
@@ -308,10 +286,9 @@ fn argument_word(value: &str) -> Option<String> {
     })
 }
 
-/// The words one argument list the registry declares (`runtimeArguments` or `packageArguments`)
-/// contributes to a command line, in order: a named argument's flag then its value, a positional
-/// one's value. An argument the registry leaves for the user to fill contributes nothing — the
-/// printed line has no value to give it — and is named by
+/// The words one declared argument list (`runtimeArguments` or `packageArguments`) contributes, in
+/// order: a named argument's flag then its value, a positional one's value. An argument the
+/// registry leaves for the user to fill contributes nothing and is named by
 /// [`required_arguments_without_value`] instead.
 fn argument_values(package: &Value, field: &str) -> Vec<String> {
     package[field]
@@ -338,8 +315,6 @@ fn argument_values(package: &Value, field: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A named argument's flag. The schema says `name` includes its leading dashes; a publisher that
-/// omits them still means a flag.
 fn flag(name: &str) -> String {
     if name.starts_with('-') {
         name.to_string()
@@ -348,9 +323,7 @@ fn flag(name: &str) -> String {
     }
 }
 
-/// The required arguments the `add` line cannot give a value to. `--arg` has no empty form, so the
-/// line leaves them out and names them: the assistant supplies them with `update` once it knows
-/// them.
+/// The required arguments the `add` line cannot give a value to; the line names them for `update`.
 fn required_arguments_without_value(package: &Value) -> Vec<String> {
     ["runtimeArguments", "packageArguments"]
         .into_iter()
@@ -368,10 +341,10 @@ fn required_arguments_without_value(package: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The environment variables a package declares as required, with the value the `add` line gives
-/// them: the declared default, or empty for the assistant to fill. A secret's default is never
-/// printed, and a name the product's `--env` grammar cannot express is left out rather than printed
-/// as a flag `add` would refuse.
+/// The environment variables a package declares as required, with the value the line gives them:
+/// the declared default, or empty for the assistant to fill. A secret's default is never printed,
+/// and a name the product's `--env` grammar cannot express is left out rather than printed as a
+/// flag `add` would refuse.
 fn required_environment(package: &Value) -> Vec<(String, String)> {
     package["environmentVariables"]
         .as_array()
@@ -396,8 +369,7 @@ fn required_environment(package: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// The required variables the `add` line leaves empty, so the assistant knows what only it can
-/// supply before the server can start.
+/// The required variables the `add` line leaves empty, for the assistant to supply.
 fn required_environment_without_default(package: &Value) -> Vec<String> {
     required_environment(package)
         .into_iter()
@@ -406,18 +378,16 @@ fn required_environment_without_default(package: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Everything the `add` line leaves for the assistant to supply: the required environment variables
-/// with no default, and the required arguments with no value.
+/// Everything the `add` line leaves for the assistant to supply.
 fn required_without_value(package: &Value) -> Vec<String> {
     let mut missing = required_environment_without_default(package);
     missing.extend(required_arguments_without_value(package));
     missing
 }
 
-/// The connection name a registry entry suggests. The registry name is unique; the last segment is
-/// not (`.../mcp` is common, and `add` refuses a duplicate), so the whole name is kept with `/` as
-/// `-`, reduced to the characters a connection name allows and capped at its length — the tail is
-/// kept, because that is the part that tells one server from another.
+/// The connection name a registry entry suggests: the whole name with `/` as `-`, capped at 64 with
+/// the tail kept, because that is what tells one server from another. The registry name is unique,
+/// the last segment is not (`.../mcp` is common, and `add` refuses a duplicate).
 fn short_name(name: &str) -> String {
     let mut reduced: String = name
         .chars()
@@ -438,18 +408,14 @@ fn short_name(name: &str) -> String {
     }
 }
 
-/// A value a printed command must carry as declared: only its line breaks become spaces, so the
-/// command stays on one line and every other byte is the value's own — [`one_line`] collapses and
-/// defuses, which would change what the command means.
+/// A value a printed command must carry as declared: only its line breaks become spaces, so every
+/// other byte is the value's own.
 fn unbroken(value: &str) -> String {
     value.replace(['\n', '\r'], " ")
 }
 
-/// One word as a shell must see it: bare when it is a plain word, quoted otherwise, so a URL's `&`
-/// or an argument's space reaches the command whole.
+/// One word as a shell must see it: bare when plain, quoted otherwise.
 fn word(value: &str) -> String {
-    // One line: a newline inside a value would break the command across lines in the text the
-    // assistant reads, even where quoting keeps the shell whole.
     let value = unbroken(value);
     let plain = !value.is_empty()
         && value
@@ -467,10 +433,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The `add` line carries what the registry declares the server needs: the runner's arguments,
-    /// the package's own, and every required environment variable. A secret's declared default is
-    /// never printed, and a required variable with no default is left for the assistant to fill and
-    /// named as such.
+    /// The `add` line carries what the registry declares: the runner's arguments, the package's
+    /// own, and every required variable. A secret's default is never printed.
     #[test]
     fn an_add_line_carries_the_declared_arguments_and_required_environment() {
         let body = json!({
@@ -511,7 +475,6 @@ mod tests {
         );
     }
 
-    /// A URL with a query is one shell word, not a command the shell splits at `&`.
     #[test]
     fn a_remote_url_is_quoted_for_the_shell() {
         let body = json!({
@@ -529,7 +492,7 @@ mod tests {
     }
 
     /// A remote `add` would refuse — a URL template or a required header this product cannot send —
-    /// is named instead of printed, and a bearer-token server says how to supply the token.
+    /// is named instead of printed.
     #[test]
     fn a_remote_the_product_cannot_use_is_named_instead_of_printed() {
         let body = json!({
@@ -569,8 +532,8 @@ mod tests {
         );
     }
 
-    /// Publisher-controlled text reaches the listing as one line: a newline in a name, a
-    /// description, a header, a transport type or a registry type cannot forge a second `add:` line.
+    /// Publisher-controlled text reaches the listing as one line: nothing can forge a second `add:`
+    /// line.
     #[test]
     fn publisher_text_cannot_forge_a_second_line() {
         let body = json!({
@@ -602,9 +565,8 @@ mod tests {
         );
     }
 
-    /// A package this product does not run, or one whose argument the command line cannot read back
-    /// as itself, is named in its own words — and no `add:` line is printed for it, because a line
-    /// that would run differently from what it says is worse than none.
+    /// A package this product does not run, or one whose argument cannot be read back as itself, is
+    /// named in its own words.
     #[test]
     fn a_package_the_command_line_cannot_express_gets_no_add_line() {
         let unsupported = json!({ "registryType": "oci", "identifier": "acme/mcp" });
@@ -619,8 +581,6 @@ mod tests {
             "the reason names the registry type and the way forward: {reason}"
         );
 
-        // A type this product does run, but a package that names nothing to install: the type is
-        // not what stands in the way, and the sentence does not claim it is.
         let nameless = json!({ "registryType": "npm" });
         let AddLine::Unavailable(reason) = package_add_line("acme", &nameless) else {
             panic!("a package with no identifier gets no line");

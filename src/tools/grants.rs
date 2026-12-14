@@ -1,13 +1,11 @@
-//! Tool grants: the grammar of a custom role's `custom_roles.tools` column, and the kind vocabulary
-//! of the dispatch tools.
+//! Tool grants: the grammar of a custom role's `custom_roles.tools` column, and the dispatch tools'
+//! kind vocabulary.
 //!
-//! One entry is `"tool"` (the tool with its narrowest kind), `"tool:kind1,kind2"` (the named kinds),
-//! `"custom:<script>"` — one script from the admin's `shared` folder, which is also the only way a
-//! role holds the `custom` dispatcher — or `"mcp:<server>"`, one MCP connection, which is the only
-//! way a guest or a custom role holds the `mcp` dispatcher. [`kinds_of`] is the single source of
-//! each dispatch tool's kind vocabulary — the same const arrays the tool enums expose
-//! ([`AnalyzeDepth::STRS`], [`Addressee::STRS`]) — so a kind can never be advertised by a tool it
-//! does not exist on. The catalog a role may be given is decided elsewhere
+//! One entry is `"tool"` (with its narrowest kind), `"tool:kind1,kind2"`, `"custom:<script>"` — one
+//! script from the admin's `shared` folder, the only way a role holds the `custom` dispatcher — or
+//! `"mcp:<server>"`, one MCP connection, the only way a guest or custom role holds `mcp`.
+//! [`kinds_of`] is the single source of each dispatch tool's kind vocabulary, so a kind can never
+//! be advertised by a tool without it. The catalog a role may be given is decided elsewhere
 //! ([`crate::Role::custom_role_tool_catalog`]); this module owns the grammar and the vocabulary
 //! only.
 
@@ -17,10 +15,10 @@ use crate::tools::analyze::AnalyzeDepth;
 use crate::tools::custom::is_tool_name;
 use crate::tools::send::Addressee;
 
-/// The prefix that makes an entry name one custom script rather than a tool.
+/// Names one custom script rather than a tool.
 const SCRIPT_PREFIX: &str = "custom:";
 
-/// The prefix that makes an entry name one MCP connection rather than a tool.
+/// Names one MCP connection rather than a tool.
 const CONNECTION_PREFIX: &str = "mcp:";
 
 /// One stored entry.
@@ -35,7 +33,7 @@ pub(crate) enum Grant {
 }
 
 impl Grant {
-    /// The tool this entry names; `None` for a script or a connection entry.
+    /// The tool named; `None` for a script or a connection.
     #[must_use]
     pub(crate) fn tool(&self) -> Option<&str> {
         match self {
@@ -44,7 +42,7 @@ impl Grant {
         }
     }
 
-    /// The script this entry names; `None` for a tool or a connection entry.
+    /// The script named; `None` for a tool or a connection.
     #[must_use]
     pub(crate) fn script(&self) -> Option<&str> {
         match self {
@@ -53,7 +51,7 @@ impl Grant {
         }
     }
 
-    /// The connection this entry names; `None` for a tool or a script entry.
+    /// The connection named; `None` for a tool or a script.
     #[must_use]
     pub(crate) fn connection(&self) -> Option<&str> {
         match self {
@@ -62,9 +60,8 @@ impl Grant {
         }
     }
 
-    /// Whether the two entries name the same thing: a tool by its name (its kinds are its interface,
-    /// not its identity), a script by its name, or a connection by its server. The three kinds never
-    /// collide, whatever they are called.
+    /// Whether the two entries name the same thing: a tool by name, a script by name, a connection
+    /// by server.
     #[must_use]
     pub(crate) fn names_the_same(&self, other: &Self) -> bool {
         match (self, other) {
@@ -115,8 +112,7 @@ pub(crate) fn connections_of(entries: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The scripts a stored list names, in stored order, dropping entries the grammar refuses — the
-/// same lenient read the tool set is built from.
+/// The scripts a stored list names, in stored order, dropping refused entries.
 #[must_use]
 pub(crate) fn scripts_of(entries: &[String]) -> Vec<String> {
     parse_lossy(entries)
@@ -134,7 +130,7 @@ pub(crate) fn kinds_of(tool: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-/// The tool name of a raw tool entry — everything before the first `:`. A script entry
+/// The tool name of a raw entry — everything before the first `:`. A script entry
 /// ([`is_script_entry`]) names a script instead, whose name is [`script_of`]; every reader of a
 /// stored entry checks that first.
 #[must_use]
@@ -142,13 +138,10 @@ pub(crate) fn tool_name(entry: &str) -> &str {
     entry.split(':').next().unwrap_or(entry)
 }
 
-/// Whether one stored entry lets the role change the files of the workspace it runs in: the file
-/// editor, a shell (a custom role's shell is never read-only), the `custom` dispatcher (an
-/// arbitrary script, which is the only way the entry names it), every tool that writes its output
-/// into the workspace, and `send`, whose dispatched worker can edit the tree. A reader's entry —
-/// `read`, `search`, `analyze`, `sleep`, the ticket tools — is not one: `analyze` dispatches
-/// read-only rounds, so a role that only analyses never writes here. An entry this build does not
-/// know grants no tool at all, so it cannot write either.
+/// Whether one entry lets the role change the workspace's files: the editor, a shell, `custom`,
+/// every tool that writes into the workspace, and `send`, whose dispatched worker can edit the
+/// tree. A reader's entry is not one — `analyze` dispatches read-only rounds, so a role that only
+/// analyses never writes here — and an unknown entry grants nothing.
 #[must_use]
 pub(crate) fn edits_tree(entry: &str) -> bool {
     matches!(
@@ -174,9 +167,7 @@ fn canonical_kinds(tool: &str, kinds: &mut [String]) {
     }
 }
 
-/// Parse the stored entries into grants: one entry per tool, in the stored order, with each tool's
-/// kinds in the interface order. A tool named twice, or a script named twice, is refused — like an
-/// unknown kind.
+/// One entry per tool, in stored order, kinds in interface order; a name twice is refused.
 pub(crate) fn parse(entries: &[String]) -> Result<Vec<Grant>> {
     let mut out: Vec<Grant> = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -190,17 +181,14 @@ pub(crate) fn parse(entries: &[String]) -> Result<Vec<Grant>> {
     Ok(out)
 }
 
-/// Parse the stored entries, dropping only the entries the grammar refuses. The read side (building
-/// a role's tool set) uses this so a single bad row cannot cost the role its whole tool set — the
-/// validated write side never stores one, so this only ever narrows to what the record can serve.
+/// Parse, dropping only the entries the grammar refuses.
 pub(crate) fn parse_lossy(entries: &[String]) -> Vec<Grant> {
     let mut out: Vec<Grant> = Vec::with_capacity(entries.len());
     for entry in entries {
         let Ok(grant) = parse_entry(entry) else {
             continue;
         };
-        // One entry per name, as `parse` holds: a repeat is dropped like any other entry the
-        // grammar refuses.
+        // A repeat is dropped like any other refused entry.
         if !out.iter().any(|held| held.names_the_same(&grant)) {
             out.push(grant);
         }
@@ -208,10 +196,7 @@ pub(crate) fn parse_lossy(entries: &[String]) -> Vec<Grant> {
     out
 }
 
-/// Parse one entry: a script entry (`custom:<script>`, whose name is a plain file name), a
-/// connection entry (`mcp:<server>`), or a tool entry (split on its first `:`, with the kinds split
-/// on `,` and refused on a tool that has no kind vocabulary, or an unknown kind, or a kind named
-/// twice on one tool).
+/// A script entry, a connection entry, or a tool entry with kinds split on `,`.
 fn parse_entry(entry: &str) -> Result<Grant> {
     if let Some(name) = script_of(entry) {
         anyhow::ensure!(
@@ -224,8 +209,7 @@ fn parse_entry(entry: &str) -> Result<Grant> {
         });
     }
     if let Some(server) = connection_of(entry) {
-        // The connection name grammar is the one `mahbot mcp add` enforces, so a grant can never
-        // name a server the product itself would refuse to create.
+        // The name grammar `mahbot mcp add` enforces.
         crate::tools::mcp::validate_name(server).map_err(|error| {
             anyhow::anyhow!("'{entry}' does not name an MCP connection: {error}")
         })?;
@@ -277,8 +261,7 @@ pub(crate) fn held_kinds(grant: &Grant) -> Vec<String> {
     }
 }
 
-/// The entries as a display shows them: a bare tool entry with the narrowest kind it implies filled
-/// in (`analyze` → `analyze:quick`), a script entry as its own name.
+/// The entries as a display shows them.
 #[must_use]
 pub(crate) fn describe_all(entries: &[String]) -> Vec<String> {
     parse_lossy(entries).iter().map(describe).collect()
@@ -297,17 +280,14 @@ fn describe(grant: &Grant) -> String {
 
 #[must_use]
 pub(crate) fn toggle(entries: &[String], tool: &str, kind: &str) -> Vec<String> {
-    // Nothing to flip on a tool that has no kinds, nor on a kind the tool's vocabulary does not
-    // name.
+    // Nothing to flip on a tool with no kinds, nor on a kind it does not name.
     let Some(vocab) = kinds_of(tool) else {
         return entries.to_vec();
     };
     if !vocab.contains(&kind) {
         return entries.to_vec();
     }
-    // An entry the grammar refuses is carried through untouched — rewriting it is the write side's
-    // job, and it refuses such a record outright — so a record the picker renders checkmarks for is
-    // one this can still edit. The read is the same lenient one the picker and the launch path use.
+    // An entry the grammar refuses is carried through untouched.
     let mut out: Vec<String> = Vec::with_capacity(entries.len() + 1);
     let mut found = false;
     for entry in entries {
@@ -345,8 +325,7 @@ pub(crate) fn toggle(entries: &[String], tool: &str, kind: &str) -> Vec<String> 
     out
 }
 
-/// Add or remove `entry` in one custom role's tool list, keeping the rest — the only writer of an
-/// entry in a role, so the grammar's writers stay in one module.
+/// Add or remove `entry` in one custom role's list, keeping the rest.
 pub(crate) async fn set_role_grant(role: &str, entry: &str, granted: bool) -> Result<()> {
     let existing = crate::custom_role::get(role)
         .await?
@@ -362,9 +341,7 @@ pub(crate) async fn set_role_grant(role: &str, entry: &str, granted: bool) -> Re
     crate::custom_role::update(role, None, Some(&tools), None).await
 }
 
-/// Take `entry` away from every account and every custom role, telling each account's live session
-/// the way every other grant change does. A connection's own removal goes through here, so no
-/// removal path can leave a grant naming something that is gone.
+/// Take `entry` away from every account and custom role, telling each live session.
 pub(crate) async fn revoke_everywhere(entry: &str) -> Result<()> {
     for (user, grants) in crate::users::store().list_grants().await? {
         if grants.iter().any(|grant| grant == entry) {
@@ -394,9 +371,7 @@ fn encode(grant: &Grant) -> String {
 mod tests {
     use super::*;
 
-    /// Every registered tool is classified here, so a newly registered tool cannot silently pass as
-    /// a reader — a stage staffed by a role holding it would then dispatch beside a writer without
-    /// taking the folder's hold. A tool's answer changes in this list, deliberately.
+    /// Every registered tool is classified here, so a new one cannot silently pass as a reader.
     #[test]
     fn every_registered_tool_is_classified() {
         let (mut writers, mut readers) = (Vec::new(), Vec::new());
@@ -445,16 +420,14 @@ mod tests {
             ],
             "the tools that cannot write the workspace tree"
         );
-        // `read` is composed per run rather than registered, so the readers above cannot name it.
-        // It is still a reader — a role granted it gains no way to change the tree.
+        // `read` is composed per run, so it cannot be named here; it is still a reader.
     }
 
     fn entries(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
-    /// A connection grant is its own kind of entry: it names a server, never a tool or a script,
-    /// and it is the only way the `mcp` dispatcher is held.
+    /// A connection grant names a server, never a tool or a script.
     #[test]
     fn a_connection_entry_names_a_server() {
         assert_eq!(connection_of("mcp:filesystem"), Some("filesystem"));
@@ -486,9 +459,7 @@ mod tests {
         );
     }
 
-    /// The grant vocabulary is [`Addressee::STRS`], never the wider vocabulary [`Addressee::parse`]
-    /// reads: an entry is validated here before it ever reaches the tool's parser, so neither
-    /// owner-side address is grantable.
+    /// The vocabulary is [`Addressee::STRS`], not the wider one [`Addressee::parse`] reads.
     #[test]
     fn a_grant_can_never_name_the_command_lines_own_assistant_or_the_guest_handover() {
         assert!(parse(&entries(&["send:assistant"])).is_err());
@@ -499,8 +470,7 @@ mod tests {
         );
     }
 
-    /// A script entry is one script, held beside any number of others and beside tools of the same
-    /// name: `custom:read` and `read` are two different things.
+    /// A script entry is one script: `custom:read` is not `read`.
     #[test]
     fn script_entries_are_individual_and_never_collapse() {
         let stored = entries(&["custom:read", "custom:weather", "read"]);
@@ -533,8 +503,7 @@ mod tests {
         );
     }
 
-    /// The grammar refuses a script entry that names no plain file name, and one script named
-    /// twice; the lenient read drops exactly those entries.
+    /// A script entry names a plain file name once; the lenient read drops the rest.
     #[test]
     fn a_script_entry_is_a_plain_file_name_named_once() {
         for bad in ["custom:", "custom:.hidden", "custom:a/b", "custom:a\\b"] {
@@ -555,16 +524,14 @@ mod tests {
         );
     }
 
-    /// A stored entry naming a tool this build no longer knows is not write access: a stage
-    /// staffed by a role holding it would otherwise take the folder's hold for a writer that is
-    /// not there. (The entry itself builds nothing — see the role test for an unknown entry.)
+    /// An entry naming a tool this build no longer knows is not write access.
     #[test]
     fn a_stored_rasterize_entry_never_counts_as_write_access() {
         assert!(
             !edits_tree("rasterize"),
             "an entry this build cannot build cannot write the tree"
         );
-        // The grammar knows no tool names, so the entry parses; the registry is what drops it.
+        // The grammar knows no tool names; the registry is what drops it.
         assert_eq!(parse_lossy(&entries(&["rasterize"])).len(), 1);
     }
 }

@@ -1,8 +1,6 @@
 //! The `<mcp-servers>` catalogue block: a session-start snapshot of the servers the caller may
-//! reach and what they offer.
-//!
-//! It is an index, never the full argument schema — that is what the `describe` action is for. A
-//! switched-off tool and a disabled connection are absent. No credential is ever part of it.
+//! reach and what they offer — an index, never the full argument schema, which `describe` gives.
+//! Switched-off tools and disabled connections are absent; no credential is ever part of it.
 
 use std::fmt::Write as _;
 
@@ -12,16 +10,12 @@ use super::McpScope;
 use super::render::{Reader, one_line};
 use super::store::{ServerRow, ServerState};
 
-/// The most tools, resources and prompts one server contributes to the block before it is
-/// summarised. The block is a prompt prefix, so it stays bounded.
+/// The most entries one server contributes; the block is a prompt prefix.
 const MAX_PER_SERVER: usize = 40;
 
-/// The longest description quoted for one entry.
 const MAX_DESCRIPTION: usize = 140;
 
-/// Render the catalogue for the caller's scope: [`McpScope::All`] is the owner's Assistant, which
-/// reaches every connection; [`McpScope::Granted`] is the connections granted to a guest or a
-/// custom role.
+/// Render the catalogue for the caller's scope: [`McpScope::All`] reaches every connection.
 pub(crate) async fn context_block(scope: &McpScope) -> String {
     let rows = match super::store::store().list().await {
         Ok(rows) => rows,
@@ -47,8 +41,8 @@ pub(crate) async fn context_block(scope: &McpScope) -> String {
                 .trim_end()
                 .to_string()
         } else {
-            // Configured but all switched off: "nothing is connected" would be false, and would
-            // send the model looking for a server to add instead of turning one back on.
+            // All switched off: "nothing is connected" would be false, and the model would look for
+            // a server to add rather than turn one back on.
             substitute(
                 &load_prompt("context/mcp_servers_disabled.md"),
                 &[("{{servers}}", &disabled.join(", "))],
@@ -121,10 +115,8 @@ fn server_line(row: &ServerRow) -> String {
     out
 }
 
-/// One connection in full: the same entries the block indexes, with every description whole. The
-/// model reads them on one line, like the block's, so a description cannot pose as another entry; a
-/// command line gets the server's words as they were. This is what `describe` answers when it names
-/// no tool — the model's way into a connection the session-start block had nothing to say about.
+/// One connection in full, every description whole: `describe`'s answer when it names no tool. The
+/// model reads them on one line, so a description cannot pose as another entry.
 pub(crate) fn full(row: &ServerRow, reader: Reader) -> String {
     let text = |text: &str| match reader {
         Reader::Model => one_line(text),
@@ -168,7 +160,6 @@ pub(crate) fn full(row: &ServerRow, reader: Reader) -> String {
     out
 }
 
-/// One catalogue entry: its name and, when the server gave one, its description.
 fn described(name: impl std::fmt::Display, description: Option<impl std::fmt::Display>) -> String {
     match description {
         Some(description) => format!("{name} — {description}"),
@@ -176,8 +167,7 @@ fn described(name: impl std::fmt::Display, description: Option<impl std::fmt::Di
     }
 }
 
-/// Server text quoted inside one entry — a description or a failure reason: [`one_line`] plus the
-/// length bound. A name or a URI is never clipped — one cut short names nothing.
+/// Server text quoted inside one entry: [`one_line`] plus the length bound.
 fn clip(text: &str) -> String {
     let text = one_line(text);
     if text.chars().count() <= MAX_DESCRIPTION {
@@ -193,9 +183,6 @@ mod tests {
     use crate::mcp::store::{ServerKind, ToolInfo};
     use crate::util::test::STORE_LOCK;
 
-    /// A server's own words cannot forge a catalogue entry or end the block: a newline in a tool
-    /// name, a description, a resource URI or a prompt name collapses to one line, and a literal
-    /// closing tag is defused. A name or a URI is never truncated — it must stay addressable.
     #[tokio::test]
     async fn a_server_cannot_forge_a_line_or_end_the_block() {
         crate::util::test::init_test_stores().await;

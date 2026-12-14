@@ -1,31 +1,21 @@
 //! Delivering the trace file's panic and crash records into the issues view.
 //!
-//! The file is append-only, so delivery keeps its own read position as a row of the store that
-//! holds the delivered rows (`logs.db`), never in the rows themselves: clearing the issues view
-//! deletes `logs` rows and cannot move the position. Losing that store loses the position too, and
-//! the next read starts from the beginning and collapses the repeats it sees: a condition re-filed
-//! after a position loss is accepted, because a duplicate row is visible where a missing one is not.
+//! The file is append-only, so the read position is a row of `logs.db` beside the delivered rows,
+//! never in them: clearing the issues view deletes rows and cannot move it. A lost store loses the
+//! position, and the next read collapses the repeats it sees — a duplicate row is visible where a
+//! missing one is not.
 //!
-//! A record that cannot be parsed is stepped over and reported once. A block cut short by a full
-//! disk is left alone while it is the last thing in the file and treated as unreadable once
-//! something follows it. Memory is bounded whatever the file's size: one line at a time, rows
-//! handed to the store in batches, a capped fingerprint set, and one pass reading a bounded slice of
-//! the file so a long backlog is delivered over several ticks.
+//! An unparseable record is stepped over and reported once; a block cut short by a full disk is
+//! left alone while it is last in the file. Memory is bounded: one line at a time, batched rows, a
+//! capped fingerprint set, a bounded slice per pass.
 //!
-//! A file rotated or truncated outside the product is read from the beginning again, and repeats
-//! within one pass collapse; a record that was already delivered and is still in the new file is
-//! delivered a second time, and so is a repeat that a later pass of the same re-read reaches. The
-//! reset is recognised from the file's head, not only from its length, so a truncate-and-rewrite
-//! that leaves the file longer is caught too. The position is a byte offset, not a record identity,
-//! and the file is meant never to be touched — the consequence is stated rather than engineered
-//! around.
+//! A file rotated or truncated outside the product is re-read from the beginning, repeats within a
+//! pass collapsing; a record already delivered and still in the new file is delivered a second
+//! time. A reset is recognised from the file's head, not only its length. The position is a byte
+//! offset, not a record identity.
 //!
-//! The old `panic.log` (and any `panic.log.drain-*` a previous version left behind) is imported
-//! once, at the first start after the upgrade: each file's progress is its own row, so a start that
-//! dies mid-file resumes where it stopped and a file that cannot be read is retried without the
-//! readable ones being filed again. A file is read a bounded chunk of bytes at a time, and the
-//! conditions its siblings already delivered are indexed from each file's own prefix, so a record is
-//! never filed twice. The old files stay on disk untouched.
+//! The old `panic.log` and any `panic.log.drain-*` are imported once, each file's progress being
+//! its own row; the old files stay on disk untouched.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -36,72 +26,56 @@ use crate::util::UnwrapPoison;
 
 use super::read::{Piece, Reader};
 
-/// How often the running service delivers new records.
 const DELIVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The row key holding the byte position delivery has reached.
 const POSITION_KEY: &str = "position";
 
-/// The row key holding the head of the file as it was when the position was stored, so a file
-/// rewritten from the beginning — even one that grew — is recognised as reset.
+/// The head when the position was stored, so a rewrite from the beginning is caught.
 const ANCHOR_KEY: &str = "anchor";
 
-/// How many bytes of the file's head the anchor covers.
 const ANCHOR_BYTES: usize = 128;
 
-/// The prefix of a row that records how far into one old file the import reached: `LEGACY_KEY:<file>`,
-/// keyed by the file's own name because its path is not durable across an upgrade.
+/// Row-key prefix for how far into one old file the import reached, keyed by name: a path is not
+/// durable across an upgrade.
 const LEGACY_KEY: &str = "legacy_imported";
 
-/// The old file a previous version wrote panic records to.
 const LEGACY_PANIC: &str = "panic.log";
 
-/// The prefix of a file a previous version's drain claimed.
 const LEGACY_DRAIN_PREFIX: &str = "panic.log.drain-";
 
-/// The target a delivered panic record carries — the same one the issues view has always shown.
+/// The target a delivered panic record carries.
 const PANIC_TARGET: &str = "mahbot::panic";
 
-/// The target a delivered crash record carries.
 const CRASH_TARGET: &str = "mahbot::crash";
 
-/// How many distinct conditions a from-the-beginning read collapses.
 const MAX_COLLAPSED: usize = 4096;
 
-/// The longest line of an old panic file that is still parsed as a record.
 const MAX_LEGACY_LINE: usize = 1 << 20;
 
-/// How many bytes of an old file are held before they are collapsed and written. A record may be as
-/// long as [`MAX_LEGACY_LINE`], so the bound is bytes rather than records: the import holds this much
-/// plus one line, never the file.
+/// Bytes of an old file held before collapse: the bound is bytes plus one line, never the file.
 const LEGACY_CHUNK_BYTES: u64 = 1 << 20;
 
-/// One old record's identity, as [`log_key`] hashes it.
 type LogKey = u64;
 
 /// How many unreadable offsets are remembered for the once-only report.
 const MAX_REPORTED: usize = 256;
 
-/// How many rows one delivery pass hands the store before it advances the position, so an
-/// unbounded file's backlog never becomes one unbounded batch.
+/// Rows one pass hands the store before advancing the position.
 const DELIVERY_BATCH: usize = 256;
 
-/// How many bytes of the file one pass reads before it leaves the rest to the next tick. The file is
-/// read on the delivery task, and a reset or a long backlog must not turn one pass into a read of
-/// the whole file: the position advances per batch, so the next tick carries on from there.
+/// Bytes one pass reads before the next tick: the file is read on the delivery task, so a reset or
+/// a backlog must not make one pass a whole-file read.
 const PASS_BYTES: u64 = 4 << 20;
 
-/// The last delivery failure said, so an identical repeat is not said again — and cleared by a pass
-/// that got through, so a failure after a recovery is said afresh.
+/// The last failure said, so an identical repeat is not said again — cleared by a pass that got
+/// through.
 static REPORTED_FAILURE: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 static REPORTED_UNREADABLE: LazyLock<Mutex<HashSet<u64>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// Import the old panic files once and deliver everything new. Called at boot after the logs store
-/// is open.
 pub(crate) async fn deliver_after_boot(store: &LogStore, root: &Path) -> anyhow::Result<u64> {
-    // The old files are a separate matter from delivery: one that cannot be read is said on its own,
-    // and the records written since the last delivery still reach the issues view below.
+    // The old files are separate: one that cannot be read is said on its own, and records written
+    // since still reach the issues view.
     if let Err(error) = import_legacy(store, root).await {
         tracing::warn!(
             "old panic records were not all imported; they are imported again next start: {error:#}"
@@ -110,20 +84,17 @@ pub(crate) async fn deliver_after_boot(store: &LogStore, root: &Path) -> anyhow:
     deliver(store, root).await
 }
 
-/// The running service's delivery loop: a panic the service survives reaches the issues view
-/// within seconds, not only at the next start.
+/// The delivery loop: a panic the service survives reaches the issues view within seconds.
 pub async fn run_delivery_loop(store: std::sync::Arc<LogStore>) {
     let Some(root) = crate::config::storage_root() else {
         return;
     };
     loop {
-        // The boot delivery has just run: sleeping first keeps a failure it reported from being
-        // said again a second later.
         if !crate::shutdown::sleep_or_shutdown_or_drain(DELIVERY_INTERVAL).await {
             return;
         }
-        // A failure report owed from the panic hook — which may not touch the subscriber — is said
-        // here, on a task that may.
+        // A report owed from the panic hook — which may not touch the subscriber — is said here, on
+        // a task that may.
         super::report_owed_failures();
         if let Err(e) = deliver(&store, &root).await {
             report_failure(&e);
@@ -131,23 +102,18 @@ pub async fn run_delivery_loop(store: std::sync::Arc<LogStore>) {
     }
 }
 
-/// Deliver every complete panic or crash record written since the stored position. Returns how
-/// many rows were inserted. Rows are inserted in bounded batches, each committing its rows and the
-/// position together, so a long backlog never becomes one unbounded allocation and a failed commit
-/// re-reads the same records rather than filing them twice.
+/// Deliver every complete record since the stored position, returning rows inserted. Each batch
+/// commits rows and position together, so a failed commit re-reads rather than skipping.
 async fn deliver(store: &LogStore, root: &Path) -> anyhow::Result<u64> {
     let path = super::path(root);
     let stored = stored_position(store).await?;
     let stored_anchor = stored_value(store, ANCHOR_KEY).await?;
-    // The file is opened, its head is read — the only way a truncate-and-rewrite that leaves the
-    // file LONGER is visible, and resuming mid-file would skip everything before the old offset —
-    // and one bounded pass is collected, all on the blocking pool: the delivery task must not do
-    // file I/O, and one open serves both the head check and the read.
+    // One open serves both the head check and the bounded pass, on the blocking pool: only the head
+    // shows a rewrite that left the file LONGER, and the delivery task must not do file I/O.
     let pass =
         tokio::task::spawn_blocking(move || read_pass(&path, stored, stored_anchor.as_deref()))
             .await??;
-    // No file yet: nothing was ever recorded, which is not a failure — and a tick that got through
-    // clears the last failure, so the next one is said rather than swallowed as a repeat.
+    // No file yet is not a failure; a tick that got through clears the last failure.
     let Some(pass) = pass else {
         *REPORTED_FAILURE.lock().unwrap_poison() = None;
         return Ok(0);
@@ -159,13 +125,10 @@ async fn deliver(store: &LogStore, root: &Path) -> anyhow::Result<u64> {
         anchor_changed,
         reset,
     } = pass;
-    // The head is written only when it is not already what the store holds: a tick that delivers
-    // records must not re-state it every batch, so the value is consumed by the first commit.
+    // The head is written only when the store does not hold it, so the first commit consumes it.
     let mut new_anchor = anchor_changed.then_some(anchor);
-    // A position that is not there yet, or a file that was reset, is read from the beginning: what
-    // it holds may have been delivered before, so a repeat within this pass is collapsed. Collapse
-    // reaches no further on purpose — a repeat a later pass files again is a duplicate row, which is
-    // visible, where a set carried between passes could silently drop a record that was never filed.
+    // A missing position or a reset is read from the beginning, collapsing repeats within this pass
+    // only: a set carried between passes could silently drop a record that was never filed.
     let mut collapse: Option<HashSet<u64>> = (stored.is_none() || reset).then(HashSet::new);
     let mut rows = Vec::new();
     let mut position = start;
@@ -200,9 +163,8 @@ async fn deliver(store: &LogStore, root: &Path) -> anyhow::Result<u64> {
             position = complete;
         }
     }
-    // An idle tick has nothing new to record: writing the same position back would churn the
-    // store's single writing connection every five seconds for no reason. A reset is the one case
-    // where an unchanged position must still be written, or every later tick re-detects it.
+    // An idle tick writes nothing, or the store's single writing connection churns every five
+    // seconds; a reset must still be written, or every later tick re-detects it.
     if !rows.is_empty() || complete != position || reset {
         commit(
             store,
@@ -213,28 +175,21 @@ async fn deliver(store: &LogStore, root: &Path) -> anyhow::Result<u64> {
         .await?;
         delivered += rows.len() as u64;
     }
-    // A pass that got through clears the last failure, so the next one is said rather than being
-    // swallowed as a repeat for the rest of the process.
     *REPORTED_FAILURE.lock().unwrap_poison() = None;
     Ok(delivered)
 }
 
-/// One bounded pass over the file, blocking, so [`deliver`] hands it to the blocking pool.
+/// One bounded pass over the file, blocking.
 struct Pass {
-    /// The complete pieces the pass found.
     pieces: Vec<Piece>,
-    /// The byte the pass started at.
     start: u64,
-    /// The file's head, and whether the store does not already hold it.
     anchor: String,
     anchor_changed: bool,
-    /// The stored position is past the end, or the head moved: the file was reset.
     reset: bool,
 }
 
-/// Open the file, read its head, and collect one bounded pass from where delivery resumes: a long
-/// backlog is delivered over several ticks, each advancing the position, rather than holding the
-/// delivery task for the whole file. `None` when the file does not exist yet.
+/// Read the head and collect one bounded pass from where delivery resumes, so a backlog spans
+/// ticks. `None` when the file does not exist yet.
 fn read_pass(
     path: &Path,
     stored: Option<u64>,
@@ -277,9 +232,8 @@ fn read_pass(
     }))
 }
 
-/// The first [`ANCHOR_BYTES`] bytes of the file, as text. Every event begins with the tag, so the
-/// head of any file this product wrote is valid UTF-8. The reader that follows seeks to its own
-/// position, so this leaves the cursor where it stopped.
+/// The first [`ANCHOR_BYTES`] bytes as text — every event begins with the tag, so it is valid UTF-8
+/// — leaving the cursor where it stopped.
 fn head_of(file: &mut std::fs::File) -> std::io::Result<String> {
     use std::io::Read as _;
     let mut buffer = [0_u8; ANCHOR_BYTES];
@@ -294,14 +248,13 @@ fn head_of(file: &mut std::fs::File) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&buffer[..filled]).into_owned())
 }
 
-/// Whether the file's head is no longer what it was when the position was stored. A stored head the
-/// file no longer begins with — because it is shorter now, or different — means the file was reset.
+/// Whether the head is no longer what it was when the position was stored: shorter or different
+/// means reset.
 fn head_changed(stored: Option<&str>, current: &str) -> bool {
     stored.is_some_and(|stored| !current.starts_with(stored))
 }
 
-/// The issues-view row one complete event contributes, or `None` when it is not a death record or
-/// a repeat the from-the-beginning read already collapsed.
+/// The row one complete event contributes, or `None` for a non-death record or a collapsed repeat.
 fn deliverable(
     header: &super::read::Header,
     body: &str,
@@ -312,8 +265,6 @@ fn deliverable(
         super::KIND_CRASH => CRASH_TARGET,
         _ => return None,
     };
-    // The whole payload: a multi-line panic message reached the issues view whole before, and its
-    // later lines are usually the part that explains it.
     let message = if body.trim().is_empty() {
         format!("{} record", header.kind)
     } else {
@@ -328,8 +279,8 @@ fn deliverable(
     Some(row(header, target, message))
 }
 
-/// What makes two records the same one: the target, the message and where it happened. The location
-/// is in the header, so two panics that share a message but not a place stay two rows.
+/// What makes two records the same: target, message and place, so two panics sharing a message stay
+/// two rows.
 fn fingerprint(header: &super::read::Header, target: &str, message: &str) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -343,8 +294,8 @@ fn fingerprint(header: &super::read::Header, target: &str, message: &str) -> u64
 }
 
 fn row(header: &super::read::Header, target: &str, message: String) -> LogEntry {
-    // Every fact the header carries: the issues view renders whatever is there, and a field this
-    // list forgot would silently stop reaching it. `lines` is structural and never a field.
+    // Every fact the header carries: a field this list forgot would silently stop reaching the
+    // issues view.
     let fields: serde_json::Map<String, serde_json::Value> = header
         .fields
         .iter()
@@ -378,9 +329,8 @@ async fn stored_position(store: &LogStore) -> anyhow::Result<Option<u64>> {
         .and_then(|value| value.parse().ok()))
 }
 
-/// Insert `rows` and the bookkeeping rows (`key`/`value` pairs) — the position, an old file's
-/// progress, the file's head — in one transaction: a failure leaves all of them where they were, so
-/// the next pass re-reads the same records instead of delivering them a second time.
+/// Insert `rows` and the bookkeeping rows in one transaction, so a failure leaves them where they
+/// were and the next pass re-reads rather than skipping.
 async fn commit(
     store: &LogStore,
     rows: &[LogEntry],
@@ -399,9 +349,8 @@ async fn commit(
     Ok(())
 }
 
-/// Update-then-insert one `trace_delivery` row through the product's canonical helper: the update
-/// runs first, and the insert is the `ON CONFLICT DO NOTHING` form, so a row another writer created
-/// in between is not an error.
+/// Update-then-insert one `trace_delivery` row through the canonical helper, so a row another
+/// writer created is not an error.
 async fn upsert_in(tx: &crate::db::TxGuard<'_>, key: &str, value: &str) -> anyhow::Result<()> {
     tx.upsert_row(
         "UPDATE trace_delivery SET value = ?2 WHERE key = ?1",
@@ -413,14 +362,12 @@ async fn upsert_in(tx: &crate::db::TxGuard<'_>, key: &str, value: &str) -> anyho
     Ok(())
 }
 
-/// Deliver the panic records a previous version left in `panic.log` and its claimed drain files.
-/// The files are read, never renamed or removed. Each file's progress is its own row, so a file that
-/// cannot be read — or a start that dies mid-file — resumes where it stopped rather than delivering
-/// the records again.
+/// Deliver the panic records a previous version left in `panic.log` and its drain files, reading
+/// them, never renaming or removing. Each file's progress is its own row, so an unreadable one
+/// resumes where it stopped.
 async fn import_legacy(store: &LogStore, root: &Path) -> anyhow::Result<()> {
     // The listing and one stat per file are blocking: the boot task must not do them. A file that
-    // cannot be stat'ed joins the unreadable ones below rather than stopping its siblings: what can
-    // be read is delivered, and the import stays open so the next start retries.
+    // cannot be stat'ed joins the unreadable ones and the import stays open.
     let owned = root.to_path_buf();
     let (listed, mut unreadable) = tokio::task::spawn_blocking(move || {
         let mut listed = Vec::new();
@@ -446,11 +393,10 @@ async fn import_legacy(store: &LogStore, root: &Path) -> anyhow::Result<()> {
     if unreadable.is_empty() && files.iter().all(|(_, _, _, done)| *done) {
         return Ok(());
     }
-    // One condition is one row however many old files hold it: a drain file repeats the live file's
-    // records, and a file imported on an earlier start — or earlier in this one — repeats them too,
-    // so the index takes every record already delivered, up to each file's own position. A file that
-    // cannot be read here leaves the index incomplete, which would file a sibling's copies again, so
-    // the import fails and the next start retries with a whole one.
+    // One condition is one row however many old files hold it — a drain file repeats the live
+    // file's records, and an earlier import repeats them too — so the index takes every record
+    // already delivered. An unreadable file makes the import fail, so the next start retries with a
+    // whole one.
     let mut imported = HashSet::new();
     let prefixes: Vec<(PathBuf, u64)> = files
         .iter()
@@ -458,7 +404,6 @@ async fn import_legacy(store: &LogStore, root: &Path) -> anyhow::Result<()> {
         .map(|(file, _, offset, _)| (file.clone(), *offset))
         .collect();
     if !prefixes.is_empty() {
-        // Reading the old files' delivered prefixes is blocking: the boot task must not do it.
         imported = tokio::task::spawn_blocking(move || {
             let mut imported = HashSet::new();
             for (file, end) in prefixes {
@@ -483,14 +428,12 @@ async fn import_legacy(store: &LogStore, root: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// The row that records how far into one old file the import reached. The name is the file's own,
-/// because its path is not durable across an upgrade.
+/// The row recording how far into one old file the import reached, keyed by name.
 fn marker_key(file: &Path) -> String {
     format!("{LEGACY_KEY}:{}", file_name(file))
 }
 
-/// An old file's own name, which is what its progress row is keyed by: its path is not durable
-/// across an upgrade.
+/// An old file's own name, which keys its progress row.
 fn file_name(file: &Path) -> String {
     file.file_name().map_or_else(
         || file.display().to_string(),
@@ -498,11 +441,9 @@ fn file_name(file: &Path) -> String {
     )
 }
 
-/// One old file from where the import stopped, a bounded chunk at a time: a leftover a previous
-/// version's drain claimed has no size bound of its own, so the import never holds it whole. Each
-/// chunk's rows and the position they reach commit together, so a death between two chunks resumes
-/// rather than repeating. The chunk itself is read on the blocking pool: the boot task must not do
-/// blocking file I/O, and the marker already resumes from a byte offset, so a chunk is one open.
+/// One old file from where the import stopped, a bounded chunk at a time: a leftover drain file has
+/// no size bound. Each chunk's rows and position commit together, so a death resumes. The chunk is
+/// read on the blocking pool.
 async fn import_legacy_file(
     store: &LogStore,
     file: &Path,
@@ -532,8 +473,6 @@ async fn import_legacy_file(
 }
 
 /// Note what one old file has already delivered, so its records are not filed again from a sibling.
-/// Only the conditions are kept — no rows are built for records that were delivered on an earlier
-/// start.
 fn note_imported(file: &Path, end: u64, imported: &mut HashSet<LogKey>) -> anyhow::Result<()> {
     let mut records = LegacyRecords::open(file, 0, end)?;
     while !records.at_end() {
@@ -542,9 +481,8 @@ fn note_imported(file: &Path, end: u64, imported: &mut HashSet<LogKey>) -> anyho
     Ok(())
 }
 
-/// One old file's records, [`LEGACY_CHUNK_BYTES`] at a time, each line kept to at most
-/// [`MAX_LEGACY_LINE`] bytes. `consumed` is the byte position the reader has reached, always the end
-/// of a whole line, so the import can resume from it; `end` is where reading stops.
+/// One old file's records, [`LEGACY_CHUNK_BYTES`] at a time. `consumed` is always a whole-line end,
+/// so the import can resume from it; `end` is where reading stops.
 struct LegacyRecords {
     reader: std::io::BufReader<std::fs::File>,
     line: Vec<u8>,
@@ -567,7 +505,6 @@ impl LegacyRecords {
         })
     }
 
-    /// The next chunk of parsed records; empty once the file is exhausted.
     fn next_chunk(&mut self) -> std::io::Result<Vec<LogEntry>> {
         let mut records = Vec::new();
         let start = self.consumed;
@@ -583,18 +520,15 @@ impl LegacyRecords {
         Ok(records)
     }
 
-    /// The byte position the reader has reached, for the import's progress row.
     const fn consumed(&self) -> u64 {
         self.consumed
     }
 
-    /// Whether [`next_chunk`](Self::next_chunk) read the file to its end.
     const fn at_end(&self) -> bool {
         self.at_end
     }
 
-    /// Read one line, keeping at most [`MAX_LEGACY_LINE`] bytes of it. `false` at the end of the
-    /// file or at `end`.
+    /// Read one line, keeping at most [`MAX_LEGACY_LINE`] bytes; `false` at the end.
     fn next_line(&mut self) -> std::io::Result<bool> {
         if self.consumed >= self.end {
             return Ok(false);
@@ -627,8 +561,6 @@ fn legacy_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Note the conditions these records carry, without building rows: the index of what an old file has
-/// already delivered.
 fn note(records: &[LogEntry], imported: &mut HashSet<LogKey>) {
     for record in records {
         if imported.len() >= MAX_COLLAPSED {
@@ -638,8 +570,7 @@ fn note(records: &[LogEntry], imported: &mut HashSet<LogKey>) {
     }
 }
 
-/// The identity of one condition in an old panic file: its target, its message and the fields that
-/// came with it. Hashed rather than held, so the index costs one number per condition.
+/// The identity of one condition in an old panic file, hashed rather than held.
 fn log_key(record: &LogEntry) -> LogKey {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -649,9 +580,8 @@ fn log_key(record: &LogEntry) -> LogKey {
     hasher.finish()
 }
 
-/// One row per distinct panic condition: a document whose every page panics files one row carrying
-/// how many it was, stamped at the last. `imported` holds the conditions earlier chunks and files
-/// already delivered, so a repeat of one of those is dropped rather than filed again.
+/// One row per distinct condition: a document whose every page panics files one row carrying how
+/// many it was, stamped at the last.
 fn collapse(records: Vec<LogEntry>, imported: &mut HashSet<LogKey>) -> Vec<LogEntry> {
     let mut rows: Vec<LogEntry> = Vec::new();
     let mut seen: std::collections::HashMap<LogKey, usize> = std::collections::HashMap::new();
@@ -675,8 +605,8 @@ fn collapse(records: Vec<LogEntry>, imported: &mut HashSet<LogKey>) -> Vec<LogEn
                 if imported.contains(&key) {
                     continue;
                 }
-                // The index is capped: past it a repeat costs one duplicate row rather than
-                // unbounded memory.
+                // The index is capped: past it a repeat costs a duplicate row rather than unbounded
+                // memory.
                 if imported.len() < MAX_COLLAPSED {
                     imported.insert(key);
                 }
@@ -688,7 +618,6 @@ fn collapse(records: Vec<LogEntry>, imported: &mut HashSet<LogKey>) -> Vec<LogEn
     rows
 }
 
-/// Say an unreadable record once per offset, through the ordinary activity log.
 fn report_unreadable(offset: u64) {
     let mut reported = REPORTED_UNREADABLE.lock().unwrap_poison();
     if reported.len() >= MAX_REPORTED || !reported.insert(offset) {
@@ -701,8 +630,8 @@ fn report_unreadable(offset: u64) {
     );
 }
 
-/// Say a delivery failure through the ordinary activity log, once for as long as it stays the same.
-/// The records stay in the file for the next attempt.
+/// Say a delivery failure through the activity log, once while it stays the same; the records stay
+/// in the file for the next attempt.
 pub(crate) fn report_failure(error: &anyhow::Error) {
     let text = format!("{error:#}");
     let mut reported = REPORTED_FAILURE.lock().unwrap_poison();
@@ -760,7 +689,6 @@ mod tests {
         let root = dir.path();
         write(root, super::super::Event::new("panic").body("boom"));
         deliver(&store, root).await.unwrap();
-        // Clearing the issues view removes the rows, not the position.
         store
             .conn
             .execute("DELETE FROM logs WHERE level IN ('ERROR','WARN')", ())
@@ -775,8 +703,8 @@ mod tests {
         let root = dir.path();
         write(root, super::super::Event::new("panic").body("first"));
         assert_eq!(deliver(&store, root).await.unwrap(), 1);
-        // Truncated outside the product: the stored position is past the end, so the reader starts
-        // again from the beginning. Repeats within that re-read collapse to one row.
+        // Truncated outside the product: the position is past the end, so the reader starts again
+        // and repeats collapse.
         std::fs::write(super::super::path(root), b"").unwrap();
         write(root, super::super::Event::new("panic").body("again"));
         write(root, super::super::Event::new("panic").body("again"));
@@ -789,8 +717,7 @@ mod tests {
         let root = dir.path();
         write(root, super::super::Event::new("panic").body("first"));
         assert_eq!(deliver(&store, root).await.unwrap(), 1);
-        // Rewritten from the beginning and left LONGER than before: the stored position is not past
-        // the end, so only the head shows that everything before it is new.
+        // Rewritten and left LONGER: only the head shows that everything before it is new.
         std::fs::write(
             super::super::path(root),
             b"[mahbot-trace v1] 2026-01-01T00:00:00.000000000+00:00 panic lines=1 pid=9\nsecond\n",

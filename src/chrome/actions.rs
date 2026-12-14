@@ -1,7 +1,6 @@
-//! Single shared source of chrome action descriptions: one table rendered into BOTH the
-//! interactive `chrome` tool's parameter schema and the `mahbot chrome` CLI help, so the two
-//! cannot drift. Each CLI action declares its flags once ([`CliFlag`]), and both the help
-//! renderer and the parser read that declaration.
+//! One table of chrome action descriptions, rendered into both the `chrome` tool's schema and the
+//! `mahbot chrome` CLI help, so the two cannot drift; each action's flags are declared once
+//! ([`CliFlag`]) and read by both.
 
 use std::sync::LazyLock;
 
@@ -15,23 +14,17 @@ pub(crate) struct ToolParams {
     pub(crate) properties: Value,
 }
 
-/// One CLI flag an action accepts — the single declaration the rendered help row and the parser
-/// both read.
 pub(crate) struct CliFlag {
-    /// Printed spelling with its value placeholder (`--expect <sel>`), exactly as the help shows
-    /// it.
+    /// Printed spelling, with its value placeholder.
     pub(crate) spelling: &'static str,
-    /// Whether the flag takes a value. Declared here, never derived from `spelling`: the two
-    /// disagreeing is drift.
+    /// Declared, never derived from `spelling`: disagreement is drift.
     pub(crate) takes_value: bool,
     pub(crate) description: String,
-    /// The `session` subcommand the flag belongs to (`--force` → `Some("stop")`); `None` for a flag
-    /// every invocation accepts.
+    /// The `session` subcommand it belongs to; `None` for all.
     pub(crate) scope: Option<&'static str>,
 }
 
 impl CliFlag {
-    /// The machine name the parser matches (`--expect <sel>` → `expect`).
     #[must_use]
     pub(crate) fn name(&self) -> &str {
         self.spelling
@@ -42,7 +35,6 @@ impl CliFlag {
     }
 }
 
-/// A flag that takes a value; `spelling` carries its printed placeholder.
 fn value_flag(spelling: &'static str, description: impl Into<String>) -> CliFlag {
     CliFlag {
         spelling,
@@ -62,26 +54,21 @@ fn switch_flag(spelling: &'static str, description: impl Into<String>) -> CliFla
 }
 
 pub(crate) struct CliHelp {
-    /// Invocation syntax after the action word, e.g. `<url> [--expect <sel>]`.
+    /// Invocation syntax after the action word.
     pub(crate) syntax: &'static str,
-    /// This action's own flag rows, in printed order, each carrying its subcommand
-    /// ([`CliFlag::scope`]). The session-wide flags are appended by [`Self::flags`].
+    /// This action's own flag rows, in printed order.
     pub(crate) declared: Vec<CliFlag>,
-    /// `None` while the action takes the session-wide flags (`--session`, `--profile`, `--keep`);
-    /// `Some(phrase)` on the actions that refuse `--session`/`--profile`, naming them in the
-    /// refusal the parser builds.
+    /// `None` when the action takes the session-wide flags (`--session`, `--profile`, `--keep`);
+    /// `Some(phrase)` names the action in the refusal the parser builds for them.
     pub(crate) global_refusal: Option<&'static str>,
-    /// Kinds this action's dispatch can emit (`Ok` first), rendered into per-action help and
-    /// enforced by the CLI's `out_env` debug assertion.
+    /// Kinds the dispatch can emit (`Ok` first), enforced by `out_env`.
     pub(crate) kinds: &'static [OutKind],
     pub(crate) details: &'static str,
-    /// Shell invocation examples (1-2 per action).
     pub(crate) examples: &'static [&'static str],
 }
 
 impl CliHelp {
-    /// Every flag this action accepts and its help prints, in row order: the
-    /// declared rows, then the session-wide flags when the action takes them.
+    /// Every flag it accepts: the declared rows, then the session-wide ones.
     pub(crate) fn flags(&self) -> impl Iterator<Item = &CliFlag> {
         let global: &[CliFlag] = if self.global_refusal.is_none() {
             &SESSION_FLAGS[..]
@@ -92,9 +79,7 @@ impl CliHelp {
     }
 }
 
-/// The session-wide flags: taken (and printed as rows) by every action whose
-/// [`CliHelp::global_refusal`] is `None`, refused by the rest. The top-level help renders these
-/// same rows, so the prose has one source.
+/// Taken by every action whose [`CliHelp::global_refusal`] is `None`, refused by the rest.
 pub(crate) static SESSION_FLAGS: LazyLock<[CliFlag; 3]> = LazyLock::new(|| {
     [
         value_flag(
@@ -115,17 +100,15 @@ pub(crate) static SESSION_FLAGS: LazyLock<[CliFlag; 3]> = LazyLock::new(|| {
 
 pub(crate) struct ActionDesc {
     pub(crate) name: &'static str,
-    /// One-line purpose — the tool's schema description AND the CLI's action-list line, from one
-    /// source.
+    /// The tool's schema description and the CLI's action-list line.
     pub(crate) purpose: &'static str,
     pub(crate) tool: Option<ToolParams>,
     pub(crate) cli: Option<CliHelp>,
 }
 
-/// The `--timeout` row for the eight verbs chrome-use takes no per-call deadline for (click,
-/// count, eval, extract, fill, type, press, upload): their call runs to the clock mahbot declares
-/// and the product kills only above it, so a lower bound is refused (rc 3) and a larger one
-/// widens only mahbot's own kill.
+/// The `--timeout` row for the eight verbs chrome-use takes no per-call deadline for (click, count,
+/// eval, extract, fill, type, press, upload): a lower bound is refused (rc 3), a larger one widens
+/// only mahbot's own kill.
 fn own_bound_flag() -> String {
     let floor = CHROME_USE_DECLARED_BUDGET.as_secs();
     format!(
@@ -138,18 +121,16 @@ fn own_bound_flag() -> String {
     )
 }
 
-/// The `--timeout` description for the verbs chrome-use honours a `--timeout` on (wait, expect):
-/// the declared value IS the chrome-use-side deadline, so a value at or above chrome-use's own
-/// tolerance is refused as a usage error. `open` derives its wait from what REMAINS of the flag.
+/// The `--timeout` description for wait and expect: the value IS the chrome-use-side deadline, so
+/// one at or above its tolerance is refused; `open` derives its wait from what REMAINS of the flag.
 const FORWARDED_DEADLINE_FLAG: &str = "condition deadline in seconds (default 8) — chrome-use \
      honours it in full and gives up first, so its own 'condition was not met' verdict is what \
      you see; the product's kill rides above it plus chrome-use's relay-recovery window. Must \
      stay under 45, chrome-use's own client tolerance — a value at or above it is refused, \
      because the tool would run out of tolerance instead of answering";
 
-/// The kinds an action that works through a chrome-use session can end as, `Ok` first:
-/// `Timeout`, `Network`, `NotFound`, `Error`, `Environment`, `Usage`, `Conflict`. A row with a
-/// different vocabulary spells its own list out (`open` alone can emit `Redesign`).
+/// The kinds an action through a chrome-use session can end as, `Ok` first; `open` spells out its
+/// own list, since it can also emit `Redesign`.
 const STEP_KINDS: &[OutKind] = &[
     OutKind::Ok,
     OutKind::Timeout,
@@ -161,10 +142,8 @@ const STEP_KINDS: &[OutKind] = &[
     OutKind::Conflict,
 ];
 
-/// [`STEP_KINDS`] plus `Empty`, kept second so `Ok` stays first, for the actions that can answer
-/// with nothing found instead of a failure: a region no element matches, an extraction with no
-/// rows, and a `session status` whose session is not running. Derived, so a new kind is added to
-/// [`STEP_KINDS`] once.
+/// [`STEP_KINDS`] plus `Empty` second, so `Ok` stays first, for actions that can answer with
+/// nothing found. Derived, so a new kind is added to [`STEP_KINDS`] once.
 static STEP_KINDS_WITH_EMPTY: LazyLock<Vec<OutKind>> = LazyLock::new(|| {
     let mut kinds = STEP_KINDS.to_vec();
     kinds.insert(1, OutKind::Empty);
@@ -173,7 +152,6 @@ static STEP_KINDS_WITH_EMPTY: LazyLock<Vec<OutKind>> = LazyLock::new(|| {
 
 pub(crate) static ACTIONS: LazyLock<Vec<ActionDesc>> = LazyLock::new(build_actions);
 
-/// Build the shared action registry (registry order = CLI help order).
 #[expect(clippy::too_many_lines)]
 fn build_actions() -> Vec<ActionDesc> {
     vec![
@@ -715,7 +693,6 @@ pub(crate) fn desc(name: &str) -> Option<&'static ActionDesc> {
     ACTIONS.iter().find(|a| a.name == name)
 }
 
-/// Whether `word` is a CLI-dispatchable action (has a `cli` block).
 #[must_use]
 pub(crate) fn is_cli_action(word: &str) -> bool {
     desc(word).is_some_and(|d| d.cli.is_some())

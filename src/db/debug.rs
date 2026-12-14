@@ -1,35 +1,16 @@
-//! Debug query tool — read-only SQL diagnostics for mahbot's databases, invoked as `mahbot debug
-//! --db <name> ["SQL query"]`: with a SQL argument it runs a read-only query (pipe-delimited
-//! output), without one it prints a schema dump — per-table DDL blocks with row counts (internal
-//! catalog artifacts excluded, see [`dump_schema`]). `--db all` accepts both forms over every live
-//! store in per-store sections; `-h`/`--help` prints usage and exits 0. Skips tracing
-//! initialization and GUI startup. ## Instance-up IPC routing An instance is the single-process
-//! writer and holds the instance lock while it runs, so `mahbot debug` must never open a store it
-//! holds: when the settled instance-lock probe ([`crate::util::lock::instance_lock_state_settled`])
-//! reports [`Held`](crate::util::lock::InstanceLockState::Held), the CLI routes queries through the
-//! instance's local IPC endpoint (`crate::db::ipc`) instead — [`query_over_ipc`] for a query,
-//! [`dump_over_ipc`] for a schema dump. The endpoint is scoped to this storage location, so two
-//! instances with different locations never address each other; write enforcement there is the
-//! store's own read-only side (a reader connection refused for every change, or the writing
-//! connection's `PRAGMA query_only` — see [`crate::db::Connection::query_readonly`]). ##
-//! No-instance direct open When no instance holds the location
-//! ([`Free`](crate::util::lock::InstanceLockState::Free)) each store is opened directly in
-//! single-process read-only mode via `turso::core::Database::open_file_with_flags` with
-//! `OpenFlags::ReadOnly | OpenFlags::NoLock` — no create and no whole-file lock, so the open cannot
-//! create or mutate files. The connection layer is not used: it opens read-write and steps
-//! asynchronously, the wrong shape for a caller that must never take the store's lock. The routing
-//! is fail-closed ([`Unknown`](crate::util::lock::InstanceLockState::Unknown) is never read as "no
-//! instance is running"): the CLI refuses and opens nothing. Two defense-in-depth layers remain on
-//! top of the read-only open: an upfront file-existence check and a SQL validator (mutation-keyword
-//! blocklist plus a PRAGMA allowlist — see [`validate_read_only`]). ## Bounded reads One budget
-//! bounds the whole command, started where it starts reading (see [`crate::db::read_limit`]). A
-//! read that spends it fails at once with the limit's own message, naming the store or family asked
-//! about; a read that never yields is ended by the watchdog, which exits with the same message. Its
-//! knob is [`crate::db::read_limit::ENV`]. ## Other verbs `mahbot debug families [--db <name>]`
-//! lists every forensic family with its original store, artifact type, timestamp, total size and a
-//! file-set/header classification, opening no engine. `mahbot debug --family <id> "SQL query"`
-//! queries one static snapshot with the same read-only guarantees (engine panics on corrupt
-//! families are caught and reported as clean errors).
+//! Read-only SQL diagnostics for mahbot's databases (`mahbot debug --db <name> ["SQL"]`; `--db all`
+//! over every live store).
+//!
+//! The routing is fail-closed: a settled [`Held`](crate::util::lock::InstanceLockState::Held)
+//! routes the read through the instance's debug IPC endpoint (`crate::db::ipc`),
+//! [`Free`](crate::util::lock::InstanceLockState::Free) opens the store directly with
+//! `OpenFlags::ReadOnly | OpenFlags::NoLock`, and
+//! [`Unknown`](crate::util::lock::InstanceLockState::Unknown) is never read as "no instance is
+//! running" — the CLI refuses and opens nothing. On top of that sit an upfront file-existence check
+//! and a SQL validator (mutation-keyword blocklist plus a PRAGMA allowlist,
+//! [`validate_read_only`]). One budget ([`crate::db::read_limit`]) bounds the whole command from
+//! where it starts reading. The connection layer is not used: it opens read-write and steps
+//! asynchronously — the wrong shape for a caller that must never take the store's lock.
 
 use std::path::{Path, PathBuf};
 
@@ -42,8 +23,7 @@ use crate::db::read_limit::{Budget, Read};
 use crate::db::wal_guard;
 use crate::util::lock::InstanceLockState;
 
-/// Row limit per query, matching the instance-side IPC bound (`ipc::IPC_ROW_LIMIT`) so the two
-/// never drift.
+/// Row limit per query, matching the IPC bound so the two never drift.
 const ROW_LIMIT: usize = ipc::IPC_ROW_LIMIT;
 
 /// Mutation keywords blocked by the read-only validator (whole-word, case-insensitive).
@@ -52,10 +32,8 @@ const BLOCKLIST: &[&str] = &[
     "ROLLBACK", "VACUUM", "REINDEX", "GRANT", "REVOKE", "ATTACH", "DETACH", "ANALYZE",
 ];
 
-/// SQL punctuation used for word-boundary tokenization: splitting on these makes whole-word
-/// matching, so a
-/// column named `created_at` is not blocked by `CREATE`. Quote characters (`'`, `"`, `[`, `]`) are
-/// absent because [`scan_sql`] consumes them, as it does the `--`/`/*` comment starts.
+/// SQL punctuation used for word-boundary tokenization, so `created_at` is not blocked by `CREATE`.
+/// Quote characters and comment starts are absent: [`scan_sql`] consumes them.
 const SQL_PUNCTUATION: &[char] = &[
     '(', ')', ';', ',', '.', '*', '+', '-', '/', '=', '<', '>', '!', '|', '&', '~', '{', '}', ':',
 ];
@@ -72,9 +50,7 @@ fn resolve_home(home_override: Option<PathBuf>) -> Result<PathBuf> {
     }
 }
 
-/// Write `text` to stdout, mapping a closed pipe (EPIPE) to an ordinary error instead of a panic —
-/// `println!` panics on a closed stdout, which would surface as a misleading failure in piped
-/// invocations. Single wording for every explicit stdout write.
+/// Write `text` to stdout, mapping a closed pipe (EPIPE) to an ordinary error.
 fn write_stdout(text: &str) -> Result<()> {
     use std::io::Write as _;
     let mut out = std::io::stdout().lock();
@@ -98,10 +74,8 @@ fn parse_db_flag(args: &[String], subcommand: &str) -> Result<Option<String>> {
     }
 }
 
-/// Validate a store name against the accepted set; `all_valid` appends the literal `all` option to
-/// the hint, so only callers that accept `--db all` pass `true`. The set is
-/// [`turso_mod::debug_db_names`]: the logical store names plus the physical consolidated file name
-/// shown as the label in `--db all` output.
+/// Validate a store name against the accepted set; `all_valid` appends the `all` option to the
+/// hint.
 pub(crate) fn validate_store_name(name: &str, all_valid: bool) -> Result<()> {
     let names = turso_mod::debug_db_names();
     if names.contains(&name) {
@@ -113,8 +87,6 @@ pub(crate) fn validate_store_name(name: &str, all_valid: bool) -> Result<()> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FamilyKind {
-    /// Renamed-aside artifact family: the original family the verify-then-swap rebuild moved aside
-    /// before putting the rebuilt store in place (never deleted).
     Quarantine,
     PreReindex,
 }
@@ -136,7 +108,7 @@ struct FamilyInfo {
     kind: FamilyKind,
     stamp: String,
     size: u64,
-    /// File-set/header classification (family-specific; never a live-store class).
+    /// File-set/header classification of a forensic family; never a live-store class.
     class: FamilyClass,
     files: String,
 }
@@ -147,7 +119,6 @@ enum FamilyClass {
     Partial,
     /// Main DB present but its header is corrupt/empty — queryable, likely fails.
     BadHeader,
-    /// No main DB file (a `-wal`-only quarantine) — not queryable.
     SidecarOnly,
 }
 
@@ -170,16 +141,10 @@ pub(crate) struct FamilyMeta {
     pub(crate) stamp: String,
 }
 
-/// Parse a forensic-family base file name: `{store}.db.quarantine-{stamp}-{pid}[-{seq}]` or
-/// `{store}.db.pre-reindex-{stamp}-{pid}` (stamp = `%Y%m%dT%H%M%SZ`).
-/// Rejects sidecar members (`-wal`-suffixed names), foreign files, and any path-like name — the
-/// path-safety gate for `--family <id>`, so only a parsed family id reaches the store directory.
-/// The stamp is shape-checked (16 chars, digits around `T`/`Z`), not calendar-validated; a store
-/// name of `.` or `..` parses (flat filename — no traversal possible). Parts match without ASCII
-/// case (the volumes compare names that way) while the parsed fields keep their spelling.
-///
-/// The formats are written by `db::quarantine_family` and the pre-reindex snapshot in
-/// `db::snapshot_store_via_engine` — keep both sides of the naming contract in sync.
+/// Parse a forensic-family base file name — the path-safety gate for `--family <id>`:
+/// `{store}.db.quarantine-{stamp}-{pid}[-{seq}]` or `{store}.db.pre-reindex-{stamp}-{pid}`, the
+/// stamp being `%Y%m%dT%H%M%SZ`. The formats are written by `db::quarantine_family` and by the
+/// pre-reindex snapshot in `db::snapshot_store_via_engine` — keep both sides in sync.
 pub(crate) fn parse_family_name(name: &str) -> Option<FamilyMeta> {
     let lower = name.to_ascii_lowercase();
     let (kind, marker) = if lower.contains(".quarantine-") {
@@ -206,7 +171,6 @@ pub(crate) fn parse_family_name(name: &str) -> Option<FamilyMeta> {
     if pid.is_empty() || pid_rest.ends_with('-') || !pid.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    // Pre-reindex names never carry a seq suffix; both reject non-digit tails.
     if kind == FamilyKind::PreReindex && !seq.is_empty() {
         return None;
     }
@@ -229,10 +193,8 @@ fn is_family_stamp(s: &str) -> bool {
         && b[9..15].iter().all(u8::is_ascii_digit)
 }
 
-/// Discover all forensic families under the store directory and classify them. Families are found
-/// from their
-/// base file name or from a `-wal`-only member (such a quarantine has no base file); foreign files
-/// (`.DS_Store`, live stores) are ignored. Sorted by (store, kind, stamp).
+/// Discover all forensic families under the store directory and classify them. Sorted by (store,
+/// kind, stamp).
 fn list_families(root: &Path) -> Result<Vec<FamilyInfo>> {
     let db_dir = super::store_dir(root);
     let entries = match std::fs::read_dir(&db_dir) {
@@ -250,7 +212,6 @@ fn list_families(root: &Path) -> Result<Vec<FamilyInfo>> {
         })
         .collect::<Result<_>>()?;
 
-    // Base names first, then sidecar-only families: a quarantine can move only the `-wal`.
     let mut bases: std::collections::BTreeMap<String, FamilyMeta> =
         std::collections::BTreeMap::new();
     for name in &names {
@@ -276,12 +237,11 @@ fn list_families(root: &Path) -> Result<Vec<FamilyInfo>> {
 }
 
 /// Expected members of a forensic family — one source of truth for the listing and the Complete
-/// check: the
-/// main file plus the engine's `-wal`. A pre-reindex snapshot has the same shape: `VACUUM INTO`
-/// leaves an empty `<dest>-wal` beside the copy (see `snapshot_store_via_engine`).
+/// check. A pre-reindex snapshot has the same shape: `VACUUM INTO` leaves an empty `-wal` beside
+/// the copy.
 const FAMILY_MEMBERS: [(&str, &str); 2] = [("", "db"), ("-wal", "wal")];
 
-/// Classify one family's file set — pure filesystem inspection, never opens.
+/// Classify one family's file set by filesystem inspection — it never opens the engine.
 fn classify_family(root: &Path, id: String, meta: FamilyMeta) -> FamilyInfo {
     let db_path = super::store_dir(root).join(&id);
     let mut members: Vec<&'static str> = Vec::new();
@@ -328,13 +288,10 @@ fn db_header_ok(db_path: &Path) -> bool {
     wal_guard::read_db_header(db_path).is_some_and(|h| wal_guard::db_header_valid(&h))
 }
 
-/// `mahbot debug families [--db <name>]` — list all forensic families (quarantine + pre-reindex)
-/// with a stat plus a header read per family, never an engine open. Exits 0 either way.
+/// `mahbot debug families [--db <name>]` — list all forensic families, never an engine open.
 fn run_debug_families(args: &[String], home_override: Option<PathBuf>) -> Result<()> {
     let mahbot_home = resolve_home(home_override)?;
     let mut families = list_families(&mahbot_home)?;
-    // `--db <name>` filters by store name; a name matching nothing prints nothing and exits 0, so
-    // the filter never depends on the current listing content.
     let filter = parse_db_flag(args, "families")?;
     if let Some(store) = filter {
         families.retain(|fam| fam.store == store);
@@ -354,21 +311,13 @@ fn run_debug_families(args: &[String], home_override: Option<PathBuf>) -> Result
     Ok(())
 }
 
-/// Open a forensic family read-only and execute `sql`, returning the rendered output. Split from
-/// [`query_family`] so tests can assert result values instead of only success. Snapshot semantics:
-/// the family is static, so no live-store layer applies — no IPC routing, no live heuristics. The
-/// engine opens it in place, read-only (`db` + `-wal`), on the shared read-only stack
-/// ([`open_and_run_readonly`]), so the read limit bounds a family read exactly as a `--db` one and
-/// a damaged family yields a clean error instead of a CLI crash.
+/// Read a forensic family read-only in place: it is static, so no IPC routing or live heuristics.
 fn execute_family_query(read: Read<'_>, family_id: &str, sql: &str, root: &Path) -> Result<String> {
     parse_family_name(family_id).with_context(|| {
         format!("invalid family id '{family_id}' — list valid ids with `mahbot debug families`")
     })?;
     let db_path = super::store_dir(root).join(family_id);
     if !db_path.exists() {
-        // A sidecar-only family (no base file — a moved `-wal`, a failed pre-reindex copy) is a
-        // real family that cannot be opened; a well-formed id with no member is stale — report the
-        // two distinctly.
         if turso_mod::wal_path(&db_path).exists() {
             bail!(
                 "forensic family '{family_id}' has no main database file — \
@@ -380,8 +329,7 @@ fn execute_family_query(read: Read<'_>, family_id: &str, sql: &str, root: &Path)
              `mahbot debug families`"
         );
     }
-    // Snapshot semantics: the main file must be a regular file — a symlink could redirect the open
-    // to a live store, bypassing the IPC routing and validation the `--db` path applies.
+    // The main file must be a regular file — a symlink could redirect the open to a live store.
     let md = std::fs::symlink_metadata(&db_path)
         .with_context(|| format!("cannot stat forensic family '{family_id}'"))?;
     if !md.file_type().is_file() {
@@ -392,10 +340,6 @@ fn execute_family_query(read: Read<'_>, family_id: &str, sql: &str, root: &Path)
     });
     match result {
         Ok(output) => Ok(output),
-        // An engine panic is deterministic — classify it before the generic error fallback. The arm
-        // is gated by
-        // `is_engine_panic_error`, so `{e:#}` already starts with the prefix: one message, no
-        // double name.
         Err(e) if is_engine_panic_error(&e) => {
             bail!("forensic family '{family_id}' could not be read — {e:#}")
         }
@@ -407,20 +351,18 @@ fn execute_family_query(read: Read<'_>, family_id: &str, sql: &str, root: &Path)
 
 fn query_family(read: Read<'_>, family_id: &str, sql: &str, root: &Path) -> Result<()> {
     let output = execute_family_query(read, family_id, sql, root)?;
-    // Write explicitly: a closed stdout (EPIPE) is an ordinary I/O error, never a panic.
     write_stdout(&output)
 }
 
-/// Testable core of [`run_debug`]. `args` has the shape of `std::env::args()` (`args[0]` the
-/// program name,
-/// `args[1]` `"debug"`). `home_override` replaces the `~/.mahbot` storage-root resolution (tests
-/// with temporary roots, and the snapshot-copy procedure).
+/// Testable core of [`run_debug`]; `args` has the shape of `std::env::args()` (`args[0]` the
+/// program name, `args[1]` `"debug"`), and `home_override` replaces the `~/.mahbot` storage-root
+/// resolution (tests with temporary roots, and the snapshot-copy procedure).
+///
+/// `--help`/`-h` is intercepted anywhere in the tail rather than only in the verb's position: no
+/// family or database id equals either, a SQL argument of exactly `--help` is a comment, and a lone
+/// `-h` is a syntax error, so no real invocation is taken from its query.
 async fn run_debug_with_args(args: Vec<String>, home_override: Option<PathBuf>) -> Result<()> {
     let tail: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
-    // Help at any verb position prints the same usage. An exact `--help`/`-h` element anywhere in
-    // the tail
-    // never falls through to SQL: ids never equal them, a SQL argument of exactly `--help` is a
-    // comment, and a lone `-h` is a syntax error — intercepting either loses no valid query.
     if tail.contains(&"--help") || tail.contains(&"-h") {
         print_usage();
         return Ok(());
@@ -430,7 +372,6 @@ async fn run_debug_with_args(args: Vec<String>, home_override: Option<PathBuf>) 
         return run_debug_families(&args, home_override);
     }
 
-    // `mahbot debug --family <id> "SQL query"` — read-only query on one static family.
     if args.get(2).is_some_and(|a| a == "--family") {
         if args.len() < 5 {
             print_usage();
@@ -456,24 +397,20 @@ async fn run_debug_with_args(args: Vec<String>, home_override: Option<PathBuf>) 
     }
 
     let db_name = &args[3];
-    // A SQL argument runs a read-only query; without one the command prints a schema dump.
     let sql = args.get(4).map(String::as_str);
 
     let mahbot_home = resolve_home(home_override)?;
 
-    // Validate SQL is read-only before touching any database; the dump mode has no user SQL.
     if let Some(sql) = sql {
         validate_read_only(sql)?;
     }
 
     let db_list = resolve_db_list(db_name, &mahbot_home)?;
 
-    // Routing hinges on whether an instance is the single-process writer right now: if it holds the
-    // lock the CLI must NOT open the live store directly, so it goes through the debug IPC endpoint
-    // (scoped to this location); otherwise a direct read-only open is safe.
+    // If the instance holds the lock the CLI must NOT open the live store directly.
     let route_via_channel = route_via_channel(&mahbot_home)?;
 
-    // One read budget for the whole command, never reset per store (see [`crate::db::read_limit`]).
+    // One read budget for the whole command, never reset per store.
     let budget = Budget::start();
     let mut failures = 0usize;
     for (label, file_path) in &db_list {
@@ -498,8 +435,6 @@ async fn run_debug_with_args(args: Vec<String>, home_override: Option<PathBuf>) 
                 None => dump_over_ipc(read, &mahbot_home, &physical, label).await,
             }
         } else {
-            // No instance holds the location — direct single-process read-only open. The existence
-            // check comes first only for a better error message.
             if !file_path.exists() {
                 if db_name == "all" {
                     eprintln!(
@@ -559,13 +494,10 @@ async fn ipc_query_readonly(
     Ok(resp)
 }
 
-/// Whether the running instance holds the store, so a read must go through its diagnostic channel
-/// instead of opening the file: the one routing decision every read-only client makes.
-///
-/// `instance_lock_state_settled` re-checks over a short window so a self-update handoff (the lock
-/// momentarily free between release and re-acquire) never falls through to a concurrent direct
-/// open. The third state is the fail-closed rule: an unknown lock state refuses, and nothing is
-/// opened.
+/// Whether the running instance holds the store, so a read must go through its diagnostic channel.
+/// The probe re-checks over a short window, so a self-update handoff — the lock momentarily free
+/// between release and re-acquire — never falls through to a concurrent direct open. An unknown
+/// lock state refuses and opens nothing.
 fn route_via_channel(root: &Path) -> Result<bool> {
     match crate::util::lock::instance_lock_state_settled(root) {
         InstanceLockState::Held => Ok(true),
@@ -577,12 +509,9 @@ fn route_via_channel(root: &Path) -> Result<bool> {
     }
 }
 
-/// Query a live store through the instance's debug IPC endpoint (used when it holds the location
-/// and the
-/// CLI must not open the store directly). `physical` is the store name the endpoint keys on.
+/// Query a live store through the instance's debug IPC endpoint; `physical` is the store name the
+/// endpoint keys on.
 async fn query_over_ipc(read: Read<'_>, root: &Path, physical: &str, sql: &str) -> Result<()> {
-    // The guard spans the reading only, as on the direct route: the answer is written after it is
-    // dropped, so a read that came back is printed as its answer and is never cut.
     let out = {
         let _watchdog = read.arm()?;
         let resp = ipc_query_readonly(read, root, physical, sql).await?;
@@ -596,22 +525,8 @@ async fn query_over_ipc(read: Read<'_>, root: &Path, physical: &str, sql: &str) 
     write_stdout(&out)
 }
 
-/// Run one read-only query against the CORE store and hand back its rows as text — the running
-/// instance's diagnostic channel when it holds the store, a direct read-only open when nothing
-/// does. The fail-closed unknown lock state is an error: nothing is opened.
-///
-/// This is the same routing [`run_debug_with_args`] makes for `--db core`, exposed for the
-/// command-line front ends that read one record rather than a query result ([`crate::cli::jobs`]):
-/// they get the store's own view without a second reader and without opening a live store behind
-/// the instance's back. A cell arrives as [`crate::db::format_cell`] prints it, so a caller that
-/// asks for one row sees exactly what `mahbot debug` would have shown it — NULL as an empty cell,
-/// a model control token masked.
-///
-/// The read budget is checked cooperatively on both routes, and `ending` says whether a wedged read
-/// is also cut by the process-ending watchdog: a command that answers once arms it the way
-/// [`query_over_ipc`] does, while a caller that polls a record for as long as it exists must not be
-/// killed by the budget of one of its polls ([`Ending::Cooperative`]) — a single attempt is already
-/// bounded by [`crate::db::read_limit::Read::remaining`].
+/// Run one read-only query against the CORE store: through the instance's diagnostic channel when
+/// it holds the store, a direct open otherwise; an unknown lock state opens nothing.
 pub(crate) async fn query_core(
     root: &Path,
     sql: &str,
@@ -639,9 +554,7 @@ pub(crate) async fn query_core(
     }
 }
 
-/// Schema dump through the instance's debug IPC endpoint. One watchdog for the whole walk — the
-/// table list and every per-table count under the read's process-ending half — dropped before the
-/// dump is written.
+/// Schema dump through the instance's debug IPC endpoint, one watchdog for the whole walk.
 async fn dump_over_ipc(read: Read<'_>, root: &Path, physical: &str, label: &str) -> Result<()> {
     use std::fmt::Write as _;
     let dump = {
@@ -671,16 +584,12 @@ async fn dump_over_ipc(read: Read<'_>, root: &Path, physical: &str, label: &str)
     write_stdout(&dump)
 }
 
-/// Prefix of [`guard_panics`] errors — shared with the classifier, so a wording change updates both
-/// sides (string-matching convention; a marker error type would be more robust but heavier).
 const ENGINE_PANIC_PREFIX: &str = "the database engine panicked while reading the store: ";
 
 const STDOUT_WRITE_ERROR_PREFIX: &str = "failed writing to stdout: ";
 
-/// Run a blocking store open/query under [`crate::shutdown::contain_panics`], converting a panic
-/// into a clean
-/// error — turso_core panics on specific corruption shapes (pager/wal index OOB), and the debug CLI
-/// must never crash on a damaged store. `contain_panics` also keeps the caught panic off stderr.
+/// Run a blocking store open/query under [`crate::shutdown::contain_panics`]: turso_core panics on
+/// specific corruption shapes.
 fn guard_panics<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     match crate::shutdown::contain_panics(f) {
         Ok(r) => r,
@@ -691,15 +600,12 @@ fn guard_panics<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     }
 }
 
-/// True for errors produced by [`guard_panics`] (an engine panic, not an ordinary error).
 fn is_engine_panic_error(err: &anyhow::Error) -> bool {
     format!("{err:#}").starts_with(ENGINE_PANIC_PREFIX)
 }
 
-/// Open a store file read-only with the given engine opts; also used by `bench-openrouter` for
-/// read-only config-store lookups. Uses the low-level `turso::core` API because only it can express
-/// `OpenFlags::ReadOnly | OpenFlags::NoLock`: no create and no whole-file lock, so the open cannot
-/// create or mutate files. The core IO is synchronous, so this is intentionally blocking.
+/// Open a store file read-only with the given engine opts. Only `turso::core` can express `ReadOnly
+/// | NoLock`: no create and no whole-file lock, so the open cannot create or mutate files.
 pub(crate) fn open_readonly(
     db_path: &Path,
     opts: turso::core::DatabaseOpts,
@@ -730,15 +636,9 @@ pub(crate) fn open_readonly(
 }
 
 /// Connect to an opened store, applying the in-memory temp-store setting and the per-statement
-/// limit. Also used by `bench-openrouter` — see [`open_readonly`]. The limit is armed here because
-/// this connection serves caller-supplied SQL: the engine terminates a statement that overruns
-/// [`crate::db::store::statement_limit`] and the connection stays usable. Every turso connection
-/// the application opens runs with in-memory temp storage, so no statement fails because a temp
-/// directory is missing: turso_core's tempdir creation has no parent-creation and no fallback
-/// chain, and resolves through `$TMPDIR`, which the service pins to its private root — a missing
-/// root used to fail every eager-temp statement with "I/O error (tempdir): entity not found". The
-/// PRAGMA maps to per-connection `set_temp_store`; an engine that rejected it would fail loudly
-/// here.
+/// limit, which is armed because this connection serves caller-supplied SQL. Temp storage is
+/// in memory because turso_core's tempdir creation has no parent-creation or fallback chain: a
+/// missing root would fail every eager-temp statement.
 pub(crate) fn connect_readonly(
     db: &std::sync::Arc<turso::core::Database>,
     db_path: &Path,
@@ -756,8 +656,7 @@ pub(crate) fn connect_readonly(
     Ok(conn)
 }
 
-/// Connect to an opened store and execute `sql`, returning the pipe-delimited output. Buffered and
-/// returned only on success: a mid-query failure must not leave a partial column header on stdout.
+/// Execute `sql` and return all output; a failure leaves stdout untouched (no partial header).
 fn connect_execute(
     read: Read<'_>,
     io: &std::sync::Arc<dyn turso::core::IO>,
@@ -769,9 +668,6 @@ fn connect_execute(
     execute_query_readonly(read, io, &conn, sql, db_path)
 }
 
-/// Open a store read-only and execute `sql`, printing pipe-delimited results. See
-/// [`open_and_run_readonly`];
-/// the write happens after it returns, outside the watchdog.
 fn open_and_query_readonly(read: Read<'_>, file_path: &Path, sql: &str) -> Result<()> {
     let output = open_and_run_readonly(read, file_path, |read, io, db, path| {
         connect_execute(read, io, db, sql, path)
@@ -779,25 +675,14 @@ fn open_and_query_readonly(read: Read<'_>, file_path: &Path, sql: &str) -> Resul
     write_stdout(&output)
 }
 
-/// How a direct read ends a read that never yields. A query that answers once is ended by the read
-/// limit's process-ending half; a record poll must not be, because the poll is the whole of what
-/// the caller asked for and its own exit codes say nothing about a wedged statement.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ending {
-    /// The watchdog: past the limit the process ends, which is what makes a wedged statement
-    /// reportable at all.
     Watchdog,
-    /// The budget's cooperative half only: checked before and after, never armed.
     Cooperative,
 }
 
-/// Open a store read-only and run `runner` against it. Used by the query and
-/// schema-dump paths and by the `--family` snapshot route, so every direct read
-/// shares one open+limit stack. The watchdog is armed before the open and covers
-/// the READ alone: the caller writes the output after this returns, so a read that
-/// finishes inside the watchdog's grace is never cut mid-write (which is what the
-/// channel route does too). The whole open+run is panic-guarded — a damaged store
-/// must yield a clean error, never a CLI crash.
+/// Open a store read-only and run `runner` against it — the one open+limit stack every direct read
+/// shares; the watchdog covers the READ alone.
 fn open_and_run_readonly<T>(
     read: Read<'_>,
     file_path: &Path,
@@ -811,7 +696,6 @@ fn open_and_run_readonly<T>(
     open_and_read(read, file_path, Ending::Watchdog, runner)
 }
 
-/// [`open_and_run_readonly`] with the caller's choice of [`Ending`].
 fn open_and_read<T>(
     read: Read<'_>,
     file_path: &Path,
@@ -839,10 +723,8 @@ fn open_and_read<T>(
     })
 }
 
-/// [`open_and_run_readonly`] runner for the schema dump: build the whole
-/// store's dump text (buffered — a mid-dump failure never leaks a partial
-/// dump to stdout, matching [`connect_execute`]'s all-or-nothing output),
-/// then write it once, after the watchdog is disarmed.
+/// [`open_and_run_readonly`] runner for the schema dump: build the dump, then write it once after
+/// the watchdog is disarmed.
 fn open_and_dump_readonly(read: Read<'_>, file_path: &Path, label: &str) -> Result<()> {
     let dump = open_and_run_readonly(read, file_path, |read, io, db, path| {
         dump_schema(read, io, db, path, label)
@@ -850,12 +732,8 @@ fn open_and_dump_readonly(read: Read<'_>, file_path: &Path, label: &str) -> Resu
     write_stdout(&dump)
 }
 
-/// Execute a read-only query on a `turso::core` connection and return the
-/// results as pipe-delimited text.
-///
-/// Output is accumulated in memory and returned as a single string; the caller
-/// prints it only on success, so a mid-query failure never leaks a partial
-/// result set (e.g. a bare column header) to stdout.
+/// Execute a read-only query and return the results as pipe-delimited text, buffered so a mid-query
+/// failure never leaks a partial result.
 fn execute_query_readonly(
     read: Read<'_>,
     io: &std::sync::Arc<dyn turso::core::IO>,
@@ -867,10 +745,7 @@ fn execute_query_readonly(
     Ok(render_pipe_table(&columns, rows, has_more))
 }
 
-/// One statement's answer from an opened store: its column names, its rows as [`format_core_row`]
-/// prints them, and whether the row cap cut the set. The one place a read-only statement is
-/// prepared, stepped and capped, so the pipe table [`execute_query_readonly`] renders and the bare
-/// rows [`rows_readonly`] returns can never disagree about what the store said.
+/// One statement's answer: column names, rows, and whether the row cap cut the set.
 fn table_readonly(
     read: Read<'_>,
     io: &std::sync::Arc<dyn turso::core::IO>,
@@ -895,8 +770,6 @@ fn table_readonly(
     Ok((column_names, rows, has_more))
 }
 
-/// [`table_readonly`]'s rows alone, from a store opened read-only: what a caller that reads one
-/// record by id wants, with the column names and the truncation verdict left behind.
 fn rows_readonly(
     read: Read<'_>,
     io: &std::sync::Arc<dyn turso::core::IO>,
@@ -908,25 +781,16 @@ fn rows_readonly(
     Ok(table_readonly(read, io, &conn, sql, db_path)?.1)
 }
 
-/// SQL selecting a store's user tables: `type='table'`, with real DDL, and not
-/// an internal catalog artifact.
-///
-/// `sql IS NOT NULL` alone is NOT a sufficient filter in turso — the internal
-/// sequence/shadow tables (`sqlite_sequence`, `__turso_internal_*`) carry real
-/// DDL — so the name-prefix exclusion is required. The exclusion is the shared
-/// [`turso_mod::USER_OBJECT_FILTER`] (the same predicate turso's integrity
-/// scans use), so the debug CLI and the engine cannot drift on what counts as
-/// internal. FTS5 shadow tables (NULL sql) and auto-indexes are excluded by
-/// `sql IS NOT NULL` + `type='table'`.
+/// SQL selecting a store's user tables: `type='table'` with real DDL; the name-prefix exclusion
+/// ([`turso_mod::USER_OBJECT_FILTER`]) is required because internal tables carry real DDL too.
 const USER_TABLES_SQL: &str = "SELECT name, sql FROM sqlite_master \
      WHERE type = 'table' AND sql IS NOT NULL AND {filter} \
      ORDER BY name";
 
-/// Build the schema-dump text for one store: a block format (not pipe-delimited — DDL contains
-/// newlines and pipes), tables ordered by name. Internal catalog artifacts — `sqlite_%`
-/// (`sqlite_sequence`, …) and `__turso_internal_%` (turso's sequence and FTS directory tables) —
-/// are excluded, so the dump shows only meaningful user objects. It reflects the LIVE stored schema
-/// (`sqlite_master`), not source-code constants, which drift over time.
+/// Build the schema-dump text for one store: a block format (DDL contains newlines and pipes),
+/// tables ordered by name. Internal catalog artifacts (`sqlite_%`, `__turso_internal_%`) are
+/// excluded, and the dump reflects the live stored schema (`sqlite_master`), not source-code
+/// constants, which drift over time.
 fn dump_schema(
     read: Read<'_>,
     io: &std::sync::Arc<dyn turso::core::IO>,
@@ -964,8 +828,6 @@ fn dump_schema(
     Ok(out)
 }
 
-/// Prepare a read-only statement on a `turso::core` connection, mapping prepare
-/// failures to the same error strings used across the debug tooling.
 fn prepare_readonly(
     conn: &std::sync::Arc<turso::core::Connection>,
     sql: &str,
@@ -976,16 +838,11 @@ fn prepare_readonly(
         .ok_or_else(|| anyhow!("query produced no statement on '{}'", db_path.display()))
 }
 
-/// Shared IO/Yield/Busy/Interrupt stepping loop for all read-only `turso::core` queries.
-///
-/// `limit` stops stepping with `has_more = true` when a row would exceed the
-/// cap; that row is NOT collected. Callers buffer output so a mid-query
-/// failure never leaks partial results.
-///
-/// An interrupt is always [`crate::db::store::statement_limit`] terminating a
-/// statement that overran it — nothing else interrupts these connections — so
-/// it reports the shared caller-facing sentence ([`crate::db::store::too_heavy_message`]),
-/// not the engine's bare "interrupted".
+/// Shared IO/Yield/Busy/Interrupt stepping loop for all read-only queries; `limit` stops stepping
+/// with `has_more = true`, that row not collected. An interrupt is always
+/// [`crate::db::store::statement_limit`] ending a statement that overran it — nothing else
+/// interrupts these connections — so it reports [`crate::db::store::too_heavy_message`], not the
+/// engine's bare "interrupted".
 fn step_rows<T>(
     read: Read<'_>,
     io: &std::sync::Arc<dyn turso::core::IO>,
@@ -1033,8 +890,6 @@ fn step_rows<T>(
     Ok((rows, has_more))
 }
 
-/// Step a single statement to completion, collecting one owned value per row
-/// (uncapped [`step_rows`]). A failure propagates and the caller reports it as a clean error.
 fn collect_rows<T>(
     read: Read<'_>,
     io: &std::sync::Arc<dyn turso::core::IO>,
@@ -1052,12 +907,8 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// The physical database files for the debug CLI, each opened once.
-///
-/// After consolidation all the domain stores share ONE file, so `--db all`
-/// opens each unique file once rather than once per logical domain name. Labels
-/// are the physical store names from
-/// [`turso_mod::iter_checkpoint_stores`].
+/// The physical database files for the debug CLI, each opened once: after consolidation the domain
+/// stores share ONE file.
 fn physical_store_list(root: &Path) -> Vec<(String, PathBuf)> {
     turso_mod::iter_checkpoint_stores()
         .map(|(name, _)| (name.to_string(), turso_mod::store_db_path(root, name)))
@@ -1075,15 +926,11 @@ fn resolve_db_list(name: &str, root: &Path) -> Result<Vec<(String, PathBuf)>> {
     )])
 }
 
-/// Reject any SQL containing mutation keywords (whole-word, case-insensitive) or a PRAGMA not on
-/// the read-only allowlist. String literals, `--`/`/* */` comments and quoted identifiers (`"x"`,
-/// `[x]`, `` `x` ``) are stripped before matching, so a keyword inside them is ignored; anything
-/// surviving in SQL position is matched fail-closed. The allowlist is the reader guard's own
-/// ([`turso_mod::READER_PRAGMAS`]): the connection is opened genuinely read-only, so this is
-/// defense-in-depth — a clear message instead of a silent no-op. The reader entry's own rule comes
-/// first, from [`turso_mod::reader_refusal`], so a query this path accepts is never refused by the
-/// reader that serves it; this validator may refuse more, which only keeps a query from leaving the
-/// client.
+/// Reject SQL containing mutation keywords (whole-word, case-insensitive) or a PRAGMA not on the
+/// read-only allowlist ([`turso_mod::READER_PRAGMAS`]); literals, comments and quoted identifiers
+/// are stripped first, and anything left in SQL position is matched fail-closed. The reader's own
+/// rule ([`turso_mod::reader_refusal`]) comes first, so a query this path accepts is never refused
+/// by the reader that serves it.
 pub(crate) fn validate_read_only(sql: &str) -> Result<()> {
     if let Some(refusal) = turso_mod::reader_refusal(sql) {
         bail!("query rejected: {refusal}");
@@ -1112,20 +959,15 @@ pub(crate) fn validate_read_only(sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// A SQL token produced by [`scan_sql`]. `quoted` marks tokens that came from
-/// a quoted identifier (`"x"`, `[x]`, `` `x` ``) — their content never matches
-/// the mutation-keyword blocklist.
+/// One token from [`scan_sql`]. `quoted` marks a token that came from a quoted identifier — its
+/// content never matches the mutation-keyword blocklist.
 struct SqlToken {
     text: String,
     quoted: bool,
 }
 
-/// Split SQL into whole-word tokens, stripping string literals, comments, and
-/// quoted identifiers before keyword matching.
-///
-/// Punctuation characters are discarded (they can never match a blocklist
-/// keyword). A quoted identifier still yields one token (with `quoted: true`)
-/// so PRAGMA names can be resolved through it.
+/// Split SQL into whole-word tokens, stripping string literals, comments and quoted identifiers; a
+/// quoted identifier still yields one token so PRAGMA names can be resolved.
 fn scan_sql(sql: &str) -> Result<Vec<SqlToken>, String> {
     fn flush_word(tokens: &mut Vec<SqlToken>, word: &mut String) {
         if !word.is_empty() {
@@ -1153,7 +995,6 @@ fn scan_sql(sql: &str) -> Result<Vec<SqlToken>, String> {
             continue;
         }
 
-        // `/* ... */` block comment.
         if c == '/' && chars.get(i + 1) == Some(&'*') {
             flush_word(&mut tokens, &mut word);
             i += 2;
@@ -1220,7 +1061,6 @@ fn scan_sql(sql: &str) -> Result<Vec<SqlToken>, String> {
             continue;
         }
 
-        // Bracket-quoted identifier — one quoted token, no escape doubling.
         if c == '[' {
             flush_word(&mut tokens, &mut word);
             i += 1;
@@ -1262,19 +1102,14 @@ fn format_core_row(row: &turso::core::Row, column_count: usize) -> Vec<String> {
         .collect()
 }
 
-/// Convert a `turso::core` column value to its display representation through
-/// [`crate::db::format_cell`], the one statement of the pipe-table rules. The
-/// cell is copied once into the owned [`crate::db::Value`] shape that formatter
-/// takes — the price of the shared rule on this path.
+/// Convert a column value to its display form through [`crate::db::format_cell`], the one statement
+/// of the pipe-table rules.
 fn format_core_value(val: &turso::core::Value) -> String {
     crate::db::format_cell(&crate::db::Value::from(val.clone()))
 }
 
-/// Assemble the canonical `mahbot debug` pipe-table output: a column-header
-/// line, one line per pre-formatted row, and a truncation sentinel when the
-/// row limit was hit. Callers spell their own cells through
-/// [`crate::db::format_cell`] (the value types differ per path) and delegate
-/// the assembly here. An empty column list renders as empty output.
+/// Assemble the canonical pipe-table output: a header line, one line per row, and a truncation
+/// sentinel.
 pub(crate) fn render_pipe_table(
     columns: &[String],
     rows: Vec<Vec<String>>,
@@ -1297,12 +1132,8 @@ pub(crate) fn render_pipe_table(
     out
 }
 
-/// Format a truncation sentinel row that matches the column count.
-///
-/// For 1 column:  `truncated`
-/// For 2 columns: `truncated|truncated`
-/// For N≥3:       `...` + N−2 × `truncated` + `...`, pipe-joined
-///                 (N=3 → `...|truncated|...`, N=4 → `...|truncated|truncated|...`)
+/// A truncation sentinel row that matches the column count, so the pipe table stays aligned:
+/// `truncated` per column, and `...` in place of the first and last beyond two.
 pub(crate) fn format_truncation_row(column_count: usize) -> String {
     let parts: Vec<&str> = match column_count {
         1 => vec!["truncated"],
@@ -1351,12 +1182,9 @@ mod tests {
     use super::*;
 
     // Every test that lets a read start under the process-global read limit shares
-    // `serial(read_limit)`: `read_limit`'s own test moves that knob. A test that holds a
-    // shortened limit for itself does not need the lane — that one is thread-local
-    // (`read_limit::HeldLimit`).
+    // `serial(read_limit)`.
 
-    /// The entry names of a store directory — the no-new-files proof for a
-    /// read-only open (sorted, so the comparison is order-independent).
+    /// Entry names of a store directory: the no-new-files proof for a read-only open (sorted).
     fn dir_names(dir: &Path) -> std::collections::BTreeSet<String> {
         std::fs::read_dir(dir)
             .unwrap()
@@ -1432,9 +1260,6 @@ mod tests {
             "direct route: the read-only open must leave the store directory unchanged"
         );
 
-        // Computed from the physical store source (the single source of truth), so
-        // the test does not hardcode the current store count — only the logs store
-        // exists here, so the consolidated core file is missing.
         let err = run_debug_with_args(debug_args(&["--db", "all"]), Some(dir.path().to_path_buf()))
             .await
             .expect_err("--db all: a missing store must report a failure summary");
@@ -1446,18 +1271,12 @@ mod tests {
         );
     }
 
-    /// A spent budget fails every route before it opens anything: the error names
-    /// the store or the family id it was given and the limit, the store directory
-    /// stays byte-identical (nothing was opened), and every store the `--db all`
-    /// walk reaches is counted as failed through its summary rather than silently
-    /// skipped. The stack's end-of-read verdict — a read that comes back past the
-    /// limit is the limit's failure — is pinned deterministically. The budget is held for this
-    /// thread alone ([`read_limit::HeldLimit`]).
+    /// A spent budget fails every route before it opens anything; every store the `--db all` walk
+    /// reaches counts as failed.
     #[tokio::test]
     async fn run_debug_read_limit_fails_every_route() {
         let _held = read_limit::HeldLimit::ms(0);
 
-        // Direct: the error names the store, the limit and the knob.
         let (_store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
         let db_dir = dir.path().join("db");
         let before = dir_names(&db_dir);
@@ -1501,10 +1320,7 @@ mod tests {
             "error must name the limit: {msg}"
         );
 
-        // `--db all`: never an empty result, never a silent skip. The per-store
-        // "was not read" lines are stderr text, which a test cannot capture
-        // in-process; what is pinned is that every store the walk reached is
-        // counted as failed and the exit is non-zero.
+        // `--db all`: never an empty result, never a silent skip.
         let err = run_debug_with_args(debug_args(&["--db", "all"]), Some(dir.path().to_path_buf()))
             .await
             .expect_err("a spent budget must fail --db all");
@@ -1553,7 +1369,6 @@ mod tests {
         .await
         .expect("direct read of committed WAL rows must succeed");
 
-        // Prove the WAL-only row is actually visible via the direct open.
         let db_path = dir.path().join("db").join("logs.db");
         let budget = Budget::start();
         let read = Read::direct("logs", &budget);
@@ -1567,9 +1382,7 @@ mod tests {
         );
     }
 
-    /// Take the location for the duration of a test: an exclusive lock on the
-    /// standard lock file path, exactly what the CLI's settled probe observes as
-    /// [`InstanceLockState::Held`].
+    /// Take the location for a test: an exclusive lock on the standard lock file path.
     fn hold_location(root: &Path) -> std::fs::File {
         let lock = std::fs::File::create(crate::util::lock::lock_file_path(root))
             .expect("create the lock file");
@@ -1580,18 +1393,9 @@ mod tests {
         lock
     }
 
-    /// A held location the CLI cannot reach is refused, never opened: the store
-    /// here is a real one it could read directly, so an `Ok` would mean it read
-    /// the live store behind the instance's back. The probe's third state is a
-    /// refusal too — a lock file that exists but cannot be opened must never be
-    /// read as "no instance is running".
+    /// A held location the CLI cannot reach is refused, never opened.
     #[tokio::test]
     async fn run_debug_refuses_a_held_location_it_cannot_reach() {
-        // A live budget, not a spent one: a spent budget is reported as the limit's
-        // own failure without ever reaching the channel, which is a different
-        // sentence — this is about the channel that cannot be reached, so the
-        // retries must still happen, within a quarter of a second instead of the
-        // default minute.
         {
             let _held = read_limit::HeldLimit::ms(read_limit::TEST_LIMIT_MS);
             let (_store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
@@ -1624,53 +1428,28 @@ mod tests {
         assert!(msg.contains("left untouched"), "got: {msg}");
     }
 
-    /// Marker for the spawned child of
-    /// [`run_debug_read_limit_watchdog_ends_a_wedged_read`]: it runs the child
-    /// test instead of the suite's tests. Set only by the driver below.
     const WATCHDOG_CHILD_ENV: &str = "MAHBOT_DEBUG_READ_WATCHDOG_CHILD";
 
-    /// The read limit the child holds for itself (see [`read_limit::HeldLimit`]), in
-    /// milliseconds: long enough that the timing assertion sits nowhere near the handshake's
-    /// jitter, short enough to keep the test quick.
+    /// The child's own read limit in ms: clear of handshake jitter, short enough to stay quick.
     const WATCHDOG_CHILD_LIMIT_MS: u64 = 100;
 
-    /// The grace the child's watchdog runs with, in milliseconds (see
-    /// [`read_limit::HeldLimit::with_grace`]): a twentieth of a second, so the cut lands
-    /// clear of the limit without waiting out the production second.
+    /// The child's watchdog grace, 50 ms: clear of the limit, not the production second.
     const WATCHDOG_CHILD_GRACE_MS: u64 = 50;
 
-    /// The grace the watchdog promises, as this test expects it. Spelled out
-    /// rather than read from [`read_limit::WATCHDOG_GRACE_SECS`], because a bound
-    /// derived from that constant moves with it — a watchdog tuned to cut at
-    /// exactly the limit would still pass. Checked against it below, which is what
-    /// pins the production grace: the child runs the shortened one above, so this
-    /// value assertion is the only thing holding the real number.
+    /// The grace the watchdog promises, spelled out rather than read from
+    /// [`read_limit::WATCHDOG_GRACE_SECS`]; checked against it below, which pins the production
+    /// grace.
     const EXPECTED_WATCHDOG_GRACE_SECS: u64 = 1;
 
-    /// The child's fallback — the driver's only hang guard: a watchdog that never
-    /// fires leaves a child that wakes up, panics and exits 101, which fails the
-    /// driver's status assertion instead of hanging the suite. Derived from the
-    /// wait it stands in for, so it can never be shorter than it.
+    /// The child's fallback — the driver's only hang guard: a watchdog that never fires leaves a
+    /// child that wakes up, panics and exits 101, which fails the driver's status assertion instead
+    /// of hanging the suite. Derived from the wait it stands in for, so it can never be shorter.
     const WATCHDOG_CHILD_FALLBACK: std::time::Duration = std::time::Duration::from_millis(
         WATCHDOG_CHILD_LIMIT_MS + WATCHDOG_CHILD_GRACE_MS + 24_000,
     );
 
-    /// The watchdog is the half of the read limit that does not depend on the read yielding: a read
-    /// that never returns is ended by the process exiting with the limit's own failure. Proven
-    /// across two processes — the only way to observe "the process is gone". The assertions are
-    /// behaviour, not machine speed: the watchdog stays asleep until the limit plus its grace has
-    /// elapsed, then ends the child with its own status and sentence, which tells a firing watchdog
-    /// apart from a child that gave up before arming. The child starts its budget only once
-    /// released, so this process's scheduling cannot fake an early cut; the residue is the other
-    /// way — the child's startup plus this process's delay can hide a cut of that size. Load
-    /// reaches the test through the spawn itself and through a kill of the child, failing as what
-    /// it is. The filter below names [`debug_read_limit_watchdog_child`]; a rename makes the child
-    /// run nothing and this driver fail on the status.
-    ///
-    /// The child runs a shortened limit and grace (both are test-binary-only knobs), so the
-    /// production grace is held by the value assertion at the top instead of by waiting the
-    /// second out: what the shortened run proves is that the grace is ADDED to the limit and that
-    /// the watchdog fires at that point, not that the number is one second.
+    /// The watchdog ends a read that never yields by exiting the process with the limit's own
+    /// failure. Proven across two processes; the assertions are behaviour, not machine speed.
     #[test]
     fn run_debug_read_limit_watchdog_ends_a_wedged_read() {
         assert_eq!(
@@ -1686,8 +1465,6 @@ mod tests {
                 "debug_read_limit_watchdog_child",
             ])
             .env(WATCHDOG_CHILD_ENV, "1")
-            // `spawn` inherits stdio (only `output` pipes it): the sentence is the
-            // evidence, and stdin releases the child.
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1723,8 +1500,8 @@ mod tests {
         );
     }
 
-    /// Child mode for [`run_debug_read_limit_watchdog_ends_a_wedged_read`]: hold
-    /// a read that never yields and let the watchdog end the process.
+    /// Child mode for [`run_debug_read_limit_watchdog_ends_a_wedged_read`]: hold a read that never
+    /// yields and let the watchdog end the process.
     #[test]
     #[ignore = "driven by run_debug_read_limit_watchdog_ends_a_wedged_read"]
     fn debug_read_limit_watchdog_child() {
@@ -1733,14 +1510,12 @@ mod tests {
         }
         let _held =
             read_limit::HeldLimit::ms(WATCHDOG_CHILD_LIMIT_MS).with_grace(WATCHDOG_CHILD_GRACE_MS);
-        // Released by the driver before its clock starts (see there). EOF — run by
-        // hand — only means no clock is waiting on this process.
         let mut release = [0u8];
         let _ = std::io::Read::read(&mut std::io::stdin(), &mut release);
         let budget = Budget::start();
         let read = Read::direct("logs", &budget);
-        // A test binary's watchdog does not end the process (see
-        // [`read_limit::enable_process_exit`]); this child IS the process that proves it does.
+        // A test binary's watchdog does not end the process; this child IS the process that proves
+        // it does.
         read_limit::enable_process_exit();
         let _watchdog = read.arm().expect("the child's budget must be live");
         std::thread::sleep(WATCHDOG_CHILD_FALLBACK);

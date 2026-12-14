@@ -1,25 +1,15 @@
 //! Which provider serves a model, and when a conversation may leave it.
 //!
-//! The per-model setting (Settings → Provider → Models → Provider Priority) is the product's own
-//! priority list, and a conversation holds exactly ONE entry of it: **choosing** takes the first
-//! candidate with no outage on record, while **leaving** the entry it holds needs an outage that has
-//! outlasted [`MOVE_AFTER`] — a blip is waited out, because the prompt cache lives at the provider
-//! that wrote it. Selection therefore happens in exactly three places: no stored provider yet → the
-//! first available from the top; the stored one available or its outage young → keep it, with no
-//! re-evaluation against the top; its outage outlasted → select again from the top. Exhaustion is not
-//! a special case: choosing falls back to the top entry, so the call is still attempted and the
-//! conversation keeps that provider for the next run. Only a listed provider can be held, so an edit
-//! that leaves it listed — entries added above it, reordered — changes nothing, while deleting it
-//! from the list re-selects on the next call.
+//! A conversation holds exactly ONE entry of the model's priority list: **choosing** takes the
+//! first candidate with no outage on record, **leaving** it needs an outage that has outlasted
+//! [`MOVE_AFTER`] — a blip is waited out, because the prompt cache lives at the provider that wrote
+//! it. The held entry is kept without re-evaluation against the top while it serves; an exhausted
+//! list falls back to the top entry. Only a listed provider can be held, so an edit that leaves it
+//! listed changes nothing, while deleting it from the list re-selects on the next call.
 //!
-//! Availability is learned from our own calls (see [`crate::providers::chat_scoped`]) and lives in
-//! memory only, so a restart gives every provider a fresh chance. Every retry ladder of a run applies
-//! the same switching rule — [`ProviderSelection::switch_on_failure`] for the ones that own a
-//! selection, [`retarget`] for the ones that only have a request — and a request-only move is not
-//! recorded durably, so the stored pair then lags by one run (self-correcting: the next request
-//! re-selects from the same clock). This module owns the list, the clock and those decisions; it does
-//! not call, retry or store anything — it hands the durable [`StoredProvider`] to the caller that
-//! does.
+//! Availability is learned from our own calls and lives in memory only, so a restart gives every
+//! provider a fresh chance. Every retry ladder applies the same switching rule — this module owns
+//! the list, the clock and those decisions, but does not call, retry or store anything.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -28,18 +18,17 @@ use std::time::{Duration, Instant};
 use crate::config::{CONFIG, is_default_endpoint};
 use crate::util::UnwrapPoison;
 
-/// How long a provider must keep failing before a conversation already using it may move on.
+/// How long a provider must keep failing before a conversation may leave it.
 pub(crate) const MOVE_AFTER: Duration = Duration::from_secs(300);
 
-/// The provider a conversation holds, and the model it was chosen for — the durable pair.
+/// The durable pair: the provider held and the model it was chosen for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoredProvider {
     pub model: String,
     pub provider: String,
 }
 
-/// A run's provider state: the model's priority list and the entry in use, so a provider-side
-/// failure can move the run to the first available entry from the top.
+/// A run's provider state: the model's priority list and the entry in use.
 #[derive(Debug, Default)]
 pub(crate) struct ProviderSelection {
     model: String,
@@ -48,22 +37,18 @@ pub(crate) struct ProviderSelection {
 }
 
 impl ProviderSelection {
-    /// Resolve the selection for `model`, keeping `current` (the conversation's stored provider)
-    /// while it still serves the model and its outage is younger than [`MOVE_AFTER`].
+    /// Resolve for `model`, keeping `current` while it serves and its outage is young.
     #[must_use]
     pub(crate) fn resolve(model: &str, current: Option<&StoredProvider>) -> Self {
         Self::resolve_with(model, candidates(model), current)
     }
 
-    /// Re-resolve for `model` — the step a caller takes when it builds a request: the provider in
-    /// use is kept while it serves that model, and a model change re-selects, because the previous
-    /// provider may not serve the new one.
+    /// Re-resolve for `model`; a model change re-selects.
     pub(crate) fn refresh(&mut self, model: &str) {
         *self = Self::resolve(model, self.stored().as_ref());
     }
 
-    /// [`Self::resolve`] with the candidate list supplied instead of read from the process-global
-    /// `CONFIG`, so the decision itself can be exercised in isolation.
+    /// [`Self::resolve`] with the list supplied, for isolated tests.
     fn resolve_with(
         model: &str,
         candidates: Vec<String>,
@@ -89,14 +74,14 @@ impl ProviderSelection {
         }
     }
 
-    /// The provider the next request is pinned to; `None` when the product does not pin.
+    /// The pinned provider; `None` when the product does not pin.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn slug(&self) -> Option<&str> {
         self.provider.as_deref()
     }
 
-    /// Re-resolve for the model `request` carries and pin the request there.
+    /// Re-resolve for the request's model and pin the request there.
     pub(crate) fn apply(&mut self, request: &mut crate::ChatRequest) {
         self.refresh(&request.model);
         self.pin(request);
@@ -112,15 +97,13 @@ impl ProviderSelection {
         })
     }
 
-    /// Pin `request` to this selection's provider — the unpinned case included, so a request is
-    /// never left on a provider the selection has left.
+    /// Pin `request` to this selection's provider, the unpinned case included.
     pub(crate) fn pin(&self, request: &mut crate::ChatRequest) {
         request.provider.clone_from(&self.provider);
     }
 
-    /// A provider-side failure of the provider in use: once its outage has outlasted [`MOVE_AFTER`],
-    /// move to the first available entry from the top of the list and pin `request` there. `true`
-    /// when it moved, so the caller can keep its recorded operation in step.
+    /// Move to the first available entry once the outage has outlasted [`MOVE_AFTER`]; `true` when
+    /// it moved.
     pub(crate) fn switch_on_failure(&mut self, request: &mut crate::ChatRequest) -> bool {
         self.pin(request);
         if !retarget_with(request, &self.candidates) {
@@ -130,8 +113,7 @@ impl ProviderSelection {
         true
     }
 
-    /// A selection over an explicit list, so a test can pin a provider without configuring the
-    /// model's routing.
+    /// A selection over an explicit list, for tests.
     #[cfg(test)]
     pub(crate) fn for_test(model: &str, candidates: &[&str], provider: &str) -> Self {
         Self {
@@ -142,21 +124,21 @@ impl ProviderSelection {
     }
 }
 
-/// The provider a one-off call with no conversation is pinned to: the first available from the top.
+/// For a one-off call with no conversation: the first available from the top.
 #[must_use]
 pub(crate) fn pick(model: &str) -> Option<String> {
     preferred(model, &candidates(model))
 }
 
-/// Move `request` off its provider once that provider's outage has outlasted [`MOVE_AFTER`] — the
-/// rule of [`ProviderSelection::switch_on_failure`] for a ladder that owns no selection
-/// (extraction, grouping). `true` when the request now carries another provider.
+/// The same rule for a ladder that owns no selection (extraction, grouping): moves `request` off
+/// its provider once that provider's outage has outlasted [`MOVE_AFTER`], `true` when it now
+/// carries another.
 pub(crate) fn retarget(request: &mut crate::ChatRequest) -> bool {
     let candidates = candidates(&request.model);
     retarget_with(request, &candidates)
 }
 
-/// [`retarget`] with the candidate list supplied, so the decision can be exercised in isolation.
+/// [`retarget`] with the list supplied, for isolated tests.
 fn retarget_with(request: &mut crate::ChatRequest, candidates: &[String]) -> bool {
     let Some(failed) = request.provider.clone() else {
         return false;
@@ -168,23 +150,19 @@ fn retarget_with(request: &mut crate::ChatRequest, candidates: &[String]) -> boo
     true
 }
 
-/// The ordered provider priority list for `model`, highest priority first; empty when the product
-/// does not pin (nothing configured, or a custom chat endpoint is in use).
+/// The priority list for `model`, highest first; empty when the product does not pin.
 #[must_use]
 fn candidates(model: &str) -> Vec<String> {
-    // The `provider` block is an OpenRouter concept: a custom endpoint serves whatever its operator
-    // configured, so the list is meaningless there (the Settings GUI already hides these rows).
+    // An OpenRouter concept: a custom endpoint serves whatever its operator configured.
     if !is_default_endpoint(&CONFIG.provider_endpoint()) {
         return Vec::new();
     }
     priority_list(model)
 }
 
-/// The provider pinned to a one-off media call: the first entry of the model's priority list —
-/// a stored override first, else the model's built-in pin. Only that entry is used, because a
-/// media call has no ladder to walk: the pin is exclusive, so a refusal is reported rather than
-/// re-routed. Media always targets OpenRouter, so this ignores the chat endpoint and stays in
-/// force whatever that endpoint is.
+/// The first entry of the model's list — a stored override first, else the model's built-in pin. A
+/// media call has no ladder to re-route on, so a refusal is reported; media always targets
+/// OpenRouter, so the chat endpoint is ignored.
 #[must_use]
 pub(crate) fn media_pin(model: &str) -> Option<String> {
     priority_list(model).into_iter().next()
@@ -198,8 +176,7 @@ fn priority_list(model: &str) -> Vec<String> {
         .map_or_else(Vec::new, |order| parse_priority_list(&order))
 }
 
-/// The comma-separated priority list as slugs, highest priority first. Empty entries are dropped, so
-/// a trailing comma or a doubled separator never becomes a provider.
+/// The list as slugs; empty entries are dropped, so a trailing comma is harmless.
 fn parse_priority_list(order: &str) -> Vec<String> {
     order
         .split(',')
@@ -209,8 +186,7 @@ fn parse_priority_list(order: &str) -> Vec<String> {
         .collect()
 }
 
-/// What *choosing* a provider looks at: the first candidate with no outage on record, else the top
-/// entry, so an exhausted list still yields one attempt on the highest-priority provider.
+/// The first candidate with no outage on record, else the top entry.
 fn preferred(model: &str, candidates: &[String]) -> Option<String> {
     candidates
         .iter()
@@ -219,14 +195,12 @@ fn preferred(model: &str, candidates: &[String]) -> Option<String> {
         .cloned()
 }
 
-/// Whether the provider's outage has lasted long enough to justify leaving it.
+/// Whether the outage has lasted long enough to justify leaving.
 fn outage_outlasted(model: &str, provider: &str) -> bool {
     failing_since(model, provider).is_some_and(|since| since.elapsed() >= MOVE_AFTER)
 }
 
-/// The provider to continue on after `current` failed — the single switching rule the run state and
-/// a bare request share: `None` while the outage is young, and `None` when [`preferred`] hands back
-/// `current` itself.
+/// `None` while the outage is young, and when [`preferred`] hands back `current`.
 fn next_from(model: &str, candidates: &[String], current: &str) -> Option<String> {
     if !outage_outlasted(model, current) {
         return None;
@@ -234,20 +208,19 @@ fn next_from(model: &str, candidates: &[String], current: &str) -> Option<String
     preferred(model, candidates).filter(|next| next.as_str() != current)
 }
 
-/// When the provider's current outage started, or `None` while it is serving.
+/// When the current outage started, or `None` while it serves.
 fn failing_since(model: &str, provider: &str) -> Option<Instant> {
     let guard = OUTAGES.read().unwrap_poison();
     guard.get(model)?.get(provider).copied()
 }
 
-/// Whether the provider is currently failing — the clock readout, for tests that assert what
-/// [`crate::providers::chat_scoped`] learned from a call.
+/// The clock readout, for tests asserting what `chat_scoped` learned.
 #[cfg(test)]
 pub(crate) fn is_failing(model: &str, provider: &str) -> bool {
     failing_since(model, provider).is_some()
 }
 
-/// A provider-side failure starts the clock (idempotent: the first failure's instant stands).
+/// A provider-side failure starts the clock; the first instant stands.
 pub(crate) fn note_failure(model: &str, provider: &str) {
     OUTAGES
         .write()
@@ -266,14 +239,11 @@ pub(crate) fn note_success(model: &str, provider: &str) {
     }
 }
 
-/// The in-memory outage clock, keyed by model and then provider — nested so a per-request lookup
-/// borrows both keys instead of allocating them. Process-global and deliberately unpersisted: a
-/// restart forgets every outage and gives each provider a fresh chance.
+/// In-memory outage clock, model then provider; unpersisted, so a restart forgives.
 static OUTAGES: std::sync::LazyLock<RwLock<HashMap<String, HashMap<String, Instant>>>> =
     std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// Start the provider's outage clock at `since` — a test's way to make an outage older than
-/// [`MOVE_AFTER`] without waiting.
+/// Start the clock at `since`, so a test need not wait out [`MOVE_AFTER`].
 #[cfg(test)]
 pub(crate) fn force_outage(model: &str, provider: &str, since: Instant) {
     OUTAGES
@@ -284,8 +254,7 @@ pub(crate) fn force_outage(model: &str, provider: &str, since: Instant) {
         .insert(provider.to_string(), since);
 }
 
-/// Forget every outage recorded for `model`, so a test starts from a provider set that no other test
-/// has marked failing.
+/// Forget `model`'s outages, so no other test's marking leaks in.
 #[cfg(test)]
 pub(crate) fn clear_outages(model: &str) {
     OUTAGES.write().unwrap_poison().remove(model);
@@ -295,13 +264,12 @@ pub(crate) fn clear_outages(model: &str) {
 mod tests {
     use super::*;
 
-    /// The outage map is process-global and the tests run in parallel, so every test names its own
-    /// model (and its own providers where a name could collide with another test's).
+    /// Each test names its own model: the map is global and tests run in parallel.
     fn candidates_of(slugs: &[&str]) -> Vec<String> {
         slugs.iter().map(|s| (*s).to_string()).collect()
     }
 
-    /// An instant far enough in the past that the outage has outlived [`MOVE_AFTER`].
+    /// Far enough in the past to have outlived [`MOVE_AFTER`].
     fn long_ago() -> Instant {
         Instant::now()
             .checked_sub(MOVE_AFTER + Duration::from_secs(1))

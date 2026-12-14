@@ -1,19 +1,12 @@
 //! The `hyperframes` tool: an HTML composition in, an ordinary video file out.
 //!
-//! HyperFrames seeks a paused HTML timeline in a headless Chrome frame by frame and encodes
-//! the frames with FFmpeg — the product's own renderer, browser and FFmpeg: local, no cloud,
-//! no per-render cost.
+//! HyperFrames seeks a paused HTML timeline in a headless Chrome frame by frame and encodes the
+//! frames with FFmpeg — the product's own renderer, local, with no per-render cost.
 //!
-//! The model-facing cost is part of the design: one short description and a flat schema are
-//! paid every turn, while the long field guide and its references are fetched on demand — and
-//! rarely are, so the working order belongs in the description, not the guide.
-//!
-//! The rules the implementation holds: the composition is resolved through the same read gate
-//! at the caller's [`PathAccess`], the output through the write gate; `-c` must stay inside the
-//! project folder the vendor finds by walking up to `index.html` ([`project_of`] mirrors that);
-//! the output name is claimed by creating it, so nothing is overwritten; an enum value outside
-//! its set is refused by name; and the artifact decides — a file the product can play is the
-//! result whatever the exit status, while a probe that cannot answer keeps the render with a note.
+//! The rules: the composition is read through the gate at the caller's [`PathAccess`], the output
+//! written through it; `-c` must stay inside the project folder the vendor finds by walking up to
+//! `index.html` ([`project_of`] mirrors that); the output name is claimed by creating it; and the
+//! artifact decides — a playable file is the result whatever the exit status.
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -24,12 +17,11 @@ use super::path::PathAccess;
 use crate::hyperframes::{Finding, Format, LintReport, Quality, RenderRequest, Rendered};
 use crate::{Tool, Workspace};
 
-/// The actions the schema declares and the dispatch serves.
 const ALL: [&str; 4] = ["instructions", "reference", "render", "inspect"];
 
 const TOPICS: [&str; 3] = ["authoring", "rendering", "troubleshooting"];
 
-/// The resolutions the vendor captures at, each at a raised device pixel ratio.
+/// The vendor's resolutions, each captured at a raised device pixel ratio.
 const RESOLUTIONS: [&str; 6] = [
     "landscape",
     "portrait",
@@ -39,20 +31,17 @@ const RESOLUTIONS: [&str; 6] = [
     "square-4k",
 ];
 
-/// What a refused `fps` is told it must be.
 const FPS_RULE: &str = "an integer 1-240 or an FFmpeg rational such as 30000/1001";
 
-/// How many findings one `inspect` answer lists before it summarizes the rest.
+/// Findings one `inspect` answer lists before it summarizes the rest.
 const MAX_FINDINGS: usize = 12;
 
-/// The `hyperframes` tool. `access` is the caller's [`PathAccess`], fixed when the role's
-/// toolset is built: the composition is read under it and the output written under it.
+/// The tool; `access` is fixed when the role's toolset is built.
 pub(crate) struct HyperframesTool {
     access: PathAccess,
 }
 
 impl HyperframesTool {
-    /// The tool's own name: what [`Tool::name`] reports and the prompt asset that describes it.
     const NAME: &'static str = "hyperframes";
 
     #[must_use]
@@ -67,8 +56,7 @@ impl Tool for HyperframesTool {
         Self::NAME
     }
 
-    /// Hidden while the managed runtime is missing (see [`Tool::is_advertised`]); `execute` still
-    /// refuses honestly if it vanishes mid-run.
+    /// Hidden while the managed runtime is missing.
     fn is_advertised(&self) -> bool {
         crate::tools::bun::bun_binary_path().is_some()
     }
@@ -141,8 +129,7 @@ impl Tool for HyperframesTool {
             .text)
     }
 
-    /// The render's pictures are attached: a render is the editing tools' output, so it goes down
-    /// the same path as every other video. The other actions have no pictures of their own.
+    /// The render's pictures are attached: it is a video like any other.
     async fn execute_with_payloads(
         &self,
         ws: &Workspace,
@@ -173,7 +160,7 @@ impl HyperframesTool {
         Ok(super::with_image_payload(self, text, ws, &args).await)
     }
 
-    /// `reference` — one deep document, fetched only when the agent asks for it.
+    /// `reference` — one deep document, fetched only when the agent asks.
     fn reference(args: &serde_json::Value) -> anyhow::Result<String> {
         let topic = super::get_str(args, "topic")?;
         if !TOPICS.contains(&topic) {
@@ -184,8 +171,7 @@ impl HyperframesTool {
         )))
     }
 
-    /// `inspect` — the vendor's static check as findings the agent can act on. A file is checked
-    /// as the render would see it: the vendor resolves its project the way [`project_of`] does.
+    /// `inspect` — the vendor's static check as findings the agent can act on.
     async fn inspect(&self, ws: &Workspace, args: &serde_json::Value) -> anyhow::Result<String> {
         let requested = super::get_str(args, "composition")?;
         let target = self.resolve_composition(ws, requested).await?;
@@ -195,8 +181,7 @@ impl HyperframesTool {
         Ok(format_report(&report))
     }
 
-    /// `render` — resolve both sides, hand the vendor one request, and answer the
-    /// file it wrote.
+    /// `render` — resolve both sides, hand the vendor one request, answer the file it wrote.
     async fn render(
         &self,
         ws: &Workspace,
@@ -224,9 +209,7 @@ impl HyperframesTool {
         let (project, composition) = if target.is_dir() {
             (target, None)
         } else {
-            // The project the renderer is given follows the caller's access, not the workspace: a
-            // caller allowed to read anywhere renders a composition wherever it lives, scoped to
-            // its project.
+            // The project follows the caller's access, not the workspace.
             let root = match self.access {
                 PathAccess::Unrestricted => None,
                 _ => Some(ws.as_path()),
@@ -244,19 +227,16 @@ impl HyperframesTool {
             resolution,
         })
         .await;
-        // The renderer keeps its state beside the composition; the ignore file goes in once it has
-        // made the folder. that state.
+        // The ignore file goes in once the renderer made the folder.
         keep_state_out_of_git(&project);
-        // A failure takes the reservation with it: the empty file a failure that struck
-        // before the renderer started left, and any file it wrote that no player could open.
+        // A failure takes the reservation: the empty file, and any no player could open.
         let rendered = rendered.map_err(|reason| anyhow::anyhow!(reason))?;
         Ok(self
             .rendered_result(&reserved.keep(), format, fps, rendered, pictures)
             .await)
     }
 
-    /// The resolved composition: a project folder holding `index.html`, or one
-    /// HTML file.
+    /// A project folder holding `index.html`, or one HTML file.
     async fn resolve_composition(
         &self,
         ws: &Workspace,
@@ -283,10 +263,7 @@ impl HyperframesTool {
         Ok(target)
     }
 
-    /// Where the render writes: the caller's own file, or a fresh name in the caller's
-    /// `generated/`. Asking for a clip in a folder that does not exist yet is an ordinary
-    /// request, so the folder is created rather than refused. The name itself is claimed before
-    /// the render starts (see [`claim`]).
+    /// The caller's file, or a fresh name in `generated/` ([`claim`]).
     async fn output_path(
         &self,
         ws: &Workspace,
@@ -315,11 +292,7 @@ impl HyperframesTool {
         ))
     }
 
-    /// The tool's answer for a file that was written: the marker, one sentence of facts from the
-    /// probe, whatever notes the render earned, then the clip's timeline and its pictures — a
-    /// render is the editing tools' output, so it goes down the same path as every other video.
-    /// A file the probe could not read keeps the marker and the notes; the facts are best-effort,
-    /// the marker is not.
+    /// The answer for a written file: marker, facts, notes, timeline, pictures.
     async fn rendered_result(
         &self,
         output: &Path,
@@ -355,9 +328,7 @@ impl HyperframesTool {
     }
 }
 
-/// The renderer's own state folder, `project/.hyperframes`, kept out of git (a managed
-/// repository's `git add -A` would otherwise commit it). Only a folder the renderer made is
-/// touched, and the ignore file is created, never replaced.
+/// Keep the renderer's `.hyperframes` out of git: `git add -A` would commit it.
 fn keep_state_out_of_git(project: &Path) {
     let state = project.join(".hyperframes");
     if !state.is_dir() {
@@ -372,21 +343,16 @@ fn keep_state_out_of_git(project: &Path) {
         return;
     };
     if std::io::Write::write_all(&mut file, b"*\n").is_err() {
-        // A file we could not fill would be skipped by every later attempt, quietly leaving
-        // the state committable: an absent one is planted whole next time.
+        // An unfilled file would be skipped later, leaving the state committable: remove it.
         drop(file);
         let _ = std::fs::remove_file(&ignore);
     }
 }
 
-/// Which file inside which folder the vendor is given: the project is the nearest ancestor of
-/// `file` — its own directory first, never above `root` — that `has_index` accepts, else the
-/// file's own directory; the composition is the file relative to it, `None` when the file IS
-/// the project's `index.html`.
-///
-/// `root` bounds the walk because the vendor writes its `.hyperframes` state into the project
-/// folder, and a caller's access does not reach above its own workspace. `None` is the
-/// unrestricted caller.
+/// Which file inside which folder the vendor is given: the nearest ancestor of `file` (never above
+/// `root`) that `has_index` accepts, else its own directory; the composition is the file relative
+/// to it, `None` when that is `index.html`. `root` bounds the walk because the vendor writes its
+/// state into the project folder.
 fn project_of(
     file: &Path,
     root: Option<&Path>,
@@ -418,8 +384,8 @@ fn project_of(
     (project.to_path_buf(), composition)
 }
 
-/// The extension `format` writes. A name carrying another extension is refused; a name with
-/// none gains it. A directory cannot reach here: the write gate refuses a non-regular target.
+/// The extension `format` writes. A name carrying another extension is refused; a name with none
+/// gains it. A directory cannot reach here: the write gate refuses a non-regular target.
 fn with_format_extension(path: PathBuf, format: Format) -> anyhow::Result<PathBuf> {
     let extension = format.spelling();
     match path.extension().and_then(std::ffi::OsStr::to_str) {
@@ -438,11 +404,8 @@ fn with_format_extension(path: PathBuf, format: Format) -> anyhow::Result<PathBu
 }
 
 /// Claim `path` for one render: create it now, or take the next free name beside it.
-///
-/// The file is created with `create_new` ([`crate::util::create_unique_file`]), so the
-/// reservation is the collision check itself: two renders naming one output cannot both be
-/// handed it. The renderer overwrites the file it is given, so the reservation is what it
-/// writes into.
+/// `create_unique_file`'s `create_new` is the collision check itself, so two renders naming one
+/// output cannot both be handed it.
 async fn claim(path: &Path) -> anyhow::Result<PathBuf> {
     let (Some(name), Some(dir)) = (
         path.file_name().and_then(std::ffi::OsStr::to_str),
@@ -460,10 +423,8 @@ async fn claim(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(claimed)
 }
 
-/// The output name one render holds. Claiming it creates the empty file the renderer writes
-/// into, so the claim is also what clears it: a failed render and a dropped future both take
-/// the file with them, and a retry gets the name asked for rather than `_2`. The removal is
-/// best effort — a renderer just ended may still hold the file (Windows).
+/// The output name one render holds: the claim creates the empty file, dropping the reservation
+/// removes it, so a retry gets the name it asked for rather than `_2`.
 struct Reservation {
     path: PathBuf,
 }
@@ -473,7 +434,7 @@ impl Reservation {
         Self { path }
     }
 
-    /// The file as the result: taking the path out of the reservation is what keeps it.
+    /// The file as the result; taking the path out is what keeps it.
     fn keep(mut self) -> PathBuf {
         std::mem::take(&mut self.path)
     }
@@ -487,7 +448,6 @@ impl Drop for Reservation {
     }
 }
 
-/// `format`'s value, defaulting to MP4.
 fn format_arg(args: &serde_json::Value) -> anyhow::Result<Format> {
     match super::get_opt_str_strict(args, "format")? {
         None => Ok(Format::Mp4),
@@ -498,7 +458,6 @@ fn format_arg(args: &serde_json::Value) -> anyhow::Result<Format> {
     }
 }
 
-/// `quality`'s value, defaulting to `looks`.
 fn quality_arg(args: &serde_json::Value) -> anyhow::Result<Quality> {
     match super::get_opt_str_strict(args, "quality")? {
         None => Ok(Quality::Looks),
@@ -526,13 +485,12 @@ fn valid_fps(value: &str) -> bool {
     }
 }
 
-/// Digits only — the frame-rate clause is stated only for a rate that is one.
+/// Digits only: the frame-rate clause is stated only for a plain rate.
 fn plain_integer(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// The bounded, readable form of a lint report: one counts line, then at most
-/// [`MAX_FINDINGS`] findings, errors first.
+/// Counts line, then at most [`MAX_FINDINGS`] findings.
 fn format_report(report: &LintReport) -> String {
     let mut out = counts_line(report);
     let mut findings: Vec<&Finding> = report.findings.iter().collect();
@@ -548,7 +506,7 @@ fn format_report(report: &LintReport) -> String {
     out
 }
 
-/// `2 errors, 1 warning in 1 file`, with zero counts left out.
+/// One counts line, zero counts left out.
 fn counts_line(report: &LintReport) -> String {
     let counts = [
         (report.errors, "error"),
@@ -572,7 +530,7 @@ fn counts_line(report: &LintReport) -> String {
     }
 }
 
-/// One finding: severity, code, location, message, and an indented fix line.
+/// One finding: severity, code, location, message, indented fix.
 fn finding_line(finding: &Finding) -> String {
     let severity = clean(&finding.severity);
     let code = clean(&finding.code);
@@ -599,7 +557,7 @@ fn finding_line(finding: &Finding) -> String {
     line
 }
 
-/// `file:line`, with the file reduced to its own name — the project is known from the call.
+/// `file:line`, the file reduced to its own name.
 fn location(finding: &Finding) -> Option<String> {
     let file = clean(finding.file.as_deref()?);
     if file.is_empty() {
@@ -615,7 +573,7 @@ fn location(finding: &Finding) -> Option<String> {
     })
 }
 
-/// Errors, then warnings, then infos; anything else after them, in its own order.
+/// Errors, then warnings, then infos, then anything else.
 fn severity_rank(severity: &str) -> u8 {
     match clean(severity) {
         "error" => 0,
@@ -625,7 +583,7 @@ fn severity_rank(severity: &str) -> u8 {
     }
 }
 
-/// A vendor string without the BOM or whitespace it sometimes arrives with.
+/// A vendor string without its BOM or leading whitespace.
 fn clean(text: &str) -> &str {
     text.trim_start_matches(|character: char| character.is_whitespace() || character == '\u{feff}')
 }
@@ -634,8 +592,7 @@ fn clean(text: &str) -> &str {
 mod tests {
     use super::*;
 
-    /// The state folder is the vendor's: the product touches it only once the renderer made it,
-    /// and the one file it puts there is created whole, never replaced.
+    /// The state folder is touched only once the renderer made it.
     #[test]
     fn the_state_folder_is_kept_out_of_git_without_replacing_a_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -683,8 +640,7 @@ mod tests {
         );
     }
 
-    /// The reservation is the claim and the cleanup: a call whose future is dropped before the
-    /// file is the result leaves no empty file behind, so a retry gets the name it asked for.
+    /// A dropped future leaves no empty file.
     #[tokio::test]
     async fn a_dropped_render_leaves_no_reserved_file_behind() {
         let dir = tempfile::tempdir().unwrap();

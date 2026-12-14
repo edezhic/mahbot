@@ -1,12 +1,10 @@
-//! Live read-only transcript snapshots for running agents: the in-memory `Session`
-//! conversation is not yet fully persisted, so in-process readers (the Running Agents GUI
-//! and the Sessions page's live view) load this snapshot on top of the durable rows.
+//! Live read-only transcript snapshots for running agents: the in-memory `Session` is not yet
+//! persisted, so readers load this snapshot over the durable rows.
 //!
-//! Each running agent owns an [`ArcSwap<TranscriptSnapshot>`] holder; the `Session` is the
-//! SOLE writer and copy-on-writes a fresh snapshot on every history or token-count mutation.
-//! Readers `.load_full()` (a refcount bump, no data copy) and hold it across an `.await`. The
-//! holder is indexed by `agent_id` in [`TRANSCRIPT_REGISTRY`], generation-guarded so a reused
-//! `agent_id` never surfaces or mutates a stale run's snapshot.
+//! Each running agent owns an [`ArcSwap<TranscriptSnapshot>`] holder; the `Session` is its SOLE
+//! writer and copy-on-writes on every mutation. Readers never lock — `.load_full()` is a refcount
+//! bump, and the snapshot stays valid across an `.await`. Keyed by `agent_id` and
+//! generation-guarded so a reused id never surfaces a stale snapshot.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,9 +16,8 @@ use arc_swap::ArcSwap;
 use crate::ChatMessage;
 use crate::util::UnwrapPoison;
 
-/// A coherent read-only point-in-time view of a running agent's live transcript: `history`
-/// is the full in-memory conversation (system prompt → unpersisted tail), and `token_count`
-/// is the LIVE session length, not a finalized-only figure.
+/// A point-in-time view of a running agent's live transcript; `token_count` is the LIVE session
+/// length, not a finalized-only figure.
 #[derive(Debug, Default)]
 pub struct TranscriptSnapshot {
     pub history: Vec<ChatMessage>,
@@ -32,18 +29,15 @@ struct TranscriptEntry {
     holder: Arc<ArcSwap<TranscriptSnapshot>>,
 }
 
-/// Global keyed accessor for running-agent snapshots, indexed by `agent_id`; each entry is
-/// generation-guarded so a replacement agent with the same id gets a FRESH holder and a stale
-/// deregistration can never remove the replacement's entry.
+/// Snapshots by `agent_id`, generation-guarded so a replacement run gets a FRESH holder.
 #[derive(Default)]
 pub(crate) struct TranscriptRegistry {
     inner: Mutex<HashMap<String, TranscriptEntry>>,
 }
 
 impl TranscriptRegistry {
-    /// Register a fresh holder for `agent_id` at the given generation and return it.
-    /// Registering over an existing id replaces the old holder — a reader holding the old
-    /// `Arc<TranscriptSnapshot>` keeps that immutable snapshot.
+    /// Register `agent_id`'s holder for `generation`, replacing any existing one: a reader that
+    /// already holds the old snapshot keeps it, so a replacement run never mutates a live read.
     pub fn register(&self, agent_id: String, generation: u64) -> Arc<ArcSwap<TranscriptSnapshot>> {
         let holder = Arc::new(ArcSwap::from_pointee(TranscriptSnapshot::default()));
         let mut map = self.inner.lock().unwrap_poison();
@@ -57,8 +51,8 @@ impl TranscriptRegistry {
         holder
     }
 
-    /// Remove the entry only if its generation still matches, so a stale deregistration
-    /// cannot remove a replacement run's holder.
+    /// Remove the entry only if its generation still matches, so a stale deregistration cannot
+    /// remove a replacement run's holder.
     pub fn deregister(&self, agent_id: &str, generation: u64) {
         let mut map = self.inner.lock().unwrap_poison();
         if let Some(entry) = map.get(agent_id)
@@ -68,8 +62,8 @@ impl TranscriptRegistry {
         }
     }
 
-    /// The current live snapshot for `agent_id`, if registered — an owned `Arc` the caller
-    /// can hold across an `.await`.
+    /// The current live snapshot for `agent_id`, if registered — an owned `Arc` the caller can
+    /// hold across an `.await`.
     #[must_use]
     pub fn snapshot(&self, agent_id: &str) -> Option<Arc<TranscriptSnapshot>> {
         let holder = {
@@ -96,8 +90,7 @@ mod tests {
         GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The generation is the identity of a run: a deregister carrying any other generation
-    /// touches nothing, and only the matching one removes the entry.
+    /// The generation is the identity of a run: only a matching deregister removes the entry.
     #[test]
     fn only_the_matching_generation_removes_an_entry() {
         let agent_id = format!("snap_dereg_{}", crate::generate_suffix());
@@ -110,8 +103,7 @@ mod tests {
             "stale deregister must not remove the entry"
         );
 
-        // A replacement run registers a fresh holder with a new generation; the old run's
-        // deregister (now stale) must NOT remove it.
+        // A stale deregister must NOT remove the replacement's holder.
         let gen_b = next_gen();
         let holder_b = TRANSCRIPT_REGISTRY.register(agent_id.clone(), gen_b);
         TRANSCRIPT_REGISTRY.deregister(&agent_id, generation);

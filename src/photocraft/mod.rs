@@ -7,23 +7,17 @@
 //! alpha and guarantees no compatibility for command ids, so a command it no longer knows surfaces
 //! as a clear failure here, never as a silent no-op.
 //!
-//! The vendor's stream shape is what the answers are read from: stdout carries the result and stderr
-//! follows it, so a document or a batch's summary comes first and the engine's warnings after it.
+//! Every invocation runs through [`run`]; [`drive`] answers with the vendor's own output and turns
+//! a non-zero exit into the failure, while [`batch`] reads the outcome itself because a report
+//! naming failed files is still its answer. The vendor runs under the product's existing
+//! containment and memory watchdog, from the install root as its working directory — never the
+//! caller's — with no wall-clock ceiling and no cap on canvas size, input size or run time. Every
+//! invocation that opens a document carries `--approve-high-memory`, so the watchdog is the only
+//! real bound. Paths are not confined, and no invocation carries the vendor's in-place mode, so an
+//! existing file is never modified in place.
 //!
-//! Every invocation runs through [`run`]; [`drive`] is the one that answers with the vendor's own
-//! output and turns a non-zero exit into the failure, while [`batch`] reads the outcome itself
-//! because a report naming failed files is still its answer. The vendor runs under the product's
-//! existing containment ([`crate::tools::shell::run_internal_program_outcome`]) and memory watchdog,
-//! from the install root as its working directory — never the caller's — with no wall-clock ceiling
-//! and no cap on canvas size, input size or run time. Every invocation that opens a document carries
-//! the vendor's `--approve-high-memory`: its own soft gate on a large PSD/PSB is one cap the product
-//! does not add, and the watchdog is the real bound. Paths are not confined: a caller's path is
-//! passed on as it stands, and no invocation carries the vendor's in-place mode, so an existing file
-//! is never modified in place.
-//!
-//! Every answer is capped at [`MAX_ANSWER_BYTES`] before the product's own tool-output cut, so what a
-//! model receives is the product's own shortened answer rather than a raw omission marker; each
-//! builder says what its own answer keeps and what it drops.
+//! Every answer is capped at [`MAX_ANSWER_BYTES`] before the product's own tool-output cut, so what
+//! a model receives is the product's own shortened answer rather than a raw omission marker.
 
 use std::path::{Path, PathBuf};
 
@@ -32,18 +26,16 @@ use crate::tools::shell::{ProgramOutcome, Stop, run_internal_program_outcome};
 mod install;
 
 /// The most of one vendor answer the product keeps — a registry listing, a batch's report or an
-/// inspection: the product's own tool-output budget
-/// ([`crate::util::TOOL_OUTPUT_BUDGET_BYTES`]), which is what a model receives. Every builder here
-/// keeps its answer inside it, note included, so the product's own cut never re-cuts one.
+/// inspection: the product's own tool-output budget, which is what a model receives. Every builder
+/// here keeps its answer inside it, note included.
 pub(crate) const MAX_ANSWER_BYTES: usize = crate::util::TOOL_OUTPUT_BUDGET_BYTES;
 
 /// The most a note saying what an answer left out may take: [`capped_lines`], [`capped_rows`] and
-/// [`capped_batch_answer`] keep it back out of their budget. [`capped_document`] needs no reserve —
-/// it measures the note with the rest of the text it emits.
+/// [`capped_batch_answer`] keep it back out of their budget.
 const NOTE_ROOM: usize = 96;
 
-/// The most of a failed run's output one answer quotes, so a batch's worth of lines cannot flood a
-/// model's context. Cut as a head and a tail: a fatal error is the last thing the vendor says.
+/// The most of a failed run's output one answer quotes. Cut as a head and a tail: a fatal error is
+/// the last thing the vendor says.
 const MAX_FAILURE_BYTES: usize = 2_000;
 
 /// One step of a chain: the vendor's own command id and its parameters.
@@ -52,9 +44,8 @@ pub(crate) struct Step {
     pub(crate) params: Option<serde_json::Value>,
 }
 
-/// A batch's answer and whether the vendor failed on any file. The report is the answer either way —
-/// the files it wrote are the caller's work — and the flag is what a command-line caller exits
-/// non-zero on.
+/// A batch's answer and whether the vendor failed on any file. The report is the answer either way;
+/// the flag is what a command-line caller exits non-zero on.
 #[derive(Debug)]
 pub(crate) struct BatchReport {
     pub(crate) answer: String,
@@ -64,11 +55,8 @@ pub(crate) struct BatchReport {
 pub use install::install_on_start;
 
 /// Open `input`, apply `chain` in order, save to `output`. An empty chain is the vendor's
-/// `convert`, which is the same open-and-save with no commands. With no input at all, `canvas` is
-/// the vendor's `--new` parameters and the document is created from nothing.
-///
-/// The vendor answers with one compact JSON line per step; the tool that delivers the result cuts
-/// them to whole steps, with the room its own marker needs.
+/// `convert`; with no input at all, `canvas` is the vendor's `--new` parameters and the document is
+/// created from nothing.
 pub(crate) async fn run_chain(
     input: Option<&Path>,
     canvas: Option<&serde_json::Value>,
@@ -78,9 +66,8 @@ pub(crate) async fn run_chain(
     drive(&chain_args(input, canvas, chain, output)).await
 }
 
-/// The document's size, mode, depth and layers, as the vendor reports them, with the container
-/// format its own name gives added as one field: the vendor's `info` carries no format field, so the
-/// extension is what the product can know, and the answer says where it came from.
+/// The document's size, mode, depth and layers as the vendor reports them, with the container
+/// format its own name gives added as one field: the vendor's `info` carries none.
 pub(crate) async fn inspect(input: &Path) -> anyhow::Result<String> {
     let answer = drive(&inspect_args(input)).await?;
     Ok(inspection_answer(&answer, input))
@@ -94,25 +81,15 @@ fn format_field(input: &Path) -> String {
     }
 }
 
-/// The inspection answer: the engine's document with [`format_field`] added as its `format` field, so
-/// the answer is one JSON document, with whatever the engine wrote beside it still after it. An
-/// answer carrying no JSON object keeps its text and gains the format after it.
-///
-/// A document longer than one answer keeps its own fields — the size, mode and depth the caller asked
-/// for — and its arrays, its layer tree among them, keep the whole entries that fit with the count of
-/// those left out: a layer is a record, so it is never half kept. A report the product's own capture
-/// cut in the middle holds no whole document to recover, so the answer says so and keeps the format.
+/// The inspection answer: the engine's document with [`format_field`] added as its `format` field,
+/// so the answer is one JSON document, with whatever the engine wrote beside it still after it.
 fn inspection_answer(answer: &str, input: &Path) -> String {
     let format = format_field(input);
     let (value, beside) = first_json(answer);
     let Some(serde_json::Value::Object(mut fields)) = value else {
-        // The product's own capture cut the vendor's report in the middle, so no whole document can
-        // be recovered: the answer says so and keeps the one fact the file name gives.
         if answer.contains(crate::util::TRUNCATED_MIDDLE) {
             return format!("… the inspection was too large to capture whole; format: {format}");
         }
-        // No document to keep whole: the engine's own text is cut on whole lines, and the format the
-        // product adds is kept whatever the text loses.
         let line = format!("format: {format}");
         let text = capped_lines(
             answer.trim_end(),
@@ -138,21 +115,14 @@ fn inspection_answer(answer: &str, input: &Path) -> String {
 }
 
 /// One inspection document cut to `room` bytes. A document that fits is answered exactly as the
-/// engine wrote it; past that, its own fields are kept whole — they are what the caller asked for —
-/// and an array keeps the whole entries that fit, with the count of those left out as its last
-/// element, so a layer is never half kept. Every choice is made by measuring the text that will be
-/// emitted, so no margin is predicted and none can drift from what is written.
+/// engine wrote it; past that, its own fields are kept whole and an array keeps the whole entries
+/// that fit, with the count of those left out as its last element. Every choice is made by
+/// measuring the text that will be emitted.
 ///
-/// The cheapest array is filled first and each one still to come keeps its floor — the count note
-/// saying how much it holds — so a layer tree takes what the small ones (notes, snapshots, warnings)
-/// leave instead of starving them. A document whose own fields alone are past one answer, which the
-/// vendor's inspection does not produce, keeps the format the product adds and one note counting the
-/// rest.
+/// The cheapest array is filled first and each one still to come keeps its floor, so a layer tree
+/// takes what the small ones leave instead of starving them.
 fn capped_document(fields: serde_json::Map<String, serde_json::Value>, room: usize) -> String {
     let total = fields.len();
-    // The whole document first: the per-array measurement below keeps every later array at its floor,
-    // which is a note larger than a short array's own content, so a document that fits is answered
-    // exactly as the engine wrote it.
     if let Ok(text) = serde_json::to_string(&fields)
         && text.len() <= room
     {
@@ -178,15 +148,13 @@ fn capped_document(fields: serde_json::Map<String, serde_json::Value>, room: usi
     }
     match serde_json::to_string(&facts) {
         Ok(text) if text.len() <= room => text,
-        // The arrays' floors alone do not fit beside the fields: the format and one counted note are
-        // what is left to say.
         _ => crowded_document(&facts, total),
     }
 }
 
 /// The whole entries of `entries` that fit beside `facts` in `room` bytes, with the count of those
 /// left out as the last element. `later` are the arrays still to be filled: each keeps its floor in
-/// every measurement, so this array cannot take the room they need to say how much they hold.
+/// every measurement.
 fn kept_entries(
     facts: &serde_json::Map<String, serde_json::Value>,
     name: &str,
@@ -194,9 +162,6 @@ fn kept_entries(
     later: &[(String, Vec<serde_json::Value>)],
     room: usize,
 ) -> Vec<serde_json::Value> {
-    // The answer only grows as more entries are kept — an entry costs at least three bytes with its
-    // separator, while the count note loses at most one — so halving reaches the count that fits in a
-    // handful of measurements rather than one per entry.
     let (mut fits_count, mut too_many) = (0, entries.len() + 1);
     while too_many - fits_count > 1 {
         let middle = fits_count + (too_many - fits_count) / 2;
@@ -209,8 +174,6 @@ fn kept_entries(
     kept(entries, fits_count)
 }
 
-/// Whether the answer holds `count` of `entries` under `name`, with each array in `later` at its
-/// floor, in `room` bytes — measured on the text that will be emitted.
 fn measured(
     facts: &serde_json::Map<String, serde_json::Value>,
     name: &str,
@@ -230,7 +193,6 @@ fn measured(
     fits(&candidate, room)
 }
 
-/// The first `count` of `entries`, with the count of those left out as the last element when any are.
 fn kept(entries: &[serde_json::Value], count: usize) -> Vec<serde_json::Value> {
     let mut shown = entries[..count].to_vec();
     if count < entries.len() {
@@ -242,13 +204,12 @@ fn kept(entries: &[serde_json::Value], count: usize) -> Vec<serde_json::Value> {
     shown
 }
 
-/// Whether the document takes no more than `room` bytes as one JSON object.
 fn fits(document: &serde_json::Map<String, serde_json::Value>, room: usize) -> bool {
     serde_json::to_string(document).is_ok_and(|text| text.len() <= room)
 }
 
-/// How long an array is as JSON. Only the order the arrays are filled in depends on it — the cheapest
-/// first, so a layer tree cannot starve the small ones — never a budget decision.
+/// How long an array is as JSON. Only the order the arrays are filled in depends on it — never a
+/// budget decision.
 fn json_len(entries: &[serde_json::Value]) -> usize {
     serde_json::to_string(entries).map_or(0, |json| json.len())
 }
@@ -258,11 +219,9 @@ fn count_note(left_out: usize, total: usize) -> String {
     format!("… {left_out} of {total} further entries not shown")
 }
 
-/// The whole answer for a document that cannot be cut down to fit: the format the product adds and one
-/// note counting the members the answer does not show, so a shortened answer is still one JSON
-/// document rather than half a value. It answers a document whose own fields alone are past one
-/// answer — a shape the vendor's inspection does not produce — and one whose arrays cannot even say
-/// how much they hold.
+/// The whole answer for a document that cannot be cut down to fit: the format the product adds and
+/// one note counting the members the answer does not show, so a shortened answer is still one JSON
+/// document rather than half a value.
 fn crowded_document(facts: &serde_json::Map<String, serde_json::Value>, total: usize) -> String {
     let mut answer = serde_json::Map::new();
     let mut omitted = total;
@@ -278,8 +237,7 @@ fn crowded_document(facts: &serde_json::Map<String, serde_json::Value>, total: u
 }
 
 /// The first JSON value in an engine answer, and what the engine wrote after it: stderr is
-/// concatenated after stdout, so the value comes first and a warning the engine printed follows it,
-/// never the other way round.
+/// concatenated after stdout, so the value comes first and a warning follows it.
 fn first_json(text: &str) -> (Option<serde_json::Value>, &str) {
     let text = text.trim_start();
     let mut values = serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
@@ -290,8 +248,7 @@ fn first_json(text: &str) -> (Option<serde_json::Value>, &str) {
 }
 
 /// The vendor's whole command registry, optionally narrowed by `filter`. A narrowed answer carries
-/// each match's parameter documentation, so a caller gets from an id to a callable step in one
-/// question; the unfiltered registry is an index of ids and labels.
+/// each match's parameter documentation; the unfiltered registry is an index of ids and labels.
 pub(crate) async fn listing(filter: Option<&str>) -> anyhow::Result<String> {
     let output = drive(&listing_args(filter)).await?;
     if is_empty_listing(&output) {
@@ -300,14 +257,10 @@ pub(crate) async fn listing(filter: Option<&str>) -> anyhow::Result<String> {
     Ok(registry_answer(filter, &output))
 }
 
-/// The answer a registry response turns into: under the cap it is the vendor's own text, untouched
-/// but for the blank lines it may open with; past it, a narrowed answer drops whole commands and the
-/// unfiltered one is cut on a line boundary.
+/// The answer a registry response turns into: under the cap the vendor's own text; past it, a
+/// narrowed answer drops whole commands and the unfiltered one is cut on a line boundary.
 fn registry_answer(filter: Option<&str>, output: &str) -> String {
     let output = output.trim_start();
-    // The product's own capture cut the vendor's answer in the middle — a filter matching most of the
-    // registry is that large — so no whole command can be recovered from it: the answer says so
-    // rather than handing back a JSON document cut in half.
     if output.contains(crate::util::TRUNCATED_MIDDLE) {
         return format!("… the registry answer was too large to capture whole; {NARROWER}");
     }
@@ -342,10 +295,10 @@ fn no_commands(filter: Option<&str>) -> String {
 
 /// Apply `chain` to every file in the `input` folder, writing into the `output` folder.
 ///
-/// The vendor reports a batch line by line: `ok    <input> -> <output>` on stdout per produced file
-/// and `FAIL  <input>: <reason>` on stderr per file it could not do, with `<n> succeeded, <m> failed`
-/// as the last line of its stdout when it ran the folder to the end. That summary is what tells a run
-/// that ran from one that stopped, so it decides between an answer and a failure here.
+/// The vendor reports a batch line by line — `ok    <input> -> <output>` per produced file and
+/// `FAIL  <input>: <reason>` per file it could not do — with `<n> succeeded, <m> failed` as the
+/// last line of its stdout when it ran the folder to the end. That summary decides between an
+/// answer and a failure here.
 pub(crate) async fn batch(
     chain: &[Step],
     input: &Path,
@@ -363,11 +316,9 @@ pub(crate) async fn batch(
 
 /// A batch's run turned into its answer. The vendor prints its closing summary only when it ran the
 /// folder to the end, so a summary present means the run got there and a non-zero exit only repeats
-/// what the summary says. A run that succeeded without one is still an answer — nothing was left out,
-/// so the report is whatever the vendor wrote. Without either, the run never got that far and its
-/// failure is the answer: the tool then reports how many files it did write before stopping. A run
-/// that failed on any file answers with the shortfall flag set, so a command-line caller exits
-/// non-zero on the report it still receives.
+/// what it says. Without one the run never got that far and its failure is the answer. A run that
+/// failed on any file answers with the shortfall flag set, so a command-line caller exits non-zero
+/// on the report it still receives.
 fn batch_outcome(
     outcome: &ProgramOutcome,
     written: &FilesWritten,
@@ -383,14 +334,11 @@ fn batch_outcome(
     }
 }
 
-/// A batch's answer. It opens with the product's own sentence about what the batch wrote — the one
-/// fact a caller must never lose — and then the vendor's report: whole per-file lines from the start
-/// and from the end, the engine's warnings collapsed to one line per kind, the lines naming files it
-/// failed on with their reasons, and its closing summary. The count and the summary are kept
-/// whatever else goes; the failures are what a caller acts on, so they take their room first, then
-/// the per-file lines, and the collapsed warnings get what is left. Whatever is dropped goes whole
-/// and is counted, which the product's own tool-output cut could never do, since it takes a plain
-/// middle out with no count.
+/// A batch's answer. It opens with the product's own sentence about what the batch wrote and then
+/// the vendor's report: whole per-file lines from the start and from the end, the engine's warnings
+/// collapsed to one line per kind, the lines naming files it failed on, and its closing summary.
+/// The failures take their room first, then the per-file lines, and the collapsed warnings get what
+/// is left; whatever is dropped goes whole and is counted.
 fn batch_answer(output: &str, written: &FilesWritten, output_dir: &Path) -> String {
     let header = written.written_into(output_dir);
     let text = output.trim();
@@ -415,8 +363,6 @@ fn batch_answer(output: &str, written: &FilesWritten, output_dir: &Path) -> Stri
         .filter(|line| !is_summary(line) && !is_failure(line) && !is_warning(line))
         .collect();
 
-    // The ordinary answer, whole: every result line, one line per kind of warning, the failures and
-    // the vendor's summary last.
     let mut answer = header.clone();
     for line in &results {
         crate::util::push_line(&mut answer, line);
@@ -433,8 +379,6 @@ fn batch_answer(output: &str, written: &FilesWritten, output_dir: &Path) -> Stri
     if answer.len() <= MAX_ANSWER_BYTES {
         return answer;
     }
-    // Too large for the cap: a note is room the lines give up, so the first layout reserves none and
-    // a later one reserves what the first turned out to need.
     let mut notes = 0;
     loop {
         let (answer, used) =
@@ -446,9 +390,6 @@ fn batch_answer(output: &str, written: &FilesWritten, output_dir: &Path) -> Stri
     }
 }
 
-/// The answer for a batch too large to fit: whole result lines from both ends, the collapsed
-/// warnings, the failures the vendor named and its summary, with room for `notes` notes kept out of
-/// the lines' budget. Returns the answer and how many notes it carries.
 fn capped_batch_answer(
     header: &str,
     results: &[&str],
@@ -460,13 +401,11 @@ fn capped_batch_answer(
     let mut used = 0;
     let mut left = MAX_ANSWER_BYTES
         .saturating_sub(header.len() + 1 + lines_bytes(summary) + notes * NOTE_ROOM);
-    // A file the vendor failed on is what a caller acts on, so the failures take their room first.
     let kept_failures = lines_within(failures.iter().copied(), left);
     if kept_failures < failures.len() {
         used += 1;
     }
     left = left.saturating_sub(lines_bytes(&failures[..kept_failures]));
-    // The per-file report next: whole lines from the start and from the end, before any warning.
     let side = left / 2;
     let head = lines_within(results.iter().copied(), side);
     let tail = lines_within(results[head..].iter().rev().copied(), side);
@@ -477,7 +416,6 @@ fn capped_batch_answer(
     left = left.saturating_sub(
         lines_bytes(&results[..head]) + lines_bytes(&results[results.len() - tail..]),
     );
-    // The collapsed warnings take only what is left.
     let kept_warnings = lines_within(warnings.iter().map(String::as_str), left);
     if kept_warnings < warnings.len() {
         used += 1;
@@ -527,8 +465,7 @@ fn capped_batch_answer(
 }
 
 /// The vendor's per-file warnings, one line per kind: its own wording with the numbers that differ
-/// between files shown as `N`, and how many warning lines of that kind it printed — one per file, so
-/// the count reads as the number of files affected.
+/// between files shown as `N`, and how many warning lines of that kind it printed.
 fn collapsed_warnings<'a>(warnings: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut kinds: Vec<WarningKind> = Vec::new();
     for line in warnings {
@@ -547,15 +484,12 @@ fn collapsed_warnings<'a>(warnings: impl Iterator<Item = &'a str>) -> Vec<String
         .collect()
 }
 
-/// One kind of warning: its wording, each number kept until another file shows a different one, and
-/// the number of warning lines collapsed into it.
+/// One warning kind: its wording, a number kept until another line differs, and its line count.
 struct WarningKind {
     parts: Vec<WarningPart>,
     count: usize,
 }
 
-/// A warning's message split at its numbers: the text is the warning's own wording, the numbers are
-/// what the vendor varies between files.
 enum WarningPart {
     Text(String),
     Number { value: String, varies: bool },
@@ -566,7 +500,6 @@ impl WarningKind {
         Self { parts, count: 1 }
     }
 
-    /// Whether `parts` is this kind's wording: the same text in the same order, whatever its numbers.
     fn same_as(&self, parts: &[WarningPart]) -> bool {
         self.parts.len() == parts.len()
             && self
@@ -580,7 +513,6 @@ impl WarningKind {
                 })
     }
 
-    /// Fold another line of this kind in, noting a number that differs from the first one seen.
     fn merge(&mut self, parts: &[WarningPart]) {
         self.count += 1;
         for (known, part) in self.parts.iter_mut().zip(parts) {
@@ -594,7 +526,6 @@ impl WarningKind {
         }
     }
 
-    /// The kind's wording: the numbers every file agreed on, and `N` where they differed.
     fn wording(&self) -> String {
         let mut wording = String::new();
         for part in &self.parts {
@@ -611,8 +542,6 @@ impl WarningKind {
     }
 }
 
-/// A warning's message split where its numbers are, so one kind can hold the wording and compare the
-/// numbers that vary between files.
 fn warning_parts(message: &str) -> Vec<WarningPart> {
     let mut parts = Vec::new();
     let mut text = String::new();
@@ -645,10 +574,9 @@ fn warning_parts(message: &str) -> Vec<WarningPart> {
     parts
 }
 
-/// The vendor's closing line for a batch it ran to the end — `<n> succeeded, <m> failed`, and any
-/// further clause it adds after that (`--stop-on-error` appends `, <k> skipped`) — as its two counts.
-/// Read word by word, so punctuation and a trailing clause cannot hide it, while a per-file line or
-/// the exit status's own `error:` line cannot be mistaken for it.
+/// The vendor's closing line for a batch it ran to the end — `<n> succeeded, <m> failed`, plus any
+/// further clause (`--stop-on-error` appends `, <k> skipped`) — as its two counts, read word by
+/// word, so a per-file line or the exit status's own `error:` line cannot be mistaken for it.
 fn summary_counts(line: &str) -> Option<(u64, u64)> {
     let words: Vec<&str> = line
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -662,7 +590,6 @@ fn summary_counts(line: &str) -> Option<(u64, u64)> {
     }
 }
 
-/// Whether a line is the vendor's closing summary: what tells a run that ran from one that stopped.
 fn is_summary(line: &str) -> bool {
     summary_counts(line).is_some()
 }
@@ -675,16 +602,14 @@ fn failed_some(output: &str) -> bool {
         .any(|line| is_failure(line) || summary_counts(line).is_some_and(|(_, failed)| failed > 0))
 }
 
-/// A file the vendor could not do, as it names one on stderr: `FAIL  <input>: <reason>`.
 fn is_failure(line: &str) -> bool {
     line.starts_with("FAIL ")
 }
 
-/// The prefix every warning line the vendor prints carries. Its closing `error:` line is not one.
 const WARNING_PREFIX: &str = "warning: ";
 
-/// Whether a line is one of the vendor's per-file warnings, which it prints on stderr once per file
-/// and per thing it had to change.
+/// Whether a line is one of the vendor's per-file warnings, which it prints on stderr once per
+/// file.
 fn is_warning(line: &str) -> bool {
     line.starts_with(WARNING_PREFIX)
 }
@@ -710,8 +635,6 @@ pub(crate) async fn files_written(dir: &Path) -> FilesWritten {
     };
     loop {
         match entries.next_entry().await {
-            // A folder or a link is not a produced file; one whose type cannot be read is a file
-            // this count cannot vouch for.
             Ok(Some(entry)) => match entry.file_type().await {
                 Ok(kind) if kind.is_file() => written.count += 1,
                 Ok(_) => {}
@@ -736,8 +659,7 @@ pub(crate) struct FilesWritten {
 
 impl FilesWritten {
     /// What an answer says a batch wrote into `dir`: the count, the floor it could reach when the
-    /// folder could not be read in full, or the folder's own unreadability when not one file could be
-    /// counted. One sentence, so no caller has to splice a clause into another.
+    /// folder could not be read in full, or its unreadability when not one file could be counted.
     pub(crate) fn written_into(&self, dir: &Path) -> String {
         let dir = dir.display();
         match (self.whole, self.count) {
@@ -765,9 +687,8 @@ fn lines_within<'a>(lines: impl Iterator<Item = &'a str>, budget: usize) -> usiz
     count
 }
 
-/// Run the vendor with `argv` and answer the whole outcome. Only a run the product itself ended is a
-/// failure here: the program could not be started, or the memory watchdog stopped it. Whether the
-/// program's own exit status is an error belongs to the entry point that asked for it.
+/// Run the vendor with `argv` and answer the whole outcome. Only a run the product itself ended is
+/// a failure here: the program could not be started, or the memory watchdog stopped it.
 async fn run(argv: &[String]) -> anyhow::Result<ProgramOutcome> {
     let what = argv.first().map_or("", String::as_str);
     let (_held, cwd, program) = install::hold_for_run().await.map_err(anyhow::Error::msg)?;
@@ -778,10 +699,9 @@ async fn run(argv: &[String]) -> anyhow::Result<ProgramOutcome> {
     Ok(outcome)
 }
 
-/// Run the vendor with `argv` and answer its output. Every entry point that must succeed goes through
-/// here, so the containment, the working directory and the shape of a failure are one decision. The
-/// first element is the vendor's own subcommand, which is also what a failure names — every builder
-/// returns the whole argv, so no call can lose it.
+/// Run the vendor with `argv` and answer its output. Every entry point that must succeed goes
+/// through here, so the containment, the working directory and the shape of a failure are one
+/// decision.
 async fn drive(argv: &[String]) -> anyhow::Result<String> {
     let what = argv.first().map_or("", String::as_str);
     let outcome = run(argv).await?;
@@ -796,19 +716,18 @@ fn is_tiff(format: &str) -> bool {
     format.eq_ignore_ascii_case("tif") || format.eq_ignore_ascii_case("tiff")
 }
 
-/// The vendor's own soft gate on a large PSD/PSB import. Passing it is what keeps the product's
-/// memory watchdog the only cap on how big an input may be; the vendor still holds its hard budget.
+/// The vendor's own soft gate on a large PSD/PSB import: passing it keeps the product's memory
+/// watchdog the only cap on how big an input may be.
 const APPROVE_HIGH_MEMORY: &str = "--approve-high-memory";
 
 /// The argv of one chain over one document, or over a canvas created from nothing: the vendor's
-/// `run`, the document — or `--new` and the canvas — one `--cmd` per step with its `--params` when it
-/// has any, then the destination. With no steps and a document it is the vendor's `convert`, the same
-/// open-and-save with nothing applied; a canvas has no file to open, so it always goes through `run`.
-/// Every path is absolute: the vendor resolves a relative one against its working directory, which is
-/// the install root.
+/// `run`, the document — or `--new` and the canvas — one `--cmd` per step with its `--params` when
+/// it has any, then the destination. With no steps and a document it is the vendor's `convert`; a
+/// canvas has no file to open, so it always goes through `run`. Every path is absolute: the vendor
+/// resolves a relative one against its working directory, the install root.
 ///
-/// A TIFF destination carries `--tiff-layers` on both paths: the vendor flattens a TIFF without it, so
-/// leaving it out would silently drop the layers a `.tiff` destination is chosen to keep.
+/// A TIFF destination carries `--tiff-layers` on both paths: the vendor flattens a TIFF without it,
+/// silently dropping the layers a `.tiff` destination is chosen to keep.
 fn chain_args(
     input: Option<&Path>,
     canvas: Option<&serde_json::Value>,
@@ -830,7 +749,6 @@ fn chain_args(
     let mut args = match (input, canvas) {
         (Some(input), None) => vec!["run".to_string(), path_arg(input)],
         (_, Some(canvas)) => vec!["run".to_string(), "--new".to_string(), canvas.to_string()],
-        // The tool refuses a `run` with neither; the vendor's own usage error would answer it.
         (None, None) => vec!["run".to_string()],
     };
     for step in chain {
@@ -851,7 +769,7 @@ fn chain_args(
 }
 
 /// The argv of one `info`. `--compact` prints the document as one line instead of a pretty tree: a
-/// layered document's tree runs past what one answer can hold, and the answer parses either way.
+/// layered document's tree runs past what one answer can hold.
 fn inspect_args(input: &Path) -> Vec<String> {
     vec![
         "info".to_string(),
@@ -862,8 +780,7 @@ fn inspect_args(input: &Path) -> Vec<String> {
 }
 
 /// The argv of one `commands`: narrowed by the vendor's own `--filter` when the caller has one, and
-/// asking for JSON only then, because that is what adds each match's parameter documentation — the
-/// unfiltered registry's JSON is far past what one answer can hold.
+/// asking for JSON only then, because that is what adds each match's parameter documentation.
 fn listing_args(filter: Option<&str>) -> Vec<String> {
     let mut args = vec!["commands".to_string()];
     if let Some(filter) = filter {
@@ -875,9 +792,8 @@ fn listing_args(filter: Option<&str>) -> Vec<String> {
 }
 
 /// The argv of one `batch`: the recipe, the two folders, the optional flags that were given, and
-/// `--tiff-layers` whenever the output is TIFF — whether the caller set the flag or named the
-/// format — because the vendor flattens a TIFF without it. The vendor's `--in-place` is never among
-/// them.
+/// `--tiff-layers` whenever the output is TIFF, because the vendor flattens a TIFF without it. The
+/// vendor's `--in-place` is never among them.
 fn batch_args(
     recipe: &Path,
     input: &Path,
@@ -903,8 +819,6 @@ fn batch_args(
         args.push("--quality".to_string());
         args.push(quality.to_string());
     }
-    // A batch into TIFF keeps its layers whether the caller set the flag or named the format: the
-    // vendor flattens a TIFF without it, and flattening is never what writing TIFF asks for.
     if tiff_layers || format.is_some_and(is_tiff) {
         args.push("--tiff-layers".to_string());
     }
@@ -919,7 +833,7 @@ fn path_arg(path: &Path) -> String {
 
 /// The recipe `batch` reads: the chain as the vendor's step list, one object per step, with
 /// `params` present only where the step has any. The file sits in the product's pinned temp root
-/// and its directory is removed when the call ends, whether it succeeded or not.
+/// and its directory is removed when the call ends.
 fn recipe_file(chain: &[Step]) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
     use anyhow::Context as _;
 
@@ -932,8 +846,6 @@ fn recipe_file(chain: &[Step]) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
     Ok((dir, path))
 }
 
-/// The recipe's JSON: an array of `{"command": "<id>", "params": {...}}`, `params` present only
-/// where the step has any.
 fn recipe_json(chain: &[Step]) -> String {
     let steps: Vec<serde_json::Value> = chain
         .iter()
@@ -949,16 +861,13 @@ fn recipe_json(chain: &[Step]) -> String {
 const NARROWER: &str = "a narrower filter shows the rest";
 
 /// A narrowed registry answer past [`MAX_ANSWER_BYTES`]: the vendor's JSON, one object per matching
-/// command, cut at whole commands with a line saying how many were left out — never a document cut
-/// in the middle, where a model cannot tell a truncated parameter from a complete one, and never a
-/// single command cut in half. The JSON is found inside the answer, because a warning the engine
-/// wrote beside it is not part of it. An answer carrying no JSON array is cut on line boundaries.
+/// command, cut to the rows that fit with a note saying how many were left out, so the answer stays
+/// a JSON array that parses. The JSON is found inside the answer, since a warning the engine wrote
+/// beside it is not part of it; an answer with no JSON array is cut on line boundaries.
 fn capped_rows(text: &str) -> String {
     let Some(rows) = registry_rows(text) else {
         return capped_listing(text);
     };
-    // The note saying how many commands were left out is reserved up front, so the array and the
-    // note together never run past one answer.
     let room = MAX_ANSWER_BYTES.saturating_sub(NOTE_ROOM);
     let total = rows.len();
     let mut kept: Vec<String> = Vec::new();
@@ -973,8 +882,6 @@ fn capped_rows(text: &str) -> String {
         kept.push(row);
     }
     if kept.is_empty() && !rows.is_empty() {
-        // Not one command fits whole: the answer names the count rather than half a command, so a
-        // model is never handed a truncated parameter it could mistake for a complete one.
         return format!(
             "[]\n… all {total} matching command(s) not shown: each one's own documentation is longer \
              than a whole answer"
@@ -982,8 +889,6 @@ fn capped_rows(text: &str) -> String {
     }
     let answer = format!("[{}]", kept.join(",\n"));
     if kept.len() == total {
-        // Every command is there but the vendor's pretty printing is past the cap: the compact
-        // array says the same thing and fits.
         return answer;
     }
     let left_out = total - kept.len();
@@ -998,25 +903,22 @@ fn registry_rows(text: &str) -> Option<Vec<serde_json::Value>> {
     }
 }
 
-/// The unfiltered registry answer cut on a line boundary: the vendor prints one command per line, so
-/// a whole line is a whole command.
+/// The unfiltered registry answer cut on line boundaries: the vendor prints one command per line.
 fn capped_listing(text: &str) -> String {
     capped_lines(text, MAX_ANSWER_BYTES, "command", NARROWER)
 }
 
 /// An answer cut on whole lines: the lines from the start that fit `budget` less the room the note
-/// needs, then one line saying what was withheld — `remedy`, when there is a way to reach the rest. A
-/// line that does not fit on its own is dropped whole rather than cut inside, `noun` being what one
-/// line is, and an answer never opens with the blank lines a program may print before its first line.
-/// The cut is byte-bounded, so an answer built here, note included, stays under `budget` and the
-/// product's own tool-output truncation never re-cuts it.
+/// needs, then one line saying what was withheld — `remedy`, when there is a way to reach the rest.
+/// A line that does not fit on its own is dropped whole rather than cut inside, `noun` being what
+/// one line is, and an answer never opens with blank lines.
+///
+/// The cut is byte-bounded, so the product's own tool-output truncation never re-cuts it.
 pub(crate) fn capped_lines(text: &str, budget: usize, noun: &str, remedy: &str) -> String {
     let text = text.trim_start();
     if text.is_empty() {
         return String::new();
     }
-    // The note is reserved out of the budget up front, so an answer built here — kept lines and note
-    // together — never runs past what its caller allowed.
     let room = budget.saturating_sub(NOTE_ROOM);
     let total = text.lines().count();
     let mut kept = String::new();
@@ -1047,8 +949,8 @@ pub(crate) fn capped_lines(text: &str, budget: usize, noun: &str, remedy: &str) 
 }
 
 /// What a failed run tells a model: what was attempted, how the run ended, and the vendor's own
-/// words, bounded — its first lines and its last, because a fatal error is the last thing it says. A
-/// run the product stopped is named as such — never as an io error.
+/// words, bounded to its first lines and its last — a fatal error is the last thing it says. A run
+/// the product stopped is named as such, never as an io error.
 fn failure(what: &str, outcome: &ProgramOutcome) -> String {
     let detail = match outcome.stop {
         Some(Stop::Spawn) => "the program could not be started on this machine".to_string(),
@@ -1056,7 +958,6 @@ fn failure(what: &str, outcome: &ProgramOutcome) -> String {
             "the product's memory watchdog stopped it: {}",
             outcome.stop_reason()
         ),
-        // No ceiling is set for this program, so a stop at one cannot arise.
         Some(Stop::Timeout) | None => outcome.detail.trim().to_string(),
     };
     let detail = if detail.is_empty() {
@@ -1106,7 +1007,6 @@ mod tests {
     fn a_chain_runs_its_steps_in_order_before_the_output() {
         let input = Some(Path::new("/work/plate.psd"));
         let output = Path::new("/work/out.png");
-        // No steps is the vendor's `convert`, whose destination is the second positional argument.
         assert_eq!(
             chain_args(input, None, &[], output),
             [
@@ -1116,7 +1016,6 @@ mod tests {
                 "--approve-high-memory"
             ]
         );
-        // A step without parameters carries no `--params` at all.
         assert_eq!(
             chain_args(input, None, &[step("autocrop", None)], output),
             [
@@ -1157,10 +1056,6 @@ mod tests {
 
     #[test]
     fn an_inspection_the_capture_cut_in_the_middle_says_so_and_keeps_the_format() {
-        // A layered document's report can outgrow the product's own capture, which splices its
-        // marker into the middle of the vendor's JSON: no whole document is recoverable, so the
-        // answer says so rather than handing back half a value — and keeps the one fact the file
-        // name gives.
         let text = format!(
             "{{\"width\":4096,\"mode\":\"Rgb\",\"layers\":[{{\"name\":\"Layer 0\"}},\n{}\n{{\"name\":\"Layer 900\"}}]}}",
             crate::util::TRUNCATED_MIDDLE
@@ -1177,8 +1072,6 @@ mod tests {
 
     #[test]
     fn a_layered_inspection_leaves_a_later_array_its_own_count() {
-        // Two arrays past one answer: the cheaper one is filled first, and it must leave the other the
-        // room to say how much it holds — one array never starves the rest of the answer.
         let warnings: Vec<serde_json::Value> = (0..300)
             .map(|index| json!(format!("layer {index} has no colour profile")))
             .collect();
@@ -1226,7 +1119,6 @@ mod tests {
         let text = serde_json::to_string_pretty(&rows).expect("the answer serializes");
         assert!(text.len() > MAX_ANSWER_BYTES, "the fixture must not fit");
         let capped = capped_rows(&text);
-        // The kept part is whole commands — a JSON array that parses, never half a row.
         let body = capped
             .lines()
             .take_while(|line| !line.starts_with('…'))
@@ -1253,15 +1145,12 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("a narrower filter shows the rest"), "{note}");
-        // The cap binds before the product's own tool-output cut, note included.
         assert!(capped.len() <= MAX_ANSWER_BYTES, "{}", capped.len());
         assert_eq!(crate::util::truncate_tool_output(&capped), capped);
     }
 
     #[test]
     fn a_batch_that_ran_to_its_summary_is_an_answer_and_one_that_stopped_is_a_failure() {
-        // A batch that produced a file, failed on another and exited non-zero: the vendor reached its
-        // summary, so the answer is the report — the exit status only repeats what it says.
         let ran = ProgramOutcome {
             success: false,
             detail: "exit status 1".to_string(),
@@ -1277,17 +1166,12 @@ mod tests {
             answer.contains("FAIL  /in/b.png: unreadable header"),
             "{answer}"
         );
-        // Nothing was left out, so the vendor's own report arrives as it wrote it.
         assert!(
             answer.lines().any(|line| line == "1 succeeded, 1 failed"),
             "{answer}"
         );
-        // A file failed, so the call is a partial one: the command line exits non-zero on the answer
-        // it still receives, and the agent reads the report.
         assert!(report.partial, "{answer}");
 
-        // A run that stopped before its summary — a crash, a stop, a usage error — is the failure,
-        // and the caller's own count of what it wrote before stopping is the tool's to add.
         let stopped = ProgramOutcome {
             success: false,
             detail: "exit status 1".to_string(),
@@ -1303,8 +1187,6 @@ mod tests {
         );
         assert!(error.contains("the disk is full"), "{error}");
 
-        // A run that succeeded is an answer even with no summary line: nothing was left out, and
-        // reporting a clean exit as a failure would be a lie about the machine.
         let clean = ProgramOutcome {
             success: true,
             detail: "exit status 0".to_string(),
@@ -1323,9 +1205,6 @@ mod tests {
 
     #[test]
     fn a_count_the_folder_could_not_be_read_for_is_stated_as_the_floor_it_is() {
-        // A folder that cannot be read in full leaves the count a lower bound: the answer says so
-        // beside the count rather than passing a short read off as the one fact a batch answer must
-        // never lose — and the sentence stays one the reader can parse, whatever the count is.
         let short = FilesWritten {
             count: 12,
             whole: false,
@@ -1336,7 +1215,6 @@ mod tests {
             answer.lines().next(),
             Some("at least 12 file(s) written to /work/out (the folder could not be read in full)")
         );
-        // A folder that could not be read at all says that, rather than counting a floor of nothing.
         let unread = batch_answer(
             report,
             &FilesWritten {
@@ -1361,8 +1239,6 @@ mod tests {
 
     #[test]
     fn a_wall_of_output_is_bounded_before_it_reaches_a_model() {
-        // A fatal error is the last thing the vendor says, so the bound keeps a head AND a tail
-        // rather than the first two kilobytes alone.
         let message = failure(
             "batch",
             &outcome(

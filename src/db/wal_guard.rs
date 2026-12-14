@@ -1,57 +1,48 @@
-//! Boot pre-flight shape classifier for the two physical stores. The daemon runs in **default
-//! single-process mode** (multiprocess_wal was removed).
+//! Boot pre-flight shape classifier for the two physical stores, in default single-process mode.
 //!
-//! The usability rule. Bring-up checks an existing store in two stages. Stage 1 is file-level,
-//! before either store is opened: [`classify_store_shape`] stats a store's data file and reads its
-//! 18-byte header — an absent file is a genuine first launch, a file that passes is eligible,
-//! anything else is a [`ShapeDefect`] and the service refuses to start. Stage 2 is open-level
-//! ([`crate::db::open_store`]): a present file must open AND carry the product's own schema. A
-//! failure at either stage is a refusal — an existing data file is never replaced, re-created or
-//! emptied, and damage detected only while opening is a refusal too. Only a failure refuses: a
-//! store that opens with the product's schema and passes the data-preserving repairs boots even
-//! when quick_check reports a condition those repairs deliberately leave report-only.
+//! Stage 1, before either store is opened: [`classify_store_shape`] stats a data file and reads its
+//! 18-byte header — absent is a first launch, passing is eligible, anything else is a
+//! [`ShapeDefect`] and the service refuses to start. Stage 2 is open-level
+//! ([`crate::db::open_store`]): a present file must open AND carry the product's schema. An
+//! existing data file is never replaced, re-created or emptied. A store that opens with the
+//! product's schema and passes the data-preserving repairs boots even when `quick_check` reports a
+//! condition those repairs deliberately leave report-only.
 //!
-//! The lock rule. The engine takes a whole-file `fcntl` `F_WRLCK` record lock on a store's main
-//! file and its `-wal` when it opens them, and holds it until the process exits. POSIX ties record
-//! locks to the process and inode: closing ANY descriptor this process holds for such a file drops
-//! every record lock it holds on it — the engine never re-takes it and an in-process check cannot
-//! notice. So the running service must never open a store file: facts about a live store come from
-//! a stat ([`wal_size`]) or from the engine itself. Reading a header ([`classify_store_shape`] via
-//! [`read_db_header`]) opens the file, so it is allowed only where this process holds no lock yet:
-//! the boot bring-up. The one other per-store fact this module owns is the marker a failed runtime
-//! integrity check leaves beside its store ([`note_integrity_scan_owed`]): stat-only, like the
-//! `-wal` size, and read by the boot gate as a reason to scan before any reader exists.
+//! The lock rule. The engine holds a whole-file `fcntl` `F_WRLCK` record lock on a store's main
+//! file and its `-wal` until exit, and POSIX drops every record lock when ANY descriptor this
+//! process holds for that file closes — the engine never re-takes it. So the running service never
+//! opens a store file: facts come from a stat ([`wal_size`]) or the engine, and [`read_db_header`]
+//! is for the boot bring-up only.
 
 use std::path::Path;
 
 use tracing::warn;
 
-/// A store data file's file-level shape, classified before any store is opened.
+/// A data file's shape, classified before any store is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StoreShape {
-    /// No data file — a genuine first launch; the store is created.
+    /// No data file — a first launch; the store is created.
     Absent,
     Present,
-    /// The data file exists but fails the file-level shape check. The service refuses to start; the
-    /// file is left untouched.
+    /// Fails the shape check: the service refuses to start, the file untouched.
     Unusable(ShapeDefect),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShapeDefect {
-    /// 0 bytes — never usable, and never back-filled from a surviving journal.
+    /// 0 bytes — never usable, never back-filled from a surviving journal.
     ZeroBytes,
     /// Shorter than a valid header.
     TooShort(u64),
-    /// The file could not be read (stat/read I/O failure other than NotFound).
+    /// Could not be read (I/O failure other than NotFound).
     Unreadable,
     BadMagic,
-    /// The header's page-size field is not a power of two in [512, 65536].
+    /// The page-size field is not a power of two in [512, 65536].
     BadPageSize,
 }
 
 impl ShapeDefect {
-    /// Human one-liner, for the durable refusal record and the start-failure screen.
+    /// For the refusal record and the start-failure screen.
     #[must_use]
     pub(crate) fn reason(self) -> String {
         match self {
@@ -65,23 +56,17 @@ impl ShapeDefect {
         }
     }
 
-    /// True when the defect is an environment condition rather than evidence about the store's
-    /// contents: a file that could not be read (permissions, a failing or full filesystem) says
-    /// nothing about the data, so it must be recorded as an environment-caused refusal, never as
-    /// damage.
+    /// An environment condition, not evidence about the data, so never recorded as damage.
     #[must_use]
     pub(crate) fn is_environment_caused(self) -> bool {
         matches!(self, Self::Unreadable)
     }
 }
 
-/// The `-wal` header's size in bytes (fixed by the SQLite WAL format): a `-wal` of exactly this
-/// size holds no frames, so anything larger does.
+/// A `-wal` of this size holds no frames, so anything larger does.
 pub(crate) const WAL_HEADER_BYTES: u64 = 32;
 
-/// A stat-only file size: 0 when the file is absent, `Err` when it exists but cannot be read. The
-/// shared read behind the size facts the running service compares — the `-wal` size the checkpoint
-/// cap uses, and the sizes the pre-shrink gate checks page counts against.
+/// A stat-only size: 0 when absent, `Err` when unreadable.
 pub(crate) fn stat_size(path: &Path) -> std::io::Result<u64> {
     match std::fs::metadata(path) {
         Ok(meta) => Ok(meta.len()),
@@ -90,44 +75,34 @@ pub(crate) fn stat_size(path: &Path) -> std::io::Result<u64> {
     }
 }
 
-/// The store's `-wal` size, stat-only — the fact source for the running service (the checkpoint
-/// cap, the persistent-failure report) and for the boot open's integrity-scan gate. The `-wal` can
-/// hold committed-but-not-checkpointed frames; the store itself may not be opened (see the lock
-/// rule). A failed stat reads as 0: the conservative side for a size compared against a cap, and
-/// for "no journal left behind".
+/// The store's `-wal` size, stat-only; a failed stat reads as 0, the conservative side.
 #[must_use]
 pub(super) fn wal_size(db_path: &Path) -> u64 {
     stat_size(&crate::db::wal_path(db_path)).unwrap_or(0)
 }
 
-/// The marker a failed runtime integrity check leaves beside its store: `<db
-/// path>-needs-integrity-scan`. The periodic round must not repair under live readers, so it
-/// records the failure here; the next start reads it stat-only as a reason to run the repair scan
-/// before its readers exist.
+/// `<db path>-needs-integrity-scan`: the periodic round must not repair under live readers, so the
+/// next start scans first.
 fn integrity_scan_marker(db_path: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{}-needs-integrity-scan", db_path.display()))
 }
 
-/// Record that the store at `db_path` owes an integrity scan — the periodic round's durable half,
-/// written with the failure report. Best-effort: a marker that cannot be written costs the next
-/// start one reason to scan, reported here and never propagated (the failure record already holds
-/// the finding).
+/// Record that the store owes an integrity scan; best-effort, and the failure record already holds
+/// the finding.
 pub(crate) fn note_integrity_scan_owed(db_path: &Path) {
     if let Err(e) = std::fs::write(integrity_scan_marker(db_path), b"") {
         warn!(error = %e, "could not mark the store as owing an integrity scan");
     }
 }
 
-/// True when a previous run's integrity check failed for this store and no scan has cleared the
-/// marker since.
+/// Whether a previous run failed and no scan has cleared the marker.
 #[must_use]
 pub(crate) fn integrity_scan_owed(db_path: &Path) -> bool {
     integrity_scan_marker(db_path).exists()
 }
 
-/// The scan completed every repair the store owed. Best-effort: a marker that cannot be removed
-/// costs one more scan on the next start, and the periodic round re-marks a store that is still
-/// failing.
+/// The scan completed every repair. Best-effort: a marker that cannot be removed costs one more
+/// scan.
 pub(crate) fn clear_integrity_scan_owed(db_path: &Path) {
     if let Err(e) = std::fs::remove_file(integrity_scan_marker(db_path))
         && e.kind() != std::io::ErrorKind::NotFound
@@ -136,9 +111,7 @@ pub(crate) fn clear_integrity_scan_owed(db_path: &Path) {
     }
 }
 
-/// Classify a store data file's file-level shape: absent, present, or unusable with the defect.
-/// Pure filesystem inspection (stat + an 18-byte header read), unit-testable with synthetic file
-/// states.
+/// Classify a data file's shape: absent, present, or unusable with the defect.
 #[must_use]
 pub(crate) fn classify_store_shape(db_path: &Path) -> StoreShape {
     let meta = match std::fs::metadata(db_path) {
@@ -165,15 +138,12 @@ pub(crate) fn classify_store_shape(db_path: &Path) -> StoreShape {
     StoreShape::Present
 }
 
-/// Main SQLite header magic (first 16 bytes of every `.db` file).
+/// Main header magic (first 16 bytes of every `.db` file).
 const DB_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-/// Minimum main-DB size to carry a header (page 1 with a valid magic).
+/// Minimum size to carry a header.
 pub(crate) const DB_HEADER_MIN_SIZE: u64 = 100;
 
-/// Read the 18-byte main-DB header (magic + u16 BE page-size field). `None` on any I/O failure or
-/// an unreadable header — the caller decides what `None` means. This OPENS the store's main file,
-/// so it is for the boot bring-up (before that store is opened) or a separate process only, never a
-/// running service that already holds the store's lock.
+/// Read the 18-byte header; `None` on I/O failure. This OPENS the main file, so boot only.
 pub(crate) fn read_db_header(db_path: &Path) -> Option<[u8; 18]> {
     use std::io::Read;
     let mut header = [0u8; 18];
@@ -182,8 +152,7 @@ pub(crate) fn read_db_header(db_path: &Path) -> Option<[u8; 18]> {
     Some(header)
 }
 
-/// True when the header carries a valid page size: a power of two in [512, 65536]. Per the SQLite
-/// header format, 65536 is encoded as raw 1 in the u16 page-size field.
+/// A power of two in [512, 65536]; 65536 is encoded as raw 1.
 #[must_use]
 pub(crate) fn db_page_size_valid(header: &[u8; 18]) -> bool {
     let raw = u16::from_be_bytes([header[16], header[17]]);
@@ -204,11 +173,8 @@ pub(crate) struct UnusableStore {
     pub defect: ShapeDefect,
 }
 
-/// Boot pre-flight: classify every physical store's data file (the consolidated `core.db` plus the
-/// separate `logs.db`) **before either store is opened**, and return **every** unusable one — empty
-/// when both are absent or shape-valid. The caller turns the result into the refusal, so it names
-/// all damaged stores. Read-only (a stat plus one 18-byte header read per store): no engine open,
-/// so the refusal leaves both stores untouched.
+/// Boot pre-flight: classify every store's data file before either opens, returning every unusable
+/// one so the refusal names them all. Read-only.
 #[must_use]
 pub(crate) fn scan_store_shapes(root: &Path) -> Vec<UnusableStore> {
     let mut unusable = Vec::new();
@@ -291,8 +257,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An unreadable data file is unusable: `metadata` succeeds (a stat needs no read permission)
-    /// while the header read fails.
+    /// `metadata` succeeds (a stat needs no read permission) while the header read fails.
     #[cfg(unix)]
     #[test]
     fn classify_store_shape_reports_an_unreadable_file() {

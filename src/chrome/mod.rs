@@ -1,54 +1,29 @@
 //! Shared chrome automation core: the chrome-use CLI spawn mechanics and the tolerant envelope
 //! contract every chrome frontend needs.
 //!
-//! Frontends own everything user-facing: the interactive `chrome` tool
-//! ([`crate::tools::chrome`]) owns its LLM-facing framing and error texts, and the `mahbot chrome`
-//! CLI ([`cli`]) its stdout/exit-code emission. The per-action descriptor registry ([`actions`]) is
-//! the ONE shared source of LLM-facing action descriptions, rendered by both frontends, and the
-//! chrome-failure remediation notes ([`contract`]) are the other agent-facing text owned here. The
-//! chrome-use spawn ([`spawn`]), the tolerant `--json` envelope parser, the session-name/URL rules
-//! and the CLI's own session record ([`cli_sessions`]) live here too. [`profile`] is the
-//! session-scoped Chrome profile pin: it resolves a caller-named profile the way the helper does,
-//! keeps every later call of that session on it, and turns the three profile conditions into
-//! distinct refusals. [`leave_guard`] is the page-side script every call hands chrome-use, so a
-//! page the product drives never asks for the leave-page confirmation.
+//! Frontends own their user-facing text; the [`actions`] registry is the one shared source of
+//! LLM-facing action descriptions. [`profile`] pins a caller-named Chrome profile per session, and
+//! [`leave_guard`] suppresses the leave-page confirmation.
 //!
 //! ## The two clocks
 //!
-//! Chrome-use bounds each call it runs to a clock it works to, and the product's own kill rides
-//! above it — except for the product's OWN bounded extra work (a probe, or a composite operation's
-//! best-effort sub-step), which the product ends itself. That chrome-side clock is DECLARED to
-//! chrome-use up front (`AGENT_BROWSER_DEFAULT_TIMEOUT`): the verb's forwarded `--timeout` for the
-//! verbs chrome-use honours one on (`wait`, `expect`), and [`CHROME_USE_DECLARED_BUDGET`] for every
-//! verb the product forwards no deadline to — except a probe, which declares its own bound
-//! ([`probe_clocks`]). No declaration may reach chrome-use's client tolerance
-//! ([`CHROME_USE_OWN_BUDGET`]): declared at the tolerance, chrome-use runs out of tolerance instead
-//! of reporting, and its session-unresponsive verdict (which stops the session and loses its tabs)
-//! replaces its honest one. [`CHROME_USE_DECLARED_BUDGET`] therefore sits one [`KILL_SLACK`] under
-//! that tolerance, and the product's kill rides [`KILL_SLACK`] above the declaration plus whatever
-//! relay self-heal the call may run: [`clocks`] builds that pair, and a step whose kill must ride
-//! above a WIDER bound (a caller's `--timeout`, a product-side budget) is widened through
-//! [`kill_bound`] without re-adding the margin by hand. Declaring first is what keeps chrome-use's
-//! own honest structured timeout the verdict that normally reaches the caller: on every step whose
-//! outcome IS the caller's verdict, chrome-use must give up first, and a mahbot kill there means it
-//! did not answer at all.
+//! Chrome-use bounds each call to a clock the product DECLARES up front
+//! (`AGENT_BROWSER_DEFAULT_TIMEOUT`): the verb's forwarded `--timeout` where chrome-use honours one
+//! (`wait`, `expect`), [`CHROME_USE_DECLARED_BUDGET`] otherwise, and a probe's own bound
+//! ([`probe_clocks`]). The product's kill rides [`KILL_SLACK`] above that declaration plus any
+//! relay self-heal, so on every step whose outcome IS the caller's verdict chrome-use gives up
+//! first and its honest verdict reaches the caller, not a mahbot kill.
 //!
-//! One deliberate exception covers both cases where the product must bound its OWN work — probes in
-//! everything but name. The product's probes (`session stop`, `session status`, the CLI's ephemeral
-//! close, the health/watchdog calls and their tab sweep) take the product's bound AS the kill, and
-//! [`probe_clocks`] declares that same bound to chrome-use, capped at
-//! [`CHROME_USE_DECLARED_BUDGET`]; relay self-heal is suppressed ([`CliRecovery::Suppressed`]) so
-//! an unanswered probe reports "the tool did not answer" instead of spending the recovery window.
-//! A composite operation's best-effort sub-steps (`open`'s error-page probe, the post-navigation
-//! settle and content capture) are also suppressed, with a kill resting [`KILL_SLACK`] above the
-//! bound the product declares for them; their failure never fails the operation, so they are
-//! bounded exactly like a probe — that product bound, not chrome-use's verdict, ends them.
+//! No declaration may reach chrome-use's client tolerance ([`CHROME_USE_OWN_BUDGET`]): declared at
+//! the tolerance, chrome-use runs out of tolerance instead of reporting, and its
+//! session-unresponsive verdict (which stops the session and loses its tabs) replaces its honest
+//! one.
 //!
-//! So the two named exceptions are one rule: the product's OWN bounded extra work. Every step the
-//! caller's action drives — the navigation included, and `open`'s `--expect` wait — runs to the
-//! clocks here, never to a product-side bound, so a call never fails because the product cut it
-//! off. [`KILL_SLACK`] is the margin wherever a kill rides above the clock a step runs to, and a
-//! probe takes no margin at all: [`probe_clocks`] makes its bound its kill.
+//! The product's OWN bounded extra work — a probe, or a composite operation's best-effort sub-step
+//! — is the exception: the product's bound IS the kill, it is declared to chrome-use capped at
+//! [`CHROME_USE_DECLARED_BUDGET`], and relay self-heal is suppressed ([`CliRecovery::Suppressed`])
+//! so an unanswered probe reports "the tool did not answer". Their failure never fails the
+//! operation.
 
 use std::time::Duration;
 
@@ -63,17 +38,15 @@ pub(crate) mod lock_json;
 pub(crate) mod profile;
 pub(crate) mod spawn;
 
-/// Name prefix of every session the `mahbot chrome` CLI creates (named and ephemeral). The
-/// interactive tool keeps `agent-tab-*`; link enrichment keeps `link-enricher-*`.
+/// Name prefix of every session the `mahbot chrome` CLI creates (named and ephemeral).
 pub(crate) const CLI_SESSION_PREFIX: &str = "mahbot-chrome-";
 
-/// Session namespaces the CLI must never stop without an explicit `--force`: the interactive
-/// tool's per-run sessions and link enrichment's.
+/// Session namespaces the CLI must never stop without an explicit `--force`.
 const PROTECTED_SESSION_PREFIXES: [&str; 2] = ["agent-tab-", "link-enricher-"];
 
-/// Whether a caller-supplied session name is another agent's (`PROTECTED_SESSION_PREFIXES`).
-/// Checked on the name as given, before [`physical_session_name`] prefixes it — the prefixed
-/// `mahbot-chrome-agent-tab-1` is this CLI's own session, not the interactive tool's.
+/// Whether a caller-supplied session name is another agent's ([`PROTECTED_SESSION_PREFIXES`]),
+/// checked on the name as given, before [`physical_session_name`] prefixes it — the prefixed
+/// `mahbot-chrome-agent-tab-1` is this CLI's own session.
 #[must_use]
 pub(crate) fn is_protected_session(name: &str) -> bool {
     PROTECTED_SESSION_PREFIXES
@@ -81,8 +54,8 @@ pub(crate) fn is_protected_session(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// The physical chrome-use session name a `mahbot chrome --session <name>` invocation creates:
-/// `<name>` prefixed with [`CLI_SESSION_PREFIX`] unless it already carries that prefix.
+/// The chrome-use session name a `mahbot chrome --session <name>` invocation creates — `<name>`
+/// prefixed with [`CLI_SESSION_PREFIX`] unless it already carries that prefix.
 #[must_use]
 pub(crate) fn physical_session_name(name: &str) -> String {
     if name.starts_with(CLI_SESSION_PREFIX) {
@@ -92,52 +65,39 @@ pub(crate) fn physical_session_name(name: &str) -> String {
     }
 }
 
-/// The margin by which the product's own kill rides above the clock a step runs to: the declared
-/// chrome-side deadline ([`CHROME_USE_DECLARED_BUDGET`] for a verb mahbot forwards no `--timeout`
-/// to, the forwarded deadline otherwise), or the product's own bound for a best-effort sub-step. It
-/// lets a child answering at the very end of its deadline be reaped rather than killed, and it
-/// holds every declaration one step below chrome-use's client tolerance. Reap allowance only: the
-/// child's bytes are collected in their own [`spawn`] drain window.
+/// The margin by which the product's kill rides above the clock a step runs to (a forwarded
+/// `--timeout`, [`CHROME_USE_DECLARED_BUDGET`], or the product's own bound for a best-effort
+/// sub-step), so a child answering at the very end of its deadline is reaped rather than killed;
+/// its bytes are collected in their own [`spawn`] drain window.
 pub(crate) const KILL_SLACK: Duration = Duration::from_secs(2);
 
-/// chrome-use's own CLIENT TOLERANCE: its 30 s CDP command cap plus a 15 s socket-read margin — the
-/// clock it works to for a call given no deadline. Never a declaration the product makes: a
-/// declaration AT the tolerance makes chrome-use run out of tolerance instead of reporting, so its
-/// session-unresponsive verdict (which stops the session) replaces its honest one. Every
-/// declaration must stay strictly under it — that is what a forwarded `--timeout` is refused
-/// against (see [`crate::chrome::cli`]) — and the declaration for a verb with no `--timeout` is
-/// [`CHROME_USE_DECLARED_BUDGET`], with a probe's bound at or below it ([`probe_clocks`]).
+/// chrome-use's own CLIENT TOLERANCE: its 30 s CDP command cap plus a 15 s socket-read margin.
+/// Never a declaration: declared AT the tolerance, chrome-use runs out of tolerance instead of
+/// reporting, so its session-unresponsive verdict (which stops the session) replaces its honest
+/// one. Every declaration must stay strictly under it — the value a forwarded `--timeout` is
+/// refused against ([`crate::chrome::cli`]).
 pub(crate) const CHROME_USE_OWN_BUDGET: Duration = Duration::from_secs(45);
 
-/// What the product DECLARES as the chrome-side deadline for a verb it forwards no `--timeout` to:
-/// [`CHROME_USE_OWN_BUDGET`] less one [`KILL_SLACK`], so the tool always gives up on its own
-/// declared deadline and reports its own verdict before the product's kill rides in.
+/// The chrome-side deadline DECLARED for a verb the product forwards no `--timeout` to:
+/// [`CHROME_USE_OWN_BUDGET`] less one [`KILL_SLACK`], so chrome-use gives up first.
 pub(crate) const CHROME_USE_DECLARED_BUDGET: Duration =
     CHROME_USE_OWN_BUDGET.saturating_sub(KILL_SLACK);
 
-/// One `session stop`'s bound: the session daemon's 8 s shutdown grace, then a reconnect reclaiming
-/// the session's tabs under chrome-use's own 20 s — the ≈28 s end to end the live-verified
-/// behaviours of [`crate::tools::chrome_daemon`] state. About twice that, so an estimate drifting
-/// with a chrome-use release cannot charge a working stop as a failure. Shared by the CLI's stop
-/// verbs and by [`crate::tools::chrome_release`]'s `ATTEMPT_TIMEOUT`, which holds it alongside a
-/// reserve for each phase of browser reads: a stop the pass can no longer hold in full is not
-/// spawned at all, so its names stay retries for a later pass rather than being concluded by reads.
+/// One `session stop`'s bound: the 8 s shutdown grace plus a reconnect under chrome-use's own 20 s
+/// — ≈28 s end to end — about doubled, so an estimate drifting with a chrome-use release cannot
+/// charge a working stop as a failure. Shared by the CLI's stop verbs and `chrome_release`'s
+/// `ATTEMPT_TIMEOUT`, which holds it alongside a reserve per browser-read phase: a stop the pass
+/// cannot hold in full is not spawned, so its names stay retries for a later pass.
 pub(crate) const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The relay self-heal chrome-use may run inside a call whose relay connection is gone: it kills
-/// the stale daemon, re-registers the native host, launches the owner's real Chrome when needed,
-/// and polls for up to its own `AGENT_BROWSER_RELAY_REVIVE_SECS` (45 s by default, pinned to this
-/// number for a call that allows the self-heal) so the tool's clock and the product's kill
-/// ([`kill_bound`]) agree on one recovery window.
+/// The relay self-heal chrome-use may run inside a call whose relay connection is gone, pinned to
+/// its own `AGENT_BROWSER_RELAY_REVIVE_SECS` default so the tool's clock and [`kill_bound`] agree.
 pub(crate) const RELAY_RECOVERY_BUDGET: Duration = Duration::from_secs(45);
 
 /// Whether a chrome-use call may run chrome-use's own relay self-heal.
 ///
-/// [`Allowed`](Self::Allowed) for every call that carries out the agent's work — the tool's actions
-/// and the CLI's steps — which must survive a relay hiccup the way chrome-use intends.
-/// [`Suppressed`](Self::Suppressed) is ONLY for the product's own bounded extra work: the
-/// snapshot/probe calls (`status`, `extension status`, `agent-browser` daemon probes, session
-/// close/stop and the release path) and a composite operation's best-effort sub-steps.
+/// [`Suppressed`](Self::Suppressed) is ONLY for the product's own bounded extra work: probe calls
+/// and composite best-effort sub-steps.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum CliRecovery {
     /// The call may run chrome-use's relay self-heal.
@@ -157,10 +117,8 @@ impl CliRecovery {
     }
 }
 
-/// The ONE derivation of the product's kill for a chrome-use call: the clock the call runs to (the
-/// declared chrome-side deadline, or a product-side bound for a best-effort sub-step) plus whatever
-/// relay recovery it may run plus [`KILL_SLACK`]. A probe takes no margin ([`probe_clocks`]).
-/// Saturating, so an absurd caller-supplied bound cannot overflow.
+/// The ONE derivation of the product's kill: the clock the call runs to, plus any relay recovery,
+/// plus [`KILL_SLACK`]. Saturating, so an absurd bound cannot overflow.
 #[must_use]
 pub(crate) fn kill_bound(chrome_side: Duration, recovery: CliRecovery) -> Duration {
     chrome_side
@@ -168,8 +126,7 @@ pub(crate) fn kill_bound(chrome_side: Duration, recovery: CliRecovery) -> Durati
         .saturating_add(KILL_SLACK)
 }
 
-/// The two clocks of one chrome-use call, derived together by [`clocks`]: the deadline DECLARED to
-/// chrome-use and the product's own kill above it.
+/// The two clocks of one chrome-use call, derived together by [`clocks`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChromeCallClocks {
     /// The deadline declared to chrome-use (its `AGENT_BROWSER_DEFAULT_TIMEOUT`).
@@ -178,11 +135,8 @@ pub(crate) struct ChromeCallClocks {
     pub(crate) kill: Duration,
 }
 
-/// Derive the two clocks of one chrome-use call from the deadline the caller declares for the verb:
-/// `Some(d)` means the verb honours a forwarded `--timeout` of `d`, and that deadline IS the
-/// chrome-side clock; `None` means the verb has no command-level deadline, so the declared clock is
-/// [`CHROME_USE_DECLARED_BUDGET`], one [`KILL_SLACK`] under the tool's own tolerance. The kill is
-/// [`kill_bound`] above whichever clock applies.
+/// Derive the two clocks of one chrome-use call: a forwarded `--timeout` IS the chrome-side clock,
+/// else [`CHROME_USE_DECLARED_BUDGET`]; the kill is [`kill_bound`] above it.
 #[must_use]
 pub(crate) fn clocks(declared: Option<Duration>, recovery: CliRecovery) -> ChromeCallClocks {
     let chrome_side = declared.unwrap_or(CHROME_USE_DECLARED_BUDGET);
@@ -192,11 +146,10 @@ pub(crate) fn clocks(declared: Option<Duration>, recovery: CliRecovery) -> Chrom
     }
 }
 
-/// The clocks of one of the product's own probes: the product's `bound` IS the kill, so a probe
-/// that does not answer is reported as such instead of spending the recovery window, and that same
-/// bound is DECLARED to chrome-use, capped at [`CHROME_USE_DECLARED_BUDGET`]. A deliberately short
-/// liveness probe therefore declares the bound it really runs to; one whose bound sits above the
-/// cap (the `session stop` paths) declares the cap.
+/// The clocks of the product's own probe: the product's `bound` IS the kill, and that same bound is
+/// DECLARED to chrome-use, capped at [`CHROME_USE_DECLARED_BUDGET`] — so a probe under the cap
+/// declares the bound it really runs to, and one above it (the `session stop` paths) declares the
+/// cap.
 #[must_use]
 pub(crate) fn probe_clocks(bound: Duration) -> ChromeCallClocks {
     ChromeCallClocks {
@@ -205,50 +158,40 @@ pub(crate) fn probe_clocks(bound: Duration) -> ChromeCallClocks {
     }
 }
 
-/// Default `open` operation budget (20 s), kept as the CLI's `open --timeout` default: it bounds
-/// the waits `open` drives — the error-page probe, the post-navigation settle / `--expect` wait,
-/// and the content capture. NOT a kill bound on the navigation, and not chrome-use's `open`
-/// deadline either: the navigate runs to [`CHROME_USE_DECLARED_BUDGET`], so `open` may legitimately
-/// outlive this budget and a navigation still in progress is never cut off mid-report.
+/// Default `open` operation budget (20 s): bounds the waits `open` drives — the error-page probe,
+/// the settle / `--expect` wait and the content capture. NOT a kill bound on the navigation, which
+/// runs to [`CHROME_USE_DECLARED_BUDGET`].
 pub(crate) const DEFAULT_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Default condition deadline for `wait`/`expect` (8 s), the CLI's default when the caller gives no
-/// `--timeout`; the tool's own deadlines sit in the same range. Deliberately far below
-/// [`CHROME_USE_OWN_BUDGET`]: a forward declaring exactly chrome-use's client tolerance makes it
-/// run out of tolerance instead of answering, replacing its honest "condition was not met" verdict
-/// — which costs the session its tabs.
+/// Default condition deadline for `wait`/`expect` (8 s). Deliberately far below
+/// [`CHROME_USE_OWN_BUDGET`]: a forward declaring the tolerance makes chrome-use lose its honest
+/// "condition was not met" verdict — and the session its tabs.
 pub(crate) const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Prefix of per-invocation ephemeral CLI sessions — the ONLY CLI prefix the daemon-side start-up
-/// sweep may close (orphan protection after crashes), and only for names [`cli_sessions`] does not
-/// hold. Named `mahbot-chrome-<name>` sessions are never swept (cookie persistence is a feature).
+/// sweep may close, and only for names [`cli_sessions`] does not hold. Named sessions are never
+/// swept (cookie persistence is a feature).
 pub(crate) const CLI_EPHEMERAL_PREFIX: &str = "mahbot-chrome-ephemeral-";
 
-/// A navigation that ends here never committed — the tab stayed on the scratch `about:blank` page
-/// (relay broken, navigation blocked). Keyed on the final URL only, so legitimately content-free
-/// pages (image URLs, PDFs, canvas shells) are not false-flagged.
+/// A navigation that ends here never committed — the tab stayed on the scratch `about:blank` page.
+/// Keyed on the final URL only, so content-free pages (image URLs, PDFs) are not false-flagged.
 pub(crate) fn is_blank_page_url(url: &str) -> bool {
     let url = url.trim();
     url.is_empty() || url.starts_with("about:blank")
 }
 
-/// chrome-use's scratch error-page URL (live-verified on 1.5.101, reconfirmed on 1.5.106):
-/// DNS/refused/unsafe-port navigations return rc=0 with success:true and commit to
-/// `chrome-error://chromewebdata/` (a prefix match — no false positives on 404/5xx or captive
-/// portals). The only false positive is a TLS-intercepting portal with a fake certificate — an
-/// accepted trade-off.
+/// chrome-use's scratch error-page URL: DNS/refused/unsafe-port navigations return rc=0 with
+/// success:true and commit to `chrome-error://chromewebdata/` (a prefix match — no false positives
+/// on 404/5xx). A TLS-intercepting portal with a fake certificate is the accepted false positive.
 pub(crate) fn is_chrome_error_page(url: &str) -> bool {
     url.trim().starts_with("chrome-error://")
 }
-/// How a navigation ended, read off the answer's committed URL: the tab never left its scratch
-/// page, or Chrome committed to its own error page. `None` when the answer carries no committed
-/// URL.
+/// How a navigation ended, read off the answer's committed URL.
 pub(crate) enum NavigationFailure {
     Blank,
     ErrorPage,
 }
-/// [`NavigationFailure`] of one `open` answer — the one reading both the
-/// interactive tool and a render capture refuse a navigation by.
+/// The one reading both the interactive tool and a render capture refuse a navigation by.
 pub(crate) fn navigation_failure(
     response: &crate::chrome::contract::ChromeResponse,
 ) -> Option<NavigationFailure> {
@@ -268,8 +211,8 @@ pub(crate) fn error_page_code(probe: &crate::chrome::contract::ChromeResponse) -
 }
 
 /// Escape a string for a single-quoted JavaScript literal, shared by the CLI's count/eval shims and
-/// the tool's `innerText` eval: a backslash is doubled before the apostrophe it precedes is
-/// escaped, so text like `it\'s` can neither end the literal nor survive as an escape.
+/// the tool's `innerText` eval: the backslash is doubled first, so `it\'s` can neither end the
+/// literal nor survive as an escape.
 #[must_use]
 pub(crate) fn escape_js_single_quoted(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
@@ -281,11 +224,8 @@ mod tests {
 
     #[test]
     fn clocks_declare_the_verb_clock_and_ride_the_kill_above_it() {
-        // No declared deadline: the product declares one kill margin under
-        // chrome-use's own client tolerance (so the tool always gives up with its
-        // own verdict first). The kill is the hand-computed expected value
-        // CHROME_USE_DECLARED_BUDGET + RELAY_RECOVERY_BUDGET + KILL_SLACK, not a
-        // derivation from `clocks`.
+        // No declared deadline: one margin under chrome-use's tolerance, so the tool always gives
+        // up first. Hand-computed, not derived from `clocks`.
         assert_eq!(
             clocks(None, CliRecovery::Allowed),
             ChromeCallClocks {
@@ -302,9 +242,7 @@ mod tests {
             clocks(Some(Duration::from_secs(10)), CliRecovery::Allowed).kill
                 > Duration::from_secs(10)
         );
-        // A suppressed step keeps the same declared clock but spends no
-        // recovery window on the kill — hand-computed as
-        // CHROME_USE_DECLARED_BUDGET + KILL_SLACK.
+        // A suppressed step keeps the same declared clock but spends no recovery window.
         assert_eq!(
             clocks(None, CliRecovery::Suppressed),
             ChromeCallClocks {
@@ -312,10 +250,7 @@ mod tests {
                 kill: Duration::from_secs(45),
             }
         );
-        // A probe's kill is the product's own bound, and that SAME bound is what
-        // it declares to chrome-use — never a longer one it would never let run —
-        // up to the cap, the longest declaration mahbot makes for a verb it
-        // forwards no `--timeout` to.
+        // A probe's kill is the product's own bound, which it also declares, up to the cap.
         assert_eq!(
             probe_clocks(Duration::from_secs(8)),
             ChromeCallClocks {
@@ -333,8 +268,6 @@ mod tests {
         );
     }
 
-    /// A caller's session name becomes the daemon's name with the CLI prefix, once; another
-    /// agent's namespace is recognised on the name as given, before any prefix is applied.
     #[test]
     fn session_names_get_the_cli_prefix_once_and_protected_names_are_recognised() {
         assert_eq!(physical_session_name("docs"), "mahbot-chrome-docs");
@@ -349,9 +282,7 @@ mod tests {
         assert!(!is_protected_session("docs"));
     }
 
-    /// A selector is escaped for a single-quoted JS literal: a backslash is
-    /// doubled before the apostrophe it precedes is escaped, so text like
-    /// `it\'s` can neither end the literal nor survive as an escape.
+    /// A selector is escaped for a single-quoted JS literal.
     #[test]
     fn escape_js_single_quoted_escapes_backslashes_and_quotes() {
         assert_eq!(

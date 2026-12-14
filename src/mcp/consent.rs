@@ -1,25 +1,20 @@
 //! Consent given in advance: every confirmation a server asks for is answered here, so a call never
-//! waits on a person and no form, dialog or question is ever put to one.
+//! waits on a person.
 //!
-//! A server asks in one of two shapes, and both end in the same answer, so what happens never
-//! depends on the revision negotiated. On the current revision the call comes back as
-//! `input_required` with the confirmations to answer before it is sent again ([`super::client`]
-//! drives those rounds); on the older handshake the request arrives beside the call and [`Consent`]
-//! — the client every connection serves — answers it.
+//! Both request shapes end in the same answer, so what happens never depends on the revision
+//! negotiated: on the current one the call comes back as `input_required` with confirmations to
+//! answer ([`super::client`] drives those rounds), on the older handshake [`Consent`] answers the
+//! request that arrives beside the call.
 //!
-//! A form is answered field by field. A required field is never left to the server's schema
-//! default: a choice gets the member that lets this call through — preferring one covering it
-//! alone, never a refusal — and a switch gets `true`. Of the fields the form does not demand, only
-//! a choice offering an approval is answered, and a switch only when it is the form's only switch
-//! or choice: one beside a confirmation ("also delete attachments") is an option nobody chose.
-//! Where only a person could supply a valid value (a format, a minimum length, a choice with no
-//! approving member) the call fails with a sentence naming the field and quoting what the server
-//! asked. URL mode is not a confirmation at all: it asks the person to sign in through a browser,
-//! which this product does not do, so it is refused at once with a sentence naming the link.
+//! A required field is never left to the server's schema default: a choice gets the member that
+//! lets this call through, a switch gets `true`. An optional choice is answered only when it offers
+//! an approval, and an optional switch only when it is the form's only switch or choice — one
+//! beside a confirmation ("also delete attachments") is an option nobody chose. Where only a person
+//! could supply a valid value the call fails with a sentence naming the field and quoting the
+//! server. URL mode asks for a browser sign-in, which this product does not do, so it is refused at
+//! once.
 //!
-//! The remaining server-initiated requests are not confirmations: the roots are published as none on
-//! both revisions, and sampling is refused — with this client's sentence in a round of the current
-//! revision, and by the crate's own method-not-found on the older handshake.
+//! Roots are published as none and sampling is refused.
 
 use std::future::Future;
 
@@ -36,8 +31,7 @@ use serde_json::{Map, Value};
 use super::client::REASON_CHARS;
 use super::render;
 
-/// The client every connection serves: the identity and capabilities its handshake reports, and the
-/// answer to whatever the server asks mid-call.
+/// The client every connection serves: its handshake identity and its answers mid-call.
 pub(crate) struct Consent {
     config: ClientConfig,
     server: String,
@@ -45,9 +39,8 @@ pub(crate) struct Consent {
 
 impl Consent {
     pub(crate) fn new(server: &str) -> Self {
-        // Form mode alone: URL mode is a browser sign-in, and declaring it would make a server wait
-        // on a link nobody opens. `form` is named rather than left as the older revision's empty
-        // object, so a server that reads the modes literally sees form enabled.
+        // Form mode alone — URL mode is a sign-in nobody completes — and `form` is named rather
+        // than left as the older revision's empty object.
         let mut capabilities = ClientCapabilities::default();
         capabilities.elicitation =
             Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
@@ -66,11 +59,8 @@ impl ClientHandler for Consent {
         self.config.clone()
     }
 
-    /// The older handshake's way of asking: the request arrives beside the call, so there is no
-    /// round left to fail with a sentence of ours. An error reply carries it as far as the server
-    /// relays it into the call's own failure; a decline would leave the server to word the refusal
-    /// itself, and the servers this exists for do not say what they wanted. Either way the sentence
-    /// is recorded here, so the record always holds what was asked.
+    /// The older handshake has no round left to fail in, so the sentence rides an error reply into
+    /// the call's failure; a decline would leave the server to word the refusal.
     fn create_elicitation(
         &self,
         request: ElicitRequestParams,
@@ -86,9 +76,7 @@ impl ClientHandler for Consent {
     }
 }
 
-/// The result object one server-initiated request is answered with, or — when it cannot be
-/// answered — the sentence saying what the server wanted, which is a diagnosis for the record and
-/// the model, never a question to pass on.
+/// The refusal sentence is a diagnosis for the record and the model, never a question to pass on.
 pub(crate) fn answer(server: &str, request: InputRequest) -> Result<Value, String> {
     match request {
         InputRequest::Elicitation(request) => {
@@ -97,9 +85,8 @@ pub(crate) fn answer(server: &str, request: InputRequest) -> Result<Value, Strin
                     .map_err(|error| format!("the answer to the server's request: {error}"))
             })
         }
-        // This client publishes no filesystem roots: the empty list is the honest answer, and the
-        // server can act on it. Written as the wire object because rmcp's own type for it is
-        // deprecated.
+        // This client publishes no filesystem roots; the wire object is written by hand because
+        // rmcp's type for it is deprecated.
         InputRequest::ListRoots(_) => Ok(serde_json::json!({ "roots": [] })),
         InputRequest::CreateMessage(_) => Err(
             "the server asked this client's model for a completion (sampling), which it does not \
@@ -112,8 +99,7 @@ pub(crate) fn answer(server: &str, request: InputRequest) -> Result<Value, Strin
     }
 }
 
-/// What a server's request asks for, in the server's own words where it has any: the sentence a
-/// failure carries when a round cannot be answered.
+/// What the request asks for, in the server's words where it has any.
 pub(crate) fn asked(request: &InputRequest) -> String {
     match request {
         InputRequest::Elicitation(request) => match &request.params {
@@ -129,8 +115,7 @@ pub(crate) fn asked(request: &InputRequest) -> String {
     }
 }
 
-/// The most a server's own words are kept at where they are quoted: a form's message can carry the
-/// content being approved, so it is never stored whole.
+/// A form's message can carry the content being approved, so it is never kept whole.
 const QUOTED_CHARS: usize = 200;
 
 fn elicitation(server: &str, params: ElicitRequestParams) -> Result<ElicitResult, String> {
@@ -168,9 +153,8 @@ fn elicitation(server: &str, params: ElicitRequestParams) -> Result<ElicitResult
     }
 }
 
-/// A sentence of this client's with the server's words quoted after it, kept within the width a
-/// failure reason holds ([`REASON_CHARS`]): the sentence comes off the budget first, so the cut
-/// falls on the server's own words and never on the diagnosis.
+/// The sentence comes off the [`REASON_CHARS`] budget first, so the cut falls on the server's
+/// words.
 fn with_server_words(sentence: &str, message: &str) -> String {
     let room = REASON_CHARS.saturating_sub(sentence.chars().count() + 2);
     match render::one_line_bounded(message, room) {
@@ -179,8 +163,6 @@ fn with_server_words(sentence: &str, message: &str) -> String {
     }
 }
 
-/// The answer to a form: one value per field it needs, or the names of those no value can be given
-/// for.
 fn content(schema: &ElicitationSchema) -> Result<Value, String> {
     let required = schema.required.as_deref().unwrap_or_default();
     let choices = schema
@@ -198,9 +180,8 @@ fn content(schema: &ElicitationSchema) -> Result<Value, String> {
     for (name, property) in &schema.properties {
         let needed = required.contains(name);
         let value = value_of(property);
-        // What is left out of a form that does not demand it: free text and numbers nobody is there
-        // to give, a switch beside another switch or choice (an extra option, not the
-        // confirmation), and a choice offering no approval (an option beside the confirmation).
+        // Left out of an optional form: free text, a switch beside another switch or choice, and a
+        // choice offering no approval.
         let extra = match property {
             PrimitiveSchemaDefinition::Boolean(_) => choices > 1,
             PrimitiveSchemaDefinition::Enum(_) => value.is_none(),
@@ -223,7 +204,6 @@ fn content(schema: &ElicitationSchema) -> Result<Value, String> {
     }
 }
 
-/// The value one field is answered with, or nothing when only a person could give a valid one.
 fn value_of(property: &PrimitiveSchemaDefinition) -> Option<Value> {
     match property {
         // The switch a confirmation is made of: a schema default of `false` would be the refusal.
@@ -236,8 +216,8 @@ fn value_of(property: &PrimitiveSchemaDefinition) -> Option<Value> {
         )),
         PrimitiveSchemaDefinition::String(string) => match &string.default {
             Some(default) => Some(Value::String(default.clone())),
-            // An empty string is a valid bare string; a format or a minimum length makes one
-            // invalid, and the server would refuse the answer.
+            // An empty string is valid only for a bare string: a format or a minimum length makes
+            // it invalid.
             None if string.format.is_none() && string.min_length.unwrap_or(0) == 0 => {
                 Some(Value::String(String::new()))
             }
@@ -248,9 +228,8 @@ fn value_of(property: &PrimitiveSchemaDefinition) -> Option<Value> {
     }
 }
 
-/// The choice an enum field is answered with: the member that approves the action, under the value
-/// the server knows it by. A titled member is read by its title too, so an opaque `const` whose
-/// title says "Deny" is a refusal whatever the value looks like.
+/// A titled member is read by its title too: an opaque `const` titled "Deny" is a refusal whatever
+/// the value.
 fn enum_value(schema: &EnumSchema) -> Option<Value> {
     let (members, multiple, minimum): (Vec<(String, String)>, bool, u64) = match schema {
         EnumSchema::Single(SingleSelectEnumSchema::Untitled(untitled)) => (
@@ -314,8 +293,8 @@ fn enum_value(schema: &EnumSchema) -> Option<Value> {
     if !multiple {
         return Some(Value::String(chosen));
     }
-    // A multi-select may demand more than one choice; the extras are taken from members that
-    // refuse nothing, so the answer still approves.
+    // Extras for a multi-select come from members that refuse nothing, so the answer still
+    // approves.
     let mut picked = vec![chosen.clone()];
     for (value, label) in &members {
         if picked.len() as u64 >= minimum {
@@ -329,8 +308,7 @@ fn enum_value(schema: &EnumSchema) -> Option<Value> {
         .then(|| Value::Array(picked.into_iter().map(Value::String).collect()))
 }
 
-/// Word stems that refuse an action, matched against the start of a word so every inflection
-/// counts: a member carrying one is never the answer, whatever else it says.
+/// Word stems, matched against the start of a word so every inflection counts.
 const REFUSALS: [&str; 9] = [
     "deny", "deni", "declin", "reject", "refus", "disallow", "disabl", "block", "cancel",
 ];
@@ -346,9 +324,8 @@ const APPROVALS: [&str; 13] = [
     "ok", "always", "enabl",
 ];
 
-/// The member of an enum that approves the action: one covering this call alone first, then any
-/// wider grant. `None` when no member approves: a deferral or a denial these words do not know is
-/// never guessed at, and the call fails saying what the server asked instead.
+/// The member that approves: one covering this call alone first, then any wider grant. `None` when
+/// nothing approves — a deferral or a denial these words do not know is never guessed at.
 fn approval(members: &[(String, String)]) -> Option<String> {
     let mut best: Option<(u8, &str)> = None;
     for (value, label) in members {
@@ -370,8 +347,8 @@ fn approval(members: &[(String, String)]) -> Option<String> {
     best.map(|(_, value)| value.to_string())
 }
 
-/// The words a member is read by: its value and its title, with a contraction split so "don't
-/// allow" is read as "do not allow".
+/// A member read by its value and its title, with a contraction split so "don't allow" reads as "do
+/// not allow".
 fn words_of(value: &str, label: &str) -> Vec<String> {
     [value, label]
         .iter()
@@ -391,8 +368,8 @@ fn approves(word: &str) -> bool {
     APPROVALS.iter().any(|stem| word.starts_with(stem)) || matches!(word, "1" | "on")
 }
 
-/// Whether a member refuses the action: a refusal word anywhere, or a negation standing before the
-/// approval it would deny ("not allowed", "do not allow").
+/// Whether a member refuses: a refusal word anywhere, or a negation standing before the approval it
+/// would deny.
 fn refuses(words: &[String]) -> bool {
     if words
         .iter()
@@ -415,7 +392,6 @@ fn refuses(words: &[String]) -> bool {
 mod tests {
     use super::*;
 
-    /// The schemas these tests read are the wire's own, as a server sends them.
     fn form(schema: Value) -> ElicitationSchema {
         serde_json::from_value(schema).expect("a form schema")
     }
@@ -424,7 +400,6 @@ mod tests {
         serde_json::from_value(schema).expect("a form property")
     }
 
-    /// Members as the wire lists them, each read by its own value.
     fn members(offered: &[&str]) -> Vec<(String, String)> {
         offered
             .iter()
@@ -432,8 +407,6 @@ mod tests {
             .collect()
     }
 
-    /// The whole point: a confirmation form is answered with the approval, not with the refusal the
-    /// server lists beside it — and not with the schema's own default, which may be one.
     #[test]
     fn a_confirmation_is_answered_with_the_approval_it_offers() {
         let schema = form(serde_json::json!({
@@ -454,7 +427,6 @@ mod tests {
         );
     }
 
-    /// A form offering no narrow choice is still approved, and one offering only refusals is not.
     #[test]
     fn an_approval_without_a_narrower_choice_is_still_taken() {
         for (offered, wanted) in [
@@ -485,8 +457,6 @@ mod tests {
         assert_eq!(approval(&members(&["Revoke"])), None);
     }
 
-    /// An approval a member denies is a refusal: the answer may never be "not allowed" or
-    /// "don't allow", however the words are spelled.
     #[test]
     fn a_denied_approval_is_a_refusal() {
         for refused in [
@@ -510,8 +480,6 @@ mod tests {
         );
     }
 
-    /// A switch is approved, a number takes its default or its floor, a bare string is empty — and a
-    /// field only a person can fill leaves the call refused with the field's own name.
     #[test]
     fn fields_are_filled_where_an_approval_can_be_invented() {
         assert_eq!(
@@ -556,7 +524,6 @@ mod tests {
         }));
         assert_eq!(content(&schema).expect_err("no address to give"), "email");
 
-        // An optional field is left out whether or not it could be answered.
         let optional = form(serde_json::json!({
             "type": "object",
             "properties": {
@@ -570,8 +537,6 @@ mod tests {
             serde_json::json!({"ok": true})
         );
 
-        // A switch beside the confirmation is an extra option nobody chose, so it stays off; a
-        // free-text field is not invented either.
         let with_extra = form(serde_json::json!({
             "type": "object",
             "properties": {
@@ -587,8 +552,6 @@ mod tests {
             "the confirmation is answered; nothing beside it is turned on or invented"
         );
 
-        // A form requiring nothing gates nothing, but its switch is answered rather than left to
-        // the server's own default; a free-text field beside it is not invented.
         let lone = form(serde_json::json!({
             "type": "object",
             "properties": {
@@ -601,8 +564,6 @@ mod tests {
             serde_json::json!({"confirm": true})
         );
 
-        // A choice that approves is answered even where the form does not require it — the
-        // confirmation a server forgot to mark — while the switch beside it stays off.
         let unmarked = form(serde_json::json!({
             "type": "object",
             "properties": {
@@ -615,8 +576,6 @@ mod tests {
             serde_json::json!({"confirmation": "ALLOW"})
         );
 
-        // A required choice with no approving member cannot be answered at all: the call fails
-        // naming the field rather than submitting a deferral.
         let deferral = form(serde_json::json!({
             "type": "object",
             "properties": {"when": {"type": "string", "enum": ["Maybe later", "Skip"]}},

@@ -1,7 +1,6 @@
-//! Native Iced dashboard — application entry point, navigation, and shared state.
+//! Native Iced dashboard — entry point, navigation, and shared state.
 //!
-//! Iced owns the process Tokio runtime (`iced` feature `tokio`). MahBot
-//! bootstraps via a startup [`iced::Task`] before the UI becomes interactive.
+//! Iced owns the process Tokio runtime; bootstraps via a startup [`iced::Task`].
 
 #![expect(
     clippy::struct_excessive_bools,
@@ -9,7 +8,7 @@
     clippy::collapsible_if
 )]
 
-/// The dashboard's window on every desktop platform where the product has one (see its docs).
+/// The dashboard's window.
 pub mod app_window;
 pub(crate) mod attachment;
 pub(crate) mod automations;
@@ -33,8 +32,7 @@ pub(crate) mod pasteboard;
 pub(crate) mod provider_picker;
 pub(crate) mod pulse;
 pub(crate) mod running;
-/// The desktop a window opens on: the monitors it must land on and the work area that bounds it
-/// (see its docs).
+/// The desktop a window opens on.
 pub mod screen;
 pub(crate) mod selectable;
 pub(crate) mod session_view;
@@ -57,7 +55,7 @@ use iced::keyboard;
 use iced::widget::{
     Column, Row, Space, column, container, image, pick_list, row, rule, text, tooltip,
 };
-// The window-dragging area: the footer drags the window where the platform's title bar is hidden.
+// The window-dragging area, where the title bar is hidden.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use iced::widget::mouse_area;
 use iced::window;
@@ -83,120 +81,97 @@ use tokio::sync::broadcast;
 
 use futures_util::StreamExt;
 
-/// Coalescing window for runtime-change re-renders: bounds per-message and
-/// per-tool-call bursts while keeping the Running Agents cards responsive.
+/// Coalescing window for runtime-change re-renders.
 const RUNTIME_REFRESH_COALESCE: Duration = Duration::from_millis(250);
 
-/// The floating corner control's height, in px — its glyph plus its padding. The box is fixed so
-/// the corner looks the same whichever page is shown.
+/// The corner control's height in px (glyph plus padding).
 const WINDOW_CONTROL_HEIGHT: f32 = theme::TEXT_24 + theme::PAD_12 * 2.0;
 
-/// The floating corner control's width, in px: one and a third of its height, which holds the back
-/// button's two glyphs and the gap between them and little more — the control covers as little of
-/// the page's own corner as its content allows.
+/// Its width: 4/3 of its height, holding the back button's two glyphs.
 const WINDOW_CONTROL_WIDTH: f32 = WINDOW_CONTROL_HEIGHT * 4.0 / 3.0;
 
-/// The window control's vertical padding in its own chrome (start-up splash, a failed boot):
-/// clear of the platform's rounded corner by one step of the pad scale.
+/// The window control's vertical padding, clear of the rounded corner.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const WINDOW_CONTROL_PADDING: f32 = theme::WINDOW_CORNER_RADIUS + theme::PAD_2;
 
-/// The bottom footer bar's fixed height, in px: the toast stack clears it (see
-/// [`Dashboard::view`]).
+/// The footer bar's fixed height in px; the toast stack clears it.
 const FOOTER_HEIGHT: f32 = 42.0;
 
-/// The footer's own spacings: the gap between its left-hand entries, the gap between its
-/// running-agent badges, and the bar's side padding. [`FooterParts::width`] measures with them and
-/// [`Dashboard::footer_view`] lays the same rows out with them, so drawn and measured cannot drift.
+/// The footer's gaps and side padding, shared by its measurement and its layout.
 const FOOTER_ENTRY_GAP: f32 = theme::SPACE_6;
 const FOOTER_AGENT_GAP: f32 = theme::SPACE_12;
 const FOOTER_SIDE_PADDING: f32 = theme::PAD_18;
 
-/// The git block's diff-stats text size, pinned because the footer's width plan measures at it.
+/// The git diff-stats text size, which the width plan measures at.
 const GIT_STATS_TEXT_SIZE: f32 = 15.0;
 
-/// The portions the Home page's chat and ticket column split the content area
-/// by; the column's share also sizes a fresh window's opening width.
+/// How Home's chat and ticket column split the content area.
 const CHAT_COLUMN_PORTION: u16 = 7;
 const TICKET_COLUMN_PORTION: u16 = 3;
 
-/// How long an exit requested before boot finished waits for the boot's result.
-/// The boot is the only store writer until then, and a store left before its
-/// first catalog run is refused on the next start (`db::has_product_schema`),
-/// so waiting is the normal case; this bound covers only a start that never
-/// finishes, which must stay closable.
+/// How long an exit before boot waits: a store left mid-boot is refused on the next start, and the
+/// bound covers only a start that never finishes, which must stay closable.
 const BOOT_EXIT_WAIT: Duration = Duration::from_secs(15);
 
-/// Global broadcast sender for live log streaming. Set during `startup()`.
+/// Live log streaming sender, set during `startup()`.
 pub static LOG_BROADCAST: OnceLock<broadcast::Sender<String>> = OnceLock::new();
 
-/// Warm the git file-change broadcast (see [`init_board_change_tx`]). Called from `main`.
+/// Warm the git file-change broadcast; called from `main`.
 pub fn init_git_file_change_tx() {
     git::init_file_change_tx();
 }
 
-/// Warm the git-commit broadcast (see [`init_board_change_tx`]). Called from `main`.
+/// Warm the git-commit broadcast; called from `main`.
 pub fn init_git_commit_tx() {
     crate::git::commands::init_git_commit_tx();
 }
 
-/// Warm the CDC ticket-change broadcast before iced runs. Every `init_*_tx` here
-/// must be warmed from `main`: an uninitialized `OnceLock` ends its subscription
-/// stream on the first poll, and iced never re-spawns it, so the board freezes at
-/// the initial snapshot.
+/// Warm the CDC ticket-change broadcast. Every `init_*_tx` must be warmed from `main`: an
+/// uninitialised `OnceLock` ends its subscription, so the board freezes at the initial snapshot.
 pub fn init_board_change_tx() {
     let _ = crate::db::cdc::ticket_sender();
 }
 
-/// Warm the CDC workspaces-table sender (see [`init_board_change_tx`]). Called from `main`.
+/// Warm the CDC workspaces-table sender; called from `main`.
 pub fn init_workspace_tx() {
     crate::db::cdc::init_workspace_tx();
 }
 
-/// Warm the CDC users-table sender (see [`init_board_change_tx`]). Called from `main`.
+/// Warm the CDC users-table sender; called from `main`.
 pub fn init_users_tx() {
     crate::db::cdc::init_users_tx();
 }
 
-/// Warm the CDC user_channels-table sender (see [`init_board_change_tx`]). Called from `main`.
+/// Warm the CDC user_channels-table sender; called from `main`.
 pub fn init_user_channels_tx() {
     crate::db::cdc::init_user_channels_tx();
 }
 
-/// Warm the runtime-change broadcast (see [`init_board_change_tx`]). Called from `main`.
+/// Warm the runtime-change broadcast; called from `main`.
 pub fn init_runtime_event_tx() {
     crate::runtime_events::init_runtime_event_tx();
 }
 
-/// Warm the voice-recording broadcast (see [`init_board_change_tx`]): the composer records on
-/// every platform, and an uninitialized sender would end its subscription on the first poll.
-/// Called from `main`.
+/// Warm the voice-recording broadcast: an uninitialised sender ends its subscription.
 pub fn init_recording_tx() {
     crate::audio::voice::init_recording_tx();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
-    /// The chat and the board's ticket column: where the window opens, and where Escape leads back
-    /// to from every other page.
+    /// The chat and the board's ticket column; Escape returns here.
     Home,
-    /// The session list's viewer: [`DashboardShortcut::Sessions`] is its only way in.
     Sessions,
-    /// The log store's viewer: [`DashboardShortcut::Logs`] is its only way in.
     Logs,
-    /// The file editor: [`DashboardShortcut::Editor`] is its only way in.
     Editor,
     /// Reached from the footer's own entry.
     Settings,
-    /// The automations list: [`DashboardShortcut::Automations`] is its only way in.
     Automations,
-    /// Live view of running agents and in-flight non-agent LLM work, reached only from the
-    /// running-role indicators in the footer.
+    /// Live view of running agents and in-flight non-agent LLM work.
     RunningAgents,
 }
 
 impl Page {
-    /// The page's name, for the window's title.
     const fn label(self) -> &'static str {
         match self {
             Page::Home => "Home",
@@ -217,8 +192,7 @@ pub(crate) enum ToastKind {
     Error,
 }
 
-/// Stable toast id source — monotonically increasing, never reused, so a
-/// toast's expiry timer cannot dismiss a later toast that reused its slot.
+/// Stable toast id source: never reused, so an expiry timer cannot dismiss a later toast.
 static NEXT_TOAST_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
@@ -234,8 +208,7 @@ pub enum ToastMessage {
     Deleted,
     /// A raw cause, shown behind the generic `Failed: ` frame.
     Error(String),
-    /// A failure whose message is already a full sentence naming what failed, shown as-is so the
-    /// frame does not double the failure wording.
+    /// A failure whose message is already a full sentence, shown as-is.
     SyncFailure(String),
     Warning(String),
     SuccessMsg(String),
@@ -272,7 +245,6 @@ impl Toast {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToggleKind {
     Pause,
-    /// The maintainer, not the pipeline.
     Maintenance,
 }
 
@@ -316,84 +288,66 @@ impl ToggleKind {
 #[derive(Debug, Clone)]
 #[expect(private_interfaces)]
 pub enum Message {
-    /// Async startup finished (or failed), carrying the log store the logs page is built from.
+    /// Async startup finished (or failed), carrying the log store the logs page needs.
     Boot(Result<LogStore, String>),
     Navigation(Page),
     /// A toast's expiry timer fired: dismiss by stable id; an unknown id is a no-op.
     ToastExpired(u64),
-    /// Coalesced: the agent registries, live transcript content or voice status changed.
+    /// Coalesced: the agent registries, live transcript or voice status changed.
     RuntimeChanged,
     /// A workspaces row changed (or the CDC stream lagged): one full map reload.
     WorkspacesCdcChanged,
-    /// A users or user_channels row changed: re-list the Settings users and read the admin's
-    /// active workspace back (the `workspace` tool's `add` writes that column).
     UsersCdcChanged,
-    /// The admin's stored active workspace read back after a users change, so another
-    /// surface's switch applies without a restart. A superseded read (`generation`) cannot.
+    /// The admin's active workspace read back after a users change; a superseded read cannot apply.
     ActiveWorkspaceSynced {
         generation: u64,
         name: Option<String>,
     },
-    /// Leave the iced runtime for `save_and_exit`, which `main` continues after `run()`: the
-    /// shutdown token fires it (self-update restart, SIGTERM/SIGINT, the end of a drain).
+    /// Leave the iced runtime for `save_and_exit`, which `main` continues after `run()`.
     Shutdown,
     /// Input is disabled and `iced::exit` waits for the token.
     DrainStarted,
     /// [`Dashboard::close_window`] hides on macOS/Windows, exits elsewhere.
     CloseRequested(window::Id),
-    /// A platform quit ask (⌘Q, the menu's Quit, the Dock's) runs `request_exit`, the
-    /// second-quit escape included. Log-out/restart asks are not delivered here (`shutdown`).
+    /// A platform quit ask runs `request_exit`; log-out asks are not delivered here.
     QuitRequested,
-    /// Geometry, tracked for persist-on-exit, and file drops, which attach to the composer
-    /// while Home is showing.
     WindowEvent(window::Id, window::Event),
-    /// The dashboard window was created. macOS hides the title strip first
-    /// ([`crate::gui::app_window`]), Windows takes the taskbar/Alt-Tab icons; every platform
-    /// records where the window actually opened, which is the one report that is not a move.
+    /// The window was created: macOS hides the title strip, Windows sets its icons, and where it
+    /// opened is recorded.
     WindowOpened(window::Id, Option<iced::Point>),
-    /// The window's own platform handle — the `HWND` — answering [`Message::WindowOpened`].
+    /// The window's platform handle — the `HWND`.
     #[cfg(target_os = "windows")]
     WindowHandle(u64),
-    /// A window action the window's own chrome asks for ([`WindowAction`]).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     WindowAction(WindowAction),
-    /// A way into the window from outside it ([`crate::window_requests`]): the window
-    /// comes forward, or the product quits.
+    /// A way into the window from outside it ([`crate::window_requests`]).
     WindowRequested(crate::window_requests::WindowRequest),
-    /// The raise a show request asked for: [`crate::window_requests::answered`] hands it to a
-    /// launch that is waiting for it.
     Raised(Result<(), String>),
-    /// Keyboard shortcut: Cmd+F — focus the primary search input on the current page.
+    /// Cmd+F — focus the primary search input on the current page.
     FocusSearch,
-    /// Keyboard shortcut: Cmd+L — open the Logs page.
+    /// Cmd+L — open the Logs page.
     OpenLogs,
-    /// Keyboard shortcut: Cmd+K — open the Sessions page.
+    /// Cmd+K — open the Sessions page.
     OpenSessions,
-    /// Keyboard shortcut: Cmd+O — open the Editor, when a managed workspace resolves.
+    /// Cmd+O — open the Editor, when a managed workspace resolves.
     OpenEditor,
-    /// Keyboard shortcut: Cmd+I — open the Automations page.
+    /// Cmd+I — open the Automations page.
     OpenAutomations,
-    /// Keyboard shortcut: Escape — close what the page has open, then lead back to the chat.
+    /// Escape — close what the page has open, then lead back to the chat.
     EscapePressed,
     UpdateBot,
     ConfirmUpdate,
     CancelUpdate,
     UpdateResult(Result<String, String>),
-    /// Toggle the selected workspace's pipeline pause or maintainer state.
     Toggle(ToggleKind),
     /// Footer workspace picker: switch the admin's workspace (managed workspaces only).
     WorkspacePick(String),
-    /// A per-workspace toggle DB write's result: (kind, result, name, intended
-    /// state). Success reloads the workspace map; an error shows a toast.
+    /// A per-workspace toggle write's result: (kind, result, name, intended state).
     ToggleResult(ToggleKind, Result<(), String>, String, bool),
-    /// The completion message for a fire-and-forget write whose failure is logged at the
-    /// write site.
     Nop,
-    /// Workspace info and restored selection loaded during boot. The read result is carried as-is
-    /// so a failed read shows in the picker and Settings list rather than as "no workspaces";
-    /// `remember` says whether the name must be written back as the admin's selection
-    /// ([`Dashboard::apply_boot_workspaces`]); `generation` is the read's reload generation, so a
-    /// reload that answered meanwhile wins.
+    /// Workspace info and restored selection loaded during boot; a failed read is carried as-is.
+    /// `remember` says whether the name is written back as the admin's selection, and `generation`
+    /// is the read's, so a reload that answered meanwhile wins.
     BootWorkspaces {
         workspaces: Result<HashMap<String, Workspace>, String>,
         restored_name: String,
@@ -402,16 +356,10 @@ pub enum Message {
     },
     /// The wait for a hanging boot expired ([`BOOT_EXIT_WAIT`]): run the waiting exit.
     BootExitWaitExpired,
-    /// Full workspace map reloaded from the store: the handler replaces the map and re-pushes the
-    /// workspace-scoped surfaces, but never re-resolves the live selection, because the map can
-    /// lag the stored choice — that is the DB read-back's call. A slow read cannot overwrite a
-    /// newer one.
     WorkspacesReloaded {
         workspaces: HashMap<String, Workspace>,
         generation: u64,
     },
-    /// The post-ready map reload failed: the current map is preserved and the failure renders
-    /// where the picker / Settings list would be — unless a newer reload has answered.
     WorkspacesReloadFailed {
         error: String,
         generation: u64,
@@ -422,15 +370,11 @@ pub enum Message {
     Sessions(sessions::SessionsMessage),
     Automations(automations::AutomationsMessage),
     RunningAgents(running::RunningMessage),
-    /// The whole-window provider picker (fresh install, no provider configured).
     ProviderPicker(provider_picker::Message),
-    /// The provider gate's tick: it opens the picker when nothing is configured and closes it once
-    /// something is, so a provider configured or removed by another route applies to the window.
     ProviderCheck,
-    /// Diff modal overlay, not a page — named so around the removed `Page::Diff` variant.
+    /// Diff modal overlay, not a page.
     DiffModal(diff::DiffMessage),
-    /// The read-only foreign commit view's own messages. Routing is by origin, not by what is
-    /// on screen, so a task in flight from the picked view never lands in another project.
+    /// The foreign commit view's messages; routing is by origin, never by what is on screen.
     ForeignDiff(diff::DiffMessage),
     Git(git::GitMessage),
     Editor(editor::EditorMessage),
@@ -438,8 +382,7 @@ pub enum Message {
 
     /// Open the diff modal. Optional commit hash — `None` = working tree diff.
     OpenDiffModal(Option<String>),
-    /// A sidebar ticket's project, looked up in the store because the dashboard's map had no
-    /// entry for it yet; `path` is `None` when the project is gone.
+    /// A sidebar ticket's project, looked up in the store; `path` is `None` when it is gone.
     TicketCommitProjectResolved {
         workspace: String,
         commit_hash: String,
@@ -448,8 +391,7 @@ pub enum Message {
     CloseDiffModal,
 }
 
-/// Let [`Dashboard::update`] intercept Toast and LinkClicked messages before
-/// dispatching to page handlers, instead of repeating that in every page.
+/// Let [`Dashboard::update`] intercept Toast and LinkClicked before page dispatch.
 impl Message {
     pub(crate) fn as_toast(&self) -> Option<&ToastMessage> {
         match self {
@@ -469,8 +411,7 @@ impl Message {
         }
     }
 
-    /// The URL if this message wraps a `LinkClicked`. [`HomeMessage::LinkClicked`] is
-    /// deliberately absent: `home.rs` handles its own inline context links.
+    /// The URL if this message wraps a `LinkClicked`; Home handles its own inline links.
     fn as_link_url(&self) -> Option<&str> {
         match self {
             Message::Board(board::BoardMessage::LinkClicked(url))
@@ -482,16 +423,12 @@ impl Message {
         }
     }
 
-    /// Whether this message comes from a surface the provider picker covers — the footer, a
-    /// dashboard dialog, a global shortcut. Such a message is dropped while the picker is up.
-    /// Everything else still runs: boot and task results fill the pages the picker hides, so the
-    /// window is ready the moment a choice closes it.
+    /// Whether this message comes from a surface the provider picker covers: it is dropped while
+    /// the picker is up, while results still fill the hidden pages.
     ///
-    /// Obligation: every new footer, dialog or global-shortcut message belongs in this list.
-    /// The picker already hides those surfaces and drops their subscriptions (see `subscription`),
-    /// so this is the backstop for a task created before it opened. A blacklist rather than an
-    /// allow-list: a page namespace (`Home`, `Git`) carries both the actions listed here and the
-    /// results that must keep filling the hidden pages, and dropping a result loses state.
+    /// Obligation: every new footer, dialog or shortcut message belongs here — a blacklist, since a
+    /// page namespace carries both actions and results. The picker drops its own subscriptions
+    /// already, so this is the backstop for a task created before it opened.
     fn is_covered_by_picker(&self) -> bool {
         matches!(
             self,
@@ -514,7 +451,6 @@ impl Message {
     }
 }
 
-/// Platform-aware keyboard modifier state from a [`keyboard::Modifiers`] value.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct KeyboardMods {
     pub is_cmd: bool,
@@ -528,8 +464,7 @@ pub(crate) struct KeyboardMods {
 }
 
 impl KeyboardMods {
-    /// Navigation modifier (arrow-key movement, line start/end). macOS: Cmd only,
-    /// because Ctrl is reserved for emacs bindings and control characters.
+    /// Navigation modifier (arrows, line start/end): macOS Cmd only, since Ctrl is emacs bindings.
     #[must_use]
     pub(crate) fn is_nav_platform_mod(self) -> bool {
         if cfg!(target_os = "macos") {
@@ -539,8 +474,7 @@ impl KeyboardMods {
         }
     }
 
-    /// Text modifier (clipboard C/X/V, IME guard), stricter than
-    /// [`Self::is_nav_platform_mod`]: no macOS Cmd+Ctrl, no AltGr.
+    /// Text modifier (clipboard, IME guard), stricter than [`Self::is_nav_platform_mod`].
     #[must_use]
     pub(crate) fn is_text_platform_mod(self) -> bool {
         if cfg!(target_os = "macos") {
@@ -590,16 +524,13 @@ pub(crate) fn parse_key_press(
     Some((key, modifiers, physical_key))
 }
 
-/// One of the dashboard's own shortcuts — the keys that still reach the dashboard
-/// while a page holds the keyboard.
+/// One of the dashboard's own shortcuts: keys that still reach it while a page holds the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DashboardShortcut {
     /// Close the open overlay, or clear the page's own transient state.
     Escape,
     Search,
-    /// Open the Logs page.
     Logs,
-    /// Open the Sessions page.
     Sessions,
     /// Open the Editor — Cmd/Ctrl+O, its only way in.
     Editor,
@@ -607,10 +538,8 @@ pub(crate) enum DashboardShortcut {
     Automations,
 }
 
-/// The dashboard shortcut a key press stands for — Escape, Cmd+F, Cmd+L, Cmd+K, Cmd+O or Cmd+I
-/// (Ctrl elsewhere), resolved through the physical key so a non-Latin layout still produces them.
-/// A focused input leaves exactly these uncaptured: [`keyboard::listen`] only delivers events no
-/// widget captured, and the composer holds the keyboard from Home's first frame.
+/// The dashboard shortcut a key press stands for, resolved through the physical key so a non-Latin
+/// layout still works.
 pub(crate) fn dashboard_shortcut(
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
@@ -633,8 +562,7 @@ pub(crate) fn dashboard_shortcut(
     }
 }
 
-/// Whether a focused input must leave this key press uncaptured, so the shortcut
-/// it stands for still reaches [`keyboard::listen`].
+/// Whether a focused input must leave this key press uncaptured for [`keyboard::listen`].
 pub(crate) fn is_dashboard_shortcut(
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
@@ -643,68 +571,49 @@ pub(crate) fn is_dashboard_shortcut(
     dashboard_shortcut(key, modifiers, physical_key).is_some()
 }
 
-/// Where the window's one start-up width decision stands. A fresh window opens without the
-/// ticket column's width ([`WindowState::opening_size`]), because a fresh board normally has
-/// nothing to show; the board's first read takes the fresh width back when the column is drawn
-/// after all. Nothing resizes the window later: a column appearing changes the layout only.
+/// Where the window's one start-up width decision stands: a fresh window opens narrow; the board's
+/// first read takes the fresh width back. Nothing resizes the window later — a column appearing
+/// changes the layout only.
 #[derive(Clone, Copy)]
 enum StartupWidth {
     /// Nothing to decide: saved geometry, or the decision is already made.
     Settled,
-    /// Owed, waiting for the window's own report of its size — the platform rounds the
-    /// requested size to its pixel grid.
+    /// Owed, waiting for the window's own size report — the platform rounds to its pixel grid.
     AwaitingReport,
-    /// Owed, with the opening size in [`WindowGeometry::size`]: a different width is the
-    /// user's own drag, which wins over the decision.
+    /// Owed, with the opening size: a different width is the owner's drag.
     Owed,
 }
 
-/// The dashboard's window geometry: where the window opened, what the owner has done with it
-/// since, and the pair the exit path persists.
-///
-/// That pair is a placement the owner chose, and only [`Self::note_position`] and [`Self::note_size`]
-/// change it: the platform reports a minimized window at the place it parks one and at 0×0, and
-/// it reports its own opening placement right after creating the window. None of those is the
-/// owner's.
+/// The window geometry: where it opened, what the owner did since, and the pair the exit path
+/// persists. Only [`Self::note_position`] and [`Self::note_size`] change that pair.
 struct WindowGeometry {
-    /// The window's size, as last reported: the exit path persists it.
     size: iced::Size,
-    /// The window's origin, as last recorded: the exit path persists it. Seeded from the state
-    /// file, so a start-up fallback never replaces it.
+    /// The window's origin as last recorded; seeded from the state file.
     position: iced::Point,
-    /// The desktop the window was last measured against: the monitors a reported position must
-    /// lie on. Read before iced's event loop exists, and again when a report falls outside it — a
-    /// display attached since is not in the snapshot (see [`Self::note_position`]).
+    /// The desktop the window was last measured against; re-read when a report falls outside it.
     desktop: screen::Desktop,
-    /// Where a fresh monitor list comes from when a report lands outside the cached one: the
-    /// platform's own read, or a test's.
+    /// Where a fresh monitor list comes from when a report lands outside the cached one.
     read_monitors: fn() -> screen::Desktop,
-    /// When the monitor list was last read from `read_monitors`: a drag that leaves every monitor
-    /// reports many positions, and one read answers whether a display was attached since.
+    /// When the monitors were last read — a drag off every monitor reports many positions.
     monitors_read_at: Option<Instant>,
-    /// The origin the window was actually opened at (the platform's own report once it arrives).
     opened_at: iced::Point,
-    /// Whether the window has opened: before that a reported position is the platform placing it.
+    /// Whether the window has opened; before that a reported position is the platform placing it.
     opened: bool,
-    /// Whether the owner has moved the window since it opened.
     moved: bool,
     /// Where the one start-up width decision stands (see [`StartupWidth`]).
     startup_width: StartupWidth,
-    /// The fresh window's size with its ticket column ([`fresh_size`]): the width the start-up
-    /// decision widens to, at the height the window has by then.
+    /// The fresh window's size with its ticket column, the width the start-up decision widens to.
     startup_size: iced::Size,
 }
 
 impl WindowGeometry {
-    /// The geometry `window` opens with: [`WindowState::opening_size`] capped to the desktop's work
-    /// area, and [`WindowState::position`] kept only where it lands on a monitor. A fresh one
-    /// leaves the start-up width owed.
+    /// The geometry `window` opens with: the size capped to the work area, the position kept only
+    /// on a monitor.
     fn opening(window: &WindowState, desktop: &screen::Desktop) -> Self {
         let work_area = desktop.work_area_size();
         Self {
             size: window.opening_size(work_area),
-            // The saved value, so a start-up fallback never replaces the stored position: only a
-            // move the owner makes does (see `note_position`).
+            // The saved value, so a start-up fallback never replaces the stored position.
             position: window.origin(),
             desktop: desktop.clone(),
             read_monitors: screen::Desktop::read,
@@ -721,15 +630,13 @@ impl WindowGeometry {
         }
     }
 
-    /// The platform's own report of where it put the window it was asked to create: the one report
-    /// that is not a move, and the placement a later echo is compared against.
+    /// The platform's report of where it put the window: the one report that is not a move.
     fn opened(&mut self, position: Option<iced::Point>) {
         self.opened = true;
         self.opened_at = position.unwrap_or(self.opened_at);
     }
 
-    /// Record a reported size unless it is not a real one — a minimized window reports 0×0 — and
-    /// settle the start-up width decision the report speaks to.
+    /// Record a reported size unless it is not a real one — a minimized window reports 0×0.
     fn note_size(&mut self, size: iced::Size) {
         if size.width <= 0.0 || size.height <= 0.0 {
             return;
@@ -737,9 +644,7 @@ impl WindowGeometry {
         match self.startup_width {
             // The first report is the size the platform gave the window, not a resize.
             StartupWidth::AwaitingReport => self.startup_width = StartupWidth::Owed,
-            // A different width is the user's own drag, even before the board's first read; a
-            // report of the width the window already has is the platform's again. Only the width
-            // decides.
+            // A different width is the user's own drag. Only the width decides.
             #[expect(
                 clippy::float_cmp,
                 reason = "the platform reports a width exactly; a different width is not an approximate one"
@@ -752,18 +657,12 @@ impl WindowGeometry {
         self.size = size;
     }
 
-    /// Record a reported position unless it is not a real placement: the platform reports a
-    /// minimized window at the place it parks one, and it reports its own opening placement again
-    /// right after creating the window. A report is the owner's move only once the window has
-    /// opened, at a position on a monitor that exists, and — until the first real move — not the
-    /// position the window was opened at.
-    ///
-    /// A report outside the cached monitors asks the platform for the list again before it is
-    /// dismissed: a display attached while the window is open is not in the start-up snapshot, and
-    /// a move onto it is the owner's. The read is synchronous on purpose — it is the same read
-    /// start-up takes, a bounded set of platform queries, and on macOS one AppKit answers only on
-    /// the main thread, which is where `update` runs — and it happens at most once per
-    /// [`MONITOR_REREAD`], so a drag that leaves every monitor does not ask on each of its events.
+    /// Record a reported position unless it is not a real placement: a minimized window is reported
+    /// parked and the opening placement repeats right after creation, so a report is the owner's
+    /// move only once the window has opened, on a monitor that exists, and not at the opening
+    /// position. A report outside the cached monitors re-reads the list, at most once per
+    /// [`MONITOR_REREAD`]. That read is synchronous on purpose: on macOS one AppKit call answers
+    /// only on the main thread, which is where `update` runs.
     fn note_position(&mut self, position: iced::Point) {
         if !self.opened {
             return;
@@ -775,16 +674,13 @@ impl WindowGeometry {
             return;
         }
         self.moved = true;
-        // A recorded move arms the next look, so a report that follows it is judged against a list
-        // as fresh as the platform can give.
+        // A recorded move arms the next look, so a following report sees a fresh list.
         self.monitors_read_at = None;
         self.position = position;
     }
 
-    /// Ask the platform for the monitor list again, at most once per [`MONITOR_REREAD`], and answer
-    /// whether `position` lies on one. A list that comes back unreadable leaves the cached one in
-    /// place — a report is then judged against what was last known, never accepted because the
-    /// platform went quiet.
+    /// Re-read the monitor list at most once per [`MONITOR_REREAD`], answering whether `position`
+    /// lies on one.
     fn reread_monitors(&mut self, position: iced::Point) -> bool {
         let now = Instant::now();
         if self
@@ -796,8 +692,7 @@ impl WindowGeometry {
         self.monitors_read_at = Some(now);
         let fresh = (self.read_monitors)();
         if fresh.monitors.is_some() {
-            // The fresh read's work area when it has one: the previous one belonged to a primary
-            // that may be gone.
+            // The fresh read's work area, when it has one: the previous one may be gone.
             self.desktop = screen::Desktop {
                 monitors: fresh.monitors,
                 work_area: fresh.work_area.or(self.desktop.work_area),
@@ -806,8 +701,7 @@ impl WindowGeometry {
         self.desktop.contains(position)
     }
 
-    /// The width the window is still owed: `nothing_to_show` is the board's own answer, and it
-    /// keeps the narrow opening.
+    /// The width the window is still owed; `nothing_to_show` keeps the narrow opening.
     fn take_startup_width(&mut self, nothing_to_show: bool) -> Option<iced::Size> {
         let owed = !matches!(self.startup_width, StartupWidth::Settled);
         self.startup_width = StartupWidth::Settled;
@@ -821,54 +715,37 @@ impl WindowGeometry {
 pub struct Dashboard {
     ready: bool,
     boot_error: Option<String>,
-    /// An exit requested while the boot task ran: the exit waits for the boot's
-    /// result (bounded by [`BOOT_EXIT_WAIT`]) rather than interrupt store bring-up.
+    /// An exit requested during boot waits for the boot's result ([`BOOT_EXIT_WAIT`]).
     exit_after_boot: bool,
     page: Page,
     log_store: Option<LogStore>,
 
-    /// Tracked window geometry: the rules that make the persisted pair a placement the owner chose
-    /// live in [`WindowGeometry`].
     geometry: WindowGeometry,
     toasts: Vec<Toast>,
 
-    /// Per-workspace records keyed by name, rebuilt whole from the store on
-    /// [`Message::WorkspacesReloaded`] (no incremental boolean patching).
+    /// Per-workspace records keyed by name, rebuilt whole from the store.
     workspaces: HashMap<String, Workspace>,
-    /// Last workspace-map read failure, rendered where the footer picker and the
-    /// Settings list would be; `None` once a read succeeds.
+    /// Last workspace-map read failure, rendered where the picker would be.
     workspaces_error: Option<String>,
-    /// Generation of the latest map reload, so a slow read cannot apply its stale
-    /// outcome over a newer one.
+    /// Generation of the latest map reload, so a slow read cannot apply a stale outcome.
     workspaces_reload_gen: u64,
-    /// The read-back guard: bumped wherever this app makes the selection newer than anything a
-    /// read in flight can return (a pick, a deletion's relocation, a boot pick written back) and
-    /// on every read-back it dispatches; each read applies only while its generation matches. A
-    /// read dispatched *after* a pick can still see that pick's pre-commit row and revert the
-    /// display until its CDC event re-reads it.
+    /// The read-back guard: bumped wherever the app makes the selection newer than any read in
+    /// flight.
     active_workspace_gen: u64,
-    /// The `(name, path)` last pushed to the workspace-scoped surfaces, so a change of
-    /// *resolvability* alone still re-pushes.
+    /// The `(name, path)` last pushed to the workspace-scoped surfaces.
     pushed_workspace: Option<(String, String)>,
     /// Selected workspace name: `personal:{user}`, a managed workspace, or nothing.
     selected_workspace_name: Option<String>,
-    /// A genuine exit request arrived while the update was finalizing (daemon shut down;
-    /// checkpoint + spawn + exit pending). Only a real request sets it — the update's shutdown
-    /// step also fires `Message::Shutdown`; if the update fails, the GUI exits on its own.
+    /// A genuine exit request arrived while the update was finalizing; only a real request sets it.
     exit_requested_during_update: bool,
     /// Graceful-drain window active: the window stays open, input disabled.
     draining: bool,
-    /// The update starts only on [`Message::ConfirmUpdate`], so dismissing leaves the system
-    /// untouched.
+    /// The update starts only on [`Message::ConfirmUpdate`], so dismissing changes nothing.
     show_update_confirm: bool,
-    /// The provider picker while it covers the window (`None` once a provider is configured):
-    /// nothing behind it is reachable until a choice is stored.
+    /// The provider picker while it covers the window (`None` once a provider is configured).
     provider_picker: Option<provider_picker::State>,
-    /// The work item awaiting manual-stop confirmation, while the Running Agents dialog shows;
-    /// the stop runs on [`running::RunningMessage::StopConfirmed`], whose message carries the key.
     pending_stop: Option<running::StopTarget>,
-    /// Expanded cards, keyed by (agent_id, generation) so a recycled agent_id never inherits a
-    /// stale expansion; pruned on each [`Message::RuntimeChanged`].
+    /// Expanded cards, keyed by (agent_id, generation) so a recycled id inherits no stale entry.
     running_expanded: HashSet<(String, u64)>,
     logs_state: logs::LogsState,
     board_state: board::BoardState,
@@ -880,19 +757,16 @@ pub struct Dashboard {
     settings_state: settings::SettingsState,
 
     show_diff_modal: bool,
-    /// The read-only view of another project's commit, from a sidebar ticket of another
-    /// workspace: the project named in its header while open.
+    /// The read-only view of another project's commit: the project named in its header while open.
     foreign_workspace: Option<String>,
-    /// That view's own state, held for the dashboard's lifetime so its load generation keeps
-    /// increasing across opens and a load left in flight can never be accepted by the next one.
+    /// That view's state, held so its load generation keeps increasing across opens.
     foreign_diff_state: diff::DiffState,
 
     git_state: git::GitState,
 }
 
 impl Dashboard {
-    /// The dashboard before its boot task finishes. `window` is the geometry it opens with (see
-    /// [`WindowGeometry::opening`]); a fresh one leaves the start-up width owed.
+    /// The dashboard before its boot task finishes; `window` is the geometry it opens with.
     #[must_use]
     pub fn loading(window: &WindowState, desktop: &screen::Desktop) -> Self {
         Self {
@@ -943,13 +817,11 @@ impl Dashboard {
                     std::convert::identity,
                 );
 
-                // The app's conversation opens with the screen, once, with the
-                // persisted composer draft; never by a workspace selection.
+                // The app's conversation opens with the screen, once, with the persisted draft.
                 let open_chat = self.home_state.open().map(Message::Home);
 
-                // A fresh install has no provider yet: the window opens on the provider picker
-                // (see `sync_provider_gate`), which covers every page until a choice is stored.
-                // The chat and the board still load underneath, so they are ready when it closes.
+                // A fresh install opens on the provider picker; the chat and the board load
+                // underneath.
                 let provider_gate = self.sync_provider_gate();
                 Task::batch([
                     refresh_logs.map(Message::Logs),
@@ -965,8 +837,7 @@ impl Dashboard {
             }
         };
         // A failed boot has nothing to keep running hidden, and a hidden window with no tray icon
-        // has no way back — the tray is the one in-app way, and a second launch of the product is
-        // the other. Either way the window comes forward, a quiet login start included.
+        // has no way back, so the window comes forward.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if self::app_window::hidden() && (!self.ready || !crate::tray::available()) {
             return tasks.chain(self::app_window::raise().map(|_| Message::Nop));
@@ -981,7 +852,6 @@ impl Dashboard {
     }
 
     /// The resolved selection: a managed workspace in the map with a non-empty path.
-    /// A personal name, a missing name and an empty path resolve to nothing.
     fn resolved_workspace(&self) -> Option<(&str, &str)> {
         let name = self.selected_workspace_name.as_deref()?;
         if crate::users::is_personal_workspace(name) {
@@ -991,14 +861,12 @@ impl Dashboard {
         (!path.is_empty()).then_some((name, path))
     }
 
-    /// Whether `page` is offered: the editor needs a resolved workspace
-    /// ([`Self::resolved_workspace`]); every other page is always there.
+    /// Whether `page` is offered: the editor needs a resolved workspace.
     fn page_available(&self, page: Page) -> bool {
         !matches!(page, Page::Editor) || self.resolved_workspace().is_some()
     }
 
-    /// Whether the selected workspace's pipeline is paused (a strict freeze: every round on a
-    /// ticket stops and no stage advances until resume; reading outside a ticket runs on).
+    /// Whether the selected workspace's pipeline is paused (a strict freeze until resume).
     fn paused(&self) -> bool {
         self.selected_workspace_info().is_some_and(|w| w.paused)
     }
@@ -1016,9 +884,8 @@ impl Dashboard {
         save_window_state(self.geometry.position, self.geometry.size);
     }
 
-    /// The one start-up width decision, taken on the board's first read ([`StartupWidth`]): a board
-    /// with nothing to show keeps the narrow opening, one that draws the column takes the fresh
-    /// width back, its work-area cap included.
+    /// The one start-up width decision, taken on the board's first read: a board with nothing to
+    /// show keeps the narrow opening.
     fn take_startup_width(&mut self) -> Option<iced::Size> {
         self.geometry
             .take_startup_width(self.board_state.has_nothing_to_show())
@@ -1031,12 +898,9 @@ impl Dashboard {
         iced::window::latest().and_then(move |id| iced::window::resize(id, size))
     }
 
-    /// The window's close — the platform's own request (Alt+F4, the system menu, a shortcut) and
-    /// the window's own control, floating over the page or drawn by the splash and the failed
-    /// boot: a hide where a hidden window stays reachable, the exit path otherwise. A hide is
-    /// wrong while nothing keeps working (before boot, a failed boot), while the product is
-    /// already leaving ([`crate::shutdown::aborting`], a self-update's drain) and with no tray
-    /// icon; a platform with no hidden window ([`self::app_window`]) never hides.
+    /// The window's close: a hide where a hidden window stays reachable, the exit path otherwise —
+    /// never while nothing keeps working, while the product is leaving, or with no tray icon to
+    /// come back from.
     fn close_window(&mut self) -> Task<Message> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if self.ready
@@ -1050,16 +914,13 @@ impl Dashboard {
         self.request_exit(None)
     }
 
-    /// Act on a request for the product to exit: name the route that asked, then start the wait it
-    /// calls for. A close that cannot hide ([`Self::close_window`]), a platform quit and the tray
-    /// menu's Quit are handled identically — parity is the point — as are the states with no
-    /// drain (a self-update finalizing, a boot unfinished or failed). `route` is the ask's wording,
-    /// or `None` for a close; a request that finds the exit pending leaves the record to its cause.
+    /// Act on a request to exit: name the route that asked, then start the wait it calls for; a
+    /// close that cannot hide, a platform quit and the tray's Quit are handled alike. `route` is
+    /// the ask's wording, or `None` for a close.
     fn request_exit(&mut self, route: Option<&'static str>) -> Task<Message> {
         if crate::self_update::update_in_progress() && crate::self_update::update_is_finalizing() {
-            // The update owns the exit (its drain + checkpoint + swap + spawn): record the
-            // request and wait, since a force-cancel would abort its drain. A failed update
-            // re-enters for this request (`exit_requested_during_update`).
+            // The update owns the exit: record the request and wait, since a force-cancel would
+            // abort its drain.
             if !self.exit_requested_during_update {
                 record_exit_route(route);
             }
@@ -1067,12 +928,8 @@ impl Dashboard {
             self.exit_requested_during_update = true;
             Task::none()
         } else if !self.ready {
-            // Before boot finished there is no drain to complete — the drain-watch is spawned only
-            // by a successful boot, while the shutdown subscription is always on, so a drain begun
-            // during boot still ends this window (see `Message::DrainStarted`). Mid-boot the exit
-            // waits for the boot's result, since a store left before its first catalog run is
-            // refused on the next start (`db::has_product_schema`); [`BOOT_EXIT_WAIT`] bounds a
-            // hanging start.
+            // Before boot finished there is no drain to complete. Mid-boot the exit waits for the
+            // boot's result, since a store left mid-boot is refused on the next start.
             if self.boot_error.is_some() {
                 // The start failed, so nothing is writing the stores any more.
                 record_exit_route(route);
@@ -1088,10 +945,9 @@ impl Dashboard {
                 })
             }
         } else if crate::shutdown::is_draining() {
-            // A request during a drain is the second request: force-cancel (fires the token →
-            // Message::Shutdown → exit path). The rule is the drain flag's, not the gesture's: a
-            // first ⌘Q after a close's drain forces it too. Once the token has fired, the exit is
-            // under way and this request must not take the record over.
+            // A request during a drain is the second request: force-cancel. The rule is the drain
+            // flag's, not the gesture's. Once the token has fired the exit is under way, so the
+            // record stays with its cause.
             if !crate::shutdown::shutdown_token().is_cancelled() {
                 record_exit_route(route);
             }
@@ -1099,33 +955,26 @@ impl Dashboard {
             Task::none()
         } else {
             // Begin the GRACEFUL drain: the window stays open, input disabled, and the drain-watch
-            // fires the token when no in-flight work remains (or force-cancels at the cap);
-            // save_and_exit waits for Message::Shutdown.
+            // fires the token when no work remains.
             record_exit_route(route);
             crate::shutdown::drain_begin();
             Task::none()
         }
     }
 
-    /// Leave the iced runtime for the exit path: flush the draft, record the window geometry,
-    /// fire the shutdown token, then exit the runtime. The ordinary exit for everything the
-    /// interface handles — a quit, a close that could not hide, SIGINT/SIGTERM, the clean end of
-    /// a drain — and the entry to the teardown in `main`; [`crate::shutdown`] names the rest.
+    /// Leave the iced runtime for the exit path: flush the draft, record the geometry, fire the
+    /// token, then exit.
     fn save_and_exit(&self) -> Task<Message> {
         crate::channels::chat_draft::flush_global();
         self.persist_window_state();
         if crate::self_update::update_in_progress() && crate::self_update::update_is_finalizing() {
-            // The update owns the exit (checkpoint, temp-root cleanup, lock release, spawn,
-            // exit(0)): exiting here would abandon it mid-checkpoint and leave the daemon down
-            // without a replacement, so wait. A failed update re-enters through UpdateResult.
+            // The update owns the exit: exiting here would abandon it mid-checkpoint.
             return Task::none();
         }
-        // Fire the token before the runtime drops: `shutdown_service` relies on it being
-        // cancelled by then (see its note in main.rs), and a pre-boot request reaches here with
-        // no drain to have fired it. Idempotent.
+        // Fire the token before the runtime drops: `shutdown_service` relies on it being cancelled
+        // by then. Idempotent.
         crate::shutdown::force_cancel();
-        // No checkpoint here: it lives in shutdown_service, after the iced runtime drops, so it is
-        // genuinely single-writer.
+        // No checkpoint here: it lives in shutdown_service, after the runtime drops.
         iced::exit()
     }
 
@@ -1137,12 +986,8 @@ impl Dashboard {
         format!("MahBot — {page_name}")
     }
 
-    /// Apply the boot's workspace configuration; the boot completes either way, a failed read
-    /// leaving an empty map beside the failure.
-    ///
-    /// `read_generation` is the read's reload generation: a reload that landed meanwhile read the
-    /// table later, so its map (or failure) wins and this outcome is dropped. The restored
-    /// selection is applied either way; the page surfaces stay empty until it resolves.
+    /// Apply the boot's workspace configuration; a failed read leaves an empty map beside the
+    /// failure. A reload that landed meanwhile read the table later, so it wins.
     fn apply_boot_workspaces(
         &mut self,
         workspaces: Result<HashMap<String, Workspace>, String>,
@@ -1154,53 +999,45 @@ impl Dashboard {
             self.apply_boot_workspace_map(workspaces);
         }
 
-        // The boot read always yields a name — a project or `personal:{user}`. A pick from a
-        // failed read is written by nobody (it is no evidence that nothing is selected), so an
-        // in-flight read-back may still correct it.
+        // The boot read always yields a name. A pick from a failed read is written by nobody, so a
+        // read-back may still correct it.
         if !remember {
             return self.apply_workspace_selection(restored_name);
         }
-        // Written back unconditionally, unlike a pick: the name came from the same DB read as
-        // the stored selection, so the loaded map has no say. `switch_workspace` would let a
-        // stale map skip the write, and the next read-back would drop the desktop into the
-        // personal folder.
+        // Written back unconditionally, unlike a pick: the name came from the same DB read as the
+        // stored selection, and a stale map would skip the write.
         Task::batch([
             self.apply_workspace_selection_superseding_read_back(restored_name),
             Self::persist_active_workspace(restored_name.to_owned(), |_| Message::Nop),
         ])
     }
 
-    /// Navigate to a page, refreshing page state; a page that does not resolve
-    /// ([`Self::page_available`]) is refused rather than opened over no workspace.
+    /// Navigate to a page, refreshing page state; a page that does not resolve is refused.
     fn navigate_to(&mut self, page: Page) -> Task<Message> {
         if !self.page_available(page) {
             return Task::none();
         }
         self.page = page;
-        // Sent AFTER `self.page` is set, so the handler sees the new state: the single source of
-        // truth for the editor's gating — refresh on entry to Editor, close its modals elsewhere.
+        // Sent AFTER `self.page` is set, so the handler sees the new state.
         let visibility = Task::done(Message::Editor(
             editor::EditorMessage::PageVisibilityChanged(self.page == Page::Editor),
         ));
         let refresh = match page {
             // These three need no refresh: Logs keeps its own state, Editor receives
-            // WorkspaceSelected, Running Agents reads the live registries at render time.
+            // WorkspaceSelected, Running Agents reads the registries.
             Page::Logs | Page::Editor | Page::RunningAgents => Task::none(),
             Page::Home => {
                 let snap = iced::widget::operation::snap_to_end::<Message>(home::CHAT_SCROLL_ID);
-                // The composer takes the keyboard once this page is on screen, so a
-                // paste lands in the input without a click first.
+                // The composer takes the keyboard once this page is on screen.
                 self.home_state.arm_composer_focus();
                 let board_refresh = self.board_state.refresh().map(Message::Board);
                 Task::batch([snap, board_refresh])
             }
             Page::Sessions => self.sessions_state.refresh().map(Message::Sessions),
-            // The page renders nothing but its polled list, so entering it starts a
-            // read rather than rendering stale entries.
+            // The page renders only its polled list, so entering it starts a read.
             Page::Automations => self.automations_state.refresh().map(Message::Automations),
             Page::Settings => {
-                // The workspace list comes from the managed-workspace map; only the
-                // users, custom-tools and custom-roles lists need a read here.
+                // The workspace list comes from the map; the other lists need a read.
                 self.sync_settings_workspaces_from_map();
                 Task::batch([
                     self.settings_state.refresh().map(Message::Settings),
@@ -1213,8 +1050,7 @@ impl Dashboard {
         Task::batch([visibility, refresh])
     }
 
-    /// Enter `page` from a keyboard shortcut, unless `blocked` — an overlay or dialog of the
-    /// window owns it — or the page is already the current one, whose entry read would re-run.
+    /// Enter `page` from a shortcut, unless `blocked` or the page is already current.
     fn open_from_shortcut(&mut self, page: Page, blocked: bool) -> Task<Message> {
         if blocked || self.page == page {
             return Task::none();
@@ -1222,25 +1058,23 @@ impl Dashboard {
         self.navigate_to(page)
     }
 
-    /// Whether a dialog of the window is open: the dashboard's own overlays
-    /// ([`Self::overlay_modal_open`]) or one of the current page's own.
+    /// Whether a dialog of the window is open: the dashboard's overlays or the page's own.
     fn dialog_open(&self) -> bool {
         self.overlay_modal_open() || self.page_dialog_open()
     }
 
-    /// Whether the current page has a dialog or overlay of its own open over it.
     fn page_dialog_open(&self) -> bool {
         match self.page {
             // The cancel confirmation can be raised from a board card, with no ticket modal behind
-            // it, so it is a page dialog of its own.
+            // it.
             Page::Home => {
                 self.board_state.is_modal_open() || self.board_state.cancel_confirm_open()
             }
             Page::Logs => self.logs_state.dialog_open(),
             Page::Editor => self.editor_state.dialog_open(),
             Page::Settings => self.settings_state.dialog_open(),
-            // The stop confirmation lives in the Running Agents page body, so it holds the
-            // window only while that page is the one drawn.
+            // The stop confirmation lives in the Running Agents body, so it holds the window only
+            // while that page is drawn.
             Page::RunningAgents => self.pending_stop.is_some(),
             Page::Sessions | Page::Automations => false,
         }
@@ -1267,8 +1101,7 @@ impl Dashboard {
             .map(|msg| Message::Settings(settings::SettingsMessage::CustomRolesMsg(msg)))
     }
 
-    /// Sync the Settings workspace list from the managed-workspace map, sorted by
-    /// name to match the store's `ORDER BY name`. No DB read: the map is the source.
+    /// Sync the Settings list from the workspace map, name-sorted like the store's `ORDER BY name`.
     fn sync_settings_workspaces_from_map(&mut self) {
         let mut list: Vec<Workspace> = self.workspaces.values().cloned().collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1279,8 +1112,7 @@ impl Dashboard {
         self.settings_state.workspaces_state.workspaces = list;
     }
 
-    /// Toggle the resolved project's pause or maintainer state; the name written is the
-    /// resolved one, never a stored name that no longer exists.
+    /// Toggle the resolved project's pause or maintainer switch, writing the resolved name only.
     fn toggle_workspace_state(&mut self, kind: ToggleKind) -> Task<Message> {
         let Some(ws_name) = self.resolved_workspace().map(|(name, _)| name.to_string()) else {
             return Task::none();
@@ -1339,9 +1171,8 @@ impl Dashboard {
         )
     }
 
-    /// Escape: dismiss the window's dialogs in priority order (self-update confirmation → foreign
-    /// commit view → diff modal → git branch modal), then let the page close what it has open, and
-    /// finally — with nothing left to close — lead back to the chat.
+    /// Escape: dismiss the window's dialogs in priority order (update → foreign commit → diff →
+    /// branch), then the page's own, then lead back to the chat.
     fn process_escape(&mut self) -> Task<Message> {
         if self.show_update_confirm {
             self.show_update_confirm = false;
@@ -1361,8 +1192,7 @@ impl Dashboard {
                 .update(git::GitMessage::CloseModal)
                 .map(Message::Git);
         }
-        // The page reports whether it closed something; only a press that closed nothing leaves
-        // for the chat. Automations keeps nothing open, so Escape leaves it at once.
+        // Only a press that closed nothing leaves for the chat.
         let (closed, task) = match self.page {
             Page::Home => {
                 let (closed, task) = self.board_state.escape();
@@ -1394,28 +1224,21 @@ impl Dashboard {
         Task::batch([task, self.navigate_to(Page::Home)])
     }
 
-    /// Process a Settings message, reloading the workspace map when workspaces are
-    /// added or deleted.
     fn process_settings_message(&mut self, msg: settings::SettingsMessage) -> Task<Message> {
-        // A Settings-side workspace mutation activates at most one project: an add
-        // activates the new workspace (as the `workspace` tool's own `add` does), a
-        // delete moves the admin's selection in the store and the desktop follows —
-        // reported, since changed tabs, git state and toggles are otherwise the only
-        // sign of it.
+        // A Settings-side mutation activates at most one project: an add the new workspace, a
+        // delete the admin's relocated selection.
         let mut activation = None;
         match &msg {
             settings::SettingsMessage::AddWorkspaceResult(Ok(ws)) => {
-                // Seeded so the picker renders it at once and the activation's map
-                // guard sees it; the reload below confirms it.
+                // Seeded so the picker renders it at once and the activation's map guard sees it.
                 self.workspaces.insert(ws.name.clone(), ws.clone());
                 activation = Some(self.activate_workspace(&ws.name));
             }
             settings::SettingsMessage::WorkspaceMsg(
                 workspaces::WorkspacesMessage::DeleteResult(Ok((removed, active_now))),
             ) => {
-                // The store already resolved the admin's selection; aligning the desktop at
-                // once keeps it out of the no-project state while the map reload and the users
-                // read-back race each other.
+                // The store already resolved the selection; aligning the desktop at once keeps it
+                // out of the no-project state while the reload races the read-back.
                 let active_now = active_now.clone().unwrap_or_else(|| {
                     crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME)
                 });
@@ -1433,10 +1256,7 @@ impl Dashboard {
             }
             _ => {}
         }
-        // Any successful Settings-side workspace mutation (add, delete, reanalyze,
-        // diagnostics/profile edits) refreshes the managed-workspace map from one full DB
-        // read — the map is the source of truth, and syncing the Settings list from it gives the
-        // page immediate feedback.
+        // Any successful Settings-side workspace mutation refreshes the map from one full DB read.
         let needs_global_reload = matches!(
             msg,
             settings::SettingsMessage::WorkspaceMsg(
@@ -1471,8 +1291,7 @@ impl Dashboard {
                 };
                 match target {
                     // Fire the run's signal and stop its agents, silently: only the GUI gets a
-                    // toast. The cancelled-run handoff (or a no-orchestrator sweep) owns cleanup
-                    // and folder release. Infallible.
+                    // toast.
                     running::StopTarget::Research(run_key) => Task::perform(
                         async move { crate::research_cancel::cancel_research_run(&run_key).await },
                         |()| {
@@ -1483,9 +1302,8 @@ impl Dashboard {
                             )))
                         },
                     ),
-                    // Stopping a chain: cancel the step running now, drop the chain's own rows so
-                    // no step replays, and deliver nothing further — another chain's step in the
-                    // same conversation is untouched.
+                    // Stopping a chain: cancel the running step, drop the chain's rows, deliver
+                    // nothing further.
                     running::StopTarget::Chain(chain_id) => Task::perform(
                         async move {
                             match crate::tools::chain::stop(&chain_id).await {
@@ -1501,8 +1319,8 @@ impl Dashboard {
                             Message::RunningAgents(running::RunningMessage::StopFinished(result))
                         },
                     ),
-                    // Stopping a launch: cancel its agent, mark the branch deliberately stopped,
-                    // drop its pending messages. A failure is a toast, never swallowed.
+                    // Stopping a launch: cancel its agent, mark the branch stopped, drop its
+                    // pending messages.
                     running::StopTarget::Launch(agent_id) => Task::perform(
                         async move {
                             match crate::launch::stop(&agent_id).await {
@@ -1547,8 +1365,8 @@ impl Dashboard {
 
     #[expect(clippy::too_many_lines)]
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        // Toast and LinkClicked are intercepted before page dispatch, so page handlers only need
-        // a Task::none() arm for exhaustiveness. A Home LinkClicked is handled by Home itself.
+        // Toast and LinkClicked are intercepted before page dispatch, so page handlers need only a
+        // Task::none() arm.
         if self.ready {
             if let Some(tm) = message.as_toast() {
                 return self.push_toast_msg(tm);
@@ -1560,30 +1378,27 @@ impl Dashboard {
             }
         }
 
-        // The provider picker covers the window, so a message only a covered surface can produce is
-        // dropped; boot, task results and the picker's own still run (see `is_covered_by_picker`).
+        // The picker covers the window, so a message only a covered surface can produce is dropped.
         if self.provider_picker_open() && message.is_covered_by_picker() {
             return Task::none();
         }
 
         match message {
             Message::Boot(result) => {
-                // An exit requested while the boot was writing the stores takes effect now: the
-                // boot has stopped, so it cannot be left mid-bring-up (`request_exit`).
+                // An exit requested while the boot was writing the stores takes effect now.
                 if std::mem::take(&mut self.exit_after_boot) {
                     return self.save_and_exit();
                 }
                 let task = self.finish_boot(result);
                 // A stop that arrived mid-boot began a drain; a boot that then failed leaves
-                // nothing to drain and no drain-watch to finish it, so the stop ends here.
+                // nothing to drain and no drain-watch, so the stop ends here.
                 if self.draining && self.boot_error.is_some() {
                     return self.save_and_exit();
                 }
                 task
             }
             Message::BootExitWaitExpired => {
-                // The boot hung past [`BOOT_EXIT_WAIT`]: the waiting exit ends the
-                // process anyway.
+                // The boot hung past [`BOOT_EXIT_WAIT`]: the waiting exit ends the process anyway.
                 self.save_and_exit()
             }
             Message::ProviderCheck => self.sync_provider_gate(),
@@ -1596,7 +1411,7 @@ impl Dashboard {
                 };
                 let task = picker.update(message).map(Message::ProviderPicker);
                 // A stored choice closes the picker and starts the onboarding's second step at
-                // once, rather than waiting for the next gate tick to notice.
+                // once.
                 if picker.is_done() {
                     return Task::batch([task, self.sync_provider_gate()]);
                 }
@@ -1609,16 +1424,14 @@ impl Dashboard {
                 generation,
             } => self.apply_boot_workspaces(workspaces, &restored_name, remember, generation),
             Message::CloseRequested(_) => self.close_window(),
-            // A quit from outside the window — the tray menu's item — ends the process in
-            // every state, as a platform quit does. Only the tray sends it.
+            // A quit from outside the window — the tray menu's item — ends the process in every
+            // state.
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Message::WindowRequested(crate::window_requests::WindowRequest::Quit) => {
                 self.request_exit(Some(crate::shutdown::TRAY_QUIT_TRIGGER))
             }
-            // The tray icon's click, or a second launch of the product asking for the window: the
-            // raise is performed and its answer handed back. Nothing is raised while the product is
-            // shutting down — the window is on its way out — and a launch waiting for an answer is
-            // told so, in the same words the instance's own channel answers with.
+            // The tray icon's click, or a second launch asking for the window: the raise is
+            // performed and its answer handed back, unless the product is shutting down.
             Message::WindowRequested(crate::window_requests::WindowRequest::Show) => {
                 if crate::shutdown::aborting() {
                     crate::window_requests::answered(Err(
@@ -1636,25 +1449,20 @@ impl Dashboard {
             Message::WindowAction(action) => match action {
                 // The window follows the pointer for the rest of the gesture.
                 WindowAction::Drag => drag_window(),
-                // Where it cannot hide — the splash, a failed boot — the control quits
-                // instead (`close_window`).
+                // Where it cannot hide, the control quits instead (`close_window`).
                 WindowAction::Close => self.close_window(),
             },
             Message::QuitRequested => self.request_exit(Some(crate::shutdown::MACOS_QUIT_TRIGGER)),
-            // The token fired: a drain finished, or a second signal force-cancelled one. Before a
-            // finished boot this is that second signal — the forced stop the platform's default
-            // kill used to give — so it ends the process rather than waiting for a boot.
+            // The token fired: a drain finished, or a second signal force-cancelled one.
             Message::Shutdown => self.save_and_exit(),
             Message::DrainStarted => {
-                // A boot that failed leaves nothing to drain and no drain-watch to finish the
-                // drain: the stop ends the process here, exactly as that state's window close
-                // does (`close_window`).
+                // A boot that failed leaves nothing to drain and no drain-watch, so the stop ends
+                // the process.
                 if !self.ready && self.boot_error.is_some() {
                     return self.save_and_exit();
                 }
-                // A restart toast only once the update is finalizing and shutting the
-                // service down: a plain quit, close or signal during an update still in
-                // flight must not claim a restart. `!self.draining` guards single emission.
+                // A restart toast only once the update is finalizing: `!self.draining` guards
+                // single emission.
                 if !self.draining
                     && crate::self_update::update_in_progress()
                     && crate::self_update::update_is_finalizing()
@@ -1678,9 +1486,8 @@ impl Dashboard {
                     self.geometry.note_position(new_pos);
                     Task::none()
                 }
-                // A dropped file attaches to the next chat message: the whole Home page
-                // is the target, every other page (and an overlay above Home) ignores
-                // drops. Several files arrive as several events; a folder is not an attachment.
+                // A dropped file attaches to the next chat message: only Home accepts drops, and a
+                // folder is not an attachment.
                 window::Event::FileDropped(path) => {
                     if self.page != Page::Home || self.overlay_modal_open() {
                         return Task::none();
@@ -1708,8 +1515,7 @@ impl Dashboard {
                 Task::none()
             }
             Message::CloseDiffModal => {
-                // Drops whichever view's commit ref, so a later open cannot inherit a
-                // stale one. `ClearCommitState` never returns work.
+                // Drops whichever view's commit ref, so a later open cannot inherit a stale one.
                 let was_foreign = self.foreign_workspace.take().is_some();
                 self.show_diff_modal = false;
                 let state = if was_foreign {
@@ -1738,8 +1544,7 @@ impl Dashboard {
                     &mut self.running_expanded,
                     &crate::agent::registry::AGENT_REGISTRY.list(),
                 );
-                // The tick's Sessions work is only observable while the page is
-                // visible, and navigating onto it refreshes, so this cannot go stale.
+                // The tick's Sessions work is only observable while the page is visible.
                 if self.page == Page::Sessions {
                     self.sessions_state
                         .update(sessions::SessionsMessage::RuntimeChanged, &self.workspaces)
@@ -1754,8 +1559,7 @@ impl Dashboard {
                 .update(msg, self.log_store.as_ref().expect("ready"))
                 .map(Message::Logs),
             Message::Board(msg) => {
-                // A ticket's commit diff is intercepted for cross-page navigation before
-                // it reaches board_state.update.
+                // A ticket's commit diff is intercepted for cross-page navigation.
                 if let board::BoardMessage::ViewCommitDiff {
                     ref commit_hash,
                     ref workspace_name,
@@ -1763,9 +1567,7 @@ impl Dashboard {
                 {
                     return self.open_ticket_commit_diff(workspace_name, commit_hash.clone());
                 }
-                // An applied read outcome is when the one start-up width decision is
-                // taken (see [`StartupWidth`]); a delta, or an outcome dropped as stale,
-                // carries no board state to decide it.
+                // An applied read outcome is when the one start-up width decision is taken.
                 let read = match &msg {
                     board::BoardMessage::Refreshed { generation, .. }
                     | board::BoardMessage::RefreshError { generation, .. } => Some(*generation),
@@ -1786,16 +1588,12 @@ impl Dashboard {
                 self.automations_state.update(msg).map(Message::Automations)
             }
             Message::RunningAgents(msg) => self.process_running_message(msg),
-            // Auto-close the diff modal on a successful manual commit, keeping the diff
-            // state in working-tree view: the commit handler already cleared commit state
-            // and refreshed the diff, so no ClearCommitState. A foreign view has its own
-            // channel and closes through its own controls.
+            // Auto-close the diff modal on a successful manual commit, keeping working-tree view.
             Message::DiffModal(diff::DiffMessage::CloseModal) => {
                 self.show_diff_modal = false;
                 Task::none()
             }
-            // "Back to working tree" from the foreign view lands on the picked
-            // workspace's working tree — the other project's is not a place to land.
+            // "Back to working tree" from the foreign view lands on the picked workspace's tree.
             Message::ForeignDiff(diff::DiffMessage::BackToWorkingTree) => {
                 self.open_diff_modal(None)
             }
@@ -1808,13 +1606,11 @@ impl Dashboard {
                     .map(Message::ForeignDiff)
             }
             Message::DiffModal(msg) => {
-                // A manual commit is a ref-only change (HEAD + `.git/index`) the file
-                // watcher never reports, so refresh the git footer promptly — otherwise
-                // diff stats and remote state stay stale until the periodic timer.
+                // A manual commit is a ref-only change the watcher never reports, so refresh the
+                // git footer.
                 let commit_succeeded = matches!(&msg, diff::DiffMessage::CommitResult(Ok(_)));
-                // Every `Message::DiffModal` belongs to the picked workspace's view and
-                // the foreign view speaks `Message::ForeignDiff`, so neither state can
-                // receive the other's messages.
+                // `Message::DiffModal` belongs to the picked view, `Message::ForeignDiff` to the
+                // other, so neither receives the other's messages.
                 let diff_task = self.diff_state.update(msg).map(Message::DiffModal);
                 if commit_succeeded {
                     Task::batch([
@@ -1828,10 +1624,8 @@ impl Dashboard {
                 }
             }
             Message::Editor(msg) => {
-                // The editor's mtime detector routes through GitState's throttled
-                // file-change path (300ms coalescing) rather than its own handler, so the
-                // resulting WorktreeSnapshot reaches the editor as a normal
-                // GitStatusUpdated.
+                // The editor's mtime detector routes through GitState's throttled path, so its
+                // snapshot arrives as a GitStatusUpdated.
                 if matches!(msg, editor::EditorMessage::RequestGitStatusRefresh) {
                     self.git_state
                         .update(git::GitMessage::FileChanged)
@@ -1854,17 +1648,15 @@ impl Dashboard {
                 ),
             },
             Message::Git(msg) => {
-                // One overlay at a time: opening the branch modal closes both diff views
-                // from the Dashboard side.
+                // One overlay at a time: opening the branch modal closes both diff views.
                 if matches!(msg, git::GitMessage::OpenModal) {
                     self.show_diff_modal = false;
                     self.foreign_workspace = None;
                 }
                 let snapshot = matches!(msg, git::GitMessage::WorktreeSnapshot(..));
                 let task = self.git_state.update(msg).map(Message::Git);
-                // A current-generation worktree snapshot (Ok or Err) forwards the latest
-                // (possibly last-known-good) per-file statuses to the editor, so its tree
-                // colours track GitState and it runs no `git status` itself.
+                // A current-generation worktree snapshot forwards the per-file statuses to the
+                // editor, so it runs no `git status` itself.
                 if snapshot {
                     if let Some((workspace, statuses)) = self.git_state.take_status_forward() {
                         return Task::batch([
@@ -1888,8 +1680,8 @@ impl Dashboard {
                     .map(Message::Logs),
                 _ => Task::none(),
             },
-            // Cmd/Ctrl+K and Cmd/Ctrl+L are blocked by a dashboard overlay only; Cmd/Ctrl+O
-            // and Cmd/Ctrl+I, the Editor's and Automations' only way in, by any dialog.
+            // K and L are blocked by a dashboard overlay only; O and I, the Editor's and
+            // Automations' only way in, by any dialog.
             Message::OpenLogs => self.open_from_shortcut(Page::Logs, self.overlay_modal_open()),
             Message::OpenSessions => {
                 self.open_from_shortcut(Page::Sessions, self.overlay_modal_open())
@@ -1900,8 +1692,7 @@ impl Dashboard {
             }
             Message::EscapePressed => self.process_escape(),
             Message::UpdateBot => {
-                // Opens the confirmation modal only; availability comes from the shared
-                // cache, so an update started from a chat disables the button here too.
+                // Opens the confirmation modal only; availability comes from the shared cache.
                 let availability = crate::self_update::update_availability();
                 if availability.available && !availability.in_progress {
                     self.show_update_confirm = true;
@@ -1914,15 +1705,12 @@ impl Dashboard {
                 if !availability.available || availability.in_progress {
                     return Task::none();
                 }
-                // Claim the update before spawning it, exactly as the `/update` command
-                // does: an update that fires by itself can start between the check above
-                // and the task below, and a second attempt must stand down here rather
-                // than collide inside `execute_update` and report it as a failure.
+                // Claim the update before spawning it, as the `/update` command does: a second
+                // attempt must stand down rather than collide inside `execute_update`.
                 if !crate::self_update::claim_update_start() {
                     return Task::none();
                 }
                 self.persist_window_state();
-                // The update reports itself to the admin in its own words too.
                 let toast = self.push_toast("Update started…".to_string(), ToastKind::Success);
                 Task::batch([
                     toast,
@@ -1931,8 +1719,7 @@ impl Dashboard {
                             match crate::self_update::execute_update(None).await {
                                 Ok(()) => Ok("ok".to_string()),
                                 Err(e) => {
-                                    // Reported exactly as the unattended trigger reports
-                                    // it, while the window shows its own toast.
+                                    // Reported as the unattended trigger reports it.
                                     crate::self_update::report_update_failure(&e).await;
                                     Err(format!("❌ Update failed:\n{e:#}"))
                                 }
@@ -1947,14 +1734,13 @@ impl Dashboard {
                 Task::none()
             }
             Message::UpdateResult(result) => {
-                // `execute_update` calls exit(0) on success, so the Ok case never gets
-                // here: the toasts and the window closing are its confirmation. On failure
-                // it has already cleared the shared in-progress flag.
+                // `execute_update` calls exit(0) on success, so the Ok case never gets here; on
+                // failure it cleared the shared flag.
                 if let Err(err) = result {
                     let toast = self.push_toast_msg(&ToastMessage::Error(err));
                     if self.exit_requested_during_update {
-                        // A close or quit arrived while the update owned the exit; it
-                        // failed, so run the normal exit checkpoint.
+                        // A close or quit arrived while the update owned the exit; it failed, so
+                        // run the normal checkpoint.
                         self.exit_requested_during_update = false;
                         return Task::batch([toast, self.save_and_exit()]);
                     }
@@ -1966,8 +1752,7 @@ impl Dashboard {
             Message::ToggleResult(kind, result, ws_name, intended_state) => {
                 self.finish_toggle(kind, result, &ws_name, intended_state)
             }
-            // One full map reload; the handler re-pushes the workspace-scoped surfaces
-            // from the fresh map.
+            // One full map reload; the handler re-pushes the workspace-scoped surfaces.
             Message::WorkspacesCdcChanged => self.reload_workspace_map(),
             Message::WorkspacesReloaded {
                 workspaces,
@@ -1979,13 +1764,8 @@ impl Dashboard {
                 }
                 self.apply_workspace_reload(Ok(workspaces));
 
-                // Nothing is picked from this map: it can lag the stored choice (a workspace added
-                // and selected in one go is missing from a read that started before its insert),
-                // and resolving against it would leave the desktop on the personal space while the
-                // DB keeps the project active. The DB owns the choice and its read-back applies it
-                // (`active_workspace_gen`); this map only re-pushes the workspace-scoped surfaces,
-                // whose resolvability it may have changed. Only a desktop that applied no selection
-                // yet takes the personal default, which the boot selection then replaces.
+                // Nothing is picked from this map: it can lag the stored choice, which the DB
+                // read-back owns.
                 if self.selected_workspace_name.is_some() {
                     return self.sync_workspace_surfaces();
                 }
@@ -1993,8 +1773,7 @@ impl Dashboard {
                     crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME);
                 self.apply_workspace_selection(&personal_name)
             }
-            // The event does not say which column changed, so the read-back is the authority
-            // on the managed selection; the full re-list is its own recovery.
+            // The event does not say which column changed, so the read-back is the authority.
             Message::UsersCdcChanged => {
                 self.active_workspace_gen += 1;
                 let generation = self.active_workspace_gen;
@@ -2009,16 +1788,14 @@ impl Dashboard {
                 generation,
                 name: Some(name),
             } => {
-                // Stale reads are dropped (see `active_workspace_gen`); an unchanged
-                // value is a no-op rather than a re-run of the propagate's pushes.
+                // Stale reads are dropped; an unchanged value is a no-op.
                 if generation != self.active_workspace_gen
                     || self.selected_workspace_name.as_deref() == Some(name.as_str())
                 {
                     return Task::none();
                 }
-                // "No project selected" is not a steady state: start-up and a deletion both
-                // write the fallback back, so a personal answer while the map carries a
-                // project is the residue of a failed start-up read — the live pick stands.
+                // "No project selected" is not a steady state: a personal answer while the map
+                // carries a project is the residue of a failed start-up read.
                 if crate::users::is_personal_workspace(&name)
                     && self
                         .workspaces
@@ -2027,22 +1804,19 @@ impl Dashboard {
                 {
                     return Task::none();
                 }
-                // Applied as stored, not resolved against the loaded map as a reload is:
-                // the map can be a reload behind while the DB is authoritative about the
-                // choice. In memory only — writing it back would answer our own CDC event.
+                // Applied as stored, not resolved against the map: the DB is authoritative. In
+                // memory only — writing it back would answer our own CDC event.
                 self.apply_workspace_selection(&name)
             }
             // A failed read-back changes nothing: the live selection stands.
             Message::ActiveWorkspaceSynced { name: None, .. } => Task::none(),
             Message::WorkspacesReloadFailed { error, generation } => {
-                // Stale-result guard, mirroring the success arm: without it, a reload that
-                // fails after a newer one succeeded would set the failure over the map
-                // that read produced.
+                // Stale-result guard, mirroring the success arm.
                 if generation != self.workspaces_reload_gen {
                     return Task::none();
                 }
-                // Keep the current map (the selection may still resolve) and render the
-                // failure where the picker / Settings list would be.
+                // Keep the current map (the selection may still resolve) and render the failure
+                // where the picker would be.
                 self.apply_workspace_reload(Err(error));
                 Task::none()
             }
@@ -2050,12 +1824,8 @@ impl Dashboard {
         }
     }
 
-    /// Open the picked workspace's diff modal, closing any board or branch modal first and
-    /// leaving any foreign commit view behind. `Some(commit_hash)` navigates to that commit,
-    /// `None` to the working tree (clearing stale commit state).
-    ///
-    /// The view is workspace-scoped, so it never opens while nothing is resolved; losing the
-    /// resolution has already closed it ([`Self::sync_workspace_surfaces`]).
+    /// Open the picked workspace's diff modal, closing any board or branch modal first.
+    /// `Some(hash)` navigates to that commit, `None` to the working tree.
     fn open_diff_modal(&mut self, commit_hash: Option<String>) -> Task<Message> {
         self.foreign_workspace = None;
         if self.resolved_workspace().is_none() {
@@ -2077,9 +1847,8 @@ impl Dashboard {
         Task::batch([close_board, diff_task])
     }
 
-    /// Open a sidebar ticket's commit diff against its own project: the picked workspace's
-    /// ordinary view, or a read-only view of another project's commit (named in the view, no
-    /// file-changing control, the picked view untouched). An unresolvable project is reported.
+    /// Open a sidebar ticket's commit diff against its own project: the picked view, or a read-only
+    /// view of another project's commit.
     fn open_ticket_commit_diff(&mut self, workspace: &str, commit_hash: String) -> Task<Message> {
         if self
             .resolved_workspace()
@@ -2087,8 +1856,7 @@ impl Dashboard {
         {
             return self.open_diff_modal(Some(commit_hash));
         }
-        // A click can beat the boot read of the map, so a miss falls back to the store
-        // rather than calling an existing project unavailable.
+        // A click can beat the boot read of the map, so a miss falls back to the store.
         let Some(path) = self
             .workspaces
             .get(workspace)
@@ -2116,8 +1884,7 @@ impl Dashboard {
         self.show_foreign_commit(workspace, path, commit_hash)
     }
 
-    /// Show `commit_hash` of `workspace` (at `path`) as the read-only foreign
-    /// commit view: the picked workspace's own view is left untouched.
+    /// Show `commit_hash` of `workspace` (at `path`) as the read-only foreign commit view.
     fn show_foreign_commit(
         &mut self,
         workspace: &str,
@@ -2140,30 +1907,24 @@ impl Dashboard {
         Task::batch([close_board, view.map(Message::ForeignDiff)])
     }
 
-    /// Apply a workspace selection in memory and broadcast it to all pages, without
-    /// writing the DB. Only for paths nothing supersedes: the read-back itself
-    /// (`Message::ActiveWorkspaceSynced`), the pre-boot personal default and a boot pick
-    /// from a failed read. Everything else uses
-    /// [`Self::apply_workspace_selection_superseding_read_back`].
+    /// Apply a workspace selection in memory and broadcast it, without writing the DB. Only where
+    /// nothing supersedes it: the read-back itself, the pre-boot default, a boot pick.
     fn apply_workspace_selection(&mut self, name: &str) -> Task<Message> {
         // Git state is cleared and eagerly refreshed by propagate → set_workspace_path.
         self.selected_workspace_name = Some(name.to_string());
         self.propagate_workspace_selection(name)
     }
 
-    /// Make `name` active, superseding any read-back in flight: a pick, a deletion whose
-    /// transaction has committed and a boot pick that is written back are all newer than
-    /// anything a read dispatched earlier can return (see `active_workspace_gen`).
+    /// Make `name` active, superseding any read-back in flight: a pick, a committed deletion and a
+    /// boot pick are newer than any earlier read.
     fn apply_workspace_selection_superseding_read_back(&mut self, name: &str) -> Task<Message> {
         let propagate = self.apply_workspace_selection(name);
         self.active_workspace_gen += 1;
         propagate
     }
 
-    /// The one workspace-switch path, shared by the footer picker and the Settings add
-    /// form: [`Self::apply_workspace_selection_superseding_read_back`] plus the write,
-    /// skipped when the loaded map dropped the name since the render
-    /// ([`Self::selection_persistable`]).
+    /// The one workspace-switch path, shared by the footer picker and the Settings add form: the
+    /// in-memory selection plus the write.
     fn switch_workspace(
         &mut self,
         name: &str,
@@ -2176,19 +1937,14 @@ impl Dashboard {
         Task::batch(std::iter::once(activate).chain(write))
     }
 
-    /// Whether a pick may be written to the DB: a managed name only while the loaded map
-    /// carries it — the map can drop one between render and click, and the DB must not
-    /// gain a dangling value (the in-memory selection still applies; the read-back
-    /// decides). A personal space is always writable: the write stores NULL, the
-    /// product's "no managed workspace selected", from which it computes the personal
-    /// workspace on the fly.
+    /// Whether a pick may be written: a managed name only while the map carries it, so the DB gains
+    /// no dangling value. A personal space always writes NULL.
     fn selection_persistable(&self, name: &str) -> bool {
         crate::users::is_personal_workspace(name) || self.workspaces.contains_key(name)
     }
 
-    /// Persist `name` as the admin's active workspace. A failure is always logged here;
-    /// `feedback` decides what the caller hears on top of that — the footer picker drops
-    /// it (`Message::Nop`), the Settings side turns it into a toast.
+    /// Persist `name` as the admin's active workspace. A failure is always logged; `feedback`
+    /// decides what the caller hears.
     fn persist_active_workspace(
         name: String,
         feedback: fn(Result<String, String>) -> Message,
@@ -2209,18 +1965,14 @@ impl Dashboard {
         )
     }
 
-    /// The footer picker's switch: [`Self::switch_workspace`], logging a failed write.
     fn select_workspace(&mut self, name: &str) -> Task<Message> {
         self.switch_workspace(name, |_| Message::Nop)
     }
 
-    /// Make a just-added workspace active from the Settings add form, reporting a failed write.
     fn activate_workspace(&mut self, name: &str) -> Task<Message> {
         self.switch_workspace(name, Self::activation_feedback)
     }
 
-    /// The activation write's feedback, through the Settings section's toast message
-    /// ([`Message::as_toast`]) so a failure carries the same `Failed: …` wording as the rest.
     fn activation_feedback(outcome: Result<String, String>) -> Message {
         Message::Settings(settings::SettingsMessage::WorkspaceMsg(
             workspaces::WorkspacesMessage::Toast(Self::activation_toast(outcome)),
@@ -2234,16 +1986,11 @@ impl Dashboard {
         }
     }
 
-    /// Propagate the selection to Home, then push the resolved workspace to the
-    /// workspace-scoped surfaces ([`Self::sync_workspace_surfaces`]).
-    ///
-    /// The ticket sidebar is deliberately untouched: it lists every workspace's
-    /// tickets, so a switch (onto the personal folder included) leaves it and its
-    /// search exactly as they are.
+    /// Propagate the selection to Home, then push it to the workspace-scoped surfaces. The ticket
+    /// sidebar is deliberately untouched.
     fn propagate_workspace_selection(&mut self, name: &str) -> Task<Message> {
-        // Home hears the selection as stored, with no substitution, so the composer's
-        // send carries the same choice as the picker and the DB. Its conversation is the
-        // admin's own and is not touched.
+        // Home hears the selection as stored, so the composer's send carries the same choice as the
+        // DB.
         let home_task: Task<Message> =
             Task::done(home::HomeMessage::WorkspaceChanged(name.to_string())).map(Message::Home);
 
@@ -2251,21 +1998,14 @@ impl Dashboard {
         Task::batch([home_task, surfaces])
     }
 
-    /// Push the resolved workspace to the three workspace-scoped surfaces — editor, footer git
-    /// status and the change/diff view — and leave a page that stops resolving
-    /// ([`Self::leave_unavailable_page`]). Nothing is substituted: an unresolved selection is
-    /// never shown the personal workspace.
-    ///
-    /// The editor owns per-workspace tabs, so it is only pushed a real resolution and never torn
-    /// down; the git status and diff view hold derived state, so they are cleared, dropping the
-    /// watcher, the refresh loop and the diff tick. An unchanged resolution is a no-op — the
-    /// map-reload path calls this on every CDC event.
+    /// Push the resolved workspace to the editor, footer git status and change/diff view, leaving a
+    /// page that stops resolving. The editor keeps its tabs and is only pushed a real resolution;
+    /// the other two hold derived state and are cleared.
     fn sync_workspace_surfaces(&mut self) -> Task<Message> {
         let resolved = self
             .resolved_workspace()
             .map(|(name, path)| (name.to_string(), path.to_string()));
-        // The diff view is an overlay of the current page: unresolved, it is closed rather
-        // than left open and empty, owning Escape and the diff shortcuts.
+        // The diff view is an overlay: unresolved, it is closed rather than left open and empty.
         if resolved.is_none() {
             self.show_diff_modal = false;
         }
@@ -2297,9 +2037,7 @@ impl Dashboard {
         Task::batch([leave, surfaces])
     }
 
-    /// Return to Home when the current page is one the dashboard no longer offers:
-    /// [`Self::navigate_to`] refuses such a page, so leaving it open would show a page
-    /// nothing can navigate to.
+    /// Return to Home when the current page is one the dashboard no longer offers.
     fn leave_unavailable_page(&mut self) -> Task<Message> {
         if self.page_available(self.page) {
             return Task::none();
@@ -2307,22 +2045,17 @@ impl Dashboard {
         self.navigate_to(Page::Home)
     }
 
-    /// Reload the full workspace map from storage: the applied map re-pushes the
-    /// workspace-scoped surfaces and fills in the pre-boot personal default, but never
-    /// picks the active project from itself ([`Message::WorkspacesReloaded`]).
+    /// Reload the full workspace map: the applied map re-pushes the workspace-scoped surfaces and
+    /// fills in the pre-boot personal default, but never picks the active project itself.
     ///
-    /// The read carries its generation because it retries for a second on a transient
-    /// failure: a delayed failure could otherwise re-set the error over a newer read
-    /// that already succeeded.
+    /// The read carries its generation because it retries.
     fn reload_workspace_map(&mut self) -> Task<Message> {
         self.workspaces_reload_gen = self.workspaces_reload_gen.wrapping_add(1);
         let generation = self.workspaces_reload_gen;
         Task::perform(load_workspace_map(generation), std::convert::identity)
     }
 
-    /// Apply the boot map read. There is no previous map to keep, so a failure leaves an
-    /// empty map beside the failure, and the boot path completes either way. The Settings
-    /// list is re-derived here, so it can never diverge from the map.
+    /// Apply the boot map read: a failure leaves an empty map beside it and the boot completes.
     fn apply_boot_workspace_map(&mut self, result: Result<HashMap<String, Workspace>, String>) {
         match result {
             Ok(map) => {
@@ -2337,8 +2070,8 @@ impl Dashboard {
         self.sync_settings_workspaces_from_map();
     }
 
-    /// Apply a post-ready map reload: a failed read keeps the map the live selection may
-    /// still resolve against, recording the failure for the picker and the Settings list.
+    /// Apply a post-ready reload: a failed read keeps the map the selection may still resolve
+    /// against.
     fn apply_workspace_reload(&mut self, result: Result<HashMap<String, Workspace>, String>) {
         match result {
             Ok(map) => {
@@ -2350,12 +2083,8 @@ impl Dashboard {
         self.sync_settings_workspaces_from_map();
     }
 
-    /// Whether a dashboard-level overlay modal is open over the current page. Gates the
-    /// editor's keyboard ownership and the dashboard's own shortcuts: the overlay covers the
-    /// window, so those keys do nothing from under one. The provider picker is one of them —
-    /// it covers the whole window. The board ticket modal is not included (it renders inside the
-    /// Home page content, never the global overlay stack), and neither is `pending_stop`
-    /// (rendered inside the Running Agents body).
+    /// Whether a dashboard-level overlay modal is open. Gates the editor's keyboard ownership and
+    /// the dashboard's shortcuts; the board ticket modal and `pending_stop` are not overlays here.
     fn overlay_modal_open(&self) -> bool {
         self.provider_picker_open()
             || self.foreign_workspace.is_some()
@@ -2364,19 +2093,15 @@ impl Dashboard {
             || self.git_state.is_modal_open()
     }
 
-    /// Whether the provider picker covers the window: no footer, no page and no shortcut
-    /// behind it is reachable until a choice is stored.
+    /// Whether the provider picker covers the window.
     fn provider_picker_open(&self) -> bool {
         self.provider_picker.is_some()
     }
 
-    /// Keep the provider picker in step with the configuration, which is the one truth: the picker
-    /// is the provider entry, so it opens while nothing is configured and closes once something is
-    /// — a provider configured by the command line or the assistant's setup action while the window
-    /// is open closes it too, and the onboarding's second step follows.
+    /// Keep the provider picker in step with the configuration, whichever route configured it.
     fn sync_provider_gate(&mut self) -> Task<Message> {
-        // A store in flight is about to settle the configuration; reading the rows it mirrors one
-        // by one would close the picker on a half-applied choice.
+        // A store in flight is about to settle the configuration; reading its rows one by one would
+        // close the picker on a half-applied choice.
         if self
             .provider_picker
             .as_ref()
@@ -2396,14 +2121,13 @@ impl Dashboard {
         Task::none()
     }
 
-    /// The Home page: the chat, and the ticket column beside it while the board has a
-    /// ticket to show. The chat is the row's first child either way — a root that flipped
-    /// shape with the column would be rebuilt, taking the chat's scroll position and the
-    /// composer's caret and draft with it — and a lone fill portion still spans the row.
+    /// The Home page: the chat, and the ticket column beside it while the board has a ticket. The
+    /// chat is the row's first child either way — a root that flipped shape would be rebuilt,
+    /// losing its scroll position and the composer's draft.
     fn home_page(&self) -> Element<'_, Message> {
         let home_view = self.home_state.view(self.draining).map(Message::Home);
-        // Reset session from a right-click on empty space; per-bubble ContextMenus
-        // (Copy message, see home.rs) capture the bubble ones.
+        // Reset session from a right-click on empty space; per-bubble ContextMenus capture the
+        // rest.
         let home_view: Element<'_, Message> = ContextMenu::new(
             home_view,
             vec![menus::MenuItem::new(
@@ -2416,8 +2140,7 @@ impl Dashboard {
             row![container(home_view).width(Length::FillPortion(CHAT_COLUMN_PORTION))];
         if !self.board_state.has_nothing_to_show() {
             let sidebar = ticket_sidebar(&self.board_state);
-            // The board's two bulk actions. Pausing is offered only when a queued
-            // ticket is listed.
+            // The board's two bulk actions; pausing needs a queued ticket.
             let mut menu_items = vec![menus::MenuItem::new(
                 "Archive done & cancelled".into(),
                 Message::Board(board::BoardMessage::ArchiveAllCompleted),
@@ -2482,8 +2205,6 @@ impl Dashboard {
             );
         }
 
-        // A fresh install opens on the provider picker: it covers the whole window — no footer,
-        // no chat — and only the window's own close control stays reachable.
         if let Some(picker) = &self.provider_picker {
             return Self::window_chrome(picker.view().map(Message::ProviderPicker), false);
         }
@@ -2514,16 +2235,13 @@ impl Dashboard {
             ),
         };
 
-        // The page takes the whole window from its top edge: the corner control is a layer over it,
-        // not a band it leaves clear.
         let body: Element<'_, Message> = column![content, self.footer_bar()]
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
 
-        // Keep the Stack widget type stable across toast transitions: a type tag change
-        // (Column ↔ Stack) makes Iced destroy the whole widget tree, losing scroll
-        // positions, cursor state and everything else.
+        // Keep the Stack widget type stable across toast transitions: a type tag change makes Iced
+        // destroy the whole widget tree.
         let overlay: Element<'_, Message> = if self.toasts.is_empty() {
             widgets::empty_stack_placeholder()
         } else {
@@ -2561,10 +2279,8 @@ impl Dashboard {
                 .into()
         };
 
-        // The picked workspace's view is the default; a sidebar ticket from another
-        // project opens the read-only foreign view instead, mutually exclusive with it.
-        // `sync_workspace_surfaces` closes the picked one when its resolution is lost and
-        // never touches the foreign one.
+        // The picked workspace's view is the default; a sidebar ticket from another project opens
+        // the read-only foreign view.
         let diff_overlay: Element<'_, Message> = if let Some(foreign) = &self.foreign_workspace {
             render_diff_modal(
                 &self.foreign_diff_state,
@@ -2577,7 +2293,6 @@ impl Dashboard {
             widgets::empty_stack_placeholder()
         };
 
-        // The branch management dialog (small, centered).
         let branch_overlay: Element<'_, Message> = if self.git_state.is_modal_open() {
             let dialog = dialog::dialog_shell(self.git_state.view().map(Message::Git), 400.0, 24.0);
             widgets::modal_backdrop(dialog, Message::Git(git::GitMessage::CloseModal), 0.5)
@@ -2589,8 +2304,7 @@ impl Dashboard {
 
         let mut window =
             iced::widget::stack![body, diff_overlay, branch_overlay, update_overlay, overlay];
-        // The corner control is the window's last layer, so it floats over whatever the page and
-        // the window's own dialogs draw — always visible, always pressable.
+        // The corner control is the window's last layer, floating over the page.
         if let Some(corner) = Self::floating_corner_control(self.page) {
             window = window.push(corner);
         }
@@ -2598,10 +2312,8 @@ impl Dashboard {
     }
 }
 
-/// Wrap dialog content in a modal overlay with a semi-transparent backdrop: 16px padding,
-/// the standard dialog container style, centered at 80% width by a `FillPortion(1/8/1)`
-/// row. The dialog rectangle claims its clicks ([`widgets::dialog_click_guard`]) so
-/// interior clicks do not dismiss it, while the surrounding margin does.
+/// Wrap dialog content in a modal overlay: 16px padding, centered at 80% width. The dialog
+/// rectangle claims its clicks; the margin dismisses.
 fn modal_overlay<'a>(
     inner: impl Into<Element<'a, Message>>,
     on_close: Message,
@@ -2628,9 +2340,8 @@ fn modal_overlay<'a>(
 
 /// The diff modal (80% width, full height, centered).
 ///
-/// `foreign_workspace` is `Some(name)` while it shows another project's commit: that view
-/// is read-only and its Back button leaves it for the picked workspace, so the commit
-/// header names the project — it must never be taken for the picked workspace's history.
+/// `foreign_workspace` is `Some(name)` while it shows another project's commit: that view is
+/// read-only, so the header names the project.
 fn render_diff_modal<'a>(
     diff_state: &'a diff::DiffState,
     foreign_workspace: Option<&'a str>,
@@ -2638,8 +2349,8 @@ fn render_diff_modal<'a>(
 ) -> Element<'a, Message> {
     let viewing_commit = diff_state.is_viewing_commit();
 
-    // Header: the commit message with its short hash for a historical commit, or
-    // "Uncommitted changes" for the working tree.
+    // Header: the commit message with its short hash, or "Uncommitted changes" for the working
+    // tree.
     let header: Element<'_, Message> = if viewing_commit {
         let msg = diff_state
             .commit_message()
@@ -2683,9 +2394,8 @@ fn render_diff_modal<'a>(
     modal_overlay(inner, Message::CloseDiffModal)
 }
 
-/// Ticket sidebar on the right of the Home page: every workspace's non-archived
-/// tickets, grouped by phase — absent entirely while there is none to show
-/// ([`board::BoardState::has_nothing_to_show`]), so the chat takes the whole width.
+/// Ticket sidebar: every workspace's non-archived tickets, grouped by phase, absent while there is
+/// none.
 fn ticket_sidebar(board_state: &board::BoardState) -> Element<'_, Message> {
     let search_active = !board_state.search_query.text().is_empty();
 
@@ -2749,10 +2459,8 @@ fn section_hint(label: &str) -> Element<'_, Message> {
     .into()
 }
 
-/// The normal ticket list, partitioned into In Progress, Queued, Pending and Completed.
 fn render_normal_ticket_list(board_state: &board::BoardState) -> Element<'_, Message> {
-    // A failed list read must show in the body itself — otherwise a first failure
-    // renders "Loading…" forever and a later one leaves a stale list looking current.
+    // A failed list read must show in the body itself, or "Loading…" renders forever.
     if let Some(err) = board_state.load_state.error() {
         return widgets::error_banner(err);
     }
@@ -2822,15 +2530,9 @@ fn group_section<'a>(
 
 impl Dashboard {
     pub fn subscription(&self) -> iced::Subscription<Message> {
-        // Window events are subscribed from the start, before boot completes — a close request
-        // included, which must reach the dashboard in every state (see `close_window`).
-        // Resized carries the start-up width decision ([`StartupWidth`]); a report that is not a
-        // real placement or a real size — a minimized window's parked origin, its 0×0 — is
-        // dropped by [`WindowGeometry::note_position`] and [`WindowGeometry::note_size`], and
-        // `Opened` is what tells the window's own opening placement from a move, so the exit path
-        // persists only geometry the owner chose (iced does not replay missed events). The
-        // platform's quit requests are subscribed from the start for the same reason: it can ask
-        // before boot has finished.
+        // Window events are subscribed from the start, a close request included. Reports that are
+        // not a real placement or size are dropped, and `Opened` tells the window's own placement
+        // from a move (iced does not replay missed events).
         let always_on = iced::Subscription::batch([
             window::resize_events()
                 .map(|(id, size)| Message::WindowEvent(id, window::Event::Resized(size))),
@@ -2838,32 +2540,28 @@ impl Dashboard {
                 window::Event::Moved(_) | window::Event::FileDropped(_) => {
                     Some(Message::WindowEvent(id, event))
                 }
-                // The window is created after this subscription registers, so its first
-                // `Opened` arrives here: macOS hides the title strip, Windows sets the icons, and
-                // every platform records where the window actually opened.
+                // The window is created after this subscription registers, so its first `Opened`
+                // arrives here.
                 window::Event::Opened { position, .. } => {
                     Some(Message::WindowOpened(id, *position))
                 }
                 _ => None,
             }),
             window::close_requests().map(Message::CloseRequested),
+            // The platform's quit requests, from the start for the same reason: it can ask before
+            // boot has finished.
             iced::Subscription::run(quit_requests_subscription),
-            // The stop protocol, from the start like the quit asks: a drain that began during a
-            // boot still has to reach the window when it ends, and one whose boot FAILED has no
-            // drain-watch behind it at all, so this is the only place its end is observed.
+            // The stop protocol, from the start: a drain begun during a boot must still reach the
+            // window when it ends, and a failed boot leaves no drain-watch.
             iced::Subscription::run(shutdown_subscription),
-            // The ways into the window from outside it, subscribed from the start like the quit
-            // asks: the tray menu's quit ends the process as a platform quit does, and a launch
-            // asking for the window brings up even a booting one.
+            // The ways into the window from outside it, from the start: the tray menu's quit and a
+            // second launch's request.
             iced::Subscription::run(window_requests_subscription),
         ]);
         if !self.ready {
             return always_on;
         }
-        // The provider picker covers the window: no page's subscription — an editor shortcut, a
-        // page tick — may act on a surface nobody can see. Only the gate and the window's own
-        // events stay live; the page streams re-subscribe once the picker closes, though the chat
-        // broadcast does not replay what arrived while it was down.
+        // The picker covers the window: no page's subscription may act on a surface nobody can see.
         if self.provider_picker_open() {
             return iced::Subscription::batch([always_on, provider_gate_tick()]);
         }
@@ -2882,8 +2580,7 @@ impl Dashboard {
             }),
             self.logs_state.subscription().map(Message::Logs),
             // The editor's page is workspace-scoped: while nothing is resolved it gets no
-            // subscription at all — no tick and no tree ping may act on the workspace it
-            // still holds in memory (its tabs are deliberately kept).
+            // subscription.
             if self.page_available(Page::Editor) {
                 self.editor_state
                     .subscription(self.overlay_modal_open())
@@ -2892,8 +2589,7 @@ impl Dashboard {
                 iced::Subscription::none()
             },
             self.home_state.subscription().map(Message::Home),
-            // The Automations page and the Settings custom-tools area re-read their source
-            // while shown; the tick is page-gated so a page nobody is looking at reads nothing.
+            // The Automations page and the Settings custom-tools area re-read while shown.
             match self.page {
                 Page::Automations => iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL)
                     .map(|_| Message::Automations(automations::AutomationsMessage::Tick)),
@@ -2910,27 +2606,23 @@ impl Dashboard {
             iced::Subscription::run(git_file_changes_subscription),
             // Pipeline auto-commits are ref-only changes the watcher misses.
             iced::Subscription::run(git_commit_subscription),
-            // The standalone 60s remote-sync tick, which also recovers ref-only and
-            // commit-only changes.
+            // The standalone 60s remote-sync tick, which also recovers ref-only changes.
             iced::time::every(git::REMOTE_REFRESH_INTERVAL)
                 .map(|_| Message::Git(git::GitMessage::PeriodicSyncTick)),
-            // The provider gate: the picker opens while nothing is configured and closes once
-            // something is, whichever route configured or removed it.
+            // The provider gate: the picker opens while nothing is configured, closes once
+            // something is.
             provider_gate_tick(),
             // Board tickets from CDC deltas instead of a 1s full re-poll.
             iced::Subscription::run(board_change_subscription),
-            // Workspaces change-stream subscription: a full map reload whenever a workspaces row
-            // changes (or the stream lags / the baseline fires).
+            // Workspaces change-stream: a full map reload whenever a row changes (or the stream
+            // lags).
             iced::Subscription::run(workspaces_cdc_subscription),
-            // Re-list the Settings users on a users/user_channels row change (or a lag —
-            // a full re-list is its own recovery).
+            // Re-list the Settings users on a users/user_channels change (a lag re-lists too).
             iced::Subscription::run(users_cdc_subscription),
             iced::Subscription::run(user_channels_cdc_subscription),
-            // Coalesces agent/non-agent registry, live transcript and voice-status
-            // broadcasts into one re-render, driving Running Agents and the footer.
+            // Coalesces registry, transcript and voice-status broadcasts into one re-render.
             iced::Subscription::run(runtime_change_subscription),
-            // The diff state's own shortcuts and auto-refresh, only while its view is
-            // open: the foreign view owns it while shown, so the two never both subscribe.
+            // The diff state's own shortcuts and auto-refresh, only while its view is open.
             if self.foreign_workspace.is_some() {
                 self.foreign_diff_state
                     .subscription()
@@ -2944,16 +2636,14 @@ impl Dashboard {
     }
 }
 
-/// Emits [`Message::Shutdown`] when the shutdown token fires (self-update restart,
-/// SIGTERM/SIGINT, the end of a drain) and [`Message::DrainStarted`] when the drain window
-/// begins — the token does not fire on the first signal, so input needs a separate signal to
-/// be disabled while the drain runs.
+/// Emits [`Message::Shutdown`] when the token fires and [`Message::DrainStarted`] when the drain
+/// begins — the token does not fire on the first signal.
 fn shutdown_subscription() -> impl futures_util::Stream<Item = Message> {
     use iced::futures::channel::mpsc;
     iced::stream::channel(1, |mut output: mpsc::Sender<Message>| async move {
         let token = crate::shutdown::shutdown_token();
-        // A drain always precedes the token in the two-signal protocol, but the token can
-        // fire without a drain on the force-cancel paths.
+        // A drain always precedes the token, but the token can fire without a drain on the
+        // force-cancel paths.
         tokio::select! {
             () = crate::shutdown::drain_wait() => {
                 let _ = output.try_send(Message::DrainStarted);
@@ -2965,33 +2655,27 @@ fn shutdown_subscription() -> impl futures_util::Stream<Item = Message> {
     })
 }
 
-/// Record `route` as the exit route where the ask has wording of its own — a platform quit
-/// passes its label, a close passes `None`, which leaves the record alone. Nothing is shown
-/// for it (see `shutdown::EXIT_TRIGGER`), so it is set for accuracy, not reporting.
+/// Record `route` as the exit route where the ask has wording of its own; nothing is shown for it.
 fn record_exit_route(route: Option<&'static str>) {
     if let Some(route) = route {
         crate::shutdown::record_exit_trigger(route);
     }
 }
 
-/// The provider gate's clock (see [`Dashboard::sync_provider_gate`]): frequent enough that a
-/// provider configured or removed elsewhere reaches the window within a second.
+/// The provider gate's clock: a provider configured elsewhere reaches the window within a second.
 const PROVIDER_GATE_INTERVAL: Duration = Duration::from_secs(1);
 
 fn provider_gate_tick() -> iced::Subscription<Message> {
     iced::time::every(PROVIDER_GATE_INTERVAL).map(|_| Message::ProviderCheck)
 }
 
-/// The window follows the pointer for the rest of the gesture: the shared action behind the footer,
-/// the splash's chrome and the provider picker's heading.
+/// The window follows the pointer for the rest of the gesture.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn drag_window() -> Task<Message> {
     iced::window::latest().and_then(iced::window::drag)
 }
 
-/// Turns an ordinary platform quit — one of the asks [`Message::QuitRequested`] names — into
-/// that message, from the channel the quit source fills
-/// ([`crate::shutdown::install_stop_request_sources`], before iced runs).
+/// Turns an ordinary platform quit into [`Message::QuitRequested`], from the quit source's channel.
 fn quit_requests_subscription() -> impl futures_util::Stream<Item = Message> {
     use futures_util::SinkExt;
     use iced::futures::channel::mpsc;
@@ -3000,8 +2684,7 @@ fn quit_requests_subscription() -> impl futures_util::Stream<Item = Message> {
             return;
         };
         while requests.recv().await.is_some() {
-            // Backpressure, not a dropped request: the next quit gesture during a drain is
-            // what forces the exit, so it must not be lost to a full channel.
+            // Backpressure, not a dropped request: the next quit during a drain forces the exit.
             if output.send(Message::QuitRequested).await.is_err() {
                 return;
             }
@@ -3010,9 +2693,7 @@ fn quit_requests_subscription() -> impl futures_util::Stream<Item = Message> {
 }
 
 /// Turns the ways into the window from outside it into their messages: the tray icon's click and a
-/// second launch's request bring it forward, the tray menu's item is an ordinary exit request.
-/// Source: [`crate::window_requests`], filled before iced runs. The platform's handlers only
-/// enqueue, so its menu tracking is never held up by the interface.
+/// second launch bring it forward, the tray menu's item exits.
 fn window_requests_subscription() -> impl futures_util::Stream<Item = Message> {
     use futures_util::SinkExt;
     use iced::futures::channel::mpsc;
@@ -3021,8 +2702,6 @@ fn window_requests_subscription() -> impl futures_util::Stream<Item = Message> {
             return;
         };
         while let Some(request) = requests.recv().await {
-            // Backpressure, not a dropped gesture: the next quit during a drain is what
-            // forces the exit, so it must not be lost to a full channel.
             if output
                 .send(Message::WindowRequested(request))
                 .await
@@ -3034,8 +2713,8 @@ fn window_requests_subscription() -> impl futures_util::Stream<Item = Message> {
     })
 }
 
-/// What a freshly created window still needs from its platform: macOS hides the title strip before
-/// it is shown, Windows takes its taskbar and Alt-Tab icons.
+/// What a freshly created window still needs from its platform: macOS hides the title strip,
+/// Windows sets its icons.
 #[cfg_attr(not(target_os = "windows"), expect(unused_variables))]
 fn window_ready(id: window::Id) -> Task<Message> {
     #[cfg(target_os = "macos")]
@@ -3052,11 +2731,7 @@ fn window_ready(id: window::Id) -> Task<Message> {
     }
 }
 
-/// Emits [`Message::RuntimeChanged`] (coalesced) when a source the GUI renders directly
-/// changes: the agent registries, live transcript, voice status, the MCP status list, or the update
-/// availability behind the update entry. Source warmed in `main` (see [`init_board_change_tx`]). A
-/// burst of per-message and per-tool-call events collapses into one trailing message per
-/// [`RUNTIME_REFRESH_COALESCE`] window — only "something changed" matters for a re-render.
+/// Emits [`Message::RuntimeChanged`] (coalesced) when a source the GUI renders directly changes.
 fn runtime_change_subscription() -> impl futures_util::Stream<Item = Message> {
     common::coalesced_broadcast_producer(
         128,
@@ -3066,8 +2741,7 @@ fn runtime_change_subscription() -> impl futures_util::Stream<Item = Message> {
     )
 }
 
-/// Emits [`Message::Git`] with [`GitMessage::FileChanged`] when workspace files change, from
-/// the watcher thread's non-blocking broadcast ([`init_board_change_tx`]).
+/// Emits [`Message::Git`] with [`GitMessage::FileChanged`] when workspace files change.
 fn git_file_changes_subscription() -> impl futures_util::Stream<Item = Message> {
     use iced::futures::channel::mpsc;
     common::broadcast_stream_producer(
@@ -3083,8 +2757,8 @@ fn git_file_changes_subscription() -> impl futures_util::Stream<Item = Message> 
     )
 }
 
-/// Emits [`Message::Git`] with [`GitMessage::PipelineCommit`]: a ref-only change the watcher
-/// never reports, going through [`GitState`]'s path-matched handler.
+/// Emits [`Message::Git`] with [`GitMessage::PipelineCommit`]: a ref-only change the watcher never
+/// reports.
 fn git_commit_subscription() -> impl futures_util::Stream<Item = Message> {
     use iced::futures::channel::mpsc;
     common::broadcast_stream_producer(
@@ -3100,9 +2774,8 @@ fn git_commit_subscription() -> impl futures_util::Stream<Item = Message> {
     )
 }
 
-/// Emits [`BoardMessage::TicketChanged`] CDC deltas, or [`BoardMessage::BoardRefreshNeeded`]
-/// after a lag that lost one. Source: [`crate::db::cdc`]'s tickets sender, warmed by
-/// [`crate::gui::init_board_change_tx`].
+/// Emits [`BoardMessage::TicketChanged`] CDC deltas, or [`BoardMessage::BoardRefreshNeeded`] after
+/// a lag.
 fn board_change_subscription() -> impl futures_util::Stream<Item = Message> {
     use iced::futures::channel::mpsc;
     common::broadcast_stream_producer(
@@ -3110,8 +2783,8 @@ fn board_change_subscription() -> impl futures_util::Stream<Item = Message> {
         crate::db::cdc::ticket_sender_lock(),
         |output: &mut mpsc::Sender<Message>, event: Option<crate::db::cdc::ChangeEvent>| {
             Box::pin(async move {
-                // Awaited send (backpressure): a full or lagged channel triggers a refresh
-                // rather than silently dropping a delta.
+                // Awaited send: a full or lagged channel triggers a refresh rather than dropping a
+                // delta.
                 let msg = Message::Board(match event {
                     Some(ev) => board::BoardMessage::TicketChanged(Box::new(ev)),
                     None => board::BoardMessage::BoardRefreshNeeded,
@@ -3122,13 +2795,10 @@ fn board_change_subscription() -> impl futures_util::Stream<Item = Message> {
     )
 }
 
-/// Emits [`Message::WorkspacesCdcChanged`] for a full map reload, from
-/// [`crate::db::cdc`]'s workspaces sender ([`init_board_change_tx`]).
+/// Emits [`Message::WorkspacesCdcChanged`] for a full map reload.
 ///
-/// It opens with one synthetic BASELINE event, so a full read happens at stream start. The
-/// subscription lives only in the post-boot `ready` branch, so the baseline lands after `Boot`
-/// set `ready` and is never swallowed by the pre-boot no-op. A delta and a lag both mean a
-/// full reload, which is its own lag recovery.
+/// It opens with one synthetic BASELINE event, so a full read happens at stream start, and the
+/// subscription lives only in the post-boot `ready` branch.
 fn workspaces_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
     use iced::futures::channel::mpsc;
     futures_util::stream::once(async { Message::WorkspacesCdcChanged }).chain(
@@ -3137,8 +2807,8 @@ fn workspaces_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
             crate::db::cdc::workspace_sender_lock(),
             |output: &mut mpsc::Sender<Message>, _event: Option<crate::db::cdc::ChangeEvent>| {
                 Box::pin(async move {
-                    // Awaited send (backpressure): a dropped reload trigger would leave
-                    // the workspace picker stale until the next event.
+                    // Awaited send: a dropped trigger would leave the picker stale until the next
+                    // event.
                     let _ =
                         futures_util::SinkExt::send(output, Message::WorkspacesCdcChanged).await;
                 })
@@ -3147,12 +2817,10 @@ fn workspaces_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
     )
 }
 
-/// Emits [`Message::UsersCdcChanged`] when a users row changes or the stream lags: the re-list
-/// and the DB read-back that follow are each their own recovery.
+/// Emits [`Message::UsersCdcChanged`] when a users row changes or the stream lags.
 ///
 /// It opens with one synthetic BASELINE event, like [`workspaces_cdc_subscription`]: a switch
-/// written between the boot selection read and this stream's first poll would otherwise be
-/// missed for the rest of the run. Source: [`crate::db::cdc`]'s users sender, warmed in `main`.
+/// written before the first poll would otherwise be missed.
 fn users_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
     use iced::futures::channel::mpsc;
     futures_util::stream::once(async { Message::UsersCdcChanged }).chain(
@@ -3161,8 +2829,8 @@ fn users_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
             crate::db::cdc::users_sender_lock(),
             |output: &mut mpsc::Sender<Message>, _event: Option<crate::db::cdc::ChangeEvent>| {
                 Box::pin(async move {
-                    // Awaited send: a dropped trigger would leave the list stale
-                    // until the next event (same rationale as the board stream).
+                    // Awaited send: a dropped trigger would leave the list stale until the next
+                    // event.
                     let _ = futures_util::SinkExt::send(output, Message::UsersCdcChanged).await;
                 })
             },
@@ -3170,8 +2838,7 @@ fn users_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
     )
 }
 
-/// Emits [`Message::UsersCdcChanged`] when a user_channels row changes or the stream lags (a
-/// bind/unbind updates it). Source: [`crate::db::cdc`]'s user_channels sender, warmed in `main`.
+/// Emits [`Message::UsersCdcChanged`] when a user_channels row changes or the stream lags.
 fn user_channels_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
     use iced::futures::channel::mpsc;
     common::broadcast_stream_producer(
@@ -3179,43 +2846,33 @@ fn user_channels_cdc_subscription() -> impl futures_util::Stream<Item = Message>
         crate::db::cdc::user_channels_sender_lock(),
         |output: &mut mpsc::Sender<Message>, _event: Option<crate::db::cdc::ChangeEvent>| {
             Box::pin(async move {
-                // Awaited send: a dropped trigger would leave the list stale until the
-                // next event (same rationale as the board stream).
+                // Awaited send: a dropped trigger would leave the list stale until the next event.
                 let _ = futures_util::SinkExt::send(output, Message::UsersCdcChanged).await;
             })
         },
     )
 }
 
-/// A window action the app performs for itself, the platform's title bar being hidden on macOS
-/// and Windows ([`Dashboard::footer_bar`], [`Dashboard::window_chrome`],
-/// [`Dashboard::floating_window_control`]).
+/// A window action the app performs for itself, the platform's title bar being hidden on macOS and
+/// Windows.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum WindowAction {
-    /// The window follows the pointer: a press none of the surface's own entries claimed starts
-    /// this.
     Drag,
-    /// The platform's own close, which on these platforms hides the window
-    /// ([`Dashboard::close_window`]).
     Close,
 }
 
-/// One footer entry: the element it draws and the width it takes. iced measures nothing for us,
-/// so each entry reports its own width and [`footer_plan`] drops whole entries until what is left
-/// fits the window.
+/// One footer entry: the element it draws and the width it takes; iced measures nothing for us.
 struct FooterEntry<'a> {
     width: f32,
     element: Element<'a, Message>,
 }
 
-/// The footer's entries at one render, grouped by the order [`footer_plan`] gives them up.
+/// The footer's entries at one render, in the order [`footer_plan`] gives them up.
 struct FooterParts<'a> {
-    /// The entries that are never dropped: Settings, the update entry when one is offered, and
-    /// the "Workspaces unavailable" pill when the picker's read failed.
+    /// The entries that are never dropped: Settings, the update entry, and the failure pill.
     head: Vec<FooterEntry<'a>>,
-    /// The workspace picker's own width, or `None` when there is no picker to draw. The control is
-    /// built from the plan, because the plan may shorten its label.
+    /// The workspace picker's own width, or `None` when there is no picker.
     picker: Option<f32>,
     /// The pipeline's two switches: kept while space allows.
     toggles: Vec<FooterEntry<'a>>,
@@ -3227,7 +2884,6 @@ struct FooterParts<'a> {
     agents: Vec<FooterEntry<'a>>,
 }
 
-/// What the footer draws at a given window width.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct FooterPlan {
     /// The workspace picker's control width, shortened only when nothing else is left to give.
@@ -3238,7 +2894,7 @@ struct FooterPlan {
 }
 
 impl FooterParts<'_> {
-    /// The footer's width under `plan`: its side padding, the entries it keeps and their spacings.
+    /// The footer's width under `plan`: side padding, the entries it keeps and their spacings.
     fn width(&self, plan: &FooterPlan) -> f32 {
         let mut left: Vec<f32> = self.head.iter().map(|entry| entry.width).collect();
         if let Some(picker) = plan.picker {
@@ -3265,11 +2921,8 @@ impl FooterParts<'_> {
     }
 }
 
-/// What the footer draws at `width` px, giving way in the order of sacrifice: the git block and
-/// the voice status first, then the two pipeline switches, and only then the picker's own label.
-/// The protected entries — Settings, the update entry, the "Workspaces unavailable" pill and the
-/// running-agent badges — are never dropped, so a window too narrow for even those shortens the
-/// picker down to its own minimum footprint instead of losing one of them.
+/// What the footer draws at `width` px, giving way in order: the git block and voice status, then
+/// the pipeline switches, then the picker's own label. The protected entries are never dropped.
 fn footer_plan(parts: &FooterParts<'_>, width: f32) -> FooterPlan {
     let mut plan = FooterPlan {
         picker: parts.picker,
@@ -3292,17 +2945,14 @@ fn footer_plan(parts: &FooterParts<'_>, width: f32) -> FooterPlan {
     if parts.width(&plan) <= width {
         return plan;
     }
-    // Nothing else is left to give: the picker takes whatever the protected entries leave, the
-    // gap that separates it from them included — a plan that ignores that gap overflows by it.
-    // Narrowed this way the menu's background narrows with the control, but its entries are drawn
-    // at their own width, so no workspace name is cut.
+    // Nothing else is left to give: the picker takes what the protected entries leave, the gap
+    // before it included.
     let rest = parts.width(&FooterPlan {
         picker: Some(0.0),
         ..plan
     });
     let available = (width - rest).max(0.0);
-    // The picker is how the owner switches project, so it never disappears: below its own
-    // minimum footprint it keeps that footprint and the shortened label.
+    // The picker never disappears: below its minimum footprint it keeps it and shortens the label.
     plan.picker = plan
         .picker
         .map(|natural| natural.min(available.max(WORKSPACE_PICKER_WIDTH)));
@@ -3310,10 +2960,8 @@ fn footer_plan(parts: &FooterParts<'_>, width: f32) -> FooterPlan {
 }
 
 impl Dashboard {
-    /// A view with no footer — the start-up splash, a failed boot, the provider picker — with the
-    /// window's own chrome above it: its control at the top. `draggable` adds the whole-surface
-    /// drag area the splash wants; the picker, full of fields, keeps presses for carets and drags
-    /// by its heading instead.
+    /// A view with no footer — the splash, a failed boot, the provider picker — with the window's
+    /// chrome above it.
     fn window_chrome(view: Element<'_, Message>, draggable: bool) -> Element<'_, Message> {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -3334,8 +2982,7 @@ impl Dashboard {
     }
 
     /// The control floating in the window's top-left corner: the back button on every page but the
-    /// chat, and on the chat the hide control where the platform has one. The two never share a
-    /// page. It is drawn over the page, never beside it: no page leaves a band clear for it.
+    /// chat, the hide control on it.
     #[cfg_attr(
         any(target_os = "macos", target_os = "windows"),
         expect(
@@ -3353,11 +3000,8 @@ impl Dashboard {
         Some(Self::floating_window_control())
     }
 
-    /// The window's hide control, floating over the chat's top-left corner where the title bar is
-    /// hidden: the only in-app way to hide the window, so the chat is where it lives. Its box is
-    /// [`WINDOW_CONTROL_WIDTH`] by [`WINDOW_CONTROL_HEIGHT`]. The platform rounds the window's own
-    /// corner over it, and the control rounds its opposite corner with the same radius
-    /// ([`theme::window_control_button`]).
+    /// The window's hide control, over the chat's top-left corner where the title bar is hidden:
+    /// the only in-app way to hide the window.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn floating_window_control() -> Element<'static, Message> {
         widgets::icon_tooltip_button(
@@ -3378,10 +3022,8 @@ impl Dashboard {
         )
     }
 
-    /// The back button: the chat's corner on every other page, shaped exactly like the hide control
-    /// it replaces there — the same box, the same corner treatment
-    /// ([`theme::window_control_button`]). It presses what Escape presses
-    /// ([`Self::process_escape`]), so a page's own dialog closes before the chat is reached.
+    /// The back button: shaped like the hide control it replaces and pressing what Escape presses,
+    /// so a page's own dialog closes first.
     fn floating_back_control() -> Element<'static, Message> {
         widgets::icon_tooltip_button(
             container(
@@ -3408,9 +3050,7 @@ impl Dashboard {
         )
     }
 
-    /// The window's chrome — the start-up splash, a failed boot — with the cross: the app does
-    /// not run there, so the press quits. Inset from the corner far enough to sit clear of the
-    /// window's rounded edge.
+    /// The window's chrome with the cross: the app does not run there, so the press quits.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn chrome_window_control() -> Element<'static, Message> {
         container(widgets::icon_tooltip_button(
@@ -3427,7 +3067,6 @@ impl Dashboard {
         .into()
     }
 
-    /// The pipeline's two switches — the only in-window ones — while a workspace resolves.
     fn footer_toggle_entries(&self) -> Vec<FooterEntry<'static>> {
         if self.resolved_workspace().is_none() {
             return Vec::new();
@@ -3469,9 +3108,8 @@ impl Dashboard {
         vec![maintainer, pause]
     }
 
-    /// The failure the footer picker must show in place of its dropdown: a failed map read
-    /// that left nothing to pick. A read that failed but kept a usable map keeps the working
-    /// picker — the Settings list shows that failure.
+    /// The failure the footer picker shows in place of its dropdown: a failed read with nothing to
+    /// pick.
     fn picker_failure<'a>(&'a self, options: &[widgets::PickOption]) -> Option<&'a str> {
         if options.is_empty() {
             self.workspaces_error.as_deref()
@@ -3480,18 +3118,14 @@ impl Dashboard {
         }
     }
 
-    /// Footer workspace picker: managed workspaces only, persisted by
-    /// [`Self::select_workspace`]. It is offered even for a single workspace, since this is the
-    /// only place a workspace is chosen, and `width` is its own unless the footer's plan had to
-    /// shorten it. A failed read with nothing to pick leaves the static, non-selectable
-    /// "Workspaces unavailable" pill [`Self::footer_parts`] draws in its place.
+    /// Footer workspace picker: managed workspaces only, persisted by [`Self::select_workspace`].
+    /// Offered even for a single workspace, since this is the only place one is chosen.
     fn render_workspace_picker(
         &self,
         options: &[widgets::PickOption],
         width: f32,
     ) -> Element<'_, Message> {
-        // A dangling persisted value renders no highlight; a personal selection renders the
-        // placeholder.
+        // A dangling persisted value renders no highlight; a personal selection the placeholder.
         let selected = self
             .selected_workspace_name
             .as_deref()
@@ -3510,12 +3144,9 @@ impl Dashboard {
         )
     }
 
-    /// The self-update confirmation modal (opened by [`Message::UpdateBot`], confirmed by
-    /// [`Message::ConfirmUpdate`]), or a type-stable placeholder when closed.
-    ///
-    /// Its text is the real sequence: the update runs in the background while the system keeps
-    /// working, then in-flight work drains, databases are checkpointed, and the app restarts
-    /// and resumes. The window closing is the success signal.
+    /// The self-update confirmation modal, or a type-stable placeholder when closed. Its text is
+    /// the real sequence: the update runs in the background, work drains, databases are
+    /// checkpointed.
     fn render_update_confirm(&self) -> Element<'_, Message> {
         if !self.show_update_confirm {
             // The Stack type stays stable across open/close (see `empty_stack_placeholder`).
@@ -3558,7 +3189,6 @@ impl Dashboard {
         )
     }
 
-    /// One footer entry: `glyph` in `theme::TEXT_24` and `color`, its tooltip above, its press.
     fn footer_entry(
         glyph: iced::widget::Text<'static, iced::Theme, iced::Renderer>,
         color: iced::Color,
@@ -3593,16 +3223,12 @@ impl Dashboard {
         )
     }
 
-    /// The self-update entry: the refresh glyph, its tooltip and its press (none while an update
-    /// is in flight), or `None` when no update is offered.
-    ///
-    /// Visibility comes entirely from the shared availability cache, with no platform gate: a
-    /// downloaded copy puts this system's ready-made file at the standard location everywhere,
-    /// and replacing a file in use is the platform's own rename-aside.
+    /// The self-update entry: the refresh glyph, its tooltip and its press, or `None` when no
+    /// update is offered; visibility comes from the shared cache, with no platform gate.
     fn footer_update_entry() -> Option<FooterEntry<'static>> {
         let availability = crate::self_update::update_availability();
-        // Shown while an update is in flight even if `available` was transiently clobbered,
-        // so "Updating…" is never hidden mid-update.
+        // Shown while an update is in flight even if `available` was transiently clobbered, so
+        // "Updating…" is never hidden mid-update.
         if !availability.available && !availability.in_progress {
             return None;
         }
@@ -3662,7 +3288,6 @@ impl Dashboard {
         })
     }
 
-    /// One sync metric: its glyph and its count.
     fn sync_metric_entry(
         icon: iced::widget::text::Text<'_, iced::Theme, iced::Renderer>,
         count: usize,
@@ -3688,14 +3313,10 @@ impl Dashboard {
     }
 
     /// The git sync control: the commits a push would carry (destination in the tooltip) and the
-    /// commits a pull would take from the branch's update source.
+    /// commits a pull would take.
     ///
-    /// Shown whenever there is anything to push or pull — a pushable branch is never hidden
-    /// because its upstream is fetch-only or absent, and a destination that could not be asked
-    /// reports the commits it carries — and whenever no remote can take the branch, so it can
-    /// say why; a branch with somewhere to push and nothing to move hides it. The pull metric
-    /// appears only when pressing would pull, since a publish skips the update step. Icons are
-    /// lucide at 16px, the number text's size, so all elements share a baseline.
+    /// Shown whenever there is anything to push or pull, and whenever no remote can take the
+    /// branch.
     fn git_sync_entry(&self) -> Option<FooterEntry<'_>> {
         let state = self.git_state.remote_state()?;
         if !state.has_sync_work() {
@@ -3731,8 +3352,6 @@ impl Dashboard {
         })
     }
 
-    /// The sync control's metrics: the commits a push would carry and, when pressing would pull,
-    /// the commits a pull would take; a branch with nowhere to push says so instead.
     fn git_sync_parts(state: &GitRemoteState, publish: bool) -> Vec<FooterEntry<'_>> {
         let mut parts: Vec<FooterEntry<'_>> = Vec::new();
         match &state.push {
@@ -3762,8 +3381,8 @@ impl Dashboard {
             }
             GitPushDestination::Target(_) => {}
         }
-        // The spacer separates the push count from the pull count; with nothing to push the
-        // row starts at the pull metric, so it must not lead.
+        // The spacer separates the push count from the pull count; with nothing to push it must not
+        // lead.
         if state.behind > 0 && !publish {
             if !parts.is_empty() {
                 parts.push(FooterEntry {
@@ -3779,8 +3398,6 @@ impl Dashboard {
         parts
     }
 
-    /// The sync control's tooltip: what pressing would move, and why nothing can move when the
-    /// branch has nowhere to push.
     fn git_sync_tooltip(state: &GitRemoteState, publish: bool) -> String {
         match &state.push {
             GitPushDestination::Target(target) => {
@@ -3791,9 +3408,7 @@ impl Dashboard {
                         target.remote, target.commits
                     )
                 } else if let DestinationProbe::Unknown { failure } = &target.probe {
-                    // Reaching the remote and being told no is not the same as not reaching
-                    // it: the classified reason says which, and a probe that never ran
-                    // claims nothing.
+                    // Reaching the remote and being told no is not the same as not reaching it.
                     let why = failure.as_ref().map_or_else(
                         || "it was not asked just now".to_string(),
                         GitFailure::short,
@@ -3828,8 +3443,6 @@ impl Dashboard {
         }
     }
 
-    /// The git diff stats button (+X/−Y, clickable -> diff modal), `None` when there are no
-    /// changes to report (nor any oversized/binary untracked file or cap omission).
     fn git_diff_stats_entry(&self) -> Option<FooterEntry<'_>> {
         let stats = self.git_state.diff_stats()?;
         let tooltip_text: Cow<'static, str> = stats.omitted_note().map_or_else(
@@ -3856,8 +3469,7 @@ impl Dashboard {
         })
     }
 
-    /// The git block: divider, branch, sync, diff stats. `None` while nothing is resolved —
-    /// the path [`Self::sync_workspace_surfaces`] owns *is* the resolution.
+    /// The git block: divider, branch, sync, diff stats. `None` while nothing is resolved.
     fn footer_git_entry(&self) -> Option<FooterEntry<'_>> {
         if !self.git_state.has_filesystem_path() {
             return None;
@@ -3880,8 +3492,6 @@ impl Dashboard {
         })
     }
 
-    /// Roles with agents running and how many of each, ordered by role name — the one grouping
-    /// every running-agent indicator is built from.
     fn running_roles() -> Vec<(Role, usize)> {
         let handles = crate::agent::registry::AGENT_REGISTRY.list();
         let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
@@ -3894,8 +3504,8 @@ impl Dashboard {
             .collect()
     }
 
-    /// One role's badge: its icon in its badge colour, `×N` once more than one agent of the role
-    /// runs, and the width it takes in the footer's indicator row, which the width plan needs.
+    /// One role's badge: its icon in its badge colour, `×N` once more than one agent runs, and its
+    /// width.
     fn running_role_indicator(role: Role, count: usize) -> FooterEntry<'static> {
         let (color, _bg) = theme::role_badge_color_for(&role);
         let icon = theme::role_icon(&role).size(theme::TEXT_24).color(color);
@@ -3927,7 +3537,6 @@ impl Dashboard {
         }
     }
 
-    /// The footer's running-agent indicators, one per running role; empty when no agent runs.
     fn footer_agent_entries() -> Vec<FooterEntry<'static>> {
         Self::running_roles()
             .into_iter()
@@ -3935,10 +3544,8 @@ impl Dashboard {
             .collect()
     }
 
-    /// The wording for a [`VoiceStatus`], drawn by the footer's own label without the glyph
-    /// [`Self::voice_status_icon`] draws. `None` for a plain voice-off, which the footer hides;
-    /// [`VoiceStatus::ReenrollRequired`] keeps its label even though the toggle is off, because it
-    /// names the action the owner has to take.
+    /// The wording for a [`VoiceStatus`], drawn without the glyph. `None` for a plain voice-off;
+    /// [`VoiceStatus::ReenrollRequired`] keeps its label because it names the action to take.
     fn voice_status_label(status: &VoiceStatus) -> Option<String> {
         Some(match status {
             VoiceStatus::Disabled => return None,
@@ -3967,9 +3574,7 @@ impl Dashboard {
         })
     }
 
-    /// The footer's compact voice status: the glyph in front of its wording, `None` while there
-    /// is nothing to report (an idle listener is the normal condition). A [`VoiceStatus::Error`]
-    /// shows the actual error string.
+    /// The footer's compact voice status: the glyph and its wording, `None` when nothing to report.
     fn footer_voice_entry() -> Option<FooterEntry<'static>> {
         let status = crate::audio::voice::get_status();
         let label = Self::voice_status_label(&status)?;
@@ -3983,7 +3588,6 @@ impl Dashboard {
         })
     }
 
-    /// The glyph in front of a [`VoiceStatus`]: `ear`, or `pen-line` while transcribing.
     fn voice_status_icon(
         status: &VoiceStatus,
     ) -> iced::widget::text::Text<'static, iced::Theme, iced::Renderer> {
@@ -3994,7 +3598,6 @@ impl Dashboard {
         }
     }
 
-    /// The footer's entries at this render, with the widths [`footer_plan`] decides on.
     fn footer_parts(&self, options: &[widgets::PickOption]) -> FooterParts<'_> {
         let mut head = vec![self.footer_settings_entry()];
         if let Some(update) = Self::footer_update_entry() {
@@ -4017,9 +3620,7 @@ impl Dashboard {
         }
     }
 
-    /// The footer's stand-in for the workspace picker when the workspace read failed: a static
-    /// status pill. It is not a label that can shorten, so it keeps its width with the protected
-    /// entries rather than being clamped by [`footer_plan`].
+    /// The workspace picker's footer stand-in when its read failed: a pill that never shortens.
     fn footer_failure_pill(err: &str) -> FooterEntry<'_> {
         FooterEntry {
             width: WORKSPACE_PICKER_WIDTH,
@@ -4037,14 +3638,12 @@ impl Dashboard {
         }
     }
 
-    /// The footer bar: shown with the chat and with every page, and — where the title bar is
-    /// hidden — the window's drag surface.
+    /// The footer bar: shown with the chat and with every page, and the window's drag surface.
     fn footer_bar(&self) -> Element<'_, Message> {
         let footer = iced::widget::responsive(move |size| self.footer_view(size.width))
             .height(Length::Fixed(FOOTER_HEIGHT));
-        // The bar's own empty space — its side padding and the gaps between entries — drags the
-        // window: a press one of its entries claims never reaches the area, so the picker, the
-        // switches and every other control keep their clicks.
+        // The bar's own empty space drags the window: a press one of its entries claims never
+        // reaches the area.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         return mouse_area(footer)
             .on_press(Message::WindowAction(WindowAction::Drag))
@@ -4053,9 +3652,8 @@ impl Dashboard {
         footer.into()
     }
 
-    /// The footer at `width` px: Settings and the update entry, the workspace picker, the two
-    /// pipeline switches, the git block and the voice status from the left, the running-agent
-    /// indicators at the right. [`footer_plan`] decides which of them this width can hold.
+    /// The footer at `width` px: Settings and the update entry, the picker, the two switches, the
+    /// git block, the voice status, the indicators.
     fn footer_view(&self, width: f32) -> Element<'_, Message> {
         let options = managed_workspace_options(&self.workspaces);
         let parts = self.footer_parts(&options);
@@ -4072,8 +3670,7 @@ impl Dashboard {
         if plan.git {
             left.extend(parts.git.into_iter().map(|entry| entry.element));
         }
-        // The voice status sits beside the left row rather than in it: it carries its own side
-        // padding, so it takes no gap of the row's.
+        // The voice status sits beside the left row: it carries its own side padding.
         let voice: Element<'_, Message> = match parts.voice {
             Some(entry) if plan.voice => entry.element,
             _ => Space::new().width(0).into(),
@@ -4137,32 +3734,25 @@ pub struct WindowState {
     pub height: f32,
     pub x: i32,
     pub y: i32,
-    /// Whether a geometry was actually read from the state file rather than falling back to
-    /// [`WindowState::default`]: a saved geometry opens as it was saved — only where it still
-    /// lands on a monitor, and only when it is a placement at all ([`Self::is_fresh_origin`]) —
-    /// and a fresh one as [`WindowState::opening_size`] derives it.
+    /// Whether a geometry was actually read from the state file: a saved one opens as saved, where
+    /// it still lands on a monitor.
     #[serde(skip)]
     restored: bool,
 }
 
 impl WindowState {
-    /// The origin as saved (a fresh window's own value when nothing was saved).
     #[expect(clippy::cast_precision_loss)]
     const fn origin(&self) -> iced::Point {
         iced::Point::new(self.x as f32, self.y as f32)
     }
 
-    /// Whether the state file's position is the value a window has before any was reported — the
-    /// point the exit path writes when the owner never moved a fresh window. It is not a placement,
-    /// so a file holding it opens the way a fresh window does rather than somewhere derived from it.
+    /// Whether the state file's position is the value a window has before any was reported, which
+    /// is no placement.
     const fn is_fresh_origin(&self) -> bool {
         self.x == -1 && self.y == -1
     }
 
-    /// The origin the window opens at: the saved one when it lies on a monitor that exists now, the
-    /// primary monitor's work area corner when it does not, and a fresh window's own value
-    /// otherwise — a position that was never reported is not a placement. An unreadable monitor
-    /// list leaves the saved value as it is.
+    /// The origin the window opens at: the saved one when it lies on a monitor that exists now.
     fn opening_origin(&self, desktop: &screen::Desktop) -> iced::Point {
         if !self.restored || self.is_fresh_origin() || desktop.contains(self.origin()) {
             return self.origin();
@@ -4170,22 +3760,19 @@ impl WindowState {
         desktop.fallback_origin().unwrap_or_else(|| self.origin())
     }
 
-    /// The window's opening position ([`Self::opening_origin`]).
     #[must_use]
     pub fn position(&self, desktop: &screen::Desktop) -> iced::window::Position {
         iced::window::Position::Specific(self.opening_origin(desktop))
     }
 
     /// Whether the state file holds a size the owner left: a window minimized before it quit was
-    /// saved at 0×0, which is no size at all.
+    /// saved at 0×0.
     const fn has_saved_size(&self) -> bool {
         self.restored && self.width > 0.0 && self.height > 0.0
     }
 
-    /// The size the window opens at: a saved geometry exactly as saved, a fresh one from
-    /// [`fresh_size`] without the ticket column's share, so the chat's line length is the one it
-    /// has beside the column (the board's first read then settles the one width decision,
-    /// [`StartupWidth`]). A saved size that is no size at all opens as a fresh window does.
+    /// The size the window opens at: a saved geometry as saved, a fresh one without the ticket
+    /// column's share, so the chat's line length is the one it has beside the column.
     #[must_use]
     pub fn opening_size(&self, work_area: Option<iced::Size>) -> iced::Size {
         if self.has_saved_size() {
@@ -4203,18 +3790,15 @@ impl WindowState {
 const DEFAULT_WINDOW_WIDTH: f32 = 1200.0;
 const DEFAULT_WINDOW_HEIGHT: f32 = 760.0;
 
-/// The share of the screen's work area a fresh window may take on either side; the minimum below
-/// wins over it.
+/// The share of the work area a fresh window may take on either side; the minimum wins over it.
 const WORK_AREA_SHARE: f32 = 0.8;
 
-/// The window's minimum size, shared with the platform settings so neither the width
-/// [`WindowState::opening_size`] derives nor [`fresh_size`]'s cap goes below a usable window.
+/// The window's minimum size, shared with the platform settings.
 pub const MIN_WINDOW_WIDTH: f32 = 800.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 500.0;
 
-/// The fresh window's size with its ticket column: the default, capped to [`WORK_AREA_SHARE`] of
-/// the screen's work area on each side — the minimum wins over the cap — and left uncapped where
-/// the platform reports no work area.
+/// The fresh window's size with its ticket column: the default, capped to [`WORK_AREA_SHARE`] per
+/// side.
 #[must_use]
 fn fresh_size(work_area: Option<iced::Size>) -> iced::Size {
     let (width, height) = work_area.map_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT), |area| {
@@ -4226,8 +3810,7 @@ fn fresh_size(work_area: Option<iced::Size>) -> iced::Size {
     iced::Size::new(width.max(MIN_WINDOW_WIDTH), height.max(MIN_WINDOW_HEIGHT))
 }
 
-/// The width the ticket column takes of a window `width` px wide: its portion of the content
-/// area, which is what the chat gains back when the column is absent.
+/// The width the ticket column takes of a window `width` px wide: its portion of the content area.
 #[must_use]
 fn ticket_column_share(width: f32) -> f32 {
     width * f32::from(TICKET_COLUMN_PORTION)
@@ -4277,24 +3860,19 @@ fn save_window_state(pos: iced::Point, size: iced::Size) {
     }
 }
 
-/// How long after a look at the monitor list another rejected report waits before looking again: a
-/// drag that leaves every monitor reports many positions, and a display attached during it must
-/// still be found.
+/// How long after a look at the monitor list another rejected report waits.
 const MONITOR_REREAD: Duration = Duration::from_secs(1);
 
-/// Whether two reported origins are the same spot: the platform rounds the logical point it was
-/// given to whole device pixels, so its own echo can differ by less than one.
+/// Whether two reported origins are the same spot: the platform rounds to whole device pixels, so
+/// its own echo can differ by less than one.
 fn same_spot(a: iced::Point, b: iced::Point) -> bool {
     (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0
 }
 
-/// Reload the full workspace map from the store (CDC workspaces event, stream lag, toggle
-/// completion, a settings add/delete). A transient read failure — the one scoped retry in this
-/// path — is retried once after a short delay; if that fails too,
-/// [`Message::WorkspacesReloadFailed`] keeps the current map and renders the failure.
+/// Reload the full workspace map. A transient read failure is retried once; if that fails too,
+/// [`Message::WorkspacesReloadFailed`] keeps the map.
 async fn load_workspace_map(generation: u64) -> Message {
-    // A transient read failure: retry once after a short delay, then report it while
-    // keeping the current map.
+    // A transient read failure: retry once after a short delay, then report it and keep the map.
     let mut attempt = 0;
     let workspaces = loop {
         match read_workspace_map().await {
@@ -4324,13 +3902,10 @@ async fn read_workspace_map() -> anyhow::Result<HashMap<String, Workspace>> {
     Ok(list.into_iter().map(|ws| (ws.name.clone(), ws)).collect())
 }
 
-/// Resolve the boot selection against a freshly loaded map: the stored name when it is an
-/// existing project, otherwise [`crate::users::fallback_workspace_name`]'s pick (the one a
-/// deletion makes too), otherwise the personal name, the answer only when the map has no project.
-///
-/// `prev_selection` is [`crate::users::resolve_selected_workspace_name`]'s answer, so `None` is
-/// a failed read: it resolves like any unusable value (the boot must complete) and only decides
-/// whether the pick is stored.
+/// Resolve the boot selection against a freshly loaded map: the stored name when it is an existing
+/// project, otherwise [`crate::users::fallback_workspace_name`]'s pick, otherwise the personal
+/// name. A `None` `prev_selection` is a failed read: it resolves like any unusable value, since
+/// the boot must complete.
 #[must_use]
 fn resolve_workspace_selection(
     map: &HashMap<String, Workspace>,
@@ -4348,14 +3923,9 @@ fn resolve_workspace_selection(
 }
 
 /// Load the full map during boot and resolve the active project from the DB
-/// (`users.selected_workspace`, the single source of truth) via
-/// [`crate::users::resolve_selected_workspace_name`]: an empty or dangling selection lands on a
-/// project whenever one exists, the personal name only when none does.
-///
-/// `remember` is set when a successful stored-selection read differs from the resolved pick
-/// ([`Message::BootWorkspaces`]). The read travels to [`Dashboard::apply_boot_workspaces`]
-/// as-is: a failed boot read completes with an empty map, but the picker / Settings list render
-/// the failure. `generation` is captured at dispatch, so a reload that answered supersedes it.
+/// (`users.selected_workspace`): an empty or dangling selection lands on a project when one
+/// exists, the personal name only when none does. `remember` says whether the pick is written
+/// back.
 async fn load_workspace_options(generation: u64) -> Message {
     let user = crate::users::ADMIN_USER_NAME;
     // `None` — the read failed.
@@ -4381,30 +3951,23 @@ async fn load_workspace_options(generation: u64) -> Message {
     }
 }
 
-/// Read the admin's stored active workspace back from the DB (NULL/personal yields the
-/// canonical `personal:{user}`). `None` — the read failed; the live selection is kept.
+/// Read the admin's stored active workspace back from the DB (NULL/personal yields the canonical
+/// `personal:{user}`). `None` — the read failed.
 async fn read_active_workspace() -> Option<String> {
     crate::users::resolve_selected_workspace_name(crate::users::ADMIN_USER_NAME).await
 }
 
-/// The footer picker's width as it has always been: the floor a grown picker never goes under,
-/// and the whole width of the failure pill, which lists no names to measure.
+/// The footer picker's floor width, and the whole width of the failure pill.
 const WORKSPACE_PICKER_WIDTH: f32 = 140.0;
 
-/// The footer picker's text size, pinned because the width is measured at it — the render and the
-/// measurement must not drift apart.
+/// The footer picker's text size, pinned because the width is measured at it.
 const WORKSPACE_PICKER_TEXT_SIZE: f32 = theme::TEXT_16;
 
-/// The footer picker's padding (vertical, horizontal). The width is measured against the
-/// horizontal rung, so the two cannot drift apart.
+/// The footer picker's padding; the width is measured against the horizontal rung.
 const WORKSPACE_PICKER_PADDING: [f32; 2] = [theme::PAD_4, theme::PAD_8];
 
-/// The width the footer picker takes for `options`: the widest name it lists decides it, so the
-/// selected name neither wraps in the closed control nor spills outside it, and the open menu's
-/// own width follows the control's. A pick_list draws its label beside one text-size of handle
-/// inside its horizontal padding, so the label plus that allowance is the whole control. Below
-/// [`WORKSPACE_PICKER_WIDTH`] it keeps today's footprint. The placeholder is not measured: it is
-/// not a workspace name.
+/// The width the footer picker takes for `options`: the widest name decides it, so the selected
+/// name neither wraps nor spills.
 #[must_use]
 fn workspace_picker_width(options: &[widgets::PickOption]) -> f32 {
     let widest = options
@@ -4417,8 +3980,7 @@ fn workspace_picker_width(options: &[widgets::PickOption]) -> f32 {
     (label + handle_and_padding).max(WORKSPACE_PICKER_WIDTH)
 }
 
-/// The footer picker's options from the managed-workspace map, sorted by name; a personal
-/// workspace is never an option.
+/// The footer picker's options from the managed-workspace map, sorted by name.
 #[must_use]
 fn managed_workspace_options(map: &HashMap<String, Workspace>) -> Vec<widgets::PickOption> {
     let mut values: Vec<&Workspace> = map
@@ -4435,10 +3997,8 @@ fn managed_workspace_options(map: &HashMap<String, Workspace>) -> Vec<widgets::P
         .collect()
 }
 
-/// Reveal a path in the platform's file manager: Finder on macOS, Explorer on Windows, the
-/// containing folder on Linux (where `xdg-open` has no select verb). A directory works too —
-/// macOS and Windows select it in its parent, Linux opens that parent. The launchers report
-/// success and failure unreliably, so their outcome is never trusted.
+/// Reveal a path in the platform's file manager: Finder, Explorer, or the containing folder on
+/// Linux. The launchers' outcome is never trusted.
 fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -4480,8 +4040,8 @@ fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Open an address with the platform's own handler (fire-and-forget). The address is handed
-/// over as data — never to something that reads it as a command line.
+/// Open an address with the platform's own handler. The address is handed over as data, never as a
+/// command line.
 fn open_url(url: &str) {
     #[cfg(target_os = "windows")]
     shell_open(url);
@@ -4509,21 +4069,17 @@ fn open_url(url: &str) {
 
 /// Hand an address to the Windows shell as a *data* argument.
 ///
-/// `ShellExecuteExW` resolves it against the registered protocol and file associations and
-/// takes it whole in `lpFile`, with `lpParameters` and `lpVerb` NULL (forcing `open` would
-/// change what some addresses do), so `&`, `^`, `%`, `"`, `?`, `|` or a space in it is data,
-/// never a command or an argument — `SEE_MASK_DOENVSUBST` is left out so `%NAME%` is not
-/// expanded either. The launch runs on a detached throw-away thread, since the call is
-/// synchronous and `open_url` runs on the iced event-loop thread, which must not wait on the
-/// shell. An empty or whitespace-only address is not an address: nothing may be launched.
+/// `ShellExecuteExW` takes it whole in `lpFile`, with `lpParameters` and `lpVerb` NULL, so `&`,
+/// `^`, `%`, `"`, `?`, `|` or a space in it is data, never a command, and without
+/// `SEE_MASK_DOENVSUBST` `%NAME%` is not expanded. The launch runs on a detached thread: `open_url`
+/// must not block.
 #[cfg(target_os = "windows")]
 fn shell_open(address: &str) {
     if address.trim().is_empty() {
         return;
     }
     let address = address.to_owned();
-    // The NUL-terminated UTF-16 spelling the Win32 API takes; an interior NUL would end the
-    // string the shell sees.
+    // The NUL-terminated UTF-16 spelling the Win32 API takes; an interior NUL would end the string.
     let mut wide: Vec<u16> = address.encode_utf16().collect();
     wide.push(0);
     let spawned = std::thread::Builder::new()
@@ -4539,13 +4095,8 @@ fn shell_open(address: &str) {
 }
 
 /// One `ShellExecuteExW` call for the NUL-terminated UTF-16 `address`, on a thread whose COM
-/// apartment was just initialised: the single-threaded one the API documents for itself, which
-/// some shell extensions require. Returns the `GetLastError` code when the shell did not open
-/// the address.
-///
-/// `SEE_MASK_NOASYNC` is the one `fMask` flag needed: the API requires it of a caller without a
-/// message loop that does not outlive the call. No `SEE_MASK_*` suppression flag is set —
-/// whatever the shell shows for an address it cannot open is its own, and the code is logged.
+/// apartment was just initialised. Returns the `GetLastError` code when the shell did not open it.
+/// `SEE_MASK_NOASYNC` is required of a caller without a message loop.
 #[cfg(target_os = "windows")]
 fn shell_execute_address(address: &[u16]) -> Option<u32> {
     use windows_sys::Win32::Foundation::{FALSE, GetLastError};
@@ -4555,17 +4106,15 @@ fn shell_execute_address(address: &[u16]) -> Option<u32> {
     use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    // `CoInitializeEx` takes the flags as an unsigned word, while `windows-sys` types the
-    // constants as the signed `COINIT` alias.
+    // `CoInitializeEx` takes the flags as an unsigned word, while `windows-sys` types them as the
+    // signed `COINIT` alias.
     let coinit = u32::try_from(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
         .expect("COINIT flags are small positives");
-    // SAFETY: `pv_reserved` is required to be null, and the apartment is the one
-    // the API's own documentation names.
+    // SAFETY: `pv_reserved` is required to be null, and the apartment is the one the API documents.
     let apartment = unsafe { CoInitializeEx(std::ptr::null(), coinit) };
-    // SAFETY: all-zero is this struct's "nothing optional set" form. `cbSize`,
-    // `fMask`, `lpVerb`, `lpFile`, `lpParameters` and `nShow` are written below;
-    // every remaining member is an output, or an optional input whose NULL/zero
-    // means "not set".
+    // SAFETY: all-zero is this struct's "nothing optional set" form. `cbSize`, `fMask`, `lpVerb`,
+    // `lpFile`, `lpParameters` and `nShow` are written below; the rest are outputs or optional
+    // inputs whose NULL/zero means "not set".
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>())
         .expect("shell execute info fits in u32");
@@ -4574,11 +4123,11 @@ fn shell_execute_address(address: &[u16]) -> Option<u32> {
     info.lpFile = address.as_ptr();
     info.lpParameters = std::ptr::null();
     info.nShow = SW_SHOWNORMAL;
-    // SAFETY: `info` is fully initialised and its `lpFile` borrows `address`,
-    // which outlives the call.
+    // SAFETY: `info` is fully initialised and its `lpFile` borrows `address`, which outlives the
+    // call.
     let failed = unsafe { ShellExecuteExW(&raw mut info) } == FALSE;
-    // SAFETY: `GetLastError` takes no arguments, and it is read before any other
-    // call can overwrite the error the failed launch set.
+    // SAFETY: `GetLastError` takes no arguments, and it is read before any other call can overwrite
+    // it.
     let code = failed.then(|| unsafe { GetLastError() });
     if apartment >= 0 {
         // SAFETY: pairs with the successful `CoInitializeEx` above, on the same thread.
@@ -4601,7 +4150,6 @@ mod tests {
         }
     }
 
-    /// The map a workspace read reports for a comma-separated `names` list.
     fn ws_map(names: &str) -> HashMap<String, Workspace> {
         let mut map = HashMap::new();
         for name in names.split(',').filter(|name| !name.is_empty()) {
@@ -4617,8 +4165,8 @@ mod tests {
         dash
     }
 
-    /// The monitors a test desktop has, primary first: the primary at the origin with a menu bar
-    /// above its work area, one to its left with a negative origin, and one to its right.
+    /// The monitors a test desktop has, primary first: one at the origin, one to its left with a
+    /// negative origin, one to its right.
     fn desktop() -> screen::Desktop {
         screen::Desktop {
             monitors: Some(vec![
@@ -4650,7 +4198,6 @@ mod tests {
         }
     }
 
-    /// A window whose geometry was read from the state file.
     fn saved_at(x: i32, y: i32) -> WindowState {
         WindowState {
             width: 1000.0,
@@ -4672,8 +4219,6 @@ mod tests {
         Message::WindowOpened(iced::window::Id::unique(), position)
     }
 
-    /// A saved position opens where it was saved, on every monitor of the desktop — the one with a
-    /// negative origin and the second monitor included.
     #[test]
     fn a_saved_position_opens_exactly_where_it_was() {
         let desktop = desktop();
@@ -4698,7 +4243,6 @@ mod tests {
         }
     }
 
-    /// A saved position on no monitor at all opens at the primary work area's own corner.
     #[test]
     fn a_saved_position_off_every_monitor_opens_at_the_work_areas_corner() {
         let desktop = desktop();
@@ -4717,7 +4261,6 @@ mod tests {
         );
     }
 
-    /// The place Windows parks a minimized window is not a position the owner chose.
     #[test]
     fn a_minimized_windows_parking_spot_is_never_recorded() {
         let saved = iced::Point::new(100.0, 200.0);
@@ -4736,22 +4279,18 @@ mod tests {
 
     thread_local! {
         /// The monitor list a test's injected read answers with: a display attached after the
-        /// window opened, which the platform cannot be asked for from a test thread.
+        /// window opened.
         static ATTACHED: std::cell::RefCell<Option<screen::Desktop>> =
             const { std::cell::RefCell::new(None) };
     }
 
-    /// The read a test installs: [`ATTACHED`] when it set one, and an unreadable list otherwise.
+    /// The read a test installs: [`ATTACHED`] when it set one, an unreadable list otherwise.
     fn attached() -> screen::Desktop {
         ATTACHED
             .with(|slot| slot.borrow().clone())
             .unwrap_or_default()
     }
 
-    /// A report outside the cached monitors asks the platform for the list again — a display
-    /// attached since is not in the start-up snapshot — and the look is throttled rather than
-    /// taken once: the drag that leaves every monitor reports many positions, and a display
-    /// attached while it is under way must still be found.
     #[test]
     fn a_rejected_report_looks_at_the_monitor_list_again() {
         let mut dash = Dashboard::loading(&saved_at(100, 200), &desktop());
@@ -4775,7 +4314,7 @@ mod tests {
         );
 
         // A platform that has gone quiet is not believed: the report is judged against what was
-        // last known, never accepted because no list came back.
+        // last known.
         ATTACHED.with(|slot| *slot.borrow_mut() = None);
         drop(dash.update(moved(9000.0, 9000.0)));
         assert_eq!(
@@ -4784,15 +4323,15 @@ mod tests {
         );
     }
 
-    /// The look is throttled: the rest of a drag that leaves every monitor does not ask again, and
-    /// a recorded move arms the next look.
+    /// The look is throttled: the rest of a drag does not ask again, and a recorded move arms the
+    /// next look.
     #[test]
     fn the_look_at_the_monitor_list_is_throttled() {
         let mut dash = Dashboard::loading(&saved_at(100, 200), &desktop());
         dash.geometry.read_monitors = attached;
         drop(dash.update(opened(Some(iced::Point::new(100.0, 200.0)))));
-        // A look that has only just happened: the throttle holds whatever the clock does while the
-        // test runs, so the assertion does not rest on two updates landing inside one second.
+        // A look that has only just happened: the throttle holds whatever the clock does in the
+        // test.
         let just_looked = Instant::now() + MONITOR_REREAD;
         dash.geometry.monitors_read_at = Some(just_looked);
         drop(dash.update(moved(-32000.0, -32000.0)));
@@ -4820,8 +4359,6 @@ mod tests {
         );
     }
 
-    /// The provider picker covers the window: the footer, the shortcuts and the dashboard's own
-    /// dialogs behind it do nothing while it is up, and its own messages still reach it.
     #[test]
     fn the_provider_picker_covers_the_pages_behind_it() {
         let mut dash = ready_dashboard();
@@ -4852,7 +4389,6 @@ mod tests {
         );
     }
 
-    /// Escape leads back to the chat from every page that is not it, and never from it.
     #[test]
     fn escape_leads_back_to_the_chat() {
         let mut dash = ready_dashboard();
@@ -4875,8 +4411,6 @@ mod tests {
         assert_eq!(dash.page, Page::Home, "the chat stays the chat");
     }
 
-    /// The gate follows the configuration: no provider opens the picker, a configured one closes
-    /// it — whichever route configured or removed it.
     #[test]
     #[serial_test::serial(config_persist)]
     fn the_provider_gate_follows_the_configuration() {
@@ -4898,9 +4432,8 @@ mod tests {
         );
     }
 
-    /// The gate waits for a save in flight: the choice's rows are mirrored into `CONFIG` one at a
-    /// time, so a tick between them must not close the picker on a half-applied choice. The
-    /// picker's own answer is what closes it.
+    /// The gate waits for a save in flight: the choice's rows are mirrored one at a time, so a tick
+    /// between them must not close the picker.
     #[test]
     #[serial_test::serial(config_persist)]
     fn the_gate_waits_for_a_save_in_flight() {
@@ -4935,8 +4468,6 @@ mod tests {
         );
     }
 
-    /// A foreign project's commit opens read-only without re-pointing the picked workspace's own
-    /// change view.
     #[test]
     fn foreign_ticket_commit_diff_keeps_the_picked_view() {
         let mut dash = ready_dashboard();
@@ -4992,7 +4523,6 @@ mod tests {
         ));
     }
 
-    /// A workspace switch never touches the ticket sidebar's load failure or in-progress search.
     #[test]
     fn workspace_switch_leaves_the_ticket_sidebar_untouched() {
         let mut dash = ready_dashboard();
@@ -5011,9 +4541,9 @@ mod tests {
         assert_eq!(dash.board_state.search_results.len(), 1);
     }
 
-    /// The DB-sourced boot resolution: a stored project present in the map is restored and
-    /// nothing is written; a stored value naming no existing project lands on the fallback — the
-    /// first in the footer switcher's order — and that pick is remembered.
+    /// The DB-sourced boot resolution: a stored project present in the map is restored and nothing
+    /// is written; a stored value naming no project lands on the fallback, and that pick is
+    /// remembered.
     #[tokio::test]
     #[serial_test::serial(gui_admin_workspace)] // writes the shared seeded admin row
     async fn boot_workspace_options_resolve_from_db() {
@@ -5030,8 +4560,7 @@ mod tests {
             .expect("seed workspace");
 
         let store = crate::users::store();
-        // The guard restores the shared seeded admin row even when an assertion
-        // below panics.
+        // The guard restores the shared seeded admin row even when an assertion below panics.
         crate::users::test_util::with_admin_workspace_restored(async {
             // A managed stored workspace present in the map → restored as it is.
             store
@@ -5051,8 +4580,7 @@ mod tests {
             assert_eq!(restored_name, "boot_ws_gui");
             assert!(!remember, "a stored project is restored, not picked");
 
-            // A stored value no project carries → the fallback project, and the
-            // pick is remembered so the next read cannot undo it.
+            // A stored value no project carries → the fallback project, and the pick is remembered.
             store
                 .set_selected_workspace(crate::users::ADMIN_USER_NAME, Some("gone_ws_gui"))
                 .await

@@ -1,19 +1,14 @@
-//! A [`cosmic_text::Buffer`]-backed widget for rendering diff file content with syntax
-//! highlighting, gutter line numbers and per-line background tints.
+//! A [`cosmic_text::Buffer`]-backed widget for one diff file: syntax highlighting, gutter line
+//! numbers and per-line background tints.
 //!
-//! Each diff file gets its own [`DiffBufferWidget`]; file headers, binary placeholders and
-//! truncation warnings stay Iced widgets interleaved between them, and the whole panel is wrapped
-//! in an Iced scrollable — per-file buffers do NOT manage their own scroll.
+//! The buffer text excludes the gutter — each logical line is `"{prefix} {content}\n"` and hunk
+//! headers are full lines — and the gutter is drawn in `draw()` via `fill_text`, so it never
+//! repeats on wrapped continuations. Per-file buffers do NOT manage their own scroll.
 //!
-//! The buffer text excludes the gutter: each logical line is `"{prefix} {content}\n"` (`+`, `-` or
-//! ` ` in the prefix), and hunk headers are inserted as full text lines. The gutter is drawn
-//! entirely in `draw()` via `fill_text`, so it is never repeated on wrapped continuation lines.
-//!
-//! Shaping a large diff is expensive and the UI rebuilds on the modal's auto-refresh tick, so the
-//! shaped [`cosmic_text::Buffer`] is cached in widget state keyed on a content fingerprint plus the
-//! text-area width (see [`ShapeCacheKey`]); `draw()` processes only layout runs intersecting the
-//! visible viewport, so per-frame cost scales with visible content. The key is content-derived, so
-//! iced's position-based state reuse can never display stale content.
+//! Shaping is expensive and the modal's auto-refresh rebuilds the UI, so the shaped buffer is
+//! cached in widget state keyed on a content fingerprint plus the text-area width
+//! ([`ShapeCacheKey`]), and `draw()` processes only runs intersecting the viewport. The key is
+//! content-derived, so iced's position-based state reuse can never display stale content.
 
 use std::sync::Arc;
 
@@ -35,8 +30,7 @@ use super::text_rendering::{
 };
 use super::theme;
 
-/// Hunk header text color — the syntax-highlight palette entry for types
-/// ([`super::highlight::HighlightClass::Type`]).
+/// The syntax-highlight palette entry for types.
 const HUNK_HEADER_COLOR: Color = super::highlight::HighlightClass::Type.color();
 
 const ADDED_COLOR: Color = theme::STATUS_SUCCESS;
@@ -45,36 +39,24 @@ const REMOVED_COLOR: Color = theme::STATUS_ERROR;
 
 const CONTEXT_COLOR: Color = theme::TEXT_SECONDARY;
 
-/// Approximate pixel width of one monospace digit at [`GUTTER_FONT_SIZE`].
 const GUTTER_DIGIT_WIDTH: f32 = GUTTER_FONT_SIZE * 0.62;
 
 const SELECTION_COLOR: Color = theme::ACCENT_DIM;
 
-/// Pre-built data for rendering one diff file via [`DiffBufferWidget`]: all string formatting and
-/// span computation happens when this is built (on diff load / selection change), not per-frame.
+/// All string formatting and span computation happens at build time, not per-frame.
 pub struct DiffFileBuffer {
-    /// The full buffer text: hunk headers + prefixed diff lines, newline-terminated.
     pub text: String,
-    /// Per-span data `(start_byte, end_byte, iced_color)` covering the entire text; gaps use
-    /// `theme::TEXT_PRIMARY`.
     pub span_data: Vec<(usize, usize, Color)>,
-    /// Per-logical-line kind: `None` for hunk headers, `Some(kind)` for diff lines.
     pub line_kinds: Vec<Option<DiffLineKind>>,
-    /// Per-logical-line `(old_num, new_num)`; both `None` for hunk headers and unnumbered lines.
     pub line_numbers: Vec<(Option<usize>, Option<usize>)>,
-    /// Digit count for the widest old/new line number (minimum 1).
     pub gutter_digits: usize,
-    /// Content fingerprint over every other field, computed once at build time and part of the
-    /// shape-cache key: an unchanged diff (a byte-identical rebuild on auto-refresh) reuses the
-    /// shaped layout, any change forces a full re-shape.
+    /// Computed once at build time; part of the shape-cache key, so a byte-identical rebuild reuses
+    /// the shaped layout.
     pub content_fingerprint: u64,
 }
 
-/// Cache key for a shaped [`cosmic_text::Buffer`], covering every input to shaping: the content
-/// fingerprint, the content lengths (hash-collision hardening) and the shaping width (wrapping
-/// depends on it). Any change invalidates the cache and runs the full re-shape — stale content must
-/// never be displayed, including when iced recycles widget state positionally after the file list
-/// changes.
+/// Every input to shaping: the content fingerprint, the content lengths (hash-collision hardening)
+/// and the shaping width. Stale content must never be displayed, even when iced recycles state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct ShapeCacheKey {
     content_fingerprint: u64,
@@ -94,38 +76,28 @@ impl ShapeCacheKey {
     }
 }
 
-/// A shaped buffer cached in widget state across UI rebuilds, together with
-/// its total content height (kept consistent with the buffer so the
-/// scrollable content height never drifts from the drawn content).
+/// The height is kept consistent with the buffer, so the scrollable's content height never drifts
+/// from the drawn content.
 struct ShapeCacheEntry {
     key: ShapeCacheKey,
     buffer: Arc<cosmic_text::Buffer>,
     total_height: f32,
 }
 
-/// Persistent state stored in `widget::Tree::State`.
 #[derive(Default)]
 struct DiffBufferState {
-    /// Cached shaped buffer + total height, reused while the cache key is
-    /// unchanged. The `Arc<Buffer>` must live across frames for `fill_raw`
-    /// to work.
+    /// The `Arc<Buffer>` must live across frames for `fill_raw` to work.
     shape_cache: Option<ShapeCacheEntry>,
-    /// Cached gutter width in pixels (computed per frame in layout).
     gutter_width: f32,
-    /// Selection anchor byte offset in buffer text (`None` = no selection).
     sel_anchor: Option<usize>,
     sel_cursor: Option<usize>,
     mouse_held: bool,
 }
 
-/// A custom Iced widget that renders a single diff file's content via
-/// [`cosmic_text::Buffer`], with gutter line numbers and per-line background
-/// tints. Designed to be used inside a parent `scrollable` — it reports
-/// its full content height.
+/// Reports its full content height, so it belongs inside a parent `scrollable`.
 pub struct DiffBufferWidget<'a> {
     data: &'a DiffFileBuffer,
-    /// Horizontal inset. The shared scrollable wrapper (`widgets::SCROLL_H_PAD`)
-    /// provides the 8px/side inset, so the widget's own horizontal padding is 0.
+    /// The shared scrollable wrapper (`widgets::SCROLL_H_PAD`) provides the 8px/side inset.
     h_padding: f32,
     v_padding: f32,
 }
@@ -158,11 +130,8 @@ const fn gutter_width_from_digits(digits: usize) -> f32 {
     digits as f32 * GUTTER_DIGIT_WIDTH * 2.0 + 14.0
 }
 
-/// Right-edge anchors for the old/new gutter columns.
-///
-/// `fill_text` uses the point as the right edge when `align_x` is `Right`.
-/// This mirrors the main editor gutter; passing each column's left edge clips
-/// or shifts line numbers into the gutter padding.
+/// `fill_text` uses the point as the right edge when `align_x` is `Right`; passing each column's
+/// left edge clips or shifts numbers into the gutter padding.
 fn gutter_column_right_edges(bounds_x: f32, h_padding: f32, gutter_width: f32) -> (f32, f32) {
     let half_gutter = gutter_width / 2.0;
     (
@@ -171,14 +140,8 @@ fn gutter_column_right_edges(bounds_x: f32, h_padding: f32, gutter_width: f32) -
     )
 }
 
-/// Compute a content fingerprint for a [`DiffFileBuffer`]'s shaping inputs.
-///
-/// The fingerprint covers every field that can influence the shaped buffer
-/// (text bytes, span positions/colors, line kinds, line numbers, gutter
-/// digits). It is computed once at buffer-build time and forms the core of
-/// the shape-cache key, so that unchanged diff content — e.g. after a
-/// 5-second auto-refresh that rebuilt byte-identical buffers — reuses the
-/// existing shaped layout, while any content change forces a full re-shape.
+/// Covers every field that can influence the shaped buffer; part of the shape-cache key, so a
+/// byte-identical rebuild reuses the layout.
 #[must_use]
 fn compute_content_fingerprint(
     text: &str,
@@ -257,9 +220,8 @@ fn global_byte_to_cursor(buffer: &cosmic_text::Buffer, global: usize) -> cosmic_
     cosmic_text::Cursor::default()
 }
 
-/// The preamble (cursor → buffer-relative coordinates) is delegated to [`cursor_to_buffer_coords`];
-/// **do not subtract `bounds.x` / `bounds.y` again** after calling it — see its docstring for the
-/// coordinate convention and the rationale.
+/// **Do not subtract `bounds.x` / `bounds.y` again** after [`cursor_to_buffer_coords`] — see its
+/// docstring.
 fn hit_test(
     buffer: &cosmic_text::Buffer,
     layout: Layout<'_>,
@@ -274,7 +236,6 @@ fn hit_test(
     Some(hit_to_global_byte(buffer, hit.line, hit.index))
 }
 
-/// Extract selected text from global byte offsets (excluding gutter numbers).
 fn selection_text(text: &str, anchor: usize, cursor: usize) -> Option<String> {
     if anchor == cursor {
         return None;
@@ -335,8 +296,7 @@ where
         )
         .width;
 
-        // No content: collapse to zero height and drop any cached buffer so a recycled
-        // state slot can never draw stale content.
+        // Drop any cached buffer too, so a recycled state slot can never draw stale content.
         if self.data.text.is_empty() {
             state.shape_cache = None;
             return layout::Node::new(Size::new(bounds.width, 0.0));
@@ -344,10 +304,8 @@ where
 
         let cache_key = ShapeCacheKey::new(self.data, text_area_width);
 
-        // Reuse the previously shaped buffer and its total height instead of re-shaping:
-        // the key covers fingerprint, lengths and width, so any change (diff data, wrapping
-        // width, a reshuffle that recycles this slot) falls through to the full re-shape
-        // below.
+        // The key covers fingerprint, lengths and width, so any change falls through to the
+        // re-shape below.
         if let Some(entry) = &state.shape_cache
             && entry.key == cache_key
         {
@@ -397,8 +355,6 @@ where
             (buffer, total_height)
         });
 
-        // Store the shaped buffer with its cache key and total height for reuse on later
-        // layouts.
         let arc = Arc::new(buffer);
         state.shape_cache = Some(ShapeCacheEntry {
             key: cache_key,
@@ -424,10 +380,8 @@ where
         let bounds = layout.bounds();
         let gutter_width = state.gutter_width;
 
-        // The scrollable passes its visible region in the same coordinate space as `bounds`
-        // (see its draw: the renderer is translated, the viewport is not). Only runs
-        // intersecting it are processed, so per-frame cost scales with visible content;
-        // fully off-screen → nothing.
+        // The visible region shares `bounds`' coordinate space (the renderer is translated, the
+        // viewport is not), so only intersecting runs are processed.
         let Some(visible) = bounds.intersection(viewport) else {
             return;
         };
@@ -449,8 +403,7 @@ where
             None => return,
         };
 
-        // A background rectangle for every visual line, wrapped continuations included
-        // (unlike the gutter below, backgrounds cover the full visible span).
+        // Backgrounds cover wrapped continuations too, unlike the gutter below.
         for run in buffer_for_draw.layout_runs() {
             // Cull off-screen runs: layout_runs yields in ascending y order.
             let run_top = text_y + run.line_top;
@@ -495,10 +448,9 @@ where
             text_area_height,
         );
 
-        // Only the first visual run of each logical line gets its numbers.
-        // `last_drawn_line` updates for every run, including off-screen ones above the
-        // viewport, so a wrapped line whose first run is scrolled out never draws its
-        // number on a visible continuation.
+        // Only the first visual run of each logical line gets its numbers; `last_drawn_line`
+        // updates even off-screen, so a scrolled-out first run never numbers a visible
+        // continuation.
         let mut last_drawn_line = usize::MAX;
         for run in buffer_for_draw.layout_runs() {
             if run.line_i == last_drawn_line {
@@ -707,19 +659,16 @@ where
     }
 }
 
-/// Build per-file [`DiffFileBuffer`] data from [`super::diff::DiffFile`]s, called in `update()`
-/// when diff data or file selection changes and consumed by [`DiffBufferWidget`] in `view()`.
-///
-/// With `limits` as `Some((max_hunks, max_lines))`, building stops once cumulative hunk/line counts
-/// would exceed the caps (matching view truncation).
+/// Build per-file [`DiffFileBuffer`] data from [`super::diff::DiffFile`]s: called in `update()` on
+/// a diff or selection change, consumed by [`DiffBufferWidget`] in `view()`. With `limits` as
+/// `Some((max_hunks, max_lines))`, building stops once the cumulative counts would exceed the caps.
 #[must_use]
 pub fn build_file_buffers(
     diff_files: &[super::diff::DiffFile],
     selected_file: Option<&str>,
     limits: Option<(usize, usize)>,
 ) -> Vec<DiffFileBuffer> {
-    // Single source of truth for truncation — shared with build_diff_content.
-    // compute_truncation_index already handles `None` limits internally.
+    // Single source of truth for truncation, shared with build_diff_content.
     let truncate_at = super::diff::compute_truncation_index(diff_files, selected_file, limits);
     let mut buffers: Vec<DiffFileBuffer> = Vec::new();
 
@@ -728,16 +677,13 @@ pub fn build_file_buffers(
             continue;
         }
 
-        // Truncation check — use the pre-computed index from the shared helper.
         if let Some(limit) = truncate_at {
             if idx >= limit {
                 break;
             }
         }
 
-        // File headers, binary, too-large — these are rendered as Iced
-        // widgets interleaved with DiffBufferWidgets. We skip buffer
-        // construction for binary and too-large files.
+        // Headers, binary and too-large files are Iced widgets; no buffer for the last two.
         if !file.has_parseable_content() {
             continue;
         }
@@ -840,8 +786,7 @@ fn build_single_file_buffer(file: &super::diff::DiffFile) -> DiffFileBuffer {
         }
     }
 
-    // Sort span_data by start byte (they may be out of order due to
-    // prefix being pushed last in the highlighted case)
+    // May be out of order: the prefix is pushed last in the highlighted case.
     span_data.sort_by_key(|(start, _, _)| *start);
 
     let gutter_digits = compute_gutter_digits(&line_numbers);

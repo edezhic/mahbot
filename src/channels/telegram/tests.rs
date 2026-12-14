@@ -1,13 +1,10 @@
 //! Telegram transport tests: update and callback decoding, attachment markers, listener framing,
 //! intake claims and Bot API HTML rendering.
 //!
-//! A check of the transport's own decision uses a test double of the interface
-//! ([`crate::channels::contract`]) — the sender mapping, the staging rule and the marker wording are
-//! asserted on what the transport reports and asks for, while the product's answers are tested where
-//! they live. Two groups still run the product's own services ([`crate::channels::product`]): the
-//! wiring checks (intake over a store, the full service bundle), because that wiring is what the
-//! owner runs, and the six marker-log checks, because the row they compare is written by the
-//! product's Issues view.
+//! A check of the transport's own decision runs against a test double of the interface
+//! ([`crate::channels::contract`]); two groups still run the product's own services
+//! ([`crate::channels::product`]) — the wiring checks, and the marker-log checks whose row the
+//! Issues view writes.
 
 use super::*;
 use crate::channels::LocalRelay;
@@ -51,8 +48,6 @@ fn refusal_lines(refused: &[crate::channels::RefusedMarker]) -> Vec<String> {
 
 async fn test_channel() -> TelegramChannel {
     crate::users::test_util::init_test_store().await;
-    // A channel that only decodes never reaches the intake record, so the product's own bundle —
-    // staging, outbound http, configuration — is what these checks run on.
     let services = crate::channels::product::services(NAME, cloud_relay());
     TelegramChannel::new_with("token".into(), CLOUD_API_BASE.to_string(), false, services)
 }
@@ -106,8 +101,7 @@ fn test_markdown_to_telegram_html() {
 }
 
 /// The board listing is converted line by line, so a hostile title must never unbalance another
-/// line's HTML — Telegram would reject the whole listing. The lines are the shape the product's
-/// listing hands over (phase emoji, monospace id, title); its wording is pinned where it is built.
+/// line's HTML — Telegram would reject the whole listing.
 #[test]
 fn a_hostile_line_never_unbalances_another_line() {
     let lines = [
@@ -121,7 +115,6 @@ fn a_hostile_line_never_unbalances_another_line() {
     ];
     let html = markdown_to_telegram_html(&lines.join("\n"));
 
-    // Every line keeps its phase emoji and monospace ID.
     for line in html.split('\n') {
         assert!(line.starts_with("🔨 "), "phase emoji lost: {line:?}");
         assert!(
@@ -141,8 +134,7 @@ fn a_hostile_line_never_unbalances_another_line() {
     }
 }
 
-/// Write a real 1×1 red PNG raster — the classifier rejects non-raster "images", so fixtures must
-/// decode.
+/// A real 1×1 red PNG: the classifier rejects non-raster "images", so fixtures must decode.
 fn write_test_png(path: &std::path::Path) {
     let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
     let mut buf = Vec::new();
@@ -289,7 +281,6 @@ async fn a_delivered_file_leaves_one_repair_record() {
         .join("generated")
         .join("shot.png");
 
-    // Two kinds, two spellings, one file: one attachment and one repair record.
     let (_, att, refusals) = parse_attachment_markers(
         crate::channels::product::operations(),
         test_staging(),
@@ -313,7 +304,6 @@ async fn a_delivered_file_leaves_one_repair_record() {
         "the row belongs to the workspace holding the file"
     );
 
-    // A correct marker first and a repaired twin after still names one delivered file: one row.
     let (_, att, refusals) = parse_attachment_markers(
         crate::channels::product::operations(),
         test_staging(),
@@ -332,7 +322,6 @@ async fn a_delivered_file_leaves_one_repair_record() {
         "a repaired twin of a delivered file is still one repair"
     );
 
-    // Repaired, then refused by the kind's gate: nothing was delivered, so no repair row.
     let clip_typo = root
         .join("userseas")
         .join("lyuba")
@@ -357,7 +346,7 @@ async fn a_delivered_file_leaves_one_repair_record() {
 }
 
 /// A marker record for a path under no workspace carries no workspace at all, rather than an
-/// unrelated one: the per-workspace counts stay honest. A repair outside every root is the same.
+/// unrelated one: the per-workspace counts stay honest.
 #[tokio::test]
 #[serial_test::serial(provider)] // the telemetry store seam is process-global
 async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
@@ -404,7 +393,6 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
         "a repair under no workspace names none"
     );
 
-    // A `..` cannot smuggle an outside path into a workspace's count.
     let escaped = workspace
         .path()
         .join("..")
@@ -428,8 +416,6 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
 }
 
 /// The workspaces of the marker rows whose message is `message` and whose fields name `path`.
-/// Filtered by the test-unique path: the telemetry seam is process-global, so a concurrent test
-/// recording a marker of its own must not be counted here.
 async fn marker_row_workspaces(
     store: &crate::logs::LogStore,
     message: &str,
@@ -568,7 +554,6 @@ fn parse_file_markers_resolve_within_workspace_roots() {
         vec!["[FILE:http://x/y.pdf]: an address is not a local file."]
     );
 
-    // No roots → no workspace to authorize a local file (the plain-text/mirror sends).
     let (cleaned, att, refusals) = parse_attachment_markers(
         test_operations(),
         test_staging(),
@@ -584,7 +569,6 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     );
     assert_eq!(refusal_lines(&refusals), vec![unknown]);
 
-    // An inline payload is not a file to hand over, and the marker never echoes it back.
     let blob = format!("[FILE:data:application/pdf;base64,{}]", "A".repeat(500));
     let (cleaned, att, refusals) = parse_attachment_markers(
         test_operations(),
@@ -658,8 +642,7 @@ fn assert_document_upload(fake: &FakeTelegram, name: &str, bytes: &str) {
 
 /// What the product puts on the wire for a video: a document upload carrying the file's own bytes,
 /// content-type detection off and no geometry claim — the recipient's own player, not the message,
-/// describes the clip. A URL-addressed video is the same after the fetch: one upload of the fetched
-/// bytes, never a video message, never a handover by address.
+/// describes the clip.
 #[tokio::test]
 async fn a_video_reaches_the_chat_as_one_document_upload() {
     crate::users::test_util::init_test_store().await;
@@ -696,8 +679,7 @@ async fn a_video_reaches_the_chat_as_one_document_upload() {
 }
 
 /// An address the model supplied passes the shared screen on every hop — the first one it wrote and
-/// each one a redirect names. A metadata target is refused however it is reached, and a hop to the
-/// file itself is followed.
+/// each one a redirect names.
 #[tokio::test]
 async fn an_address_is_screened_on_every_hop() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
@@ -759,10 +741,9 @@ async fn a_declared_length_over_the_ceiling_is_refused_before_writing() {
     assert_eq!(tokio::fs::read(&exact).await.unwrap(), b"twelve bytes");
 }
 
-/// A marker naming a missing file leaves nothing in the delivered body: the conversation that
-/// wrote it is told instead, so the owner gets no broken attachment, and the failure is reported
-/// back for that conversation. A message that is nothing but the failed marker sends nothing at
-/// all.
+/// A marker naming a missing file leaves nothing in the delivered body: the conversation that wrote
+/// it is told instead, so the owner gets no broken attachment, and the failure is reported back for
+/// that conversation.
 #[tokio::test]
 async fn a_refused_marker_leaves_no_notice_in_the_delivered_message() {
     crate::users::test_util::init_test_store().await;
@@ -823,8 +804,6 @@ async fn a_local_hand_over_outside_the_servers_directory_is_refused() {
         err.to_string().contains(LOCAL_FILE_OUTSIDE_REASON),
         "the refusal must name the hand-over: {err}"
     );
-    // Refused as what it is, before the wait: not probed for a minute and then reported as a
-    // transfer that never finished.
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "an outside path is not waited for"
@@ -874,8 +853,6 @@ async fn an_unknown_sender_is_recorded_and_never_answered() {
     assert!(fake.sent_texts().is_empty(), "a stranger is never answered");
 }
 
-/// The article a message carries reaches the assistant as ordinary text, and no picture inside it
-/// is delivered as a file.
 #[tokio::test]
 async fn an_article_formatted_message_is_read_as_text() {
     let ch = test_channel().await;
@@ -906,8 +883,6 @@ async fn an_article_formatted_message_is_read_as_text() {
     assert!(!msg.urgent);
 }
 
-/// A message carrying an article is content: its first line is never read as a command, an action
-/// payload or an urgent mark, whatever it looks like.
 #[tokio::test]
 async fn an_article_is_never_control_input() {
     let ch = test_channel().await;
@@ -938,8 +913,6 @@ async fn an_article_is_never_control_input() {
     }
 }
 
-/// A kind the product deliberately leaves alone is recorded and its sender told nothing: nobody
-/// expects a sticker to be read.
 #[tokio::test]
 async fn a_sticker_is_recorded_and_its_sender_told_nothing() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
@@ -974,8 +947,8 @@ async fn a_sticker_is_recorded_and_its_sender_told_nothing() {
     );
 }
 
-/// Something the product does not recognise is a person trying to say something that was lost:
-/// the sender is told, and the fact is queued for the conversation's next turn.
+/// Something the product does not recognise is a person trying to say something that was lost: the
+/// sender is told, and the fact is queued for the conversation's next turn.
 #[tokio::test]
 async fn an_unrecognised_content_kind_is_told_and_recorded_for_the_next_turn() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
@@ -1014,7 +987,6 @@ async fn an_unrecognised_content_kind_is_told_and_recorded_for_the_next_turn() {
     );
 }
 
-/// One captured tracing event: its level, its message and its rendered fields.
 #[derive(Debug, Clone)]
 struct CapturedEvent {
     level: tracing::Level,
@@ -1022,8 +994,6 @@ struct CapturedEvent {
     fields: String,
 }
 
-/// Captures the events emitted while it is the thread's subscriber, so a test can assert what a
-/// warning record actually says — tests install no process-wide subscriber.
 #[derive(Clone, Default)]
 struct EventRecorder {
     events: std::sync::Arc<std::sync::Mutex<Vec<CapturedEvent>>>,
@@ -1144,8 +1114,6 @@ async fn an_unreadable_update_leaves_one_warning_naming_its_parts() {
     );
 }
 
-/// An event that carried nothing readable keeps its body for the retention window; one that was
-/// read drops it with the decision.
 #[tokio::test]
 async fn only_an_unreadable_event_keeps_its_body() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
@@ -1160,7 +1128,6 @@ async fn only_an_unreadable_event_keeps_its_body() {
         .take_event(&intake, BatchOrigin::Fresh, 1, &readable)
         .await
         .expect("a readable event is handed on");
-    // The pipeline settles a message it took; the record drops the body with the decision.
     intake.settle(&msg.intake).await;
     assert_eq!(
         store.payload_of("700", 1).await,
@@ -1210,8 +1177,7 @@ fn test_callback_query(overrides: &[(&str, serde_json::Value)]) -> serde_json::V
 }
 
 /// What a callback query narrows on: absent/null data or message, and a sender nothing authorizes,
-/// are refused — while an empty-string data stays valid with empty content, and a null
-/// interaction id stays valid as `None`.
+/// are refused — an empty-string data and a null interaction id stay valid.
 #[tokio::test]
 async fn parse_callback_query_narrows_only_on_absent_inputs() {
     let ch = test_channel().await;
@@ -1232,9 +1198,8 @@ async fn parse_callback_query_narrows_only_on_absent_inputs() {
         );
     }
 
-    // Regression pair: the `?` guard rejects absent/null data but not an empty string (empty
-    // content, distinct from `process_updates`' `unwrap_or("")` ACK check), and a null/absent
-    // interaction id stays valid as `None` — unlike missing data.
+    // Regression pair: the `?` guard rejects absent/null data but not an empty string, and a
+    // null/absent interaction id stays valid as `None` — unlike missing data.
     let accepted = [
         (
             "empty-string data",
@@ -1292,7 +1257,6 @@ async fn a_sender_without_a_real_nickname_reports_only_its_number() {
     }
 }
 
-/// A bot sender is refused before the product is asked: it is no person to resolve.
 #[tokio::test]
 async fn a_bot_sender_never_reaches_the_product() {
     let accounts = RecordingAccounts::answering(Some("alice"));
@@ -1362,8 +1326,6 @@ async fn attachment_message_reply_carries_reference() {
 #[test]
 fn sanitize_attachment_filename_neutralizes_traversal() {
     let fallback = "file_1_2.pdf";
-    // Only the final component survives, so an absolute path or a `..` climb can never escape the
-    // per-message directory.
     assert_eq!(
         sanitize_attachment_filename("../../etc/passwd", fallback),
         "passwd"
@@ -1379,8 +1341,6 @@ fn sanitize_attachment_filename_neutralizes_traversal() {
             "{rejected:?}"
         );
     }
-    // The fallback is cleaned the same way, so the marker invariant does not depend on the caller
-    // having pre-sanitized it.
     assert_eq!(
         sanitize_attachment_filename("..", "we]ird[\u{7}name.bin"),
         "we_ird__name.bin"
@@ -1415,14 +1375,10 @@ fn sanitize_attachment_filename_neutralizes_traversal() {
         "{dotted} is {} bytes",
         dotted.len()
     );
-    // The budget is hard: an extension longer than it leaves no stem room, so the name truncates
-    // wholesale instead of appending the full extension.
     let huge_ext = format!("call.log.{}", "y".repeat(200));
     let capped = sanitize_attachment_filename(&huge_ext, fallback);
     assert_eq!(capped.len(), MAX_ATTACHMENT_FILENAME_BYTES);
     assert!(capped.starts_with("call.log."), "{capped}");
-    // The same budget with a leading character that cannot be cut in two: the stem keeps nothing,
-    // and a bare extension would be a dotfile.
     let narrow = format!("🙂.{}", "y".repeat(177));
     let squeezed = sanitize_attachment_filename(&narrow, fallback);
     assert!(!squeezed.starts_with('.'), "{squeezed}");
@@ -1448,9 +1404,8 @@ fn album_button_press_update(group: &str) -> serde_json::Value {
 }
 
 /// The batch placement plan: an album is parsed whole at its first member and its later members are
-/// skipped there — a plain message between them stays where it is — and a button press is never
-/// placed inside an album. A press carries the message its button sits on, so joining the album
-/// would hand the photo over twice or lose the album's other members.
+/// skipped there, while a plain message between them stays put; a button press is never placed
+/// inside an album.
 #[test]
 fn poll_plan_places_each_album_and_keeps_a_button_press_out_of_it() {
     let updates = vec![
@@ -1540,8 +1495,7 @@ fn album_members_merge_into_one_message() {
         ]
     );
     // Every member's record entry comes along: an album is one incoming event whose parts are each
-    // their own entry, and this merged message is what the hand-over settles — a member left off it
-    // would stay held and be taken up a second time by a later run.
+    // their own entry, and a member left off it would be taken up a second time.
     assert_eq!(album.intake, vec![7, 8]);
 }
 
@@ -1566,8 +1520,6 @@ async fn a_lone_urgent_mark_is_control_input_not_unreadable_content() {
     assert!(!msg.rich);
 }
 
-/// A caption is text the user typed, so it carries the mark like any message does; the album its
-/// parts fold into keeps it.
 #[test]
 fn a_caption_carries_the_mark_and_the_album_keeps_it() {
     let attachment = |caption: &str| {
@@ -1601,7 +1553,6 @@ fn a_caption_carries_the_mark_and_the_album_keeps_it() {
     assert!(!album.urgent);
 }
 
-/// The message an update produced, for the checks that only care about what was read.
 async fn parsed_message(ch: &TelegramChannel, update: &serde_json::Value) -> ChannelMessage {
     match ch
         .parse_incoming_update(update)
@@ -1614,8 +1565,7 @@ async fn parsed_message(ch: &TelegramChannel, update: &serde_json::Value) -> Cha
 }
 
 /// A refused forwarded attachment keeps its attribution: a refusal hands on a message of its own,
-/// and the `[Forwarded from …]` prefix (with the forwarded fact) must ride on it too. A declared
-/// size past Telegram's own download cap is refused before any fetch.
+/// and the `[Forwarded from …]` prefix (with the forwarded fact) must ride on it too.
 #[tokio::test]
 async fn a_refused_forwarded_attachment_keeps_its_attribution() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
@@ -1654,7 +1604,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 /// Serialization lock for all mirror tests: they share the global [`CHANNEL_REGISTRY`] and store
-/// singletons. A `tokio::sync::Mutex` so holding it across await points blocks no worker thread.
+/// singletons.
 static MIRROR_TEST_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 async fn acquire_mirror_lock() -> tokio::sync::MutexGuard<'static, ()> {
@@ -1664,7 +1614,6 @@ async fn acquire_mirror_lock() -> tokio::sync::MutexGuard<'static, ()> {
         .await
 }
 
-/// A spy Telegram channel in the registry, and the buffer it records sends into. Idempotent.
 fn setup_spy_channel() -> &'static Arc<Mutex<Vec<SendMessage>>> {
     static SPY_SENT: OnceLock<Arc<Mutex<Vec<SendMessage>>>> = OnceLock::new();
     SPY_SENT.get_or_init(|| {
@@ -1676,8 +1625,6 @@ fn setup_spy_channel() -> &'static Arc<Mutex<Vec<SendMessage>>> {
     })
 }
 
-/// Preamble shared by all mirror tests: take the lock, initialise stores, set up the spy. Returns
-/// the spy buffer and the lock guard (kept alive for the test's duration).
 async fn setup_mirror_test_env() -> (
     &'static Arc<Mutex<Vec<SendMessage>>>,
     tokio::sync::MutexGuard<'static, ()>,
@@ -1688,8 +1635,6 @@ async fn setup_mirror_test_env() -> (
     (sent, lock)
 }
 
-/// Shared `ChannelMessage` constructor core; the `gui_msg`/`telegram_msg` wrappers differ only in
-/// `channel` and `reply_target`.
 fn test_msg(user_name: &str, content: &str, channel: &str, reply_target: &str) -> ChannelMessage {
     let mut message = ChannelMessage::new(user_name, channel, content);
     message.reply_target = reply_target.to_string();
@@ -1750,8 +1695,6 @@ async fn sends_to_multiple_telegram_bindings() {
 #[tokio::test]
 async fn the_model_pickers_carry_model_buttons_only() {
     crate::util::test::init_test_stores().await;
-    // An account no other check touches, whose own image model sits outside the configured
-    // catalogue: the image picker then renders the merged active model beside the configured ones.
     let user = "picker_only_user";
     crate::users::store()
         .set_image_gen_model(user, "acme/picker-own")
@@ -1816,10 +1759,8 @@ async fn the_model_pickers_carry_model_buttons_only() {
 /// delays failure reporting, while a short one fails a stalled machine.
 pub(crate) const OBSERVABLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long the injected fetch of a forwarded attachment takes: past the group's own ceiling, and
-/// far enough past it that the pair's gap — asserted with 200 ms of slack — still lands above
-/// [`check_windows`]'s ceiling, so a pair reaching the assistant as one turn can only have been
-/// held across the fetch.
+/// How long the injected fetch of a forwarded attachment takes: past the group's own ceiling, so a
+/// pair reaching the assistant as one turn can only have been held across the fetch.
 const FETCH_DELAY: Duration = Duration::from_millis(500);
 
 const AT_MOST_ONE_TURN: Duration = Duration::from_secs(20);
@@ -1838,7 +1779,6 @@ struct FakeState {
     sent_texts: Mutex<Vec<String>>,
     sent_targets: Mutex<Vec<String>>,
     files: Mutex<HashMap<String, FakeFile>>,
-    /// How many file transfers were started, and how many had answered: `(started, finished)`.
     transfers: Mutex<(usize, usize)>,
 }
 
@@ -1847,13 +1787,10 @@ struct ServedRequest {
     offset: Option<i64>,
     at: std::time::Instant,
     body: Vec<u8>,
-    /// How many file transfers had finished when this request was served — recorded under the
-    /// request log, so "this poll landed mid-transfer" is one observation rather than two.
     finished_transfers: usize,
 }
 
-/// A file the fake serves over a transfer of its own: the bytes, and how long the answer takes. A
-/// real fetch of a few megabytes takes seconds, which a slow-fetch check must reproduce.
+/// A file the fake serves over its own transfer: the bytes, and the delay a slow-fetch check needs.
 struct FakeFile {
     bytes: Vec<u8>,
     delay: Duration,
@@ -1900,14 +1837,11 @@ impl FakeTelegram {
                         Ok((stream, _)) => {
                             // The accepted socket can inherit the listener's non-blocking mode (it
                             // does on macOS), and a polling handler would then read nothing (or a
-                            // half-arrived request) and close the connection before answering. A
-                            // handler blocks, so make the stream block.
+                            // half-arrived request) and close the connection before answering.
                             let _ = stream.set_nonblocking(false);
                             let state = Arc::clone(&state);
                             std::thread::spawn(move || serve(stream, &state));
                         }
-                        // Polling rather than blocking, so the loop can see `stop`: a blocking
-                        // accept would outlive the check that drops the fake.
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
                         }
@@ -1937,8 +1871,6 @@ impl FakeTelegram {
             .push_back(updates);
     }
 
-    /// Register a file `file_id` can be fetched as: `getFile` answers the path [`file_path_of`]
-    /// builds, and the transfer serves `bytes` after `delay`.
     fn push_file(&self, file_id: &str, bytes: &[u8], delay: Duration) {
         self.state.files.lock().expect("fake files lock").insert(
             file_path_of(file_id),
@@ -1949,12 +1881,10 @@ impl FakeTelegram {
         );
     }
 
-    /// How many file transfers were started and how many had answered: `(started, finished)`.
     fn transfers(&self) -> (usize, usize) {
         *self.state.transfers.lock().expect("fake transfers lock")
     }
 
-    /// How many transfers had finished when the `n`-th `getUpdates` was served.
     fn transfers_finished_at_poll(&self, n: usize) -> Option<usize> {
         self.state
             .requests
@@ -2006,7 +1936,6 @@ impl FakeTelegram {
             .clone()
     }
 
-    /// The chats `sendMessage` was addressed to, in call order.
     fn sent_targets(&self) -> Vec<String> {
         self.state
             .sent_targets
@@ -2048,8 +1977,6 @@ fn serve(mut stream: TcpStream, state: &FakeState) {
     // A GET carries its parameters in the request line, so the target splits before the method.
     let target = request.path.split('?').next().unwrap_or_default();
     let method = target.rsplit('/').next().unwrap_or_default().to_string();
-    // The `offset` a poll asked for, `None` for methods that carry none; read here because the log
-    // line below is where it is recorded.
     let offset = if method == "getUpdates" {
         serde_json::from_slice::<serde_json::Value>(&request.body)
             .ok()
@@ -2057,9 +1984,7 @@ fn serve(mut stream: TcpStream, state: &FakeState) {
     } else {
         None
     };
-    // Recorded as the request arrives, before its answer: the log is the durable evidence. The
-    // transfer count is read here, so a check that must prove a poll landed mid-transfer reads it
-    // with the poll instead of sampling it separately afterwards.
+    // Recorded as the request arrives, before its answer: the log is the durable evidence.
     let finished_transfers = state.transfers.lock().expect("fake transfers lock").1;
     state
         .requests
@@ -2095,8 +2020,6 @@ fn serve(mut stream: TcpStream, state: &FakeState) {
         return;
     };
     let Some(account) = state.accounts.get(token).copied() else {
-        // A listener is only ever started on a token the fake was given, so nothing here models the
-        // platform's own per-token authorization.
         respond(&mut stream, &not_found());
         return;
     };
@@ -2155,8 +2078,6 @@ fn serve_get_file(stream: &mut TcpStream, state: &FakeState, request: &FakeReque
     );
 }
 
-/// The file transfer's answer: the registered bytes after the transfer's own delay. Answered and
-/// closed like every other connection, so a slow transfer holds only its handler thread.
 fn serve_file(stream: &mut TcpStream, state: &FakeState, token: &str, file_path: &str) {
     if !state.accounts.contains_key(token) {
         respond(stream, &not_found());
@@ -2183,9 +2104,6 @@ fn serve_file(stream: &mut TcpStream, state: &FakeState, token: &str, file_path:
     state.transfers.lock().expect("fake transfers lock").1 += 1;
 }
 
-/// The `getUpdates` answer: the oldest queued batch, an immediate empty result for the handshake's
-/// zero-timeout probe, or — as the real long poll does — the batch queued while the client waits;
-/// it ends unanswered only when the client gives up.
 fn serve_get_updates(
     stream: &mut TcpStream,
     state: &FakeState,
@@ -2202,11 +2120,9 @@ fn serve_get_updates(
     if timeout == 0 {
         return respond(stream, &serde_json::json!({ "ok": true, "result": [] }));
     }
-    // A long poll with nothing to offer yet: the real API answers the moment an update arrives, so
-    // a batch queued while the client waits is served too — which is what lets a check queue a
-    // later batch after observing an earlier one. The socket waits non-blocking so the queue can be
-    // re-read between reads; `Ok(0)` below is the client giving up, the one case the poll ends
-    // unanswered.
+    // A long poll answers the moment a batch is queued, so a check may queue a later batch after
+    // observing an earlier one; the socket waits non-blocking so the queue is re-read between
+    // reads, and `Ok(0)` below is the client giving up, the poll ending unanswered.
     let _ = stream.set_nonblocking(true);
     let mut sink = [0u8; 1024];
     loop {
@@ -2337,8 +2253,7 @@ fn respond(stream: &mut TcpStream, body: &serde_json::Value) {
     let _ = stream.write_all(text.as_bytes());
 }
 
-/// Poll `probe` until it holds, or fail naming `what`: a fixed sleep long enough for the slowest
-/// machine is a slow check, and a short one is a flaky check.
+/// Poll `probe` until it holds, or fail naming `what`: no fixed sleep that is slow or flaky.
 pub(crate) async fn until<F, Fut>(what: &str, probe: F)
 where
     F: FnMut() -> Fut,
@@ -2347,9 +2262,8 @@ where
     until_within(OBSERVABLE_TIMEOUT, what, probe).await;
 }
 
-/// The same wait with the failure bound chosen by the caller: state reached only after the intake's
-/// own pause is a pause away, so the cheap bound every other wait uses would fail on it — and only
-/// a failing run pays for the loose one.
+/// The same wait with the caller's bound: state reached only after the intake's own pause needs the
+/// loose one, and only a failing run pays for it.
 async fn until_within<F, Fut>(bound: Duration, what: &str, mut probe: F)
 where
     F: FnMut() -> Fut,
@@ -2377,9 +2291,7 @@ pub(crate) async fn next_message(
     next_message_within(OBSERVABLE_TIMEOUT, rx, what).await
 }
 
-/// The next message the pipeline receives within `bound`, or a panic naming `what`: a released
-/// burst crosses the collector's windows first, so its message arrives once the group is released —
-/// a window, or the fetch a held part waits on, later.
+/// The next message within `bound`, or a panic naming `what`: a released burst is a window away.
 async fn next_message_within(
     bound: Duration,
     rx: &mut tokio::sync::mpsc::Receiver<ChannelMessage>,
@@ -2422,8 +2334,6 @@ fn test_album_member(update_id: i64, group: &str, text: &str) -> serde_json::Val
     ])
 }
 
-/// Take one update the way the listener does: record it, then parse and close it. `None` is an
-/// update that produced no message.
 async fn take_one(
     ch: &TelegramChannel,
     store: &IntakeLedgerStore,
@@ -2436,8 +2346,6 @@ async fn take_one(
         .await
 }
 
-/// A forwarded photo from alice as Telegram sends one: the attachment is what a slow fetch is
-/// injected for.
 fn forwarded_photo_update(
     update_id: i64,
     message_id: i64,
@@ -2474,22 +2382,18 @@ fn forwarded_photo_update(
     ])
 }
 
-/// A store of this check's own plus the `TempDir` holding its rows, one per check. The store comes
-/// back because a restarting check builds a second record over the same durable rows.
+/// This check's own store and the `TempDir` holding its rows; a restart records over the same rows.
 pub(crate) async fn test_store() -> (IntakeLedgerStore, tempfile::TempDir) {
     // Alice must be bound to Telegram for a parsed update to authorize her.
     crate::users::test_util::init_test_store().await;
     crate::open_test_store!(IntakeLedgerStore, "intake_ledger")
 }
 
-/// A run's own handle onto `store` — a listener's, or a check's own probe. `claim_label` names the
-/// run it stands for: a restart, or a row a previous run left, must claim under another id.
+/// A run's own handle onto `store`; `claim_label` names the run, a restart claims under another id.
 fn run(store: &IntakeLedgerStore, claim_label: &str, account: &str) -> Arc<dyn IntakeJournal> {
     crate::channels::product::ledger(store).claim(NAME, claim_label.into(), account)
 }
 
-/// The relay a check presents when its state is not what the check is about: the cloud, no
-/// incoming folder.
 fn cloud_relay() -> Arc<FakeRelay> {
     Arc::new(FakeRelay {
         mode: RelayMode::Platform,
@@ -2498,8 +2402,6 @@ fn cloud_relay() -> Arc<FakeRelay> {
     })
 }
 
-/// The local relay as a check presents it: the side serving, an address when one is given, the
-/// folder a local hand-over may come from, and up.
 struct FakeRelay {
     mode: RelayMode,
     base: Option<String>,
@@ -2524,7 +2426,6 @@ impl LocalRelay for FakeRelay {
     }
 }
 
-/// The product's credential with a fixture token: these checks store no configuration.
 struct TokenCredential;
 
 impl crate::channels::ChannelCredential for TokenCredential {
@@ -2533,8 +2434,6 @@ impl crate::channels::ChannelCredential for TokenCredential {
     }
 }
 
-/// The services a check's channel is built with: the check's own intake store, the relay it
-/// presents, and the product's staging, outbound http, configuration and control-plane answers.
 fn test_services(
     store: &IntakeLedgerStore,
     base: &str,
@@ -2551,8 +2450,6 @@ fn test_services(
     )
 }
 
-/// A channel pointed at a check's fake Bot API, on the product's own services: these checks drive
-/// sends and transfers, never the intake record.
 fn fake_channel(fake: &FakeTelegram) -> TelegramChannel {
     let relay = Arc::new(FakeRelay {
         mode: RelayMode::Platform,
@@ -2567,9 +2464,6 @@ fn fake_channel(fake: &FakeTelegram) -> TelegramChannel {
     )
 }
 
-/// The channel the configured mode serves is built from the relay alone: the cloud base when the
-/// platform serves, the relay's own address — and its own limits — when it does, and nothing at all
-/// while a local mode has no address yet.
 #[test]
 fn a_channel_is_built_from_the_relay_state() {
     let with = |mode: RelayMode, base: Option<&str>| {
@@ -2581,7 +2475,6 @@ fn a_channel_is_built_from_the_relay_state() {
                 incoming: None,
             }),
         );
-        // The product's settings read the live configuration, which this check does not set.
         services.credential = Arc::new(TokenCredential);
         services
     };
@@ -2602,8 +2495,6 @@ fn a_channel_is_built_from_the_relay_state() {
     );
 }
 
-/// A channel served from a local Bot API server that lands its files in `incoming` — the one place
-/// a local hand-over may come from.
 fn local_channel(incoming: std::path::PathBuf) -> TelegramChannel {
     let relay = Arc::new(FakeRelay {
         mode: RelayMode::Local,
@@ -2620,9 +2511,6 @@ fn local_channel(incoming: std::path::PathBuf) -> TelegramChannel {
 
 /// The burst windows a check's listener runs with: all three shortened, keeping the order
 /// production keeps — a short quiet window, the longer extended wait, and a ceiling above both.
-/// [`no_release_bound`] is derived from them, and [`FETCH_DELAY`] is a constant of its own, long
-/// enough to outlast every one of them: a check keeps its shape while the module costs a fraction
-/// of the production windows, and nothing here measures production's own durations.
 fn check_windows() -> crate::channels::telegram::group::Windows {
     crate::channels::telegram::group::Windows {
         quiet: Duration::from_millis(100),
@@ -2632,8 +2520,7 @@ fn check_windows() -> crate::channels::telegram::group::Windows {
 }
 
 /// How long a check waits to observe that nothing arrived: twice the longest a check's collector
-/// can hold a burst for — its ceiling — so the absence covers every release that collector could
-/// still make, with the margin a stalled machine needs.
+/// can hold a burst for, with the margin a stalled machine needs.
 pub(crate) fn no_release_bound() -> Duration {
     check_windows().ceiling * 2
 }
@@ -2643,9 +2530,8 @@ pub(crate) fn no_release_bound() -> Duration {
 /// position back.
 const CHECK_RECORD_FAILURE_BACKOFF: Duration = Duration::from_millis(400);
 
-/// A listener pointed at `fake`, recording and claiming through `store`. Its claim is its own, as
-/// for a product listener, so a second listener over one store is a restart's other run. It
-/// collects a burst with [`check_windows`].
+/// A listener pointed at `fake`, recording and claiming through `store`; its claim is its own, as
+/// for a product listener, so a second listener over one store is a restart's other run.
 pub(crate) fn channel(
     token: &str,
     fake: &FakeTelegram,
@@ -2660,13 +2546,10 @@ pub(crate) fn channel(
 }
 
 /// An event recorded but not handed on when the process died is taken up by the next run; otherwise
-/// everything that arrived in the intake's last moments would be silently dropped. The restart runs
-/// the token rotated for the same account: the record is keyed on the bot account the platform
-/// names, not on the token's text, so what the dead run held is its to take.
+/// everything that arrived in the intake's last moments would be silently dropped.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn restart_takes_up_the_event_a_previous_listener_held() {
-    // Two tokens the platform maps to one account: a rotation, not a new bot.
     let fake = FakeTelegram::start(&[("token-a", 700), ("token-b", 700)]);
     fake.push_batch("token-a", vec![test_update(&[])]);
     let (store, _dir) = test_store().await;
@@ -2674,8 +2557,7 @@ async fn restart_takes_up_the_event_a_previous_listener_held() {
     let first = channel("token-a", &fake, &store);
 
     // The process dies mid-flight: the sink is gone, so the hand-over can never succeed and the
-    // event stays held — what a run that died before handing it on leaves behind. Dropping the
-    // receiver up front also keeps the wait below off the collector's one-second window.
+    // event stays held — what a run that died before handing it on leaves behind.
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let listener = tokio::spawn(async move {
         let _ = first.listen(tx).await;
@@ -2714,8 +2596,6 @@ async fn restart_takes_up_the_event_a_previous_listener_held() {
     listener.abort();
 }
 
-/// An album is one incoming event: its members are recorded, handed over as one message and settled
-/// together, never taken up as unrelated messages.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn an_album_is_taken_up_and_settled_as_one_event() {
@@ -2740,7 +2620,6 @@ async fn an_album_is_taken_up_and_settled_as_one_event() {
         msg.content, "one\ntwo",
         "an album's members must reach the pipeline as one message"
     );
-    // Both members are settled by that one hand-over: the record keeps no part behind.
     until("the album is settled whole", || async {
         store.held_ids("700").await.is_empty()
     })
@@ -2792,8 +2671,6 @@ async fn a_token_change_to_another_account_takes_its_own_backlog() {
     listener.abort();
 }
 
-/// A row past the retention bound is swept before the first batch is matched: the platform re-uses
-/// `update_id` after long silence, so a stale decision would swallow the new event.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn an_event_the_retention_bound_swept_is_not_taken_for_a_repeat() {
@@ -2822,8 +2699,7 @@ async fn an_event_the_retention_bound_swept_is_not_taken_for_a_repeat() {
 }
 
 /// A listener's frame is over only once what it held has been handed on: the frame waits for its
-/// collector, which hands over and settles the burst. That is what lets a replacement take over
-/// only what the cancelled listener really left behind.
+/// collector, which hands over and settles the burst.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on() {
@@ -2858,7 +2734,6 @@ async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on
         "the frame ended while the burst it held was still unhanded"
     );
 
-    // Make room: the hand-over goes through and settles the event; only then does the frame end.
     let filler = rx
         .recv()
         .await
@@ -2877,8 +2752,7 @@ async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on
 
     // The replacement a cancel-and-wait makes room for: since the frame ended only once what it
     // held was handed on and settled, nothing is left to take up and the event reaches the pipeline
-    // once. The wait below is [`no_release_bound`]: nothing the replacement's collector could still
-    // release arrives within it.
+    // once.
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let replacement = channel("token-a", &fake, &store);
     let listener = tokio::spawn(async move {
@@ -2895,8 +2769,7 @@ async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on
 
 /// The frame is the collector's, not the listening future's: a listener that ends abruptly — task
 /// dropped, or a panic — still leaves its frame open while its collector holds an undelivered
-/// burst, so a replacement waits the hand-over out instead of starting on top of it. The cancelled
-/// listener above ends the way a token change stops one; this end nobody asks for.
+/// burst, so a replacement waits the hand-over out instead of starting on top of it.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on() {
@@ -2918,12 +2791,10 @@ async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on()
         }
     });
 
-    // The frame is the collector's before the listener is dropped. Two things have to be true, and
-    // neither is a poll count (the startup handshake polls too): the intake took the event on —
-    // the record says so — and the collector has taken the part into its burst, which is what the
-    // wait past its own quiet window guarantees. A full pipeline then blocks the hand-over, so the
-    // frame cannot end under the abort. The collector's own state is not observable to wait on
-    // instead: the burst row is written only after the hand-over that the full pipeline blocks.
+    // The frame is the collector's before the listener is dropped. Neither wait is a poll count
+    // (the startup handshake polls too), and the collector's own state is not observable — its
+    // burst row is written only after the hand-over a full pipeline blocks, so the quiet-window
+    // sleep covers it.
     until("the intake took the event on", || async {
         !store.held_ids("700").await.is_empty()
     })
@@ -2943,8 +2814,6 @@ async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on()
         "the frame ended while the burst it held was still unhanded"
     );
 
-    // Make room: the collector hands the burst over and settles it, and only then does the frame
-    // end — the state a replacement waits for.
     let filler = rx
         .recv()
         .await
@@ -2962,9 +2831,7 @@ async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on()
 }
 
 /// Once the daemon winds down the intake stops fetching — but the event it already holds is still
-/// handed over and settled. The pipeline has no room for the burst until the check makes it, so the
-/// event sits in the record while the listener winds down, neither dropped nor left unhandled.
-/// Serialized on the process-global drain flag, as that check is.
+/// handed over and settled.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_wind_down_stops_fetching_and_keeps_what_it_holds() {
@@ -2973,8 +2840,6 @@ async fn a_wind_down_stops_fetching_and_keeps_what_it_holds() {
     let (store, _dir) = test_store().await;
     let telegram = channel("token-a", &fake, &store);
 
-    // A pipeline with no room: the burst cannot be handed over until the check takes something out,
-    // which is what forces the hand-over under the wind-down below.
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     tx.send(ChannelMessage::default())
         .await
@@ -2984,13 +2849,10 @@ async fn a_wind_down_stops_fetching_and_keeps_what_it_holds() {
     });
 
     // The intake has taken the event on: the acknowledgement its parse sent is the durable sign.
-    // The record's hold is not (the collector clears it on hand-over), but with no pipeline room it
-    // stays where the assertion below reads it.
     until("the intake takes the event on", || async {
         fake.count("setMessageReaction") >= 1
     })
     .await;
-    // The loop's own poll must be in flight before the count is read: a later one asks otherwise.
     until("the intake is polling", || async {
         fake.count("getUpdates") >= 2
     })
@@ -3000,16 +2862,13 @@ async fn a_wind_down_stops_fetching_and_keeps_what_it_holds() {
     let _drain = crate::util::test::DrainGuard::begin();
 
     // The listener cannot finish here: its frame is the collector's, still holding the burst, so an
-    // await would hang rather than fail. What the check can see while the frame is open is that the
-    // event is still in the record — the wind-down dropped nothing already taken on.
+    // await would hang rather than fail.
     assert_eq!(
         store.held_ids("700").await,
         vec![1],
         "the wind-down must keep the event the intake already took on"
     );
 
-    // Make room: the collector hands the held burst over, and the event reaches the pipeline as
-    // itself, not as the filler the check sent.
     rx.recv()
         .await
         .expect("the message that filled the pipeline");
@@ -3025,8 +2884,6 @@ async fn a_wind_down_stops_fetching_and_keeps_what_it_holds() {
         .expect("the listener must stop when the daemon winds down")
         .expect("the listener task must not panic");
 
-    // Nothing was taken on after the wind-down began. The count is read last because the frame
-    // cannot end while the burst is unhanded, so the fetch-stop cannot be asserted earlier.
     assert_eq!(
         fake.count("getUpdates"),
         polls_before,
@@ -3060,9 +2917,7 @@ async fn an_event_the_record_already_holds_is_not_taken_up_again() {
     );
 
     // The position must move past what the record holds: the platform re-offers a batch until it
-    // does, so a stalled position would re-offer the event forever. A duplicate costs the intake no
-    // pause — its record accepted the event, it simply held it already — so the ordinary bound is
-    // the one this wait needs.
+    // does, so a stalled position would re-offer the event forever.
     until("the fake has logged three polls", || async {
         fake.count("getUpdates") >= 3
     })
@@ -3088,8 +2943,6 @@ async fn an_event_the_record_already_holds_is_not_taken_up_again() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn recovered_control_input_is_not_executed_out_of_context() {
-    // Nothing is queued: the handshake's probe gets an empty result and the long poll then hangs,
-    // which keeps the listener quiet while recovery runs.
     let fake = FakeTelegram::start(&[("token-a", 700)]);
     let (store, _dir) = test_store().await;
     run(&store, "previous-run", "700")
@@ -3124,14 +2977,11 @@ async fn recovered_control_input_is_not_executed_out_of_context() {
 }
 
 /// The complement of the refusals: a command this run's own poll fetched is acted on as it always
-/// was — the intake hands it to the pipeline. A classification refusing every control input would
-/// leave every other check here green while breaking every command in production.
+/// was — the intake hands it to the pipeline.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn control_input_of_this_runs_own_poll_is_dispatched() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
-    // The handshake's zero-timeout probe takes the empty batch, ending the backlog and leaving the
-    // loop's own long poll fresh; the command is the batch after it.
     fake.push_batch("token-a", Vec::new());
     fake.push_batch("token-a", vec![test_text_update(1, "/clear")]);
     let (store, _dir) = test_store().await;
@@ -3159,8 +3009,7 @@ async fn control_input_of_this_runs_own_poll_is_dispatched() {
 }
 
 /// Control input in a batch the intake had to fetch twice is not executed: the record could not be
-/// written for the handshake's batch, so the poll collecting it again is looking at events this run
-/// already saw, and a command of unknown age must not run.
+/// written for it, so a command of unknown age must not run.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn control_input_in_a_reoffered_batch_is_not_executed() {
@@ -3209,9 +3058,7 @@ async fn control_input_in_a_reoffered_batch_is_not_executed() {
 }
 
 /// An event whose record cannot be written for is neither acknowledged nor confirmed: nothing is
-/// answered before its fate is durable, and the intake backs off instead of re-polling. The pause
-/// is the check's own ([`CHECK_RECORD_FAILURE_BACKOFF`]) so the wait is the claim, not a production
-/// delay reproduced.
+/// answered before its fate is durable, and the intake backs off instead of re-polling.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_confirmed() {
@@ -3231,8 +3078,7 @@ async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_c
     });
 
     // The handshake consumed the first batch and the loop's first poll the second, whose record
-    // could not be written for. The poll after it is the one the backoff holds off, and it hangs
-    // with nothing to serve (still logged on arrival).
+    // could not be written for.
     until(
         "the intake retries the unrecordable batch after its backoff",
         || async { fake.count("getUpdates") >= 3 },
@@ -3240,8 +3086,7 @@ async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_c
     .await;
 
     // The pause belongs to the intake's own loop, and the handshake's poll is the one asking for
-    // offset 0, so the loop's polls are those above 0. The gap between the first two is the real
-    // claim: a tight retry would put them milliseconds apart, not the pause apart.
+    // offset 0, so the loop's polls are those above 0.
     let loop_polls: Vec<std::time::Instant> = {
         let requests = fake.state.requests.lock().expect("fake request log");
         requests
@@ -3280,10 +3125,7 @@ async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_c
     listener.abort();
 }
 
-/// A comment and its slow forwarded attachment reach the assistant as one turn. Both arrive in one
-/// poll with the comment first, so the group would be released after its quiet window while the
-/// attachment is still fetched: the collector holds it on the preparation instead, past the group's
-/// own ceiling since the fetch takes longer.
+/// A comment and its slow forwarded attachment reach the assistant as one turn.
 #[tokio::test]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_comment_and_a_slow_forwarded_attachment_reach_the_assistant_as_one_turn() {
@@ -3325,7 +3167,6 @@ async fn a_comment_and_a_slow_forwarded_attachment_reach_the_assistant_as_one_tu
         "the fetched forward must come back as forwarded"
     );
 
-    // The pair is not also answered as its own turn.
     assert!(
         tokio::time::timeout(no_release_bound(), rx.recv())
             .await
@@ -3334,8 +3175,7 @@ async fn a_comment_and_a_slow_forwarded_attachment_reach_the_assistant_as_one_tu
     );
 
     // The record is the discriminating part: with nothing holding the group the two parts would be
-    // a quiet window apart and the attachment a turn of its own. A fetch apart is only possible
-    // because the group was held while the fetch ran.
+    // a quiet window apart and the attachment a turn of its own.
     until_within(AT_MOST_ONE_TURN, "the release is recorded", || async {
         !store.bursts().await.is_empty()
     })
@@ -3381,8 +3221,6 @@ async fn a_comment_and_a_slow_forwarded_attachment_reach_the_assistant_as_one_tu
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn the_poll_loop_keeps_polling_while_a_batch_is_parsed() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
-    // The handshake's zero-timeout probe takes the empty batch; the photo's batch is the first the
-    // processor parses, and the third poll must arrive while that fetch still runs.
     fake.push_batch("token-a", Vec::new());
     fake.push_batch(
         "token-a",
@@ -3411,8 +3249,6 @@ async fn the_poll_loop_keeps_polling_while_a_batch_is_parsed() {
         || async { fake.poll_offsets().len() >= 3 },
     )
     .await;
-    // The count is the one recorded when that poll was served, so the fetch cannot complete
-    // between the observation and the assertion.
     assert_eq!(
         fake.transfers_finished_at_poll(2),
         Some(0),
@@ -3421,14 +3257,10 @@ async fn the_poll_loop_keeps_polling_while_a_batch_is_parsed() {
     listener.abort();
 }
 
-/// Ordinary behaviour is unchanged: two plain messages in quick succession still merge into one
-/// turn, and a message arriving after the group is gone is a turn of its own.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn two_plain_messages_in_quick_succession_still_merge_and_a_later_one_is_its_own_turn() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
-    // The handshake consumes this batch; the loop's poll then waits for the later one, queued only
-    // once the first turn is observed — queued up front it would merge into the group.
     fake.push_batch(
         "token-a",
         vec![test_text_update(1, "first"), test_text_update(2, "second")],
@@ -3471,8 +3303,6 @@ async fn two_plain_messages_in_quick_succession_still_merge_and_a_later_one_is_i
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_command_in_a_burst_leaves_the_group_ahead_of_itself() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
-    // The handshake's zero-timeout probe takes the empty batch, ending the backlog, and the loop's
-    // own poll fetches the burst — a command of this run, dispatched rather than refused as stale.
     fake.push_batch("token-a", Vec::new());
     fake.push_batch(
         "token-a",
@@ -3570,13 +3400,10 @@ struct RecordingOperations {
     /// [`test_operations`] keeps.
     calls: Option<std::sync::Mutex<Vec<String>>>,
     reply: &'static str,
-    /// What the grant question answers — the worded refusal a picker check sends, or `None` when
-    /// the account may pick.
     media_model_refusal: Option<&'static str>,
 }
 
 impl RecordingOperations {
-    /// A control plane that answers `reply` and records what it is asked.
     fn answering(reply: &'static str) -> Self {
         Self {
             calls: Some(std::sync::Mutex::new(Vec::new())),
@@ -3585,7 +3412,6 @@ impl RecordingOperations {
         }
     }
 
-    /// A control plane that answers nothing and records nothing.
     const SILENT: Self = Self {
         calls: None,
         reply: "",
@@ -3673,12 +3499,10 @@ impl crate::channels::Operations for RecordingOperations {
     }
 }
 
-/// The identity a check saw the transport report: numeric id, nickname, chat address.
 type SeenIdentity = (Option<String>, Option<String>, String);
 
 /// The product's account answers, recording the identity a check reported and returning a fixed
-/// account name. Which account that identity is, is the product's question, tested where the
-/// account store lives.
+/// account name.
 struct RecordingAccounts {
     name: Option<String>,
     seen: std::sync::Mutex<Vec<SeenIdentity>>,
@@ -3722,7 +3546,6 @@ impl crate::channels::Accounts for RecordingAccounts {
     }
 }
 
-/// The channel's delivery surface, recording what the channel sent.
 #[derive(Default)]
 struct RecordingOutbound {
     replies: std::sync::Mutex<Vec<(String, String)>>,
@@ -3775,7 +3598,6 @@ impl crate::channels::Outbound for RecordingOutbound {
     }
 }
 
-/// A bundle whose control plane and delivery are the checks' own, over the product's other services.
 fn recording_services(
     operations: Arc<RecordingOperations>,
     outbound: Arc<RecordingOutbound>,
@@ -3786,8 +3608,7 @@ fn recording_services(
     services
 }
 
-/// The staging rule a marker check needs: lexical containment over the roots it is handed. The
-/// product's own containment rule is tested where it lives.
+/// The staging rule a marker check needs: lexical containment over the roots it is handed.
 struct TestStaging;
 
 impl Staging for TestStaging {
@@ -3804,20 +3625,17 @@ impl Staging for TestStaging {
     }
 }
 
-/// A control plane that answers nothing and records nothing, for a check that only parses markers.
 fn test_operations() -> &'static dyn crate::channels::Operations {
     static OPERATIONS: RecordingOperations = RecordingOperations::SILENT;
     &OPERATIONS
 }
 
-/// The staging rule as a check presents it.
 fn test_staging() -> &'static dyn Staging {
     static STAGING: TestStaging = TestStaging;
     &STAGING
 }
 
-/// `/board` and `/archive` ask the product for the text and send exactly what they are handed;
-/// `/clear` and `/update` ask the product and send nothing themselves.
+/// `/board` and `/archive` ask the product for the text and send exactly what they are handed.
 #[tokio::test]
 async fn control_commands_hand_every_decision_to_the_product() {
     use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
@@ -3871,7 +3689,6 @@ async fn control_commands_hand_every_decision_to_the_product() {
 async fn a_model_picker_is_refused_without_its_tool() {
     use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
 
-    // The product words the refusal; the channel only sends it.
     let refusal = "This command needs image generation, which is not granted to your account.";
     let operations = Arc::new(RecordingOperations {
         media_model_refusal: Some(refusal),
@@ -3994,9 +3811,7 @@ async fn the_dispatch_hands_a_command_to_the_registered_transport() {
         "another channel's content is never read as this transport's command"
     );
 
-    // Put back what was there: the mirror checks keep using it. The test channel is then retired
-    // from the name's replaced list, so `get_or_last` cannot hand it out for the rest of the
-    // process.
+    // Put back what was there: the mirror checks keep using it.
     match previous {
         Some(previous) => {
             registry.replace(previous);

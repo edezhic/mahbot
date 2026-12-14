@@ -1,25 +1,12 @@
 //! The `say` tool: one short phrase spoken aloud by the admin's Assistant.
 //!
-//! The product speaks nothing by itself — a reply, an automation or a confirmation
-//! reaches the engine only when the Assistant asks for it here. The phrase is
-//! handed to [`crate::speech::synth::say_phrase`], which renders it and returns: the
-//! waveform then plays in the background, and a newer phrase stops the one being
-//! spoken.
+//! The product speaks nothing by itself: only the Assistant asks, through
+//! [`crate::speech::synth::say_phrase`]; a newer phrase stops the one being spoken.
 //!
-//! A phrase is one short sentence, not a reading: anything over
-//! [`MAX_PHRASE_CHARS`] is refused rather than spoken. Every refusal — too long,
-//! speech output switched off, the models absent, nobody at the computer, no audio
-//! output device, a text the engine would not speak — is this tool's ordinary answer,
-//! not a failure: the Assistant did nothing wrong, and each one says what to do
-//! instead. An engine that is merely released or still loading is waited for; only an
-//! absent model set (whose fetch runs in the background), a set that failed to load,
-//! and a device that is gone are not — the product re-opens a lost device by itself.
-//!
-//! The refusal for an absent user is the tool's one use of the machine-wide
-//! user-activity state ([`crate::user_activity`]), and it comes before the engine is
-//! asked for, so a phrase spoken to an empty room never pays a cold load.
-//!
-//! The admin's Assistant is the tool's only holder.
+//! Every refusal — too long, speech off, models absent, nobody at the computer, no audio device —
+//! is this tool's ordinary answer, not a failure, and each says what to do instead. The absent-user
+//! check comes before the engine is asked, so a phrase spoken to an empty room never pays a cold
+//! load. The admin's Assistant is the tool's only holder.
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -30,8 +17,7 @@ use crate::audio::output::{LossCause, Unplayable};
 use crate::speech::synth::{self, NotReady, SayOutcome};
 use crate::tools::Tool;
 
-/// The longest phrase spoken: a spoken note is one short sentence, counted as
-/// the characters a person sees (after trimming), never bytes.
+/// The longest phrase spoken, counted in characters a person sees, never bytes.
 const MAX_PHRASE_CHARS: usize = 100;
 
 pub(crate) struct SayTool;
@@ -90,8 +76,7 @@ impl Tool for SayTool {
     }
 }
 
-/// The reason a not-ready engine gives, worded as the model reads it: what is
-/// missing, and what the next use does about it.
+/// The reason a not-ready engine gives, worded as the model reads it.
 fn not_ready_reason(reason: &NotReady) -> &'static str {
     match reason {
         NotReady::ModelsMissing => {
@@ -118,9 +103,7 @@ fn not_ready_reason(reason: &NotReady) -> &'static str {
 mod tests {
     use super::*;
 
-    /// Run `args` through the tool with speech output switched OFF for the
-    /// duration, restoring the config afterwards: every answer below then comes
-    /// from the length gate or from the engine's own refusal, never from a device.
+    /// Run `args` with speech output switched OFF, restoring the config afterwards.
     async fn say(args: serde_json::Value) -> String {
         let _config = crate::util::test::ConfigFixture::snapshot();
         assert!(
@@ -142,8 +125,7 @@ mod tests {
             "the refusal must name the limit and the length, got: {too_long}"
         );
 
-        // 100 characters, whatever their byte length, and whatever whitespace
-        // surrounds them: within the limit, so the engine sees the phrase.
+        // 100 characters, whatever their bytes or surrounding whitespace.
         for text in ["é".repeat(100), format!("  {}  ", "é".repeat(100))] {
             let answer = say(json!({ "text": text })).await;
             assert!(
@@ -154,8 +136,7 @@ mod tests {
         }
     }
 
-    /// The three device answers the model reads: nothing is known yet, no device is there, or the
-    /// OS refused access — the last two have different fixes, so they are never one sentence.
+    /// The three device answers; the last two have different fixes.
     #[test]
     fn a_phrase_with_no_output_says_which_kind_of_no_output() {
         assert_eq!(

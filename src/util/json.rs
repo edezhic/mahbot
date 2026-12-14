@@ -2,30 +2,21 @@
 //!
 //! # Tool argument extraction
 //!
-//! The `get_*` functions below are the shared argument-parsing layer for tools
-//! (see [`crate::tools`]). They follow the workspace tool-error convention:
-//! errors carry a leading lowercase machine-recognizable code token, and for
-//! wrong tool arguments that token is `usage`.
+//! The `get_*` functions are the shared argument-parsing layer for tools. Errors carry the
+//! workspace convention's leading lowercase code token, `usage` for wrong tool arguments.
 //!
-//! Semantics:
-//! - Absent (or JSON `null`) is *not* an error — helpers with a default or an
-//!   `Option` return it, and [`get_str`] reports a distinct "missing" message.
-//! - A present value of the wrong type *is* a usage error; helpers never
-//!   silently default or silently drop values anymore.
-//!
-//! The one deliberate exception is [`get_opt_str`], which stays silent
-//! (`Option<&str>`) because its callers treat any non-string as absent.
+//! Absent (or `null`) is not an error, while a present value of the wrong type is a usage error:
+//! helpers never silently default or drop values. The one exception is [`get_opt_str`], which stays
+//! silent because its callers treat any non-string as absent.
 //!
 //! # JSON parsing from LLM output
 //!
-//! Parse/repair functions handle the common case of LLMs emitting JSON inside
-//! fenced code blocks with minor formatting issues (trailing commas, unquoted keys,
-//! single quotes, etc.).
+//! Parse/repair functions handle LLMs emitting JSON inside fenced blocks with trailing commas,
+//! unquoted keys, single quotes and the like.
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-/// Human-readable description of a `serde_json::Value`'s JSON type.
 #[must_use]
 fn found_type(v: &Value) -> &'static str {
     match v {
@@ -38,11 +29,7 @@ fn found_type(v: &Value) -> &'static str {
     }
 }
 
-/// Build a standardized usage error for a wrong-typed tool argument.
-///
-/// Shared by the `get_*` helpers and by tools that do bespoke optional-field
-/// type checks (the deliberately silent [`get_opt_str`] has no error path of
-/// its own).
+/// A usage error for a wrong-typed argument.
 pub(crate) fn wrong_type(key: &str, expected: &str, found_value: &Value) -> anyhow::Error {
     let hint = match expected {
         "a string" => "wrap the value in double quotes".to_string(),
@@ -62,10 +49,7 @@ pub(crate) fn wrong_type(key: &str, expected: &str, found_value: &Value) -> anyh
     )
 }
 
-/// Extract a required string field from JSON args.
-///
-/// Absent or null is a distinct "missing" usage error; a present non-string is
-/// a wrong-type usage error.
+/// A required string field: absent or null is a distinct "missing" usage error.
 pub(crate) fn get_str<'a>(val: &'a Value, key: &str) -> anyhow::Result<&'a str> {
     match val.get(key) {
         None | Some(Value::Null) => Err(anyhow::anyhow!(
@@ -76,16 +60,12 @@ pub(crate) fn get_str<'a>(val: &'a Value, key: &str) -> anyhow::Result<&'a str> 
     }
 }
 
-/// Extract an optional string field from JSON args.
-///
-/// Deliberately silent: any absent/non-string value maps to [`Option::None`].
 pub(crate) fn get_opt_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
     val.get(key).and_then(Value::as_str)
 }
 
-/// Extract an optional string field, distinguishing absent (or explicit null)
-/// from a present value: the deliberately silent [`get_opt_str`] would let a
-/// wrong-typed value masquerade as absent, so a present non-string is refused.
+/// An optional string field, refusing a present non-string that [`get_opt_str`] would read as
+/// absent.
 pub(crate) fn get_opt_str_strict<'a>(val: &'a Value, key: &str) -> anyhow::Result<Option<&'a str>> {
     match val.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -96,10 +76,8 @@ pub(crate) fn get_opt_str_strict<'a>(val: &'a Value, key: &str) -> anyhow::Resul
     }
 }
 
-/// Extract an optional string field that must NAME something: absent or explicit
-/// null is no input, a present non-string is a wrong-type usage error, and an
-/// empty string is refused too — read as absent it would silently change what the
-/// call asks for.
+/// An optional string field that must name something: an empty string is refused, since read as
+/// absent it would change what the call asks for.
 pub(crate) fn get_opt_named_str<'a>(val: &'a Value, key: &str) -> anyhow::Result<Option<&'a str>> {
     match get_opt_str_strict(val, key)? {
         Some("") => Err(anyhow::anyhow!(
@@ -109,9 +87,6 @@ pub(crate) fn get_opt_named_str<'a>(val: &'a Value, key: &str) -> anyhow::Result
     }
 }
 
-/// Extract a boolean field with default value.
-///
-/// Absent or null yields `default`; a present non-boolean is a usage error.
 pub(crate) fn get_bool(val: &Value, key: &str, default: bool) -> anyhow::Result<bool> {
     match val.get(key) {
         None | Some(Value::Null) => Ok(default),
@@ -120,10 +95,6 @@ pub(crate) fn get_bool(val: &Value, key: &str, default: bool) -> anyhow::Result<
     }
 }
 
-/// Extract an optional i64 field.
-///
-/// Absent or null yields [`Option::None`]; a present value outside the i64
-/// range (or non-integer) is a usage error.
 pub(crate) fn get_opt_i64(val: &Value, key: &str) -> anyhow::Result<Option<i64>> {
     match val.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -134,10 +105,6 @@ pub(crate) fn get_opt_i64(val: &Value, key: &str) -> anyhow::Result<Option<i64>>
     }
 }
 
-/// Extract an optional u64 field.
-///
-/// Absent or null yields [`Option::None`]; a present negative or non-integer
-/// value is a usage error.
 pub(crate) fn get_opt_u64(val: &Value, key: &str) -> anyhow::Result<Option<u64>> {
     match val.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -148,10 +115,8 @@ pub(crate) fn get_opt_u64(val: &Value, key: &str) -> anyhow::Result<Option<u64>>
     }
 }
 
-/// Extract a usize field with default value.
-///
-/// Absent or null yields `default`; a present value that is not a u64
-/// representable as `usize` is a usage error.
+/// A usize field: absent or null yields `default`, and a value not representable as `usize` is a
+/// usage error.
 pub(crate) fn get_usize(val: &Value, key: &str, default: usize) -> anyhow::Result<usize> {
     match val.get(key) {
         None | Some(Value::Null) => Ok(default),
@@ -165,10 +130,8 @@ pub(crate) fn get_usize(val: &Value, key: &str, default: usize) -> anyhow::Resul
     }
 }
 
-/// Extract a string array field as `Vec<String>`.
-///
-/// Absent or null yields an empty vector; a non-array value or an array with
-/// any non-string element is a usage error.
+/// A string array: absent or null yields an empty vector; a non-array or non-string element is a
+/// usage error.
 pub(crate) fn get_str_array(val: &Value, key: &str) -> anyhow::Result<Vec<String>> {
     match val.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
@@ -186,10 +149,7 @@ pub(crate) fn get_str_array(val: &Value, key: &str) -> anyhow::Result<Vec<String
     }
 }
 
-/// Extract an object field, defaulting to an empty object.
-///
-/// Absent or null yields an empty object (the [`get_str_array`] shape, so
-/// callers need no default of their own); a present non-object is a usage error.
+/// An object field, defaulting to an empty object; a present non-object is a usage error.
 pub(crate) fn get_object(val: &Value, key: &str) -> anyhow::Result<serde_json::Map<String, Value>> {
     match val.get(key) {
         None | Some(Value::Null) => Ok(serde_json::Map::new()),
@@ -198,9 +158,6 @@ pub(crate) fn get_object(val: &Value, key: &str) -> anyhow::Result<serde_json::M
     }
 }
 
-/// Extract an optional bool field.
-///
-/// Absent or null yields [`Option::None`]; a present non-boolean is a usage error.
 pub(crate) fn get_opt_bool(val: &Value, key: &str) -> anyhow::Result<Option<bool>> {
     match val.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -209,9 +166,7 @@ pub(crate) fn get_opt_bool(val: &Value, key: &str) -> anyhow::Result<Option<bool
     }
 }
 
-/// Attempt to repair malformed JSON using [`jsonrepair_rs::jsonrepair`] then re-parse.
-///
-/// Returns `None` if either the repair or the re-parse fails.
+/// Repair malformed JSON with [`jsonrepair_rs::jsonrepair`] and re-parse; `None` if either fails.
 #[must_use]
 pub(crate) fn try_repair_json<T: DeserializeOwned>(s: &str) -> Option<T> {
     jsonrepair_rs::jsonrepair(s)
@@ -219,20 +174,12 @@ pub(crate) fn try_repair_json<T: DeserializeOwned>(s: &str) -> Option<T> {
         .and_then(|repaired| serde_json::from_str(&repaired).ok())
 }
 
-/// Parse a JSON value from text that may be markdown-fenced.
-///
-/// Supports ` ```json ... ``` ` blocks, generic ` ``` ... ``` ` blocks,
-/// and bare JSON objects. Generic over `T: DeserializeOwned` so callers
-/// can deserialize directly into their target type.
-///
-/// On parse failure, attempts [`try_repair_json`] to heal
-/// common LLM JSON formatting issues (single quotes, trailing commas,
-/// unquoted keys, Python keywords, etc.) before retrying.
+/// Parse a JSON value from markdown-fenced text (` ```json `, a generic fence or bare JSON) into
+/// `T`; on failure, [`try_repair_json`] heals common LLM formatting issues first.
 pub(crate) fn parse_fenced_json<T: DeserializeOwned>(text: &str) -> anyhow::Result<T> {
     let trimmed = text.trim();
 
-    // Try markdown-fenced json block first — search anywhere in the text.
-    // json-tagged fence checked before bare fence to prefer language-tagged blocks.
+    // A json-tagged fence is checked before a bare one, to prefer language-tagged blocks.
     let json_str = if let Some(start) = trimmed.find("```json") {
         extract_fenced_content(&trimmed[start + 7..])
     } else if let Some(start) = trimmed.find("```") {
@@ -242,7 +189,6 @@ pub(crate) fn parse_fenced_json<T: DeserializeOwned>(text: &str) -> anyhow::Resu
     };
 
     serde_json::from_str::<T>(json_str).or_else(|parse_err| {
-        // Attempt JSON repair before giving up
         if let Some(value) = try_repair_json::<T>(json_str) {
             return Ok(value);
         }
@@ -250,10 +196,8 @@ pub(crate) fn parse_fenced_json<T: DeserializeOwned>(text: &str) -> anyhow::Resu
     })
 }
 
-/// Extract content between an opening fence and a closing ` ``` `.
-///
-/// `text` should be the portion of input immediately after the opening fence marker.
-/// Returns the trimmed text up to (but not including) the closing fence.
+/// The text between an opening fence and its closing ` ``` `, trimmed; `text` starts just after the
+/// opening marker.
 fn extract_fenced_content(text: &str) -> &str {
     let end = text.find("```").unwrap_or(text.len());
     text.get(..end).unwrap_or(text).trim()
@@ -373,8 +317,7 @@ mod arg_extraction_tests {
         assert_eq!(get_opt_str(&absent, "k"), None);
     }
 
-    /// A named input is read strictly: absent or null is no input, a wrong type or an
-    /// empty string is refused.
+    /// A named input is read strictly: a wrong type or empty string is refused.
     #[test]
     fn named_inputs_are_read_strictly() {
         let val = json!({ "absent": null, "empty": "", "text": "value", "wrong": 7 });

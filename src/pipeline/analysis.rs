@@ -42,16 +42,15 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
         return;
     }
     // Analysis has no slot: it always runs the shipped analyst, and a folder another editor holds
-    // is not a reason to wait — reading never holds it. The stage still asks, so the rule stays in
-    // one place.
+    // is no reason to wait — reading never holds it.
     let Some(staffed) = super::fixed_staffing(&ws, &ticket.id, TicketPhase::Analysis) else {
         return;
     };
     dispatch_backlog_analysts(ticket, ws, &job_id, &staffed).await;
 }
 
-/// Build the base analysis slot roster onto the phase job. `None` when the roster could not be
-/// written: the round never starts on a half-written plan, and the poller re-drives the job.
+/// Build the base analysis slot roster. `None` when the roster could not be written: the round
+/// never starts on a half-written plan.
 async fn ensure_analysis_slots(
     ticket: &Ticket,
     job_id: &str,
@@ -78,9 +77,8 @@ async fn ensure_analysis_slots(
     }
 }
 
-/// Append the escalation cohort to the phase job: purely blocker-verification slots that inherit NO
-/// base angle. The starting idx derives from the max stored idx (not the roster length), so a
-/// resumed roster with prior rows never collides.
+/// Append the escalation cohort: blocker-verification slots that inherit NO base angle; the
+/// starting idx derives from the max stored idx, so a resumed roster never collides.
 async fn append_analysis_slots(
     ticket: &Ticket,
     job_id: &str,
@@ -113,10 +111,8 @@ async fn append_analysis_slots(
     Ok(slots)
 }
 
-/// One escalated deduplicated group for the blocker-verification round. `text` is the display
-/// string baked into the verifier instructions — "{heading}: {representative}" for a grouped entry,
-/// the issue text for a lone blocker — so the report renders it directly with no prose-splitting on
-/// resume.
+/// One escalated deduplicated group; `text` is the display string baked into the verifier
+/// instructions, so a resume renders it without prose-splitting.
 pub(crate) struct EscalationEntry {
     pub text: String,
 }
@@ -147,10 +143,9 @@ fn display_severity(severity: crate::BlockerSeverity) -> &'static str {
     }
 }
 
-/// Merge the escalation verifiers' substance verdicts into one per-blocker outcome: severity is the
-/// max across verifiers, kind is `main_path_blocker` if any verifier chose it, and impact/reasoning
-/// concatenate the non-empty values with " — ". A verifier with no verdict contributes nothing;
-/// every blocker survives enriched (never filtered).
+/// Merge the verifiers' substance verdicts into one per-blocker outcome: severity is the max, kind
+/// is `main_path_blocker` if any verifier chose it, and impact/reasoning concatenate. Every blocker
+/// survives enriched.
 pub(crate) fn apply_blocker_verification(
     entries: &[EscalationEntry],
     verdicts: &[&crate::BlockerVerificationVerdict],
@@ -193,14 +188,11 @@ pub(crate) fn apply_blocker_verification(
         .collect()
 }
 
-/// Marker `format_blocker_list` emits before the numbered entries. The resume parser anchors on
-/// THIS line, not the prompt's lead-in prose, so edits to `analyze/blocker_verification.md` cannot
-/// silently break crash-resume.
+/// Marker `format_blocker_list` emits before the numbered entries: the resume parser anchors on
+/// THIS line, so edits to `analyze/blocker_verification.md` cannot break crash-resume.
 const BLOCKER_LIST_MARKER: &str = "Blocker list:";
 
-/// Legacy prompt lead-in (`analyze/blocker_verification.md`) from tasks baked before
-/// [`BLOCKER_LIST_MARKER`] existed — a resume fallback so an escalation task stored by the previous
-/// version still recovers across a deploy.
+/// Legacy prompt lead-in from tasks baked before [`BLOCKER_LIST_MARKER`].
 const LEGACY_BLOCKER_LIST_MARKER: &str = "matching index.";
 
 fn format_blocker_list(entries: &[EscalationEntry]) -> String {
@@ -314,18 +306,13 @@ fn format_grade_summary(results: &[ParallelVerdict]) -> String {
     format!("{total} analysts reviewed this ticket. {description}.")
 }
 
-/// Build the escalation entries (whole deduplicated groups) from the round's grouping outcome. A
-/// group escalates when ANY member (collapsed same-fact ids included) carries `grade = blocker`,
-/// and the entry uses the group heading with the FIRST blocker-bearing member's text. Ungrouped
-/// blockers fail open as lone entries, and a `Fallback` outcome (no grouping) escalates every
-/// blocker as one.
+/// Build the escalation entries (whole deduplicated groups): a group escalates when ANY member
+/// carries `grade = blocker`.
 fn escalation_groups(
     round: &JointRound,
     outcome: &crate::consensus::RepairOutcome,
 ) -> Vec<EscalationEntry> {
     let table = crate::consensus::ItemTable::new(&round.issues);
-    // First blocker-bearing id within a set of members (incl. collapsed ids),
-    // scanning representative then collapsed ids. `None` when none is blocker.
     let first_blocker = |members: &[crate::consensus::GroupingMember]| {
         for member in members {
             for id in member.ids() {
@@ -350,9 +337,8 @@ fn escalation_groups(
                     });
                 }
             }
-            // Ungrouped blockers still escalate (fail-open): the LLM left a
-            // genuine blocker thematically isolated, but the most severe
-            // finding must still be substance-verified.
+            // Ungrouped blockers still escalate (fail-open): the most severe finding must still be
+            // substance-verified.
             for member in &output.ungrouped {
                 if first_blocker(std::slice::from_ref(member)).is_some()
                     && let Some((_, text)) = table.resolve(member.id)
@@ -365,9 +351,7 @@ fn escalation_groups(
             entries
         }
         crate::consensus::RepairOutcome::Fallback => {
-            // No LLM grouping (exhausted or clean): escalate every blocker
-            // item as a lone entry — the old deterministic escalation never
-            // depended on grouping success.
+            // No LLM grouping: escalate every blocker as a lone entry.
             let mut entries = Vec::new();
             for id in 0..table.len() {
                 if issue_grade(round, &table, id) == Some(crate::IssueGrade::Blocker)
@@ -383,13 +367,9 @@ fn escalation_groups(
     }
 }
 
-/// Parse the numbered blocker list baked into a stored escalation slot's task.
-/// The list is anchored on [`BLOCKER_LIST_MARKER`] (co-located with the
-/// generator so prompt-asset edits cannot silently break crash-resume
-/// recovery), falling back to the legacy `matching index.` lead-in for tasks
-/// baked by a previous code version; each following trimmed line matching
-/// `^\d+\.\s+(.+)$` yields one entry whose text is the full displayed line.
-/// Returns in order.
+/// Parse the numbered blocker list baked into a stored escalation slot's task, anchored on
+/// [`BLOCKER_LIST_MARKER`] with the legacy lead-in as a fallback. The marker is code-owned and
+/// co-located with its generator, so a prompt-asset edit cannot silently break crash-resume.
 fn parse_escalation_entries(task: &str) -> Vec<EscalationEntry> {
     let anchor = task
         .find(BLOCKER_LIST_MARKER)
@@ -426,16 +406,12 @@ fn split_numbered(line: &str) -> Option<&str> {
     Some(after_ws)
 }
 
-/// The parts of a base analysis round the escalation step extends: the verdicts it appends to, the
-/// pause flag it sets, and the escalation report it records.
 struct AnalysisRoundState<'a> {
     results: &'a mut Vec<ParallelVerdict>,
     paused: &'a mut bool,
     escalation_entries: &'a mut Vec<EscalationEntry>,
 }
 
-/// A finished analysis round's verdicts, ready to finalize: both halves of the results, the joint
-/// round they were grouped into, and the escalation report beside them.
 struct AnalysisVerdicts<'a> {
     base: &'a [ParallelVerdict],
     escalation: &'a [ParallelVerdict],
@@ -444,16 +420,12 @@ struct AnalysisVerdicts<'a> {
     escalation_entries: &'a [EscalationEntry],
 }
 
-/// Escalate a base analysis round that flagged blocker groups: run a
-/// blocker-verification cohort on the SAME phase job, extending `results`.
-/// Returns `false` when the ticket left the Analysis phase; sets `paused` when
-/// the escalation round itself was pause-frozen.
+/// Escalate a base analysis round that flagged blocker groups: run a blocker-verification cohort on
+/// the SAME phase job, extending `results`. Returns `false` when the ticket left Analysis; sets
+/// `paused` when the escalation was pause-frozen.
 ///
-/// This is the FRESH-append path only. An interrupted escalation round is
-/// resumed by [`dispatch_backlog_analysts`] via [`resume_escalation_round`],
-/// which reconstructs the frozen base verdicts and re-runs only the not-Done
-/// escalation slots from the stored roster — so no duplicate-idx rows
-/// accumulate here and no completed escalation work is re-dispatched.
+/// This is the fresh-append path only: an interrupted round resumes through
+/// [`resume_escalation_round`], so no duplicate-idx rows accumulate here.
 #[must_use]
 async fn maybe_escalate_analysis(
     ticket: &Arc<Ticket>,
@@ -502,10 +474,8 @@ async fn maybe_escalate_analysis(
     true
 }
 
-/// Dispatch the blocker-verification escalation round: load the shared
-/// extraction prompt, bake the escalation entries' texts into the extraction
-/// mode, and run `slots` on the phase job. Returns the round's verdicts and
-/// whether it was pause-frozen.
+/// Dispatch the blocker-verification round: bake the entries into the extraction mode and run
+/// `slots` on the phase job.
 async fn run_blocker_verification(
     ticket: &Arc<Ticket>,
     ws: &Workspace,
@@ -532,21 +502,14 @@ async fn run_blocker_verification(
         resume,
     )
     .await;
-    // Analysis deaths never stop the workspace, so only the verdicts are of interest here.
+    // Analysis deaths never stop the workspace, so only the verdicts matter here.
     (MemberOutcome::verdicts(outcomes), paused)
 }
 
-/// Run an analysis round: the base analyst cohort researches a backlog ticket
-/// on the phase job, escalating to a blocker-verification cohort when the base
-/// round aggregates blockers.
-///
-/// On a re-drive of an interrupted round (non-empty roster) this slot-resumes:
-/// an incomplete base round re-runs its not-Done base slots from their stored
-/// tasks; a base round that already appended escalation slots has its base
-/// verdicts reconstructed from stored outcomes (freezing the blocker list) and
-/// only the not-Done escalation slots are re-run. A roster this build cannot
-/// read back as an analysis round is never resumed at a guessed cohort boundary
-/// — the job is dropped and the round re-runs whole.
+/// Run an analysis round: the base cohort researches the ticket, escalating to blocker verification
+/// when the base round aggregates blockers. A re-drive slot-resumes: an incomplete base round
+/// re-runs its not-Done slots, and one that already appended escalation slots reconstructs its base
+/// verdicts and re-runs only the not-Done escalation slots.
 async fn dispatch_backlog_analysts(
     ticket: Arc<Ticket>,
     ws: Workspace,
@@ -577,10 +540,8 @@ async fn dispatch_backlog_analysts(
     }
 
     let Some(plan) = RoundPlan::from_roster(&roster) else {
-        // A roster that is not an analysis round (a wider build's base round, or another
-        // version's shape) is never resumed as one: dropping the job makes the poller
-        // re-create it, so the round re-runs whole. The job is gone afterwards, so the
-        // roster's shape is logged here or not at all.
+        // A roster that is not an analysis round is never resumed as one: dropping the job re-runs
+        // the round whole.
         warn!(
             ticket = %ticket.id,
             job = %job_id,
@@ -595,9 +556,8 @@ async fn dispatch_backlog_analysts(
         rearm_resumed_slots(&ticket.id, job_id, "analysis base", &[&plan.base]).await;
         run_analysis_round(&ticket, &ws, job_id, &plan.base, true, staffed).await;
     } else {
-        // Base round completed (it triggered the escalation): reconstruct the base verdicts
-        // from stored outcomes — NOT a re-run — so the blocker list the escalation slots
-        // were built for stays frozen.
+        // Base round completed: reconstruct the base verdicts from stored outcomes — NOT a re-run —
+        // so the blocker list stays frozen.
         let base_results: Vec<ParallelVerdict> = plan
             .base
             .iter()
@@ -613,11 +573,8 @@ struct RoundPlan {
 }
 
 impl RoundPlan {
-    /// Split a stored roster into cohorts by the rows' own roster labels — never by slot
-    /// position, so a base round written by a differently-sized build cannot be cut at the
-    /// wrong place and silently lose a verdict. `None` unless the roster carries exactly
-    /// [`BASE_ANALYST_COUNT`] base rows, either no escalation rows or exactly
-    /// [`ESCALATION_ANALYST_COUNT`] of them, and no row of any other kind.
+    /// Split a stored roster into cohorts by the rows' own labels — never by position, so a base
+    /// round written by a differently-sized build cannot be cut at the wrong place.
     fn from_roster(roster: &[crate::jobs::AgentRow]) -> Option<Self> {
         let cohort = |kind: crate::jobs::AgentKind| -> Vec<AgentSlot> {
             roster
@@ -639,9 +596,7 @@ impl RoundPlan {
     }
 }
 
-/// Build the base-round grouping and finalize: the orphaned-escalation-slots arm of
-/// [`resume_escalation_round`] passes an empty escalation report, while the normal resume passes
-/// the re-run base grouping and the baked-in escalation entries.
+/// Build the base-round grouping and finalize; the orphaned-escalation arm passes no report.
 async fn finalize_analysis_round_with_grouping(
     ws: &Workspace,
     ticket: &Ticket,
@@ -676,10 +631,9 @@ async fn finalize_analysis_round_with_grouping(
     .await;
 }
 
-/// Resume an escalation round whose base verdicts are frozen, from the escalation cohort the plan
-/// read back: already-Done slots are reconstructed from stored outcomes and the not-Done ones
-/// re-run with their stored tasks, while the escalation group list is re-derived from the task
-/// baked into the first escalation slot (never re-run through consolidation).
+/// Resume an escalation round whose base verdicts are frozen: already-Done slots are reconstructed
+/// from stored outcomes, the not-Done ones re-run, and the group list re-derived from the first
+/// slot's baked task.
 async fn resume_escalation_round(
     ticket: &Arc<Ticket>,
     ws: &Workspace,
@@ -732,9 +686,8 @@ async fn resume_escalation_round(
     .await;
 }
 
-/// Run an analysis round: parallel analysts, optional blocker-verification escalation, then verdict
-/// finalization. `resume` marks a slot-resume round: not-Done base slots continue their sessions
-/// and the leader-stagger is skipped.
+/// Run an analysis round: parallel analysts, optional escalation, then finalization. `resume` marks
+/// a slot-resume round: not-Done slots continue their sessions.
 async fn run_analysis_round(
     ticket: &Arc<Ticket>,
     ws: &Workspace,
@@ -830,8 +783,7 @@ async fn finalize_analysis_round(
 }
 
 /// Hard technical failure: no analyst produced usable output. Reset the attempt — the ticket stays
-/// in Analysis for a fresh round, with no workspace pause (Analysis is not an implementation
-/// phase), no retry limit and no bounce budget.
+/// in Analysis with no pause, retry limit or bounce budget.
 async fn reset_analysis_round(ticket: &Ticket, job_id: &str) {
     info!(
         ticket = %ticket.id,
@@ -840,9 +792,8 @@ async fn reset_analysis_round(ticket: &Ticket, job_id: &str) {
     reset_phase_attempt(ticket, TicketPhase::Analysis, job_id, None).await;
 }
 
-/// Process the analyst verdicts and transition the ticket to Planning (fail-open — the ticket
-/// always advances and the Manager decides). The one hard-failure exception: `extracted_count == 0`
-/// resets the attempt (stay in Analysis, fresh round, no pause) instead of advancing with nothing.
+/// Process the analyst verdicts and transition to Planning (fail-open — the Manager decides). The
+/// one hard-failure exception: `extracted_count == 0` resets the attempt.
 async fn process_analyst_verdicts(
     ticket: &Ticket,
     verdicts: AnalysisVerdicts<'_>,
@@ -905,9 +856,8 @@ async fn process_analyst_verdicts(
 mod tests {
     use super::*;
 
-    /// Pins the [`parse_escalation_entries`] dual-anchor contract: the code-owned
-    /// [`BLOCKER_LIST_MARKER`] AND the legacy `matching index.` lead-in both recover the full
-    /// per-entry text, and a task with neither degrades to an empty list (fail-open).
+    /// Pins the [`parse_escalation_entries`] dual-anchor contract: both anchors recover the full
+    /// per-entry text, and a task with neither yields an empty list (fail-open).
     #[test]
     fn parse_escalation_entries_recover_marker_and_legacy_anchor() {
         let current = "report the outcome for each blocker using the matching index.\n\n\

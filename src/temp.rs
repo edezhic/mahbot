@@ -1,9 +1,5 @@
-//! Accepted limits: junk an older build's hard-coded temp variable left in the machine-wide system
-//! temp directory is never reclaimed (it belongs to every user, so it is not a scan root); and the
-//! free-space reading is live on Windows for the first time, so the store-shrinking gate can skip a
-//! TRUNCATE checkpoint on a nearly full disk and this cadence can reach its daily mode. A caller
-//! capped below the absolute floor (a small per-user quota) stays in daily mode — accepted, the
-//! schedule is policy.
+//! Accepted limits: junk an older build left in the machine-wide system temp directory is never
+//! reclaimed (it belongs to every user), and a caller capped below the floor stays daily.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -25,33 +21,28 @@ static TEMP_ROOT: OnceLock<PathBuf> = OnceLock::new();
 /// their own: bare macOS `mktemp` ignores `TMPDIR` and lands there.
 static LEGACY_TEMP_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// The temp environment variable names this platform uses, in precedence order — the
-/// module-internal source of [`shell_temp_vars`]. Keyed on `windows` rather than `unix` (the axis
-/// the root derivation uses): the per-user-temp story is the Windows one, so any other target keeps
-/// the historical `TMPDIR`.
+/// The temp variable names this platform uses, in precedence order; keyed on `windows` rather than
+/// `unix` because the per-user-temp story is the Windows one, so any other target keeps the
+/// historical `TMPDIR`.
 #[cfg(windows)]
 const TEMP_ENV_VARS: &[&str] = &["TMP", "TEMP"];
 #[cfg(not(windows))]
 const TEMP_ENV_VARS: &[&str] = &["TMPDIR"];
 
-/// The pinned root path, if [`init_temp_root`] ran.
 #[must_use]
 fn temp_root() -> Option<&'static Path> {
     TEMP_ROOT.get().map(PathBuf::as_path)
 }
 
-/// The pre-pin OS temp dir on EVERY platform if captured: the darwin user temp dir
-/// (`/var/folders/.../T`) bare `mktemp` uses on macOS, the user's own temp directory on Windows.
+/// The pre-pin OS temp dir on every platform, when captured.
 #[must_use]
 pub(crate) fn legacy_temp_dir() -> Option<&'static Path> {
     LEGACY_TEMP_DIR.get().map(PathBuf::as_path)
 }
 
-/// The owner's own per-user temporary folder, resolved when asked — never the value an
-/// inherited `TMPDIR` carries: on macOS the darwin user temp dir (`/var/folders/XX/YY/T`),
-/// which the system keys on the calling uid, so it is never another user's folder. `None`
-/// where the platform has no separate per-user folder (on Windows `TMP`/`TEMP` are already
-/// the user's own).
+/// The owner's own per-user temp folder, resolved when asked — never the inherited `TMPDIR`. On
+/// macOS the darwin user temp dir, keyed on the calling uid; `None` where the platform has no
+/// separate per-user folder (on Windows `TMP`/`TEMP` are already the user's own).
 #[must_use]
 pub(crate) fn owner_user_temp_dir() -> Option<PathBuf> {
     #[cfg(test)]
@@ -70,19 +61,17 @@ pub(crate) fn owner_user_temp_dir() -> Option<PathBuf> {
     }
 }
 
-/// [`owner_user_temp_dir`]'s source on macOS: `confstr(_CS_DARWIN_USER_TEMP_DIR)`, the value the
-/// system derives from the calling uid.
 #[cfg(target_os = "macos")]
 fn darwin_user_temp_dir() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt as _;
 
-    // `confstr` answers the size it needs, NUL included, and truncates what does not fit: the size
-    // one call learns can go stale before the next, so a larger answer re-runs with a bigger buffer.
+    // `confstr` answers the size it needs, NUL included, and truncates what does not fit; the size
+    // one call learns can go stale, so a larger answer re-runs.
     let mut size = 0;
     loop {
         let mut buf = vec![0_u8; size];
-        // SAFETY: `buf` is a live allocation of `buf.len()` bytes that `confstr` writes at most that
-        // many of, NUL-terminating what it copies; a zero length writes nothing.
+        // SAFETY: `buf` is a live allocation of `buf.len()` bytes that `confstr` writes at most
+        // that many of, NUL-terminating what it copies.
         let written = unsafe {
             libc::confstr(
                 libc::_CS_DARWIN_USER_TEMP_DIR,
@@ -109,16 +98,12 @@ fn darwin_user_temp_dir() -> Option<PathBuf> {
     }
 }
 
-// The per-user folder a test holds for itself, on its own thread: the real one is the host's, so a
-// test asserting against it would not be portable, and the environment is process-global.
 #[cfg(test)]
 thread_local! {
     static OWNER_TEMP_DIR: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Holds `dir` as [`owner_user_temp_dir`]'s answer on the thread that takes this guard; the value
-/// held before it is restored on drop, so nested guards nest.
 #[cfg(test)]
 pub(crate) struct OwnerTempDirGuard {
     previous: Option<PathBuf>,
@@ -132,15 +117,16 @@ impl Drop for OwnerTempDirGuard {
     }
 }
 
-/// Drive [`owner_user_temp_dir`] on any host (see [`OWNER_TEMP_DIR`]).
+/// Holds `dir` as [`owner_user_temp_dir`]'s answer on the thread that takes this guard; the value
+/// held before is restored on drop, so nested guards nest.
 #[cfg(test)]
 pub(crate) fn hold_owner_temp_dir_for_test(dir: &Path) -> OwnerTempDirGuard {
     let previous = OWNER_TEMP_DIR.with(|cell| cell.replace(Some(dir.to_path_buf())));
     OwnerTempDirGuard { previous }
 }
 
-/// The temp value handed to shell children and the read-only guard: the pinned private root when
-/// available, else the platform's own temp location.
+/// The temp value handed to shell children and the read-only guard: the pinned root, else the
+/// platform's own temp location.
 #[must_use]
 pub(crate) fn shell_tmpdir() -> String {
     temp_root().map_or_else(temp_baseline, |p| p.to_string_lossy().into_owned())
@@ -153,7 +139,6 @@ fn temp_baseline() -> String {
     "/tmp".to_string()
 }
 
-/// [`shell_tmpdir`]'s fallback when no private root is pinned: the platform's own temp location.
 #[cfg(not(unix))]
 fn temp_baseline() -> String {
     std::env::temp_dir().to_string_lossy().into_owned()
@@ -173,24 +158,21 @@ pub(crate) fn shell_temp_vars() -> Vec<(String, String)> {
 /// Initialize the private temp root and pin the platform's temp environment to it.
 ///
 /// Must run at the very start of startup, BEFORE config and any temp use, and AFTER every dispatch
-/// that must not create the root — read-only `debug`, the hidden subcommands (`__grep-engine`,
-/// `__env-dump`), the standalone mode CLIs (`bench-openrouter`, `chrome`, `audio`) and `-h`/`-V`.
-/// Cross-platform: `/tmp/mahbot` on unix, `<user temp>\mahbot` on Windows.
+/// that must not create the root (read-only `debug`, `__grep-engine`, `__env-dump`,
+/// `bench-openrouter`, `chrome`, `audio`, `-h`/`-V`).
 ///
-/// Failure modes (fail loudly, never paper over): a non-absolute OS temp dir; the root existing as
-/// a non-directory, as a link or reparse point, or as something not ours (squatting — also the
-/// second-OS-user guard, the accepted multi-user consequence); and a mode with group/other bits
-/// where re-chmod fails — a loose mode on OUR OWN verified path is self-healed to 0700, since
-/// bricking startup forever over a chmod race with the umask would be worse.
+/// Failure modes (fail loudly): a non-absolute OS temp dir; the root existing as a non-directory, a
+/// link or reparse point, or something not ours (squatting — also the second-OS-user guard); and a
+/// group/other mode where re-chmod fails — a loose mode on OUR OWN verified path is self-healed to
+/// 0700 rather than bricking startup.
 pub fn init_temp_root() -> anyhow::Result<()> {
     let legacy = std::env::temp_dir();
     let root = private_temp_root(&legacy)?;
 
-    // Exclusive create (`create_dir` fails when the path already exists, which
-    // is also how reuse is detected). The restriction is applied explicitly on
-    // unix because `create_dir` honors the process umask; on Windows the root
-    // inherits the DACL of the per-user temp directory it is created in (the
-    // accepted approximation of 0700 — see the module doc).
+    // Exclusive create (`create_dir` fails when the path exists, which is also how reuse is
+    // detected). The restriction is applied explicitly on unix because `create_dir` honors the
+    // umask; on Windows the root inherits the per-user temp directory's DACL (the accepted 0700
+    // approximation).
     match std::fs::create_dir(&root) {
         Ok(()) => {
             #[cfg(unix)]
@@ -203,11 +185,9 @@ pub fn init_temp_root() -> anyhow::Result<()> {
     let _ = TEMP_ROOT.set(root.clone());
     let _ = LEGACY_TEMP_DIR.set(legacy);
 
-    // Pin the temp environment before any temp use, from the SAME pair the shell
-    // children and the read-only guard are handed ([`shell_temp_vars`]): one
-    // function is what makes the pin, the children and the guard agree by
-    // construction instead of by inspection. SAFETY: single-threaded startup
-    // (before the tokio runtime / iced), no concurrent env access.
+    // Pin the temp environment from the SAME pair the shell children and the guard are handed, so
+    // the three agree by construction.
+    // SAFETY: single-threaded startup.
     unsafe {
         for (name, value) in shell_temp_vars() {
             std::env::set_var(name, value);
@@ -219,28 +199,20 @@ pub fn init_temp_root() -> anyhow::Result<()> {
 
 /// The private temp root this platform derives from the OS temp dir it is handed.
 ///
-/// On unix it is the fixed shared `/tmp/mahbot`, deliberately independent of the
-/// OS temp dir (see the module doc): a relative `TMPDIR` is then harmless, and
-/// the root — which is also one of the cleaner's scan roots — does not move with
-/// the environment. It is fixed — no `-{uid}` suffix, this is a single-user
-/// deployment, and the ownership check in `verify_private_root` is what makes a
-/// shared path safe (a second OS user's daemon fails loudly at boot instead of
-/// sharing the root).
+/// On unix the fixed shared `/tmp/mahbot`, deliberately independent of the OS temp dir: a relative
+/// `TMPDIR` is then harmless and the root does not move with the environment. The root is also one
+/// of the cleaner's scan roots. No `-{uid}` suffix — single-user deployment — and the ownership
+/// check makes a shared path safe.
 #[cfg(unix)]
 #[expect(clippy::unnecessary_wraps)] // one signature and one call site for both platforms
 fn private_temp_root(_os_temp: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from("/tmp/mahbot"))
 }
 
-/// The private temp root off unix: the platform's temp location joined with
-/// `mahbot` — on a normal Windows machine that is the calling user's own temp
-/// directory, hence user-only through the DACL it inherits (see the module doc
-/// for what that does and does not cover). Never the machine-wide
-/// `C:\Windows\Temp` and never under the daemon's storage root, which the cleaner
-/// must never scan — except under the SYSTEM account, whose own temp lookup is
-/// machine-wide (the stated deviation in the module doc). The OS temp dir must be
-/// absolute: joining `mahbot` onto a relative one would derive the root from the
-/// process's cwd.
+/// The private temp root off unix: the platform's temp location joined with `mahbot` — the calling
+/// user's own temp directory, hence user-only through the inherited DACL. Never the machine-wide
+/// `C:\Windows\Temp` and never under the storage root the cleaner must not scan. The OS temp dir
+/// must be absolute, or the root would derive from the cwd.
 #[cfg(not(unix))]
 fn private_temp_root(os_temp: &Path) -> Result<PathBuf> {
     anyhow::ensure!(
@@ -251,23 +223,17 @@ fn private_temp_root(os_temp: &Path) -> Result<PathBuf> {
     Ok(os_temp.join("mahbot"))
 }
 
-/// Restrict a freshly created private root to its owner. Unix only: the Windows
-/// root inherits the DACL of the per-user temp directory it is created in (the
-/// accepted approximation — see the module doc).
 #[cfg(unix)]
 fn restrict_private_root(root: &Path) -> Result<()> {
     std::fs::set_permissions(root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .map_err(|e| anyhow::anyhow!("temp root {}: chmod 0700 failed: {e}", root.display()))
 }
 
-/// Verify a root that already exists (reuse after a previous boot): a real
-/// directory, not a link/reparse point, owned by us — with unix's loose mode
-/// self-healed on our own path.
+/// Verify an existing root (reuse after a previous boot): a real directory, not a link/reparse
+/// point, owned by us, with unix's loose mode self-healed.
 fn verify_private_root(root: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(root)
         .map_err(|e| anyhow::anyhow!("temp root {}: stat failed: {e}", root.display()))?;
-    // Link check first: on unix `symlink_metadata` never reports a symlink as a
-    // directory either, but naming the link is the more precise refusal.
     if is_link_like(&meta) {
         anyhow::bail!(
             "temp root {} is a link or reparse point — refusing to use it",
@@ -285,17 +251,14 @@ fn verify_private_root(root: &Path) -> Result<()> {
         "temp root {} is not owned by the current user — refusing a squatted path",
         root.display()
     );
-    // Off unix the restriction is the inherited DACL, so there is no mode to
-    // heal; a loose mode there is simply not a thing this check can see.
+    // Off unix the restriction is the inherited DACL: no mode to heal.
     #[cfg(unix)]
     self_heal_loose_mode(root, &meta)?;
     Ok(())
 }
 
-/// Whether `meta` describes a link: a symlink on unix, a reparse point on
-/// Windows. The Windows arm reads the RAW attribute because a name-surrogate
-/// check (symlink-only) would let a junction through — and a junction into
-/// someone else's directory would move every constraint here onto that directory.
+/// Whether `meta` describes a link: a symlink on unix, a reparse point on Windows. The Windows arm
+/// reads the RAW attribute, because a symlink-only check would let a junction through.
 #[cfg(windows)]
 #[must_use]
 fn is_link_like(meta: &std::fs::Metadata) -> bool {
@@ -304,15 +267,12 @@ fn is_link_like(meta: &std::fs::Metadata) -> bool {
     meta.file_attributes() & reparse_point != 0
 }
 
-/// Whether `meta` describes a link: a symlink on unix, a reparse point on Windows.
 #[cfg(not(windows))]
 #[must_use]
 fn is_link_like(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// Whether `root` belongs to the current effective user (the uid check that
-/// makes the shared unix path safe).
 #[cfg(unix)]
 fn is_owned_by_current_user(root: &Path) -> Result<bool> {
     use std::os::unix::fs::MetadataExt as _;
@@ -321,10 +281,9 @@ fn is_owned_by_current_user(root: &Path) -> Result<bool> {
     Ok(meta.uid() == unsafe { libc::geteuid() })
 }
 
-/// Accepted limit: those two SIDs are the *elevated* token's own, so a root first created by an
-/// elevated run is owned by `BUILTIN\Administrators` and a later non-elevated run matches neither
-/// SID — it refuses loudly and needs `<temp>\mahbot` removed by hand before the daemon can boot
-/// again.
+/// Accepted limit: those two SIDs are the *elevated* token's own, so a root created by an elevated
+/// run is owned by `BUILTIN\Administrators` and a later non-elevated run refuses loudly, needing
+/// `<temp>\mahbot` removed by hand.
 #[cfg(windows)]
 fn is_owned_by_current_user(root: &Path) -> Result<bool> {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -334,8 +293,8 @@ fn is_owned_by_current_user(root: &Path) -> Result<bool> {
     let token = open_process_token()?;
     let user = token_sid(token, TokenUser);
     let default_owner = token_sid(token, TokenOwner);
-    // SAFETY: `token` is the handle `open_process_token` produced and both SID
-    // byte vectors were already copied out of it.
+    // SAFETY: `token` is the handle `open_process_token` produced and both SID byte vectors were
+    // already copied out of it.
     unsafe { CloseHandle(token) };
     if owner == user? {
         return Ok(true);
@@ -343,7 +302,6 @@ fn is_owned_by_current_user(root: &Path) -> Result<bool> {
     Ok(default_owner.is_ok_and(|sid| sid == owner))
 }
 
-/// The owning SID of `root`, copied out of the file's security descriptor.
 #[cfg(windows)]
 fn file_owner_sid(root: &Path) -> Result<Vec<u8>> {
     use windows_sys::Win32::Security::{
@@ -358,8 +316,8 @@ fn file_owner_sid(root: &Path) -> Result<Vec<u8>> {
     };
     wide.push(0);
     let mut needed = 0_u32;
-    // First pass: expected to fail with ERROR_INSUFFICIENT_BUFFER, only `needed`
-    // is used. SAFETY: a null descriptor with length 0 is the documented size query.
+    // First pass: expected to fail with ERROR_INSUFFICIENT_BUFFER, only `needed` is used.
+    // SAFETY: a null descriptor with length 0 is the documented size query.
     unsafe {
         GetFileSecurityW(
             wide.as_ptr(),
@@ -397,9 +355,8 @@ fn file_owner_sid(root: &Path) -> Result<Vec<u8>> {
     }
     let mut owner = std::ptr::null_mut();
     let mut defaulted = 0;
-    // SAFETY: `descriptor` holds the descriptor the call above wrote; `owner`
-    // receives a pointer INTO it, so the SID is copied out below while it is
-    // still alive.
+    // SAFETY: `descriptor` holds the descriptor written above; `owner` points INTO it, so the SID
+    // is copied out below while it is still alive.
     let ok = unsafe {
         GetSecurityDescriptorOwner(
             descriptor.as_mut_ptr().cast(),
@@ -418,8 +375,8 @@ fn file_owner_sid(root: &Path) -> Result<Vec<u8>> {
 }
 
 /// The loose-mode self-heal (unix only): a loose mode on OUR OWN path is a previous boot's
-/// create-time chmod failure (the umask raced it), NOT a squatter — ownership was already proved.
-/// Re-chmod 0700 instead of bricking startup forever.
+/// create-time chmod failure, not a squatter — ownership was already proved. Re-chmod 0700 rather
+/// than bricking startup.
 #[cfg(unix)]
 fn self_heal_loose_mode(root: &Path, meta: &std::fs::Metadata) -> Result<()> {
     use std::os::unix::fs::MetadataExt as _;
@@ -441,20 +398,17 @@ fn self_heal_loose_mode(root: &Path, meta: &std::fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-/// One root the periodic temp cleaner may act in.
 struct CleanupRoot {
     path: PathBuf,
-    /// The daemon's own private temp root, as opposed to the user's temp area.
     private: bool,
 }
 
 /// The candidate roots for a process whose OS temp dir is `os_temp`: the private root this platform
-/// derives from it, that temp dir itself, and (unix only) the two literals a command reaches
-/// without consulting the environment — what a bare `mktemp` in a pipeline does.
+/// derives from it, that temp dir itself, and (unix only) the two literals a bare `mktemp` reaches
+/// without consulting the environment.
 ///
-/// One builder for the cleaner's roots and for the roots a process that never pinned the temp
-/// environment checks a destination against ([`cleanup_scan_roots_unpinned`]), so the two cannot
-/// disagree about where the product's own cleanup may act.
+/// One builder for the cleaner's roots and for [`cleanup_scan_roots_unpinned`], so the two cannot
+/// disagree about where cleanup may act.
 #[must_use]
 fn cleanup_root_candidates(os_temp: &Path) -> Vec<CleanupRoot> {
     let mut roots = Vec::new();
@@ -482,24 +436,20 @@ fn cleanup_root_candidates(os_temp: &Path) -> Vec<CleanupRoot> {
     roots
 }
 
-/// Select the scanner's roots: the platform's candidates in scan order — the private root derived
-/// from the pre-pin OS temp dir, that temp dir itself, then (unix only) `/tmp` and `/private/tmp` —
-/// each resolved through [`cleanup_roots_from`].
+/// Select the scanner's roots in scan order — the private root derived from the pre-pin OS temp
+/// dir, that temp dir itself, then (unix only) `/tmp` and `/private/tmp`.
 #[must_use]
 fn cleanup_scan_roots() -> Vec<CleanupRoot> {
     let os_temp = legacy_temp_dir().map_or_else(std::env::temp_dir, Path::to_path_buf);
     cleanup_roots_from(cleanup_root_candidates(&os_temp))
 }
 
-/// The places the product's own temp cleanup is responsible for, as a process that NEVER pinned the
+/// The places the product's temp cleanup is responsible for, as a process that NEVER pinned the
 /// temp environment sees them — the command line's destination check, which must refuse a directory
 /// whose files its cleaner would later sweep.
 ///
-/// The private root is derived the same way here and the pre-pin OS temp dir is this process's own
-/// `std::env::temp_dir()` — the lookup the daemon's pre-pin value comes from, so the two agree
-/// wherever a launch's environment is the machine's own. A process without the pin cannot see a
-/// daemon started with a DIFFERENT temp environment; the candidates themselves are built by the
-/// cleaner's own code.
+/// The pre-pin OS temp dir here is this process's own `std::env::temp_dir()`, the lookup the
+/// daemon's pre-pin value comes from.
 #[must_use]
 pub(crate) fn cleanup_scan_roots_unpinned() -> Vec<PathBuf> {
     cleanup_roots_from(cleanup_root_candidates(&std::env::temp_dir()))
@@ -508,10 +458,8 @@ pub(crate) fn cleanup_scan_roots_unpinned() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Resolve candidates into usable roots: a candidate that does not resolve to an existing directory
-/// is dropped, a resolved path keeps the plain spelling the cleaner's shell is given (see
-/// [`crate::util::strip_verbatim_prefix`]), and duplicates collapse keeping the FIRST occurrence —
-/// so the earliest candidate's private flag wins and scan order is preserved.
+/// Resolve candidates into usable roots: a non-directory is dropped, a resolved path keeps the
+/// plain spelling the cleaner's shell is given, and duplicates collapse keeping the FIRST.
 #[must_use]
 fn cleanup_roots_from(candidates: Vec<CleanupRoot>) -> Vec<CleanupRoot> {
     let mut roots: Vec<CleanupRoot> = Vec::new();
@@ -531,11 +479,10 @@ fn cleanup_roots_from(candidates: Vec<CleanupRoot>) -> Vec<CleanupRoot> {
     roots
 }
 
-/// Where a BARE `mktemp -d` (no `-p`/template) actually lands on this platform: on macOS it ignores
-/// `TMPDIR` and uses `_CS_DARWIN_USER_TEMP_DIR` — the owner's per-user folder, asked for now rather
-/// than taken from the pre-pin capture, which an already-pinned inherited `TMPDIR` would have made
-/// wrong; elsewhere it honors the platform's temp environment. The readonly guard's synthetic
-/// mktemp anchor must match this, so `..` chains over it resolve like the real value.
+/// Where a BARE `mktemp -d` lands on this platform: on macOS it ignores `TMPDIR` and uses
+/// `_CS_DARWIN_USER_TEMP_DIR`, asked for now rather than taken from the pre-pin capture, which an
+/// already-pinned inherited `TMPDIR` would have made wrong. The readonly guard's synthetic mktemp
+/// anchor must match this.
 #[must_use]
 pub(crate) fn bare_mktemp_landing_root() -> PathBuf {
     #[cfg(target_os = "macos")]
@@ -550,36 +497,30 @@ pub(crate) fn bare_mktemp_landing_root() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// How often the cadence loop wakes to check whether the cleanup is due. The due test is wall-clock
+/// How often the cadence loop wakes to check whether the cleanup is due; the due test is wall-clock
 /// based, so this only bounds how late a due run may start.
 const TEMP_CLEANUP_WAKE: Duration = Duration::from_mins(30);
 
 const GIB: u64 = 1 << 30;
 
-/// Absolute floors under the percentage thresholds (10 GiB / 15 GiB).
 const TEMP_CLEANUP_LOW_FREE_FLOOR: u64 = 10 * GIB;
 const TEMP_CLEANUP_RECOVERED_FREE_FLOOR: u64 = 15 * GIB;
-/// Percentage thresholds of the volume's capacity.
 const TEMP_CLEANUP_LOW_FREE_PCT: u64 = 10;
 const TEMP_CLEANUP_RECOVERED_FREE_PCT: u64 = 15;
 
-/// `config_kv` key holding the cleanup's last-run start (RFC 3339), owned by this subsystem —
-/// preserved by the config orphan purge.
+/// `config_kv` key holding the cleanup's last-run start (RFC 3339), preserved by the config orphan
+/// purge.
 pub(crate) const TEMP_CLEANUP_LAST_RUN_KV_KEY: &str = "temp_cleanup_last_run_at";
 /// `config_kv` key holding the sticky hysteresis mode (`"daily"`/`"weekly"`).
 pub(crate) const TEMP_CLEANUP_MODE_KV_KEY: &str = "temp_cleanup_mode";
 
-/// In-memory mirror of the latest dispatch (wall clock). The persisted `config_kv` timestamp is the
-/// cross-restart record; this mirror keeps a failing config-store write from turning the cadence
-/// into a re-dispatch loop within the same lifetime.
+/// In-memory mirror of the latest dispatch (wall clock): the persisted `config_kv` timestamp is the
+/// cross-restart record, this keeps a failing config write from re-dispatching every tick.
 static LAST_DISPATCH: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
 
-/// Free-space mode of the cleaner, with hysteresis between the two thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CleanupMode {
-    /// Free space is tight: at most one cleanup per day.
     Daily,
-    /// Free space is comfortable: at most one cleanup per week.
     Weekly,
 }
 
@@ -607,20 +548,17 @@ impl CleanupMode {
     }
 }
 
-/// Free space below which the cleaner switches to daily mode.
 fn daily_entry_threshold(capacity: u64) -> u64 {
     (capacity.saturating_mul(TEMP_CLEANUP_LOW_FREE_PCT) / 100).max(TEMP_CLEANUP_LOW_FREE_FLOOR)
 }
 
-/// Free space above which daily mode is left for weekly mode.
 fn weekly_return_threshold(capacity: u64) -> u64 {
     (capacity.saturating_mul(TEMP_CLEANUP_RECOVERED_FREE_PCT) / 100)
         .max(TEMP_CLEANUP_RECOVERED_FREE_FLOOR)
 }
 
-/// Apply the hysteresis thresholds to the current mode: below the entry threshold it is always
-/// daily, above the (higher) return threshold always weekly, and in between the current mode
-/// sticks, so the cadence cannot flap around the line.
+/// Apply the hysteresis: below the entry threshold always daily, above the (higher) return
+/// threshold always weekly, and in between the current mode sticks.
 fn mode_after_free(current: CleanupMode, free: u64, capacity: u64) -> CleanupMode {
     if free < daily_entry_threshold(capacity) {
         CleanupMode::Daily
@@ -631,8 +569,6 @@ fn mode_after_free(current: CleanupMode, free: u64, capacity: u64) -> CleanupMod
     }
 }
 
-/// The sticky mode persisted in `config_kv`; unset, unparseable or a read error falls back to
-/// weekly (the documented default where free space is unknown).
 async fn stored_cleanup_mode(store: Option<&crate::config_db::ConfigStore>) -> CleanupMode {
     let Some(store) = store else {
         return CleanupMode::Weekly;
@@ -662,8 +598,6 @@ fn parse_last_run(raw: &str) -> Option<DateTime<Utc>> {
     }
 }
 
-/// Is the cleanup due? No recorded run means due; otherwise the wall-clock elapsed time must cover
-/// the mode's interval.
 fn temp_cleanup_due(
     last_run_at: Option<DateTime<Utc>>,
     mode: CleanupMode,
@@ -677,15 +611,12 @@ fn temp_cleanup_due(
 
 /// The cleaner's dedicated cadence loop, spawned once from the background-task set and decoupled
 /// from every other periodic loop so its frequency follows free disk space alone. Panic posture
-/// matches the sibling loops: the task-level guard in `spawn_cancellable` logs and ends the loop,
-/// while the agent run is guarded in [`run_temp_cleanup_and_finish`] so its jobs row is
-/// terminalized on every exit.
+/// matches the sibling loops: the task guard logs and ends the loop, while
+/// [`run_temp_cleanup_and_finish`] terminalizes the jobs row on every exit.
 pub async fn run_temp_cleanup_loop() {
     loop {
         // Sleep BEFORE the first check: a cleaner run must never compete with startup (store opens,
-        // provider warmup, boot recovery). The first tick is far later than
-        // `jobs::recover_from_restart`, so a leftover `temp_cleanup` row from a crash is already
-        // terminalized; each run terminalizes its own row anyway.
+        // provider warmup, boot recovery).
         if !crate::shutdown::sleep_or_shutdown_or_drain(TEMP_CLEANUP_WAKE).await {
             break;
         }
@@ -693,8 +624,6 @@ pub async fn run_temp_cleanup_loop() {
     }
 }
 
-/// One cadence tick: refresh the sticky mode from current free space, then dispatch the cleaner
-/// when due.
 async fn temp_cleanup_tick() {
     let store = crate::config_db::CONFIG_STORE.get();
     let current = stored_cleanup_mode(store).await;
@@ -723,8 +652,6 @@ async fn temp_cleanup_tick() {
         },
         None => None,
     };
-    // The persisted record is authoritative across restarts; the in-memory mirror keeps a failed
-    // config write from re-dispatching every tick.
     let last_run = [
         persisted.as_deref().and_then(parse_last_run),
         *LAST_DISPATCH.lock().unwrap_poison(),
@@ -735,9 +662,8 @@ async fn temp_cleanup_tick() {
     if !temp_cleanup_due(last_run, mode, Utc::now()) {
         return;
     }
-    // A tick with no target is skipped WITHOUT recording a run, so it does not burn a run on every
-    // tick and the next tick retries once a root appears. The skip sits inside the due decision —
-    // cadence, hysteresis and retention are unchanged.
+    // A tick with no target is skipped WITHOUT recording a run, so the next tick retries once a
+    // root appears.
     let roots = crate::util::with_block_in_place(cleanup_scan_roots);
     if roots.is_empty() {
         tracing::debug!("Temp cleaner has no existing scan root — skipping this pass");
@@ -748,11 +674,8 @@ async fn temp_cleanup_tick() {
     }
 }
 
-/// Prompt asset for the periodic temp cleaner task.
 const TEMP_CLEANUP_PROMPT_KEY: &str = "sanitation/temp_cleanup.md";
 
-/// Render the cleaner's scan-root list: one numbered, fully-qualified path per line with a short
-/// role label, sourced from the same values the dispatch and the read-only guard use.
 #[must_use]
 fn render_scan_roots(roots: &[CleanupRoot]) -> String {
     roots
@@ -770,9 +693,6 @@ fn render_scan_roots(roots: &[CleanupRoot]) -> String {
         .join("\n")
 }
 
-/// The cleaner's task prompt: the shared procedure with the platform's scan roots and tool
-/// spellings substituted in. Both tool blocks ship on every platform; only this one's is
-/// substituted.
 #[must_use]
 fn render_temp_cleanup_prompt(roots: &[CleanupRoot]) -> String {
     let tools = crate::prompt::load_prompt(if cfg!(windows) {
@@ -789,18 +709,15 @@ fn render_temp_cleanup_prompt(roots: &[CleanupRoot]) -> String {
     )
 }
 
-/// Synthetic workspace name for the cleaner: no `workspaces` row, ephemeral like research run
-/// roots. It must be explicit — the pinned temp root's last component is "mahbot", which would
-/// collide with the managed repo workspace via `Workspace::from_path`.
+/// Synthetic workspace name for the cleaner: no `workspaces` row. It must be explicit — the pinned
+/// temp root's last component is "mahbot", which would collide with the managed repo workspace.
 const TEMP_CLEANUP_WORKSPACE_NAME: &str = "tmp";
 
 /// Dispatch the cleaner and run it to completion (Sanitation role).
 ///
-/// The loop is the only dispatcher and awaits the run, so dispatch is serialized and a crashed run
-/// cannot strand the cadence. The last-run timestamp is recorded right after the durable row exists
-/// (a failed dispatch leaves the cleanup due, retried next tick) in both the persisted `config_kv`
-/// record and the in-memory mirror, and the row is terminalized on every exit path, including a
-/// panic inside the agent.
+/// The loop is the only dispatcher and awaits the run, so dispatch is serialized. The last-run
+/// timestamp is recorded right after the durable row exists (a failed dispatch leaves the cleanup
+/// due) in both `config_kv` and the mirror, and the row is terminalized on every exit path.
 async fn dispatch_temp_cleanup(roots: &[CleanupRoot]) -> Result<()> {
     let conn = &crate::session::store().conn;
     let job_id = crate::generate_id();
@@ -845,9 +762,8 @@ async fn dispatch_temp_cleanup(roots: &[CleanupRoot]) -> Result<()> {
     Ok(())
 }
 
-/// Run the cleaner agent and terminalize the job row on EVERY exit path, including a panic inside
-/// the agent. No folder hold exists for this cleaner (unlike research cleanup): the row is simply
-/// deleted when the run finishes, success or failure, so the next due pass re-runs cleanly.
+/// Run the cleaner agent and terminalize the job row on EVERY exit path, a panic included. No
+/// folder hold exists for this cleaner: the row is deleted when the run finishes.
 async fn run_temp_cleanup_and_finish(job_id: &str, ws: &Workspace, prompt: &str) {
     let agent_id = crate::address::AgentAddress::cleanup(job_id).id();
     let run = std::panic::AssertUnwindSafe(crate::agent::run_default_agent(
@@ -912,10 +828,9 @@ mod tests {
         let link = dir.path().join("mahbot");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
 
-        // Refused as a link: `symlink_metadata` never follows it, so the check
-        // sees the link itself and the daemon can never be moved out of the temp
-        // area by one. (A Windows junction IS a directory by attribute, which is
-        // why the reparse-point attribute is what the check reads there.)
+        // Refused as a link: `symlink_metadata` never follows it, so the daemon cannot be moved out
+        // of the temp area by one. (A Windows junction IS a directory by attribute, hence the
+        // reparse-point check there.)
         let err = verify_private_root(&link).expect_err("a symlink must be refused");
         assert!(err.to_string().contains("link or reparse point"), "{err}");
     }
@@ -937,8 +852,6 @@ mod tests {
 
     #[test]
     fn mode_after_free_applies_hysteresis() {
-        // 50 GiB volume: the 10/15 GiB floors dominate the percentages; 460 GiB
-        // volume: the 10%/15% percentages dominate the floors.
         let small = 50 * GIB;
         let big = 460 * GIB;
         assert_eq!(daily_entry_threshold(small), 10 * GIB);
@@ -946,8 +859,6 @@ mod tests {
         assert_eq!(daily_entry_threshold(big), 46 * GIB);
         assert_eq!(weekly_return_threshold(big), 69 * GIB);
 
-        // Below the entry threshold the mode is always daily; above the return
-        // threshold always weekly.
         assert_eq!(
             mode_after_free(CleanupMode::Weekly, 5 * GIB, small),
             CleanupMode::Daily
@@ -956,7 +867,6 @@ mod tests {
             mode_after_free(CleanupMode::Daily, 20 * GIB, small),
             CleanupMode::Weekly
         );
-        // Between the thresholds the current mode sticks — no flapping.
         assert_eq!(
             mode_after_free(CleanupMode::Daily, 12 * GIB, small),
             CleanupMode::Daily

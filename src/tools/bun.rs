@@ -1,8 +1,6 @@
-//! Managed bun runtime (JS/TS runtime, <https://bun.sh>) — installed in bun's OWN standard user
-//! directory (`~/.bun/bin`). On every product start its version is compared with the newest release
-//! and the runtime is downloaded only when the two differ (an absent or non-executable copy is
-//! installed straight away). Silent: no consent flow (agents invoke `bun` through the Shell tool
-//! and the product's own tools spawn it by absolute path).
+//! Managed bun runtime (JS/TS, <https://bun.sh>), installed in bun's OWN `~/.bun/bin`. Each start
+//! compares its version with the newest release and downloads only when they differ; an absent copy
+//! is installed at once. Silent: no consent flow.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -16,16 +14,15 @@ const BUN_RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const BUN_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Timeout for the local `bun --version` probe: a healthy runtime answers in milliseconds, so the
-/// bound only keeps a hung copy from holding the start-time management task.
+/// Timeout for the `bun --version` probe; it only keeps a hung copy from holding the start-time
+/// task.
 const BUN_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(target_os = "macos")]
 const BUN_SYSCTL_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// The flags every product invocation of the managed bun carries before the script: no dependency
-/// install (a missing package must fail rather than be fetched into the run's directory) and no
-/// `.env` file (bun must not load that directory's environment either).
+/// The flags every product invocation carries: no dependency install (a missing package must fail,
+/// not be fetched) and no `.env` file.
 pub(crate) const SCRIPT_GUARDS: [&str; 2] = ["--no-install", "--no-env-file"];
 
 const fn bun_file_name() -> &'static str {
@@ -36,22 +33,16 @@ const fn bun_file_name() -> &'static str {
     }
 }
 
-/// The product resolves the runtime itself: only bun's own directory (`~/.bun/bin`) is probed, so a
-/// user's Homebrew/npm bun is never managed or updated by us, and the owner's terminal sees the
-/// directory through [`crate::util::owner_path`].
-///
-/// `None` when the product's own copy is absent or not executable — the callers that launch
-/// single-file scripts (the `custom` tool) report that as a mahbot-side fault rather than falling
-/// back to an unmanaged interpreter.
+/// Only `~/.bun/bin` is probed, so a user's Homebrew/npm bun is never managed by us; `None` when
+/// the copy is absent or not executable, which callers report as a mahbot-side fault.
 pub(crate) fn bun_binary_path() -> Option<PathBuf> {
     crate::util::managed_bin::bun_bin_dir()
         .map(|d| d.join(bun_file_name()))
         .filter(|p| crate::util::is_executable(p))
 }
 
-/// The installed copy's version from `bun --version`. `None` means absent or unusable — cannot
-/// spawn, times out, exits non-zero, or prints no parseable version — which is exactly the "needs
-/// (re)install" answer the start-time policy takes.
+/// The installed copy's version from `bun --version`; `None` is the policy's "needs (re)install"
+/// answer.
 async fn installed_version() -> Option<semver::Version> {
     let path = bun_binary_path()?;
     let mut cmd = Command::new(path);
@@ -74,9 +65,8 @@ async fn installed_version() -> Option<semver::Version> {
         .and_then(crate::util::managed_bin::parse_version_token)
 }
 
-/// Bun release-asset platform tag, e.g. `darwin-x64` or `linux-x64-musl`; `None` on combos the
-/// vendor does not publish. Mirrors the vendor's asset naming, Windows on ARM included; the
-/// `-baseline` suffix marks an AVX2-less x64 build (only x64 ships those).
+/// Bun release-asset platform tag, e.g. `darwin-x64`; `None` on unpublished combos. `-baseline`
+/// marks an AVX2-less x64 build.
 #[must_use]
 fn bun_asset_target(os: &str, arch: &str, musl: bool, avx2: bool) -> Option<String> {
     let base = match (os, arch, musl) {
@@ -98,8 +88,6 @@ fn bun_asset_target(os: &str, arch: &str, musl: bool, avx2: bool) -> Option<Stri
     Some(asset)
 }
 
-/// Asset platform tag for THIS build, or `Err` naming the unsupported platform. Uses the
-/// compile-time target triple (`cfg!`), so it is correct regardless of the runtime host.
 async fn bun_asset_name() -> Result<String, String> {
     let (os, arch) = crate::util::managed_bin::host_os_arch()?;
     let musl = os == "linux" && crate::util::managed_bin::linux_host_is_musl();
@@ -107,10 +95,8 @@ async fn bun_asset_name() -> Result<String, String> {
         .ok_or_else(|| format!("bun has no release asset for {os}-{arch}"))
 }
 
-/// Runtime AVX2 probe mirroring bun's install.sh: true ("use the plain asset") for non-x86_64 hosts
-/// (no baseline split exists) and where no probe is available (Windows). Linux reads
-/// `/proc/cpuinfo`, macOS runs `sysctl -a`; probe failure → false (baseline, safe on old CPUs,
-/// SIGILL-free).
+/// AVX2 probe mirroring bun's install.sh: true for non-x86_64 hosts and where no probe exists
+/// (Windows); a failed probe is false — baseline, SIGILL-free.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
     expect(clippy::unused_async)
@@ -171,9 +157,8 @@ async fn macos_sysctl_has_avx2() -> bool {
     sysctl_has_avx2(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Find the SHA-256 hash for `asset` in a `SHASUMS256.txt` body (one `<64-hex> <filename>` line per
-/// asset, parsed with the shared sidecar parser). `Err` when nothing matches — a soft non-fatal
-/// failure, since the upstream asset name set is not frozen.
+/// The SHA-256 for `asset` in a `SHASUMS256.txt` body; `Err` when nothing matches, which is
+/// non-fatal.
 fn shasums256_hash_for(body: &str, asset: &str) -> Result<String, String> {
     for line in body.lines() {
         if let Some((hash, name)) = crate::util::managed_bin::parse_sha256_sidecar(line)
@@ -185,9 +170,7 @@ fn shasums256_hash_for(body: &str, asset: &str) -> Result<String, String> {
     Err(format!("SHASUMS256.txt has no entry for {asset}"))
 }
 
-/// Fetch the release's aggregate `SHASUMS256.txt` and extract the hash for `asset` via
-/// [`shasums256_hash_for`]; request failures are classified path-free and URL-free through
-/// [`crate::util::managed_bin::request_reason`].
+/// Fetch `SHASUMS256.txt` and extract `asset`'s hash; failures are classified path- and URL-free.
 async fn shasums256_hash(
     client: &reqwest::Client,
     tag: &str,
@@ -216,18 +199,14 @@ async fn shasums256_hash(
     shasums256_hash_for(&body, asset)
 }
 
-/// Bring `~/.bun/bin` up to the newest bun release: take the tag (the caller's, or the newest
-/// release's for an absent copy with no version to compare), download this platform's asset, verify
-/// it against the published `SHASUMS256.txt` hash, extract the single binary and place it; returns
-/// the installed path. Called only when the installed copy differs from the newest release. Every
-/// failure message is path-free and URL-free.
+/// Bring `~/.bun/bin` up to the newest release: download, verify against `SHASUMS256.txt`, extract
+/// the single binary and place it; failures are path- and URL-free.
 async fn install_latest(
     release: Option<crate::util::managed_bin::Release>,
 ) -> Result<PathBuf, String> {
     use crate::util::http::{DownloadSizeCheck, build_download_client, download_verified};
 
-    // The destination is resolved before anything is fetched: an unresolvable home
-    // is a reason not to download an archive at all.
+    // The destination is resolved before anything is fetched: no home, no download.
     let dest = crate::util::managed_bin::bun_bin_dir()
         .ok_or_else(|| "bun install dir unavailable (home not resolvable)".to_string())?
         .join(bun_file_name());
@@ -275,11 +254,8 @@ async fn install_latest(
     Ok(dest)
 }
 
-/// Spawned one-shot task: install the product's own bun runtime straight away
-/// when it is absent or not executable, else check its version against the
-/// newest release once the boot has settled and bring it up to date only when
-/// the two differ. The shared shape and its failure levels live in
-/// [`crate::util::managed_bin::install_on_start`].
+/// Spawned one-shot task: install the runtime at once when absent, else bring it up to date once
+/// the boot has settled and only when the versions differ.
 pub async fn run_bun_management() {
     crate::util::managed_bin::install_on_start(
         "bun",

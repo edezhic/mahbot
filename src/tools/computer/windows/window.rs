@@ -1,17 +1,15 @@
-//! Plain Win32 window facts for the Windows backend: which top-level windows an application
-//! owns, every target's frame in physical pixels, the virtual-desktop rect, process names, and the
-//! two refusals actuation owes the caller (an elevated window, the secure desktop).
+//! Plain Win32 window facts for the Windows backend: which top-level windows an application owns,
+//! every target's frame in physical pixels, the virtual-desktop rect, process names, and the two
+//! refusals actuation owes the caller (an elevated window, the secure desktop).
 //!
-//! Runs on the apartment thread, like every other platform call: a target is resolved to an
-//! `HWND` here, used, and dropped — nothing stores a platform handle across jobs.
+//! Runs on the apartment thread: a target is resolved to an `HWND` here, used, and dropped.
 //!
 //! A window's identity is its own OS handle plus the pid that owned it when enumerated
-//! ([`window_key`]): a `TargetSpec::Window` either lands on that very window or fails with
-//! [`core::ERR_SURFACE_GONE`] — never on another window of the application. `TargetSpec::App`
-//! names an application and is resolved per call: its own active window, else its frontmost.
-//! Whether that window sits on a virtual desktop the person is not looking at is answered by the
-//! compositor's cloak state and the shell's own manager ([`off_active_desktop`]), and a question
-//! neither can answer is not a refusal.
+//! ([`window_key`]): a `TargetSpec::Window` lands on that very window or fails with
+//! [`core::ERR_SURFACE_GONE`], never on another window of the application. `TargetSpec::App` is
+//! resolved per call: its own active window, else its frontmost. Whether it sits on a virtual
+//! desktop the person is not looking at is answered by the compositor's cloak state and the shell's
+//! manager ([`off_active_desktop`]); a question neither can answer is not a refusal.
 
 use super::super::core::{
     self, AppInfo, AppListing, SurfaceGeometry, TargetSpec, UnreadWindows, WindowInfo, WindowKey,
@@ -47,7 +45,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-/// How long a foreground change is given to land, and how often it is re-checked.
 const FOREGROUND_RETRIES: usize = 5;
 const FOREGROUND_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -59,11 +56,11 @@ pub(super) struct TargetWindow {
     pub surface: SurfaceGeometry,
 }
 
-/// Ask for per-monitor-v2 DPI awareness once, eagerly, before any coordinate is computed.
+/// Set per-monitor-v2 DPI awareness once, before any coordinate is computed.
 pub(super) fn ensure_dpi_aware() {
     static ONCE: Once = Once::new();
-    // SAFETY: no pointer or handle crosses this boundary, and the only failure (an
-    // awareness already set by the GUI's event loop) is deliberately ignored.
+    // SAFETY: no pointer or handle crosses this boundary, and the only failure (an awareness
+    // already set by the GUI's event loop) is deliberately ignored.
     ONCE.call_once(|| unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     });
@@ -73,14 +70,11 @@ pub(super) fn interactive_desktop_available() -> bool {
     ensure_input_desktop().is_ok()
 }
 
-/// Resolve a target to its window. `Focused` follows the foreground window; `App` its active or
-/// frontmost window.
 pub(super) fn resolve(target: &TargetSpec) -> anyhow::Result<TargetWindow> {
     match target {
         TargetSpec::Screen => Err(core::screen_act_error()),
         TargetSpec::Focused => {
-            // SAFETY: no arguments and no out-pointer; a null handle means no
-            // foreground window and is refused below.
+            // SAFETY: no arguments and no out-pointer; a null handle means no foreground window.
             let hwnd = unsafe { GetForegroundWindow() };
             if hwnd.0.is_null() {
                 return Err(core::taxonomy_error(
@@ -102,15 +96,12 @@ pub(super) fn resolve(target: &TargetSpec) -> anyhow::Result<TargetWindow> {
     }
 }
 
-/// Whether the target's window is on a virtual desktop the person is not looking at, or `None`
-/// when the platform cannot say. DWM answers the allow first: the shell cloaks a window on another
-/// virtual desktop, so an uncloaked window is on the one that is showing — which is also what a
-/// window that has only just appeared needs, since `IsWindowOnCurrentVirtualDesktop` reports those
-/// as elsewhere for a moment. A cloaked window is then put to `IVirtualDesktopManager`, whose
-/// failure (a window it does not manage, an unavailable service) leaves the question open: a false
-/// refusal on a window the person can see costs more than the still it prevents. Asked per call,
-/// never cached, and a minimized window never reaches either question — [`resolve`] refuses it
-/// first, so it keeps the answer it already gets.
+/// Whether the target's window is on a virtual desktop the person is not looking at, or `None` when
+/// the platform cannot say. DWM answers first — the shell cloaks a window on another desktop, and a
+/// window that has just appeared reads as elsewhere for a moment — then `IVirtualDesktopManager`,
+/// whose failure leaves the question open: a false refusal on a visible window costs more than the
+/// still it prevents. Asked per call, never cached; a minimized window never reaches either
+/// question, since [`resolve`] refuses it first.
 pub(super) fn off_active_desktop(
     manager: &IVirtualDesktopManager,
     target: &TargetSpec,
@@ -119,13 +110,12 @@ pub(super) fn off_active_desktop(
     if !is_cloaked(hwnd) {
         return Some(false);
     }
-    // SAFETY: `hwnd` is a live top-level handle this frame does not own; the call only reads which
-    // virtual desktop it is on.
+    // SAFETY: `hwnd` is a live top-level handle this frame does not own; the call only reads its
+    // desktop.
     let on_current = unsafe { manager.IsWindowOnCurrentVirtualDesktop(hwnd) }.ok()?;
     Some(!on_current.as_bool())
 }
 
-/// The refusal for an `a` id that names no window right now: the application quit or closed.
 fn absent_app(app_pid: Option<u32>, app_name: &str) -> anyhow::Error {
     match app_pid.and_then(process_alive) {
         Some(true) => core::app_absent(app_name, core::AppAbsence::Windowless),
@@ -140,8 +130,8 @@ pub(super) fn process_alive(pid: u32) -> Option<bool> {
         return Some(false);
     }
     let mut exit_code = 0u32;
-    // SAFETY: no pointer crosses this call except the exit-code out-parameter, which
-    // points at live local storage; the handle is closed before returning.
+    // SAFETY: no pointer crosses except the exit-code out-parameter, which points at live local
+    // storage; the handle is closed before returning.
     unsafe {
         match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             Ok(process) => {
@@ -158,11 +148,8 @@ pub(super) fn process_alive(pid: u32) -> Option<bool> {
     }
 }
 
-/// Resolve a stored window key to exactly the window it names, or refuse.
-///
-/// The key carries the window's own handle and the pid that owned it, so a moved, resized or
-/// renamed window keeps resolving while a closed or replaced one does not. There is no fallback: a
-/// title match or another window of the application would be a different surface.
+/// Resolve a stored window key to exactly the window it names, or refuse: the key carries the
+/// handle and its pid, and there is no fallback.
 fn resolve_key(app_name: &str, key: &WindowKey) -> anyhow::Result<TargetWindow> {
     let Some((pid, hwnd)) = parse_key(key) else {
         return Err(core::surface_gone(app_name));
@@ -182,7 +169,6 @@ fn window_key(hwnd: HWND, pid: u32) -> WindowKey {
     WindowKey::new(format!("hwnd:{pid}:{}", hwnd.0 as usize))
 }
 
-/// Split a [`WindowKey`] back into its owning pid and handle. `None` when the text is not one.
 fn parse_key(key: &WindowKey) -> Option<(u32, HWND)> {
     let (pid, hwnd) = key.as_str().strip_prefix("hwnd:")?.split_once(':')?;
     let hwnd = hwnd.parse::<usize>().ok()?;
@@ -196,10 +182,8 @@ pub(super) fn surface_geometry(target: &TargetSpec) -> anyhow::Result<SurfaceGeo
     }
 }
 
-/// The virtual desktop across every display, origin at its min corner.
 pub(super) fn screen_geometry() -> anyhow::Result<SurfaceGeometry> {
-    // SAFETY: four index-only calls with no out-pointers; a non-positive metric is
-    // refused below rather than trusted.
+    // SAFETY: four index-only calls with no out-pointers; a non-positive metric is refused below.
     unsafe {
         let (x, y) = (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -224,15 +208,12 @@ pub(super) fn screen_geometry() -> anyhow::Result<SurfaceGeometry> {
     }
 }
 
-/// The application of the foreground window, or `None` when no window has the foreground.
 pub(super) fn foreground_app_name() -> Option<String> {
     let hwnd = foreground()?;
     Some(app_name(pid_of(hwnd), &title_of(hwnd)))
 }
 
-/// The window a point lies over, attributed to the process that owns it — what a coordinate click
-/// is checked against when it is sent. `None` when no window is there (the desktop itself) or the
-/// window found cannot be attributed to an application.
+/// The window under a point, owned by an app — what a coordinate click is checked against.
 pub(super) fn window_at_point(x: i32, y: i32) -> Option<core::WindowAtPoint> {
     let hwnd = top_level_at(x, y)?;
     let pid = pid_of(hwnd);
@@ -244,33 +225,28 @@ pub(super) fn window_at_point(x: i32, y: i32) -> Option<core::WindowAtPoint> {
         app_pid: Some(pid),
         app_name: app_name(pid, &title),
         title,
-        // The frame is how the window the caller addressed is told apart from this one.
         frame: surface_of(hwnd).ok(),
     })
 }
 
-/// The window a screen coordinate lands on, for the elevated-window check.
 pub(super) fn top_level_at(x: i32, y: i32) -> Option<HWND> {
     // SAFETY: the point is passed by value; a null handle means no window there.
     let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
     if hwnd.0.is_null() {
         return None;
     }
-    // SAFETY: `hwnd` is an OS handle this frame does not own, checked non-null just
-    // above; `GA_ROOT` only answers an ancestor, null when the window has none.
+    // SAFETY: `hwnd` is an OS handle this frame does not own, checked non-null above.
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
     Some(if root.0.is_null() { hwnd } else { root })
 }
 
-/// The window that has focus: where a key chord and synthetic typing go.
 pub(super) fn foreground() -> Option<HWND> {
     // SAFETY: no arguments and no out-pointer; a null handle is filtered out below.
     let hwnd = unsafe { GetForegroundWindow() };
     (!hwnd.0.is_null()).then_some(hwnd)
 }
 
-/// Refuse input aimed at a window that is not in front: typing, a drag or a wheel would land
-/// elsewhere.
+/// Refuse input aimed at a window not in front — typing or a click would land elsewhere.
 pub(super) fn ensure_foreground(hwnd: HWND) -> anyhow::Result<()> {
     // SAFETY: no arguments; the handle is only compared, never dereferenced.
     if unsafe { GetForegroundWindow() } == hwnd {
@@ -284,20 +260,18 @@ pub(super) fn ensure_foreground(hwnd: HWND) -> anyhow::Result<()> {
 }
 
 /// Bring a window to the foreground before input aimed at it. Best-effort: Windows may refuse
-/// foreground changes for a background process. Every pinned action then verifies with
-/// [`ensure_foreground`]; a coordinate click raises and is checked against the window under its
-/// point.
+/// foreground changes for a background process, so every pinned action verifies with
+/// [`ensure_foreground`].
 pub(super) fn activate(hwnd: HWND) {
     // SAFETY: no arguments; the handle is only compared, never dereferenced.
     if unsafe { GetForegroundWindow() } == hwnd {
         return;
     }
-    // SAFETY: `hwnd` is a handle the caller resolved from the OS and does not own;
-    // a refusal is a FALSE this ignores, and `ensure_foreground` is the real check.
+    // SAFETY: `hwnd` is a handle the caller resolved and does not own; a refusal is a FALSE this
+    // ignores.
     unsafe {
         let _ = SetForegroundWindow(hwnd);
     }
-    // Windows applies some foreground changes asynchronously; give it a moment.
     for _ in 0..FOREGROUND_RETRIES {
         // SAFETY: as above — a no-argument query whose result is only compared.
         if unsafe { GetForegroundWindow() } == hwnd {
@@ -307,10 +281,9 @@ pub(super) fn activate(hwnd: HWND) {
     }
 }
 
-/// The two platform refusals actuation owes the caller, checked before any input or
-/// accessibility action: the secure desktop ([`ensure_input_desktop`]) and an elevated window.
-/// `hwnd` is the window the input actually lands on — `None` is the desktop itself, which no
-/// process owns and which cannot be elevated.
+/// The two platform refusals actuation owes the caller, checked before any input or accessibility
+/// action: the secure desktop and an elevated window. `hwnd` is the window the input lands on —
+/// `None` is the desktop itself, which cannot be elevated.
 pub(super) fn ensure_actuation_allowed(hwnd: Option<HWND>) -> anyhow::Result<()> {
     ensure_input_desktop()?;
     let Some(hwnd) = hwnd else {
@@ -340,9 +313,8 @@ pub(super) fn ensure_actuation_allowed(hwnd: Option<HWND>) -> anyhow::Result<()>
 
 /// Refuse an accessibility ACTION aimed at a window of mahbot itself. UI Automation answers a call
 /// addressed to our own process in-process, and this backend has no path onto the interface thread
-/// the dashboard owns, so an element action issued from the accessibility thread can freeze the
-/// dashboard or abort the process — and a trap cannot be caught. Listing, reading and capturing our
-/// own windows, and raw input reaching them, are unaffected.
+/// the dashboard owns, so such an action can freeze it or abort the process. Listing, reading and
+/// capturing our own windows are unaffected.
 pub(super) fn ensure_not_own_window(hwnd: HWND) -> anyhow::Result<()> {
     if !is_own_process(pid_of(hwnd)) {
         return Ok(());
@@ -361,20 +333,17 @@ pub(super) fn ensure_not_own_window(hwnd: HWND) -> anyhow::Result<()> {
     ))
 }
 
-/// Refuse while the secure desktop or the lock screen owns the input desktop.
 fn ensure_input_desktop() -> anyhow::Result<()> {
-    // The default desktop is not localized; when the secure desktop is up, it is the one to name.
     let desktop =
-        // SAFETY: no out-pointer; the returned desktop handle is owned by this function
-        // and closed below, and a failed open carries no handle at all.
+        // SAFETY: no out-pointer; the returned desktop handle is owned by this function and closed
+        // below.
         unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS::default(), false, DESKTOP_READOBJECTS) };
     let Ok(desktop) = desktop else {
         return Err(secure_desktop_error());
     };
     let mut name = [0u16; 64];
-    // SAFETY: the object is the live desktop handle from above, which this call
-    // only queries; `name` is a live `[u16; 64]` local whose own byte length is
-    // passed as the cap, so the call writes at most those 64 UTF-16 units.
+    // SAFETY: the object is the live desktop handle from above, only queried here; `name` is a live
+    // `[u16; 64]` local whose own byte length is the cap.
     let read = unsafe {
         GetUserObjectInformationW(
             windows::Win32::Foundation::HANDLE(desktop.0),
@@ -384,8 +353,8 @@ fn ensure_input_desktop() -> anyhow::Result<()> {
             None,
         )
     };
-    // SAFETY: `desktop` came from `OpenInputDesktop` above, was only queried since,
-    // and is released here exactly once.
+    // SAFETY: `desktop` came from `OpenInputDesktop` above, was only queried since, and is released
+    // here exactly once.
     unsafe {
         let _ = CloseDesktop(desktop);
     }
@@ -399,8 +368,7 @@ fn ensure_input_desktop() -> anyhow::Result<()> {
     Err(secure_desktop_error())
 }
 
-/// What a session without an interactive desktop is, named once: the core gate
-/// ([`super::core::ERR_DESKTOP_UNAVAILABLE`]) and every Windows refusal spell it the same way.
+/// A session without an interactive desktop, named once for every Windows refusal.
 pub(super) const SECURE_DESKTOP_REASON: &str = "the UAC secure desktop, the lock screen or a \
      non-interactive session owns the desktop";
 
@@ -415,18 +383,15 @@ fn secure_desktop_error() -> anyhow::Error {
 
 fn own_process_is_elevated() -> bool {
     static OWN: OnceLock<bool> = OnceLock::new();
-    // SAFETY: the only unsafe call is the argument, `GetCurrentProcessId`, which has
-    // no arguments and no failure mode.
+    // SAFETY: the only unsafe call is `GetCurrentProcessId`, which takes no arguments and cannot
+    // fail.
     *OWN.get_or_init(|| unsafe { process_is_elevated(GetCurrentProcessId()) })
 }
 
-/// Whether a process's token is elevated. A failed query answers "no": the refusal then does not
-/// fire.
 fn process_is_elevated(pid: u32) -> bool {
-    // SAFETY: every handle here is the OS's own return, checked or closed in this
-    // function — `token` is only read after `OpenProcessToken` succeeded — and
-    // `GetTokenInformation` fills a live `TOKEN_ELEVATION` whose byte count is
-    // `size_of` of that same type.
+    // SAFETY: every handle here is the OS's own return, checked or closed in this function —
+    // `token` is only read after `OpenProcessToken` succeeded — and `GetTokenInformation` fills a
+    // live `TOKEN_ELEVATION` whose byte count is `size_of` of that same type.
     unsafe {
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;
@@ -458,13 +423,9 @@ struct Enumerated {
     app_name: String,
     title: String,
     active: bool,
-    /// The frame, or why it could not be read: a window without one is left out of the listing.
     surface: anyhow::Result<SurfaceGeometry>,
 }
 
-/// The running applications, with the one in front named. That is the foreground window's — the one
-/// source both listings read, so they cannot disagree. A machine with no window in front names
-/// none.
 pub(super) fn list_apps() -> AppListing {
     AppListing {
         apps: apps_of(&top_level_windows()),
@@ -472,7 +433,6 @@ pub(super) fn list_apps() -> AppListing {
     }
 }
 
-/// Every running application that owns at least one listed top-level window, in a stable order.
 fn apps_of(windows: &[Enumerated]) -> Vec<AppInfo> {
     let mut apps: Vec<AppInfo> = Vec::new();
     for win in windows {
@@ -491,13 +451,8 @@ fn apps_of(windows: &[Enumerated]) -> Vec<AppInfo> {
     apps
 }
 
-/// Top-level windows, optionally narrowed to one application's. A window whose frame
-/// cannot be read has no coordinates to act on, so it is not listed — a zeroed
-/// surface would silently map every normalized point to the origin — but the
-/// application that lost one is: [`WindowListing::unread`] carries how many of its
-/// windows could not be read and the first error.
-/// One application's windows that a listing could not read, accumulated to be
-/// reported as one note rather than one note per lost window.
+/// Top-level windows, optionally narrowed to one application's. A window whose frame cannot be read
+/// is not listed, but the application that lost one is, through [`WindowListing::unread`].
 struct LostFrames {
     app_name: String,
     count: usize,
@@ -511,15 +466,9 @@ pub(super) fn list_windows(app: Option<&AppInfo>) -> WindowListing {
     };
     let mut listing = WindowListing::default();
     let mut lost: Vec<LostFrames> = Vec::new();
-    // The application in front is the foreground window's — the same source the
-    // applications listing reads, so the two cannot disagree, and the filtered list need
-    // not contain that window at all.
     listing.frontmost = foreground_app_name();
-    // In an all-applications listing only the foreground window is marked: a background
-    // application's focused window cannot be read there. A single-application listing asks that
-    // application's own thread instead, so it marks its active window even when it is not in front
-    // — the two sources are exclusive, so it never marks two, and it marks none rather than
-    // guessing.
+    // In an all-applications listing only the foreground window is marked; a single-application
+    // listing asks that application's own thread instead.
     let focused_of_app = if app.is_some() {
         marked_window_of(&windows)
     } else {
@@ -543,7 +492,6 @@ pub(super) fn list_windows(app: Option<&AppInfo>) -> WindowListing {
                 continue;
             }
         };
-        // The enumeration is front to back, so the place among the windows is the rank.
         let rank = Some(listing.windows.len() + 1);
         listing.windows.push(WindowInfo {
             app_pid: Some(win.pid),
@@ -591,35 +539,26 @@ pub(super) fn window_info(target: &TargetSpec) -> anyhow::Result<WindowInfo> {
     })
 }
 
-/// The window a single-application listing marks `[focused]`: the application's own active
-/// window (asked of its thread, which reads it even when the application is not in front), else
-/// the one of its windows that is the foreground window. `None` when neither names a listed
-/// window, so the application is listed without a mark rather than marked by a guess.
+/// The window a single-application listing marks `[focused]`: the application's own active window,
+/// else its foreground one. `None` only when it has no listed window at all.
 fn marked_window_of(windows: &[Enumerated]) -> Option<HWND> {
     let first = windows.first()?;
     active_window_of_application(first.hwnd)
-        // An untitled or tool window is filtered out of the enumeration, and a mark on a filtered
-        // window is dropped with it.
+        // An untitled or tool window is filtered out, and a mark on a filtered window goes with it.
         .filter(|hwnd| windows.iter().any(|win| win.hwnd == *hwnd))
         .or_else(|| windows.iter().find(|win| win.active).map(|win| win.hwnd))
 }
 
-/// The window an `a` id names: what [`TargetSpec::App`] resolves to — the window the listing
-/// marks whenever a mark could be placed ([`marked_window_of`]), else the application's frontmost
-/// listed window. `None` only when it has no listed window at all.
+/// The `a` id's window: the marked one if a mark could be placed, else the frontmost listed.
 fn app_window(windows: &[Enumerated]) -> Option<HWND> {
     marked_window_of(windows).or_else(|| windows.first().map(|win| win.hwnd))
 }
 
 /// The window an application holds as active in its own input queue: the one way to name a
-/// background application's focused window, since the foreground window belongs to whichever
-/// application is in front.
-///
-/// `None` when the thread does not answer — it exited, or its window is on another desktop —
-/// which the listing states as a mark it cannot place rather than guessing.
+/// background application's focused window.
 fn active_window_of_application(hwnd: HWND) -> Option<HWND> {
-    // SAFETY: no out-pointer beyond the structure below, which the call fills; the thread
-    // id belongs to the window's own process and the call only reads its state.
+    // SAFETY: no out-pointer beyond the structure below, which the call fills; the call only reads
+    // the thread's state.
     let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
     if thread == 0 {
         return None;
@@ -628,13 +567,12 @@ fn active_window_of_application(hwnd: HWND) -> Option<HWND> {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: `info` is a live structure of the size its `cbSize` states, which is the
-    // shape this call writes.
+    // SAFETY: `info` is a live structure of the size its `cbSize` states, the shape this call
+    // writes.
     unsafe { GetGUIThreadInfo(thread, &raw mut info) }.ok()?;
     (!info.hwndActive.0.is_null()).then_some(info.hwndActive)
 }
 
-/// One application's top-level windows (by pid when known, else by name), front to back.
 fn app_windows(pid: Option<u32>, app_name: &str) -> Vec<Enumerated> {
     top_level_windows()
         .into_iter()
@@ -650,14 +588,11 @@ fn app_windows(pid: Option<u32>, app_name: &str) -> Vec<Enumerated> {
 
 /// All top-level application windows, front to back, plus the foreground window when the filter
 /// would hide it. Visible and titled, which tells an application window from the helper windows
-/// every toolkit leaves around. Owned windows are kept (a modal dialog is exactly the surface an
-/// agent needs); cloaked windows — another virtual desktop, a suspended UWP app — are dropped, they
-/// have no pixels.
+/// every toolkit leaves around; cloaked windows have no pixels.
 fn top_level_windows() -> Vec<Enumerated> {
     let mut handles: Vec<HWND> = Vec::new();
-    // SAFETY: `handles` is a live local that outlives this synchronous enumeration,
-    // and `collect_window` receives its address through the `LPARAM`; nothing else
-    // touches the vector until `EnumWindows` returns.
+    // SAFETY: `handles` is a live local that outlives this synchronous enumeration, and
+    // `collect_window` receives its address through the `LPARAM`.
     unsafe {
         let _ = EnumWindows(
             Some(collect_window),
@@ -671,14 +606,13 @@ fn top_level_windows() -> Vec<Enumerated> {
         .filter(|hwnd| is_application_window(*hwnd))
         .map(|hwnd| enumerate(hwnd, foreground))
         .collect();
-    // The foreground window joins the list even when the filter above hides it.
     if foreground_joins_listing(&windows, foreground) {
         windows.insert(0, enumerate(foreground, foreground));
     }
     windows
 }
 
-// Whether the foreground window is a surface the filter hid but the listing keeps.
+/// Whether the foreground window was filtered out yet must still join the listing.
 fn foreground_joins_listing(windows: &[Enumerated], foreground: HWND) -> bool {
     if foreground.0.is_null() || windows.iter().any(|win| win.hwnd == foreground) {
         return false;
@@ -700,10 +634,9 @@ fn enumerate(hwnd: HWND, foreground: HWND) -> Enumerated {
     }
 }
 
-/// An application's display name. UWP and WinUI apps are hosted by `ApplicationFrameHost.exe`,
-/// one process for several apps, so the window's own title is the app there — the exe stem would
-/// merge them into one. Consequence: a frame-hosted app whose title changes after enumeration
-/// makes its stored `a` target stale (a `w` target keeps the handle); re-enumerating is the fix.
+/// An application's display name. UWP and WinUI apps are hosted by `ApplicationFrameHost.exe`, one
+/// process for several apps, so the window's own title is the app there; a title change makes a
+/// stored `a` target stale.
 fn app_name(pid: u32, title: &str) -> String {
     match process_name(pid) {
         Some(stem) if stem.eq_ignore_ascii_case("ApplicationFrameHost") && !title.is_empty() => {
@@ -714,26 +647,22 @@ fn app_name(pid: u32, title: &str) -> String {
     }
 }
 
-// SAFETY: only ever installed as `EnumWindows`' callback, whose `lparam` this
-// module sets to the address of its own `Vec<HWND>`; `hwnd` is an OS handle this
-// frame does not own.
+// SAFETY: only ever installed as `EnumWindows`' callback, whose `lparam` this module sets to the
+// address of its own `Vec<HWND>`.
 unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // Always continue: a `FALSE` here would make `EnumWindows` report an error.
-    // SAFETY: `lparam` is that `&mut Vec<HWND>` from `top_level_windows`, still live and
-    // exclusively reachable here, so it is aligned and pushable.
+    // SAFETY: `lparam` is that `&mut Vec<HWND>`, still live and exclusively reachable here.
     let handles = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
     handles.push(hwnd);
     BOOL(1)
 }
 
 fn is_application_window(hwnd: HWND) -> bool {
-    // SAFETY: no out-pointers in the group; `hwnd` is a handle enumeration just
-    // reported, and a window closed since then merely fails these queries.
+    // SAFETY: no out-pointers in the group; `hwnd` is a handle enumeration just reported.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) == 0 {
             return false;
         }
-        // Tool windows are palettes and floating bars; they are still reachable, so they are kept.
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
             return false;
@@ -744,8 +673,7 @@ fn is_application_window(hwnd: HWND) -> bool {
 
 fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
-    // SAFETY: `cloaked` is a live `u32` local and the byte count is `size_of` of
-    // that same type, which is what `DWMWA_CLOAKED` writes.
+    // SAFETY: `cloaked` is a live `u32` local and the byte count is `size_of` of that same type.
     let queried = unsafe {
         DwmGetWindowAttribute(
             hwnd,
@@ -761,8 +689,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 /// (`DWMWA_EXTENDED_FRAME_BOUNDS`), falling back to `GetWindowRect`.
 fn surface_of(hwnd: HWND) -> anyhow::Result<SurfaceGeometry> {
     let mut rect = RECT::default();
-    // SAFETY: `rect` is a live `RECT` local and the byte count is `size_of` of that
-    // same type, the shape `DWMWA_EXTENDED_FRAME_BOUNDS` writes.
+    // SAFETY: `rect` is a live `RECT` local and the byte count is `size_of` of that same type.
     let frame = unsafe {
         DwmGetWindowAttribute(
             hwnd,
@@ -777,7 +704,6 @@ fn surface_of(hwnd: HWND) -> anyhow::Result<SurfaceGeometry> {
     Ok(geometry(rect))
 }
 
-/// The window rect, invisible resize border included — the other size a capture may report.
 pub(super) fn window_rect(hwnd: HWND) -> anyhow::Result<SurfaceGeometry> {
     let mut rect = RECT::default();
     // SAFETY: `rect` is a live local of exactly the type the call fills.
@@ -800,7 +726,7 @@ fn geometry(rect: RECT) -> SurfaceGeometry {
 }
 
 /// Everything the caller needs about one window, refusing a minimized one: its frame sits
-/// off-screen and its capture is black, so every action on it would be a lie.
+/// off-screen and its capture is black.
 fn describe(hwnd: HWND) -> anyhow::Result<TargetWindow> {
     let pid = pid_of(hwnd);
     let title = title_of(hwnd);
@@ -820,27 +746,24 @@ fn describe(hwnd: HWND) -> anyhow::Result<TargetWindow> {
 
 fn pid_of(hwnd: HWND) -> u32 {
     let mut pid = 0u32;
-    // SAFETY: `pid` is a live `u32` local the call fills in place; a window that
-    // vanished simply leaves the zero it started with.
+    // SAFETY: `pid` is a live `u32` local the call fills in place.
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
     }
     pid
 }
 
-/// Whether `pid` is this very process. A window that vanished before the query answers "no".
 fn is_own_process(pid: u32) -> bool {
     // SAFETY: `GetCurrentProcessId` takes no arguments and has no failure mode.
     pid != 0 && pid == unsafe { GetCurrentProcessId() }
 }
 
-/// A window's title as a label: kept to the product's cap, the ellipsis marking the cut.
 fn title_of(hwnd: HWND) -> String {
     core::cap_label(&title_text(hwnd))
 }
 
-/// A window's title as read — bounded by a product-sized buffer, never by what the window
-/// reports, so a document-length title is not materialised. `observe` keeps it through
+/// A window's title as read — bounded by a product-sized buffer, never by what the window reports,
+/// so a document-length title is not materialised. `observe` keeps it through
 /// [`core::Truncation::keep_name`], which counts a cut title in the observation header.
 pub(super) fn title_text(hwnd: HWND) -> String {
     // SAFETY: one handle argument, no out-pointer.
@@ -851,23 +774,20 @@ pub(super) fn title_text(hwnd: HWND) -> String {
     // The reported length decides how much is ASKED FOR, never how much is allocated.
     let wanted = core::MAX_NAME_CHARS * 2 + 2;
     let mut buffer = vec![0u16; (length as usize).min(wanted) + 1];
-    // SAFETY: `buffer` is alive here and the binding passes its own length as the cap,
-    // so the call cannot write past it.
+    // SAFETY: `buffer` is alive here and the binding passes its own length as the cap.
     let written = unsafe { GetWindowTextW(hwnd, &mut buffer) };
     String::from_utf16_lossy(&buffer[..written.max(0) as usize])
 }
 
-/// An application's display name: its executable's file stem ("notepad"), which is what
-/// `windows { app: … }` matches and what the target lines show.
 fn process_name(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
     let mut path = vec![0u16; 1024];
     let mut length = u32::try_from(path.len()).ok()?;
-    // SAFETY: `process` is the checked handle from `.ok()?` and is closed before the
-    // block ends; `path` is a live 1024-unit buffer whose own length is passed as
-    // the cap, and `length` is a local in/out count the call keeps within it.
+    // SAFETY: `process` is the checked handle from `.ok()?` and is closed before returning; `path`
+    // is a live 1024-unit buffer whose own length is passed as the cap, and `length` is a local
+    // in/out count the call keeps within it.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let queried = QueryFullProcessImageNameW(

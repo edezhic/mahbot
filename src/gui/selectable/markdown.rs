@@ -1,6 +1,5 @@
-//! The markdown block layout for [`super::Selectable`]: headings, paragraphs, both list kinds and
-//! code blocks, plus the `Viewer` that renders a whole parsed document. Every block renders through
-//! [`rich_text`], on iced's own markdown vocabulary (`iced::widget::markdown`).
+//! Markdown block layout for [`super::Selectable`] and the `Viewer` that renders a document, on
+//! iced's markdown vocabulary.
 
 #![expect(
     clippy::large_types_passed_by_value,
@@ -146,7 +145,7 @@ where
     Theme: Catalog + 'a,
     Renderer: TextRenderer<Font = Font, Paragraph = Paragraph> + 'a,
 {
-    // A list never has enough entries for `f32` to lose an integer digit.
+    // Far below f32's exact integer range.
     #[expect(
         clippy::cast_precision_loss,
         reason = "list length, far below f32's exact range"

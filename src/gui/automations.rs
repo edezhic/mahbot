@@ -1,10 +1,8 @@
-//! Automations dashboard page — every active automation of every user.
+//! Automations dashboard page: every active automation of every user, as cards grouped by owner
+//! with a live countdown.
 //!
-//! The page reads the active automations and renders them as cards, grouped by owner, with a
-//! live countdown. Its only action is deleting one automation from its card's context menu: the
-//! card leaves through the next refresh. Nothing here creates, edits or fires an automation. The
-//! page re-reads the list once a second while open; the countdown renders from the wall clock on
-//! every re-render, so a tick that starts no read still moves the digits.
+//! Its only action is deleting one from its card's context menu. The countdown renders from the
+//! wall clock on every re-render, so a tick that starts no read still moves the digits.
 
 use std::collections::BTreeMap;
 
@@ -20,18 +18,17 @@ use super::common::PolledList;
 use super::menus::{ContextMenu, MenuItem};
 use super::{theme, widgets};
 
-/// The notice for an automation that was already gone when the delete ran — a one-shot that
-/// fired, or one removed elsewhere: no failure, but no success.
+/// Already gone when the delete ran: no failure, no success.
 const ALREADY_GONE: &str = "Automation was already gone";
 
 #[derive(Debug, Clone)]
 pub(crate) enum AutomationsMessage {
     /// One refresh interval elapsed.
     Tick,
-    /// A read finished. `Err` keeps the last loaded list on screen.
+    /// `Err` keeps the last loaded list on screen.
     Refreshed(Result<Vec<Automation>, String>),
-    /// Delete the automation the context menu was opened on, identified by its own row: another
-    /// account's automation — or a gone account's — is deleted the same way.
+    /// Delete the automation the menu was opened on, by its own row: another account's is deleted
+    /// too.
     Delete { id: String, session_id: String },
     /// Outcome of an action, shown by the dashboard as a brief notice.
     Toast(ToastMessage),
@@ -48,8 +45,6 @@ impl AutomationsState {
         }
     }
 
-    /// Read the active automations now, unless a read is in flight. Called on navigation, so
-    /// opening the page always starts a fresh read.
     pub(crate) fn refresh(&mut self) -> Task<AutomationsMessage> {
         if !self.list.begin() {
             return Task::none();
@@ -64,9 +59,8 @@ impl AutomationsState {
                 self.list.settle(result);
                 Task::none()
             }
-            // The card is left to the page's own refresh: it is gone from the
-            // store, so the next read drops it, and a failed delete leaves it
-            // in place.
+            // Left to the page's refresh: a gone row drops at the next read, a failed delete leaves
+            // the card.
             AutomationsMessage::Delete { id, session_id } => Task::perform(
                 async move {
                     crate::automations::remove_automation(&session_id, &id)
@@ -75,7 +69,6 @@ impl AutomationsState {
                 },
                 delete_outcome,
             ),
-            // The dashboard shows the notice and never routes it here.
             AutomationsMessage::Toast(_) => Task::none(),
         }
     }
@@ -83,14 +76,12 @@ impl AutomationsState {
     pub(crate) fn view(&self) -> Element<'_, AutomationsMessage> {
         let mut content = column![];
 
-        // Error display — inset to align with the vscroll-wrapped list below.
         content = widgets::push_error_banner_inset(content, self.list.error());
 
         if !self.list.loaded() {
             content = content.push(widgets::scroll_h_inset(widgets::loading_text()));
         } else if self.list.entries().is_empty() {
-            // A failed read must not masquerade as a legitimately empty list:
-            // the error banner above is the only thing rendered then.
+            // A failed read must not look like an empty list.
             if self.list.error().is_none() {
                 content = content.push(widgets::empty_state_placeholder(
                     lucide::workflow::<iced::Theme, iced::Renderer>(),
@@ -125,10 +116,8 @@ async fn load() -> Result<Vec<Automation>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// The automations grouped by owner, name-ordered, the members in the order the
-/// store returned them (next fire time within the owner). Grouping is by the
-/// name recorded on the automation itself, so an automation whose account is gone is
-/// still listed under it.
+/// Grouped by the name recorded on the automation, so a gone account's automation still lists;
+/// members in store order.
 fn group_by_owner(automations: &[Automation]) -> Vec<(&str, Vec<&Automation>)> {
     let mut groups: BTreeMap<&str, Vec<&Automation>> = BTreeMap::new();
     for automation in automations {
@@ -140,9 +129,8 @@ fn group_by_owner(automations: &[Automation]) -> Vec<(&str, Vec<&Automation>)> {
     groups.into_iter().collect()
 }
 
-/// The check's arguments as `key: value` pairs in the order they are stored,
-/// `None` when it takes none. A string value is shown bare — the line is a label
-/// for a human, not machine output — and any other value keeps its compact JSON.
+/// The check's arguments as `key: value` pairs in stored order, `None` when there are none; a
+/// string shows bare, any other keeps its JSON.
 fn render_args(trigger: &StoredTrigger) -> Option<String> {
     let StoredTrigger::Tool(trigger) = trigger else {
         return None;
@@ -152,7 +140,6 @@ fn render_args(trigger: &StoredTrigger) -> Option<String> {
             .args
             .iter()
             .map(|(key, value)| match value {
-                // A string value is its own text; the JSON form would quote it.
                 serde_json::Value::String(raw) => format!("{key}: {raw}"),
                 value => format!("{key}: {value}"),
             })
@@ -161,13 +148,9 @@ fn render_args(trigger: &StoredTrigger) -> Option<String> {
     })
 }
 
-/// One automation as its own card — the log row's surface, padding and width — with
-/// a right-click menu whose single item deletes it.
-///
-/// An automation that runs a check headlines the check: the tool's name in the type
-/// the automation's own text uses, its arguments kept beside it small and secondary,
-/// and the text demoted under that line. A plain automation keeps its text as the
-/// headline. The countdown sits beside whichever line leads.
+/// One automation as its own card, with a right-click menu whose single item deletes it. A check
+/// headlines the card — tool name, arguments beside it small, the text demoted under that line; the
+/// countdown sits beside whichever line leads.
 fn render_automation(
     automation: &Automation,
     now: DateTime<Local>,
@@ -191,7 +174,7 @@ fn render_automation(
             ]
             .spacing(theme::SPACE_6)
             .align_y(Alignment::Center);
-            // Folded at any glyph so one long token cannot run under the countdown.
+            // One long token must not run under the countdown.
             if let Some(args) = render_args(trigger) {
                 check = check.push(
                     text(args)
@@ -202,8 +185,6 @@ fn render_automation(
                 );
             }
             headline = headline.push(check.width(Length::Fill));
-            // An empty automation text draws nothing, so the row ends after the
-            // check line rather than showing a blank rung.
             if !automation.text.trim().is_empty() {
                 demoted_text = Some(
                     text(&automation.text)
@@ -229,8 +210,7 @@ fn render_automation(
         entry = entry.push(demoted_text);
     }
     if let Some(target) = automation.role_target() {
-        // The role the automation is addressed to, worded exactly as the assistant
-        // sees it — an automation that wakes the Assistant has no such line.
+        // The role, worded as the assistant sees it; one that wakes the Assistant has none.
         entry = entry.push(
             text(target)
                 .size(theme::TEXT_11)
@@ -239,8 +219,7 @@ fn render_automation(
         );
     }
 
-    // Keyed by the automation's row: a refresh that reshuffles the list closes this
-    // menu instead of redirecting its Delete at another automation.
+    // Keyed by the row: a reshuffling refresh closes the menu instead of redirecting Delete.
     ContextMenu::new(
         container(entry)
             .padding(theme::PAD_6)
@@ -267,10 +246,8 @@ fn delete_outcome(result: Result<Option<Automation>, String>) -> AutomationsMess
     }
 }
 
-/// The next-fire label of an automation against the local clock: `now` once it is
-/// due, a countdown `Xh Ym Zs` while it is later today (always all three units,
-/// so the digits shrink in place), and the absolute local time `at HH:MM DD.MM`
-/// on any other day. A stored value that is not a timestamp is shown as stored.
+/// The next-fire label: `now` once due, a countdown `Xh Ym Zs` later today (all three units always,
+/// so the digits shrink in place), `at HH:MM DD.MM` on another day.
 fn format_next_fire(next_fire_at: &str, now: DateTime<Local>) -> String {
     let Ok(fire) = crate::db::parse_utc_timestamp(next_fire_at) else {
         return next_fire_at.to_string();

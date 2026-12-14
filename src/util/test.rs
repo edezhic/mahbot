@@ -1,11 +1,9 @@
 //! Shared test infrastructure: global stores, builders and guards.
 //!
-//! One temporary directory is shared across all test initializations rather than one per store. The
-//! root is created once per process and removed at exit on unix; since global [`OnceCell`]s can
-//! only be set once, each store is initialized at most once per test run.
+//! One temp root per process, removed at exit on unix; the [`OnceCell`] stores init at most once.
 //!
-//! Also here: [`TicketBuilder`] and [`TicketFixture`] (tickets), [`JobRowBuilder`] (mirroring the
-//! production INSERT in [`crate::jobs::spawn_job`]), [`create_test_workspace`],
+//! Also here: [`TicketBuilder`] and [`TicketFixture`], [`JobRowBuilder`] (mirroring the production
+//! INSERT in [`crate::jobs::spawn_job`]), [`create_test_workspace`],
 //! [`init_management_test_stores`], [`seed_session_row`] (the session store's `batch_append` is
 //! module-private), [`ProbeFile`], and [`rs_files_under`] with [`rel_source_path`] for the
 //! source-scanning tripwires.
@@ -21,31 +19,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-/// Shared test root directory, created once per process and removed at exit on unix via
-/// [`register_test_root_cleanup`]. Per-test temp dirs keep their own lifecycle.
+/// Shared test root: created once per process, removed at exit on unix.
 static TEST_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
-/// PID of the process that created [`TEST_ROOT`]: `atexit` handlers registered before `fork()` run
-/// in the child too, and a fork child must never remove its parent's live root.
+/// Creator pid of [`TEST_ROOT`]: `atexit` handlers run in a `fork()` child too, which must never
+/// remove its parent's root.
 #[cfg(unix)]
 static TEST_ROOT_CREATOR_PID: OnceLock<libc::pid_t> = OnceLock::new();
 
-/// Mutex serializing env-var-modifying tests: `std::env::set_var` is `unsafe` in Rust 2024, and
-/// every test module touching the environment must take this lock.
+/// Serializes env-var tests: `set_var` is `unsafe` in edition 2024, so every test touching the
+/// environment takes this lock.
 pub fn env_lock() -> &'static std::sync::Mutex<()> {
     static ENV_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
     ENV_LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-/// Test-only override of the leader-stagger bound ([`crate::agent::spawn_staggered_round`]).
+/// Test-only leader-stagger bound ([`crate::agent::spawn_staggered_round`]).
 ///
-/// A process-global with a guard rather than the `MAHBOT_STAGGER_WAIT_SECS` knob, because the
-/// pipeline tests that need it hold [`STORE_LOCK`] and so must not take the env lock. Every test
-/// that sets or depends on the bound holds the `provider` and `drain` keys, which is what keeps
-/// them apart.
+/// A global with a guard rather than the `MAHBOT_STAGGER_WAIT_SECS` knob: its pipeline users hold
+/// [`STORE_LOCK`] and must not take the env lock. Every test that sets or depends on the bound
+/// holds the `provider` and `drain` keys, which keeps them apart.
 static STAGGER_WAIT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// RAII guard restoring the previous leader-stagger override on drop, on panic included.
 #[must_use]
 pub(crate) struct StaggerWaitGuard(Option<Duration>);
 
@@ -55,14 +50,12 @@ impl Drop for StaggerWaitGuard {
     }
 }
 
-/// Shorten the leader-stagger bound to `wait` until the returned guard drops.
 pub(crate) fn stagger_wait(wait: Duration) -> StaggerWaitGuard {
     let previous = stagger_wait_override();
     STAGGER_WAIT_MS.store(millis(wait), Ordering::Relaxed);
     StaggerWaitGuard(previous)
 }
 
-/// The bound a test installed, or `None` while the production one applies.
 pub(crate) fn stagger_wait_override() -> Option<Duration> {
     match STAGGER_WAIT_MS.load(Ordering::Relaxed) {
         u64::MAX => None,
@@ -70,12 +63,10 @@ pub(crate) fn stagger_wait_override() -> Option<Duration> {
     }
 }
 
-/// `wait` in whole milliseconds, saturating rather than wrapping.
 fn millis(wait: Duration) -> u64 {
     u64::try_from(wait.as_millis()).unwrap_or(u64::MAX - 1)
 }
 
-/// A probe file that removes itself on drop.
 pub(crate) struct ProbeFile(pub PathBuf);
 
 impl Drop for ProbeFile {
@@ -84,9 +75,8 @@ impl Drop for ProbeFile {
     }
 }
 
-/// Owns one test's scratch areas: a tool that produced an artifact registers its directory under
-/// the calling agent, and dropping this reclaims it. Without it the directories land in the shared
-/// diagnostics bucket, which the pipeline's own cleanup may drain mid-test.
+/// Owns one test's scratch areas, reclaiming the artifacts a tool registers under the calling agent
+/// — otherwise they land in the shared diagnostics bucket, which the pipeline may drain mid-test.
 pub(crate) struct SpillOwner(String);
 
 impl SpillOwner {
@@ -107,7 +97,6 @@ impl Drop for SpillOwner {
     }
 }
 
-/// A temp directory holding `files` (name, bytes), each fixture's parent created first.
 fn fixture_dir(files: &[(&str, &[u8])]) -> tempfile::TempDir {
     let dir = tempfile::TempDir::new().expect("tempdir");
     for (name, bytes) in files {
@@ -127,15 +116,12 @@ pub(crate) fn temp_workspace(files: &[(&str, &[u8])]) -> (tempfile::TempDir, cra
     (dir, ws)
 }
 
-/// [`temp_workspace`] as the directory itself — for a test that resolves paths under it rather than
-/// through a [`crate::Workspace`].
 pub(crate) fn temp_workspace_path(files: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf) {
     let dir = fixture_dir(files);
     let path = dir.path().to_path_buf();
     (dir, path)
 }
 
-/// A Word package holding `count` pictures and the body `body`.
 pub(crate) fn docx_with_images(body: &[u8], count: usize) -> Vec<u8> {
     let png = noisy_png(16, 16);
     let names: Vec<String> = (1..=count)
@@ -147,20 +133,13 @@ pub(crate) fn docx_with_images(body: &[u8], count: usize) -> Vec<u8> {
 }
 
 // Test-global exclusion is via [`serial_test`] keys: `provider` guards the fake-provider and
-// retry-policy globals, `drain` the shutdown drain flag. A test needs a key whenever it MUTATES
-// the guarded global or its assertions depend on its value — a reader asserting non-drain
-// behaviour needs `drain` as much as a mutator does (a test awaiting a routed manager envelope:
-// routing skips the live route while the flag is set, so its wait would never resolve). Keys may
-// be listed in any order, since the derive macro sorts them at expansion. Tests touching no
-// guarded global carry no key and must not share process-global state of their own.
+// retry-policy globals, `drain` the shutdown drain flag. A reader needs the key as much as a
+// mutator — routing skips the live route while draining, so its wait would never resolve.
 
-/// The process-global store lock: tests writing the shared `OnceCell` stores hold it for their
-/// whole body, so no two touch the same rows at once. Async-aware, so a guard may be held across
-/// `.await` points.
+/// The process-global store lock: a test writing the shared `OnceCell` stores holds it for its
+/// whole body. Async-aware, so a guard may be held across `.await`.
 pub(crate) static STORE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// RAII guard restoring the previous test retry-policy override on drop, on panic included, so a
-/// tiny test policy never leaks into other tests. Mirrors [`FakeProviderGuard`].
 #[must_use]
 pub(crate) struct RetryPolicyGuard {
     previous: Option<crate::retry::RetryPolicy>,
@@ -172,18 +151,16 @@ impl Drop for RetryPolicyGuard {
     }
 }
 
-/// Install a test retry-policy override for the duration of the returned guard. The caller must be
-/// annotated `#[serial_test::serial(provider)]` and keep the guard alive.
+/// Install a test retry-policy override until the guard drops; caller needs `serial(provider)`.
 pub(crate) fn install_test_retry_policy(policy: crate::retry::RetryPolicy) -> RetryPolicyGuard {
     let previous = crate::retry::swap_test_retry_policy(policy);
     RetryPolicyGuard { previous }
 }
 
-/// RAII guard ending the drain it began on drop, on panic included.
+/// Ends the drain it began on drop, panic included.
 ///
-/// A test that brackets its work with `shutdown::drain_begin` and `drain_clear` by hand leaves the
-/// whole process draining when an assertion between them panics — and every later test that waits
-/// for a routed envelope then waits for ever, parking a harness worker with it.
+/// Hand-bracketing `drain_begin`/`drain_clear` leaves the process draining when an assertion
+/// between them panics, and every later test waiting for a routed envelope waits for ever.
 #[must_use]
 pub(crate) struct DrainGuard;
 
@@ -200,36 +177,27 @@ impl Drop for DrainGuard {
     }
 }
 
-/// The route one request was sent on: the model it named and the provider it pinned. The message
-/// text is already on [`FakeProvider::request_messages`], so recording it again would be the
-/// full-request clone this projection exists to avoid.
+/// The route one request was sent on; the text lives on [`FakeProvider::request_messages`], so
+/// re-recording it would be the full-request clone this avoids.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SentRequest {
     pub model: String,
     pub provider: Option<String>,
-    /// The conversation the request was made for, when it named one.
     pub agent_id: Option<String>,
 }
 
-/// Scripted [`crate::Provider`] test double for the scoped retry loops: each
-/// [`chat_scoped`](crate::Provider::chat_scoped) call pops the next outcome — `Ok(ChatResponse)`
-/// or an error carrying an explicit [`FailureClass`], so classification needs no HTTP. Every
-/// request's `Debug` fingerprint is recorded for byte-identity assertions.
+/// Scripted [`crate::Provider`] double: each [`chat_scoped`](crate::Provider::chat_scoped) call
+/// pops the next outcome, `Ok` or an error carrying an explicit [`FailureClass`] — no HTTP needed.
 pub(crate) struct FakeProvider {
     script: std::sync::Mutex<
         std::collections::VecDeque<Result<crate::ChatResponse, crate::providers::ScopedCallError>>,
     >,
-    /// `Debug` fingerprint of every request received (byte-identity checks).
     pub request_fingerprints: std::sync::Mutex<Vec<String>>,
-    /// `Debug` fingerprint of just each request's message list, on which the byte-stable-prefix
-    /// property is asserted: per-message `Debug` joined with NUL (which cannot appear in `Debug`
-    /// output), so a plain `starts_with` check holds for appended-only growth.
+    /// Per-message `Debug` joined with NUL (which cannot appear in `Debug` output), so a plain
+    /// `starts_with` check holds for appended-only growth.
     pub request_messages: std::sync::Mutex<Vec<String>>,
-    /// The route each request was sent on, for assertions about the fields the fingerprints do not
-    /// name.
     pub sent: std::sync::Mutex<Vec<SentRequest>>,
-    /// One scripted call that waits for its gate before answering, so a test can land a stop while
-    /// that call is in flight: the 1-based number of the request, and its gate.
+    /// One scripted call waits for its gate: the 1-based request number and the gate.
     gate: std::sync::Mutex<Option<(usize, std::sync::Arc<tokio::sync::Notify>)>>,
     /// Every call refused with this class, whatever the script holds — see [`Self::refusing`].
     refusal: std::sync::Mutex<Option<(crate::retry::FailureClass, String)>>,
@@ -248,9 +216,8 @@ impl FakeProvider {
         }
     }
 
-    /// A provider that refuses every call with `class`. Unlike [`Self::err`], whose failure the
-    /// script runs out of — the next call then gets the unscripted default — this never answers, so
-    /// a test that only needs the turn to end keeps it ended whatever the retry budget is.
+    /// Refuse every call with `class`. Unlike [`Self::err`], whose failure the script runs out of,
+    /// this never answers, so the turn stays ended whatever the retry budget is.
     #[must_use]
     pub(crate) fn refusing(class: crate::retry::FailureClass, msg: &str) -> Self {
         let fake = Self::new();
@@ -258,8 +225,6 @@ impl FakeProvider {
         fake
     }
 
-    /// Hold the `call`-th request (1-based) until `gate` is notified, so a test can land a stop
-    /// while that call is in flight.
     #[must_use]
     pub(crate) fn hold_call(self, call: usize, gate: std::sync::Arc<tokio::sync::Notify>) -> Self {
         *self.gate.lock().unwrap() = Some((call, gate));
@@ -271,7 +236,6 @@ impl FakeProvider {
         self.ok_with_finish(text, None)
     }
 
-    /// Push a successful response with an explicit finish_reason (e.g. "length").
     #[must_use]
     pub(crate) fn ok_with_finish(self, text: &str, finish_reason: Option<&str>) -> Self {
         self.script
@@ -285,8 +249,8 @@ impl FakeProvider {
         self
     }
 
-    /// Push a reasoning-only response (empty content, no tool calls): `reasoning` is mirrored into
-    /// both `reasoning` and `reasoning_content`, the DeepSeek wire shape.
+    /// Reasoning-only response (empty content, no tool calls); `reasoning` fills both fields, the
+    /// DeepSeek wire shape.
     #[must_use]
     pub(crate) fn ok_reasoning_only(self, reasoning: &str, finish_reason: Option<&str>) -> Self {
         self.script
@@ -305,8 +269,6 @@ impl FakeProvider {
         self
     }
 
-    /// Like [`Self::ok_reasoning_only`] but with real usage on the envelope, which a real
-    /// reasoning-only response always carries.
     #[must_use]
     pub(crate) fn ok_reasoning_only_with_usage(
         self,
@@ -336,8 +298,6 @@ impl FakeProvider {
         self
     }
 
-    /// Push a scripted successful response with the given text and real
-    /// provider usage (input/output tokens).
     #[must_use]
     pub(crate) fn ok_with_usage(self, text: &str, input_tokens: u64, output_tokens: u64) -> Self {
         self.script
@@ -355,8 +315,6 @@ impl FakeProvider {
         self
     }
 
-    /// Push a scripted tool-call response (empty text, one tool call) — the
-    /// valid empty-text tool-call turn.
     #[must_use]
     pub(crate) fn ok_tool_call(self, name: &str) -> Self {
         self.script
@@ -375,7 +333,6 @@ impl FakeProvider {
         self
     }
 
-    /// Push text AND one or more tool calls (ids `call_test_0`, … in order).
     #[must_use]
     pub(crate) fn ok_text_and_tool_calls(
         self,
@@ -404,7 +361,6 @@ impl FakeProvider {
         self
     }
 
-    /// Push a scripted failure with the given granular class.
     #[must_use]
     pub(crate) fn err(self, class: crate::retry::FailureClass, msg: &str) -> Self {
         let inner = anyhow::anyhow!("{msg}");
@@ -418,17 +374,15 @@ impl FakeProvider {
         self
     }
 
-    /// Push a non-retryable HTTP failure formatted exactly like the production `HttpError` display
-    /// (`"{context} API error ({status}): {body}"`), so error-trail scanning sees a real shape.
+    /// A non-retryable HTTP failure formatted exactly like the production `HttpError` display.
     #[must_use]
     pub(crate) fn err_http(self, status: u16, body: &str) -> Self {
         let msg = format!("OpenRouter API error ({status}): {body}");
         self.err(crate::retry::FailureClass::InvalidRequest, &msg)
     }
 
-    /// Whether any request this fake received was made for `agent_id` — the per-turn form of "this
-    /// turn never ran". The fake is process-wide, so another test's leaked request can land on it;
-    /// a bare request count is therefore not evidence about one turn, and this is.
+    /// Whether any request was made for `agent_id` — the per-turn form of "this turn never ran":
+    /// the fake is process-wide, so a bare request count is no evidence about one turn.
     #[must_use]
     pub(crate) fn ran_turn(&self, agent_id: &str) -> bool {
         self.sent
@@ -441,8 +395,8 @@ impl FakeProvider {
 
 #[async_trait::async_trait]
 impl crate::Provider for FakeProvider {
-    // `ScopedCallError` is deliberately large (full diagnostics payload); the
-    // scripted-Result shape is the point of this test double.
+    // `ScopedCallError` is deliberately large; the scripted-Result shape is the point of this
+    // double.
     async fn chat_scoped(
         &self,
         request: crate::ChatRequest,
@@ -488,9 +442,8 @@ impl crate::Provider for FakeProvider {
     }
 }
 
-/// RAII guard restoring the previous global provider on drop, on panic included, so the fake never
-/// leaks into other tests. The restore is conditional on the provider not having been replaced
-/// meanwhile (see [`restore_provider_for_test_if`]), so it never clobbers a newer fake.
+/// Restores the previous global provider on drop, panic included, unless it was replaced meanwhile
+/// ([`restore_provider_for_test_if`]) — so it never clobbers a newer fake.
 #[must_use]
 pub(crate) struct FakeProviderGuard {
     previous: Option<Arc<dyn crate::Provider>>,
@@ -503,8 +456,7 @@ impl Drop for FakeProviderGuard {
     }
 }
 
-/// Install a [`FakeProvider`] as the global provider for tests. The caller must be annotated
-/// `#[serial_test::serial(provider)]` and keep the returned guard alive.
+/// Install a [`FakeProvider`] as the global provider; caller needs `serial(provider)` + the guard.
 pub(crate) fn install_fake_provider(provider: Arc<dyn crate::Provider>) -> FakeProviderGuard {
     let previous = crate::providers::swap_provider_for_test(provider.clone());
     FakeProviderGuard {
@@ -513,10 +465,9 @@ pub(crate) fn install_fake_provider(provider: Arc<dyn crate::Provider>) -> FakeP
     }
 }
 
-/// A provider that refuses every call, for a test that spawns a discovery run and only needs it to
-/// end: a run resolves the provider while building its toolset, so without one it panics before it
-/// registers. The caller holds `serial(provider)`, and the global stores must be initialized — a run
-/// opens its own session before its first call.
+/// A provider refusing every call, for a test spawning a discovery run that only needs it to end: a
+/// run resolves the provider while building its toolset, so without one it panics before it
+/// registers. Caller holds `serial(provider)`; the global stores must be initialized.
 pub(crate) fn refusing_provider() -> FakeProviderGuard {
     install_fake_provider(Arc::new(FakeProvider::refusing(
         crate::retry::FailureClass::InvalidRequest,
@@ -524,10 +475,9 @@ pub(crate) fn refusing_provider() -> FakeProviderGuard {
     )))
 }
 
-/// RAII guard for a test that rebuilds the process-global provider through a production path
-/// (a config save, which calls [`crate::providers::recreate_all`]): it restores whatever was
-/// installed before, on panic included, so a real provider never outlives the test that made it.
-/// The caller must be annotated `#[serial_test::serial(provider)]`.
+/// Restores the provider a production path ([`crate::providers::recreate_all`]) replaced, panic
+/// included, so a real provider never outlives the test that made it. Caller needs
+/// `serial(provider)`.
 #[must_use]
 pub(crate) struct ProviderSnapshot(Option<Arc<dyn crate::Provider>>);
 
@@ -543,24 +493,20 @@ impl Drop for ProviderSnapshot {
     }
 }
 
-/// RAII guard for [`install_retry_seam`]: holds the tiny retry-policy override and the fake
-/// provider until dropped, restoring both at scope exit. Fields are ordered so the drop restores
-/// provider → policy, the reverse of install. The caller must be annotated
-/// `#[serial_test::serial(provider)]`.
+/// [`install_retry_seam`]'s guards: field order makes the drop restore provider → policy, the
+/// reverse of install. Caller needs `serial(provider)`.
 #[must_use]
 pub(crate) struct RetrySeam {
     _fake: FakeProviderGuard,
     _retry: RetryPolicyGuard,
 }
 
-/// Scoped install of the full retry-provider test seam: [`crate::retry::tiny_test_policy`] and
-/// `provider` as the global provider, both restored when the [`RetrySeam`] drops. The caller must
-/// be annotated `#[serial_test::serial(provider)]`.
+/// Install [`crate::retry::tiny_test_policy`] and `provider` as the globals until the guard drops;
+/// caller needs `serial(provider)`.
 pub(crate) fn install_retry_seam(provider: impl crate::Provider + 'static) -> RetrySeam {
     install_retry_seam_dyn(Arc::new(provider))
 }
 
-/// [`install_retry_seam`] for an already-arc'd provider.
 pub(crate) fn install_retry_seam_dyn(provider: Arc<dyn crate::Provider>) -> RetrySeam {
     let retry = install_test_retry_policy(crate::retry::tiny_test_policy());
     let fake = install_fake_provider(provider);
@@ -570,16 +516,14 @@ pub(crate) fn install_retry_seam_dyn(provider: Arc<dyn crate::Provider>) -> Retr
     }
 }
 
-/// Recording [`crate::channels::Channel`] test double: every sent message is pushed into a shared
-/// buffer, `listen` is a no-op. `name` is required because the registry keys channels by name and
-/// silently drops duplicates, so call sites pass distinct names.
+/// Recording [`crate::channels::Channel`] double. `name` must be distinct per call site — the
+/// registry keys channels by name and silently drops duplicates.
 pub(crate) struct SpyChannel {
     name: &'static str,
     sent: Arc<std::sync::Mutex<Vec<crate::channels::SendMessage>>>,
 }
 
 impl SpyChannel {
-    /// Returns the spy and its shared sent-messages buffer.
     #[must_use]
     pub(crate) fn new(
         name: &'static str,
@@ -619,29 +563,23 @@ impl crate::channels::Channel for SpyChannel {
         self.name
     }
 
-    /// The spy is a channel that can address any account it is bound to, so it resolves the reply
-    /// target it was handed — a double whose `resolve_recipient` said `None` would never be sent to,
-    /// and a test asserting on the buffer would prove nothing.
+    /// Resolves the reply target it was handed: a double answering `None` would never be sent to.
     fn resolve_recipient(&self, _user_name: &str, reply_target: &str) -> Option<String> {
         Some(reply_target.to_string())
     }
 }
 
-/// Install a caller-owned logs store for the telemetry queue's writes for the duration of the
-/// returned guard (mirrors [`install_fake_provider`]).
+/// Redirect the telemetry queue's writes to a caller-owned logs store until the guard drops.
 ///
-/// The boot `LOG_STORE` is a `OnceCell` set by `init_tracing`, which tests never run, so telemetry
-/// recording is normally a silent no-op; this seam redirects EVERY record the queue writes to a
-/// test store. The redirect is PROCESS-GLOBAL: callers must hold the serial_test keys covering
-/// every global their test touches and filter queries by a test-unique identifier. A test reading
-/// those rows must first await [`crate::telemetry::drain_for_test`] — no test runs the boot that
-/// starts the drain task.
+/// The boot `LOG_STORE` is a `OnceCell` set by `init_tracing`, which tests never run, so recording
+/// is otherwise a silent no-op. The redirect is PROCESS-GLOBAL: callers hold the serial_test keys
+/// for every global their test touches and filter by a test-unique identifier, awaiting
+/// [`crate::telemetry::drain_for_test`] before reading the rows.
 pub(crate) fn install_test_log_store(store: crate::logs::LogStore) -> TestLogStoreGuard {
     let previous = crate::telemetry::swap_test_log_store(Some(store));
     TestLogStoreGuard { previous }
 }
 
-/// RAII guard restoring the previous test log-store override on drop, panic included.
 #[must_use]
 pub(crate) struct TestLogStoreGuard {
     previous: Option<crate::logs::LogStore>,
@@ -653,21 +591,17 @@ impl Drop for TestLogStoreGuard {
     }
 }
 
-/// RAII guard restoring an environment variable to its original value on drop, panic included —
-/// the key advantage over a closure-based helper. Created by [`set_env_var`]; holds the shared
-/// [`env_lock()`] for its entire duration to serialize concurrent env access.
+/// Set `key` to `value`, or remove it when `value` is `None`, restoring it on drop, panic included;
+/// holds [`env_lock()`] for its lifetime.
 pub struct EnvVarGuard {
-    /// Serializes concurrent env access — held for the guard's entire lifetime.
     _lock: std::sync::MutexGuard<'static, ()>,
     key: String,
-    /// Original value, as [`OsString`] to preserve non-UTF-8 values on restore.
     original: Option<std::ffi::OsString>,
 }
 
 impl Drop for EnvVarGuard {
     fn drop(&mut self) {
-        // SAFETY: We hold the env_lock, prohibiting concurrent env writes
-        // from other test threads while we restore the original value.
+        // SAFETY: We hold the env_lock, so no other test thread writes the environment.
         unsafe {
             match &self.original {
                 Some(val) => std::env::set_var(&self.key, val),
@@ -677,15 +611,12 @@ impl Drop for EnvVarGuard {
     }
 }
 
-/// Set an environment variable for the duration of the returned guard: `key` is set to `value` (or
-/// removed when `value` is `None`) and restored on drop, panic included. Acquires the shared
-/// [`env_lock()`] to prevent races with other tests.
+/// Set `key` to `value` (or remove it when `None`) until the guard drops, panic included.
 #[must_use]
 pub fn set_env_var(key: &str, value: Option<&str>) -> EnvVarGuard {
     let guard = env_lock().lock().unwrap_poison();
     let original = std::env::var_os(key);
-    // SAFETY: Protected by the env_lock acquired above — no concurrent
-    // env writes can happen from other test threads.
+    // SAFETY: Protected by the env_lock acquired above.
     unsafe {
         match value {
             Some(val) => std::env::set_var(key, val),
@@ -699,13 +630,10 @@ pub fn set_env_var(key: &str, value: Option<&str>) -> EnvVarGuard {
     }
 }
 
-/// Restore the global config at the end of a test that changes it: a panic between the change and
-/// the restore would otherwise leave every later test running on it.
+/// Restores the global config on drop, so a panic mid-test cannot leave later tests running on it.
 pub struct ConfigFixture(crate::config::ConfigData);
 
 impl ConfigFixture {
-    /// Snapshot the config to restore; the caller then changes [`crate::config::CONFIG`] as it
-    /// needs.
     #[must_use]
     pub fn snapshot() -> Self {
         Self(crate::config::CONFIG.snapshot())
@@ -721,10 +649,9 @@ impl Drop for ConfigFixture {
     }
 }
 
-/// Run `body` with the `config_kv` `keys` it writes captured, and put them back afterwards — on a
-/// panic too, so a failed assertion cannot leak an account key or a model slot into the store every
-/// test in the process shares. The restore has to sit outside `body` for that: a cleanup at the end
-/// of the body never runs when an assertion panics.
+/// Run `body` with the `config_kv` `keys` restored afterwards, on panic too, so a failed assertion
+/// cannot leak an account key or a model slot into the store every test shares. The restore sits
+/// outside `body`: a cleanup at its end never runs when an assertion panics.
 pub async fn with_config_rows<T>(keys: &[&'static str], body: impl Future<Output = T>) -> T {
     let store = crate::config_db::store();
     let mut saved = Vec::with_capacity(keys.len());
@@ -744,17 +671,14 @@ pub async fn with_config_rows<T>(keys: &[&'static str], body: impl Future<Output
     }
 }
 
-/// Make a file executable (0o755). Unix only, like the tests that need it:
-/// every one of them drives a `sh` stub, and the file's mode is the only way to
-/// make one runnable there.
+/// Make a file executable (0o755). Unix only: the `sh` stubs the tests drive need the mode.
 #[cfg(unix)]
 pub fn make_executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, PermissionsExt::from_mode(0o755)).unwrap();
 }
 
-/// Wait — briefly — for a pid to stop existing. `kill(pid, 0)` is the existence
-/// probe: it sends no signal. Unix only, like the stops it checks.
+/// Wait, briefly, for a pid to stop existing; `kill(pid, 0)` probes existence and sends no signal.
 #[cfg(unix)]
 pub async fn wait_for_death(pid: i32) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -768,8 +692,7 @@ pub async fn wait_for_death(pid: i32) {
     panic!("pid {pid} is still alive");
 }
 
-/// A 1×1 PNG as a native data-URI — a payload that survives the media gate's base64 + bounded
-/// raster decode; used wherever tests need a marker the provider promotes to a vision part.
+/// A 1×1 PNG as a data-URI: survives the media gate's base64 and bounded raster decode.
 pub(crate) fn tiny_png_data_uri() -> String {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
@@ -777,15 +700,13 @@ pub(crate) fn tiny_png_data_uri() -> String {
     format!("data:image/png;base64,{}", STANDARD.encode(&png))
 }
 
-/// The single process-level test temp root: all test-owned global state needing a temp directory
-/// (the CONFIG storage root: stores, user workspaces, models) resolves under it, so the process
-/// owns one directory that self-cleans on normal exit (unix).
+/// The one process-level test temp root: every test-owned global temp path (the CONFIG storage
+/// root: stores, user workspaces, models) resolves under it.
 pub(crate) fn test_root() -> &'static PathBuf {
     TEST_ROOT.get_or_init(|| {
         let tmp = tempfile::TempDir::new().expect("failed to create test temp dir");
         let path = tmp.path().to_path_buf();
-        // Deliberately leaked: keeping the TempDir guard would race with the exit-time removal
-        // below. The atexit handler removes the directory (unix), else the OS temp sweep does.
+        // Deliberately leaked: a TempDir guard would race with the exit-time removal below.
         std::mem::forget(tmp);
         #[cfg(unix)]
         register_test_root_cleanup();
@@ -795,23 +716,18 @@ pub(crate) fn test_root() -> &'static PathBuf {
 
 /// Register exit-time removal of the shared test root (unix).
 ///
-/// Runs on normal exit — pass, failure and per-test panics alike, since the harness catches them
-/// and the process still exits via `exit()`. Killed processes skip atexit handlers. Each process
-/// creates its own root and removes only that one, and the handler is panic-free and guarded by the
-/// creator PID, so a `fork()` child never removes its parent's root.
+/// Runs on normal exit — pass, failure and harness-caught panics alike; killed processes skip
+/// atexit handlers. Panic-free, and guarded by the creator PID so a `fork()` child never removes
+/// its parent's root.
 #[cfg(unix)]
 fn register_test_root_cleanup() {
-    // Runs exactly once per process (called only from the TEST_ROOT
-    // get_or_init closure), so no double-registration guard is needed.
     TEST_ROOT_CREATOR_PID.get_or_init(|| unsafe { libc::getpid() });
-    // Registration failure is non-fatal: the directory simply leaks to the
-    // OS temp sweep (the pre-change behavior).
+    // Registration failure only leaks the directory to the OS temp sweep.
     unsafe {
         libc::atexit(cleanup_test_root);
     }
 }
 
-/// Panic-free atexit handler removing the shared test root.
 #[cfg(unix)]
 extern "C" fn cleanup_test_root() {
     // SAFETY: getpid is safe to call from an atexit handler.
@@ -820,26 +736,22 @@ extern "C" fn cleanup_test_root() {
         return;
     }
     if let Some(path) = TEST_ROOT.get() {
-        // Panic-free by construction: remove_dir_all returns a Result, and
-        // errors (e.g. ENOENT, leftovers) are ignored — the OS temp sweep
-        // reclaims anything remaining.
+        // Panic-free: remove_dir_all returns a Result, and anything left is the OS temp sweep's.
         let _ = std::fs::remove_dir_all(path);
     }
 }
 
-/// Open a temporary store for testing: `(store, TempDir)`, and the `TempDir` MUST be held for the
-/// store's lifetime (typically bound to `_tmp` / `_dir`).
+/// Open a temporary store: `(store, TempDir)`, and the `TempDir` MUST be held for the store's
+/// lifetime.
 ///
-/// This is a macro, not a generic function, because the lifetime relationship between a closure
-/// argument and the future of `async fn open(path: &Path) -> Result<T>` cannot be expressed by
-/// `FnOnce` / `AsyncFnOnce` without boxing. Panics if the directory cannot be created or the store
-/// fails to open.
+/// A macro, not a generic function: the lifetime tie between a closure argument and the future of
+/// `async fn open(path: &Path) -> Result<T>` needs boxing under `FnOnce` / `AsyncFnOnce`. Panics if
+/// the directory cannot be created or the store fails to open.
 #[macro_export]
 macro_rules! open_test_store {
     ($store:ty, $store_name:expr) => {{
-        // A standalone store still answers through the process-global ones — `set_paused`'s
-        // resume replays the process's own session store, because that is what the product does.
-        // Nothing here may branch on which store it holds, so the test brings the globals up.
+        // A standalone store still answers through the process globals — `set_paused`'s resume
+        // replays the process's own session store — so the test brings them up.
         $crate::util::test::init_test_stores().await;
         let tmp = ::tempfile::TempDir::new().expect("temp dir for test store");
         let store = <$store>::open(tmp.path()).await.unwrap_or_else(|e| {
@@ -868,7 +780,6 @@ pub(crate) async fn make_ticket(
         .unwrap_or_else(|e| panic!("make_ticket({title}, {phase}) failed: {e}"))
 }
 
-/// Fetch a ticket by ID, panicking if the query fails or the ticket does not exist.
 pub async fn expect_ticket(store: &BoardStore, id: &str) -> Ticket {
     store
         .get_ticket(id)
@@ -877,7 +788,6 @@ pub async fn expect_ticket(store: &BoardStore, id: &str) -> Ticket {
         .expect("expected ticket to exist")
 }
 
-/// Fetch a ticket's phase by ID, panicking if the query fails or the ticket does not exist.
 pub async fn expect_ticket_phase(store: &BoardStore, id: &str) -> TicketPhase {
     store
         .get_ticket_phase(id)
@@ -886,8 +796,8 @@ pub async fn expect_ticket_phase(store: &BoardStore, id: &str) -> TicketPhase {
         .expect("expected ticket phase to exist")
 }
 
-/// Builder for test tickets: `desc="desc"`, `phase=Backlog`, `prerequisites=[]`,
-/// `reporter="test"`, with the title required via `.title()`.
+/// Builder for test tickets: `desc="desc"`, `phase=Backlog`, `prerequisites=[]`, `reporter="test"`,
+/// with the title required via `.title()`.
 pub(crate) struct TicketBuilder<'a> {
     store: &'a BoardStore,
     ws: crate::Workspace,
@@ -946,8 +856,7 @@ impl<'a> TicketBuilder<'a> {
     }
 }
 
-/// In-memory [`Ticket`] fixture, for tests that need a `Ticket` value without a
-/// store — distinct from the DB-insert [`TicketBuilder`].
+/// In-memory [`Ticket`] fixture, distinct from the DB-insert [`TicketBuilder`].
 pub(crate) struct TicketFixture(Ticket);
 
 impl TicketFixture {
@@ -998,22 +907,11 @@ impl TicketFixture {
     }
 }
 
-/// Builder for inserting a test `jobs` row (the durability/resume substrate
-/// in the consolidated domain database).
-///
-/// Mirrors the production INSERT in [`crate::jobs::spawn_job`] — when the
-/// `jobs` schema changes, update both this builder and the production insert.
-///
-/// Required schema columns live in the constructor (`id`, `kind`, `role`,
-/// `workspace_name`); the columns the fixtures vary between (user identity,
-/// channel, retry count) are opt-in setters, and `task`
-/// defaults to `''`. Timestamps are required via [`Self::timestamps`] and
-/// transcribed verbatim — the helper never generates timestamps internally
-/// (tests assert exact equality on them).
-///
-/// # Panics
-///
-/// [`Self::insert`] panics if [`Self::timestamps`] was not called.
+/// Builder for a test `jobs` row; mirrors the production INSERT in [`crate::jobs::spawn_job`], so a
+/// schema change needs both. The constructor takes `id`, `kind`, `role` and `workspace_name`; the
+/// columns fixtures vary (user identity, channel, retry count) are setters, and `task` defaults to
+/// `''`. Timestamps are transcribed verbatim (tests assert exact equality), and [`Self::insert`]
+/// panics without them.
 pub(crate) struct JobRowBuilder<'a> {
     conn: &'a crate::db::Connection,
     id: String,
@@ -1028,7 +926,6 @@ pub(crate) struct JobRowBuilder<'a> {
 }
 
 impl<'a> JobRowBuilder<'a> {
-    /// Start a builder for a `jobs` row with the schema-required columns.
     pub(crate) fn new(
         conn: &'a crate::db::Connection,
         id: impl Into<String>,
@@ -1050,28 +947,23 @@ impl<'a> JobRowBuilder<'a> {
         }
     }
 
-    /// Set `task` (default: `''`).
     pub(crate) fn task(mut self, task: impl Into<String>) -> Self {
         self.task = task.into();
         self
     }
 
-    /// Set `user_name` explicitly (default: column omitted → schema default
-    /// `''`). Pass an empty string to force the explicit `''` value.
     pub(crate) fn user_name(mut self, user_name: impl Into<String>) -> Self {
         self.user_name = Some(user_name.into());
         self
     }
 
-    /// Set `channel` explicitly (default: column omitted → schema default
-    /// `''`). Pass an empty string to force the explicit `''` value.
     pub(crate) fn channel(mut self, channel: impl Into<String>) -> Self {
         self.channel = Some(channel.into());
         self
     }
 
-    /// Set `created_at` AND `updated_at` (both required, transcribed
-    /// verbatim — the helper never generates timestamps internally).
+    /// Set `created_at` AND `updated_at`, both transcribed verbatim — the helper never generates
+    /// timestamps internally.
     pub(crate) fn timestamps(mut self, timestamps: impl Into<String>) -> Self {
         self.timestamps = Some(timestamps.into());
         self
@@ -1128,80 +1020,41 @@ impl<'a> JobRowBuilder<'a> {
     }
 }
 
-/// Initialize all global test stores (session, board, workspace, users,
-/// config, stats, chat_history) with a shared temp directory by delegating
-/// to [`db::init_all_stores`].
-///
-/// Also initializes the search engine registry (required by workspace store)
-/// and sets the CONFIG storage root.
-///
-/// Idempotent — subsequent calls are no-ops.
+/// Initialize all global test stores over the shared temp root, via [`db::init_all_stores`], plus
+/// the search engine registry (the workspace store needs it) and the CONFIG storage root.
+/// Idempotent.
 pub async fn init_test_stores() {
     static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     INIT.get_or_init(|| async {
-        // Set CONFIG storage root (no-op if already set by another test)
         let _ = crate::config::CONFIG.try_set_storage_root(test_root().clone());
 
         // workspace_index is sync — must be initialized before workspace
         crate::workspace_index::init_global();
 
-        // chronicle is sync — lightweight allocation, no DB I/O.
         crate::pipeline::chronicle::init_global();
 
         crate::db::init_all_stores()
             .await
             .expect("failed to initialize test stores (see chained error for per-store details)");
 
-        // Start the CDC-driven chronicle subscriber so the timeline is
-        // materialized from ticket change events in tests too.
+        // The CDC subscriber too: a ticket's timeline is materialized from change events in tests.
         crate::pipeline::chronicle::start_subscriber();
     })
     .await;
 }
 
-/// Initialize all stores needed by management tests that interact with
-/// the chronicle timeline.
-///
-/// Calls [`init_test_stores`] (all test DBs) then initializes the global
-/// message_router. The router is required by callers that
-/// exercise the pipeline `notify_ticket` path, which
-/// enqueues notifications via [`crate::agent::message_router::route`].
-///
-/// # Panics
-///
-/// Panics if [`init_test_stores`] has not been called first (the route
-/// depends on stores being available), or if initialization of the
-/// router fails.
-///
-/// # Idempotency note
-///
-/// [`init_test_stores`] is idempotent (uses a [`tokio::sync::OnceCell`]).
-/// [`crate::agent::message_router::init_global`] initialises the router's internal
-/// [`HashMap`](std::collections::HashMap) (via [`std::sync::OnceLock`]).
-/// No consumer loops are spawned until the first [`route`](crate::agent::message_router::route)
-/// to each agent ID.
+/// [`init_test_stores`] plus the global message router, which the pipeline `notify_ticket` path
+/// ([`crate::agent::message_router::route`]) needs. Idempotent: the router's map is a
+/// [`std::sync::OnceLock`], and no consumer loop is spawned until the first route to an agent ID.
 pub async fn init_management_test_stores() {
     init_test_stores().await;
 
     let _ = crate::agent::message_router::init_global();
 }
 
-/// Create a test workspace by inserting it into the test DB and returning
-/// a [`Workspace`](crate::Workspace) struct with the given `path` and `name`.
-///
-/// Parameters are `(path, name)` to match the convention of
-/// [`test_ws_named`](crate::workspace::test_ws_named).
-///
-/// # Precondition
-///
-/// [`init_test_stores`] must be called before this function — the
-/// workspace store's [`OnceCell`](tokio::sync::OnceCell) panics if
-/// accessed before initialization.
-///
-/// # Panics
-///
-/// Panics if the workspace store is not initialized, or if the INSERT
-/// SQL query fails.
+/// Insert a test workspace into the test DB and return it; `(path, name)` matches
+/// [`test_ws_named`](crate::workspace::test_ws_named). Requires [`init_test_stores`]: the workspace
+/// store's [`OnceCell`](tokio::sync::OnceCell) panics if accessed before initialization.
 pub async fn create_test_workspace(path: &str, name: &str) -> crate::Workspace {
     let now = crate::db::now();
     crate::workspace::store()
@@ -1219,8 +1072,7 @@ pub async fn create_test_workspace(path: &str, name: &str) -> crate::Workspace {
     ws
 }
 
-/// Leave a test workspace's profile unconfirmed, as a workspace added after the profile shipped
-/// is until its owner confirms it.
+/// Leave a test workspace's profile unconfirmed, as one added after the profile shipped is.
 pub async fn unconfirm_test_workspace(name: &str) {
     crate::workspace::store()
         .conn
@@ -1233,7 +1085,7 @@ pub async fn unconfirm_test_workspace(name: &str) {
 }
 
 /// Register a running agent the way a real run does, so a fixture never re-spells the folder's
-/// single-writer rule: the hold is the run's own verdict for its role and grouping.
+/// single-writer rule.
 pub fn register_running_agent(
     agent_id: &str,
     role: crate::Role,
@@ -1259,8 +1111,7 @@ pub fn register_running_agent(
     )
 }
 
-/// Seed one session row directly via SQL (the store's `batch_append` is
-/// `session`-module private).
+/// Seed one session row directly: the store's `batch_append` is `session`-module private.
 pub(crate) async fn seed_session_row(
     conn: &crate::db::Connection,
     agent_id: &str,
@@ -1275,9 +1126,8 @@ pub(crate) async fn seed_session_row(
     .unwrap();
 }
 
-/// The `status` and `reason` a dispatch row reads, as `mahbot debug --db board` prints them; `None`
-/// when no row stands under the id. The record of a command-line handover IS that row, so a test
-/// reads it here rather than through a surface of its own.
+/// The `status`, `reason` and `answer` a dispatch row reads, as `mahbot debug --db board` prints
+/// them; `None` when no row stands under the id. A command-line handover IS that row.
 pub(crate) async fn record_row(id: &str) -> Option<(String, Option<String>, Option<String>)> {
     crate::session::store()
         .conn
@@ -1296,7 +1146,6 @@ pub(crate) async fn record_row(id: &str) -> Option<(String, Option<String>, Opti
         .expect("read the record row")
 }
 
-/// Whether a `jobs` row stands under `id`.
 pub(crate) async fn job_row_exists(id: &str) -> bool {
     !crate::session::store()
         .conn
@@ -1306,7 +1155,6 @@ pub(crate) async fn job_row_exists(id: &str) -> bool {
         .is_empty()
 }
 
-/// Whether a `pending_jobs` row stands under `id`.
 pub(crate) async fn pending_row_exists(id: &str) -> bool {
     !crate::session::store()
         .conn
@@ -1316,12 +1164,8 @@ pub(crate) async fn pending_row_exists(id: &str) -> bool {
         .is_empty()
 }
 
-/// Make `dir` a repository git answers for, with no commit of its own — for the
-/// nested repositories a test builds inside a folder it created itself.
-///
-/// # Panics
-///
-/// Panics if `git` is not available or refuses to initialize.
+/// Make `dir` a repository git answers for, with no commit of its own — for the nested repositories
+/// a test builds inside a folder it created itself.
 pub(crate) fn init_git_repo(dir: &Path) {
     let status = std::process::Command::new("git")
         .args(["init", "-q"])
@@ -1336,18 +1180,10 @@ pub(crate) fn init_git_repo(dir: &Path) {
 pub(crate) const GIT_IDENTITY: [&str; 4] =
     ["-c", "user.name=Test", "-c", "user.email=test@test.com"];
 
-/// Create a temporary directory initialized as a git repository with a
-/// committed file named `test.txt` (containing `"line1\nline2\nline3\n"`)
-/// and a single commit titled `"Initial commit"`, with the commit identity stored in the
-/// repository — for a caller that commits without flags ([`crate::git::commands`]'s
-/// `run_git_commit`).
-///
-/// The returned [`TempDir`](tempfile::TempDir) MUST be kept alive (bound to
-/// `_dir` or similar) for the returned [`PathBuf`] to remain valid.
-///
-/// # Panics
-///
-/// Panics if `git` is not available, or if any git command fails.
+/// A temp dir initialized as a git repository with a committed `test.txt` and one commit, the
+/// commit identity stored — for a caller that commits without flags ([`crate::git::commands`]'s
+/// `run_git_commit`). The [`TempDir`](tempfile::TempDir) MUST be kept alive for the [`PathBuf`] to
+/// stay valid.
 pub(crate) fn init_temp_repo() -> (tempfile::TempDir, std::path::PathBuf) {
     let (dir, repo_path) = init_repo_staged();
     for (key, value) in [("user.name", "Test"), ("user.email", "test@test.com")] {
@@ -1362,20 +1198,14 @@ pub(crate) fn init_temp_repo() -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, repo_path)
 }
 
-/// [`init_temp_repo`] with no identity stored in the repository: each commit passes
-/// [`GIT_IDENTITY`], which is two `git` processes cheaper — git processes are the whole cost of a
-/// fixture here.
-///
-/// # Panics
-///
-/// Panics if `git` is not available, or if any git command fails.
+/// [`init_temp_repo`] with no identity stored: each commit passes [`GIT_IDENTITY`], two `git`
+/// processes cheaper — git processes are the whole cost of a fixture here.
 pub(crate) fn init_temp_repo_unstored() -> (tempfile::TempDir, std::path::PathBuf) {
     let (dir, repo_path) = init_repo_staged();
     commit_initial(&repo_path, &GIT_IDENTITY);
     (dir, repo_path)
 }
 
-/// A fresh repository with the fixture file written and staged.
 fn init_repo_staged() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().expect("create temp dir");
     let repo_path = dir.path().to_path_buf();
@@ -1390,7 +1220,6 @@ fn init_repo_staged() -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, repo_path)
 }
 
-/// Commit the staged fixture, `identity` as leading `git -c` flags.
 fn commit_initial(repo_path: &Path, identity: &[&str]) {
     let status = std::process::Command::new("git")
         .args(identity)
@@ -1401,13 +1230,8 @@ fn commit_initial(repo_path: &Path, identity: &[&str]) {
     assert!(status.success());
 }
 
-/// Every `.rs` file under `dir`, recursively, in directory-walk order — the file
-/// list the source-scanning tripwires walk (`db`'s store-handle guard and
-/// `tools::shell::tree`'s window guarantee).
-///
-/// # Panics
-///
-/// Panics if `dir` cannot be read.
+/// Every `.rs` file under `dir`, recursively, in walk order — what the source-scanning tripwires
+/// walk (`db`'s store-handle guard, `tools::shell::tree`'s window guarantee).
 pub(crate) fn rs_files_under(dir: &Path) -> Vec<PathBuf> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("read source directory") {
@@ -1425,13 +1249,8 @@ pub(crate) fn rs_files_under(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Where a source file sits relative to `manifest_dir`, spelled with `/`
-/// separators — how the tripwires compare a walked file against their literal
-/// lists, so the comparison does not depend on the host's separators.
-///
-/// # Panics
-///
-/// Panics if `file` is not under `manifest_dir`.
+/// Where `file` sits relative to `manifest_dir`, spelled with `/` separators, so the tripwires'
+/// comparison does not depend on the host's.
 pub(crate) fn rel_source_path(manifest_dir: &Path, file: &Path) -> String {
     file.strip_prefix(manifest_dir)
         .expect("source files live under the manifest dir")
@@ -1441,10 +1260,8 @@ pub(crate) fn rel_source_path(manifest_dir: &Path, file: &Path) -> String {
         .join("/")
 }
 
-/// The one table assertion the case tables in this crate share: every
-/// `contains` needle is present in `result` and every `not_contains` needle
-/// absent, naming the case whose row broke — the name is the only thing a
-/// reader of a table-driven failure has to go on.
+/// Every `contains` needle present and every `not_contains` needle absent, naming the case whose
+/// row broke.
 pub(crate) fn assert_contains_not_contains(
     name: &str,
     result: &str,
@@ -1465,9 +1282,8 @@ pub(crate) fn assert_contains_not_contains(
     }
 }
 
-/// A command line split the way a POSIX shell splits one: `'…'` and `"…"` are literal groups, and a
-/// backslash outside quotes escapes the next character — the shapes
-/// [`crate::tools::path::shell_quote`] writes and the documented examples use.
+/// Split a command line the way a POSIX shell does: `'…'` and `"…"` group literally, and a
+/// backslash outside quotes escapes the next character.
 pub(crate) fn shell_words(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
@@ -1506,8 +1322,7 @@ pub(crate) fn shell_words(line: &str) -> Vec<String> {
     words
 }
 
-/// Deterministic per-pixel noise that defeats image compression (used by the
-/// reference-image loader and body-budget tests to build reliably large files).
+/// Deterministic per-pixel noise that defeats image compression, for reliably large files.
 fn noisy_image(width: u32, height: u32) -> image::RgbImage {
     use image::{ImageBuffer, Rgb};
     ImageBuffer::from_fn(width, height, |x, y| {
@@ -1523,7 +1338,6 @@ fn noisy_image(width: u32, height: u32) -> image::RgbImage {
     })
 }
 
-/// Encode `img` as a PNG.
 fn png_of(img: image::RgbImage) -> Vec<u8> {
     let mut out = Vec::new();
     image::DynamicImage::ImageRgb8(img)
@@ -1532,13 +1346,11 @@ fn png_of(img: image::RgbImage) -> Vec<u8> {
     out
 }
 
-/// A PNG of deterministic noise.
 pub fn noisy_png(width: u32, height: u32) -> Vec<u8> {
     png_of(noisy_image(width, height))
 }
 
-/// A single-colour PNG of the given size: many pixels, few bytes — for tests about dimensions
-/// rather than about file size.
+/// A single-colour PNG: many pixels, few bytes, for tests about dimensions rather than file size.
 pub fn solid_png(width: u32, height: u32) -> Vec<u8> {
     png_of(image::RgbImage::from_pixel(
         width,
@@ -1570,8 +1382,7 @@ pub(crate) fn write_tar_gz<S: AsRef<str>, C: AsRef<[u8]>>(path: &Path, entries: 
         .expect("finish gzip");
 }
 
-/// A deflated zip holding `entries` in order, as bytes: a caller either hands them to a reader or
-/// writes them to a file.
+/// A deflated zip holding `entries` in order.
 pub(crate) fn zip_bytes<S: AsRef<str>, C: AsRef<[u8]>>(entries: &[(S, C)]) -> Vec<u8> {
     use std::io::Write as _;
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -1586,8 +1397,8 @@ pub(crate) fn zip_bytes<S: AsRef<str>, C: AsRef<[u8]>>(entries: &[(S, C)]) -> Ve
     writer.finish().expect("finish zip").into_inner()
 }
 
-/// The canonical path as the resolvers hand it on: the platform's
-/// [`std::fs::canonicalize`] with the Windows verbatim prefix stripped.
+/// [`std::fs::canonicalize`] with the Windows verbatim prefix stripped, as the resolvers hand it
+/// on.
 pub fn canonical_without_verbatim_prefix(path: &Path) -> PathBuf {
     crate::util::strip_verbatim_prefix(&std::fs::canonicalize(path).expect("canonicalize"))
 }

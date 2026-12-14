@@ -1,55 +1,32 @@
-//! IPC query endpoint for the `mahbot debug` read-only CLI, plus the command-line operation
-//! channel.
+//! IPC endpoint of the `mahbot debug` read-only CLI, and of the command-line operation channel.
 //!
-//! After `multiprocess_wal` was removed, the debug CLI cannot open a second physical instance of a
-//! live store's database (single-process mode holds the flock). Instead the running instance
-//! exposes a local endpoint (a Unix-domain socket, a named pipe on Windows) that accepts read-only
-//! SQL and returns the rows.
+//! Single-process mode holds the store's flock, so the CLI cannot open a live store; the running
+//! instance instead serves read-only SQL over a local socket (Unix-domain socket, or a named pipe
+//! on Windows).
 //!
-//! The same socket carries three request shapes, all length-prefixed JSON (`[u32 LE
-//! payload_len][payload]`): a diagnostic query (`IpcRequest` with no `call`, answered with
-//! `QueryResponse`); a command-line operation (any family [`crate::cli`] publishes, which adds
-//! `call` and names its family's protocol value in `store`, answered with `CallReply`); and a
-//! second launch asking the running copy to bring its window forward (answered with a
-//! `QueryResponse` whose `error` is the one line the launch prints — see
-//! [`crate::window_requests`]).
+//! Three request shapes share it, all length-prefixed JSON (`[u32 LE payload_len][payload]`): a
+//! diagnostic query (`IpcRequest` with no `call` → `QueryResponse`), a command-line operation (adds
+//! `call` and names its family's protocol value in `store` → `CallReply`), and a second launch
+//! asking the running copy to raise its window ([`crate::window_requests`]).
 //!
-//! The compatibility rule is why the operation rides the old frame: an operation frame carries a
-//! magic `store` value — the generation its family declares ([`CALL_STORE`] /
-//! [`CALL_STORE_BASE`] / [`CALL_STORE_VIDEO`] / [`CALL_STORE_PHOTO`] / [`CALL_STORE_SETTINGS`] /
-//! [`CALL_STORE_SEND_FOLDER`] / [`CALL_STORE_PROFILE_STAGES`] / [`CALL_STORE_READ`] /
-//! [`CALL_STORE_ASK`] / [`CALL_MCP_INVOKE`], the older [`CALL_MCP`] that value supersedes, and
-//! the served-but-superseded [`CALL_STORE_PROFILE_STAFFING`], plus the retired
-//! [`CALL_STORE_SEND_CHAIN`] / [`CALL_STORE_SEND`] / [`CALL_STORE_WORKSPACE_PROFILE`]) —
-//! never a store name, so a product that does not know it parses the frame as a diagnostic query
-//! and refuses it as an unknown store: an honest "this product does not serve that here" rather
-//! than a protocol complaint. A new frame type could be parsed as something else and answered
-//! misleadingly; a superset of the old frame is the only shape that degrades honestly. The value
-//! belongs to the FAMILY, so a family whose surface has not changed keeps working one build behind;
-//! a family added since — or one whose surface gained arguments a product built before it would
-//! ignore — carries a value that product does not know, so the call is refused instead of
-//! misanswered. This build serves every generation ([`CALL_STORES`]); its frontend sends the one
-//! its family declares.
-//! The call channel is same-user-only, like the diagnostic one, and FAIL-CLOSED: when the socket
-//! could not be restricted to the instance's own user, queries keep working and operations are
-//! refused.
+//! An operation frame carries a magic `store` value — its family's generation ([`CALL_STORES`]),
+//! never a store name — so a product that does not know it parses the frame as a diagnostic query
+//! and refuses it as an unknown store: an honest "not served here", the only shape that degrades
+//! honestly. The value belongs to the FAMILY, so an unchanged family works one build behind, while
+//! one that gained arguments an older build would ignore is refused. The call channel is
+//! same-user-only like the diagnostic one, and FAIL-CLOSED: if the socket could not be restricted
+//! to the instance's own user, queries keep working and operations are refused.
 //!
-//! An operation is never given up on by either side: the instance answers every call it accepted
-//! (it waits for the product to finish starting and holds a flight guard the graceful drain waits
-//! for) and the client reads that answer with no bound; only the wait for the product to come up is
-//! bounded. The two paths are bounded apart: a query answers to [`crate::db::read_limit`] (one
-//! command-wide budget covering the wait, the answer and the retries), the operation channel to
-//! [`ipc_bound_timeout`]. The operation surface is the command line's own: a tool is served by name
-//! only when a [`crate::cli`] family fronts it, and the one command with no tool behind it (`ask`)
-//! is served on its own branch by that name ([`crate::ask`]).
+//! Neither side gives up on an accepted operation: the instance answers every call it took (holding
+//! a flight guard the graceful drain waits for) and the client reads that answer unbounded; only
+//! the wait for the product to come up is bounded — queries to [`crate::db::read_limit`],
+//! operations to [`ipc_bound_timeout`]. A tool is served by name only when a [`crate::cli`] family
+//! fronts it; `ask` has its own branch ([`crate::ask`]).
 //!
-//! Write enforcement is the store's own. The statement forms a read-only connection refuses
-//! ([`crate::db::reader_refusal`]) are refused whichever path serves the query: on a store that
-//! serves its reads (the core store) the query runs on a connection created read-only (`PRAGMA
-//! query_only = 1`, kept for its whole life); on one that does not (the log store) it runs on the
-//! writing connection under a single hold of its mutex, setting the pragma and resetting it around
-//! the query. The client side adds its own validator ([`crate::db::debug::validate_read_only`])
-//! taking the same decision.
+//! Write enforcement is the store's own: [`crate::db::reader_refusal`]'s forms are refused on
+//! either path — a read-only connection (`PRAGMA query_only = 1`) on a store that serves reads, the
+//! writing connection under one hold of its mutex on one that does not. The client adds
+//! [`crate::db::debug::validate_read_only`].
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,57 +39,44 @@ use tracing::{debug, warn};
 
 use crate::db::{ReadonlyRows, Value};
 
-/// Maximum number of result rows served per IPC query (LIMIT+1 semantics).
+/// Max rows per query (LIMIT+1 semantics).
 pub(crate) const IPC_ROW_LIMIT: usize = 10_000;
 
 #[cfg(not(windows))]
 const IPC_SOCKET_FILE_NAME: &str = "mahbot-debug.sock";
-/// Prefix of the Windows named-pipe name. Pipes live in a global `\\.\pipe\` namespace with no
-/// per-directory scope, and `GenericFilePath` only accepts `\\.\pipe\`-prefixed paths there — the
-/// location digest is appended below.
+/// Windows pipe prefix: the namespace is global and `GenericFilePath` needs it.
 #[cfg(windows)]
 const IPC_PIPE_PREFIX: &str = r"\\.\pipe\mahbot-debug-";
 
-/// Bounds the retry window of the command-line OPERATION channel while an instance holds the lock
-/// but has not bound its listener yet (boot, self-update hand-off). Every failed attempt that did
-/// not reach the instance is retried while the window has time left; an operation that reached the
-/// instance is never retried at all. The query paths answer to [`crate::db::read_limit`] instead —
-/// its own knob.
+/// Retry window of the OPERATION channel while an instance holds the lock but has not bound yet
+/// (boot, self-update); only undelivered attempts are retried. Queries use
+/// [`crate::db::read_limit`].
 const IPC_BOUND_TIMEOUT_SECS: u64 = 15;
 
-/// [`IPC_BOUND_TIMEOUT_SECS`], overridable with `MAHBOT_IPC_BOUND_TIMEOUT_SECS` (0 = give up after
-/// the first attempt), which is what lets a test exercise the refusal without waiting out the
-/// default.
+/// [`IPC_BOUND_TIMEOUT_SECS`], overridable via `MAHBOT_IPC_BOUND_TIMEOUT_SECS` (0 = one attempt),
+/// so a test can exercise the refusal at once.
 pub(crate) fn ipc_bound_timeout() -> std::time::Duration {
     crate::util::env_duration_secs("MAHBOT_IPC_BOUND_TIMEOUT_SECS", IPC_BOUND_TIMEOUT_SECS)
 }
 
-/// Retry backoff schedule (ms) for the IPC socket-not-yet-bound window.
+/// Backoff (ms) until the socket is bound.
 const IPC_RETRY_BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
 
 const FRAME_LEN: usize = std::mem::size_of::<u32>();
 
-/// Upper bound (bytes) on a single frame payload, enforced on read so a misbehaving same-user
-/// client cannot trigger a multi-GiB allocation. Requests are a few KB and responses are bounded by
-/// [`IPC_ROW_LIMIT`], so this is far beyond legitimate use.
+/// Max frame payload (bytes), enforced on read against a multi-GiB allocation.
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 
-/// Resolve the IPC endpoint name. On Unix, a socket file under the storage root; on Windows, a
-/// named pipe scoped to that storage location (the pipe namespace is global, so a machine-wide name
-/// would let one instance reach another instance's data). Listener and clients both call this so
-/// they agree.
+/// Resolve the endpoint: a socket file under the storage root, or a Windows pipe scoped to that
+/// location. Both sides call this.
 #[must_use]
 fn socket_path(storage_root: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         use sha2::{Digest, Sha256};
 
-        // A digest of the location, not the path: a pipe name may not contain a backslash, must
-        // stay well under the 256-char limit and is case-insensitive. `canonicalize` gives the real
-        // spelling of an existing directory (both sides derive the root from the same
-        // `default_config_dir`), falling back to the given path when it does not exist yet;
-        // lowercasing removes case-only differences, and SHA-256 truncated to 16 hex chars keeps
-        // the name short and collision-free.
+        // Digest of the location: a pipe name allows no backslash, is case-insensitive and must
+        // stay under 256 chars. 16 hex chars of SHA-256 over the canonicalized, lowercased path.
         let resolved =
             std::fs::canonicalize(storage_root).unwrap_or_else(|_| storage_root.to_path_buf());
         let digest = crate::util::hex_string(&Sha256::digest(
@@ -131,15 +95,13 @@ fn socket_path(storage_root: &Path) -> PathBuf {
 pub(crate) enum WireValue {
     Null,
     Integer(i64),
-    /// serde_json writes non-finite floats as `null`; map it back so they round-trip as `NaN`.
+    /// serde_json writes non-finite floats as `null`; map it back so NaN round-trips.
     Real(#[serde(deserialize_with = "de_real")] f64),
     Text(String),
-    /// Base64-encoded blob.
     Blob(String),
 }
 
-/// Deserialize a `WireValue::Real` payload: a finite JSON number, or `null` (which serde_json emits
-/// for NaN/Inf) mapped to `NaN`.
+/// A finite JSON number, or `null` (NaN/Inf) as `NaN`.
 fn de_real<'de, D>(d: D) -> std::result::Result<f64, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -148,7 +110,7 @@ where
     Ok(v.unwrap_or(f64::NAN))
 }
 
-/// Decode a base64-encoded blob, empty on malformed input.
+/// Decode a blob, empty if malformed.
 fn decode_blob(b: &str) -> Vec<u8> {
     crate::util::base64_decode(b).unwrap_or_default()
 }
@@ -174,8 +136,7 @@ impl WireValue {
         }
     }
 
-    /// The cell as [`crate::db::format_cell`] prints it in a pipe table — delegated through
-    /// [`Self::to_turso`], so the rules stay in one place.
+    /// As [`crate::db::format_cell`] prints it.
     #[must_use]
     pub(crate) fn format(&self) -> String {
         crate::db::format_cell(&self.to_turso())
@@ -188,115 +149,66 @@ pub(crate) struct IpcRequest {
     pub sql: String,
     #[serde(default)]
     pub params: Vec<WireValue>,
-    /// Present only on the operation shape; `None` for a diagnostic query, and omitted from the
-    /// wire.
+    /// Operation shape only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<CallRequest>,
 }
 
-/// The value carried by the families the channel's second generation added: a product built before
-/// them refuses the frame as an unknown store — the environment's class, and the truth (nothing
-/// ran) — instead of answering a call it cannot carry out.
+/// Second generation: an older product refuses the frame as an unknown store, nothing having run.
 pub(crate) const CALL_STORE: &str = "cli2";
 
-/// The base generation: the value the channel's first families carried. No family of this build
-/// carries it any more, but the listener keeps serving it, so a frontend one build behind still
-/// reaches the product instead of being refused as an unknown store.
+/// The base generation, still served for a frontend one build behind.
 pub(crate) const CALL_STORE_BASE: &str = "cli";
 
-/// The value the video family carries since its surface gained the reference, frame-anchor and
-/// reference-image arguments: a product built before them would answer the frame while ignoring
-/// the arguments it does not read, billing a fresh clip where an edit was asked for. A family
-/// whose surface CHANGED carries a value of its own for the same reason a new family does.
+/// The video family's value since it gained the reference, frame-anchor and reference-image
+/// arguments: an older product would ignore them and bill a fresh clip.
 pub(crate) const CALL_STORE_VIDEO: &str = "cli3";
 
-/// The value the photograph family carries, added after the channel had served that second
-/// generation: a product built before it refuses the frame as an unknown store.
+/// The photograph family's value.
 pub(crate) const CALL_STORE_PHOTO: &str = "cli4";
 
-/// The value `config` and `workspace` carried when this build widened their surfaces: `config`
-/// gained the settings actions (`reference` / `get` / `list` / `set` and the account ones), and
-/// `workspace` gained its own settings and project actions. A product built before them knows
-/// neither those actions nor the arguments they carry — it would answer a `set` as an unknown
-/// action and drop a `set_diagnostics` field — so the frame is refused as an unknown store:
-/// nothing ran, the environment's class.
-///
-/// No family of this build carries it any more — `config` moved on with the profile actions — but
-/// the listener keeps serving it, so a frontend one build behind still reaches the product.
+/// `config` and `workspace` after their surfaces widened: an older product would drop the new
+/// arguments, so the frame is refused. Still served one build behind.
 pub(crate) const CALL_STORE_SETTINGS: &str = "cli5";
-/// The value `send` carried since it gained the schema argument `extract`. No family of this build
-/// carries it any more, but the listener keeps serving it, so a frontend one build behind still
-/// reaches the product instead of losing `send` to an unknown store.
+/// `send` since it gained `extract`; still served one build behind.
 pub(crate) const CALL_STORE_SEND: &str = "cli7";
 
-/// The value `send` carried since it gained the chain argument `for`. No family of this build
-/// carries it any more, but the listener keeps serving it, so a frontend one build behind still
-/// reaches the product instead of losing `send` to an unknown store.
+/// `send` since it gained `for`; still served one build behind.
 pub(crate) const CALL_STORE_SEND_CHAIN: &str = "cli6";
 
-/// The value `send` carries since a chain step that names no folder works in the one the nearest
-/// earlier step named: a product built before it would run such a step in the caller's folder
-/// instead, silently — and can refuse it outright over a folder it was never given. The frame is
-/// refused as an unknown store, so nothing ran and the environment's class is what the caller sees.
+/// `send` since a chain step with no folder inherits the nearest earlier one: an older product
+/// would run it in the caller's folder, silently.
 pub(crate) const CALL_STORE_SEND_FOLDER: &str = "cli10";
 
-/// The value the `workspace` and `config` families carry since their surfaces gained the profile
-/// actions: a product built before them would answer `profile` as an unknown action, so the frame
-/// is refused as an unknown store — nothing ran, the environment's class.
-///
-/// No family of this build carries it any more — both moved on with the per-slot staffing surface —
-/// but the listener keeps serving it, so a frontend one build behind still reaches the product.
+/// `workspace` and `config` since they gained the profile actions; still served one build behind.
 pub(crate) const CALL_STORE_WORKSPACE_PROFILE: &str = "cli11";
 
-/// The value `config` and `workspace` carried since the profile became per-slot staffing and
-/// per-verification-role criteria: a product built before it would answer `set_profile` with a
-/// stage and a role as a usage error, so the frame is refused as an unknown store — nothing ran,
-/// the environment's class.
-///
-/// No family of this build carries it any more — both moved on with the staffable-stage vocabulary —
-/// but the listener keeps serving it, so a frontend one build behind still reaches the product.
+/// `config` and `workspace` since the profile became per-slot staffing and per-role criteria: an
+/// older product would call a stage and a role a usage error.
 pub(crate) const CALL_STORE_PROFILE_STAFFING: &str = "cli12";
 
-/// The value `config` and `workspace` carry since the staffable stages became development, the
-/// reviewer and the tester: a product built before it would accept `analysis` as a stage and staff
-/// a phase that no longer has a slot, so the frame is refused as an unknown store — nothing ran,
-/// the environment's class.
+/// `config` and `workspace` since the staffable stages became development, reviewer and tester.
 pub(crate) const CALL_STORE_PROFILE_STAGES: &str = "cli13";
 
-/// The value the `read` family carries — the one family this build added whose surface is a
-/// reading rather than a file production. A product built before it serves no such family, so the
-/// frame is refused as an unknown store: nothing ran, the environment's class.
+/// The `read` family's value.
 pub(crate) const CALL_STORE_READ: &str = "cli14";
 
-/// The value the `ask` command carries — the one command this build added that is not a tool: the
-/// instance serves it on its own branch, before the toolset is consulted. A product built before it
-/// serves no such operation, so the frame is refused as an unknown store: nothing ran, the
-/// environment's class.
+/// The `ask` command's value — the one operation that is not a tool.
 pub(crate) const CALL_STORE_ASK: &str = "cli15";
 
-/// The value the `mcp` family carried when it was added: the MCP connection surface, with the
-/// management operations alone. Served for a frontend one build behind, which sends no `call`.
+/// The `mcp` family's original value: management operations alone.
 pub(crate) const CALL_MCP: &str = "cli16";
 
-/// The value `send` carries since its surface gained the delivery switch: a product built before it
-/// would ignore the switch and deliver a result the caller asked to suppress, so the frame is
-/// refused as an unknown store — nothing ran, the environment's class, and the caller is told
-/// rather than quietly getting the delivery it refused. The cost is the whole family, not only a
-/// call that carries the switch: an older instance refuses every `send` from this build, which is
-/// the accepted price of never silently delivering what was suppressed (and a transient one, since
-/// the two builds meet only across a self-update).
+/// `send` since it gained the delivery switch: an older product would ignore it and deliver what
+/// was suppressed, so the whole family is refused — the accepted price of never delivering
+/// silently.
 pub(crate) const CALL_STORE_SEND_DELIVER: &str = "cli17";
 
-/// The value the `mcp` family carries since its surface gained `call` and `describe`: a product
-/// built before it knows neither operation, and would answer a tool that reports an error as a
-/// success, spill a large answer into a pointer file and refuse a tool's schema on a connection that
-/// has not started. The frame is refused as an unknown store instead — nothing ran, the
-/// environment's class — and the caller is told rather than quietly getting a script's answer in
-/// the shape a conversation's takes.
+/// `mcp` since it gained `call` and `describe`: an older product knows neither and would report a
+/// failed tool as a success.
 pub(crate) const CALL_MCP_INVOKE: &str = "cli18";
 
-/// Every protocol value this build serves — one per generation of the command line's surface,
-/// including the ones only a frontend one build behind still sends.
+/// Every protocol value this build serves.
 pub(crate) const CALL_STORES: &[&str] = &[
     CALL_STORE,
     CALL_STORE_BASE,
@@ -316,24 +228,17 @@ pub(crate) const CALL_STORES: &[&str] = &[
     CALL_MCP_INVOKE,
 ];
 
-/// The store value a second launch's frame names: not a store, and nothing is queried — the frame
-/// asks this copy to bring its window forward (see [`crate::window_requests`]). A new value rather
-/// than the old `launch` one: an older copy answered that value "taken" while raising nothing, and
-/// a launch must never read that as a window coming forward. A product that does not know
-/// `"raise"` refuses it as an unknown store, which the launch reports as a window that could not
-/// be brought forward — the honest answer.
+/// A second launch's value: not a store, nothing queried — it asks this copy to raise its window
+/// ([`crate::window_requests`]).
 const RAISE_STORE: &str = "raise";
 
-/// One command-line operation: the name the frontend addressed — a tool, or the one command with
-/// no tool behind it (`ask`) — and its arguments.
+/// One operation: the addressed name (a tool, or `ask`) and its arguments.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CallRequest {
     pub tool: String,
     pub args: serde_json::Value,
-    /// The directory the produced files must go into, resolved on the machine the command runs on
-    /// by the caller that named it. The command line's own operand, never a tool argument, so no
-    /// tool sees it in `args`; only the producing families send one and only the file-writing tools
-    /// read it.
+    /// Where produced files go, resolved by the caller; a command-line operand no tool sees. Only
+    /// the producing families send one and only the file-writing tools read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_dir: Option<String>,
 }
@@ -342,25 +247,17 @@ pub(crate) struct CallRequest {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CallOutcome {
     Done,
-    /// The answer is only part of what was asked for — a tool carried it out in part, or a model
-    /// stopped at its output limit — and its own answer says which part. A failure for the caller,
-    /// whose answer is printed all the same.
+    /// Only part was done, and the answer says which; still a failure for the caller.
     Partial,
-    /// The product refused it: the tool returned an error and nothing was carried out. Its answer
-    /// is the product's own words, printed on the answer stream.
+    /// The tool errored and nothing ran; its answer goes on the answer stream.
     Refused,
-    /// The operation was taken on and did not go through, and `answer` is the reason rather than a
-    /// result: a frontend prints it on its diagnostic stream, with nothing on its answer stream.
-    /// `ask` uses it for every failure that has no answer to print; the schema's own `usage:`
-    /// refusal is `Refused`, and a cut answer is `Partial`.
+    /// Taken on and did not go through; `answer` is the reason, for the diagnostic stream. `ask`
+    /// uses it for every failure that has no answer to print.
     Failed,
-    /// The product could not take it at all right now (still starting, or shutting down) and
-    /// nothing ran, so a caller MAY retry it safely — it MAY be served later.
+    /// Not taken right now (starting, shutting down); nothing ran, a retry is safe.
     NotAccepted,
-    /// The instance cannot take this operation on and nothing ran — it can never serve operations
-    /// (a socket it could not restrict to the owner, a failed boot), it fronts no family for the
-    /// named tool, or it is not ready yet. The client does not retry it within one invocation; the
-    /// instance's sentence says whether a later attempt may help.
+    /// The instance can never serve operations (an unrestricted socket, a failed boot), fronts no
+    /// family for this tool, or is not ready.
     Unavailable,
 }
 
@@ -378,7 +275,7 @@ impl CallReply {
         }
     }
 
-    /// The operation was carried out in part; `answer` names what did not succeed.
+    /// Carried out in part.
     pub(crate) fn partial(answer: impl Into<String>) -> Self {
         Self {
             outcome: CallOutcome::Partial,
@@ -393,8 +290,7 @@ impl CallReply {
         }
     }
 
-    /// The operation was taken on and did not go through; `answer` is the reason, for the caller's
-    /// diagnostic stream.
+    /// Taken on and did not go through.
     pub(crate) fn failed(answer: impl Into<String>) -> Self {
         Self {
             outcome: CallOutcome::Failed,
@@ -402,7 +298,7 @@ impl CallReply {
         }
     }
 
-    /// The product could not take the operation; nothing ran and a retry is safe.
+    /// Not taken; nothing ran, a retry is safe.
     pub(crate) fn not_accepted(answer: impl Into<String>) -> Self {
         Self {
             outcome: CallOutcome::NotAccepted,
@@ -410,9 +306,7 @@ impl CallReply {
         }
     }
 
-    /// The product cannot take the operation on right now and nothing ran. Its own sentence says
-    /// whether a later attempt may help: a socket it could not restrict to the owner, or a boot
-    /// that failed, will never serve one, while an instance that has not finished starting may.
+    /// Cannot be taken right now, nothing ran; its sentence says whether a later attempt may help.
     pub(crate) fn unavailable(answer: impl Into<String>) -> Self {
         Self {
             outcome: CallOutcome::Unavailable,
@@ -490,9 +384,8 @@ fn response_ok() -> QueryResponse {
     }
 }
 
-/// Serialize one response — a `QueryResponse` or a `CallReply` — into an IPC frame and write it.
-/// (serde_json emits `null`, not an error, for non-finite floats, so this never fails for these
-/// types.)
+/// Serialize a response into a frame and write it. (serde_json emits `null`, not an error, for
+/// non-finite floats, so this never fails for these types.)
 async fn write_json_frame<S, T>(stream: &mut S, message: &T) -> std::io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -502,19 +395,16 @@ where
     write_frame(stream, &payload).await
 }
 
-/// The one shape of a malformed-frame answer, so every undecodable request gets the same actionable
-/// wording instead of an EOF or timeout.
+/// The one malformed-frame answer, so every undecodable request reads the same.
 fn malformed_response(e: impl std::fmt::Display) -> QueryResponse {
     response_error(&format!("malformed IPC request: {e}"))
 }
 
-/// Why an endpoint that could not be restricted to this machine's own user serves no operations: the
-/// channel can carry a side effect, and a query cannot.
+/// Why an unrestricted endpoint serves no operations: the channel can carry a side effect.
 const UNRESTRICTED_CHANNEL: &str =
     "the command-line channel could not be restricted to this machine's own user";
 
-/// The answer when the socket could not be restricted to the instance's own user: operations are
-/// refused while diagnostic queries keep working.
+/// The answer when the socket could not be restricted.
 fn unrestricted_answer() -> String {
     format!(
         "{UNRESTRICTED_CHANNEL}, so operations are not served through it (diagnostic queries are \
@@ -537,10 +427,7 @@ async fn handle_connection(
         }
     };
 
-    // A second launch of the product asks this copy to bring its window forward (see
-    // `crate::window_requests`). Served on a channel restricted to the instance's own user, and
-    // not while a drain or exit is under way; every other answer is the one line the launch
-    // prints, so it says what happened instead of guessing.
+    // A second launch asks this copy to raise its window; not served during a drain or exit.
     if req.store == RAISE_STORE {
         let resp = if !serve_calls {
             response_error(&raise_line(UNRESTRICTED_CHANNEL))
@@ -558,9 +445,7 @@ async fn handle_connection(
         return Ok(());
     }
 
-    // The operation shape: the magic store plus its `call`. A frame naming a protocol value this
-    // build serves with nothing to run is malformed — no client writes an operation store for a
-    // query — and answered like a frame that failed to decode.
+    // Operation shape: the magic store plus its `call`; nothing to run makes it malformed.
     if CALL_STORES.contains(&req.store.as_str()) {
         let Some(call) = req.call else {
             let resp = malformed_response(format!(
@@ -570,10 +455,8 @@ async fn handle_connection(
             write_json_frame(&mut stream, &resp).await?;
             return Ok(());
         };
-        // One guard covers the whole flight: taken BEFORE the operation is served and living to the
-        // end of this connection, so a graceful drain or update hand-off cannot end the process
-        // with an accepted operation unfinished or its answer unwritten — the caller is owed that
-        // answer.
+        // One guard covers the whole flight, so a drain or update hand-off cannot end the process
+        // with an accepted operation unanswered.
         let _flight = serve_calls.then(crate::cli::instance::hold_flight);
         let reply = if serve_calls {
             crate::cli::instance::execute(call).await
@@ -611,8 +494,7 @@ async fn handle_connection(
     Ok(())
 }
 
-/// Spawn the instance-side IPC listener. Call after `DOMAIN_CONN` / `LOG_STORE`
-/// are set. Exits (dropping the listener) on shutdown.
+/// Spawn the instance-side listener; call after `DOMAIN_CONN` / `LOG_STORE` are set.
 pub async fn run_ipc_listener(
     storage_root: &std::path::Path,
     log_store: std::sync::Arc<crate::logs::LogStore>,
@@ -653,12 +535,8 @@ pub async fn run_ipc_listener(
             return;
         }
     };
-    // Restrictive perms: only the instance's user can connect. `ListenerOptions::mode` is NOT used
-    // — it `fchmod`s the socket fd, which returns EINVAL/Unsupported on macOS UDS; `chmod` via the
-    // path works everywhere. Whether the restriction took decides whether this listener serves
-    // OPERATIONS: the channel can carry a side effect, so an endpoint another user could reach must
-    // not reach the tool layer. Queries are read-only and unaffected; on other platforms the
-    // endpoint is user-scoped by construction.
+    // Owner-only perms: `ListenerOptions::mode` `fchmod`s the fd and fails on macOS UDS, so `chmod`
+    // by path. Whether it took decides whether OPERATIONS are served.
     #[cfg(unix)]
     let serve_calls = {
         use std::os::unix::fs::PermissionsExt;
@@ -705,25 +583,20 @@ pub async fn run_ipc_listener(
     }
 }
 
-/// One attempt at a read-only query, in the shape the retry loop can act on. The distinction that
-/// matters is delivery: an attempt that never reached the instance sent nothing, so it is the only
-/// one worth sending again — resending one the instance took would run a second copy of the same
-/// work.
+/// One read-only attempt. Only a never-delivered attempt is worth sending again.
 enum Attempt {
     Answered(QueryResponse),
-    /// The connection was never established: nothing reached the instance.
+    /// Never established.
     NotDelivered(String),
-    /// The frame went out and no answer came back inside the wait.
+    /// Sent, unanswered.
     NoAnswer,
-    /// The frame went out and the exchange broke before a decodable answer.
+    /// Sent, exchange broke.
     Broken(String),
 }
 
-/// One attempt: connect, send, and wait what is left of the command's budget for the answer. The
-/// connect is deliberately OUTSIDE the wait, so a refused connection reads as "nothing was
-/// delivered" (retryable) rather than as an instance that took the query and went quiet; the wait
-/// is read AFTER the connect, so an attempt cannot run past the budget by the connect's own
-/// duration.
+/// Connect, send, wait what is left of the budget. The connect is OUTSIDE the wait, so a refusal
+/// reads as "nothing delivered", and the wait is read after it, so an attempt cannot overrun the
+/// budget by the connect's own duration.
 async fn ipc_query_once(
     root: &Path,
     req: &IpcRequest,
@@ -742,10 +615,9 @@ async fn ipc_query_once(
         Ok(payload) => payload,
         Err(e) => return Attempt::Broken(e.to_string()),
     };
-    // A budget spent while the connect ran cannot be waited on at all, and a zero wait is not an
-    // immediate failure for the timer (its first poll can let an answer through), so it is reported
-    // as the limit outright — as `NoAnswer`, because a connect succeeded and the query must not be
-    // sent again.
+    // A budget spent during the connect cannot be waited on, and a zero wait is not an immediate
+    // failure for the timer — its first poll can let an answer through — so it is the limit
+    // outright, as `NoAnswer`, since a connect succeeded and the query must not be sent again.
     let wait = read.remaining();
     if wait.is_zero() {
         return Attempt::NoAnswer;
@@ -757,23 +629,20 @@ async fn ipc_query_once(
     })
     .await
     {
-        // A timeout that lands during the write is conservatively `NoAnswer`:
-        // nothing is resent after a possible delivery.
+        // A write timeout is `NoAnswer`: nothing is resent after a possible delivery.
         Err(_elapsed) => Attempt::NoAnswer,
         Ok(Err(e)) => Attempt::Broken(format!("{e:#}")),
         Ok(Ok(resp)) => Attempt::Answered(resp),
     }
 }
 
-/// Backoff delay for retry `attempt` (0-based), clamped to the schedule.
+/// Backoff for `attempt` (0-based), clamped.
 pub(crate) fn retry_backoff(attempt: usize) -> Duration {
     Duration::from_millis(IPC_RETRY_BACKOFF_MS[attempt.min(IPC_RETRY_BACKOFF_MS.len() - 1)])
 }
 
-/// Refusal wording for the client when an instance holds the storage location but its debug channel
-/// cannot be reached. Callers only get here after the probe reported the location held, so a bare
-/// OS error would read as "the store is gone" instead of "an instance is running and its store was
-/// deliberately left alone".
+/// Client wording when the location is held but the channel cannot be reached: a bare OS error
+/// would read as "the store is gone" rather than "an instance is running, its store left alone".
 fn channel_unreachable(socket: &Path) -> String {
     format!(
         "a mahbot instance is running against this storage location and holds its stores, but its \
@@ -782,41 +651,34 @@ fn channel_unreachable(socket: &Path) -> String {
     )
 }
 
-/// [`channel_unreachable`] with the transport's own error appended — the shape every terminal
-/// channel failure takes, whichever branch produced it.
+/// [`channel_unreachable`] with the transport's error appended.
 fn unreachable(socket: &Path, detail: &str) -> anyhow::Error {
     anyhow::anyhow!("{}: {detail}", channel_unreachable(socket))
 }
 
-/// The failure for a budget spent before another attempt can be made: while only never-delivered
-/// attempts ran, the instance is what could not be reached; before the first attempt that history
-/// does not exist, so the limit's own failure stands.
+/// The failure for a budget spent before another attempt, or the limit's own if none ran.
 fn not_attempted(undelivered: Option<&str>, spent: anyhow::Error, socket: &Path) -> anyhow::Error {
     undelivered.map_or(spent, |detail| unreachable(socket, detail))
 }
 
-/// What a finished attempt means to the retry loop: one classification for both clients, so they
-/// cannot drift on which failures are sent again or on what a failure says.
+/// What a finished attempt means to the retry loop — one classification for both clients.
 enum AttemptOutcome {
     Answer(QueryResponse),
-    /// The instance never took it: send the next attempt after the backoff. The transport's error
-    /// is carried along, for the case where the budget runs out before another attempt can be made.
+    /// Never taken: retry after the backoff, carrying the error for a budget that runs out first.
     Resend(String),
-    /// Report this; the attempt is not sent again.
+    /// Not sent again.
     Report(anyhow::Error),
 }
 
-/// Classify one attempt for the retry loop that made it, framing everything but the limit's own
-/// failure with [`channel_unreachable`]: a bare OS text would read as "the store is gone" instead
-/// of "an instance is running and its store was deliberately left alone".
+/// Classify one attempt, framing everything but the limit's own failure with
+/// [`channel_unreachable`].
 fn classify(
     attempt: Attempt,
     read: crate::db::read_limit::Read<'_>,
     socket: &Path,
 ) -> AttemptOutcome {
     match attempt {
-        // An answer the budget was spent on is not an answer, however well the
-        // exchange itself went.
+        // Not an answer.
         Attempt::Answered(resp) => {
             if read.remaining().is_zero() {
                 AttemptOutcome::Report(read.timeout())
@@ -824,8 +686,7 @@ fn classify(
                 AttemptOutcome::Answer(resp)
             }
         }
-        // A delivery that never happened is retryable only while there is
-        // budget left to send it again.
+        // Retryable while budget remains.
         Attempt::NotDelivered(e) => {
             if read.remaining().is_zero() {
                 AttemptOutcome::Report(unreachable(socket, &e))
@@ -833,36 +694,28 @@ fn classify(
                 AttemptOutcome::Resend(e)
             }
         }
-        // The frame went out: the instance took the query, so it is never sent
-        // again — this is the limit's own failure, not an unreachable channel.
+        // Sent, so never resent: the limit's own failure.
         Attempt::NoAnswer => AttemptOutcome::Report(read.timeout()),
         Attempt::Broken(e) => AttemptOutcome::Report(unreachable(socket, &e)),
     }
 }
 
-/// Bounded-retry async client used by `mahbot debug` when an instance holds the storage location
-/// but the socket is not yet bound (it is between lock-acquire and listener-bind, e.g. boot or a
-/// self-update hand-off). Use it only when the instance-lock probe reports the location
-/// [`Held`](crate::util::lock::InstanceLockState::Held) — otherwise the retry would mask a
-/// genuinely-down instance. The whole exchange runs under the command's read budget
-/// ([`crate::db::read_limit`]): every attempt waits what the budget has left, never a per-statement
-/// window, and a spent budget is reported as the limit's own failure. Only an attempt that never
-/// reached the instance is sent again, so a slow instance is waited out rather than misreported as
-/// an unreachable channel. The caller owns the limit's process-ending half
-/// ([`crate::db::read_limit::Read::arm`]), armed ONCE for the route.
+/// Bounded-retry async client for `mahbot debug` while the location is held but the socket is not
+/// yet bound; use it only when the probe reports
+/// [`Held`](crate::util::lock::InstanceLockState::Held). It runs under the command's read budget
+/// ([`crate::db::read_limit`]), resends only a never-delivered attempt, and leaves arming the
+/// limit's process-ending half to the caller.
 pub(crate) async fn ipc_query_with_wait(
     storage_root: &Path,
     req: &IpcRequest,
     read: crate::db::read_limit::Read<'_>,
 ) -> anyhow::Result<QueryResponse> {
     let socket = socket_path(storage_root);
-    // The transport error of the last attempt that never reached the instance, for
-    // the case where the budget runs out before another attempt can be made.
+    // Transport error of the last never-delivered attempt.
     let mut undelivered: Option<String> = None;
     let mut attempt = 0usize;
     loop {
-        // Checked per attempt: a budget spent while the previous attempt was in
-        // flight or backing off fails here, before another query goes out.
+        // Per attempt, before another query goes out.
         if let Err(spent) = read.check() {
             return Err(not_attempted(undelivered.as_deref(), spent, &socket));
         }
@@ -870,8 +723,7 @@ pub(crate) async fn ipc_query_with_wait(
             AttemptOutcome::Answer(resp) => return Ok(resp),
             AttemptOutcome::Resend(e) => {
                 undelivered = Some(e);
-                // Never sleep past the budget: the next attempt's own check
-                // ends the read at the limit, not somewhere after it.
+                // Never sleep past the budget, so the read ends at the limit.
                 tokio::time::sleep(retry_backoff(attempt).min(read.remaining())).await;
                 attempt += 1;
             }
@@ -880,14 +732,9 @@ pub(crate) async fn ipc_query_with_wait(
     }
 }
 
-/// Synchronous bounded-retry client for `bench-openrouter`'s config resolution, which cannot await
-/// the async [`ipc_query_with_wait`] (the call blocks the thread). Like the async client, use it
-/// only after the instance-lock probe reported the location held, and the whole exchange runs under
-/// the command's read budget: every attempt checked at the top and waiting what is left, a spent
-/// budget failing before anything is sent, and only an attempt that never reached the instance sent
-/// again. The caller owns the process-ending half (armed once for the route) — here also the only
-/// end a wedged exchange has on a platform whose local sockets carry no timeout (Windows named
-/// pipes).
+/// Synchronous twin of [`ipc_query_with_wait`] for `bench-openrouter`'s config resolution, which
+/// cannot await. Same rules, plus this is the only end a wedged exchange has where local sockets
+/// carry no timeout (Windows pipes).
 pub(crate) fn ipc_query_sync(
     storage_root: &Path,
     req: &IpcRequest,
@@ -897,8 +744,7 @@ pub(crate) fn ipc_query_sync(
     let mut undelivered: Option<String> = None;
     let mut attempt = 0usize;
     loop {
-        // A budget spent before another query can go out fails here (see the
-        // async client).
+        // Budget spent before another query.
         if let Err(spent) = read.check() {
             return Err(not_attempted(undelivered.as_deref(), spent, &socket));
         }
@@ -906,7 +752,7 @@ pub(crate) fn ipc_query_sync(
             AttemptOutcome::Answer(resp) => return Ok(resp),
             AttemptOutcome::Resend(e) => {
                 undelivered = Some(e);
-                // Never sleep past the budget (see the async client).
+                // Never sleep past the budget.
                 std::thread::sleep(retry_backoff(attempt).min(read.remaining()));
                 attempt += 1;
             }
@@ -924,25 +770,18 @@ fn ipc_query_sync_once(
         Ok(stream) => stream,
         Err(e) => return Attempt::NotDelivered(e),
     };
-    // Read AFTER the connect, like the async client's wait, so an attempt cannot
-    // run past the budget by the connect's own duration; and a budget spent here
-    // is reported as `NoAnswer` rather than waited on (a zero timeout means "no
-    // timeout" to the OS, and the query must not be sent again after a connect).
+    // Read AFTER the connect, so its duration cannot overrun the budget; a spent budget is
+    // `NoAnswer` (a zero OS timeout means "no timeout").
     let wait = read.remaining();
     if wait.is_zero() {
         return Attempt::NoAnswer;
     }
-    // Best-effort bound on the blocking exchange: the socket timeouts make a
-    // read that would never return come back as the limit's own failure. Best
-    // effort in both directions — the send/recv side may ignore them, and
-    // Windows named pipes carry no timeout at all (`no_timeouts` error); either
-    // way the read-limit watchdog the caller armed is what ends a wedged read.
+    // Best-effort bound: socket timeouts turn a wedged read into the limit's own failure, but
+    // Windows pipes carry none — the caller's watchdog really ends it.
     let _ = stream.set_recv_timeout(Some(wait));
     let _ = stream.set_send_timeout(Some(wait));
     match exchange_sync(&mut stream, req) {
-        // A send or a read that ran out of time is the same event the async
-        // client's timeout wrapper sees, and gets the same answer: the limit, not
-        // a channel that could not be reached.
+        // A timed-out send or read gets the same answer as the async client's: the limit.
         Err(e) if timed_out(&e) => Attempt::NoAnswer,
         Err(e) => Attempt::Broken(e.to_string()),
         Ok(payload) => match serde_json::from_slice(&payload) {
@@ -958,16 +797,14 @@ fn connect_sync(storage_root: &Path) -> Result<interprocess::local_socket::Strea
         .as_path()
         .to_fs_name::<GenericFilePath>()
         .map_err(|e| e.to_string())?;
-    // `Stream::connect` is an associated function on the sync `Stream` trait,
-    // not the enum — call it fully-qualified so `Self` resolves to the enum.
+    // `Stream::connect` is on the sync trait, not the enum: call it fully-qualified.
     <interprocess::local_socket::Stream as interprocess::local_socket::traits::Stream>::connect(
         name,
     )
     .map_err(|e| e.to_string())
 }
 
-/// One request frame out, one answer frame in — the whole of the sync channel's
-/// exchange.
+/// One frame out, one frame in.
 fn exchange_sync(
     stream: &mut interprocess::local_socket::Stream,
     req: &IpcRequest,
@@ -977,8 +814,7 @@ fn exchange_sync(
     read_frame_sync(stream)
 }
 
-/// True for the error a socket timeout surfaces as on this platform (both kinds:
-/// interprocess reports a receive timeout as one or the other).
+/// True for a socket timeout's error on this platform.
 fn timed_out(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -1008,32 +844,23 @@ fn read_frame_sync(stream: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> 
     Ok(payload)
 }
 
-/// Ask the running instance to bring its window forward — the one request a second launch of the
-/// product makes (see `main`). `Ok` means the window came forward; `Err` is the complete one-line
-/// sentence the launch prints, either the instance's own answer or, when the exchange did not
-/// produce one, the fact that it did not answer.
+/// Ask the running instance to bring its window forward — the one request a second launch makes.
+/// `Ok` means it came forward; `Err` is the complete one-line sentence the launch prints.
 ///
-/// A single short attempt with no retry: this runs at startup, before any interface exists in this
-/// process, and a raise is answered at once — an instance still booting, one that stopped
-/// answering, one shutting down, or one that does not know the request at all has nothing to
-/// report but silence, and a launch must not wait on it.
+/// A single short attempt, no retry: an instance booting, wedged, shutting down or ignorant of the
+/// request reports only silence, and a launch must not wait on it.
 pub fn raise_window(storage_root: &Path) -> Result<(), String> {
-    /// Bound on the whole exchange: a raise is answered at once or the instance is not there to
-    /// answer, and a launch must not wait on one that never will. It outlasts the instance's own
-    /// wait for its interface, so a raise the interface answered late is still the instance's
-    /// answer rather than this bound's "it did not answer".
+    /// Bound on the whole exchange; it outlasts the instance's own wait for its interface.
     const WAIT: Duration =
         crate::window_requests::ANSWER_WAIT.saturating_add(Duration::from_secs(2));
 
     raise_window_within(storage_root, WAIT)
 }
 
-/// [`raise_window`] with the launch's own bound named, so a test does not have to sit out the real
-/// one to see what a silent instance produces.
+/// [`raise_window`] with the bound named, so a test need not sit out the real one.
 fn raise_window_within(storage_root: &Path, wait: Duration) -> Result<(), String> {
-    // The exchange runs on a thread of its own so the wait has a bound everywhere: a Windows
-    // named pipe carries no I/O timeout at all (see `ipc_query_sync_once`), and an instance
-    // that took the frame but stopped answering must not hang the launch.
+    // On a thread of its own: a Windows pipe carries no I/O timeout, and a wedged instance must not
+    // hang the launch.
     let (sent, answer) = std::sync::mpsc::channel();
     let root = storage_root.to_path_buf();
     let spawned = std::thread::Builder::new()
@@ -1049,14 +876,13 @@ fn raise_window_within(storage_root: &Path, wait: Duration) -> Result<(), String
         .unwrap_or_else(|_| Err(raise_line(crate::window_requests::NO_ANSWER)))
 }
 
-/// The launch's one line for a window that did not come forward, around the reason it did not.
+/// The launch's one line for a window that did not come forward.
 fn raise_line(reason: &str) -> String {
     format!("MahBot is already running, but its window could not be brought forward: {reason}.")
 }
 
-/// The launch's line for a running copy that has no window at all — a service. Not a failed raise:
-/// the launch is told what it found, but it still did not get a window, so it leaves through the
-/// refusal channel (the `not-raised:` word, exit 1, a box on Windows).
+/// The launch's line for a copy with no window — a service. It still leaves through the refusal
+/// channel (`not-raised:`, exit 1).
 fn service_line() -> String {
     format!(
         "MahBot is already running as a service — {}.",
@@ -1082,10 +908,9 @@ fn ask_raise(storage_root: &Path) -> Result<(), String> {
     let Ok(response) = serde_json::from_slice::<QueryResponse>(&payload) else {
         return Err(raise_line(crate::window_requests::NO_ANSWER));
     };
-    // The instance's own answer is the whole sentence: no error means the window came forward.
+    // The instance's answer is the whole sentence.
     match response.error {
-        // A copy that does not know the request answers as an unknown store — an older build,
-        // which cannot bring its window forward at all. Say that rather than its parser's wording.
+        // An older copy answers as an unknown store: say that, not its parser's wording.
         Some(reason) if reason.contains(&format!("unknown store '{RAISE_STORE}'")) => {
             Err(raise_line("that copy is an older build"))
         }
@@ -1094,19 +919,16 @@ fn ask_raise(storage_root: &Path) -> Result<(), String> {
     }
 }
 
-/// Hand the running instance the foreground right, and only it.
-///
-/// Windows refuses a foreground change from a process that does not already own the foreground.
-/// The one process that may hand the right over is this launch — the one the user just started —
-/// and the process it belongs to is the connection's own peer, which the pipe reports. Naming it
-/// is the whole grant: `ASFW_ANY` would hand the same right to every process on the machine.
+/// Hand the running instance the foreground right, and only it. Windows refuses a foreground change
+/// from a process that does not already own the foreground; the connection's peer is the one that
+/// may, and `ASFW_ANY` would grant every process on the machine.
 #[cfg(windows)]
 fn grant_foreground(stream: &interprocess::local_socket::Stream) {
     use interprocess::local_socket::traits::StreamCommon as _;
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
-    // A peer whose pid cannot be read costs only the grant: the raise is still asked for, and its
-    // answer says whether the platform let it happen. The grant lasts until the user's next input.
+    // A peer pid that cannot be read costs only the grant; the raise's answer says whether it
+    // happened.
     let Ok(creds) = stream.peer_creds() else {
         return;
     };
@@ -1118,35 +940,22 @@ fn grant_foreground(stream: &interprocess::local_socket::Stream) {
 }
 
 pub(crate) enum CallAttempt {
-    /// The instance answered the operation; its own outcome is in the reply.
+    /// The instance answered; see the reply.
     Answered(CallReply),
-    /// The instance never took the operation on (it was not delivered, or the
-    /// instance answered that it did not accept it): nothing ran, and it may
-    /// be served a little later. Carries a COMPLETE caller-facing reason — one
-    /// composed by [`call_not_served`] for an OS-level failure, or the
-    /// instance's own wording — which the caller prints as this command's
-    /// diagnostic; nothing re-wraps it.
+    /// The instance never took it on: nothing ran, and it may be served later. Carries a COMPLETE
+    /// caller-facing reason, never re-wrapped.
     NotServed(String),
-    /// The product does not know the protocol value this call carried: it was
-    /// built before the channel existed, or before the generation that value
-    /// names. Nothing ran.
+    /// The product does not know the protocol value. Nothing ran.
     TooOld,
-    /// The exchange did not produce a decodable answer: either the frame went
-    /// out and the exchange was severed before the product answered, or a reply
-    /// arrived that this command cannot read. Which of the two happened is not
-    /// known from here, and the caller-facing diagnostic stays neutral about it:
-    /// the operation may or may not have been carried out, so it must never be
-    /// sent again.
+    /// No decodable answer, so whether the operation ran is unknown: the diagnostic stays neutral
+    /// and it must never be sent again.
     Severed(anyhow::Error),
 }
 
-/// Classify one reply frame to an operation. A `CallReply` is the channel's own answer — except
-/// [`NotAccepted`], which is the instance saying it did not take the operation on, so it reads as
-/// "nothing ran, may be served later" rather than as an answer. Anything else is examined for the
-/// unknown-store shape: a product that does not know the protocol value parses the frame as a
-/// diagnostic query and refuses that store, so a `QueryResponse` whose error is `unknown store
-/// '<the value>'` is [`TooOld`] — a definite "this product cannot serve what this command line
-/// sends", not a severed answer.
+/// Classify one reply frame. A `CallReply` is the answer — except [`NotAccepted`], which means the
+/// instance did not take it on, so it reads as "nothing ran, may be served later". A
+/// `QueryResponse` whose error is `unknown store '<value>'` is the unknown-store shape: [`TooOld`],
+/// not a severed answer.
 ///
 /// [`NotAccepted`]: CallOutcome::NotAccepted [`TooOld`]: CallAttempt::TooOld
 fn classify_reply(payload: &[u8], protocol: &str) -> CallAttempt {
@@ -1169,10 +978,9 @@ fn classify_reply(payload: &[u8], protocol: &str) -> CallAttempt {
     ))
 }
 
-/// Failure wording for an operation that could not be handed over. The caller only gets here after
-/// the lock probe reported the location held, so a bare OS error would read as a product that is
-/// not there; this says nothing ran, so it may be tried again. For the PRE-WRITE failures only —
-/// once a frame is out, the instance's own answer is a complete sentence passed through untouched.
+/// Wording for an operation that could not be handed over, PRE-WRITE only: the location is held, so
+/// a bare OS error would read as "no product". Once a frame is out the instance's answer passes
+/// through.
 fn call_not_served(socket: &Path, detail: &str) -> String {
     format!(
         "the running product's command-line channel at {} did not take the operation on: \
@@ -1181,13 +989,10 @@ fn call_not_served(socket: &Path, detail: &str) -> String {
     )
 }
 
-/// One attempt at a command-line operation: connect, write the frame, then read the answer with NO
-/// timeout. The write boundary is the point of no return — an incomplete frame is never executed
-/// (the instance reads the length prefix and then the payload whole), so a connect, serialization
-/// or write failure is `NotServed` and may be retried, while once the frame is out the answer is
-/// awaited with no bound and the frame is never written again. A `NotServed` always carries a
-/// COMPLETE caller-facing sentence. `protocol` is the value the call's family declares and is what
-/// the frame's magic `store` carries.
+/// One attempt: connect, write the frame, then read the answer with NO timeout. The write is the
+/// point of no return — an incomplete frame is never executed — so a connect, serialization or
+/// write failure is `NotServed` and may be retried, while a sent frame never is. `protocol` is the
+/// value the family declares, carried in `store`.
 async fn ipc_call_once(storage_root: &Path, call: &CallRequest, protocol: &str) -> CallAttempt {
     let socket = socket_path(storage_root);
     let name = match socket.as_path().to_fs_name::<GenericFilePath>() {
@@ -1202,8 +1007,7 @@ async fn ipc_call_once(storage_root: &Path, call: &CallRequest, protocol: &str) 
     };
     let req = IpcRequest {
         store: protocol.to_string(),
-        // Never reached on the operation shape — the store branch dispatches on
-        // `call` before the SQL is looked at.
+        // Never reached on the operation shape.
         sql: String::new(),
         params: Vec::new(),
         call: Some(call.clone()),
@@ -1223,20 +1027,16 @@ async fn ipc_call_once(storage_root: &Path, call: &CallRequest, protocol: &str) 
     }
 }
 
-/// Client: run one command-line operation against the instance at `storage_root`. It retries ONLY
-/// while the operation is known not to have run: a connect or frame-write failure (an incomplete
-/// frame is never executed) and a reply whose outcome is [`NotAccepted`] (the instance said so
-/// itself). The retry window is [`ipc_bound_timeout()`] with the [`retry_backoff`] schedule; when
-/// it expires the result is [`CallAttempt::NotServed`], always a COMPLETE caller-facing sentence —
-/// the one [`call_not_served`] composed, or the instance's own wording returned verbatim. A reply
-/// with outcome [`Unavailable`] comes back AT ONCE as [`CallAttempt::Answered`], never retried: the
-/// instance cannot take this operation on and said so, so another attempt would only wait for an
-/// answer already known. Once the frame has been written in full it is NEVER sent again: the answer
-/// is read with NO timeout, and a read error, EOF or undecodable reply is [`CallAttempt::Severed`]
-/// — or [`CallAttempt::TooOld`] when it decodes as the unknown-store shape. This deliberately does
-/// NOT go through [`ipc_query_with_wait`]: that one bounds each attempt by the command's read
-/// budget, which an operation must not inherit. [`NotAccepted`]: CallOutcome::NotAccepted
-/// [`Unavailable`]: CallOutcome::Unavailable
+/// Client: run one operation against the instance at `storage_root`. Retries ONLY while the
+/// operation is known not to have run: a connect or frame-write failure, and a reply whose outcome
+/// is [`NotAccepted`]. The window is [`ipc_bound_timeout()`] with [`retry_backoff`]; expiry yields
+/// [`NotServed`](CallAttempt::NotServed), always a COMPLETE caller-facing sentence, while
+/// [`Unavailable`](CallOutcome::Unavailable) comes back AT ONCE as
+/// [`Answered`](CallAttempt::Answered). A sent frame is NEVER written again: the answer is read
+/// with NO timeout, and a broken or undecodable reply is [`Severed`](CallAttempt::Severed), or
+/// [`TooOld`](CallAttempt::TooOld) for the unknown-store shape. Deliberately not via
+/// [`ipc_query_with_wait`], whose read budget an operation must not inherit. [`NotAccepted`]:
+/// CallOutcome::NotAccepted
 pub(crate) async fn ipc_call_with_wait(
     storage_root: &Path,
     call: &CallRequest,
@@ -1261,10 +1061,8 @@ pub(crate) async fn ipc_call_with_wait(
 mod tests {
     use super::*;
 
-    /// The IPC `WireValue` round-trips through `from_turso`/`to_turso` and
-    /// renders NULL as empty, integers as decimals, and blobs as lowercase hex.
-    /// serde_json emits `null` for non-finite floats, so a REAL NaN cell must
-    /// come back as `NaN` instead of failing deserialization.
+    /// The `WireValue` round-trips through `from_turso`/`to_turso`, and a REAL NaN must come back
+    /// as `NaN` (serde_json emits `null`).
     #[test]
     fn wire_value_round_trips() {
         use crate::db::Value;
@@ -1280,14 +1078,13 @@ mod tests {
             assert_eq!(WireValue::from_turso(&value), wire, "from_turso");
             assert_eq!(wire.to_turso(), value, "to_turso");
         }
-        // Blob round-trips through the base64 wire form.
         let blob = vec![0x00u8, 0xDE, 0xAD];
         let wire = WireValue::from_turso(&Value::Blob(blob.clone()));
         assert_eq!(wire.to_turso(), Value::Blob(blob));
         assert_eq!(wire.format(), "00dead");
         assert_eq!(WireValue::Null.format(), "");
 
-        // A non-finite REAL goes out as `null` and must come back as NaN.
+        // A non-finite REAL goes out as `null`.
         let payload = serde_json::to_vec(&WireValue::Real(f64::NAN)).unwrap();
         match serde_json::from_slice::<WireValue>(&payload).unwrap() {
             WireValue::Real(f) => {
@@ -1297,21 +1094,15 @@ mod tests {
         }
     }
 
-    /// End-to-end: the instance-side listener serves a read-only query over the
-    /// local socket, returning column names + rows (the IPC path `mahbot debug`
-    /// uses when an instance holds the location). `serial(read_limit)`: this
-    /// relies on the bounded retry inside the read limit (the listener task may
-    /// bind after the first attempt), so it must not overlap the tests that
-    /// shrink that knob.
+    /// End-to-end: the listener serves a read-only query over the local socket.
+    /// `serial(read_limit)`: the bounded retry relies on that knob.
     #[serial_test::serial(read_limit)]
     #[tokio::test]
     async fn ipc_query_serves_readonly_queries_end_to_end() {
         let (store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
-        // The instance's own connection, kept out of the listener task: the
-        // read-only query path must leave it able to write.
+        // The instance's own connection, outside the listener task.
         let instance_conn = store.conn.clone();
         let store_arc = std::sync::Arc::new(store);
-        // Insert a row so COUNT is non-zero (proves the query reads real data).
         store_arc
             .conn
             .execute_batch(
@@ -1343,8 +1134,7 @@ mod tests {
         assert_eq!(resp.rows, vec![vec![WireValue::Integer(1)]]);
         assert!(!resp.truncated);
 
-        // Engine write enforcement: a write statement is rejected with
-        // query_only=ON (defense-in-depth on top of the CLI blocklist).
+        // Engine write enforcement: query_only=ON rejects a write.
         let write_req = IpcRequest {
             store: "logs".to_string(),
             sql: "CREATE TABLE nope (id INTEGER)".to_string(),
@@ -1359,10 +1149,8 @@ mod tests {
             "a write statement must be rejected by query_only=ON"
         );
 
-        // The forms a reader refuses are refused on this store too, where the
-        // writing connection's path serves the query — the same verdict whichever
-        // connection serves it. The CLI's own validator never lets such a
-        // statement out, so this probe speaks the protocol directly.
+        // The forms a reader refuses are refused here too, where the writing connection serves the
+        // query; the CLI never lets one out, so this probe speaks the protocol.
         let checkpoint_req = IpcRequest {
             store: "logs".to_string(),
             sql: "PRAGMA wal_checkpoint(TRUNCATE)".to_string(),
@@ -1381,10 +1169,8 @@ mod tests {
             checkpoint_resp.error
         );
 
-        // The pragma is set and reset around each query on this store's writing
-        // connection (the log store serves no reads on readers of its own), so
-        // the instance's own writes are never left disabled. Only the instance
-        // side can see that: the check is an ordinary instance write.
+        // The pragma is set and reset around each query, so the instance's own writes are never
+        // left disabled.
         let instance_write = instance_conn
             .execute_batch(
                 "INSERT INTO logs (timestamp, level, target, message) \
@@ -1400,15 +1186,10 @@ mod tests {
         let _ = listener.await;
     }
 
-    /// A hand-rolled listener for the client tests below: it accepts EVERY connection, reads one
-    /// request frame, then answers with `answer` after its delay — or never, when there is nothing
-    /// to answer with (the instance that took the request and went quiet). Streams are held,
-    /// connections counted so a test can prove a taken request was not sent again, and the stop
-    /// signal (or the listener's drop) ends it. No store is involved.
-    ///
-    /// It binds before returning, so a client that makes one attempt finds it — on Unix where the
-    /// socket is a file, and on Windows where the endpoint is a named pipe that no path test can
-    /// see.
+    /// A hand-rolled listener for the client tests: it accepts EVERY connection, reads one request
+    /// frame, then answers with `answer` after its delay — or never. Streams are held and
+    /// connections counted, so a test can prove a taken request was not resent. It binds before
+    /// returning, so a one-attempt client finds it on both platforms.
     fn test_listener(
         root: &Path,
         answer: Option<(Duration, QueryResponse)>,
@@ -1432,10 +1213,8 @@ mod tests {
             let mut opts = ListenerOptions::new();
             opts = opts.name(name).try_overwrite(true);
             let listener = opts.create_sync().expect("bind the client-test listener");
-            // Nonblocking accept: EVERY connection must be counted — a resend
-            // would be a second one — and the loop must still notice the stop
-            // signal. The accepted streams stay blocking, so reading the frame
-            // below waits for it as the test means it to.
+            // Nonblocking accept, so EVERY connection is counted and the loop still sees the stop
+            // signal; the accepted streams stay blocking.
             listener
                 .set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)
                 .expect("nonblocking accept");
@@ -1466,12 +1245,9 @@ mod tests {
         (server, stop_tx, accepted)
     }
 
-    /// A spent budget is reported, never raced against: with the limit at zero the
-    /// client must fail at once and must not even open an exchange. A zero wait is
-    /// not an immediate failure on its own — the timer's own first poll can let a
-    /// fast answer through — so the only deterministic reading of the smallest
-    /// limit is to refuse before anything is sent. The limit is held for this
-    /// thread alone ([`crate::db::read_limit::HeldLimit`]).
+    /// A spent budget is reported, never raced against: at zero the client must fail before opening
+    /// an exchange, since a zero wait can still let a fast answer through. The limit is held for
+    /// this thread alone ([`crate::db::read_limit::HeldLimit`]).
     #[tokio::test]
     async fn a_spent_budget_never_reaches_the_instance() {
         let _held = crate::db::read_limit::HeldLimit::ms(0);
@@ -1508,16 +1284,9 @@ mod tests {
         );
     }
 
-    /// A read-only query the instance TOOK but never answered must fail with the
-    /// read limit's own wording, never as an unreachable channel — the wrong
-    /// diagnosis the channel-wide 15 s bound produced (a merely slow instance
-    /// reads as "the debug channel could not be reached"). The query is also
-    /// never sent again: the instance has it, so a second copy would run the
-    /// same work twice.
-    ///
-    /// The quarter of a second it runs under is held for this thread alone
-    /// ([`crate::db::read_limit::HeldLimit`]), so it shares no lane with the tests
-    /// that move the process-global knob.
+    /// A query the instance TOOK but never answered fails with the read limit's wording, never as
+    /// an unreachable channel, and is never resent. The quarter second it runs under is held for
+    /// this thread alone ([`crate::db::read_limit::HeldLimit`]).
     #[tokio::test]
     async fn a_query_a_silent_instance_took_fails_with_the_read_limit_and_is_not_resent() {
         let _held = crate::db::read_limit::HeldLimit::ms(crate::db::read_limit::TEST_LIMIT_MS);
@@ -1562,18 +1331,13 @@ mod tests {
         );
     }
 
-    /// End-to-end: the same listener serves the OPERATION shape — `handle_connection` reads the
-    /// `call` off a protocol value it serves and routes it through the executor, and the client
-    /// reads the `CallReply` back. The tool here is one no family fronts, so the frame is served as
-    /// an operation and refused as something the product cannot take on — enough to prove it is not
-    /// served as a diagnostic query. `serial(ipc_bound)`: the call channel's wait is read from that
-    /// knob, so this must not overlap the test that shrinks it.
+    /// End-to-end: the same listener serves the OPERATION shape, and the tool named is one no
+    /// family fronts — which proves the frame is not served as a diagnostic query.
+    /// `serial(ipc_bound)`: the wait is read from that knob.
     #[serial_test::serial(ipc_bound)]
     #[tokio::test]
     async fn ipc_call_serves_an_operation_frame_end_to_end() {
-        // The executor waits for the instance to be ready before serving an
-        // operation; this test's instance is a bare listener, so it declares
-        // itself up (the same signal `bootstrap_mahbot` sends in production).
+        // This bare listener declares itself ready (the signal `bootstrap_mahbot` sends).
         crate::cli::mark_ready();
         let (store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
         let root = dir.path().to_path_buf();
@@ -1613,13 +1377,11 @@ mod tests {
         let _ = listener.await;
     }
 
-    /// A launch that finds a service is told exactly that — there is no window to bring forward,
-    /// which is neither a window that came forward nor a failure of the product.
-    // `drain`: the answer depends on no drain being under way. `window_requests`: the answer is
-    // "a service" only while no test has installed the window layer.
+    /// A launch that finds a service is told exactly that: no window to raise, neither a raise nor
+    /// a failure. `drain`: no drain under way. `window_requests`: no test installed the window
+    /// layer.
     #[serial_test::serial(drain, window_requests)]
-    // The client below is the launch's own blocking one: it must not starve the listener of the
-    // runtime thread it answers on.
+    // The launch's own blocking client, on its own thread.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_launch_that_finds_a_service_is_told_there_is_no_window() {
         let (store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
@@ -1628,10 +1390,8 @@ mod tests {
         let listener = tokio::spawn(async move {
             crate::db::ipc::run_ipc_listener(&listener_root, std::sync::Arc::new(store)).await;
         });
-        // The launch makes one attempt, so the server must be there before it asks. Connecting is
-        // the one probe both platforms share — on Windows the endpoint is a named pipe, which no
-        // path test can see — and a probe the listener cannot read a frame from is a connection it
-        // simply drops.
+        // The launch makes one attempt, so the server must be there first; connecting is the one
+        // probe both platforms share.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while connect_sync(&root).is_err() {
             assert!(

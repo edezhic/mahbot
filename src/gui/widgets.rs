@@ -1,5 +1,4 @@
-//! Shared dashboard widgets: page/scroll scaffolding, list bodies, and the
-//! reusable pieces (file tree, pick-list options, badges) used by GUI pages.
+//! Shared dashboard widgets: page/scroll scaffolding, list bodies, file tree, badges.
 
 use super::common::PaginatedViewState;
 use super::theme;
@@ -44,8 +43,7 @@ impl std::fmt::Display for PickOption {
     }
 }
 
-/// Standard full-area page/region chrome: the content in a Fill×Fill container with the shared
-/// [`theme::PAGE_PADDING`] inset and the base-page background. Used for top-level page bodies.
+/// Standard full-area page chrome: Fill×Fill with [`theme::PAGE_PADDING`].
 #[must_use]
 pub fn page<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content)
@@ -56,8 +54,7 @@ pub fn page<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Elemen
         .into()
 }
 
-/// [`page`] without the padding — for nested full-area region containers (tab bodies, panels) that
-/// manage their own inner insets.
+/// [`page`] without the padding — nested regions that manage their own insets.
 #[must_use]
 pub fn page_bare<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -69,9 +66,6 @@ pub fn page_bare<'a, Message: 'a>(
         .into()
 }
 
-/// [`page`] with a page-level dialog layer above it: the dialog sits outside the page padding, so
-/// its backdrop dims the whole page area instead of stopping at the inset, while the padding stays
-/// around the content and nothing else moves.
 #[must_use]
 pub fn page_with_dialog<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -80,24 +74,19 @@ pub fn page_with_dialog<'a, Message: 'a>(
     stack([page(content), dialog]).into()
 }
 
-/// Closed [`page_with_dialog`] layer: zero-size and `Stack`-rooted like [`modal_backdrop`], so
-/// swapping in a real dialog keeps the page's widget state (scroll positions, caret).
+/// Closed [`page_with_dialog`] layer: zero-size and `Stack`-rooted, keeping widget state.
 #[must_use]
 pub fn no_dialog<'a, Message: 'a>() -> Element<'a, Message> {
     stack([empty_stack_placeholder()]).into()
 }
 
-/// A single shared-editor field frame matching the app's `text_input` visual language
-/// (`BG_ELEVATED` fill, radius 4, hairline border).
+/// A shared-editor field frame matching the app's `text_input` visual language.
 fn editor_field_style(border_color: Color) -> impl Fn(&iced::Theme) -> container::Style {
     move |_theme: &iced::Theme| theme::container_style(theme::BG_ELEVATED, 4.0, 1.0, border_color)
 }
 
-/// Build a single-line shared-editor field with the app's standard chrome — the shared preamble of
-/// [`single_line_editor`] and [`password_field_editor`]: a single-line, non-gutter, non-code-mode
-/// [`super::editor_widget::EditorWidget`] with `masked` glyphs, a `placeholder`, `PAD_5` padding
-/// and the `BG_ELEVATED` background, wrapped in a width-`styled` container with `border_color`. The
-/// optional `id` makes the field click-to-focus and gates keyboard processing on focus.
+/// Build a single-line shared-editor field with the app's standard chrome; `id` makes it
+/// click-to-focus.
 #[expect(clippy::too_many_arguments)] // shared preamble: 8 config args by design
 fn editor_field<'a, M: 'a>(
     buffer: &'a super::editor_widget::EditorBuffer,
@@ -156,12 +145,7 @@ pub fn single_line_editor<'a, M: 'a>(
     )
 }
 
-/// Render a masked single-line shared editor field with a lucide show/hide toggle
-/// (`eye`/`eye_off`).
-///
-/// Copy always returns the plaintext value; masking only affects rendering. `id` makes the field
-/// click-to-focus and gates keyboard processing on focus. Tab emits a focus action the page maps to
-/// `focus_next` / `focus_previous` (single-line fields never indent).
+/// Render a masked field with a show/hide toggle; copy returns the plaintext.
 #[must_use]
 #[expect(clippy::too_many_arguments)]
 pub fn password_field_editor<'a, M: Clone + 'a>(
@@ -211,7 +195,6 @@ pub fn password_field_editor<'a, M: Clone + 'a>(
         .into()
 }
 
-/// Shared body of [`error_banner`] / [`error_banner_fill`]: the pill-styled error text.
 fn error_banner_body<'a, Message: 'a>(err: &'a str) -> container::Container<'a, Message> {
     container(text(err).size(theme::TEXT_13).color(theme::STATUS_ERROR))
         .padding(theme::PAD_8)
@@ -223,7 +206,6 @@ pub fn error_banner<'a, Message: 'a>(err: &'a str) -> Element<'a, Message> {
     error_banner_body(err).into()
 }
 
-/// [`error_banner`] stretched to the full container width.
 #[must_use]
 pub fn error_banner_fill<'a, Message: 'a>(err: &'a str) -> Element<'a, Message> {
     error_banner_body(err).width(Length::Fill).into()
@@ -237,9 +219,7 @@ pub fn loading_text<'a, Message: 'a>() -> Element<'a, Message> {
         .into()
 }
 
-/// Push an [`error_banner`] plus a trailing 8px spacer onto `col` when `err` is present. For
-/// columns rendered outside a [`vscroll`] body use [`push_error_banner_inset`], so the banner
-/// aligns with the scrolled content.
+/// Push an [`error_banner`] plus a trailing 8px spacer onto `col` when `err` is present.
 #[must_use]
 pub fn push_error_banner<'a, Message: 'a>(
     col: Column<'a, Message>,
@@ -248,7 +228,6 @@ pub fn push_error_banner<'a, Message: 'a>(
     push_banner(col, err, false)
 }
 
-/// [`push_error_banner`] inset to align with a sibling [`vscroll`] body.
 #[must_use]
 pub fn push_error_banner_inset<'a, Message: 'a>(
     col: Column<'a, Message>,
@@ -274,8 +253,6 @@ fn push_banner<'a, Message: 'a>(
     col
 }
 
-/// Horizontal inset matching the vertical scrollable wrappers: wrap a non-scrollable sibling of a
-/// [`vscroll`] body (banner, loading label) so its left edge aligns with the scrolled content.
 #[must_use]
 pub fn scroll_h_inset<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -285,8 +262,7 @@ pub fn scroll_h_inset<'a, Message: 'a>(
         .into()
 }
 
-/// Render a centered empty-state placeholder with a lucide icon and label. `accent` colors both —
-/// [`theme::TEXT_MUTED`] for ordinary placeholders, [`theme::STATUS_ERROR`] for error states.
+/// A centered empty-state placeholder; `accent` colors icon and label.
 #[must_use]
 pub fn empty_state_placeholder<'a, Message: 'a>(
     icon: iced::widget::Text<'a, iced::Theme, iced::Renderer>,
@@ -308,8 +284,7 @@ pub fn empty_state_placeholder<'a, Message: 'a>(
     .into()
 }
 
-/// The body a paginated dashboard view renders: the error banner, the first-read loading line, the
-/// view's empty state, then its rows under one scroll.
+/// The body a paginated dashboard view renders, under one scroll.
 #[must_use]
 pub fn paginated_body<'a, T, Message: 'a>(
     state: &'a PaginatedViewState<T>,
@@ -335,7 +310,6 @@ pub fn paginated_body<'a, T, Message: 'a>(
     page(content)
 }
 
-/// Canonical pill metrics: two sizes only — compact inline badges and modal header badges.
 #[derive(Debug, Clone, Copy)]
 pub struct PillMetrics {
     pub text_size: f32,
@@ -352,8 +326,7 @@ pub const PILL_MODAL: PillMetrics = PillMetrics {
     padding: [theme::PAD_2, theme::PAD_8],
 };
 
-/// Badge pill with an opaque background; `colors` is a `(foreground, background)` tuple — the
-/// convention shared by all badge-color helpers in [`crate::gui::theme`].
+/// Badge pill with an opaque background; `colors` is a `(foreground, background)` tuple.
 #[must_use]
 pub fn badge_pill<'a, Message: 'a>(
     label: String,
@@ -393,15 +366,9 @@ pub fn section_subheading<'a>(
         .color(theme::TEXT_SECONDARY)
 }
 
-/// Icon size of the board's ticket-card action/archive buttons.
 pub const ACTION_ICON_SIZE: f32 = theme::TEXT_16;
 
-/// Shared icon/action button wrapped in a tooltip.
-///
-/// Replicates the `tooltip(button(icon).style(..).padding(..).on_press_maybe(..),
-/// text(..).size(11), pos)` idiom plus `theme::tooltip_style`. `padding` must mirror the original
-/// site exactly — pass [`iced::widget::button::DEFAULT_PADDING`] where there was no explicit
-/// `.padding()`. Full-width / container-wrapped variants keep their bespoke construction.
+/// Shared icon/action button wrapped in a tooltip; `padding` must mirror the original site.
 #[must_use]
 pub fn icon_tooltip_button<'a, Message>(
     icon: impl Into<Element<'a, Message>>,
@@ -426,9 +393,7 @@ where
     .into()
 }
 
-/// Bare text-hint tooltip: wraps `content` in a top-positioned tooltip with a [`theme::TEXT_11`]
-/// label styled by [`theme::tooltip_style`]. Sites that chain extra `Tooltip` modifiers
-/// (`.delay`, `.gap`, other positions) or a non-default-size label keep their bespoke construction.
+/// Bare text-hint tooltip: `content` in a top-positioned tooltip with a [`theme::TEXT_11`] label.
 #[must_use]
 pub(crate) fn tooltip_hint<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -443,15 +408,7 @@ pub(crate) fn tooltip_hint<'a, Message: Clone + 'a>(
     .into()
 }
 
-/// Compact X removal/cancel control: a [`lucide::x`] glyph at `size` in `color` on a transparent
-/// button that highlights on hover (like [`theme::button_text`]). The glyph is the button's only
-/// content and the button shrink-wraps it, so it is centered in its hit zone — the glyph plus the
-/// caller's `padding`, which is how call sites preserve their hit areas.
-///
-/// `color` is [`theme::TEXT_SECONDARY`] on a page and brighter on a dark scrim over arbitrary
-/// content (the composer's picture tile); `size` is [`theme::TEXT_12`] except the composer's
-/// attachment chips, which take [`theme::composer_icon`]. `on_press: None` disables the button and
-/// dims the glyph to [`theme::TEXT_MUTED`], matching the surrounding icon-action buttons.
+/// Compact X removal control; `on_press: None` disables it and dims the glyph.
 #[must_use]
 pub fn compact_x_button<'a, Message: Clone + 'a>(
     color: Color,
@@ -485,11 +442,7 @@ pub fn compact_x_button<'a, Message: Clone + 'a>(
     }
 }
 
-/// Invisible, non-interactive, zero-width replica of an icon button: an [`iced_fonts::lucide`] icon
-/// at [`ACTION_ICON_SIZE`] inside a default-padded [`button`], clipped to zero width by its
-/// container. For action-icon rows whose real buttons are all conditionally absent (e.g. archived
-/// ticket cards): it contributes no width and paints nothing, but pins the row's height to what the
-/// real buttons produce, so the row never collapses.
+/// Zero-width replica of an icon button: no width, but it pins the row's height.
 #[must_use]
 pub fn ghost_icon_button<Message: 'static + Clone>() -> Element<'static, Message> {
     container(
@@ -513,8 +466,6 @@ pub fn selectable_text<'a, Message: 'a>(
     })
 }
 
-/// Close button for editor tab bars: a 12px lucide X colored by tab
-/// active state (secondary vs faint text).
 #[must_use]
 pub fn tab_close_button<'a, Message: Clone + 'a>(
     is_active: bool,
@@ -534,13 +485,9 @@ pub fn tab_close_button<'a, Message: Clone + 'a>(
     .padding(0)
 }
 
-/// Horizontal inset (per side) the shared vertical scrollable wrappers add around their content.
-/// Sites trim their own horizontal padding by this amount so the effective inset does not double.
+/// Horizontal inset (per side) the scrollable wrappers add; sites trim their padding by it.
 pub const SCROLL_H_PAD: f32 = 8.0;
 
-/// Wrap a tab strip in the shared scrollable + surface-container chrome: no space under the tabs
-/// while they fit, and the scrollbar band appears only once they overflow (see [`hscroll`]).
-/// `scroll_id` and `on_scroll` are the editor's scroll-to-active-tab wiring.
 #[must_use]
 pub fn tab_scrollable<'a, Message: 'a>(
     tab_buttons: Vec<Element<'a, Message>>,
@@ -557,17 +504,12 @@ pub fn tab_scrollable<'a, Message: 'a>(
     .into()
 }
 
-/// Shared vertical [`scrollable`]: thin 6px scrollbar (see [`theme::vertical_scrollbar`]) plus an
-/// unconditional [`SCROLL_H_PAD`] horizontal content inset. Fill/Fill sized: the content container
-/// spans the viewport width, normalizing former shrink-width scrollables — rows keep their natural
-/// width unless they stretch themselves (`Fill`/`FillPortion`).
+/// Shared vertical [`scrollable`]: thin scrollbar plus [`SCROLL_H_PAD`], Fill/Fill.
 #[must_use]
 pub fn vscroll<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     vscroll_sized(content, Length::Fill, Length::Fill)
 }
 
-/// [`vscroll`] with explicit width/height — fixed-height dropdown/result lists, shrink-height
-/// nested scrollables, fixed-width side lists.
 #[must_use]
 pub fn vscroll_sized<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -578,7 +520,7 @@ pub fn vscroll_sized<'a, Message: 'a>(
 }
 
 /// [`vscroll`] with explicit width/height plus scroll tracking: `id` + `on_scroll` fire on every
-/// viewport change so callers can keep scroll state (chat feeds, tree panels).
+/// viewport change, so callers can keep scroll state (chat feeds, tree panels).
 #[must_use]
 pub fn vscroll_tracked<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -609,10 +551,7 @@ fn vscroll_base<'a, Message: 'a>(
     .style(theme::scrollbar_style)
 }
 
-/// Shared horizontal [`scrollable`]: thin 6px scrollbar (see
-/// [`theme::horizontal_scrollbar`]) embedded, so the rail takes layout space under the content only
-/// while it overflows. Fill/Shrink sized. Consumed internally by [`tab_scrollable`]; make it public
-/// when a standalone horizontal-scroll site appears.
+/// Shared horizontal [`scrollable`]: the rail takes layout space only while it overflows.
 fn hscroll<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     id: widget::Id,
@@ -628,20 +567,19 @@ fn hscroll<'a, Message: 'a>(
         .into()
 }
 
-/// Unified chat vertical rhythm: the composer's horizontal inset, reused as the Home inter-bubble
-/// gap, the Home composer's bottom padding, and the Sessions transcript inter-entry spacing.
+/// The composer's horizontal inset, reused as chat vertical rhythm.
 pub const CHAT_VERTICAL_RHYTHM: f32 = 8.0;
 
-/// Chat-bubble alignment polarity: user messages render **left**, agent/typing indicators **right**.
+/// Chat-bubble alignment polarity: user messages render **left**, agent/typing indicators
+/// **right**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BubbleSide {
     Left,
     Right,
 }
 
-/// Wrap a chat bubble (or label) in a 3:1 FillPortion row so it sits flush to `side` with a spacer
-/// on the opposite side, keeping it at ~75% width. The element carries its own width (full bubbles
-/// set `.width(FillPortion(3))` first); this only creates the spacer row.
+/// Wrap a chat bubble in a 3:1 FillPortion row so it sits flush to `side` at ~75% width. The
+/// element carries its own width; this only adds the spacer row.
 #[must_use]
 pub(crate) fn align_bubble<'a, Msg: 'a>(
     element: impl Into<Element<'a, Msg>>,
@@ -654,41 +592,20 @@ pub(crate) fn align_bubble<'a, Msg: 'a>(
     }
 }
 
-/// Options for [`chat_composer`] that differ between the Home and Board pages — bundled so the
-/// shared signature does not grow with page-specific knobs.
+/// Options for [`chat_composer`] that differ between the Home and Board pages.
 pub struct ChatComposerOptions<'a, M> {
     pub sending: bool,
-    /// Editor min/max heights in px.
     pub min_height: f32,
     pub max_height: f32,
-    /// Action toolbar controls rendered alongside the send button inside the
-    /// input surface (Home's composer controls; empty for the plain Board composer).
     pub controls: Vec<Element<'a, M>>,
-    /// Grey the send button while the surface has nothing to send. Home passes
-    /// whether the field is empty of attachments and idle — an attachment or a
-    /// running recording sends on its own; Board keeps its legacy always-active look.
+    /// Grey the send button when nothing can be sent; an attachment or a recording still sends.
     pub grey_on_empty: bool,
-    /// Tooltip text for the send button — surface-specific wording
-    /// ("send text message" on Home, "send comment" on the Board ticket
-    /// modal). Shown on hover even while the button is disabled.
     pub send_tooltip: &'a str,
-    /// Optional focus id for the composer editor, making it click-to-focus
-    /// and gating keyboard processing on focus so keystrokes don't leak when
-    /// it is not focused.
     pub id: Option<iced::widget::Id>,
-    /// Paste can attach clipboard files or images, with text still pasted when
-    /// the clipboard carries none (the Home chat composer; the Board comment
-    /// box keeps plain text).
     pub attachments_on_paste: bool,
 }
 
-/// Shared chat composer: a full-width bubble-styled input surface that
-/// callers inset to keep small side margins, holding the multi-line prose
-/// editor above a right-aligned action toolbar.
-/// `on_action`/`send_msg` parameterize the page's messages; callers supply
-/// the placeholder and a [`ChatComposerOptions`] bundle (editor min/max
-/// heights, the sending flag, optional controls, and whether the send button
-/// greys on empty input).
+/// Shared chat composer: a bubble-styled input surface over a right-aligned action toolbar.
 #[must_use]
 pub fn chat_composer<'a, M: Clone + 'a>(
     content: &'a super::editor_widget::EditorBuffer,
@@ -722,9 +639,7 @@ pub fn chat_composer<'a, M: Clone + 'a>(
         .height(Length::Shrink)
         .into();
 
-    // Whitespace-only input counts as empty (greys the send button).
-    // The emptiness check is gated on grey_on_empty so Board (legacy look)
-    // never allocates content.text() per frame.
+    // Whitespace-only input counts as empty; gated on grey_on_empty so Board never allocates.
     let send_disabled =
         options.sending || (options.grey_on_empty && content.text().trim().is_empty());
     let send_btn = icon_tooltip_button(
@@ -746,8 +661,6 @@ pub fn chat_composer<'a, M: Clone + 'a>(
         tooltip::Position::Top,
     );
 
-    // Right-aligned action toolbar inside the input surface: controls (Home's; empty for the plain
-    // Board composer) then the send button.
     let mut toolbar = Row::new()
         .spacing(theme::SPACE_6)
         .align_y(Alignment::Center);
@@ -757,10 +670,6 @@ pub fn chat_composer<'a, M: Clone + 'a>(
     }
     toolbar = toolbar.push(send_btn);
 
-    // Bubble-styled input surface: editor above, action icons below-right, inside one container
-    // matching the user message bubble form, stretched to the full width of the chat pane. Callers
-    // inset the bubble (Home's black composer strip) to keep small side margins; Board's modal
-    // already pads it.
     container(column![input_editor, toolbar].spacing(theme::SPACE_6))
         .padding(theme::PAD_10)
         .style(theme::bubble_style(
@@ -771,16 +680,12 @@ pub fn chat_composer<'a, M: Clone + 'a>(
         .into()
 }
 
-/// Render formatted diff stats (+X/−Y) matching ticket card style: a [`Row`] of the non-zero sides
-/// separated by `/`, or an empty [`Row`] when both `added` and `removed` are zero. Callers
-/// typically wrap it in a styled [`button()`] with an appropriate action message.
+/// Render formatted diff stats (+X/−Y), a [`Row`] of the non-zero sides separated by `/`.
 #[must_use]
 pub fn diff_stats_row<'a, Message: 'a>(added: i64, removed: i64, size: f32) -> Row<'a, Message> {
     diff_stats_row_with_width(added, removed, size).0
 }
 
-/// [`diff_stats_row`] with the width it takes — the one place the row's branches are written, so a
-/// caller that needs the width cannot measure a different row.
 fn diff_stats_row_with_width<'a, Message: 'a>(
     added: i64,
     removed: i64,
@@ -810,13 +715,9 @@ fn diff_stats_row_with_width<'a, Message: 'a>(
     )
 }
 
-/// Build the git footer diff-stats content: `+X/−Y` (non-zero sides), an optional "N files"
-/// indicator for oversized/binary untracked files, and an optional "N left out" warning for files
-/// the worktree read cap skipped — with the width it takes, because the footer's width plan needs
-/// both from the one place that decides what the row holds.
-///
-/// `None` when there is nothing to show (all stats zero). The file-count and omission warning are
-/// shown even when both line counts are zero, so those files are never silently dropped.
+/// The git footer diff-stats content with its width; `None` when there is nothing to show. The
+/// file count and the "left out" warning show even at zero line counts, so no file is dropped
+/// silently.
 #[must_use]
 pub fn git_footer_stats<'a, Message: 'a>(
     added: i64,
@@ -874,15 +775,11 @@ pub async fn debounce_sleep(ms: u64, generation: u64) -> u64 {
 #[derive(Debug, Clone)]
 pub struct TreeNode {
     pub name: String,
-    /// Full relative path from workspace/repo root.
     pub full_path: String,
     pub is_dir: bool,
-    /// Children (only populated for expanded directory nodes).
     pub children: Vec<TreeNode>,
-    /// Error message if this entry couldn't be inspected (broken symlink, etc.).
     pub error: Option<String>,
-    /// Whether gitignore machinery marked this node ignored — rendered dimmed
-    /// (never hidden). Only the editor sets it true.
+    /// Whether gitignore marked this node ignored — rendered dimmed, never hidden.
     pub ignored: bool,
 }
 
@@ -895,19 +792,13 @@ pub(crate) enum TreeNavDirection {
 /// Shared file-tree state used by both the editor and diff dashboard pages.
 pub struct FileTree {
     pub nodes: Vec<TreeNode>,
-    /// Which directories are expanded (by `full_path`).
     pub expanded_dirs: HashSet<String>,
     pub tree_focused: bool,
     pub tree_focus_index: usize,
     pub visible_tree_nodes: Vec<(String, bool)>,
     pub tree_scroll_id: iced::widget::Id,
-    /// Current vertical scroll offset of the tree panel viewport.
-    /// Updated via `on_scroll` on the scrollable widget.
     pub scroll_y: f32,
-    /// Visible height of the tree panel viewport.
-    /// `None` until the first scroll event fires, at which point it becomes
-    /// `Some(viewport_h)`. When `None`, [`scroll_to_tree_focus`] with
-    /// [`ScrollMode::ScrollIntoView`] falls back to [`ScrollMode::SnapToTop`].
+    /// Visible height; `None` until the first scroll event.
     pub viewport_h: Option<f32>,
 }
 
@@ -940,9 +831,6 @@ impl FileTree {
         }
     }
 
-    /// Move focus up one visible node. Returns `true` if focus moved.
-    ///
-    /// No-op when the tree is not focused, or when already at the top.
     #[must_use]
     fn nav_up(&mut self) -> bool {
         if self.tree_focused && self.tree_focus_index > 0 {
@@ -953,9 +841,6 @@ impl FileTree {
         }
     }
 
-    /// Move focus down one visible node. Returns `true` if focus moved.
-    ///
-    /// No-op when the tree is not focused, or when already at the bottom.
     #[must_use]
     fn nav_down(&mut self) -> bool {
         if self.tree_focused && self.tree_focus_index + 1 < self.visible_tree_nodes.len() {
@@ -979,8 +864,7 @@ impl FileTree {
         }
     }
 
-    /// Sort tree nodes: directories first, then case-insensitive alphabetical.
-    /// Applied recursively so subdirectory children are also sorted.
+    /// Sort tree nodes: directories first, then case-insensitive alphabetical, recursively.
     pub fn sort_nodes(nodes: &mut [TreeNode]) {
         nodes.sort_by(|a, b| {
             if a.is_dir != b.is_dir {
@@ -993,8 +877,7 @@ impl FileTree {
         }
     }
 
-    /// Set the focus index to the visible-tree position of `path` if found, returning that position
-    /// so the caller can build on it (e.g. advancing past a directory to its first child).
+    /// Focus `path` if visible, returning its visible-tree position so the caller can step past it.
     pub fn focus_path(&mut self, path: &str) -> Option<usize> {
         let pos = self
             .visible_tree_nodes
@@ -1004,12 +887,7 @@ impl FileTree {
         Some(pos)
     }
 
-    /// Expand a directory and move focus to its first child, returning a scroll-into-view task.
-    ///
-    /// The caller must already have inserted `path` into [`expanded_dirs`](Self::expanded_dirs) and
-    /// updated [`nodes`](Self::nodes); this rebuilds the visible tree, locates the directory via
-    /// [`Self::focus_path`] and advances focus to the entry after it. [`Task::none()`] when the
-    /// directory left the visible tree or has no children — focus stays on it then.
+    /// Expand a directory and focus its first child; the caller has already updated the tree.
     pub fn expand_dir_and_focus_first_child<Message: 'static>(
         &mut self,
         path: &str,
@@ -1028,12 +906,8 @@ impl FileTree {
         Task::none()
     }
 
-    /// Collapse an expanded directory and keep focus on it, returning a scroll-into-view task.
-    ///
-    /// The caller must already have removed `path` from [`expanded_dirs`](Self::expanded_dirs) and
-    /// updated [`nodes`](Self::nodes); this rebuilds the visible tree and re-focuses the collapsed
-    /// directory. [`Task::none()`] when the directory left the visible tree — focus stays wherever
-    /// the rebuild left it.
+    /// Collapse an expanded directory and keep focus on it, returning a scroll-into-view task; the
+    /// caller has already removed `path` from `expanded_dirs` and updated `nodes`.
     pub fn collapse_dir_and_keep_focus<Message: 'static>(&mut self, path: &str) -> Task<Message> {
         debug_assert!(
             !self.expanded_dirs.contains(path),
@@ -1047,21 +921,15 @@ impl FileTree {
         Task::none()
     }
 
-    /// Move focus to the parent of the focused node (ArrowLeft on a collapsed directory or file),
-    /// returning a snap-to-top scroll task, or [`Task::none()`] when the item has no visible
-    /// parent.
     pub fn focus_parent<Message: 'static>(&mut self) -> Task<Message> {
         match self.focused_parent_path() {
             Some(ref p) if self.focus_path(p).is_some() => {
                 scroll_to_tree_focus(self, ScrollMode::SnapToTop)
             }
-            // Root-level item has no parent — no-op.
             _ => Task::none(),
         }
     }
 
-    /// Move focus to the row after `idx` (the first child of an expanded directory), if it exists,
-    /// returning a snap-to-top scroll task.
     pub fn focus_next_row<Message: 'static>(&mut self, idx: usize) -> Task<Message> {
         if idx + 1 < self.visible_tree_nodes.len() {
             self.tree_focus_index = idx + 1;
@@ -1071,8 +939,6 @@ impl FileTree {
         }
     }
 
-    /// Move focus one visible node in `direction` and scroll it into view. [`Task::none()`] when
-    /// the tree is not focused or focus is already at the boundary.
     pub fn nav_and_scroll<Message: 'static>(
         &mut self,
         direction: TreeNavDirection,
@@ -1088,8 +954,7 @@ impl FileTree {
         }
     }
 
-    /// The focused visible tree node, if the tree has focus and is non-empty:
-    /// `(clamped_index, path, is_dir)`.
+    /// The focused visible tree node: `(clamped_index, path, is_dir)`.
     #[must_use]
     pub fn focused_tree_node(&self) -> Option<(usize, String, bool)> {
         if !self.tree_focused || self.visible_tree_nodes.is_empty() {
@@ -1101,20 +966,12 @@ impl FileTree {
         Some((idx, path, is_dir))
     }
 
-    /// Whether the focused node is a directory and is currently expanded — the
-    /// `is_dir && expanded_dirs.contains(path)` check centralised for the tree-navigation keyboard
-    /// handlers. `false` when the tree is not focused or is empty, or the node is a file or a
-    /// collapsed directory.
     #[must_use]
     pub fn focused_is_expanded_dir(&self) -> bool {
         self.focused_tree_node()
             .is_some_and(|(_, ref path, is_dir)| is_dir && self.expanded_dirs.contains(path))
     }
 
-    /// The parent path of the focused node, or [`None`] for root-level items — replacing the
-    /// repeated `Path::new(&path).parent().map(|p| p.to_string_lossy().to_string())` pattern in
-    /// tree-navigation keyboard handlers. [`None`] when the tree is not focused, is empty, or the
-    /// node is already at the root.
     #[must_use]
     fn focused_parent_path(&self) -> Option<String> {
         let (_idx, path, _is_dir) = self.focused_tree_node()?;
@@ -1128,43 +985,34 @@ impl FileTree {
     }
 }
 
-/// Font size for file tree item labels and connector guides.
 pub const TREE_FONT_SIZE: f32 = 14.0;
 
-/// Icon size for all file-tree node icons (directories and files) — slightly larger than
-/// [`TREE_FONT_SIZE`] because lucide icons appear smaller at the same nominal point size.
+/// Icon size for tree node icons; lucide glyphs look smaller at the same point size.
 pub const TREE_ICON_SIZE: f32 = 15.0;
 
-/// Minimum width of the auto-sizing file-tree panel — it never gets narrower (the previous fixed
-/// 260px width).
+/// Minimum width of the auto-sizing tree panel — never narrower than the fixed 260px it replaced.
 pub const TREE_MIN_WIDTH: f32 = 260.0;
 
-/// Maximum width cap of the auto-sizing file-tree panel: it guarantees sibling panels (editor
-/// content, diff content) keep a sane minimum width at the smallest supported window size.
+/// Cap of the auto-sizing tree panel: siblings keep a workable width at the smallest window.
 pub const TREE_MAX_WIDTH: f32 = 400.0;
 
-/// Glyph advance of JetBrains Mono as a fraction of em. Every glyph the tree rows render — ASCII,
-/// box-drawing (`│ ├ └`), `⚠`, `…`, `−` (U+2212), `/`, digits — measures exactly 0.6em in both the
-/// Regular and Bold faces (verified from the TTFs in `src/gui/`), so `chars × size × 0.6` is an
-/// exact width, not an estimate. The dashboard default font is JetBrains Mono (see
-/// [`super::JETBRAINS_MONO`]), so `text()` widgets without an explicit font (diff ± counts, `[⚠]`
-/// suffixes) use it too.
+/// JetBrains Mono glyph advance in em: every glyph the tree rows render is exactly 0.6em.
 const JETBRAINS_MONO_ADVANCE: f32 = 0.6;
 
-/// Glyph advance of the lucide icon font as a fraction of em (verified from the lucide TTF): every
-/// tree icon measures exactly 1.0em, so an icon rendered via `.size(s)` is `s` px wide.
+/// Glyph advance of the lucide icon font in em: every tree icon measures exactly 1.0em, so an icon
+/// at `.size(s)` is `s` px wide.
 const LUCIDE_ADVANCE: f32 = 1.0;
 
 /// Width in px of `chars` glyphs of JetBrains Mono at `size` px — exact for every glyph the tree
-/// renders, see [`JETBRAINS_MONO_ADVANCE`]. The footer's workspace picker sizes itself with it too.
+/// renders (see [`JETBRAINS_MONO_ADVANCE`]); the footer's picker sizes itself with it too.
 #[must_use]
 #[expect(clippy::cast_precision_loss)] // usize glyph count → px width
 pub(crate) fn mono_text_width(chars: usize, size: f32) -> f32 {
     chars as f32 * size * JETBRAINS_MONO_ADVANCE
 }
 
-/// Width in px of `widths` laid out with `spacing` between neighbours — the sum the footer's width
-/// plan and the rows it measures both use, so the two cannot drift.
+/// Width in px of `widths` with `spacing` between neighbours — the sum both the footer's width
+/// plan and the rows it measures use, so the two cannot drift.
 #[must_use]
 pub(crate) fn row_width(widths: impl IntoIterator<Item = f32>, spacing: f32) -> f32 {
     let mut total = 0.0;
@@ -1179,8 +1027,7 @@ pub(crate) fn row_width(widths: impl IntoIterator<Item = f32>, spacing: f32) -> 
     total
 }
 
-/// Natural content width of a rendered tree row, excluding the scrollable wrapper's horizontal
-/// inset (added by [`tree_panel_width`]).
+/// Natural content width of a tree row, excluding the scrollable wrapper's inset.
 #[must_use]
 pub fn tree_row_natural_width(
     guide_chars: usize,
@@ -1210,10 +1057,9 @@ pub fn tree_row_natural_width(
     w
 }
 
-/// The natural content width of every rendered tree row, in render order (one entry per row — the
-/// same DFS order as the recursive node renderers, which may nest multiple rows per root element):
-/// a directory row is followed by its children's rows when expanded. `measure` computes one row's
-/// width from the node and its nesting `depth` (0 = root).
+/// The natural content width of every rendered tree row, in render order — the same DFS order as
+/// the recursive renderers, a directory row followed by its expanded children's. `measure`
+/// computes one row's width from the node and its nesting `depth` (0 = root).
 pub fn collect_tree_row_widths(
     nodes: &[TreeNode],
     expanded: &HashSet<String>,
@@ -1238,19 +1084,8 @@ pub fn collect_tree_row_widths(
     out
 }
 
-/// Compute the auto-sized width of the tree panel from the natural content width of every rendered
-/// row (in render order — see [`collect_tree_row_widths`]).
-///
-/// Only rows currently visible in the viewport are measured: the visible range comes from
-/// [`FileTree::scroll_y`] / [`FileTree::viewport_h`] with [`ESTIMATED_TREE_ROW_HEIGHT`] row
-/// spacing, extended by one row on each side to absorb height-estimate drift (over-measuring is
-/// safe — the result is clamped either way). Before the first scroll event — and for trees whose
-/// content fits without scrolling, where Iced never fires `on_scroll` (see
-/// [`FileTree::viewport_h`]) — `viewport_h` is `None` and all rows are measured.
-///
-/// The result is the widest measured row plus the vertical scrollable wrapper's horizontal inset on
-/// both sides ([`SCROLL_H_PAD`], which also clears the 6px overlay scrollbar with 2px to spare),
-/// clamped to [`TREE_MIN_WIDTH`]..=[`TREE_MAX_WIDTH`].
+/// Auto-sized width of the tree panel: the widest row visible in the viewport (every row before
+/// the first scroll) plus the wrapper's inset, clamped to [`TREE_MIN_WIDTH`]..=[`TREE_MAX_WIDTH`].
 #[must_use]
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // viewport px → row index
 fn tree_panel_width(file_tree: &FileTree, row_widths: &[f32]) -> f32 {
@@ -1267,38 +1102,23 @@ fn tree_panel_width(file_tree: &FileTree, row_widths: &[f32]) -> f32 {
                 .map(|(_, w)| *w)
                 .fold(0.0f32, f32::max)
         }
-        // Viewport unknown — measure everything (first frame / non-scrolling tree, where every row
-        // is visible anyway).
         _ => row_widths.iter().copied().fold(0.0f32, f32::max),
     };
     (widest + 2.0 * SCROLL_H_PAD).clamp(TREE_MIN_WIDTH, TREE_MAX_WIDTH)
 }
 
-/// Controls whether [`scroll_to_tree_focus`] snaps to the focused row or uses viewport-aware
-/// scroll-into-view logic.
+/// Controls whether [`scroll_to_tree_focus`] snaps to the focused row or scrolls into view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrollMode {
     SnapToTop,
-    /// Only scroll when the focused row is outside the visible viewport. Requires
-    /// [`FileTree::viewport_h`] to be `Some`; falls back to
-    /// [`SnapToTop`](ScrollMode::SnapToTop) when unknown.
     ScrollIntoView,
 }
 
-/// Estimated height per tree row for scroll-into-view on keyboard navigation, from
-/// [`TREE_ICON_SIZE`] × Iced's default relative line height (1.3); all rows are ~19.5 px
-/// because both file and directory rows render [`TREE_ICON_SIZE`] icons. Used directly by
-/// [`scroll_to_tree_focus`] to compute row positions.
+/// Estimated height per tree row for scroll-into-view, from [`TREE_ICON_SIZE`] × Iced's 1.3 line
+/// height; all rows are ~19.5 px, since file and directory rows alike render an icon of that size.
 const ESTIMATED_TREE_ROW_HEIGHT: f32 = TREE_ICON_SIZE * 1.3;
 
-/// Scroll the tree panel to bring the focused row into view. [`ScrollMode::SnapToTop`] jumps to
-/// `tree_focus_index * ESTIMATED_TREE_ROW_HEIGHT`; [`ScrollMode::ScrollIntoView`] scrolls only when
-/// the row is not fully visible — bringing a row above the viewport to the top, advancing by one
-/// row height for a row below it — and falls back to snap-to-top when [`FileTree::viewport_h`] is
-/// `None`. Rows are `ESTIMATED_TREE_ROW_HEIGHT` tall.
-///
-/// [`FileTree::scroll_y`] is updated directly so consecutive calls in one frame see an accurate
-/// offset even before the `on_scroll` callback fires.
+/// Scroll the tree panel so the focused row is visible, updating [`FileTree::scroll_y`] directly.
 #[expect(clippy::cast_precision_loss)]
 fn scroll_to_tree_focus<Message: 'static>(
     file_tree: &mut FileTree,
@@ -1314,23 +1134,17 @@ fn scroll_to_tree_focus<Message: 'static>(
         ScrollMode::SnapToTop => absolute_scroll_to(file_tree, focus_y),
         ScrollMode::ScrollIntoView => match file_tree.viewport_h {
             None => {
-                // Viewport size unknown — fall back to snap-to-top.
+                // The viewport size is unknown — fall back to snap-to-top.
                 absolute_scroll_to(file_tree, focus_y)
             }
             Some(viewport_h) => {
-                // "Above viewport" means the row's bottom edge is above the viewport top: this
-                // avoids redundant scrolling when a row is partially visible at the top edge after
-                // non-row-aligned mouse-wheel scrolling.
+                // "Above viewport" means the row's bottom edge is above the viewport top.
                 let row_bottom = focus_y + ESTIMATED_TREE_ROW_HEIGHT;
                 let viewport_bottom = file_tree.scroll_y + viewport_h;
 
                 if row_bottom <= file_tree.scroll_y {
-                    // Focus is above the visible area — bring it to the top.
                     absolute_scroll_to(file_tree, focus_y)
                 } else if focus_y >= viewport_bottom {
-                    // Focus is below the visible area — advance by one row and update scroll_y
-                    // directly so the next key event sees accurate state even before on_scroll
-                    // fires.
                     file_tree.scroll_y = (file_tree.scroll_y + ESTIMATED_TREE_ROW_HEIGHT).max(0.0);
                     iced::widget::operation::scroll_by(
                         file_tree.tree_scroll_id.clone(),
@@ -1340,11 +1154,7 @@ fn scroll_to_tree_focus<Message: 'static>(
                         },
                     )
                 } else {
-                    // Row is within the viewport (fully or partially visible).
-                    // Partially-visible rows at the bottom edge
-                    // (focus_y < viewport_bottom but row_bottom > viewport_bottom)
-                    // are intentionally not scrolled — only rows whose top edge
-                    // is entirely outside the viewport trigger a scroll.
+                    // Partially-visible rows at the bottom edge do not scroll.
                     Task::none()
                 }
             }
@@ -1353,8 +1163,7 @@ fn scroll_to_tree_focus<Message: 'static>(
 }
 
 fn absolute_scroll_to<Message: 'static>(file_tree: &mut FileTree, y: f32) -> Task<Message> {
-    // Best-guess update of the tracked scroll offset so that subsequent
-    // ScrollIntoView checks within the same frame use a plausible value.
+    // Best-guess update of the tracked scroll offset for the rest of this frame.
     file_tree.scroll_y = y.max(0.0);
     iced::widget::operation::scroll_to(
         file_tree.tree_scroll_id.clone(),
@@ -1362,21 +1171,9 @@ fn absolute_scroll_to<Message: 'static>(file_tree: &mut FileTree, y: f32) -> Tas
     )
 }
 
-/// Build a file-tree panel widget: a scrollable, auto-width column over the pre-built `tree_rows`,
-/// sized to the widest currently visible row (see [`tree_panel_width`]) and bordered when
-/// `file_tree.tree_focused`.
-///
-/// `row_widths` is the natural content width of every rendered row in render order — the DFS order
-/// of the recursive node renderers, see [`collect_tree_row_widths`]. `on_scroll` is attached to the
-/// inner [`vscroll_tracked`] wrapper and fires on every viewport change (scrollbar drag, wheel,
-/// programmatic scroll); the caller turns it into a message updating [`FileTree::scroll_y`] and
-/// [`FileTree::viewport_h`].
-///
-/// Rows render inside the wrapper's uniform [`SCROLL_H_PAD`] inset, so hover/highlight backgrounds
-/// sit 8px inside the panel edges. `top_inset` is the permanent gap above the first row: it pads
-/// the surface container above the scroll viewport, so the surface reaches the panel's top while
-/// rows never touch the window edge even while scrolling. Pass `0.0` for a tree that already sits
-/// below its own chrome (the diff view).
+/// Build a file-tree panel: a scrollable, auto-width column over `tree_rows`, bordered when
+/// `file_tree.tree_focused`. `row_widths` is every rendered row's natural width in render order
+/// (see [`collect_tree_row_widths`]). `top_inset` is the gap above the first row.
 pub fn build_tree_panel<'a, Message: 'a>(
     file_tree: &'a FileTree,
     tree_rows: Vec<Element<'a, Message>>,
@@ -1417,9 +1214,9 @@ pub fn build_tree_panel<'a, Message: 'a>(
     }
 }
 
-/// `ancestor_mask` has bit `d` set iff the ancestor at depth `d` has more siblings after it
-/// (needing a continuation line at that column); `depth` is the nesting depth (0 = root, no
-/// prefix); `is_last` marks the last child of its parent.
+/// `ancestor_mask` bit `d` is set iff the ancestor at depth `d` has more siblings after it.
+/// `depth` is the nesting depth (0 = root, no prefix); `is_last` marks the last child of its
+/// parent.
 #[must_use]
 pub fn tree_guide_prefix(ancestor_mask: u64, depth: usize, is_last: bool) -> String {
     debug_assert!(
@@ -1446,10 +1243,7 @@ pub fn tree_guide_prefix(ancestor_mask: u64, depth: usize, is_last: bool) -> Str
     s
 }
 
-/// Render a tree node's children in order, computing each child's continuation mask and `is_last`:
-/// `render_node` is called with `(child, depth+1, child_mask, child_is_last)` and the returned
-/// elements share the nodes' `'a`. One place for the child-iteration and mask logic, shared by the
-/// editor and diff file trees.
+/// Render a tree node's children in order, computing each child's continuation mask and `is_last`.
 pub fn render_tree_children<'a, Message>(
     children: &'a [TreeNode],
     depth: usize,
@@ -1470,8 +1264,6 @@ pub fn render_tree_children<'a, Message>(
         .collect()
 }
 
-/// Dispatch a file-tree node to its dir or file renderer — one place for the `is_dir` branching,
-/// shared by the editor and diff trees; exactly one closure is invoked.
 pub fn render_tree_node<'a, Message>(
     is_dir: bool,
     render_dir: impl FnOnce() -> Element<'a, Message>,
@@ -1487,8 +1279,7 @@ pub fn tree_node_focused(tree: &FileTree, node_path: &str) -> bool {
         && tree.visible_tree_nodes[tree.tree_focus_index].0 == node_path
 }
 
-/// A button style closure for tree node entries: `is_highlighted` gives [`theme::HOVER_STRONG`],
-/// otherwise hover is [`theme::HOVER`] and default is transparent.
+/// A button style closure for tree node entries: `is_highlighted` gives [`theme::HOVER_STRONG`].
 fn tree_node_button_style(
     is_highlighted: bool,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
@@ -1508,8 +1299,7 @@ fn tree_node_button_style(
 }
 
 /// Build a full-width tree-node button from a content row, highlight state and optional press
-/// message. Returns only the button element — callers needing context menus (e.g. the editor page)
-/// wrap the result themselves.
+/// message.
 pub fn tree_node_button<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
     is_highlighted: bool,
@@ -1525,10 +1315,8 @@ pub fn tree_node_button<'a, Message: Clone + 'a>(
     btn.into()
 }
 
-/// Shared tree-row scaffold for the editor and diff file trees: guide glyphs (TEXT_MUTED at
-/// [`TREE_FONT_SIZE`]) + icon + 4px gap + name + Fill spacer, plus the optional diff counts slot
-/// and its 6px trailing gap. The render-side counterpart of [`tree_row_natural_width`] — keep the
-/// two in lockstep.
+/// Shared tree-row scaffold; the counterpart of [`tree_row_natural_width`], so keep them in
+/// lockstep.
 pub fn tree_row<'a, Message: 'a>(
     guide: String,
     icon: Element<'a, Message>,
@@ -1547,8 +1335,7 @@ pub fn tree_row<'a, Message: 'a>(
     row.align_y(Alignment::Center)
 }
 
-/// The semi-transparent click-to-dismiss backdrop layer shared by all modal overlays: a full-screen
-/// [`mouse_area`] emitting `on_backdrop` when clicked.
+/// The click-to-dismiss backdrop layer shared by all modal overlays.
 pub(super) fn modal_backdrop_layer<'a, Message: 'a + Clone>(
     on_backdrop: Message,
     opacity: f32,
@@ -1569,11 +1356,9 @@ pub(super) fn modal_backdrop_layer<'a, Message: 'a + Clone>(
     .into()
 }
 
-/// Claim clicks over a dialog box so they do not fall through to the modal backdrop, while leaving
-/// the surrounding margin clickable. The [`mouse_area`] reports [`iced::mouse::Interaction::Idle`]
-/// over a non-interactive dialog, and that non-`None` interaction levitates the cursor in the
-/// parent `Stack` so the backdrop bails instead of closing the modal. Interactive inner elements
-/// still capture their own events first.
+/// Claim clicks over a dialog box so they never reach the modal backdrop. A non-interactive
+/// [`mouse_area`] reports [`iced::mouse::Interaction::Idle`], and that non-`None` interaction
+/// lifts the cursor in the parent `Stack` so the backdrop bails instead of closing the modal.
 pub(super) fn dialog_click_guard<'a, Message: 'a + Clone>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -1582,18 +1367,9 @@ pub(super) fn dialog_click_guard<'a, Message: 'a + Clone>(
         .into()
 }
 
-/// Wrap dialog content in a centered modal overlay with a semi-transparent backdrop that closes on
-/// click — the shared helper for every modal backdrop pattern in the dashboard. It stacks a
-/// click-to-dismiss backdrop with a centered container for the content, wrapped in
-/// [`dialog_click_guard`] so clicks on non-interactive interior areas do not fall through and close
-/// the modal. It does **not** apply `dialog_container_style` or padding: callers style `content`
-/// themselves.
-///
-/// `content` must be a bounded dialog bubble (not `Length::Fill` on the outer dimension) — the
-/// guard claims its whole rectangle, so full-window content would claim the screen and make the
-/// backdrop unreachable, silently breaking outside-click. The 80%-width diff overlay composes the
-/// backdrop directly via [`modal_backdrop_layer`] for exactly this reason. `on_backdrop` fires on a
-/// backdrop click; `opacity` is its alpha (`0.5` standard, `0.4` lighter).
+/// Wrap dialog content in a centered modal overlay that closes on click. `content` must be a
+/// bounded bubble, or full-window content would make the backdrop unreachable. `on_backdrop` fires
+/// on a backdrop click; `opacity` is its alpha (`0.5` standard, `0.4` lighter).
 pub fn modal_backdrop<'a, Message: 'a + Clone>(
     content: impl Into<Element<'a, Message>>,
     on_backdrop: Message,
@@ -1610,11 +1386,7 @@ pub fn modal_backdrop<'a, Message: 'a + Clone>(
     stack([backdrop, centered.into()]).into()
 }
 
-/// Zero-size placeholder that keeps an overlay slot's widget type stable across show/hide
-/// transitions: Iced destroys widget state (scroll positions, open popovers) when the widget tree
-/// tag changes between frames, so the closed state must return the identical bare Container.
-/// Callers whose open state is a Stack wrap this in `iced::widget::stack([...])`; others pair it
-/// with a matching container-typed closed state.
+/// Zero-size placeholder keeping an overlay slot's widget type stable across show/hide.
 pub fn empty_stack_placeholder<'a, Message: 'a>() -> Element<'a, Message> {
     container(text(""))
         .width(Length::Shrink)
@@ -1622,13 +1394,9 @@ pub fn empty_stack_placeholder<'a, Message: 'a>() -> Element<'a, Message> {
         .into()
 }
 
-/// Wrap `content` so a completed click (press+release without a selection drag) inside it publishes
-/// `on_click`, while selection gestures publish `on_cancel`: the second click of a multi-click
-/// sequence (word/line selection) or a drag starting inside the content. `on_cancel` lets a
-/// consumer that defers its toggle past [`DOUBLE_CLICK_WINDOW`] drop it, so selection never fights
-/// a pending toggle; a third+ click publishes nothing. A click the child answers with a message of
-/// its own (e.g. a markdown link) publishes `on_cancel` only when a click sequence was already in
-/// progress.
+/// Wrap `content` so a completed click publishes `on_click`, a selection gesture `on_cancel`, and a
+/// third+ click nothing; `on_cancel` lets a consumer that defers its toggle past
+/// [`DOUBLE_CLICK_WINDOW`] drop it, so selection never fights a pending toggle.
 #[must_use]
 pub fn click_to_toggle<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
@@ -1650,15 +1418,12 @@ enum ClickKind {
     MultiClick,
 }
 
-/// Max cursor travel (px) between press and release for the pair to count as a click rather than a
-/// drag. Shared with [`super::selectable`], so both read a sloppy press the same way.
+/// Max cursor travel (px) between press and release for a click rather than a drag.
 pub(crate) const CLICK_DRAG_MAX_DISTANCE: f32 = 6.0;
-/// Max gap between consecutive presses for the second+ one to be a double/triple click (word/line
-/// selection, not a toggle). Shared with [`super::selectable`].
+/// Max gap between consecutive presses for a multi-click.
 pub(crate) const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(300);
 
-/// Classify a press+release pair by cursor travel and time since the last click. The
-/// [`DOUBLE_CLICK_WINDOW`] boundary is inclusive: exactly 300 ms still counts as a multi-click.
+/// Classify a press+release pair by cursor travel and time since the last click.
 fn classify_click(distance: f32, since_last_click: Option<Duration>) -> ClickKind {
     if distance > CLICK_DRAG_MAX_DISTANCE {
         return ClickKind::Drag;
@@ -1669,12 +1434,10 @@ fn classify_click(distance: f32, since_last_click: Option<Duration>) -> ClickKin
     ClickKind::Click
 }
 
-/// Per-widget state persisted across frames via iced's `Tree`.
 #[derive(Default, Clone)]
 struct ClickToggleState {
     press: Option<Point>,
     last_click: Option<Instant>,
-    /// Completed (non-drag) clicks ending at this widget, reset by a drag.
     click_count: u32,
     drag_canceled: bool,
 }
@@ -1757,10 +1520,7 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // Run the child with its own message buffer to see whether it produced a message for this
-        // event (e.g. a markdown link publishing `LinkClicked` on release) — such a click already
-        // carries meaning and must not ALSO toggle the block. Merging back preserves the child's
-        // capture/redraw/layout requests.
+        // A click the child answers itself must not ALSO toggle the block.
         let mut child_messages = Vec::new();
         let mut child_shell = Shell::new(&mut child_messages);
         self.content.as_widget_mut().update(
@@ -1862,8 +1622,6 @@ impl<Message: Clone, Theme, Renderer> ClickToggle<'_, Message, Theme, Renderer> 
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                // A drag starting inside the content is a selection gesture: cancel a deferred
-                // toggle before it could commit mid-selection.
                 if let (Some(press_position), Some(position)) = (state.press, cursor.position())
                     && position.distance(press_position) > CLICK_DRAG_MAX_DISTANCE
                 {
@@ -1883,16 +1641,12 @@ impl<Message: Clone, Theme, Renderer> ClickToggle<'_, Message, Theme, Renderer> 
                     state.last_click.map(|t| t.elapsed()),
                 );
 
-                // A drag means selection, not clicking: reset the multi-click sequence and cancel
-                // any deferred toggle.
                 if kind == ClickKind::Drag {
                     state.last_click = None;
                     state.click_count = 0;
                     self.publish_cancel_once(state, shell);
                     return;
                 }
-                // A click the child answered itself (e.g. a markdown link) is not part of our
-                // toggle sequence — but it still ends a pending toggle from an earlier click.
                 if child_published {
                     if state.click_count > 0 {
                         shell.publish(self.on_cancel.clone());
@@ -1902,7 +1656,6 @@ impl<Message: Clone, Theme, Renderer> ClickToggle<'_, Message, Theme, Renderer> 
                     return;
                 }
 
-                // `kind` is Click or MultiClick here (Drag returned above).
                 state.click_count = if kind == ClickKind::Click {
                     1
                 } else {
@@ -1912,9 +1665,7 @@ impl<Message: Clone, Theme, Renderer> ClickToggle<'_, Message, Theme, Renderer> 
 
                 match state.click_count {
                     1 => shell.publish(self.on_click.clone()),
-                    // Second click of a multi-click: a word/line selection.
                     2 => shell.publish(self.on_cancel.clone()),
-                    // Triple+ click: word/line selection owns it.
                     _ => {}
                 }
             }
@@ -2044,7 +1795,6 @@ mod tests {
     }
 
     type ExpandDirCase<'a> = (&'a str, bool, (bool, bool), (&'a [&'a str], usize));
-    /// Expanding focuses the first child; collapsing keeps the directory focused.
     #[test]
     fn expand_collapse_dir_cases() {
         // (case, expand?, (rebuilt before, children cleared), (visible rows, focus index))

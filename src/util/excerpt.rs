@@ -1,16 +1,11 @@
 //! The excerpt of a failed command's output that names the failure.
 //!
-//! Command output is unbounded and the record that keeps it is not, but the part that diagnoses a
-//! failure is not a positional window: a test run prints the failing test's own block in the middle
-//! and its verdict at the end, a compiler prints an error before the span and code frame that
-//! locate it, and the first and last lines of a long run say nothing about what broke. So the
+//! Output is unbounded and the record keeping it is not, but the diagnosing part is not a
+//! positional window: a test prints the failing block mid-run and its verdict at the end. So the
 //! excerpt keeps the lines that *name* the failure ([`FAILURE_LINES`]) with their context and the
-//! run's closing lines, taken from both ends of the output so a wall of failures cannot crowd out
-//! the verdict; where nothing names it, the output's end comes first, then the lines that only point
-//! at a failure ([`WEAK_LINES`]), then any line that mentions one — the rest replaced by omission
-//! markers, in output order. The run's closing lines are kept whatever the rule, where a verdict
-//! the patterns do not know still sits. The header claims only how much of the output the excerpt
-//! holds: a heuristic cannot promise that the line it kept is the one that broke.
+//! run's closing lines, from both ends so a wall of failures cannot crowd out the verdict; failing
+//! that, the end first, then [`WEAK_LINES`], then any mention — the rest replaced by omission
+//! markers, in output order. The header promises only how much it holds.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -19,47 +14,40 @@ use regex::RegexSet;
 
 use super::{TRUNCATED_MIDDLE, omitted_lines, push_line};
 
-/// Bytes the whole excerpt may carry: its header, its lines and the markers between them.
 const FAILURE_EXCERPT_BYTES: usize = 12_000;
 
-/// Bytes the body may carry — its lines and the markers between them. The other 600 of
-/// [`FAILURE_EXCERPT_BYTES`] are the header and the trailing marker.
+/// Bytes the body may carry; the other 600 of [`FAILURE_EXCERPT_BYTES`] are header and trailing
+/// marker.
 const BODY_BUDGET: usize = FAILURE_EXCERPT_BYTES - 600;
 
-/// Bytes the selected lines may carry: the other 800 of [`BODY_BUDGET`] are the markers a
-/// marker-dense excerpt needs, so it keeps fewer lines rather than losing its end to them.
+/// Bytes the selected lines may carry; the other 800 of [`BODY_BUDGET`] are markers.
 const LINE_BUDGET: usize = BODY_BUDGET - 800;
 
-/// Bytes one kept line may carry: a minified or single-line output can print a whole document on
-/// one line, and it is the head of that line that identifies the failure.
+/// Bytes one kept line may carry: a minified output prints a whole document on one line.
 const MAX_LINE_BYTES: usize = 2_000;
 
-/// Lines kept before a marked line: a test's captured-output header sits above its assertion, and a
-/// panic's location above its message.
+/// Lines kept before a marked line: a captured-output header sits above its assertion.
 const LEAD_LINES: usize = 2;
 
-/// Lines kept after a marked line: a compiler's span, code frame and notes follow its error, and a
-/// traceback's frames follow its header.
+/// Lines kept after a marked line: a compiler's span and notes follow its error.
 const TRAIL_LINES: usize = 14;
 
-/// Lines the output's end may contribute where nothing names the failure — its verdict is the only
-/// content left to keep.
+/// Lines the output's end may contribute where nothing names the failure: its verdict is all left.
 const TAIL_LINES: usize = 60;
 
-/// Lines the output's end may contribute where a line does name the failure: enough for a closing
-/// verdict, so an unrecognised one is not lost with the rest of the tail.
+/// Lines the output's end may contribute where a line does name the failure: enough for an
+/// unrecognised verdict.
 const VERDICT_LINES: usize = 5;
 
-/// The lines that name a failure outright — the failing test and its assertion, the compiler's
-/// error and the span that locates it, a formatter's diff header, a panic, a traceback, a bare
-/// `FAIL`.
+/// The lines that name a failure outright: a failing test, a compiler error and span, a diff
+/// header, a panic, a traceback.
 static FAILURE_LINES: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         // libtest / cargo test
         r"^test .* \.\.\. FAILED",
         r"^test result: FAILED",
         r"^---- .* stdout ----",
-        // rustc diagnostics and a rust panic
+        // rustc and a rust panic
         r"^error(\[E\d+\])?:",
         r"^thread '.*' panicked",
         // pytest / python
@@ -77,13 +65,12 @@ static FAILURE_LINES: LazyLock<RegexSet> = LazyLock::new(|| {
         r"^error TS\d+:",
         r"^\S+\(\d+,\d+\): error TS\d+:",
         r"^\s*\d+:\d+\s+error\s",
-        // a location line that names an error, where a linter prints warnings as well
+        // a location naming an error, where a linter also prints warnings
         r"^\S+\.\w+:\d+(:\d+)?: error\b",
-        // formatters that print a diff or a file list instead of a diagnostic — rustfmt's current
-        // `Diff in <path>:<line>:` and its older `Diff in <path> at line <n>:`
+        // formatters printing a diff or file list instead of a diagnostic
         r"^Diff in \S+",
         r"^would reformat ",
-        // bare verdicts and other ecosystems
+        // bare verdicts
         r"^(FAILED|FAIL)\b",
         r"^not ok \d+",
         r"\*\*\* .*Error \d+",
@@ -92,9 +79,8 @@ static FAILURE_LINES: LazyLock<RegexSet> = LazyLock::new(|| {
     .expect("the failure-line patterns are valid")
 });
 
-/// Lines that mark where a failure is without naming it: a test run's list of failing names, a
-/// linter's location lines and a formatter's `[warn]`, all of which a run prints for warnings too,
-/// so they are kept only with the room that is left.
+/// Lines that mark where a failure is without naming it — failing names, linter locations, a
+/// formatter's `[warn]` — printed for warnings too.
 static WEAK_LINES: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"^failures:",
@@ -105,15 +91,14 @@ static WEAK_LINES: LazyLock<RegexSet> = LazyLock::new(|| {
     .expect("the weak-marker patterns are valid")
 });
 
-/// The last try, for a tool whose own failure line none of the other patterns knows.
+/// The last try, for a tool whose failure line no other pattern knows.
 static LOOSE_LINES: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([r"(?i)\b(error|failed|failure|panic|assert|assertion|exception|fatal)\b"])
         .expect("the loose failure-line pattern is valid")
 });
 
-/// The part of `output` that names the failure, with context, bounded by
-/// [`FAILURE_EXCERPT_BYTES`] — or `output` itself when it already fits, so a short failure reads
-/// exactly as the command printed it. The excerpt is stored verbatim in a durable record.
+/// The part of `output` that names the failure, with context, bounded by [`FAILURE_EXCERPT_BYTES`],
+/// or `output` when it fits; stored verbatim.
 #[must_use]
 pub(crate) fn failure_excerpt(output: &str) -> String {
     if output.len() <= FAILURE_EXCERPT_BYTES {
@@ -129,8 +114,7 @@ pub(crate) fn failure_excerpt(output: &str) -> String {
             omitted += 1;
             continue;
         };
-        // A gap's marker is part of the record's size too, so a marker-dense excerpt keeps fewer
-        // lines rather than growing past the bound.
+        // A gap's marker costs the record too, so a marker-dense excerpt keeps fewer lines.
         let marker = (omitted > 0).then(|| omitted_lines(omitted, "omitted"));
         let cost = text.len() + 1 + marker.as_ref().map_or(0, |marker| marker.len() + 1);
         if body.len() + cost > BODY_BUDGET {
@@ -150,8 +134,7 @@ pub(crate) fn failure_excerpt(output: &str) -> String {
     format!("{}\n{body}", header(shown, lines.len()))
 }
 
-/// The header every excerpt starts with: how much of the output it holds, and that a heuristic
-/// cannot promise the failure is among it.
+/// The header: how much the excerpt holds, and that the failure may not be among it.
 fn header(shown: usize, total: usize) -> String {
     format!(
         "[failure excerpt: {shown} of {total} lines — the lines that name a failure and the run's \
@@ -159,10 +142,8 @@ fn header(shown: usize, total: usize) -> String {
     )
 }
 
-/// Which lines the excerpt keeps. The run's closing lines come first, whatever else is found: a
-/// verdict the patterns do not know is still the line a reader needs. Then the lines that name the
-/// failure, then the ones that only point at it — and, where nothing is marked at all, any line
-/// that mentions one, so a stray mention in the head cannot hide the verdict.
+/// Which lines the excerpt keeps: the closing lines first, then those naming the failure, then
+/// those pointing at it — or any mention.
 fn select<'a>(lines: &[&'a str]) -> Vec<Option<Cow<'a, str>>> {
     let strong = windowed(lines, &FAILURE_LINES);
     let weak = windowed(lines, &WEAK_LINES);
@@ -170,8 +151,7 @@ fn select<'a>(lines: &[&'a str]) -> Vec<Option<Cow<'a, str>>> {
     let points = weak.iter().any(|kept| *kept);
     let mut accepted = vec![None; lines.len()];
     let mut used = 0usize;
-    // A capture gap is the output's own disclosure that part of it was never captured: it is kept
-    // wherever the failure sits, before anything else can spend the room.
+    // A capture gap is the output's own disclosure: kept wherever the failure sits.
     for (index, line) in lines.iter().enumerate() {
         if line.trim() == TRUNCATED_MIDDLE {
             accepted[index] = Some(Cow::Borrowed(*line));
@@ -200,8 +180,8 @@ fn select<'a>(lines: &[&'a str]) -> Vec<Option<Cow<'a, str>>> {
     accepted
 }
 
-/// `patterns`' matches widened by [`LEAD_LINES`] before and [`TRAIL_LINES`] after each, merged where
-/// the windows overlap.
+/// `patterns`' matches widened by [`LEAD_LINES`] before and [`TRAIL_LINES`] after, merged where
+/// they overlap.
 fn windowed(lines: &[&str], patterns: &RegexSet) -> Vec<bool> {
     let mut keep = vec![false; lines.len()];
     for (index, line) in lines.iter().enumerate() {
@@ -214,10 +194,9 @@ fn windowed(lines: &[&str], patterns: &RegexSet) -> Vec<bool> {
     keep
 }
 
-/// Take the lines `mask` marks while the budget lasts, alternately from the output's two ends: a
-/// wall of markers cannot spend the room before the failure the run ends on. A marked line the
-/// budget cannot hold whole keeps its head — dropping it would lose the identification the excerpt
-/// exists for — and the selection ends there.
+/// Take the lines `mask` marks while the budget lasts, alternately from both ends, so a wall of
+/// markers cannot spend the room before the failure the run ends on; a marked line the budget
+/// cannot hold keeps its head.
 fn accept<'a>(
     mask: &[bool],
     accepted: &mut [Option<Cow<'a, str>>],
@@ -256,8 +235,8 @@ fn accept<'a>(
             accepted[index] = Some(text);
             continue;
         }
-        // A marked line the budget cannot hold whole keeps its head: dropping it would lose the
-        // identification the excerpt exists for.
+        // A marked line the budget cannot hold keeps its head: dropping it loses the
+        // identification.
         let head_bytes = remaining.saturating_sub(1);
         if line.floor_char_boundary(head_bytes) == 0 {
             break;
@@ -268,8 +247,7 @@ fn accept<'a>(
     }
 }
 
-/// The head of `line` up to `bytes`, then what the reader cannot see of it — a one-line output can
-/// print a whole document, and a bare ellipsis would leave the loss unstated.
+/// The head of `line` up to `bytes`, then what the reader cannot see.
 fn cut_line(line: &str, bytes: usize) -> String {
     let head = &line[..line.floor_char_boundary(bytes)];
     format!(
@@ -278,8 +256,7 @@ fn cut_line(line: &str, bytes: usize) -> String {
     )
 }
 
-/// The last `count` lines that fit the budget — where a run prints its verdict. Sized to the budget
-/// up front, so the very end is never what the cut drops.
+/// The last `count` lines that fit the budget, where a run prints its verdict.
 fn tail_mask(lines: &[&str], count: usize) -> Vec<bool> {
     let mut mask = vec![false; lines.len()];
     let mut used = 0usize;
@@ -351,8 +328,6 @@ mod tests {
         );
     }
 
-    /// However much names the failure — one wall of it, or many scattered ones — the record stays
-    /// within its bound and keeps the first and the last.
     #[test]
     fn the_excerpt_is_bounded_whatever_names_the_failure() {
         let wall = (1..=5000)
@@ -380,8 +355,6 @@ mod tests {
         }
     }
 
-    /// A run whose head names nothing: the head is dropped and the middle kept — the failing
-    /// block with its own wording, and the run's closing verdict.
     #[test]
     fn a_failing_test_in_the_middle_survives_its_surroundings() {
         let output = format!(
@@ -409,8 +382,6 @@ mod tests {
         assert!(excerpt.starts_with("[failure excerpt:"), "{excerpt}");
     }
 
-    /// A verdict no pattern knows is still kept: with nothing else marked, and behind an
-    /// incidental marker that looks like a failure of its own.
     #[test]
     fn a_verdict_the_patterns_do_not_know_is_kept() {
         let mut quiet = vec!["note: failed to load optional plugin config, continuing".to_string()];
@@ -429,8 +400,7 @@ mod tests {
         }
     }
 
-    /// `[warn]` names a warning, so hundreds of them must not take the room of the error the run
-    /// fails on — even with the warnings on both sides of it.
+    /// `[warn]` names a warning, so hundreds must not crowd out the error.
     #[test]
     fn a_wall_of_warnings_does_not_spend_the_errors_room() {
         let output = format!(
@@ -449,8 +419,6 @@ mod tests {
         }
     }
 
-    /// One line longer than the whole budget keeps its head, and does not take the room a later
-    /// failure needs.
     #[test]
     fn a_line_too_long_for_the_budget_keeps_its_head() {
         let long = format!("error: the module failed to load: {}", "x".repeat(20_000));
@@ -479,8 +447,6 @@ mod tests {
         );
     }
 
-    /// Many failures: the record keeps the first of them and the run's closing verdict, not only
-    /// as many early ones as the budget holds.
     #[test]
     fn many_failures_keep_the_runs_verdict() {
         let mut lines = Vec::new();
@@ -504,8 +470,6 @@ mod tests {
         }
     }
 
-    /// A capture gap is the output's own disclosure that its middle was never captured: the record
-    /// keeps it wherever the failure sits, so it never reads as a positional window.
     #[test]
     fn a_capture_gap_is_kept_wherever_the_failure_sits() {
         let output = format!(

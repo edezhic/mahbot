@@ -1,61 +1,32 @@
-//! Outer retry orchestration for LLM operations.
+//! Outer retry orchestration for the expensive LLM paths, and the **single retry authority** for
+//! them: provider-internal retries are suppressed on these calls (see [`Provider::chat_scoped`]),
+//! so provider HTTP calls per operation are bounded by the policy in effect.
 //!
-//! The expensive LLM paths retry through this module — agent-loop chat calls, structured extraction
-//! (verdicts, diagnostics discovery, comment summaries, research orchestration), grouping repair
-//! and deep-research synthesis. The list is intentionally non-exhaustive: behaviour is defined by
-//! the policy constructors, not by per-path documentation.
+//! The caller list — agent-loop chat, structured extraction, grouping repair, deep-research
+//! synthesis — is deliberately non-exhaustive: behaviour is defined by the policy constructors, not
+//! by per-path documentation.
 //!
-//! This outer loop is the **single retry authority**: on these calls provider-internal retries are
-//! suppressed (see [`Provider::chat_scoped`]), so total provider HTTP calls per operation are
-//! bounded by the policy in effect.
+//! Request parameters (model, messages, tools, max_tokens, reasoning_effort, pinned provider) are
+//! byte-identical across ALL attempts, preserving the prompt cache: only the pinned provider moves
+//! after [`crate::providers::selection::MOVE_AFTER`] of outage, and appended retry feedback extends
+//! the cached prefix. reasoning_effort is FIXED; there is no escalation of any kind.
 //!
-//! All request parameters (model, messages, tools, max_tokens, reasoning_effort, pinned provider)
-//! are byte-identical across ALL attempts of an operation, with two exceptions: the pinned provider
-//! moves once its outage has outlasted [`crate::providers::selection::MOVE_AFTER`] (that module owns
-//! the rule and which ladders apply it), and a failed attempt may append feedback (the extraction
-//! re-prompt, repair-round instructions, synthesis feedback), which extends the cached prefix.
-//! Model, messages, tools, max_tokens and reasoning_effort never change; reasoning_effort is FIXED
-//! (prefix cache preservation, never lower it) and there is no escalation of any kind.
+//! A terminal class ([`FailureClass::InvalidRequest`], [`FailureClass::ContentRejection`],
+//! [`FailureClass::Guardrail`]) ends the loop after the FIRST attempt, since the same bytes would
+//! be refused the same way; transport, timeout, overload, truncation, empty responses and the
+//! router's no-provider answer keep retrying.
 //!
-//! A terminal class — [`FailureClass::InvalidRequest`], [`FailureClass::ContentRejection`],
-//! [`FailureClass::Guardrail`] — ends the loop after the FIRST attempt: the same bytes would be
-//! refused the same way, so retrying burns the budget for nothing (see
-//! [`FailureClass::is_retryable`]). Transport, timeout, overload, truncation and empty responses
-//! keep retrying, and so does the router's no-provider answer ([`FailureClass::Unavailable`]): the
-//! request is fine and the same bytes succeed once a provider is back.
+//! Five policies, snapshotted once at operation start ([`RetryPolicy`]): default
+//! ([`RetryPolicy::current`], 13 attempts over a 5/10/20/40/60/60… s ladder), synthesis (3 total
+//! attempts, 30–45 s), comment (3, default backoff — a long retry would stall the pipeline),
+//! continuation (3, no sleep) and extract (3, 1–5 s). All share ±25% jitter on the SLEEP ONLY,
+//! Retry-After clamped to [5000 ms, 60000 ms], shutdown-abortability, and no wall-clock cap — the
+//! one exception is the answer transformation, which bounds its whole operation with
+//! [`crate::extract::DEADLINE`] instead of a policy.
 //!
-//! Five policies, snapshotted once at operation start ([`RetryPolicy`]). All share the same
-//! mechanics: ±25% jitter on the SLEEP ONLY (never on request bytes); Retry-After honoured, clamped
-//! [5000 ms, 60000 ms]; shutdown-abortable. They differ only in attempt counts and backoff. No
-//! policy carries a wall-clock cap. The one caller that cannot spend the ladder's idle timeouts is
-//! the answer transformation, which bounds its whole operation with a deadline of its own
-//! ([`crate::extract::DEADLINE`], enforced by [`crate::agent::extraction::Rules`], not by a
-//! policy); every other caller's only timing bound is the 600 s idle timeout
-//! ([`DEFAULT_IDLE_TIMEOUT`]), so its worst case is roughly `attempts × 600 s + backoff` (a body
-//! that keeps trickling bytes is never cut):
-//!
-//! - Default ([`RetryPolicy::current`]) — 13 attempts over a 5/10/20/40/60/60… s ladder (base
-//!   5000 ms, doubled to a 60000 ms cap; 555 s of sleep in total) to ride out a sustained 503.
-//! - Synthesis ([`RetryPolicy::synthesis`]) — 3 total attempts (1 synthesis + up to 2 repair
-//!   rounds), 30–45 s band, so a bad grouping degrades to the deterministic fallback after at most
-//!   3 calls.
-//! - Comment ([`RetryPolicy::comment`]) — 3 attempts on the default backoff, because a long retry
-//!   would stall the pipeline for a non-critical extraction.
-//! - Continuation ([`RetryPolicy::continuation`]) — 3 attempts with no inter-attempt sleep, the
-//!   reasoning-only-stop recovery budget (see
-//!   [`crate::agent::Agent::recover_reasoning_only_stop`]).
-//! - Extract ([`RetryPolicy::extract`]) — 3 attempts on a 1–5 s band: delivery waits on a `send`
-//!   schema transformation, so its caller also bounds the whole operation with a deadline
-//!   ([`crate::extract::DEADLINE`]).
-//!
-//! Per-attempt timeout semantics come from [`Provider::chat_scoped`]: the header wait (TTFB) and
-//! each body-read chunk wait are bounded by the 600 s idle timeout, resetting while data flows — a
-//! healthy-but-slow generation is never cut, a stalled attempt is aborted and retried.
-//!
-//! Every failed attempt produces a [`RetryFailureRecord`] appended to the in-memory failure trail;
-//! terminal exhaustion surfaces it through [`RetryExhausted`], which feeds the live `llm_requests`
-//! stats rows. Every failed attempt of a metadata-carrying operation also persists one
-//! `llm_failures` row, grouped by a per-operation id — see [`RetryLoop::record`].
+//! The TTFB and body-read waits are bounded by the 600 s idle timeout, resetting while data flows;
+//! every failed attempt appends a [`RetryFailureRecord`] to the trail, and a metadata-carrying
+//! operation also persists one `llm_failures` row per attempt.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -68,43 +39,38 @@ pub(crate) const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 13;
 const DEFAULT_RETRY_BASE_BACKOFF_MS: u64 = 5_000;
 const DEFAULT_RETRY_MAX_BACKOFF_MS: u64 = 60_000;
 
-/// Joint-verdict synthesis schedule: total calls (1 synthesis + up to N-1 repair rounds; default 3,
-/// the lower edge of the approved 3–5 band), 30–45 s backoff band (±25% jitter on sleeps).
+/// Synthesis schedule: total calls (1 synthesis + up to N-1 repair rounds), 30–45 s backoff band.
 const DEFAULT_SYNTHESIS_MAX_ATTEMPTS: u32 = 3;
 const DEFAULT_SYNTHESIS_BASE_BACKOFF_MS: u64 = 30_000;
 const DEFAULT_SYNTHESIS_MAX_BACKOFF_MS: u64 = 45_000;
 
-/// Fail-open comment-extraction attempt budget — see [`RetryPolicy::comment`].
+/// Fail-open comment-extraction attempt budget.
 const DEFAULT_COMMENT_MAX_ATTEMPTS: u32 = 3;
 
-/// Reasoning-only-stop continuation schedule: up to 3 appended-only re-requests after the original
-/// in-class response, so a stuck reasoning-only model fails the turn safely. Each attempt is a
-/// single `chat_scoped` call (no inner transport retry — the appended tail makes every new
-/// reasoning state a fresh request; retryable transport errors re-send the identical bytes).
+/// Continuation schedule: up to 3 appended-only re-requests, so a stuck reasoning-only model fails
+/// the turn safely.
 const DEFAULT_CONTINUATION_MAX_ATTEMPTS: u32 = 3;
 
-/// The `extract` transformation's attempt budget — see [`RetryPolicy::extract`].
+/// The `extract` transformation's attempt budget.
 const DEFAULT_EXTRACT_MAX_ATTEMPTS: u32 = 3;
 
-/// The single timeout governing every LLM chat request — the response-header wait (TTFB) and each
-/// body-read chunk wait, resetting while data flows. A stalled attempt is aborted at 600 s and
-/// retried; a healthy-but-slow generation is never cut. No total request timeout applies.
+/// The single timeout governing every LLM chat request: the TTFB wait and each body-read chunk
+/// wait, resetting while data flows. A stalled attempt is aborted and retried; a slow-but-healthy
+/// generation is never cut.
 pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Lower clamp for Retry-After honouring.
 const RETRY_AFTER_MIN_MS: u64 = 5_000;
-/// Upper clamp for Retry-After honouring — 60 s across all scoped retry paths.
+/// Upper clamp for Retry-After honouring — 60 s on every scoped path.
 pub(crate) const RETRY_AFTER_MAX_MS: u64 = 60_000;
 
-// Retry tunables snapshotted at operation start. Hot-reload mid-retry must not change the schedule
-// — callers snapshot once and reuse. Invalid configured values fall back to defaults.
+// Snapshotted at operation start, so a hot reload mid-retry cannot change the schedule; invalid
+// configured values fall back to defaults.
 #[derive(Debug, Clone)]
 pub(crate) struct RetryPolicy {
     /// Total loop attempts (default 13). The operation makes at most this many provider HTTP calls.
     pub max_attempts: u32,
-    /// Base backoff in milliseconds (default 5000).
     pub base_backoff_ms: u64,
-    /// Backoff cap in milliseconds (default 60000).
     pub max_backoff_ms: u64,
 }
 
@@ -123,9 +89,8 @@ impl RetryPolicy {
         Self::default().apply_test_override()
     }
 
-    /// The joint-verdict synthesis policy. `synthesis_max_attempts` is the TOTAL call count: 1
-    /// synthesis + up to N-1 repair rounds. Bounded so a bad grouping pass degrades to the
-    /// deterministic fallback comment after at most 3 calls.
+    /// The synthesis policy: `synthesis_max_attempts` is the TOTAL call count (1 synthesis + N-1
+    /// repair rounds).
     #[must_use]
     pub(crate) fn synthesis() -> Self {
         Self {
@@ -136,9 +101,8 @@ impl RetryPolicy {
         .apply_test_override()
     }
 
-    /// Build the comment-only extraction policy for fail-open callers: the caller falls back to raw
-    /// text on failure, so a bounded attempt count avoids stalling the pipeline for a non-critical
-    /// operation (the 13-attempt budget is for verdict gates).
+    /// The comment-only extraction policy: a bounded count avoids stalling the pipeline (the
+    /// 13-attempt budget is for verdict gates).
     #[must_use]
     pub(crate) fn comment() -> Self {
         Self {
@@ -149,11 +113,8 @@ impl RetryPolicy {
         .apply_test_override()
     }
 
-    /// The reasoning-only-stop continuation policy: bounded recovery for an empty-content/no-tool
-    /// response. Mirrors [`Self::comment`]'s 3 attempts. No inter-attempt sleep — the appended-only
-    /// tail makes each new reasoning state a fresh request with a byte-stable prefix (retryable
-    /// transport errors re-send the identical bytes; non-retryable ones break immediately). The
-    /// backoff fields are unused here.
+    /// The continuation policy. No inter-attempt sleep: the appended-only tail keeps the prefix
+    /// byte-stable.
     #[must_use]
     pub(crate) fn continuation() -> Self {
         Self {
@@ -164,10 +125,7 @@ impl RetryPolicy {
         .apply_test_override()
     }
 
-    /// The `extract` transformation's policy: 3 attempts on a short ladder, because delivery waits
-    /// on it. The whole operation is bounded by its own deadline (see
-    /// [`crate::extract::DEADLINE`]), so the ladder only has to keep a parse failure from costing
-    /// the same wait twice.
+    /// The `extract` policy: 3 attempts on a short ladder, because delivery waits on it.
     #[must_use]
     pub(crate) fn extract() -> Self {
         Self {
@@ -178,9 +136,8 @@ impl RetryPolicy {
         .apply_test_override()
     }
 
-    /// Test seam: in tests the override installed via [`swap_test_retry_policy`] takes precedence
-    /// over the hardcoded schedule, so retry-loop tests don't sleep for minutes. Poison-tolerant: a
-    /// failing test must not cascade. A no-op outside tests.
+    /// Test seam: an override installed via [`swap_test_retry_policy`] wins; poison-tolerant, and a
+    /// no-op outside tests.
     #[must_use]
     fn apply_test_override(self) -> Self {
         #[cfg(test)]
@@ -194,7 +151,6 @@ impl RetryPolicy {
 #[cfg(test)]
 static TEST_POLICY_OVERRIDE: std::sync::RwLock<Option<RetryPolicy>> = std::sync::RwLock::new(None);
 
-/// Read the installed test policy override, if any. Poison-tolerant.
 #[cfg(test)]
 fn test_override() -> Option<RetryPolicy> {
     let guard = TEST_POLICY_OVERRIDE.read().unwrap_poison();
@@ -209,13 +165,11 @@ pub(crate) fn swap_test_retry_policy(policy: RetryPolicy) -> Option<RetryPolicy>
     previous
 }
 
-/// Restore a previously swapped-out test retry-policy override.
 #[cfg(test)]
 pub(crate) fn restore_test_retry_policy(previous: Option<RetryPolicy>) {
     *TEST_POLICY_OVERRIDE.write().unwrap_poison() = previous;
 }
 
-/// A tiny retry policy for tests: 3 attempts, ~1 ms backoff.
 #[cfg(test)]
 pub(crate) fn tiny_test_policy() -> RetryPolicy {
     RetryPolicy {
@@ -225,9 +179,8 @@ pub(crate) fn tiny_test_policy() -> RetryPolicy {
     }
 }
 
-/// The canonical backoff sleep sequence (ms) for a policy: pure doubling from `base_backoff_ms`,
-/// capped at `max_backoff_ms`. The defaults (5000/60000) yield the agent-loop schedule
-/// 5/10/20/40/60/60… s — total sleep 555 s over 13 attempts.
+/// The canonical backoff sequence (ms): pure doubling from `base_backoff_ms`, capped at
+/// `max_backoff_ms`.
 #[must_use]
 fn backoff_sequence(policy: &RetryPolicy) -> Vec<u64> {
     let sleeps = policy.max_attempts.saturating_sub(1) as usize;
@@ -239,17 +192,15 @@ fn backoff_sequence(policy: &RetryPolicy) -> Vec<u64> {
     seq
 }
 
-/// ±25% jitter around `base_ms`: random within [75%, 125%) so parallel agents retrying the same
-/// transient error don't synchronize. Jitter touches the SLEEP ONLY, never the request bytes. The
-/// modulo guard keeps 0/1 ms test schedules division-safe.
+/// ±25% jitter around `base_ms`, so parallel agents retrying the same error don't synchronize.
+/// Jitter touches the SLEEP ONLY, never the request bytes.
 #[must_use]
 fn jittered_backoff_ms(base_ms: u64) -> u64 {
     base_ms - base_ms / 4 + (rand::random::<u64>() % (base_ms / 2).max(1))
 }
 
-/// The actual sleep for one inter-attempt gap. Retry-After (when present) is authoritative and
-/// followed precisely, clamped to [5000 ms, 60000 ms]; otherwise ±25% jitter on the schedule
-/// backoff.
+/// The sleep for one gap: Retry-After when present, clamped to [5000 ms, 60000 ms]; else ±25%
+/// jitter on the schedule backoff.
 #[must_use]
 fn compute_sleep_ms(schedule_ms: u64, retry_after_ms: Option<u64>) -> u64 {
     if let Some(ra) = retry_after_ms {
@@ -259,60 +210,43 @@ fn compute_sleep_ms(schedule_ms: u64, retry_after_ms: Option<u64>) -> u64 {
     }
 }
 
-// Granular failure classification for the retry/error trail. `Membership`/`Completeness`/
-// `ContradictionAgents`/`ValidationOther` carry repair-validation semantics on the shared
-// provider-failure path: retryable, and only ever produced by the grouping core. `TruncatedOutput`
-// marks an output-token-limit truncation (finish_reason "length") — retryable with shorten
-// feedback. The terminal split (`InvalidRequest`/`ContentRejection`/`Guardrail`) exists so a
-// rejection the provider will repeat for the same bytes stops after one attempt instead of burning
-// the whole budget: `Parse` used to absorb them all, which made every 2xx-with-an-error-body
-// request look like a transient malformed envelope.
+// Failure classification. The repair-validation variants are retryable and only ever produced by
+// the grouping core; the terminal split exists so a rejection the provider would repeat for the
+// same bytes stops after one attempt.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailureClass {
-    /// Network/transport error (connection reset, timeouts, 5xx, 429) — overload and upstream
-    /// unavailability included; all retryable.
+    /// Network/transport error (connection reset, timeouts, 5xx, 429) — overload included;
+    /// retryable.
     Transport,
-    /// The router answered that no provider can serve this model. Provider-side and retryable: the
-    /// request is fine and the same bytes succeed once a provider is back, so it must never be
-    /// terminal and must never suppress dead-session recovery.
+    /// No provider can serve this model. Retryable, and it must never be terminal nor suppress
+    /// dead-session recovery.
     Unavailable,
-    /// Server truncated the response envelope: body-read error or content-length mismatch (the
-    /// "error reading response body" / "EOF while parsing" defect class).
+    /// Server truncated the response envelope: body-read error or content-length mismatch.
     TruncatedEnvelope,
-    /// Response body read fully but JSON did not parse (LLM format issue).
     Parse,
-    /// Parsed, but a validation hook rejected the value (e.g. verdict score outside [0,10]).
     OutOfRangeScore,
-    /// Parsed, but a caller-supplied JSON schema rejected the value's shape
-    /// ([`crate::extract`]) — a mismatch, not a score.
+    /// Parsed, but a caller-supplied JSON schema rejected the value's shape.
     SchemaMismatch,
-    /// Repair-round group rejected: a member's item id is out of range, or the member was already
-    /// placed in a frozen group / pinned by an accepted contradiction reference.
+    /// Repair-round group rejected: an item id out of range, or already placed in a frozen group.
     Membership,
-    /// Repair-round proposal silently dropped unfrozen items (incomplete coverage).
     Completeness,
-    /// A proposed contradiction/reference lacks ≥2 distinct cited agents.
     ContradictionAgents,
-    /// A validation rejection outside the granular categories (empty heading/summary, malformed
-    /// structure, out-of-range group reference).
+    /// A validation rejection outside the granular categories.
     ValidationOther,
     /// Provider returned text cut at its output-token limit (finish_reason "length").
     TruncatedOutput,
-    /// Provider returned an empty text response.
     NoResponse,
-    /// The request itself is unacceptable: auth, invalid model, tool schema, context length,
-    /// billing/quota exhaustion. Terminal — the same bytes fail the same way.
+    /// The request itself is unacceptable: auth, model, tool schema, context length, billing.
+    /// Terminal.
     InvalidRequest,
-    /// The provider refused the request's *content* (content inspection, a leaked control token, a
-    /// content-policy violation). Terminal.
+    /// The provider refused the request's *content*. Terminal.
     ContentRejection,
     /// The provider's guardrail/safety layer refused to answer. Terminal.
     Guardrail,
-    /// Global shutdown fired mid-operation.
     Shutdown,
-    /// The operation's own wall-clock deadline was reached. Recorded where delivery waits on the
-    /// call: the budget is spent, so the attempts end and the answer is forwarded unchanged.
+    /// The operation's own deadline was reached: the budget is spent, so the answer is forwarded
+    /// unchanged.
     Deadline,
 }
 
@@ -329,19 +263,15 @@ impl FailureClass {
         )
     }
 
-    /// Whether re-sending the same request on the same history is pointless — the split the
-    /// dead-session poller needs before it restarts an agent that already failed this way. Derived
-    /// from [`Self::is_retryable`] so the two can never drift; a shutdown and a spent deadline are
-    /// not verdicts on the request.
+    /// Whether re-sending the same request is pointless — what the dead-session poller needs. A
+    /// shutdown and a spent deadline are not verdicts on the request.
     #[must_use]
     pub(crate) const fn is_deterministic(self) -> bool {
         !self.is_retryable() && !matches!(self, Self::Shutdown | Self::Deadline)
     }
 
-    /// Whether this failure means the provider could not serve the call — the set that starts a
-    /// provider's outage clock: transport and connection failures, timeouts, server-side errors,
-    /// rate limits, and the router's no-provider answer. A refusal, an invalid request, a truncated
-    /// or unparsable answer and a shutdown are not unavailability.
+    /// Whether the provider could not serve the call — the set that starts its outage clock:
+    /// transport failures, timeouts, server errors, rate limits, no-provider.
     #[must_use]
     pub(crate) const fn provider_unavailable(self) -> bool {
         matches!(self, Self::Transport | Self::Unavailable)
@@ -377,14 +307,11 @@ impl FailureClass {
 pub(crate) struct RetryFailureRecord {
     pub class: FailureClass,
     pub error_chain: String,
-    /// `choices[0].finish_reason` parsed from the envelope (best effort).
     pub finish_reason: Option<String>,
-    /// Retry-After value from the response, if any.
     pub retry_after_ms: Option<u64>,
 }
 
 impl RetryFailureRecord {
-    /// Build a record from a plain error (no envelope telemetry available).
     #[must_use]
     pub(crate) fn new_simple(
         class: FailureClass,
@@ -413,20 +340,14 @@ impl RetryFailureRecord {
     }
 }
 
-// Terminal failure of an outer retry loop: the per-attempt diagnostics trail plus the final
-// classification, so callers can fail open with a useful reason (consolidation) or write the last
-// raw text into a ticket comment (verdict extraction). `last_raw` is `Some(text)` when the last
-// COMPLETED attempt produced assistant text (`Some("")` for a tool-call final attempt) and `None`
-// when that attempt died before producing text — text from earlier attempts is never presented as
-// the last one.
+// Terminal failure of an outer retry loop: the trail plus the final classification. `last_raw` is
+// `Some` only when the last COMPLETED attempt produced text.
 #[derive(Debug, Clone)]
 pub(crate) struct RetryExhausted {
     pub failures: Vec<RetryFailureRecord>,
     pub final_class: FailureClass,
-    /// Last-attempt raw text (verdict-extraction ticket-comment dumps). See the type docs for the
-    /// precise "last completed attempt" semantics.
+    /// Last-attempt raw text.
     pub last_raw: Option<String>,
-    /// Human-readable terminal reason (identical to `Display`).
     pub detail: String,
 }
 
@@ -484,8 +405,7 @@ impl fmt::Display for RetryExhausted {
 impl std::error::Error for RetryExhausted {}
 
 /// Record the failure telemetry and return the terminal `Err` — the shared hard-fail tail of every
-/// retry-loop exit. Fail-open loops (research synthesis partial output, consensus repair fallback)
-/// deliberately bypass this helper.
+/// loop exit.
 pub(crate) fn fail_exhausted<T>(
     request: &ChatRequest,
     operation_started: Instant,
@@ -495,27 +415,23 @@ pub(crate) fn fail_exhausted<T>(
     Err(exhausted)
 }
 
-// Mutable per-operation state shared by the outer retry loops: the backoff schedule, the
-// per-attempt failure trail and Retry-After stickiness, so all loops cannot drift.
+// Mutable per-operation state shared by the outer retry loops, so none can drift.
 pub(crate) struct RetryLoop {
     policy: RetryPolicy,
     backoffs: Vec<u64>,
     failures: Vec<RetryFailureRecord>,
     last_retry_after: Option<u64>,
-    /// 1-based index the NEXT recorded failure gets. Only real failed attempts advance it —
-    /// `record_trail_only` appends do not, so a trail-only entry cannot inflate a later row's
-    /// index.
+    /// 1-based index the NEXT recorded failure gets; trail-only appends do not advance it.
     attempts_failed: u32,
-    /// `llm_failures` persistence context — `None` when the request carries no metadata (the gating
-    /// the `llm_requests` rows use) or when the loop was built without a request (tests).
+    /// `llm_failures` context — `None` when the request carries no metadata or the loop was built
+    /// without one.
     operation: Option<crate::stats::LlmOperationCtx>,
     /// Start of the in-flight attempt — seeds the next failure row's per-attempt duration.
     attempt_started: Option<Instant>,
 }
 
 impl RetryLoop {
-    /// Start a metadata-less operation (no `llm_failures` rows) — the pure schedule/trail core
-    /// behind [`RetryLoop::new_scoped`], also used by the schedule/trail tests.
+    /// Start a metadata-less operation (no `llm_failures` rows).
     #[must_use]
     fn new(policy: &RetryPolicy) -> Self {
         Self {
@@ -529,8 +445,8 @@ impl RetryLoop {
         }
     }
 
-    /// Start a scoped operation: per-attempt failures persist to `llm_failures` when the request
-    /// carries metadata (the same gating as the `llm_requests` row).
+    /// Start a scoped operation: failures persist to `llm_failures` when the request carries
+    /// metadata.
     #[must_use]
     pub(crate) fn new_scoped(policy: &RetryPolicy, request: &ChatRequest) -> Self {
         Self {
@@ -549,15 +465,13 @@ impl RetryLoop {
         !self.failures.is_empty()
     }
 
-    /// Mark the start of one attempt with the caller's instant — seeds the duration on the next
-    /// failure row (absent → NULL `attempt_duration_ms`).
+    /// Mark the start of one attempt, seeding the next failure row's duration.
     pub(crate) fn begin_attempt(&mut self, started: Instant) {
         self.attempt_started = Some(started);
     }
 
     /// Record a failed attempt: update the sticky Retry-After and persist one `llm_failures` row
-    /// (fail-open). A record without a Retry-After (parse / NoResponse) clears any stale value from
-    /// an earlier attempt. `attempt` is the 1-based sequential failure index within the operation.
+    /// (fail-open); no Retry-After clears any stale value.
     pub(crate) fn record(&mut self, rec: RetryFailureRecord) {
         self.last_retry_after = rec.retry_after_ms;
         self.attempts_failed = self.attempts_failed.saturating_add(1);
@@ -573,17 +487,14 @@ impl RetryLoop {
         self.failures.push(rec);
     }
 
-    /// Append a trail-only failure record — no `llm_failures` row. For synthetic entries that do
-    /// not correspond to a failed HTTP attempt (the consensus fallback keeps its trail non-empty
-    /// this way).
+    /// Append a trail-only failure record — no `llm_failures` row.
     pub(crate) fn record_trail_only(&mut self, rec: RetryFailureRecord) {
         self.last_retry_after = rec.retry_after_ms;
         self.failures.push(rec);
     }
 
-    /// Move `request` off a provider that has been unavailable for the whole window, for a ladder
-    /// that owns no [`crate::providers::selection::ProviderSelection`], keeping the recorded
-    /// operation in step.
+    /// Move `request` off a provider unavailable for the whole window, for a ladder that owns no
+    /// selection.
     pub(crate) fn retarget_after_failure(
         &mut self,
         class: FailureClass,
@@ -597,7 +508,6 @@ impl RetryLoop {
         }
     }
 
-    /// [`switch_provider`] for a ladder that owns its retry loop.
     pub(crate) fn switch_after_failure(
         &mut self,
         class: FailureClass,
@@ -607,11 +517,8 @@ impl RetryLoop {
         switch_provider(class, selection, request, self.operation.as_mut());
     }
 
-    /// Sleep between attempts, honouring the schedule and Retry-After;
-    /// `Err(FailureClass::Shutdown)` when the global shutdown token fires during the sleep.
-    /// `attempt` is the backoff-schedule index (`attempt - 1`) and the guard trigger (no sleep when
-    /// `attempt >= max_attempts`). Callers indexing by a separate counter (e.g. consecutive
-    /// transport failures) must add their own round-based guard.
+    /// Sleep between attempts, honouring the schedule and Retry-After; `Err(Shutdown)` when the
+    /// global token fires. `attempt` indexes the schedule and triggers the no-sleep guard.
     pub(crate) async fn sleep_between(&self, attempt: u32) -> Result<(), FailureClass> {
         if attempt >= self.policy.max_attempts {
             return Ok(());
@@ -624,8 +531,8 @@ impl RetryLoop {
         Ok(())
     }
 
-    /// Final classification when attempts are exhausted: the last recorded failure's class (or
-    /// [`FailureClass::Transport`] if none was recorded).
+    /// Final classification when attempts are exhausted: the last failure's class, else
+    /// [`FailureClass::Transport`].
     #[must_use]
     pub(crate) fn final_class(&self) -> FailureClass {
         self.failures
@@ -634,9 +541,8 @@ impl RetryLoop {
     }
 }
 
-/// Move `request` and `selection` off a provider that has been unavailable for the whole window and
-/// record the provider that now serves the attempt on `operation` — the one implementation of the
-/// gate-move-record pairing (see [`crate::providers::selection`]).
+/// Move `request` and `selection` off a provider unavailable for the whole window and record the
+/// new one.
 pub(crate) fn switch_provider(
     class: FailureClass,
     selection: &mut crate::providers::selection::ProviderSelection,
@@ -651,13 +557,8 @@ pub(crate) fn switch_provider(
     }
 }
 
-// The agent-loop LLM call with the outer retry loop. The request is byte-identical across ALL
-// attempts with ONE exception: the pinned provider moves only after
-// [`crate::providers::selection::MOVE_AFTER`] of provider unavailability — model, messages, tools,
-// max_tokens and reasoning_effort never change. Retries provider failures of any retryable class
-// (the 600 s idle timeout is the only per-attempt bound). Any `Ok` response is accepted — empty
-// text is a valid tool-call turn. A reasoning-only stop is NOT handled here: the caller classifies
-// and recovers it via bounded continuation before any persistence or display.
+// The agent-loop LLM call with the outer retry loop: byte-identical requests, and any `Ok` response
+// is accepted — empty text is a valid tool-call turn.
 pub(crate) async fn agent_chat(
     mut request: ChatRequest,
     selection: &mut crate::providers::selection::ProviderSelection,
@@ -680,10 +581,8 @@ pub(crate) async fn agent_chat(
                     let exhausted = RetryExhausted::new(loop_state.into_failures(), err.class);
                     return fail_exhausted(&request, operation_started, exhausted);
                 }
-                // Provider-side failure: the outage clock is already running (recorded at the
-                // outbound boundary). Retries stay on the pinned provider until its outage has
-                // lasted MOVE_AFTER; then the run continues on the first available provider from
-                // the top of the list. The retry ladder itself is untouched.
+                // The outage clock is already running: retries stay on the pinned provider until
+                // its outage has lasted MOVE_AFTER.
                 loop_state.switch_after_failure(err.class, selection, &mut request);
             }
         }
@@ -694,7 +593,6 @@ pub(crate) async fn agent_chat(
         }
     }
 
-    // Exhausted — report the last failure's class.
     let final_class = loop_state.final_class();
     let exhausted = RetryExhausted::new(loop_state.into_failures(), final_class);
     fail_exhausted(&request, operation_started, exhausted)
@@ -706,13 +604,11 @@ mod tests {
 
     #[tokio::test]
     async fn stale_retry_after_does_not_stick_across_failures() {
-        // A 429 Retry-After applies only to the sleep following the 429. A later failure without
-        // one must clear it — otherwise a stale value wastes up to 60 s of the retry budget per
-        // occurrence.
+        // A 429's Retry-After applies only to the sleep following it; a later failure without one
+        // must clear it.
         let policy = tiny_test_policy();
         let mut loop_state = RetryLoop::new(&policy);
 
-        // 429-style failure carries a Retry-After.
         let rec = RetryFailureRecord::new_simple(
             FailureClass::Transport,
             &anyhow::anyhow!("429 rate limited"),
@@ -721,7 +617,6 @@ mod tests {
         loop_state.record(rec);
         assert_eq!(loop_state.last_retry_after, Some(60_000));
 
-        // A later parse/NoResponse failure has no Retry-After → clears it.
         let rec = RetryFailureRecord::new_simple(
             FailureClass::NoResponse,
             &anyhow::anyhow!("empty response"),
@@ -735,7 +630,7 @@ mod tests {
     }
 
     /// A terminal class stops the loop after ONE attempt: the provider would refuse the same bytes
-    /// again, so burning the 13-attempt budget (ten minutes plus billing) is pure loss.
+    /// again.
     #[tokio::test]
     #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
     async fn a_terminal_class_stops_after_one_attempt() {
@@ -768,9 +663,8 @@ mod tests {
         }
     }
 
-    /// The one permitted change between attempts: the pinned provider moves only once its outage
-    /// has outlasted [`crate::providers::selection::MOVE_AFTER`]. Before that, retries stay on it;
-    /// after a move, the following attempt carries the new provider in the request bytes.
+    /// The one permitted change between attempts: the pinned provider moves once its outage has
+    /// outlasted [`crate::providers::selection::MOVE_AFTER`].
     #[tokio::test]
     #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
     async fn a_run_leaves_a_dead_provider_only_after_move_after() {

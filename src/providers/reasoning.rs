@@ -1,11 +1,6 @@
-//! Reasoning / chain-of-thought plaintext extraction and OpenAI-compatible replay helpers.
-//!
-//! These process model-provided reasoning data — OpenRouter-style `reasoning_details` JSON,
-//! inline `think` tags, and merged `reasoning_content` / `reasoning` strings — into
-//! human-readable plaintext for display or API roundtrip synthesis.
-//!
-//! Roundtrip helpers preserve thinking across OpenAI-compatible APIs: `OpenRouter` uses
-//! `reasoning` and `reasoning_details`; DeepSeek-native uses `reasoning_content`.
+//! Reasoning plaintext extraction and OpenAI-compatible replay helpers. Roundtrip helpers preserve
+//! thinking: `OpenRouter` uses `reasoning` and `reasoning_details`; DeepSeek-native
+//! `reasoning_content`.
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -48,8 +43,8 @@ fn append_plaintext_from_detail_item(out: &mut String, item: &Value) {
     }
 }
 
-/// Extract human-readable chain-of-thought from OpenRouter-style `reasoning_details` JSON.
-/// Handles `reasoning.text`, `reasoning.summary` and similar `type` strings; skips encrypted blobs.
+/// Extract chain-of-thought plaintext from OpenRouter-style `reasoning_details`. Handles
+/// `reasoning.text`, `reasoning.summary` and similar `type` values; encrypted blobs are skipped.
 #[must_use]
 fn plaintext_from_reasoning_details(details: &Value) -> String {
     let mut out = String::new();
@@ -65,10 +60,8 @@ fn plaintext_from_reasoning_details(details: &Value) -> String {
     out
 }
 
-/// Strip `think`-tag reasoning blocks from model output. Some models (e.g. `MiniMax`) embed
-/// their reasoning inline in `content` instead of the `reasoning_content` field.
-///
-/// `None` when stripping leaves an empty string (the model emitted only wrapped reasoning).
+/// Strip `think`-tag reasoning from model output — some models (e.g. `MiniMax`) embed it inline in
+/// `content` instead of the `reasoning_content` field. `None` when only wrapped reasoning was left.
 #[must_use]
 pub(crate) fn strip_think_tags(s: &str) -> Option<String> {
     static THINK_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -82,8 +75,7 @@ pub(crate) fn strip_think_tags(s: &str) -> Option<String> {
     }
 }
 
-/// Prefer `reasoning_content`, then `reasoning`. **Display / effective text only** — never use
-/// for API replay fields.
+/// Prefer `reasoning_content`, then `reasoning`. **Display only**, never for API replay.
 fn merged_reasoning_string(
     reasoning_content: Option<String>,
     reasoning: Option<String>,
@@ -93,7 +85,6 @@ fn merged_reasoning_string(
         .or_else(|| reasoning.filter(|s| !s.trim().is_empty()))
 }
 
-/// Human-readable thinking line for UI (merges plaintext fields; extracts from details when needed).
 #[must_use]
 pub(crate) fn plaintext_for_display(reasoning: Option<&Reasoning>) -> Option<String> {
     let r = reasoning?;
@@ -105,7 +96,7 @@ pub(crate) fn plaintext_for_display(reasoning: Option<&Reasoning>) -> Option<Str
     })
 }
 
-/// True when `reasoning_details` carries at least one block worth replaying (non-empty array, etc.).
+/// True when `reasoning_details` carries a block worth replaying.
 fn details_has_preservable_blocks(details: &Value) -> bool {
     match details {
         Value::Array(a) => !a.is_empty(),
@@ -114,12 +105,8 @@ fn details_has_preservable_blocks(details: &Value) -> bool {
     }
 }
 
-/// Plain `reasoning_content` string to store on assistant messages and send back to the API.
-///
-/// When the model only streams structured `reasoning_details`, `DeepSeek` behind `OpenRouter`
-/// still expects a `reasoning_content` field on **tool-call** turns — derive text from details,
-/// or send an empty string when they exist but are not textual or when the API returned an
-/// **empty** `reasoning` placeholder.
+/// Plain `reasoning_content` to store and send back: `DeepSeek` behind `OpenRouter` expects the
+/// field on **tool-call** turns even when the model only streams `reasoning_details`.
 fn reasoning_plaintext_for_roundtrip(
     explicit: Option<&str>,
     details: Option<&Value>,
@@ -143,10 +130,8 @@ fn reasoning_plaintext_for_roundtrip(
     None
 }
 
-/// Augment reasoning fields for replay, filling `reasoning_content` when missing.
-///
-/// `DeepSeek` (and some OpenRouter-routed thinking models) reject follow-up requests unless
-/// prior assistant turns echo chain-of-thought in `reasoning_content`.
+/// Fill `reasoning_content` when missing: `DeepSeek` (and some OpenRouter thinking models) reject
+/// follow-ups unless prior assistant turns echo their chain-of-thought there.
 pub(crate) fn native_reasoning_triple_for_replay(
     reasoning: Option<&Reasoning>,
     has_tool_calls: bool,
@@ -174,7 +159,7 @@ fn json_reasoning_details(value: &Value) -> Option<Value> {
         .filter(|v| !v.is_null())
 }
 
-/// Lossless string field: key must be present with a JSON string value (including `""`).
+/// Lossless: the key must be present as a JSON string.
 fn json_string_field_if_present(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)
@@ -182,7 +167,6 @@ fn json_string_field_if_present(value: &Value, key: &str) -> Option<String> {
         .map(std::string::ToString::to_string)
 }
 
-/// Read `reasoning`, `reasoning_content`, and `reasoning_details` exactly as stored on assistant JSON.
 pub(crate) fn json_lossless_assistant_reasoning_fields(
     value: &Value,
 ) -> (Option<String>, Option<String>, Option<Value>) {
@@ -220,8 +204,7 @@ fn augment_replay_payload_reasoning_content(payload: &mut Value, has_tool_calls:
 
     let content = match reasoning_content {
         Some(s) => s,
-        // reasoning was entirely absent but tool calls exist → DeepSeek still expects
-        // `reasoning_content: ""` on the wire.
+        // No reasoning but tool calls exist: DeepSeek still expects `""` on the wire.
         None if has_tool_calls && explicit.is_none() && details.is_none() => String::new(),
         None => return,
     };
@@ -234,7 +217,6 @@ fn augment_replay_payload_reasoning_content(payload: &mut Value, has_tool_calls:
     }
 }
 
-/// Build assistant replay payload with reasoning fields preserved for roundtrip.
 #[must_use]
 pub(crate) fn assistant_replay_payload(
     text: Option<&str>,
@@ -276,9 +258,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A replayed assistant turn with tool calls always carries `reasoning_content`: synthesized
-    /// from the details when there are any, empty when there is nothing to say, absent only when
-    /// the reasoning slot holds nothing textual.
+    /// A replayed tool turn always carries `reasoning_content`: from the details, empty when there
+    /// is nothing to say, absent only when the slot is empty.
     #[test]
     fn assistant_replay_carries_reasoning_content_for_tool_turns() {
         let tc = ToolCall {
@@ -330,7 +311,6 @@ mod tests {
             "details with no text cannot synthesize content, and the field is not invented"
         );
 
-        // The triple a native replay frame is built from.
         let reasoning = Reasoning::from_optional_parts(Some("openrouter".into()), None, None)
             .expect("reasoning");
         let (r, rc, rd) = native_reasoning_triple_for_replay(Some(&reasoning), true);

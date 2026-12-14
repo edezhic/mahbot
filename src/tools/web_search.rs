@@ -1,12 +1,6 @@
-//! The `web_search` tool: one query against a chosen backend (DeepSeek or Exa), and the
-//! per-session expand-id cache that tool instance owns.
-//!
-//! Not workspace file search (`tools::search`) and not link enrichment — this tool reaches the
-//! public web. The cache is deliberately session-scoped: a new tool instance starts empty, and an
-//! expand id is valid only in the session that earned it.
-//!
-//! A search flagged `pictures` also lists pictures of the results' subjects — discovery only,
-//! never an attached image: the agent fetches what it wants.
+//! The `web_search` tool: one query against a chosen backend (DeepSeek or Exa), plus the
+//! session-scoped expand-id cache — an id is valid only in the session that earned it. A search
+//! flagged `pictures` lists pictures of the results' subjects, discovery only.
 
 use crate::Tool;
 use async_trait::async_trait;
@@ -25,13 +19,12 @@ pub enum WebSearchBackend {
     Exa { key: String },
 }
 
-/// DeepSeek's stand-alone search endpoint (fixed, not owner-editable).
+/// DeepSeek's search endpoint (fixed, not owner-editable).
 const DEEPSEEK_SEARCH_ENDPOINT: &str = "https://api.deepseek.com/v1/tools/search";
 
 const RESULTS_PER_SEARCH: usize = 10;
 
-/// DeepSeek's documented query ceiling, in Unicode characters. A longer query is refused before
-/// a request is made.
+/// DeepSeek's query ceiling, in Unicode characters.
 const DEEPSEEK_MAX_QUERY_CHARS: usize = 128;
 
 #[derive(Serialize)]
@@ -47,7 +40,6 @@ struct DeepSeekSearchResponse {
     results: Vec<DeepSeekResult>,
 }
 
-/// `snippet` is the one-line description shown under a link; the provider's own wording.
 #[derive(Deserialize, Debug)]
 struct DeepSeekResult {
     title: Option<String>,
@@ -58,7 +50,6 @@ struct DeepSeekResult {
     content: Option<String>,
 }
 
-/// The DeepSeek search body. `need_content` is what makes a result's page text available.
 fn deepseek_request_body(query: &str) -> DeepSeekSearchRequest<'_> {
     DeepSeekSearchRequest {
         query,
@@ -79,7 +70,6 @@ fn deepseek_rows(results: Vec<DeepSeekResult>) -> Vec<SearchRow> {
         .collect()
 }
 
-/// Refuse a query DeepSeek would reject anyway, before a request is made.
 fn deepseek_query_limit(query: &str) -> anyhow::Result<()> {
     let chars = query.chars().count();
     if chars > DEEPSEEK_MAX_QUERY_CHARS {
@@ -103,7 +93,6 @@ where
 #[derive(Serialize)]
 struct ExaContentsOptions {
     text: bool,
-    /// The picture route: `imageLinks` makes Exa attach the per-picture list.
     #[serde(skip_serializing_if = "Option::is_none")]
     extras: Option<ExaExtrasOptions>,
 }
@@ -116,16 +105,13 @@ struct ExaExtrasOptions {
     rich_image_links: usize,
 }
 
-/// Exa's everyday search mode: fast and cheap. `lite` rejects any request field the mode does
-/// not carry.
+/// Exa's everyday mode; `lite` rejects any field it does not carry.
 const EXA_SEARCH_MODE: &str = "lite";
 
-/// The mode a picture search uses: the documented default, and the only one that carries
-/// `imageLinks`.
+/// The only mode that carries `imageLinks`.
 const EXA_PICTURE_SEARCH_MODE: &str = "auto";
 
-/// Pictures requested per result. They are free within the search price, and a result keeps the
-/// first one that passes verification.
+/// Pictures requested per result; the first that verifies is kept.
 const PICTURES_PER_RESULT: usize = 3;
 
 #[derive(Serialize)]
@@ -174,8 +160,6 @@ struct SearchRow {
     title: Option<String>,
     url: String,
     text: Option<String>,
-    /// The one-line description rendered under the link. DeepSeek supplies one (its `snippet`);
-    /// Exa's results carry none.
     description: Option<String>,
 }
 
@@ -184,27 +168,25 @@ struct SearchAnswer {
     pictures: Pictures,
 }
 
-/// A picture of a result's subject: offered by the backend, then verified by a fetch.
 struct Picture {
-    /// The address, exactly as the backend returned it: the agent fetches it.
     url: String,
     description: String,
     page: String,
 }
 
 enum Pictures {
-    /// The call did not ask for pictures; output is exactly what it always was.
+    /// Pictures were not asked for; output is unchanged.
     NotRequested,
-    /// The call asked and the picture part failed — the backend refused it, or the fetch did.
+    /// Pictures were asked for and failed.
     Unavailable,
     Usable(Vec<Picture>),
 }
 
-/// Smallest size a subject picture may have. Below it the image is a logo, an icon or a sprite.
+/// Below this a picture is a logo, an icon or a sprite.
 const MIN_PICTURE_WIDTH: u32 = 200;
 const MIN_PICTURE_HEIGHT: u32 = 150;
 
-/// Address words for page furniture rather than the subject: logos, icons, avatars.
+/// Address words for page furniture rather than the subject.
 const FURNITURE_URL_TOKENS: &[&str] = &[
     "logo",
     "logos",
@@ -232,7 +214,7 @@ const FURNITURE_URL_TOKENS: &[&str] = &[
     "twitter",
 ];
 
-/// Alt/title words that admit the picture is not the subject.
+/// Alt/title words admitting the picture is not the subject.
 const FURNITURE_TEXT_TOKENS: &[&str] = &[
     "logo",
     "logos",
@@ -249,24 +231,19 @@ const FURNITURE_TEXT_TOKENS: &[&str] = &[
     "opengraph",
 ];
 
-/// Word-wise view of a URL or an alt text, lowercased.
 fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|token| !token.is_empty())
         .map(str::to_ascii_lowercase)
 }
 
-/// Whether an alt/title admits to page furniture instead of the subject.
 fn describes_furniture(text: &str) -> bool {
     tokens(text).any(|token| FURNITURE_TEXT_TOKENS.contains(&token.as_str()))
 }
 
-/// Whether a candidate can be the subject of its page, judged by the only facts a search response
-/// carries for free: its address and its alt/title text.
-///
-/// Every rule is a rejection. A list of logos is worse than no pictures at all, so anything
-/// ambiguous — a blank or non-web address, no descriptive text, a furniture word, a page that merely
-/// ends in an image name — is dropped here and, if it survives, verified against the image itself.
+/// Whether a candidate can be the subject of its page, judged by what a search response carries
+/// free: its address and alt/title text. Every rule is a rejection — a list of logos is worse than
+/// no pictures.
 fn candidate_is_plausible(url: &str, description: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
         return false;
@@ -274,13 +251,13 @@ fn candidate_is_plausible(url: &str, description: &str) -> bool {
     if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
-    // Words in the address are its identity; the query string is campaign tags.
+    // Address words are its identity; the query is campaign tags.
     let without_query = url.split(['#', '?']).next().unwrap_or(url);
     if tokens(without_query).any(|token| FURNITURE_URL_TOKENS.contains(&token.as_str())) {
         return false;
     }
     let path = parsed.path().to_ascii_lowercase();
-    // A wiki file (or map) page ends in an image name but is not the image.
+    // A wiki file page ends in an image name but is not one.
     if path.contains("wiki/file:") || path.contains("special:") {
         return false;
     }
@@ -295,7 +272,7 @@ fn candidate_is_plausible(url: &str, description: &str) -> bool {
     if description.is_empty() {
         return false;
     }
-    // A filename is not a description of what the picture shows.
+    // A filename does not describe the picture.
     if description.contains('/')
         || description
             .rsplit_once('.')
@@ -306,22 +283,19 @@ fn candidate_is_plausible(url: &str, description: &str) -> bool {
     !describes_furniture(description)
 }
 
-/// Whether an extension names an image this crate reads natively.
 fn is_picture_extension(extension: &str) -> bool {
     image::ImageFormat::from_extension(extension.trim())
         .is_some_and(|format| crate::util::image_format_native_label(format).is_some())
 }
 
-/// Byte cap of a verification fetch: enough header bytes for every format the crate reads.
+/// Byte cap of a verification fetch: every format's header fits.
 const PICTURE_PROBE_BYTES: usize = 64 * 1024;
 
-/// Budget for a verification fetch: image CDNs can take several seconds to answer even a range
-/// request (5.2 s measured on one host), and dropping a real picture for its host's latency is worse
-/// than waiting — only a flagged call pays this.
+/// Budget for a verification fetch: image CDNs take seconds even for a range request (5.2 s
+/// measured).
 const PICTURE_PROBE_TIMEOUT_SECS: u64 = 10;
 
-/// The probe client: it never follows a redirect — every hop would escape the address guard
-/// below — and its short timeout keeps a slow host from holding the search open.
+/// The probe client never follows a redirect — a hop would escape the address guard.
 fn probe_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -331,10 +305,8 @@ fn probe_http_client() -> &'static reqwest::Client {
     })
 }
 
-/// Whether a candidate address may be fetched at all: a plain web URL whose host resolves only
-/// to public addresses. Picture addresses come from indexed pages, and a page must not be able to
-/// point the daemon's fetch at an internal service — neither by naming one nor through a public
-/// name that resolves inward.
+/// Whether a candidate address may be fetched: a web URL whose host resolves only to public
+/// addresses, so a page cannot aim the daemon's fetch at an internal service.
 async fn probe_allowed(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
@@ -357,7 +329,7 @@ async fn probe_allowed(url: &str) -> bool {
         return false;
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    // Name resolution is blocking, so it runs off the async workers.
+    // Resolution is blocking, so it runs off the async workers.
     let Ok(resolved) = tokio::task::spawn_blocking(move || {
         (host.as_str(), port)
             .to_socket_addrs()
@@ -372,8 +344,7 @@ async fn probe_allowed(url: &str) -> bool {
     })
 }
 
-/// Whether an address belongs to the public internet rather than a local
-/// network, a device or a reserved range.
+/// Whether an address is public.
 fn is_public_ip(address: std::net::IpAddr) -> bool {
     match address {
         std::net::IpAddr::V4(v4) => {
@@ -385,8 +356,7 @@ fn is_public_ip(address: std::net::IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_documentation())
         }
-        // An IPv4-mapped address reaches the same IPv4 host, so it is judged as
-        // one — `::ffff:127.0.0.1` is loopback.
+        // An IPv4-mapped address reaches the same IPv4 host, so it is judged as one.
         std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => is_public_ip(std::net::IpAddr::V4(v4)),
             None => {
@@ -400,11 +370,10 @@ fn is_public_ip(address: std::net::IpAddr) -> bool {
     }
 }
 
-/// Redirect hops a probe follows, each checked by [`probe_allowed`] first — the client never follows
-/// one itself, so a hop cannot escape the guard.
+/// Redirect hops a probe follows, each checked by [`probe_allowed`] first.
 const PICTURE_PROBE_HOPS: usize = 3;
-/// The response for the first bytes of the picture at `url`, following up to [`PICTURE_PROBE_HOPS`]
-/// validated redirects: image CDNs commonly redirect to the host actually serving the bytes.
+/// The first bytes of the picture at `url`, following up to [`PICTURE_PROBE_HOPS`] validated
+/// redirects: CDNs commonly redirect to the host serving the bytes.
 async fn probe_response(url: &str) -> Option<reqwest::Response> {
     let client = probe_http_client();
     let mut target = reqwest::Url::parse(url).ok()?;
@@ -434,8 +403,7 @@ async fn probe_response(url: &str) -> Option<reqwest::Response> {
     None
 }
 
-/// Dimensions of the image at `url`, or `None` when it is not an image, does not fit the
-/// limits, or cannot be fetched.
+/// Dimensions of the image at `url`, or `None` when it is not one or does not fit.
 async fn probe_picture_dimensions(url: &str) -> Option<(u32, u32)> {
     let mut response = probe_response(url).await?;
     let is_image = response
@@ -467,13 +435,11 @@ async fn probe_picture_dimensions(url: &str) -> Option<(u32, u32)> {
         .ok()
 }
 
-/// Confirm a picture really is an image at the size bar, keeping its address.
 async fn verify_picture(picture: Picture) -> Option<Picture> {
     let (width, height) = probe_picture_dimensions(&picture.url).await?;
     (width >= MIN_PICTURE_WIDTH && height >= MIN_PICTURE_HEIGHT).then_some(picture)
 }
 
-/// Verify one group of candidates — one result's pictures — and keep the first that passes.
 async fn first_verified(group: Vec<Picture>) -> Option<Picture> {
     for picture in group {
         if let Some(picture) = verify_picture(picture).await {
@@ -483,7 +449,7 @@ async fn first_verified(group: Vec<Picture>) -> Option<Picture> {
     None
 }
 
-/// Verify groups concurrently — at most one picture each — and keep the first that passes.
+/// Verify groups concurrently, keeping the first that passes.
 async fn verified_pictures(groups: Vec<Vec<Picture>>, cap: usize) -> Vec<Picture> {
     let mut seen = HashSet::new();
     futures_util::future::join_all(groups.into_iter().map(first_verified))
@@ -502,7 +468,6 @@ pub(crate) struct CachedResult {
     pub(crate) text: String,
 }
 
-/// In-memory cache shared between web search backends.
 pub(crate) struct WebSearchCache {
     cache: RwLock<HashMap<u64, CachedResult>>,
     next_id: AtomicU64,
@@ -549,13 +514,12 @@ impl WebSearchCache {
         ))
     }
 
-    /// Return the current counter value for expand-ID range checking.
     pub(crate) fn next_counter(&self) -> u64 {
         self.next_id.load(Ordering::Relaxed)
     }
 }
 
-/// Check a web search API response for HTTP errors and extract structured details from the body.
+/// Turn a failed response into an error, preferring the provider's detail.
 pub(crate) async fn check_search_error(
     response: reqwest::Response,
 ) -> anyhow::Result<reqwest::Response> {
@@ -566,7 +530,7 @@ pub(crate) async fn check_search_error(
     let status = response.status();
     let body = crate::util::http::read_error_body(response, "search").await;
 
-    // APIs return structured JSON errors — try to extract for a better message.
+    // APIs return structured JSON errors — extract one for the message.
     if let Some(error_msg) = search_error_detail(&body) {
         anyhow::bail!("search failed: {error_msg}");
     }
@@ -629,20 +593,18 @@ impl WebSearchCache {
     }
 }
 
-/// Web search tool: one text backend, plus the Exa key pictures go to.
+/// Web search tool: one text backend, plus the Exa key for pictures.
 pub struct WebSearchTool {
     text: WebSearchBackend,
-    /// The Exa key a search asking for pictures goes to. Only Exa supplies pictures.
+    /// The Exa key pictures go to.
     pictures: Option<String>,
     cache: WebSearchCache,
 }
 
 impl WebSearchBackend {
-    /// The providers' own words, for the settings read-back.
     pub(crate) const DEEPSEEK: &str = "deepseek";
     pub(crate) const EXA: &str = "exa";
 
-    /// The provider's own word, for the settings read-back.
     const fn name(&self) -> &'static str {
         match self {
             Self::DeepSeek { .. } => Self::DEEPSEEK,
@@ -651,14 +613,12 @@ impl WebSearchBackend {
     }
 }
 
-/// What the stored choice resolves to, for the settings read-back: the text backend's name, and
-/// the backend pictures get — [`WebSearchBackend::EXA`] when they go to the Exa key, `None` when
-/// they fall back to the text one. `None` for the whole call when the agents get no search tool at
-/// all. [`WebSearchTool::from_config`] is the one decision point, so a read-back cannot describe a
-/// toolset the product does not build.
+/// What the stored choice resolves to, for the settings read-back: the text backend's name and the
+/// backend pictures get, `None` when no search tool is built. [`WebSearchTool::from_config`] is the
+/// one decision point.
 ///
-/// The raw rows are normalised first — empty means absent, the way the accessors read them — since
-/// a value the owner just cleared is `Some("")` in the live snapshot until the next reload.
+/// Rows are normalised first — empty means absent — since a just-cleared value is `Some("")` in the
+/// live snapshot until the next reload.
 #[must_use]
 pub(crate) fn backends_in_use(
     provider: Option<&str>,
@@ -674,7 +634,7 @@ pub(crate) fn backends_in_use(
         exa_key.and_then(|key| crate::config::trimmed_or_none(&key)),
     )?;
     let text = tool.text.name();
-    // Only Exa supplies pictures, so a picture key means the pictures go to Exa.
+    // Only Exa supplies pictures, so a picture key means Exa.
     let pictures = tool.pictures.is_some().then_some(WebSearchBackend::EXA);
     Some((text, pictures))
 }
@@ -689,7 +649,6 @@ impl WebSearchTool {
         }
     }
 
-    /// Resolve the stored choice into the two capabilities.
     #[must_use]
     pub(crate) fn from_config(
         provider: Option<&str>,
@@ -728,8 +687,7 @@ impl WebSearchTool {
         }
     }
 
-    /// A search, with the one recovery rule: a picture call whose picture part failed still answers
-    /// with its text.
+    /// A picture call whose pictures failed still answers with its text.
     async fn search(&self, query: &str, pictures: bool) -> anyhow::Result<SearchAnswer> {
         let Some(key) = self.pictures.as_deref().filter(|_| pictures) else {
             return self.text_answer(query).await;
@@ -745,7 +703,7 @@ impl WebSearchTool {
         }
     }
 
-    /// One DeepSeek search. The provider's own query ceiling is enforced first.
+    /// One DeepSeek search; its query ceiling is enforced first.
     async fn deepseek_answer(&self, key: &str, query: &str) -> anyhow::Result<SearchAnswer> {
         deepseek_query_limit(query)?;
 
@@ -765,7 +723,7 @@ impl WebSearchTool {
         })
     }
 
-    /// One Exa search: rows, plus one group of picture candidates per result.
+    /// One Exa search: rows, plus picture candidates per result.
     async fn exa_answer(
         &self,
         key: &str,
@@ -804,7 +762,7 @@ impl WebSearchTool {
         Ok(SearchAnswer { rows, pictures })
     }
 
-    /// Render rows as the agent-facing search output: no-results message, then one line per result.
+    /// The agent-facing output: one line per result.
     async fn format_search_output(
         &self,
         query: &str,
@@ -845,7 +803,6 @@ impl WebSearchTool {
     }
 }
 
-/// The picture section of a search answer, or `None` when the call did not ask.
 fn picture_section(pictures: &Pictures) -> Option<String> {
     match pictures {
         Pictures::NotRequested => None,
@@ -869,12 +826,9 @@ fn picture_section(pictures: &Pictures) -> Option<String> {
     }
 }
 
-/// The Exa search body. A picture search leaves `lite` for the one documented
-/// mode that accepts `contents.extras`; a text search's body is untouched.
-///
-/// Neither backend's body carries a moderation switch: each keeps its own
-/// default when the field is absent, and a flagged call must not change the text
-/// results by switching filtering on for itself.
+/// The Exa search body: a picture search leaves `lite` for the one mode that accepts
+/// `contents.extras`. Neither body carries a moderation switch — a flagged call must not change the
+/// text results.
 fn exa_request_body(query: &str, pictures: bool) -> ExaSearchBody {
     ExaSearchBody {
         query: query.to_string(),
@@ -894,12 +848,8 @@ fn exa_request_body(query: &str, pictures: bool) -> ExaSearchBody {
     }
 }
 
-/// Every picture of one Exa result its alt text presents as the subject, best
-/// first: the first candidate verification accepts becomes that result's picture.
-///
-/// The same address can appear twice with different alt text, so an address the
-/// page labels as furniture anywhere is skipped even where another alt text
-/// reads like a subject.
+/// Every picture of one Exa result its alt text presents as the subject, best first. An address
+/// labelled as furniture anywhere is skipped everywhere.
 fn exa_picture_group(result: &ExaResult) -> Option<Vec<Picture>> {
     let links = &result.extras.rich_image_links;
     let page = result.url.trim();
@@ -935,8 +885,7 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> String {
-        // A tool with no picture backend must not promise pictures: the model
-        // would ask for something nothing here can produce.
+        // No picture backend: no picture promise.
         let mut description = crate::prompt::load_prompt("tool/web_search.md")
             .trim_end()
             .to_string();
@@ -944,7 +893,7 @@ impl Tool for WebSearchTool {
             description.push(' ');
             description.push_str(crate::prompt::load_prompt("tool/web_search_pictures.md").trim());
         }
-        // The on-demand pointer is last whatever the variant assembled above it.
+        // The on-demand pointer goes last.
         crate::tools::tool_reference::standing(self.name(), &description)
     }
 
@@ -976,8 +925,7 @@ impl Tool for WebSearchTool {
     }
 
     fn preserve_full_output(&self) -> bool {
-        // Search results can exceed the 5 KB budget — the LLM needs the
-        // relevant passages in full.
+        // Results can exceed the 5 KB budget — the LLM needs the passages in full.
         true
     }
 
@@ -991,11 +939,7 @@ impl Tool for WebSearchTool {
         args: serde_json::Value,
     ) -> anyhow::Result<String> {
         let (query, expand_id) = self.cache.validate_execute_args(&args)?;
-        // Read before the expand branch: a wrong-typed flag is a usage error on
-        // either kind of call, and `pictures` with `expand` is accepted and
-        // ignored — an expand call has no query to find pictures for. Without a
-        // picture backend the flag is not even parsed: the tool ignores it as if
-        // it were not sent.
+        // Read before the expand branch: a wrong-typed flag is a usage error on either call.
         let pictures =
             self.pictures.is_some() && super::get_opt_bool(&args, "pictures")?.unwrap_or(false);
 
@@ -1016,9 +960,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Guards the error-message cascade: a string `error`, a nested envelope's
-    /// `message`, the nested `raw`, and a body that is not JSON at all — the
-    /// caller then falls back to status plus body instead of claiming a detail.
+    /// Guards the error cascade: a string `error`, a nested `message`, the nested `raw`, and a
+    /// non-JSON body, which falls back to status plus body.
     #[test]
     fn the_error_detail_cascade_reads_a_string_message_raw_and_stops_at_non_json() {
         let cases: [(&str, &str, Option<&str>); 5] = [
@@ -1051,7 +994,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_probe_allowed_rejects_non_web_and_private_hosts() {
-        // Literal addresses only: a hostname case would put DNS in the test.
+        // Literal addresses only: a hostname would put DNS in the test.
         for url in [
             "https://93.184.216.34/hero.jpg",
             "http://8.8.8.8/hero.jpg",
@@ -1113,8 +1056,7 @@ mod tests {
                 .is_some()
         );
 
-        // No picture backend: the model must not be told about a capability
-        // nothing here can produce.
+        // No picture backend: no capability to advertise.
         let without = WebSearchTool::new(WebSearchBackend::DeepSeek { key: String::new() }, None);
         assert!(
             without.parameters_schema()["properties"]
@@ -1149,9 +1091,7 @@ mod tests {
                 }]),
             )
             .await;
-        // The page text is kept as found ...
         assert!(output.contains("api_key=abcdefgh12345678"), "{output}");
-        // ... and so is the picture address, with its page.
         assert!(output.contains(signed), "{output}");
         assert!(output.contains("(from https://site.test/page)"), "{output}");
         // Pictures never take expand ids: only the row was cached.
@@ -1191,8 +1131,7 @@ mod tests {
             refused.ends_with("Pictures unavailable for this query."),
             "{refused}"
         );
-        // A flagged call that found no text results still says what happened to
-        // its pictures instead of looking like a plain empty search.
+        // A flagged call with no text results still reports its pictures.
         let no_rows = tool
             .format_search_output("frogs", &[], Pictures::Usable(Vec::new()))
             .await;

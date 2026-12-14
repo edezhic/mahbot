@@ -1,20 +1,15 @@
 //! Burst collector for the Telegram inbound path.
 //!
 //! Telegram gives bots no "still typing" signal, so a short quiet window per account and chat is
-//! the only mechanism to fuse one burst into one request; the collector hands the parts to the
-//! pipeline in send order.
+//! the only way to fuse one burst into one request; parts reach the pipeline in send order.
 //!
-//! One quiet window is not enough on its own: a forwarded attachment reaches the collector only
-//! once its fetch has finished, while the comment that came with it opens a group whose much
-//! shorter window keeps running. The collector therefore holds a group while a message of the same
-//! sender in the same chat is still being prepared ([`Preparations`]), and takes the hold from
-//! that preparation — the mark is cleared before the part is handed over and the group's window
-//! starts at that clear, so the part lands inside it. The ceiling yields to a held group for the
-//! same reason. The wait is the preparation's own, bounded by the transfer, and the caps still
-//! bound the group's size whatever is being prepared for it.
+//! A forwarded attachment arrives only once its fetch has finished, while the comment that came
+//! with it opened a group whose much shorter window is running. So the collector holds a group
+//! while a message of the same sender in the same chat is still being prepared ([`Preparations`]),
+//! and the window starts when that mark clears. The ceiling yields to a held group for the same
+//! reason, and the caps still bound the group whatever is prepared for it.
 //!
-//! Every release — a lone message's included — is recorded durably (see
-//! [`BurstRecord`]).
+//! Every release — a lone message's included — is recorded durably ([`BurstRecord`]).
 
 use crate::channels::contract::{BurstRecord, ChannelMessage, IntakeJournal, UnwrapPoison};
 use crate::channels::telegram::{ListenerFrame, is_control_message};
@@ -29,13 +24,9 @@ const EXTENDED_WINDOW: Duration = Duration::from_secs(3);
 /// Hard ceiling from the group's first part, so a long stream still moves.
 const CEILING: Duration = Duration::from_secs(5);
 
-/// The windows one collector releases on ([`OpenGroup::due`]).
-///
-/// The production values are the constants above. A check shortens all three and keeps the order
-/// [`OpenGroup::due`] asserts — quiet, then the longer extended wait, then the ceiling that bounds
-/// both. The bounds a check's waits take move with them: a positive wait is a window away, and the
-/// negative cases hold for twice the ceiling the collector it watches really uses, so a shortened
-/// collector is observed against its own windows rather than production's.
+/// The windows one collector releases on ([`OpenGroup::due`]): the production constants above, or a
+/// check's shortened set, which keeps their order and observes its collector against its own
+/// windows.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Windows {
     pub(crate) quiet: Duration,
@@ -53,28 +44,22 @@ impl Default for Windows {
     }
 }
 
-/// Release the group as soon as it holds this many parts...
 const MAX_PARTS: usize = 6;
-/// ...or more than this many characters of raw part text. Enrichment is added after this check,
-/// so this bounds the user's own text; an attachment payload is bounded by the inbound limits of
-/// one message, exactly as it is without grouping.
+/// The most raw part text a group holds before release. Enrichment comes after this check, so it
+/// bounds the user's own text.
 const MAX_CHARS: usize = 4000;
 
-/// How far the listener may run ahead of the pipeline: a stalled pipeline backpressures the poll
-/// loop through the collector, while one poll's worth of slack absorbs a batch.
+/// How far the listener may run ahead of the pipeline; a stalled one backpressures the poll loop.
 pub(crate) const QUEUE_CAPACITY: usize = 100;
 
-/// The one attachment this listener is preparing right now, by sender and chat.
-///
-/// The mark is taken once the message is known to be an attachment and its sender and chat are
-/// resolved, and dropped when that call returns, so it covers the fetch and every refusal path in
-/// between. That pair's group is not released while the mark is on it.
+/// The one attachment this listener is preparing right now, by sender and chat. The mark is taken
+/// once the message is known to be an attachment and its pair resolved, and dropped when that call
+/// returns, so it covers the fetch and every refusal in between.
 #[derive(Debug)]
 pub(crate) struct Preparations {
-    /// The pair being prepared, if any. The listener prepares one message at a time.
     preparing: std::sync::Mutex<Option<(String, String)>>,
-    /// Signalled on every mark and clear. A `watch` rather than a `Notify` because what a waiter
-    /// acts on is the state: one that missed a change still reads it on its next pass.
+    /// Signalled on every mark and clear. A `watch` rather than a `Notify` because a waiter acts on
+    /// the state, which one that missed a change still reads.
     changed: tokio::sync::watch::Sender<()>,
 }
 
@@ -86,13 +71,11 @@ impl Preparations {
         }
     }
 
-    /// A receiver that resolves on every mark and clear.
     pub(crate) fn watch(&self) -> tokio::sync::watch::Receiver<()> {
         self.changed.subscribe()
     }
 
-    /// Mark `user`'s messages in `target` as being prepared until the returned
-    /// guard is dropped.
+    /// Mark `user`'s messages in `target` as being prepared until the guard is dropped.
     pub(crate) fn begin(&self, user: &str, target: &str) -> Preparation<'_> {
         let key = (user.to_string(), target.to_string());
         let replaced = self.preparing.lock().unwrap_poison().replace(key.clone());
@@ -115,13 +98,11 @@ impl Preparations {
             .is_some_and(|(u, t)| u.as_str() == user && t.as_str() == target)
     }
 
-    /// Signal the change, so a waiter re-reads the state.
     fn bump(&self) {
         self.changed.send_modify(|()| {});
     }
 }
 
-/// One preparation in flight; dropping it clears the mark.
 pub(crate) struct Preparation<'a> {
     preparations: &'a Preparations,
     key: (String, String),
@@ -130,7 +111,6 @@ pub(crate) struct Preparation<'a> {
 impl Drop for Preparation<'_> {
     fn drop(&mut self) {
         let mut preparing = self.preparations.preparing.lock().unwrap_poison();
-        // The mark is this guard's to clear, unless a later one has taken the pair over.
         if preparing.as_ref() == Some(&self.key) {
             *preparing = None;
         }
@@ -139,8 +119,7 @@ impl Drop for Preparation<'_> {
     }
 }
 
-/// One collected part: the message, and the moment the collector took it in — read here rather
-/// than at the release so the record names the part's own moment.
+/// One collected part with the moment it was taken in, so the record names the part's own moment.
 struct Part {
     message: ChannelMessage,
     taken_at: SystemTime,
@@ -155,18 +134,16 @@ impl Part {
     }
 }
 
-/// One burst: the parts of one account in one chat/thread, in send order. Messages the same
-/// account sends in two chats (or two forum topics) never land in one group.
+/// One burst: the parts of one account in one chat/thread, in send order.
 struct OpenGroup {
     parts: Vec<Part>,
     chars: usize,
     first_at: Instant,
     last_at: Instant,
-    /// A preparation of this group's sender was in flight while the group was open, so the group
-    /// is not due however long its own window runs.
+    /// A preparation of this sender was in flight, so the group is not due however long its window
+    /// runs.
     held: bool,
-    /// When the last preparation for this group's pair ended: the quiet window runs from there, so
-    /// a part that took seconds to fetch does not shorten the wait for the next message.
+    /// When the last preparation for this pair ended: the quiet window runs from there.
     held_until: Option<Instant>,
 }
 
@@ -183,8 +160,7 @@ impl OpenGroup {
         }
     }
 
-    /// `(user_name, reply_target)`. Every part of a group carries the same
-    /// addressing — it is the key — so the group stores no copy of it.
+    /// `(user_name, reply_target)`; every part shares this addressing, so the group keeps no copy.
     fn key(&self) -> (&str, &str) {
         let first = &self.parts[0].message;
         (first.user_name.as_str(), first.reply_target.as_str())
@@ -194,7 +170,6 @@ impl OpenGroup {
         self.key() == (part.user_name.as_str(), part.reply_target.as_str())
     }
 
-    /// Fold one more part in and report the cap it reached, if any.
     fn add(&mut self, part: ChannelMessage, now: Instant) -> Option<Release> {
         self.chars += part.content.chars().count();
         self.last_at = now;
@@ -208,18 +183,15 @@ impl OpenGroup {
         }
     }
 
-    /// The user is evidently still sending — the group already holds a second
-    /// part or forwarded content anywhere in it — so the extended window applies.
+    /// The user is evidently still sending, so the extended window applies.
     fn extended(&self) -> bool {
         self.parts.len() > 1 || self.parts.iter().any(|part| part.message.forwarded)
     }
 
-    /// When the group is due and which rule decides it: the window from the last part, or from the
-    /// end of the last preparation for this pair, and — for a group never held — the ceiling from
-    /// the first part (see the module doc).
+    /// When the group is due and which rule decides it: the window from the last part or the end of
+    /// the last preparation, and — for a group never held — the ceiling from the first part.
     fn due(&self, windows: &Windows) -> (Instant, Release) {
-        // The extended wait is the longer one on purpose — the user is evidently still sending —
-        // and the ceiling bounds both: out of order, the rules decide the other way round.
+        // The extended wait is the longer one on purpose, and the ceiling bounds both.
         debug_assert!(
             windows.quiet < windows.extended && windows.extended <= windows.ceiling,
             "the windows must stay in order: {windows:?}"
@@ -250,22 +222,14 @@ impl OpenGroup {
     }
 }
 
-/// What released a group: the `telegram_bursts.released_by` value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Release {
-    /// The short window a lone part that is not forwarded gets.
     Quiet,
-    /// The longer window once the group holds a second part or forwarded content.
     Extended,
-    /// The ceiling from the group's first part.
     Ceiling,
-    /// The group reached [`MAX_PARTS`].
     PartCap,
-    /// The group went over [`MAX_CHARS`].
     CharCap,
-    /// Control input in that chat released the group ahead of itself.
     Control,
-    /// An urgent message in that chat released the group and left with it.
     Urgent,
     Stop,
 }
@@ -291,9 +255,8 @@ struct Released {
 }
 
 impl Released {
-    /// The one message the burst becomes: the parts in send order, each keeping its own content,
-    /// markers, attachments and reply reference, plus the addressing the pipeline routes with,
-    /// taken from the newest part. A group of one is that message unchanged, moved not copied.
+    /// The one message the burst becomes: the parts in send order, each keeping its content,
+    /// markers, attachments and reply reference, plus the addressing, from the newest part.
     fn into_message(self) -> ChannelMessage {
         let parts: Vec<ChannelMessage> = self.parts.into_iter().map(|part| part.message).collect();
         match <[ChannelMessage; 1]>::try_from(parts) {
@@ -302,9 +265,7 @@ impl Released {
         }
     }
 
-    /// The durable record of this release (see [`IntakeJournal::record_burst`]).
     fn record(&self, released_at: SystemTime) -> BurstRecord {
-        // A released group always holds at least one part (see `OpenGroup`).
         let newest = self
             .parts
             .last()
@@ -335,8 +296,7 @@ impl Released {
     }
 }
 
-/// Collects one burst per account+chat. Every method takes the current instant, so the timing
-/// policy is testable without sleeping.
+/// Collects one burst per account+chat. Every method takes the instant, so the timing is testable.
 #[derive(Default)]
 struct Collector {
     open: Vec<OpenGroup>,
@@ -344,10 +304,9 @@ struct Collector {
 }
 
 impl Collector {
-    /// Add one part of an account's burst. Returns the group when it must be released now.
+    /// Add one part of an account's burst; the group when it must be released now.
     fn push(&mut self, part: ChannelMessage, now: Instant) -> Option<Released> {
         let Some(at) = self.open.iter().position(|group| group.matches(&part)) else {
-            // A fresh group holds this one part, so neither cap is reached yet.
             self.open.push(OpenGroup::new(part, now));
             return None;
         };
@@ -355,8 +314,8 @@ impl Collector {
         Some(self.take_at(at, release))
     }
 
-    /// Note the preparations in flight onto the open groups: a group whose pair is being prepared
-    /// is held, and one whose preparation has just ended takes its window from that moment.
+    /// Note the preparations in flight onto the open groups: one whose pair is being prepared is
+    /// held, one whose preparation just ended takes its window from that moment.
     fn observe(&mut self, preparations: &Preparations, now: Instant) {
         for group in &mut self.open {
             let (user, target) = group.key();
@@ -369,7 +328,6 @@ impl Collector {
         }
     }
 
-    /// The earliest group deadline, `None` when every open group is held.
     fn deadline(&self) -> Option<Instant> {
         self.open
             .iter()
@@ -378,7 +336,6 @@ impl Collector {
             .min()
     }
 
-    /// Every group whose window has closed. A held group is never due.
     fn release_due(&mut self, now: Instant) -> Vec<Released> {
         let windows = self.windows;
         self.take_where(|group| {
@@ -390,9 +347,8 @@ impl Collector {
         })
     }
 
-    /// Every open group of one account in one chat/thread, released by `release` — the group a
-    /// control message is handed over ahead of, and the one an urgent message leaves with. The
-    /// group is put on the pipeline before the message that released it.
+    /// Every open group of one account in one chat, released by `release` — put on the pipeline
+    /// before the message that released it.
     fn release_chat(
         &mut self,
         user_name: &str,
@@ -402,12 +358,10 @@ impl Collector {
         self.take_where(|group| (group.key() == (user_name, reply_target)).then_some(release))
     }
 
-    /// Every open group — the listener is going away.
     fn release_all(&mut self) -> Vec<Released> {
         self.take_where(|_| Some(Release::Stop))
     }
 
-    /// Take out every group `pred` releases, in the order the groups were opened.
     fn take_where(&mut self, pred: impl Fn(&OpenGroup) -> Option<Release>) -> Vec<Released> {
         let mut ready = Vec::new();
         let mut at = 0;
@@ -429,10 +383,9 @@ impl Collector {
     }
 }
 
-/// The single message a burst becomes: the parts in send order, plus the addressing the pipeline
-/// routes with, taken from the newest part — every part carries the same one. The record entries
-/// the parts stand for are moved onto the envelope, which is what the hand-over settles. The
-/// envelope is urgent when any of its parts is.
+/// The single message a burst becomes: the parts in send order plus the addressing, from the newest
+/// part. The record entries move onto the envelope, which is what the hand-over settles; the
+/// envelope is urgent when any part is.
 fn group_message(mut parts: Vec<ChannelMessage>) -> ChannelMessage {
     let newest = parts
         .last()
@@ -455,12 +408,10 @@ fn group_message(mut parts: Vec<ChannelMessage>) -> ChannelMessage {
     message
 }
 
-/// Spawn the collector that turns the listener's stream of inbound messages into one message per
-/// burst. Its input sender lives in the listener, so dropping it — the listener exiting, which is
-/// what a bot-token hot reload does — releases an open group immediately.
-///
-/// The collector owns the listener's frame for its whole body, so a listener whose future is
-/// dropped still leaves the frame open until its collector has handed on the burst it held.
+/// Spawn the collector that turns the listener's stream into one message per burst. Its input
+/// sender lives in the listener, so dropping it releases an open group immediately. The collector
+/// owns the listener's frame, so a dropped listener future leaves it open until the burst is handed
+/// on.
 pub(crate) fn spawn_collector(
     input: mpsc::Receiver<ChannelMessage>,
     output: mpsc::Sender<ChannelMessage>,
@@ -493,8 +444,8 @@ async fn run_collector(
     };
     let mut holds_changed = preparations.watch();
     loop {
-        // Everything the listener has already handed over belongs to the group it was sent to: a
-        // part arriving as a window closes must not be split off.
+        // Everything the listener handed over belongs to the group it was sent to: a part arriving
+        // as a window closes must not be split off.
         loop {
             match input.try_recv() {
                 Ok(msg) => {
@@ -516,7 +467,6 @@ async fn run_collector(
         }
         tokio::select! {
             () = wait_until(collector.deadline()) => {}
-            // The end of a preparation starts a held group's window.
             Ok(()) = holds_changed.changed() => {}
             msg = input.recv() => {
                 let Some(msg) = msg else {
@@ -531,9 +481,9 @@ async fn run_collector(
     }
 }
 
-/// Take one part from the listener: control input is never collected — the group open in that
-/// chat goes on the pipeline ahead of it — and joins no burst; an urgent message leaves at once
-/// with whatever group was open ahead of it; everything else joins its sender's burst.
+/// Take one part from the listener: control input is never collected — the group open in that chat
+/// goes ahead of it — an urgent message leaves at once with whatever group was open, the rest joins
+/// its sender's burst.
 async fn absorb(
     collector: &mut Collector,
     output: &mpsc::Sender<ChannelMessage>,
@@ -550,10 +500,9 @@ async fn absorb(
         {
             return false;
         }
-        // Control input is never collected: there is no group to record.
         return send_to_pipeline(output, intake, msg).await;
     }
-    // An urgent message never waits for a burst: the parts collected before it go out with it.
+    // An urgent message never waits: the parts collected before it go out with it.
     if msg.urgent {
         let mut released =
             collector.release_chat(&msg.user_name, &msg.reply_target, Release::Urgent);
@@ -574,7 +523,6 @@ async fn absorb(
     true
 }
 
-/// Sleep until `deadline`, or forever when nothing is held.
 async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -582,8 +530,6 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
-/// Hand every released group to the pipeline, in order. Returns `false` when the
-/// pipeline is gone.
 async fn hand_over_all(
     output: &mpsc::Sender<ChannelMessage>,
     intake: &std::sync::Arc<dyn IntakeJournal>,
@@ -597,9 +543,8 @@ async fn hand_over_all(
     true
 }
 
-/// Hand one released group to the pipeline: its parts as one message, then the settlement of the
-/// record entries it stands for and the durable record of the release. Returns `false` when the
-/// pipeline is gone.
+/// Hand one released group to the pipeline: its parts as one message, then the settlement of its
+/// record entries and the durable record. `false` when the pipeline is gone.
 async fn hand_over(
     output: &mpsc::Sender<ChannelMessage>,
     intake: &std::sync::Arc<dyn IntakeJournal>,
@@ -621,9 +566,9 @@ async fn hand_over(
     true
 }
 
-/// Put one message on the pipeline and settle the record entries it carries. Returns `false` when
-/// the pipeline is gone — logged, because that is the one message the collector itself gives up;
-/// a group not handed over is not recorded either (its events stay held in the intake).
+/// Put one message on the pipeline and settle its record entries. `false` when the pipeline is gone
+/// — logged, since that is the one message the collector gives up; a group not handed over is not
+/// recorded either.
 async fn send_to_pipeline(
     output: &mpsc::Sender<ChannelMessage>,
     intake: &std::sync::Arc<dyn IntakeJournal>,
@@ -646,14 +591,12 @@ mod tests {
     use crate::channels::telegram::NAME;
     use crate::intake_ledger::IntakeLedgerStore;
 
-    /// Minimal burst part: only the fields the collector keys and merges on.
     fn part(user: &str, target: &str, content: &str) -> ChannelMessage {
         let mut message = ChannelMessage::new(user, "telegram", content);
         message.reply_target = target.to_string();
         message
     }
 
-    /// A frame of its own for the collector to own: the check has no listener to wait on.
     fn test_frame() -> ListenerFrame {
         ListenerFrame::enter(
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -661,7 +604,6 @@ mod tests {
         )
     }
 
-    /// No message is being prepared in these checks.
     fn no_preparations() -> std::sync::Arc<Preparations> {
         std::sync::Arc::new(Preparations::new())
     }
@@ -696,7 +638,6 @@ mod tests {
             Some(t0 + Duration::from_millis(500) + EXTENDED_WINDOW)
         );
 
-        // Forwarded content alone already counts as "still sending".
         let mut forwarded = Collector::default();
         let mut forwarded_part = part("alice", "chat", "hi");
         forwarded_part.forwarded = true;
@@ -704,8 +645,6 @@ mod tests {
         assert_eq!(forwarded.deadline(), Some(t0 + EXTENDED_WINDOW));
     }
 
-    /// The ceiling bounds an ordinary group, and does not cut one that was held: a preparation
-    /// ending past the ceiling releases the group after its own window from that end.
     #[test]
     fn the_ceiling_bounds_the_window_but_waits_with_a_held_group() {
         let mut collector = Collector::default();
@@ -727,9 +666,7 @@ mod tests {
         assert_eq!(collector.deadline(), Some(ended + QUIET_WINDOW));
     }
 
-    /// Both caps release the group at once — the part count at the ceiling, the
-    /// character count on the part that would pass it — and a group that stays
-    /// within the character cap keeps its window.
+    /// Both caps release the group at once, and a group within the character cap keeps its window.
     #[test]
     fn caps_release_the_group() {
         let mut collector = Collector::default();
@@ -752,7 +689,6 @@ mod tests {
         assert_eq!(released.parts.len(), 2);
         assert_eq!(released.release, Release::CharCap);
 
-        // A group that stays within the cap keeps its window.
         let half = "x".repeat(MAX_CHARS / 2);
         let mut at_cap = Collector::default();
         at_cap.push(part("alice", "chat", &half), t0);
@@ -769,8 +705,7 @@ mod tests {
         collector.push(part("alice", "chat-b", "a2"), t0);
         collector.push(part("alice", "chat-a", "a3"), t0);
 
-        // A control message's chat releases that conversation's group only: the
-        // other chats' half-collected bursts keep waiting for their own window.
+        // A control message's chat releases that conversation's group only.
         let released = collector.release_chat("alice", "chat-a", Release::Control);
         assert_eq!(released.len(), 1);
         assert_eq!(released[0].parts.len(), 2);
@@ -778,15 +713,12 @@ mod tests {
         assert_eq!(released[0].parts[1].message.content, "a3");
         assert_eq!(released[0].release, Release::Control);
 
-        // Draining leaves nothing held and nothing pending.
         assert_eq!(collector.release_all().len(), 2);
         assert!(collector.release_all().is_empty());
         assert_eq!(collector.deadline(), None);
     }
 
-    /// Await the next message the collector releases. Fails rather than hanging
-    /// when it releases nothing; both callers below are deterministic and must
-    /// not need the guard.
+    /// Await the next released message; fails rather than hanging.
     async fn released(rx: &mut mpsc::Receiver<ChannelMessage>) -> ChannelMessage {
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -794,9 +726,8 @@ mod tests {
             .expect("the collector stopped early")
     }
 
-    /// An intake of its own, recording into a store no other test touches, plus
-    /// that store and its backing directory — the directory must stay bound, or
-    /// the store writes to an unlinked file.
+    /// An intake of its own, recording into a store no other test touches, plus that store and its
+    /// directory — the directory must stay bound, or the store writes to an unlinked file.
     async fn test_intake() -> (
         std::sync::Arc<dyn IntakeJournal>,
         IntakeLedgerStore,
@@ -832,8 +763,7 @@ mod tests {
         assert_eq!(command.content, "/clear");
     }
 
-    /// An urgent message never waits for a burst: the parts collected before it
-    /// go out with it, in their order, and it is the last of them.
+    /// An urgent message never waits for a burst, and is the last of the parts that go out with it.
     #[tokio::test]
     async fn collector_hands_an_urgent_message_over_at_once_with_the_open_group() {
         let (output, mut output_rx) = mpsc::channel(8);
@@ -851,7 +781,6 @@ mod tests {
         urgent.urgent = true;
         assert!(absorb(&mut collector, &output, &intake, urgent).await);
 
-        // Nothing advanced the clock: the group is already on the pipeline.
         let group = output_rx
             .try_recv()
             .expect("the urgent message was handed over at once");
@@ -864,8 +793,7 @@ mod tests {
         assert!(group.urgent, "the envelope is urgent when a part is");
         assert_eq!(collector.deadline(), None, "nothing is left waiting");
 
-        // With no group open, the urgent message is a group of its own — a
-        // one-part release is that message, moved rather than wrapped.
+        // With no group open, the urgent message is a one-part release, moved rather than wrapped.
         let mut solo = part("alice", "chat", "solo");
         solo.urgent = true;
         assert!(absorb(&mut collector, &output, &intake, solo).await);
@@ -908,8 +836,7 @@ mod tests {
         input.send(second).await.unwrap();
         drop(input);
 
-        // The burst is released whole: the parts in send order, each with its own
-        // content, markers and attachments, under the addressing the pipeline
+        // The burst is released whole: the parts in send order, under the addressing the pipeline
         // routes with.
         let group = released(&mut output_rx).await;
         assert_eq!(group.parts.len(), 2);
@@ -925,11 +852,8 @@ mod tests {
         assert_eq!(group.user_name, "alice");
         assert_eq!(group.reply_target, "chat");
         assert_eq!(group.channel, "telegram");
-        // The record entries the parts stand for move onto the envelope, and the
-        // hand-over takes the envelope's off there to settle them: neither the
-        // parts nor the message that reaches the pipeline keep them. That the
-        // events really were settled is what the take-over at the end of this
-        // check pins.
+        // The record entries move onto the envelope, and the hand-over takes them off there to
+        // settle them.
         assert!(group.parts[0].intake.is_empty());
         assert!(group.parts[1].intake.is_empty());
         assert!(group.intake.is_empty());
@@ -940,9 +864,7 @@ mod tests {
                 crate::channels::GROUP_PART_SEPARATOR
             )
         );
-        // The collector leaves with the listener — which is also the point by
-        // which the hand-over has settled the events: the released burst is
-        // resolved in the record, so a later run has nothing to take up.
+        // The collector leaves with the listener, and the released burst is resolved in the record.
         assert!(output_rx.recv().await.is_none());
         assert!(
             crate::channels::product::ledger(&store)
@@ -955,9 +877,8 @@ mod tests {
         );
     }
 
-    /// A group of a sender still being prepared is held however long its own
-    /// window runs, and the window then starts at the end of the preparation, so
-    /// the part the fetch produces lands inside it.
+    /// A group of a sender still being prepared is held however long its window runs, and the
+    /// window then starts at the end of the preparation.
     #[test]
     fn a_group_is_held_while_its_sender_is_still_being_prepared() {
         let preparations = no_preparations();
@@ -978,8 +899,7 @@ mod tests {
             "however long its own window has run, a held group must not be released"
         );
 
-        // The fetch ends: the part that took seconds lands in the same group, and
-        // the group's window runs from the end of the preparation.
+        // The fetch ends: the part lands in the same group, whose window runs from here.
         drop(guard);
         collector.observe(&preparations, t0 + Duration::from_secs(2));
         collector.push(part("alice", "chat", "two"), t0 + Duration::from_secs(2));
@@ -993,9 +913,8 @@ mod tests {
         assert_eq!(released[0].release, Release::Extended);
     }
 
-    /// A preparation is scoped to its own pair: another sender's group in the
-    /// same chat keeps its own window and is released on it, while the prepared
-    /// sender's own group waits.
+    /// A preparation is scoped to its own pair: another sender's group in the same chat keeps its
+    /// window.
     #[test]
     fn a_preparation_holds_only_the_pair_it_belongs_to() {
         let preparations = no_preparations();
@@ -1006,13 +925,11 @@ mod tests {
         let _guard = preparations.begin("bob", "chat-a");
         collector.observe(&preparations, t0);
 
-        // Alice's group is not bob's: it keeps its own window.
         assert_eq!(collector.deadline(), Some(t0 + QUIET_WINDOW));
         let released = collector.release_due(t0 + QUIET_WINDOW);
         assert_eq!(released.len(), 1);
         assert_eq!(released[0].parts[0].message.user_name, "alice");
 
-        // Bob's own group waits for his fetch, however long alice's window ran.
         assert!(collector.deadline().is_none());
         assert!(
             collector
@@ -1021,10 +938,8 @@ mod tests {
         );
     }
 
-    /// A clear is not a release: the mark is dropped before the part it produced is
-    /// handed over, and the group's window starts at the clear, so a collector pass
-    /// landing in the moment between takes the group as waiting rather than
-    /// releasing it without that part.
+    /// A clear is not a release: the mark is dropped before the part it produced is handed over, so
+    /// a pass landing between takes the group as waiting.
     #[test]
     fn a_cleared_preparation_does_not_release_the_group_it_held() {
         let preparations = no_preparations();
@@ -1034,7 +949,6 @@ mod tests {
         let guard = preparations.begin("alice", "chat");
         collector.observe(&preparations, t0);
 
-        // The preparation ends; its part is still on its way to the collector.
         drop(guard);
         let cleared = t0 + Duration::from_secs(2);
         collector.observe(&preparations, cleared);
@@ -1044,7 +958,6 @@ mod tests {
         );
         assert_eq!(collector.deadline(), Some(cleared + QUIET_WINDOW));
 
-        // The part arrives a moment later: it lands in the group it belongs to.
         collector.push(part("alice", "chat", "two"), cleared);
         let released = collector.release_due(cleared + EXTENDED_WINDOW);
         assert_eq!(released.len(), 1);
@@ -1052,9 +965,8 @@ mod tests {
         assert_eq!(released[0].release, Release::Extended);
     }
 
-    /// The durable record of a release: who and where from the newest part, how
-    /// many parts, which rule released it, and per part the platform's own time
-    /// (null when there is none) and the moment the collector took it in.
+    /// The durable record of a release: who and where from the newest part, how many parts, which
+    /// rule, and per part its platform time and the moment it was taken in.
     #[test]
     fn the_record_names_each_part_and_what_released_it() {
         let mut collector = Collector::default();
@@ -1067,7 +979,6 @@ mod tests {
         collector.push(first, t0);
         collector.push(second, t0 + Duration::from_secs(1));
 
-        // Two parts: the extended window from the last part, not the quiet one.
         let at = t0 + Duration::from_secs(1) + EXTENDED_WINDOW;
         let released = collector.release_due(at);
         assert_eq!(released.len(), 1);
@@ -1093,8 +1004,7 @@ mod tests {
             )
         );
         assert!(part_times[1]["sent_at"].is_null());
-        // Each part is recorded at its own moment: between the moment the parts
-        // were taken in and the release, and no earlier than its predecessor's.
+        // Each part is recorded at its own moment, no earlier than its predecessor's.
         let taken_at = |at: usize| {
             chrono::DateTime::parse_from_rfc3339(
                 part_times[at]["taken_at"]

@@ -1,32 +1,25 @@
 //! Install and update the product's own build of ffmpeg and ffprobe.
 //!
-//! The pair is built and published by the product itself in a release stream of its own:
-//! prereleases tagged `ffmpeg-v<version>-mahbot.<revision>`. That separate stream keeps
-//! the product's updater untouched — it reads `releases/latest` and `version.txt`, which
-//! never point at one — while the archives stay downloadable by a plain HTTP client.
+//! The pair is published in a release stream of its own: prereleases tagged
+//! `ffmpeg-v<version>-mahbot.<revision>`, so the product's updater (which reads `releases/latest`
+//! and `version.txt`) never sees one. At start the stream's listing is read and the newest build it
+//! offers for this host is installed unless that is already the copy in use; newest is the highest
+//! (upstream version, build revision) among releases carrying this platform's archive, since a
+//! release missing one is a failed release, never a substitution.
 //!
-//! Nothing about the build is compiled in. At start the stream's listing is read and the
-//! newest build it offers for this host is installed unless that is already the copy in
-//! use, so a build published after this binary needs nothing from a product release. The
-//! newest is the highest (upstream version, build revision) among releases carrying this
-//! platform's archive: all six are real builds, and a release missing one is a failed
-//! release, never a substitution.
+//! Integrity comes from the release: the archive is checked against the release's fetched
+//! `SHA256SUMS`. No digest is compiled in, so a checksum file rewritten with its archive is not
+//! detected — the accepted price.
 //!
-//! Integrity comes from the release, as for the product's other managed binaries: the
-//! archive is checked against the release's fetched `SHA256SUMS`. No digest of an
-//! artefact is carried by this build, so a checksum file rewritten together with its
-//! archive is not detected — the price of that.
+//! The build is GPLv3 — upstream ffmpeg with libx264, libx265, libvpx, libopus, zimg, zlib and
+//! OpenSSL — so the binaries travel with that licence, the components' notices and a
+//! `SOURCE.txt`.
 //!
-//! The build is GPLv3 — upstream ffmpeg with libx264, libx265, libvpx, libopus, zimg,
-//! zlib and OpenSSL (SChannel on Windows, the system's own) — so the binaries travel with
-//! that licence, the components' notices and a `SOURCE.txt`. A build published before
-//! those notices existed installs with the licence it carries rather than not at all.
-//!
-//! The copy in use is the newest one that runs: a failed install leaves the host with
-//! whatever it had, never with nothing. A failure names the failed step and carries no
-//! path and no URL, because it is recorded and shown verbatim. Nothing is written outside
-//! the product's own configuration directory — no package-manager directory, no `PATH`
-//! entry. The operations that run this copy belong to [`super`].
+//! The copy in use is the newest one that runs: a failed install leaves the host with whatever it
+//! had. A failure names the failed step and carries no path and no URL, because it is recorded and
+//! shown verbatim. Nothing is written outside the product's own configuration directory — no
+//! package-manager directory, no `PATH` entry. The operations that run this copy belong to
+//! [`super`].
 
 use std::ffi::OsStr;
 use std::fs;
@@ -38,34 +31,28 @@ use semver::Version;
 use crate::util::UnwrapPoison;
 use crate::util::managed_bin;
 
-/// The tag prefix of this stream, and the marker separating the upstream version from
-/// the build revision inside a tag.
+/// The tag prefix of this stream, and the marker separating the upstream version from the build
+/// revision inside a tag.
 const TAG_PREFIX: &str = "ffmpeg-v";
 const REVISION_MARKER: &str = "-mahbot.";
 
-/// Test hook: a host answering the way the real pair of hosts does — the listing
-/// at `?per_page=&page=`, and each release's files at `{base}/{tag}/{asset}`.
 pub(super) const RELEASES_URL_ENV: &str = "MAHBOT_FFMPEG_RELEASES_URL";
 
-/// How long a staged binary may take to print its banner: a local file needing longer is
-/// a copy that cannot run.
+/// How long a staged binary may take to print its banner; longer means a copy that cannot run.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The stream's listing, named the way every failure about it names it.
 const LISTING_SUBJECT: &str = "the ffmpeg release listing";
 
-/// The licence the build is distributed under, and where its source is. Both have
-/// travelled since the stream's first build, so a release without either is a failed
-/// install — shipping the binary alone does not honour its licence.
+/// The licence the build is distributed under, and where its source is: a release without either is
+/// a failed install, since shipping the binary alone does not honour its licence.
 const LICENCE_AND_SOURCE: [&str; 2] = ["LICENCE.txt", "SOURCE.txt"];
 
-/// The notices of the linked libraries. Every archive the release job publishes carries
-/// them, but a build from before they existed carries none, and installing it with the
-/// material it has serves a host better than no pair at all.
+/// The notices of the linked libraries. A build from before they existed carries none, and
+/// installing it with the material it has serves a host better than no pair at all.
 const COMPONENT_NOTICES: &str = "LICENCES.txt";
 
-/// The two binaries' file names on this platform. Windows decides executability by extension
-/// ([`crate::util::is_executable`]), so the suffix is part of the name there and nowhere else.
+/// The two binaries' file names on this platform; Windows decides executability by extension, so
+/// the suffix is part of the name there and nowhere else.
 const fn ffmpeg_file() -> &'static str {
     if cfg!(windows) {
         "ffmpeg.exe"
@@ -82,8 +69,8 @@ const fn ffprobe_file() -> &'static str {
     }
 }
 
-/// What a tag — or a directory named after one — spells: the upstream version and the
-/// build revision (`ffmpeg-v7.1-mahbot.1` → 7.1 and 1). Anything else reads as `None`.
+/// What a tag — or a directory named after one — spells: the upstream version and the build
+/// revision (`ffmpeg-v7.1-mahbot.1` → 7.1 and 1). Anything else reads as `None`.
 #[must_use]
 fn parse_tag(name: &str) -> Option<(semver::Version, u32)> {
     let rest = name.strip_prefix(TAG_PREFIX)?;
@@ -94,15 +81,14 @@ fn parse_tag(name: &str) -> Option<(semver::Version, u32)> {
     ))
 }
 
-/// The tag naming its release, and the upstream version its binaries must report — the
-/// tag's own, so an archive carrying another FFmpeg cannot pass for it.
+/// The tag naming its release, and the upstream version its binaries must report — the tag's own.
 struct Build {
     tag: String,
     upstream: Version,
 }
 
-/// `ffmpeg-<tag stem>-<os>-<arch>.<ext>`, `zip` on Windows and `tar.gz` elsewhere. The
-/// stem comes from the tag, so the archive name and its release cannot disagree.
+/// `ffmpeg-<tag stem>-<os>-<arch>.<ext>`, `zip` on Windows and `tar.gz` elsewhere. The stem comes
+/// from the tag, so the archive name and its release cannot disagree.
 #[must_use]
 fn asset_name(tag: &str, os: &str, arch: &str) -> String {
     let stem = tag.strip_prefix(TAG_PREFIX).unwrap_or(tag);
@@ -116,13 +102,12 @@ pub(crate) struct Binaries {
     pub(crate) ffprobe: PathBuf,
 }
 
-/// Test hook: the install root, so a check never writes into the developer's own `~/.mahbot/ffmpeg`.
 #[cfg(test)]
 pub(crate) const ROOT_ENV: &str = "MAHBOT_FFMPEG_ROOT";
 
-/// One subdirectory per tag inside the product's configuration directory — never the
-/// daemon's swept temp root, never a package-manager directory. A test run's root is the test
-/// root unless the check named its own: `cargo test` must never install into a live product.
+/// One subdirectory per tag inside the product's configuration directory — never the daemon's swept
+/// temp root, never a package-manager directory. A test run's root is the test root unless the
+/// check named its own: `cargo test` must never install into a live product.
 #[cfg_attr(
     test,
     expect(clippy::unnecessary_wraps, reason = "the test root always resolves")
@@ -140,9 +125,8 @@ fn root() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// The newest usable copy under `root` by (upstream version, build revision). A
-/// directory whose name does not parse, or that holds anything but two executable
-/// files, is not a copy.
+/// The newest usable copy under `root` by (upstream version, build revision). A directory whose
+/// name does not parse, or that holds anything but two executable files, is not a copy.
 fn chosen(root: &Path) -> Option<(Build, Binaries)> {
     fs::read_dir(root)
         .ok()?
@@ -165,25 +149,22 @@ fn binaries_in(dir: &Path) -> Binaries {
     }
 }
 
-/// The pair inside one tag directory, or `None` when either file is missing or cannot be executed.
 fn binaries_at(dir: &Path) -> Option<Binaries> {
     let binaries = binaries_in(dir);
     (crate::util::is_executable(&binaries.ffmpeg) && crate::util::is_executable(&binaries.ffprobe))
         .then_some(binaries)
 }
 
-/// The copy already in place, without installing one: a caller that must not download asks here.
 pub(crate) fn installed() -> Option<Binaries> {
     chosen(&root().ok()?).map(|(_, binaries)| binaries)
 }
 
-/// Holds the one install in flight, so the boot install and a first use never overlap.
 static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 static ATTEMPT_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// Run `attempt` as the one install in flight, so a caller that waited re-reads what is
-/// in use instead of downloading what the winner already placed.
+/// Run `attempt` as the one install in flight, so a caller that waited re-reads what is in use
+/// instead of downloading what the winner already placed.
 async fn installing<T, E>(attempt: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E> {
     let _queue = INSTALLING.lock().await;
     attempt().await
@@ -192,12 +173,9 @@ async fn installing<T, E>(attempt: impl AsyncFnOnce() -> Result<T, E>) -> Result
 /// The copy a video operation runs: whatever pair is in use, and — when there is none — the newest
 /// build the stream offers, installed first.
 ///
-/// A copy in place is used as it stands, with no proof and no network round-trip: it was
-/// proved before it was placed and the boot task re-proves it, so a pair damaged since
-/// keeps serving video until the next start. Installing is behind [`installing`], so a
-/// first use never runs beside the boot task's install and the loser re-checks before
-/// downloading. A failed attempt stands for the rest of the process: the next start
-/// tries again.
+/// A copy in place is used as it stands, with no proof and no network round-trip: it was proved
+/// before it was placed and the boot task re-proves it. Installing is behind [`installing`], so a
+/// first use never runs beside the boot task's install.
 pub(super) async fn ensure_installed() -> Result<Binaries, String> {
     let root = root()?;
     if let Some((_, binaries)) = chosen(&root) {
@@ -222,12 +200,10 @@ pub(super) async fn ensure_installed() -> Result<Binaries, String> {
 #[derive(Debug)]
 enum Standing {
     Working(String),
-    /// Damaged, half-written, or another build under that name.
     Damaged(String),
     Missing,
 }
 
-/// A start that failed: the step that failed, and what the host is left running.
 #[derive(Debug)]
 struct Failure {
     reason: String,
@@ -244,8 +220,6 @@ pub async fn install_on_start() {
     }
 }
 
-/// The one WARN line a failed start leaves: what the host is left running, and the step
-/// that failed.
 fn report_failure(failure: &Failure) {
     let reason = &failure.reason;
     match &failure.standing {
@@ -263,7 +237,6 @@ fn report_failure(failure: &Failure) {
     }
 }
 
-/// What the host runs now, proved with two local `-version` runs and no network.
 async fn standing(root: &Path) -> Standing {
     match chosen(root) {
         Some((in_use, binaries)) if proves_itself(&binaries, &in_use.upstream).await => {
@@ -274,11 +247,8 @@ async fn standing(root: &Path) -> Standing {
     }
 }
 
-/// Install the newest build the stream offers unless the copy in use already is it and
-/// still proves itself. `Ok(None)` is nothing to do; `Ok(Some(tag))` names what was installed.
-///
-/// A stream that cannot be read is not a failure for a host whose copy proves itself: the
-/// next start that can read the listing takes whatever newer build it offers.
+/// Install the newest build the stream offers unless the copy in use already is it and still proves
+/// itself. `Ok(None)` is nothing to do; `Ok(Some(tag))` names what was installed.
 async fn update() -> Result<Option<String>, Failure> {
     let root = root().map_err(|reason| Failure {
         reason,
@@ -315,32 +285,28 @@ async fn update() -> Result<Option<String>, Failure> {
     .await
 }
 
-/// Both binaries run, exit clean and report `upstream` — the check a directory name
-/// cannot give, and what replaces a pair damaged after it was placed.
+/// Both binaries run, exit clean and report `upstream` — the check a directory name cannot give,
+/// and what replaces a pair damaged after it was placed.
 async fn proves_itself(binaries: &Binaries, upstream: &Version) -> bool {
     reports_upstream(&binaries.ffmpeg, upstream).await
         && reports_upstream(&binaries.ffprobe, upstream).await
 }
 
-/// Record a failed attempt, so no later operation in this process pays for it again.
 fn recorded(reason: String) -> String {
     *ATTEMPT_FAILURE.lock().unwrap_poison() = Some(reason.clone());
     reason
 }
 
-/// Forget the one failed attempt this process remembers: a test that points the stream at its own
-/// host must not inherit an earlier test's failure.
 #[cfg(test)]
 pub(super) fn forget_failed_attempt() {
     *ATTEMPT_FAILURE.lock().unwrap_poison() = None;
 }
 
-/// The highest (upstream version, build revision) among the releases carrying this
-/// platform's archive.
+/// The highest (upstream version, build revision) among the releases carrying this platform's
+/// archive.
 ///
-/// Every page of the listing is read first: its order is publication, not version, so a
-/// repair of an older line is published after the newer line exists. A release without
-/// this platform's archive is a failed release, never a substitute.
+/// Every page of the listing is read first: its order is publication, not version, so a repair of
+/// an older line is published after the newer line exists.
 async fn newest() -> Result<Build, String> {
     let (os, arch) = managed_bin::host_os_arch()?;
     let base = stream_url("https://api.github.com/repos", "releases");
@@ -376,12 +342,11 @@ async fn newest() -> Result<Build, String> {
     Ok(Build { tag, upstream })
 }
 
-/// Download, verify, prove and place the pair, then leave that copy as the only one under
-/// the root.
+/// Download, verify, prove and place the pair, then leave that copy as the only one under the root.
 ///
-/// The order makes a failure harmless: this platform's line in the release's checksum file
-/// is read before anything is downloaded, the archive is verified as it streams, and the
-/// pair is proven to run before the directory is renamed into place.
+/// The order makes a failure harmless: this platform's line in the checksum file is read before
+/// anything is downloaded, the archive is verified as it streams, and the pair is proved to run
+/// before the directory is renamed into place.
 async fn install(root: &Path, build: &Build) -> Result<(), String> {
     use crate::util::http::{DownloadSizeCheck, download_verified};
 
@@ -420,8 +385,8 @@ async fn install(root: &Path, build: &Build) -> Result<(), String> {
         )
     })?;
 
-    // On the same filesystem as its destination, so the final rename is a rename. The
-    // guard removes it on every failure the `?` below carries out.
+    // On the same filesystem as its destination, so the final rename is a rename. The guard removes
+    // it on every failure.
     let staging = tempfile::Builder::new()
         .prefix(".staging-")
         .tempdir_in(root)
@@ -442,8 +407,8 @@ async fn install(root: &Path, build: &Build) -> Result<(), String> {
     Ok(())
 }
 
-/// The repository's `releases/download` for the assets, its API `releases` for the
-/// listing, or the test hook's stand-in answering both.
+/// The repository's `releases/download` for the assets, its API `releases` for the listing, or the
+/// test hook's stand-in.
 #[cfg_attr(
     test,
     expect(unused_variables, reason = "the test default names no host or path")
@@ -451,15 +416,13 @@ async fn install(root: &Path, build: &Build) -> Result<(), String> {
 fn stream_url(host: &str, path: &str) -> String {
     #[cfg(not(test))]
     let default = format!("{host}/{}/{path}", managed_bin::release_repo());
-    // A test run never fetches a release: with no hook set, the base is a host nothing answers
-    // on, so an install fails at once with the reason instead of reaching the network.
+    // A test run never fetches a release: with no hook set the base is a host nothing answers on,
+    // so an install fails at once with the reason.
     #[cfg(test)]
     let default = "http://127.0.0.1:1".to_string();
     std::env::var(RELEASES_URL_ENV).map_or(default, |base| base.trim_end_matches('/').to_string())
 }
 
-/// The two binaries under `bin/`, the licence material at the root — the layout [`binaries_at`]
-/// reads. The notices are optional: a build from before they existed still installs.
 fn extract_into(archive: &Path, staging: &Path) -> Result<(), String> {
     let bin_dir = staging.join("bin");
     fs::create_dir_all(&bin_dir).map_err(|e| {
@@ -468,9 +431,9 @@ fn extract_into(archive: &Path, staging: &Path) -> Result<(), String> {
             e.kind()
         )
     })?;
+    // The tools come first in `required`, in this order: `extract` returns their paths in the same
+    // order.
     let tools = [ffmpeg_file(), ffprobe_file()];
-    // The tools come first in `required`, in this order: `extract` returns their paths in
-    // the same order.
     let required = tools
         .iter()
         .copied()
@@ -485,8 +448,6 @@ fn extract_into(archive: &Path, staging: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Extract `required` and `optional` out of `archive` into `dir`, whichever container this
-/// platform's release uses.
 fn extract(
     archive: &Path,
     dir: &Path,
@@ -500,8 +461,8 @@ fn extract(
     }
 }
 
-/// The whole version a tag names: `7.1.3`, a vendor's `7.1.3-static` too, and a banner
-/// spelling only `7.1` is 7.1.0 — what an `ffmpeg-v7.1-…` tag names.
+/// The whole version a banner names: `7.1.3`, a vendor's `7.1.3-static` too, and a banner spelling
+/// only `7.1` is 7.1.0 — what an `ffmpeg-v7.1-…` tag names.
 fn banner_version(stdout: &[u8]) -> Option<Version> {
     let text = String::from_utf8_lossy(stdout);
     let line = text.lines().next()?;
@@ -520,14 +481,11 @@ async fn reports_upstream(bin: &Path, upstream: &Version) -> bool {
     output.success && banner_version(&output.stdout).as_ref() == Some(upstream)
 }
 
-/// Every copy but the one just installed — an older one, and a newer one the stream no
-/// longer offers or that failed to prove itself, which [`chosen`] would otherwise keep
-/// picking — plus every leftover that is not a copy (staging, an aside, the download, a
-/// name from another layout).
+/// Every copy but the one just installed — an older one, and a newer one the stream no longer
+/// offers or that failed to prove itself — plus every leftover that is not a copy.
 ///
-/// Infallible in effect: each removal is best effort, so a file another process holds can
-/// never fail an install that already succeeded. On Windows a copy a running operation
-/// holds stays until a later start.
+/// Infallible in effect: each removal is best effort, so a file another process holds can never
+/// fail an install that already succeeded.
 fn prune(root: &Path, tag: &str) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -564,15 +522,14 @@ mod tests {
     use crate::ffmpeg::ReleasesHook;
     use crate::util::test::write_tar_gz;
 
-    /// The environment lock [`ReleasesHook`] needs, held for the caller's scope: a
-    /// `MutexGuard` cannot live across an await point, so it travels inside a struct.
+    /// The environment lock [`ReleasesHook`] needs, held for the caller's scope: a `MutexGuard`
+    /// cannot live across an await point, so it travels inside a struct.
     #[cfg(unix)]
     #[must_use]
     struct EnvHeld {
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
-    /// Holds the environment lock as long as the returned value lives.
     #[cfg(unix)]
     fn env_held() -> EnvHeld {
         EnvHeld {
@@ -581,9 +538,7 @@ mod tests {
     }
 
     /// A tag directory holding the pair, both files `content` and both executable — as an install
-    /// leaves it, placed without the download, the extraction and the two staged probes an install
-    /// pays for. A check whose subject is what a *later* start does with a copy in place seeds it
-    /// here instead of installing it first.
+    /// leaves it, placed without the download and the staged probes.
     fn install_pair(root: &Path, tag: &str, content: &[u8]) -> PathBuf {
         let bin = root.join(tag).join("bin");
         fs::create_dir_all(&bin).expect("create tag directory");
@@ -595,7 +550,6 @@ mod tests {
         root.join(tag)
     }
 
-    /// The build a tag names, for the checks that drive [`install`] and the banner.
     fn build(tag: &str) -> Build {
         let (upstream, _) = parse_tag(tag).expect("a parsable tag");
         Build {
@@ -604,17 +558,15 @@ mod tests {
         }
     }
 
-    /// The stand-in binary a release archive carries, and that [`install_pair`] writes: a
-    /// shell script printing the banner the tag names, so the pair is provable the way a real
-    /// build is.
+    /// The stand-in binary a release archive carries: a shell script printing the banner the tag
+    /// names.
     fn stand_in_script(tag: &str) -> Vec<u8> {
         let upstream = parse_tag(tag).expect("a parsable tag").0;
         format!("#!/bin/sh\necho 'ffmpeg version {upstream} stand-in build'\n").into_bytes()
     }
 
-    /// The entries a release archive carries: the pair under `bin/` inside a vendor
-    /// directory, the licence material at the root. The stand-in binaries print the
-    /// upstream version the tag names, so the pair is provable the way a real build is.
+    /// The entries a release archive carries: the pair under `bin/` inside a vendor directory, the
+    /// licence material at the root.
     fn release_entries(tag: &str) -> Vec<(String, Vec<u8>)> {
         let script = stand_in_script(tag);
         vec![
@@ -629,11 +581,8 @@ mod tests {
         ]
     }
 
-    /// The licence material is the one thing a release may not omit: the
-    /// licence and source notes are required, while the component notices are
-    /// optional — a build from before they existed installs with the material
-    /// it carries, since a host with no pair at all is worse served than one
-    /// running that build until the next start takes a newer one.
+    /// The licence material is the one thing a release may not omit; the component notices are
+    /// optional, since a host with no pair at all is worse served than one running that build.
     #[test]
     fn licence_material_rules() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -669,10 +618,8 @@ mod tests {
         );
     }
 
-    /// The floors the archives are built against are the product's own, so an archive
-    /// that checksums can still start on every machine the product runs on. One fact,
-    /// told by both the workflow that builds them and the product's own constants; a
-    /// drift offers a file to a system that cannot load it.
+    /// The floors the archives are built against are the product's own, so an archive that
+    /// checksums can still start on every machine the product runs on.
     #[test]
     fn the_floors_are_the_product_own() {
         let workflow = fs::read_to_string(
@@ -701,7 +648,6 @@ mod tests {
         );
     }
 
-    /// This host's archive name for `tag`: the one the installer asks the release for.
     #[cfg(unix)]
     fn host_asset(tag: &str) -> String {
         let (os, arch) =
@@ -709,8 +655,6 @@ mod tests {
         asset_name(tag, os, arch)
     }
 
-    /// A real archive of [`release_entries`], made once and served as bytes, since the
-    /// host answers with what it was handed.
     #[cfg(unix)]
     fn archive_bytes(dir: &Path, tag: &str) -> Vec<u8> {
         let archive = dir.join(host_asset(tag));
@@ -718,21 +662,17 @@ mod tests {
         fs::read(&archive).expect("read the stand-in archive")
     }
 
-    /// One line of a `SHA256SUMS` body.
     #[cfg(unix)]
     fn checksum_line(digest: &str, name: &str) -> String {
         format!("{digest}  {name}\n")
     }
 
-    /// The lowercase hex SHA-256 of `bytes`: what a `SHA256SUMS` line for an archive carries.
     #[cfg(unix)]
     fn sha256_hex(bytes: &[u8]) -> String {
         use sha2::Digest as _;
         crate::util::hex_string(&sha2::Sha256::digest(bytes))
     }
 
-    /// The staging directories a finished or failed attempt may have left under
-    /// `root`: the prefix the attempt's own guard gives them.
     #[cfg(unix)]
     fn staging_dirs(root: &Path) -> Vec<String> {
         entries(root)
@@ -741,7 +681,6 @@ mod tests {
             .collect()
     }
 
-    /// Every name under `root`, sorted: what an install left behind, a copy or otherwise.
     #[cfg(unix)]
     fn entries(root: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(root)
@@ -756,29 +695,18 @@ mod tests {
         names
     }
 
-    /// The releases a stand-in stream offers: each tag and the asset names it carries.
     #[cfg(unix)]
     type Offered = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 
-    /// A stand-in for the release stream: the listing at `?per_page=&page=`, and one
-    /// release's files at `{base}/{tag}/SHA256SUMS` and `{base}/{tag}/{asset}`, with a
-    /// 404 for anything else. Shaped like the fake Bot API in the channel's own tests
-    /// — a non-blocking accept loop polling a stop flag, one thread and one answer per
-    /// connection — because the installer is a real HTTP client and no check may ask
-    /// the real host.
+    /// A stand-in for the release stream: the listing at `?per_page=&page=`, and one release's
+    /// files at `{base}/{tag}/SHA256SUMS` and `{base}/{tag}/{asset}`, with a 404 for anything else.
     #[cfg(unix)]
     struct FakeRelease {
-        /// The base [`RELEASES_URL_ENV`] is pointed at.
         base: String,
-        /// Every release the stream offers: its tag and the asset names it carries.
         offered: Offered,
-        /// The bytes each path answers with, replaced between cases.
         served: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-        /// Every path asked for, in arrival order.
         asked: Arc<Mutex<Vec<String>>>,
-        /// A listing body to answer with instead of the stream's own.
         listing: Arc<Mutex<Option<Vec<u8>>>>,
-        /// Set by `Drop`, so the polling accept loop lets go of the socket.
         stop: Arc<AtomicBool>,
         accept: Option<std::thread::JoinHandle<()>>,
     }
@@ -806,9 +734,9 @@ mod tests {
                     while !stop.load(Ordering::Relaxed) {
                         match listener.accept() {
                             Ok((stream, _)) => {
-                                // The accepted socket can inherit the listener's
-                                // non-blocking mode (it does on macOS), and a polling reader
-                                // would see a half-arrived request.
+                                // The accepted socket can inherit the listener's non-blocking mode
+                                // (it does on macOS), and a polling reader would see a half-arrived
+                                // request.
                                 let _ = stream.set_nonblocking(false);
                                 let offered = Arc::clone(&offered);
                                 let served = Arc::clone(&served);
@@ -818,8 +746,8 @@ mod tests {
                                     serve(stream, &offered, &served, &asked, &listing);
                                 });
                             }
-                            // Polling, so the loop can see `stop`: a blocking accept would
-                            // outlive the check that drops the host.
+                            // Polling, so the loop can see `stop`: a blocking accept would outlive
+                            // the check.
                             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                                 std::thread::sleep(Duration::from_millis(2));
                             }
@@ -840,8 +768,6 @@ mod tests {
             }
         }
 
-        /// `sums` is its checksum file, `archive` the file `asset` names. A second call
-        /// for the same tag replaces its files and leaves the listing as it was.
         fn offer(&self, tag: &str, asset: &str, sums: &str, archive: &[u8]) {
             let mut offered = self.offered.lock().expect("fake listing");
             if !offered.iter().any(|(name, _)| name == tag) {
@@ -854,7 +780,6 @@ mod tests {
             ]);
         }
 
-        /// So every attempt in the check asks this host, never the real one.
         fn base(&self) -> &str {
             &self.base
         }
@@ -863,7 +788,6 @@ mod tests {
             self.asked.lock().expect("fake release log").clone()
         }
 
-        /// Answer the listing with `body`, whatever pages are asked for.
         fn listing_is(&self, body: &[u8]) {
             *self.listing.lock().expect("fake listing override") = Some(body.to_vec());
         }
@@ -879,7 +803,6 @@ mod tests {
         }
     }
 
-    /// Answer one request: the listing, the bytes registered for its path, or a 404.
     #[cfg(unix)]
     fn serve(
         mut stream: TcpStream,
@@ -894,9 +817,7 @@ mod tests {
         asked.lock().expect("fake release log").push(path.clone());
         let override_body = listing.lock().expect("fake listing override").clone();
         let body = match path.strip_prefix("/?") {
-            // The host answers with a body of its own.
             Some(_) if override_body.is_some() => override_body,
-            // Page one is the whole stream; a later page is its end.
             Some(query) if query.contains("page=1") => Some(listing_body(offered)),
             Some(_) => Some(b"[]".to_vec()),
             None => served
@@ -920,8 +841,6 @@ mod tests {
         }
     }
 
-    /// In the shape the GitHub API answers with: one entry per offered release, with its
-    /// asset names.
     #[cfg(unix)]
     fn listing_body(offered: &Mutex<Vec<(String, Vec<String>)>>) -> Vec<u8> {
         let releases: Vec<serde_json::Value> = offered
@@ -941,8 +860,6 @@ mod tests {
         serde_json::Value::Array(releases).to_string().into_bytes()
     }
 
-    /// The request line, read up to the blank line that ends the head; every request is a
-    /// bodyless GET.
     #[cfg(unix)]
     fn request_path(stream: &mut TcpStream) -> Option<String> {
         let mut buffer = Vec::new();
@@ -961,8 +878,6 @@ mod tests {
         Some(head.lines().next()?.split_whitespace().nth(1)?.to_string())
     }
 
-    /// A throwaway install root with the check's own override pointing at it while the guard
-    /// lives.
     #[cfg(unix)]
     fn temp_root() -> (tempfile::TempDir, crate::util::test::EnvVarGuard, PathBuf) {
         let dir = tempfile::tempdir().expect("temp install root");
@@ -971,8 +886,8 @@ mod tests {
         (dir, guard, root)
     }
 
-    /// The newest build this host has an archive for is installed, a following start has
-    /// nothing to download, and a build published later is picked up by the next start.
+    /// The newest build this host has an archive for is installed, and a later start finds nothing
+    /// to do.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(ffmpeg_releases)]
@@ -986,8 +901,6 @@ mod tests {
             "ffmpeg-v7.1-mahbot.1",
         ] {
             let asset = host_asset(tag);
-            // Only the newest is ever downloaded: the older two need a release that carries this
-            // host's archive name in the listing, and nothing more.
             let archive = if tag == "ffmpeg-v7.1-mahbot.2" {
                 archive_bytes(files.path(), tag)
             } else {
@@ -996,7 +909,6 @@ mod tests {
             let sums = checksum_line(&sha256_hex(&archive), &asset);
             host.offer(tag, &asset, &sums, &archive);
         }
-        // Newer than every build above, and carrying no archive for this host.
         host.offer(
             "ffmpeg-v9.0-mahbot.1",
             &asset_name("ffmpeg-v9.0-mahbot.1", "windows", "aarch64"),
@@ -1034,7 +946,6 @@ mod tests {
             "the listing is what the boot starts from"
         );
 
-        // The copy is already the newest: the listing is read and nothing downloaded.
         let asked = host.asked().len();
         assert_eq!(update().await.expect("nothing to do"), None);
         assert_eq!(
@@ -1043,8 +954,6 @@ mod tests {
             "only the listing is read again"
         );
 
-        // A build published after this product binary was is picked up by a later start, and the
-        // build it replaces is pruned.
         let newer = "ffmpeg-v7.1-mahbot.3";
         let asset = host_asset(newer);
         let archive = archive_bytes(files.path(), newer);
@@ -1057,9 +966,6 @@ mod tests {
         assert_eq!(entries(&root), [newer], "the build it replaced is gone");
     }
 
-    /// A copy in place that is not the one to keep is replaced exactly once, so a start
-    /// converges on one copy instead of downloading every time: a pair damaged after it was
-    /// placed, or a tag that outranks the stream's newest (withdrawn, or no longer provable).
     #[cfg(unix)]
     #[cfg(unix)]
     #[tokio::test]
@@ -1079,7 +985,6 @@ mod tests {
         assert_eq!(entries(&root), [tag], "the copy stays in use");
     }
 
-    /// A stream that cannot be reached is never asked about a copy in place.
     #[cfg(unix)]
     #[cfg(unix)]
     #[tokio::test]
@@ -1117,10 +1022,8 @@ mod tests {
         );
     }
 
-    /// The whole install path against a host standing in for the release stream: a
-    /// release whose checksum file carries this platform's line lands as the copy in
-    /// use, and every way a release can lie — no line for this platform's archive, bytes
-    /// that are not the declared ones — installs nothing and leaves the working copy in place.
+    /// The whole install path against a host standing in for the release stream: listing, checksum
+    /// file, download, verify, prove, place, sweep.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(ffmpeg_releases)]
@@ -1133,8 +1036,6 @@ mod tests {
         let archive = archive_bytes(files.path(), tag);
         let sums = checksum_line(&sha256_hex(&archive), &asset);
 
-        // 1. The checksum file names this platform's archive: the whole path runs, and the
-        //    copy it leaves is the tag's own with nothing of the attempt beside it.
         let host = FakeRelease::start();
         host.offer(tag, &asset, &sums, &archive);
         let _lock = env_held();
@@ -1164,7 +1065,6 @@ mod tests {
             "the whole install is one directory: no download and no staging left"
         );
 
-        // 2. No line for this platform's archive: no other platform's is substituted.
         let elsewhere = checksum_line(
             &sha256_hex(&archive),
             &asset_name(tag, "windows", "aarch64"),
@@ -1188,8 +1088,6 @@ mod tests {
             "nothing was staged for a release without this archive"
         );
 
-        // 3. The declared digest, with bytes that are not the declared ones: the download
-        //    is refused and nothing of it is kept.
         let mut altered = archive.clone();
         *altered.last_mut().expect("the archive has bytes") ^= 0xff;
         host.offer(tag, &asset, &sums, &altered);
@@ -1211,9 +1109,6 @@ mod tests {
             "nothing was staged for a rejected download"
         );
 
-        // 4. An unusable copy where the tag belongs — a binary gone — is replaced in a
-        //    single swap, so the host is never left without a copy and no half-installed
-        //    directory survives.
         host.offer(tag, &asset, &sums, &archive);
         fs::remove_file(root.join(tag).join("bin").join(ffprobe_file()))
             .expect("break the installed copy");

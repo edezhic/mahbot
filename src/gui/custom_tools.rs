@@ -1,8 +1,6 @@
 //! Custom tools area of the Settings page — the admin's tool files, read-only.
 //!
-//! The area lists the files the admin defines custom tools in, with a details window per
-//! tool: nothing here creates, edits, grants or runs a tool. A file whose header does not
-//! parse is listed as not usable instead of being skipped, and the folder is re-read once a
+//! An unparseable header is listed as not usable rather than skipped; the folder is re-read once a
 //! second while the page is open.
 
 use iced::Task;
@@ -14,17 +12,16 @@ use super::common::PolledList;
 #[derive(Debug, Clone)]
 pub(crate) enum CustomToolsMessage {
     Tick,
-    /// A read finished. `Err` keeps the last loaded list on screen.
+    /// A read finished; `Err` keeps the last list.
     Refreshed(Result<Vec<ToolListing>, String>),
     OpenDetails(String),
     CloseDetails,
 }
 
 pub(crate) struct CustomToolsState {
-    /// The polled listing the area renders; the ticking/keeping rules are [`PolledList`]'s.
+    /// The polled listing the area renders.
     pub(crate) list: PolledList<ToolListing>,
-    /// Name of the tool whose details window is open. Every read replaces the list wholesale, so
-    /// the window follows the name rather than an entry.
+    /// The open window's tool name; a read replaces the list wholesale, so it follows a name.
     details: Option<String>,
 }
 
@@ -36,7 +33,6 @@ impl CustomToolsState {
         }
     }
 
-    /// Read the tool folder now, unless a read is in flight (on entering Settings and each tick).
     pub(crate) fn refresh(&mut self) -> Task<CustomToolsMessage> {
         if !self.list.begin() {
             return Task::none();
@@ -60,8 +56,7 @@ impl CustomToolsState {
             }
             CustomToolsMessage::Refreshed(result) => {
                 self.list.settle(result);
-                // The selection follows the listing: re-deriving it drops a tool the read no longer
-                // lists, so one that comes back later cannot resurrect its window.
+                // Re-derive the selection: a tool the read dropped must not resurrect its window.
                 self.details = self.details().map(|tool| tool.name().to_owned());
                 Task::none()
             }
@@ -72,14 +67,12 @@ impl CustomToolsState {
         self.details = None;
     }
 
-    /// The tool the details window shows, or `None` when no window is open or the tool is no
-    /// longer listed — the single source of truth for whether it is open.
+    /// The tool the window shows, `None` when unlisted.
     pub(crate) fn details(&self) -> Option<&ToolListing> {
         let name = self.details.as_deref()?;
         self.list.entries().iter().find(|l| l.name() == name)
     }
 
-    /// Whether the details window is open.
     pub(crate) fn dialog_open(&self) -> bool {
         self.details().is_some()
     }
@@ -89,8 +82,7 @@ impl CustomToolsState {
 mod tests {
     use super::*;
 
-    /// The listing is replaced wholesale by every read, so a tool dropped from a read closes its
-    /// window — and a later read settling it back must not reopen it.
+    /// A dropped tool closes its window, and a later read must not reopen it.
     #[test]
     fn a_read_that_drops_the_open_tool_closes_its_window() {
         let mut state = CustomToolsState::new();

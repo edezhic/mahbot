@@ -1,99 +1,40 @@
 //! Computer (GUI observe/act) tool for the admin's Assistant.
 //!
-//! The platform-agnostic core (types, coordinate math, ref lifecycle, backend trait) lives in
-//! [`core`]; [`linux`], [`macos`], [`windows`] and [`stub`] implement the backend. All GUI
-//! actions are serialized through a process-wide lock so two agent runs cannot race on the
-//! live GUI.
+//! The platform-agnostic core lives in [`core`]; [`linux`], [`macos`], [`windows`] and [`stub`]
+//! implement the backend. All GUI actions are serialized through a process-wide lock. macOS privacy
+//! grants belong to the terminal the daemon started from; Windows refuses elevated windows and
+//! cannot reach the secure desktop.
 //!
-//! The tool is offered on Linux, macOS and Windows. Linux has no grant model of its own; on
-//! macOS the three privacy grants belong to the terminal the daemon was started from and are
-//! reported on every action they block ([`macos`]); Windows needs no grant but refuses to
-//! actuate on windows of elevated processes and cannot reach the secure desktop
-//! ([`windows`]). Mahbot's own windows are targets like any other, but the system answers
-//! accessibility requests for them inside this process, so each backend handles them deliberately.
-//!
-//! The agent-facing description is `src/prompt/tool/computer.md` plus only the running
-//! platform's own file ([`PLATFORM_DESCRIPTION`]) — one installation is one platform. It
-//! carries only what shapes an ordinary call; a caveat that matters only when a call goes
-//! wrong belongs in the failure that raises it, as one line saying what to do next. That next
-//! step names only a route that works in the state the call found
-//! ([`capture_known_available`]).
+//! The agent-facing description is `src/prompt/tool/computer.md` plus the running platform's own
+//! file ([`PLATFORM_DESCRIPTION`]); a caveat that matters only when a call goes wrong belongs in
+//! the failure that raises it.
 //!
 //! # Identifiers last for the session
 //!
-//! `apps` and `windows` answer with opaque ids (`a1754…`, `w1754…`) that later actions take as
-//! a target. An id names that one surface for the whole session, is never handed to another
-//! surface, and never points at something else. A reset ends them ([`end_session`], called
-//! where the session store deletes the conversation) and so does a restart.
+//! `apps` and `windows` answer with opaque ids that later actions take as a target; an id names
+//! that surface for the whole session, and a reset ([`end_session`]) or restart ends them. Every
+//! use re-checks the surface: a gone one is `surface-gone`, an unknown id says so, and element refs
+//! expire with the turn that minted them.
 //!
-//! Every use re-checks the surface against the live system: a surface that has gone is
-//! `surface-gone` naming it, while an id the tool no longer knows says exactly that. A failed
-//! lookup never claims an application is not running. Element refs are not ids: they belong to
-//! the full observation they came from and expire with the turn that minted them
-//! ([`core::cleanup_turn`]).
+//! # Bounded by the product, not the machine
 //!
-//! # What is in front, what the tool remembers, what an action answers
+//! This process aborts on a failed allocation, so one [`core::CaptureBudget`] per capture call
+//! bounds every pixel buffer, and every kept string is capped at [`core::MAX_VALUE_CHARS`].
 //!
-//! A listing names the frontmost application, marks the focused window and gives a
-//! front-to-back order only where the platform can attribute one ([`core::WindowListing`]);
-//! one record per surface ([`core::Look`]) is what every statement about that surface is
-//! measured against; and input answers what it could observe afterwards, best-effort and
-//! without ever claiming the effect ([`answer`]).
+//! # Every argument is bounded, and no call waits forever
 //!
-//! # Bounded by the product, not by the machine
+//! Every [`ComputerAction`] argument is a value from a declared set or bounded by a range or cap,
+//! checked before [`ACTION_LOCK`] is taken — so a bad call costs a round trip, never a wait behind
+//! the lock, a capture or a permission prompt — and every accessibility exchange has a deadline
+//! that still answers, naming the surface and whether anything was applied.
 //!
-//! This process aborts on a failed allocation, so no figure the machine reports may decide how
-//! much is allocated: one [`core::CaptureBudget`] per capture call bounds every pixel buffer
-//! the call holds at once, and every string a read keeps is capped at
-//! [`core::MAX_VALUE_CHARS`] or [`core::MAX_NAME_CHARS`] where it is read.
+//! # A session or desktop that cannot receive the call is refused
 //!
-//! # Every argument is bounded
-//!
-//! Every [`ComputerAction`] argument is a value from a declared set or bounded by a range or a
-//! length cap, and the bounds are checked before [`ACTION_LOCK`] is taken — so a bad call
-//! costs a round trip, never a wait behind the lock, a capture, a permission prompt or a
-//! lookup. An argument the chosen action cannot honour is refused with the form it does accept
-//! ([`check_action_fields`], [`validate_action`]).
-//!
-//! # No call waits forever
-//!
-//! Every accessibility exchange is bounded by a deadline the product chose, and each backend
-//! bounds a whole call on top of that. A bound that runs out always answers — naming the
-//! surface and saying whether anything was applied, since an abandoned actuation may have
-//! landed — so [`ACTION_LOCK`] is released by an answer and the next call proceeds.
-//!
-//! # A session that cannot receive the call is refused, not served
-//!
-//! A locked screen, a session another user switched away from and a machine with no
-//! interactive desktop ask [`Backend::desktop_unavailable`] first and fail with
-//! `desktop-unavailable`. Listing applications and windows, and `wait`, need no desktop. The
-//! tag is not `degraded` on purpose: its guidance is to retry, and a retry into such a state
-//! cannot succeed, so the model would loop instead of telling the owner.
-//!
-//! # A window on a desktop nobody is looking at is refused, not captured
-//!
-//! A still of a window, and input aimed at a point on one, ask
-//! [`Backend::off_active_desktop`] at the moment of acting and fail with `other-desktop`: such a
-//! window captures blank or stale, and a point sent to it lands on whatever sits at those
-//! coordinates on the desktop that is showing. Observing a window and acting on its elements are
-//! untouched, and a platform that cannot answer leaves the call as it was — a window under Stage
-//! Manager, of a hidden application, pinned to every desktop or only just created is never
-//! refused on a guess.
-//!
-//! # Manual check
-//!
-//! Computer use is offered only to the admin's Assistant, so what is checked automatically is
-//! the accounting, not the pixels: the budgets by the tests on [`core::CaptureBudget`], the
-//! bounds by those on [`validate_action`] and [`check_action_fields`], and the other platforms
-//! by the cross-compile lanes in `scripts/`. One live pass per platform covers the
-//! screenshot/zoom/observe shapes, a target stopped with `kill -STOP` ending inside its
-//! budget, an out-of-range argument refused before anything happens, a locked screen
-//! answering `desktop-unavailable` while `apps` still lists, and a window parked on a desktop
-//! that is not showing refused as `other-desktop` for a still and for a coordinate click while
-//! its observation still works. A window the person can still see must stay capturable
-//! throughout: one on a second display's own Space, a minimized one (its own refusal), one of a
-//! hidden application, one pinned to every Space, one just created, and — on macOS — one Stage
-//! Manager is holding in its strip.
+//! A locked screen, a switched-away session and no interactive desktop fail with
+//! `desktop-unavailable` — not `degraded`, whose retry guidance would loop in a state a retry
+//! cannot fix; a window on a desktop nobody is looking at fails with `other-desktop`, because it
+//! captures blank or stale and a point sent to it lands on the showing desktop. A platform that
+//! cannot answer leaves the call as it was: a window is never refused on a guess.
 
 mod core;
 mod linux;
@@ -121,14 +62,11 @@ use std::time::{Duration, Instant};
 use strum::IntoEnumIterator;
 use tracing::debug;
 
-/// One computer tool call. All points/regions are normalized 0-1000 relative to
-/// the surface the call names (see the `## Which surface` prompt section).
+/// One computer tool call. All points/regions are normalized 0-1000 relative to the surface.
 #[derive(Debug, Clone, Deserialize, Serialize, strum::EnumIter)]
 #[serde(rename_all = "snake_case")]
 enum ComputerAction {
-    /// Read a surface. With no narrowing argument this is a full observation, the only thing
-    /// that records a surface and mints refs; `ref`, `depth` and `kind` narrow it to part of the
-    /// tree already read, and `changed` answers what differs from that recorded look.
+    /// Read a surface: full observation (records it and mints refs), narrowed, or `changed`.
     Observe {
         target: Option<String>,
         #[serde(rename = "ref")]
@@ -144,10 +82,7 @@ enum ComputerAction {
         target: Option<String>,
         region: Region,
     },
-    // NOTE: `Apps`/`Cursor` must stay EMPTY STRUCT variants (`{}`), not unit variants. The
-    // canonical wire form is `{"apps": {}}`, which serde's externally-tagged representation
-    // only accepts for a struct variant — a unit variant would reject the map, making both
-    // actions dead on every input path.
+    // NOTE: `Apps`/`Cursor` must stay EMPTY STRUCT variants (`{}`): `{"apps": {}}` needs one.
     Apps {},
     Windows {
         app: Option<String>,
@@ -189,9 +124,7 @@ enum ComputerAction {
     },
 }
 
-/// Canonical wire names for every [`ComputerAction`] variant, derived from the enum itself via
-/// `strum::EnumIter` + serde external tagging. Used as the [`normalize_action`] allowlist and by
-/// the schema lockstep test.
+/// Canonical wire names for every [`ComputerAction`] variant.
 static ACTION_WIRE_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
     <ComputerAction as IntoEnumIterator>::iter()
         .map(|action| wire_name(&action))
@@ -225,14 +158,10 @@ const DEFAULT_SCROLL_AMOUNT: u32 = 3;
 
 const MAX_WAIT_SECS: f64 = 10.0;
 
-/// The modifiers a click names, one entry each in the schema — and the most entries a
-/// click may carry, since every entry costs a key event under the action lock.
+/// The modifiers a click names, one schema entry each — and the most a click may carry.
 const MODIFIERS: [&str; 4] = ["cmd", "ctrl", "alt", "shift"];
 
-/// One schema entry per [`ComputerAction`], built once: the model-facing schema and
-/// [`check_action_fields`] read the same entries, so the arguments a call may carry cannot drift
-/// from the interface the model is given. An entry says only what its action does and which of
-/// its arguments the name alone does not settle.
+/// One schema entry per [`ComputerAction`]: the schema and the checks read the same entries.
 static ACTION_ENTRIES: LazyLock<Vec<Value>> = LazyLock::new(|| {
     vec![
         super::action_entry_schema(
@@ -339,9 +268,7 @@ static ACTION_ENTRIES: LazyLock<Vec<Value>> = LazyLock::new(|| {
     ]
 });
 
-/// Refuse a field the action does not take, before serde would drop it: the schema declares
-/// `additionalProperties: false`, so an unlisted argument is a mistake to report. `action_value`
-/// is the normalized tagged form; shape errors are left to the deserializer.
+/// Refuse a field the action does not take: the schema declares `additionalProperties: false`.
 fn check_action_fields(action_value: &Value) -> anyhow::Result<()> {
     let Some((name, payload)) = action_value.as_object().and_then(|o| o.iter().next()) else {
         return Ok(());
@@ -372,9 +299,7 @@ fn check_action_fields(action_value: &Value) -> anyhow::Result<()> {
     )
 }
 
-/// Check every argument an action carries before the action lock is taken and before anything is
-/// captured, prompted for or looked up: each string within [`core::MAX_ARG_CHARS`], each number
-/// within its stated range, each combination one the action can honour.
+/// Check every argument before the lock is taken and before anything is captured or looked up.
 fn validate_action(action: &ComputerAction) -> anyhow::Result<()> {
     match action {
         ComputerAction::Observe {
@@ -452,8 +377,7 @@ fn validate_action(action: &ComputerAction) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The three arguments that narrow an observation, and the one that replaces it with a change
-/// answer.
+/// The three arguments that narrow an observation, and the one that replaces it with a change.
 fn check_observation(
     reference: Option<&str>,
     depth: Option<usize>,
@@ -491,8 +415,7 @@ fn check_click(
     check_opt_arg("target", target)?;
     check_opt_arg("ref", reference)?;
     match (reference, x, y) {
-        // An element press is one form: a button, a second click or a modifier would name a
-        // gesture the ref-based path does not perform.
+        // An element press is one form: no button, second click or modifier.
         (Some(reference), None, None) => {
             if modifiers.is_some_and(|m| !m.is_empty())
                 || button.is_some_and(|b| b != MouseButton::Left)
@@ -525,7 +448,7 @@ fn check_click(
     Ok(())
 }
 
-/// A coordinate pair argument: both members, or neither — half a point names no position.
+/// A coordinate pair: both members, or neither — half a point names no position.
 fn coord_pair(x: Option<f64>, y: Option<f64>, what: &str) -> anyhow::Result<Option<(f64, f64)>> {
     match (x, y) {
         (Some(x), Some(y)) => {
@@ -543,8 +466,7 @@ fn check_opt_arg(field: &str, value: Option<&str>) -> anyhow::Result<()> {
     value.map_or(Ok(()), |value| core::check_arg_len(field, value))
 }
 
-/// Refuse a modifier list longer than the modifiers there are: every entry drives a key event
-/// under the action lock.
+/// Refuse a modifier list longer than the modifiers there are.
 fn check_modifiers(modifiers: Option<&[core::Modifier]>) -> anyhow::Result<()> {
     let Some(modifiers) = modifiers else {
         return Ok(());
@@ -567,9 +489,7 @@ fn corrective_action_error(received: &Value) -> String {
     )
 }
 
-/// Tolerant action normalization, mirroring the chrome tool: a canonical tagged object
-/// `{"click":{...}}`, a plain action name with flattened sibling fields, or a stringified JSON
-/// object.
+/// Tolerant normalization: a tagged object, a flattened name, or a stringified JSON object.
 fn normalize_action(action: Value, args: &Value) -> Result<(Value, Option<String>), String> {
     match action {
         Value::Object(map) if map.len() == 1 => {
@@ -671,8 +591,7 @@ static CAPTURE_CACHE: LazyLock<std::sync::Mutex<Option<CaptureProbe>>> =
 /// TTL for a cached capture probe; an expired cache is treated as empty.
 const CAPTURE_PROBE_TTL: Duration = Duration::from_secs(60);
 
-/// Probe the capture channel and cache the result. Spawned once at daemon start
-/// (`spawn_background_tasks` in `main.rs`); `cached_capture_available()` reads it.
+/// Probe the capture channel and cache the result; `cached_capture_available()` reads it.
 pub async fn warm_capture_probe() {
     let ok = backend().capture_available().await;
     set_capture_cache(ok);
@@ -693,9 +612,7 @@ pub(crate) fn cached_capture_available() -> Option<bool> {
     Some(*ok)
 }
 
-/// Whether a still is known to work right now — the only state in which a result offers a
-/// screenshot as the way forward. Unknown counts as "no", so advice must never treat it as
-/// permission to recommend a still. Costs no platform work, so it is safe under [`ACTION_LOCK`].
+/// Whether a still is known to work right now; unknown counts as no.
 pub(crate) fn capture_known_available() -> bool {
     cached_capture_available() == Some(true)
 }
@@ -703,30 +620,24 @@ pub(crate) fn capture_known_available() -> bool {
 static ACTION_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// The last screenshot/zoom of each agent, keyed by [`core::agent_key`], so a concurrent agent's
-/// capture is never re-attached by another agent's call.
+/// The last screenshot/zoom of each agent, keyed by [`core::agent_key`].
 static CAPTURES: LazyLock<std::sync::Mutex<HashMap<String, PathBuf>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-/// Drop the state one turn owns when its agent run ends: the capture waiting to be attached and
-/// the element refs of its last observation. Application and window ids are kept —
-/// [`end_session`] ends those. Called from the agent's run-end cleanup guard.
+/// Drop the state one turn owns at run end: its pending capture and its last refs.
 pub(crate) fn cleanup_turn_state(agent_key: &str) {
     CAPTURES.lock().unwrap_poison().remove(agent_key);
     core::cleanup_turn(agent_key);
 }
 
-/// End everything a reset session minted: its application and window ids, the surface it last
-/// observed, and — on macOS — the window handles those ids resolved through, which have to go
-/// with them or a live id would read as a closed window. Called from the session store's delete.
+/// End everything a reset session minted: its ids, its last surface, and macOS's window handles.
 pub(crate) fn end_session(agent_key: &str) {
     core::end_session(agent_key);
     #[cfg(target_os = "macos")]
     macos::forget_agent_windows(agent_key);
 }
 
-/// The asset holding this platform's own half of the description. `None` where the tool is
-/// never advertised (the stub backend), which leaves the shared text alone.
+/// The asset holding this platform's own half of the description; `None` for the stub.
 const PLATFORM_DESCRIPTION: Option<&str> = if cfg!(target_os = "linux") {
     Some("tool/computer_linux.md")
 } else if cfg!(target_os = "macos") {
@@ -747,8 +658,7 @@ impl Tool for ComputerTool {
         "computer"
     }
 
-    /// The shared contract plus this platform's own half — one installation is one platform. The
-    /// on-demand pointer is appended last whatever was assembled above it.
+    /// The shared contract plus this platform's own half — one installation is one platform.
     fn description(&self) -> String {
         let mut sections = vec![crate::prompt::load_prompt("tool/computer.md")];
         if let Some(asset) = PLATFORM_DESCRIPTION {
@@ -803,21 +713,18 @@ impl Tool for ComputerTool {
 
         debug!(action = ?action, "computer action");
 
-        // A session that cannot receive the call is refused before the lock: it costs no
-        // wait behind another agent's capture, and nothing was delivered or read.
+        // A session that cannot receive the call is refused before the lock: it costs no wait.
         if needs_desktop(&action) {
             ensure_interactive_desktop().await?;
         }
 
-        // Serialize every GUI-touching action so concurrent agent runs can't race. The probes an
-        // answer makes after the input was delivered run outside it: a slow probe must not
-        // lengthen another action's wait, nor count against Windows' confirmation deadline.
+        // Serialize every GUI-touching action so concurrent agent runs can't race.
         let result = {
             let _lock = ACTION_LOCK.lock().await;
             dispatch(&action).await
         };
-        // A failure that confirmed the surface gone drops the id, so the table follows only
-        // surfaces that still exist.
+        // A failure that confirmed the surface gone drops the id, so the table follows only what
+        // exists.
         if let Err(err) = &result {
             forget_confirmed_gone(&action, err);
         }
@@ -826,8 +733,7 @@ impl Tool for ComputerTool {
         Ok(answer)
     }
 
-    /// The tool's text is a real result, never a claim about an image, so annotations are
-    /// appended rather than replacing it. A capture whose image cannot be attached says so here.
+    /// The tool's text is a real result, so annotations are appended rather than replacing it.
     async fn execute_with_payloads(
         &self,
         ws: &crate::Workspace,
@@ -851,9 +757,7 @@ impl Tool for ComputerTool {
     }
 }
 
-/// The image a `screenshot`/`zoom` call produced, or `None` for every other action: the action
-/// is re-parsed so a stale capture is never attached to a non-capture call, and the capture is
-/// looked up per agent. Failing to attach is an error the caller must report.
+/// The image a `screenshot`/`zoom` call produced, or `None` for every other action.
 async fn captured_payload(
     args: &serde_json::Value,
 ) -> anyhow::Result<Option<crate::tools::ImagePayload>> {
@@ -890,9 +794,7 @@ async fn captured_payload(
     )))
 }
 
-/// Whether an action needs the interactive desktop. Listing applications and windows and `wait`
-/// describe the session rather than receive anything from it, so everything else is written as
-/// an exclusion and an action added later is gated by default.
+/// Whether an action needs the interactive desktop; listing, windows and `wait` do not.
 fn needs_desktop(action: &ComputerAction) -> bool {
     !matches!(
         action,
@@ -900,9 +802,7 @@ fn needs_desktop(action: &ComputerAction) -> bool {
     )
 }
 
-/// Refuse a call whose session cannot receive it, before any surface is resolved or captured and
-/// before [`ACTION_LOCK`] is taken: a state refusal is the one answer `cursor` must not degrade
-/// into "no surface".
+/// Refuse a call whose session cannot receive it, before any surface is resolved.
 async fn ensure_interactive_desktop() -> anyhow::Result<()> {
     let Some(reason) = backend().desktop_unavailable().await else {
         return Ok(());
@@ -917,9 +817,7 @@ async fn ensure_interactive_desktop() -> anyhow::Result<()> {
     ))
 }
 
-/// Post input aimed at a point through the surface it addresses, refused when that surface is on a
-/// desktop no display is showing: the point goes to the desktop that is active at that moment, so on
-/// a window elsewhere it would land on whatever occupies those coordinates there.
+/// Post input aimed at a point, refused when that surface is on a desktop no display shows.
 async fn deliver_aimed(
     surface: &TargetSpec,
     input: core::RawInput,
@@ -928,8 +826,7 @@ async fn deliver_aimed(
     backend().raw_input(surface, input).await
 }
 
-/// The desktop gate ([`core::Backend::off_active_desktop`]), asked per call and never cached: a
-/// window moves between desktops while the session lives.
+/// The desktop gate, asked per call and never cached: a window moves between desktops.
 async fn ensure_active_desktop(target: &TargetSpec) -> anyhow::Result<()> {
     // The screen is the desktop that is showing, by definition; only a window can be elsewhere.
     if matches!(target, TargetSpec::Screen) {
@@ -938,8 +835,7 @@ async fn ensure_active_desktop(target: &TargetSpec) -> anyhow::Result<()> {
     desktop_verdict(target, backend().off_active_desktop(target).await)
 }
 
-/// The gate over the platform's answer: only a positive "off every shown desktop" refuses, so a
-/// question the platform cannot answer leaves the call exactly as it was.
+/// The gate over the platform's answer: only a positive "off every shown desktop" refuses.
 fn desktop_verdict(target: &TargetSpec, off_active: Option<bool>) -> anyhow::Result<()> {
     match off_active {
         Some(true) => Err(core::other_desktop(target.describe())),
@@ -947,10 +843,7 @@ fn desktop_verdict(target: &TargetSpec, off_active: Option<bool>) -> anyhow::Res
     }
 }
 
-/// The one place a `framework-failed` answer gains its next step: a listing or a cursor read is
-/// worth one retry, a capture is not helped by being taken again, and the rest check the surface
-/// first. The constructor stays plain because a framework failure during an actuation is folded
-/// into `applied but unconfirmed`.
+/// The one place a `framework-failed` answer gains its next step: retry, or check the surface.
 fn framework_next_step(action: &ComputerAction, err: anyhow::Error) -> anyhow::Error {
     if !core::is_framework_failed(&err) {
         return err;
@@ -978,8 +871,7 @@ async fn dispatch(action: &ComputerAction) -> anyhow::Result<Delivered> {
     match action {
         ComputerAction::Apps {} => Ok(Delivered::Read(apps().await?)),
         ComputerAction::Windows { app } => Ok(Delivered::Read(windows(app.as_deref()).await?)),
-        // An observation spills its own tree; every answer passes through the boundary, which is
-        // also where the post-action report is appended.
+        // An observation spills its own tree; every answer passes through the boundary.
         ComputerAction::Observe {
             target,
             reference,
@@ -1060,8 +952,7 @@ async fn press(keys: &str) -> anyhow::Result<Delivered> {
     )))
 }
 
-/// A drag states both ends of its gesture in the surface's own points, and the surface they were
-/// mapped through as the backend that posted them reported it.
+/// A drag states both ends of its gesture in the surface's own points.
 async fn drag(from: (f64, f64), to: (f64, f64), target: Option<&str>) -> anyhow::Result<Delivered> {
     let surface = resolve_in_place(target).await?;
     let gesture = core::RawInput::Drag { from, to };
@@ -1088,18 +979,14 @@ async fn drag(from: (f64, f64), to: (f64, f64), target: Option<&str>) -> anyhow:
     })
 }
 
-/// What one call delivered, and therefore what its answer still owes the caller. A read is
-/// answered as it is; input delivered to a surface carries that surface, so its answer reports
-/// what could be observed after it, read once the action lock is released; input that addresses
-/// no surface reports the focus only.
+/// What one call delivered, and therefore what its answer still owes the caller.
 enum Delivered {
     Read(String),
     OnSurface { text: String, surface: TargetSpec },
     Global(String),
 }
 
-/// A point as an answer states it: the normalized pair, so a coordinate is never quoted without
-/// the scale it was read in.
+/// A point as an answer states it: the normalized pair, never quoted without its scale.
 fn point_text(point: (f64, f64)) -> String {
     format!(
         "({}, {}) of 0-{:.0}",
@@ -1109,8 +996,7 @@ fn point_text(point: (f64, f64)) -> String {
     )
 }
 
-/// The surface clause of an action result: the surface the call named, or the window the input
-/// was actually mapped through, named by where it sits. `""` when neither is known.
+/// The surface clause of an action result; `""` when neither surface is known.
 fn on_surface(target: &TargetSpec, placed: Option<&core::Placement>) -> String {
     match target {
         TargetSpec::Focused => placed.map_or_else(String::new, |placed| {
@@ -1121,9 +1007,7 @@ fn on_surface(target: &TargetSpec, placed: Option<&core::Placement>) -> String {
     }
 }
 
-/// The clause a pointer gesture appends when it is not pinned to the surface: its coordinates
-/// were mapped there, but the input lands wherever the pointer is. A coordinate click carries no
-/// such clause — what it lands on is checked when it is sent ([`core::UnderPoint`]).
+/// The clause a pointer gesture appends when it is not pinned to the surface.
 fn unpinned_clause(target: &TargetSpec, input: &core::RawInput) -> &'static str {
     if core::pinned_input(target, input) {
         ""
@@ -1132,10 +1016,7 @@ fn unpinned_clause(target: &TargetSpec, input: &core::RawInput) -> &'static str 
     }
 }
 
-/// The final text of one call: what it did, and — for input that was delivered — what could be
-/// observed after it. Every part is read best-effort: a probe that fails is stated as unread,
-/// never turned into a failure of an action that already happened. The answer never claims that
-/// the intended effect occurred.
+/// The final text of one call: what it did, and what could be observed after it, never the effect.
 async fn answer(delivered: Delivered) -> String {
     match delivered {
         Delivered::Read(text) => text,
@@ -1151,21 +1032,16 @@ async fn answer(delivered: Delivered) -> String {
     }
 }
 
-/// The element that holds the focus, as the answer states it: by kind and name, or the plain
-/// statement that this read did not establish it.
+/// The element that holds the focus, by kind and name, or the statement that it was not read.
 async fn focus_text(surface: Option<&TargetSpec>) -> String {
     match backend().focused_element(surface).await {
         Some(element) => format!("focus: {}", element.describe()),
-        // The read failed this time — a target that does not answer, or one with no focused
-        // element. Every platform here can answer for some targets, so this is never stated as an
-        // incapability of the platform.
+        // The read failed this time; it is never stated as an incapability of the platform.
         None => "focus: could not be read this time".to_string(),
     }
 }
 
-/// Why there is no remembered look of a surface. One clause for every case — never observed,
-/// dropped for newer surfaces, discarded after the surface was confirmed gone — because all
-/// three are true of it and the answer is not the place to explain the cache.
+/// Why there is no remembered look of a surface: unobserved, dropped, or confirmed gone.
 fn no_look() -> String {
     format!(
         "the tool keeps the {} most recently observed surfaces and holds no remembered look of \
@@ -1174,8 +1050,7 @@ fn no_look() -> String {
     )
 }
 
-/// Whether the surface still sits where its remembered look found it — the one thing an action's
-/// answer may say about movement.
+/// Whether the surface still sits where its remembered look found it.
 async fn surface_state(surface: &TargetSpec) -> String {
     let Some((remembered, taken)) = core::remembered_geometry(surface) else {
         return format!("nothing to compare against — {}", no_look());
@@ -1195,9 +1070,7 @@ async fn surface_state(surface: &TargetSpec) -> String {
     }
 }
 
-/// The surface an action addresses: the explicit target, else the surface this session last
-/// observed or captured, else whatever the system has focused — so a focus shift between observe
-/// and the action never lands it on a different surface than the refs came from.
+/// The surface an action addresses: the target, else the last observed one, else the focus.
 fn resolve_action_target(target: Option<&str>) -> anyhow::Result<TargetSpec> {
     if let Some(t) = target {
         return core::resolve_target(Some(t));
@@ -1205,10 +1078,7 @@ fn resolve_action_target(target: Option<&str>) -> anyhow::Result<TargetSpec> {
     Ok(core::last_surface().unwrap_or(TargetSpec::Focused))
 }
 
-/// [`resolve_action_target`] with the surface made concrete: a call that ends up on the focused
-/// window, or on an application id, names the one window it addresses. Everything recorded about a
-/// surface is about one window, so an application address is made concrete before anything is
-/// stored.
+/// [`resolve_action_target`] with the surface made concrete: the one window it addresses.
 async fn resolve_surface(target: Option<&str>) -> anyhow::Result<TargetSpec> {
     let surface = resolve_in_place(target).await?;
     if !matches!(surface, TargetSpec::Focused) {
@@ -1218,10 +1088,7 @@ async fn resolve_surface(target: Option<&str>) -> anyhow::Result<TargetSpec> {
     Ok(TargetSpec::from_window(&win))
 }
 
-/// The surface an action that may go to whatever holds the focus addresses — typing, a drag, a
-/// wheel at a point. It is resolved exactly once and the input delivered through what it
-/// resolved: an `a` id is made concrete, while a call that names and has observed nothing keeps
-/// addressing the focused surface.
+/// The surface an action that may go to the focus addresses, resolved exactly once.
 async fn resolve_in_place(target: Option<&str>) -> anyhow::Result<TargetSpec> {
     match resolve_action_target(target)? {
         app @ TargetSpec::App { .. } => {
@@ -1232,10 +1099,7 @@ async fn resolve_in_place(target: Option<&str>) -> anyhow::Result<TargetSpec> {
     }
 }
 
-/// Drop the id a failed call was asked through when the failure confirmed that surface gone, and
-/// forget the remembered look of that surface however the call addressed it. Only a confirmed
-/// death counts: a busy or unanswering surface keeps both. This is what keeps the tables
-/// following the desktop without polling.
+/// Drop the id a failed call was asked through when the failure confirmed that surface gone.
 fn forget_confirmed_gone(action: &ComputerAction, err: &anyhow::Error) {
     if !core::is_surface_gone(err) {
         return;
@@ -1265,9 +1129,7 @@ fn forget_confirmed_gone(action: &ComputerAction, err: &anyhow::Error) {
         } => core::resolve_ref(reference).ok().map(|(_, target)| target),
         _ => None,
     };
-    // The surface to forget: the one the ref belongs to, else the id the call named, else that
-    // application's own records. The session's last surface is the fallback only when the call
-    // named none: forgetting it for a named surface would drop an unrelated record.
+    // The surface to forget: the ref's, else the named id's, else that application's records.
     if let Some(surface) = by_ref.or_else(|| named.and_then(|arg| core::get_target(arg.trim()))) {
         core::forget_look(&surface);
     } else if let Some(arg) = named {
@@ -1309,8 +1171,7 @@ async fn apps() -> anyhow::Result<String> {
     Ok(lines.join("\n"))
 }
 
-/// The line that names what is in front — the one thing a listing must never leave the caller to
-/// infer, including when that application is not among those listed.
+/// The line that names what is in front, even when that application is not listed.
 fn frontmost_line(frontmost: Option<&str>, listed: &[&str]) -> String {
     match frontmost {
         None => "frontmost application: unknown — the application in front could not be named"
@@ -1329,8 +1190,7 @@ async fn windows(app: Option<&str>) -> anyhow::Result<String> {
     let app_info = match app {
         Some(arg) => {
             let info = resolve_app(arg).await?;
-            // An id outlives the run that minted it, so the application it names is confirmed
-            // against the running system before the listing presents it as one without windows.
+            // An id outlives the run that minted it, so its application is confirmed first.
             if backend().app_running(&info).await == Some(false) {
                 return Err(core::app_absent(&info.name, core::AppAbsence::Quit));
             }
@@ -1348,9 +1208,7 @@ async fn windows(app: Option<&str>) -> anyhow::Result<String> {
     Ok(render_windows(&listing, &ids, app_info.as_ref()))
 }
 
-/// The listing as the model reads it: one line per window, then what the platform could
-/// establish about the set, then one line per set of windows that is not listed. A failed read is
-/// never presented as an absence.
+/// The listing as the model reads it: one line per window, then what the platform established.
 fn render_windows(
     listing: &core::WindowListing,
     ids: &[String],
@@ -1361,8 +1219,7 @@ fn render_windows(
         .iter()
         .zip(ids)
         .map(|(win, id)| {
-            // The place in the order and the focused mark sit beside the identity: two windows
-            // that share a title and a position still stand apart by the id.
+            // The place in the order and the focused mark sit beside the identity.
             let mut line = format!("[{id}] ");
             if let Some(rank) = win.rank {
                 let _ = write!(line, "#{rank} ");
@@ -1457,9 +1314,7 @@ fn render_windows(
     lines.join("\n")
 }
 
-/// Resolve a `windows` app argument: a stored a-id (or w-id, whose app is what is being asked
-/// about), a numeric pid, or a raw app name. Always a fully-resolved [`AppInfo`] or a clear
-/// error, so no backend silently skips a pid-less app.
+/// Resolve a `windows` app argument: a stored id, a numeric pid, or a raw app name.
 async fn resolve_app(arg: &str) -> anyhow::Result<AppInfo> {
     let trimmed = arg.trim();
     if trimmed == "screen" {
@@ -1470,8 +1325,7 @@ async fn resolve_app(arg: &str) -> anyhow::Result<AppInfo> {
     {
         return Ok(AppInfo { pid, name });
     }
-    // Something shaped like one of this tool's ids is read as an id even when the session no
-    // longer knows it: calling it a missing application would blame the wrong thing.
+    // Something shaped like one of this tool's ids is read as an id, known or not.
     if core::is_identifier(trimmed) {
         return Err(core::unknown_identifier(trimmed));
     }
@@ -1489,8 +1343,7 @@ async fn resolve_app(arg: &str) -> anyhow::Result<AppInfo> {
     Err(no_app_error(trimmed, &apps))
 }
 
-/// The refusal for an app argument that matches no running application: the first few candidate
-/// names and a count of the rest, so a truncated list never reads as the whole set.
+/// The refusal for an app argument matching no running application: a few names and a count.
 fn no_app_error(name: &str, apps: &[AppInfo]) -> anyhow::Error {
     if apps.is_empty() {
         anyhow::anyhow!(
@@ -1517,9 +1370,7 @@ fn no_app_error(name: &str, apps: &[AppInfo]) -> anyhow::Error {
     }
 }
 
-/// A ref-based action pins the observed surface; an explicit target that resolves to a DIFFERENT
-/// surface is almost always a mistake. An equal target is fine, and so is an application id whose
-/// application is the ref's — the ref itself names the window the caller saw.
+/// A ref-based action pins the observed surface; a target resolving elsewhere is a mistake.
 fn ensure_ref_target_match(
     reference: &str,
     target: Option<&str>,
@@ -1541,15 +1392,13 @@ fn ensure_ref_target_match(
     Ok(())
 }
 
-/// Read a surface — the whole of it, part of what is already known of it, or what changed on it.
+/// Read a surface — the whole of it, part of what is already known, or what changed.
 ///
 /// A **full** observation is the one thing that records a surface: it pins the surface a later
-/// target-less call addresses, mints the refs the caller may act on, and replaces the remembered
-/// look every later statement is measured against. A failed observation replaces nothing. A
-/// **narrow** look (`ref`, `depth`, `kind`) reads the remembered look instead of the platform and
-/// replaces nothing; on a surface never fully observed there is nothing to narrow. A **change**
-/// answer (`changed`) reads the surface afresh and compares it against the remembered look, also
-/// replacing nothing — with no remembered look it is an ordinary full observation.
+/// target-less call addresses, mints the refs, and replaces the remembered look. A **narrow** look
+/// reads the remembered look and replaces nothing; a **change** answer compares against it, and
+/// with no remembered look it is an ordinary full observation. A failed observation replaces
+/// nothing.
 async fn observe(
     target: Option<&str>,
     reference: Option<&str>,
@@ -1557,8 +1406,7 @@ async fn observe(
     kind: Option<String>,
     changed: bool,
 ) -> anyhow::Result<Delivered> {
-    // The surface a ref names is the one it was observed on; every other form resolves
-    // concretely, never `Focused`, so what is recorded is the window this call actually read.
+    // The surface a ref names is the one it was observed on; every other form resolves concretely.
     let (surface, at) = match reference {
         Some(reference) => {
             let (locator, cache_target) = core::resolve_ref(reference)?;
@@ -1588,8 +1436,7 @@ async fn observe(
 
     let obs = backend().observe(&surface).await?;
     let counts = core::counts(&obs.root);
-    // Rendered before the observation is remembered: the record owns the tree, so nothing is
-    // copied.
+    // Rendered before the observation is remembered: the record owns the tree.
     let full = render_full(&obs, counts);
     record_observation(&surface, obs, counts);
     Ok(Delivered::Read(spill(&full)))
@@ -1612,17 +1459,14 @@ async fn observe_changed(surface: &TargetSpec) -> anyhow::Result<String> {
     Ok(spill(&output))
 }
 
-/// Record a full observation: the surface a later target-less call addresses, the refs the caller
-/// may act on, and the remembered look later statements are measured against. One place writes
-/// all three, so no path can record one without the others.
+/// Record a full observation: the surface, the refs, and the remembered look, all in one place.
 fn record_observation(surface: &TargetSpec, obs: core::Observation, counts: core::Counts) {
     core::set_last_surface(surface.clone());
     core::store_observation(surface.clone(), &obs);
     core::remember_look(surface, obs, counts);
 }
 
-/// The full observation as the model reads it, with the thin-surface hint when the tree barely
-/// describes what is on screen. The hint fires here and nowhere else.
+/// The full observation as the model reads it, with the thin-surface hint.
 fn render_full(obs: &core::Observation, counts: core::Counts) -> String {
     let mut output = core::render_tree(obs, counts);
     if counts.interactive < core::AX_THIN_INTERACTIVE_ELEMENTS {
@@ -1631,9 +1475,8 @@ fn render_full(obs: &core::Observation, counts: core::Counts) -> String {
             "surface exposes few actionable elements — {} interactive of {} nodes read: {}",
             counts.interactive,
             counts.nodes,
-            // A hint may only name a route that works at this moment: a still when stills are
-            // known to work, a statement that they are unavailable when that is known, and neither
-            // when availability is unknown.
+            // A hint may only name a route that works now: a still when stills work, else a
+            // statement.
             match cached_capture_available() {
                 Some(true) => "use screenshot to see the rest",
                 Some(false) => {
@@ -1649,8 +1492,7 @@ fn render_full(obs: &core::Observation, counts: core::Counts) -> String {
     output
 }
 
-/// Hand the answer to the spill budget: the tree is the one result that can be
-/// large enough to be written to a file instead of returned whole.
+/// Hand the answer to the spill budget.
 fn spill(output: &str) -> String {
     crate::tools::shell::try_spill_to_file(output.to_string(), TOOL_OUTPUT_BUDGET_BYTES)
 }
@@ -1684,8 +1526,7 @@ async fn click(
     let Some((x, y)) = coord_pair(x, y, "click point")? else {
         anyhow::bail!("click requires an element ref (preferred) or normalized x/y coordinates");
     };
-    // A concrete surface: its own points are what the point is mapped through, what the window
-    // under the point is compared against, and what the answer names.
+    // A concrete surface: its own points map the point and name it.
     let target = resolve_surface(target).await?;
     let input = core::RawInput::Click {
         point: (x, y),
@@ -1693,8 +1534,7 @@ async fn click(
         double: double.unwrap_or(false),
         modifiers: modifiers.unwrap_or_default().to_vec(),
     };
-    // What the point lies over is checked by the backend when it sends, after its own raise: only
-    // there is "in front" the state the click meets. The call reports the position it put.
+    // What the point lies over is checked by the backend when it sends, after its own raise.
     let actuation = deliver_aimed(&target, input).await?;
     let mut text = match &actuation.placed {
         Some(placed) => format!(
@@ -1711,8 +1551,7 @@ async fn click(
     })
 }
 
-/// What a point action's answer says when the call ended without an answer: nothing is claimed
-/// about where it went.
+/// What a point action's answer says when the call ended without an answer.
 const UNREAD_POSITION: &str = " — its position could not be read";
 
 async fn type_text(
@@ -1743,8 +1582,7 @@ async fn type_text(
             surface: cache_target,
         });
     }
-    // Typing without a ref goes to whatever holds the focus. The surface is resolved once and the
-    // input delivered through it: an `a` id becomes the window that receives the text.
+    // Typing without a ref goes to whatever holds the focus; the surface is resolved once.
     let surface = resolve_in_place(target).await?;
     let input = core::RawInput::TypeText {
         text: text.to_string(),
@@ -1776,8 +1614,7 @@ async fn scroll(
 ) -> anyhow::Result<Delivered> {
     let amount = amount.unwrap_or(DEFAULT_SCROLL_AMOUNT);
     let Some(point) = coord_pair(x, y, "scroll anchor")? else {
-        // A point-less wheel is global input: no surface is resolved or raised, and the validator
-        // has already refused a target that names one.
+        // A point-less wheel is global input: no surface is resolved or raised.
         let actuation = backend()
             .raw_input(
                 &TargetSpec::Focused,
@@ -1830,9 +1667,7 @@ async fn cursor_surface() -> anyhow::Result<(TargetSpec, core::SurfaceGeometry)>
 
 async fn cursor() -> anyhow::Result<String> {
     let (ax, ay) = backend().cursor_position().await?;
-    // A surface that cannot be read degrades to the absolute pointer, as it always has, and the
-    // reason is passed on rather than guessed. The one exception is a grant denial, which is a
-    // typed, actionable failure — "no surface" would misname it.
+    // A surface that cannot be read degrades to the absolute pointer; a grant denial does not.
     let (target, geo) = match cursor_surface().await {
         Ok(resolved) => resolved,
         Err(e) if !core::is_permission_denied(&e) => {
@@ -1861,35 +1696,26 @@ async fn cursor() -> anyhow::Result<String> {
     }
 }
 
-/// Capture the target surface (optionally cropping a normalized region) to a PNG under the
-/// managed temp dir, record it for this call's attachment, and return a summary naming the
-/// surface actually captured. The capture probe is cached: a success always refreshes it; a
-/// failure on a cold cache probes once and caches the grant state, so a grantless setup maps to
-/// the actionable [`Backend::capture_unavailable_error`] while a stale cached negative never
-/// locks out a working channel.
+/// Capture the target surface (optionally cropping a region) to a PNG under the managed temp dir,
+/// record it for this call's attachment, and name the surface captured. The probe is cached: a
+/// success refreshes it, and a failure on a cold cache probes once and caches the grant state.
 async fn capture(target: Option<&str>, region: Option<&Region>) -> anyhow::Result<String> {
-    // One resolution for the whole call: the surface captured, the geometry the region is mapped
-    // against and the surface pinned afterwards are the same.
+    // One resolution for the whole call: captured, mapped and pinned are the same surface.
     let target = resolve_surface(target).await?;
-    // A still is the read a hidden desktop makes lie — the window would come back blank or stale
-    // and be handed over as an ordinary success.
+    // A still is the read a hidden desktop makes lie: the window would come back blank or stale.
     ensure_active_desktop(&target).await?;
-    // One allowance for everything this call holds at once — the frame, the composite and the
-    // crop — so no reported geometry can drive an allocation the process cannot survive.
+    // One allowance for everything this call holds at once — frame, composite and crop.
     let budget = core::CaptureBudget::default();
 
     let capture_result = backend().capture(&target, &budget).await;
     let cap = match capture_result {
         Ok(cap) => {
-            // A successful capture proves the channel works — always refresh the cache so a fresh
-            // probe isn't re-run and later failures map to the real grant state.
+            // A successful capture proves the channel works: always refresh the cache.
             set_capture_cache(true);
             cap
         }
         Err(e) => {
-            // First failure in this process: probe once and cache the grant state. A cached
-            // negative means the grant is genuinely missing; a cached positive means this failure
-            // is transient, so the original error is surfaced.
+            // A cached positive means the failure is transient, so the original error is surfaced.
             if cached_capture_available().is_none() {
                 let ok = backend().capture_available().await;
                 set_capture_cache(ok);
@@ -1901,8 +1727,7 @@ async fn capture(target: Option<&str>, region: Option<&Region>) -> anyhow::Resul
         }
     };
 
-    // The region is mapped into the capture's own pixels, so it cannot be taken against a
-    // different surface than the one this call captured.
+    // The region is mapped into the capture's own pixels, never another surface's.
     let (cropped, rect_opt) = match region {
         Some(region) => {
             let rect = core::region_to_pixels(region, cap.width, cap.height)?;
@@ -1916,8 +1741,7 @@ async fn capture(target: Option<&str>, region: Option<&Region>) -> anyhow::Resul
 
     let (cw, ch) = (cropped.width, cropped.height);
     let path = encode_png(cropped)?;
-    // A capture that produced pixels is an observation of that surface: later calls with no
-    // target address it.
+    // A capture that produced pixels is an observation of that surface.
     core::set_last_surface(target.clone());
     // Stash the capture under the owning agent id.
     CAPTURES
@@ -1940,9 +1764,7 @@ async fn capture(target: Option<&str>, region: Option<&Region>) -> anyhow::Resul
     Ok(summary)
 }
 
-/// Encode a capture to PNG on disk (offloaded with [`crate::util::with_block_in_place`]),
-/// returning the random-nonce path under the managed agent temp `computer/` dir. The encode holds
-/// no second pixel copy and its output is bounded by the pixels the budget already capped.
+/// Encode a capture to PNG on disk, returning the nonce path under the managed `computer/` dir.
 fn encode_png(cap: Capture) -> anyhow::Result<PathBuf> {
     // The claim rides with the pixels: the call keeps paying for them until the encode is done.
     let (width, height, rgba, _claim) = cap.into_parts();
@@ -2092,8 +1914,8 @@ mod tests {
         ));
         assert!(err.contains("never both"), "{err}");
 
-        // A gesture only the coordinate form performs, and the same defaults restated on an
-        // element click.
+        // A gesture only the coordinate form performs, and the same defaults restated on an element
+        // click.
         assert!(
             validate_action(&parsed_action(
                 "click",
@@ -2168,10 +1990,7 @@ mod tests {
         assert!(normalize_action(tagged["action"].clone(), &tagged).is_err());
     }
 
-    /// The gate refuses only on the platform's positive answer, under its own word, naming the
-    /// window — so the model can tell it from a permission or capture failure and knows a retry
-    /// cannot clear it. A positive "on a shown desktop" and an unanswerable question both leave the
-    /// call exactly as it was.
+    /// The gate refuses only on the platform's positive answer, naming the window.
     #[test]
     fn only_a_positive_off_desktop_answer_refuses() {
         let surface = core::TargetSpec::Window {

@@ -37,12 +37,10 @@ use tracing::debug;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ChromeAction {
-    /// Navigate to a URL (returns page content automatically).
     Open {
         url: String,
     },
-    /// Accessibility snapshot with element refs (`@e1`, `@e2`, …); take a fresh one before using
-    /// refs.
+    /// Accessibility snapshot with element refs (`@e1`, …); take a fresh one before using refs.
     Snapshot {
         #[serde(default)]
         interactive_only: bool,
@@ -53,13 +51,13 @@ enum ChromeAction {
     Click {
         selector: String,
     },
-    /// The `get text` verb: rendered text, except an element with no rendered text of its own,
-    /// where the `textContent` fallback can include rendered-out `<script>`/`<style>` content.
+    /// `get text`: rendered text, except an element with none, where `textContent` adds
+    /// rendered-out script/style.
     GetText {
         selector: String,
     },
-    /// The `innerText` eval, falling back to `get text`; `get_text` is preferred (the helper's own
-    /// reader, not page-world JS the page can redefine).
+    /// The `innerText` eval, falling back to `get text` (the helper's own reader, not page-world
+    /// JS).
     #[serde(alias = "get_innertext", alias = "innertext")]
     GetInnerText {
         selector: String,
@@ -73,25 +71,22 @@ enum ChromeAction {
         #[serde(default)]
         selector: Option<String>,
     },
-    /// Clear an input/textarea/contenteditable and fill it with text — the written value is read
-    /// back and verified, so success means the field really holds it.
+    /// Clear the field and fill it, reading the value back to verify.
     Fill {
         selector: String,
         text: String,
     },
-    /// Appends without clearing. Embedded newlines press Enter — use fill for multiline text.
+    /// Appends without clearing; newlines press Enter — use fill for multiline.
     Type {
         selector: String,
         text: String,
         #[serde(default)]
         key_events: bool,
     },
-    /// Runs in the page context; the result comes back as a string.
     Eval {
         js: String,
     },
-    /// Wait until a CSS selector matches, the URL matches a pattern, or text appears — exactly one
-    /// target. Bounded mahbot-side; the numeric sleep form does not exist.
+    /// Wait until a selector matches, the URL matches or text appears; bounded mahbot-side.
     Wait {
         #[serde(default)]
         selector: Option<String>,
@@ -100,66 +95,54 @@ enum ChromeAction {
         #[serde(default)]
         text: Option<String>,
     },
-    /// Assert a page condition with a bounded wait — PASS/FAIL output.
-    /// Conditions: visible | hidden | present | count | text | value | attr | url.
+    /// Assert a page condition with a bounded wait — PASS/FAIL.
     Expect {
         condition: String,
-        /// CSS selector (required for every condition except url).
+        /// CSS selector (all but url).
         #[serde(default)]
         selector: Option<String>,
-        /// Comparison for condition "count": == != > < >= <= (default ==).
+        /// count comparison: == != > < >= <= (default ==).
         #[serde(default)]
         op: Option<String>,
         #[serde(default)]
         count: Option<u64>,
-        /// text/value/attr/url comparison: equals | contains | matches (default equals).
+        /// equals | contains | matches (default equals).
         #[serde(default)]
         predicate: Option<String>,
         #[serde(default)]
         name: Option<String>,
-        /// Expected value for text/value/attr; the URL pattern for url.
+        /// Expected value, or the URL pattern.
         #[serde(default)]
         expected: Option<String>,
     },
-    /// An empty region is reported honestly (chrome-use's phantom-row auto-detect fallback is gated
-    /// away); `limit` trims rows mahbot-side while `total` keeps the honest count.
+    /// An empty region is reported honestly; `limit` trims rows, `total` stays honest.
     Extract {
-        /// The schema: a "rows" CSS selector for row-list extraction plus one field-per-selector.
+        /// A "rows" CSS selector plus one field per selector.
         schema: Value,
-        /// Trim rows to this many; the output's `total` keeps the honest count.
         #[serde(default)]
         limit: Option<usize>,
     },
     Find {
-        /// text (rendered text, case-sensitive substring), role (accessibility role; `name` filters
-        /// on the computed accessible name), label (includes `aria-label`), placeholder/alt/title
-        /// (those HTML attributes, substring-matched — the snapshot shows accessible names, not
-        /// these), testid, first/last/nth (CSS selector; first is the most reliable, nth takes
-        /// index).
+        /// text, role (`name` filtering the accessible name), label, placeholder/alt/title, testid,
+        /// first/last/nth (CSS selector).
         by: String,
-        /// For 'text' the substring; for 'role' the role name; for 'first'/'last'/'nth' a CSS
-        /// selector.
+        /// For `text` the substring, for `role` the role name, for `first`/`last`/`nth` a selector.
         value: String,
-        /// Action to perform: click, fill, hover, check, text. "fill" clears the field then types.
         action: String,
         text: Option<String>,
-        /// Accessible name filter for role-based finding. It can fail even when the snapshot shows
-        /// a match — then retry with `by: "text"` or `by: "first"` with CSS.
+        /// Accessible-name filter for role finding; when it fails where the snapshot shows a match,
+        /// retry with `by: "text"` or `by: "first"` with CSS.
         name: Option<String>,
         exact: Option<bool>,
         index: Option<u32>,
     },
-    /// A PNG on disk, injected into the agent's conversation as a native image part so the model
-    /// can inspect the rendered page. The path is chosen by the tool (safe temp root), never by the
-    /// model.
+    /// A PNG on disk, injected as a native image part; the path is the tool's, never the model's.
     Screenshot {},
-    /// Attach local files to the page's file input — the input, its label, or a container holding
-    /// it; relative paths resolve against the workspace and the answer names the absolute file
-    /// read.
+    /// Attach local files to the page's file input; the answer names the absolute file each
+    /// resolved to.
     Upload {
         selector: String,
-        /// A list of local paths; a single path string is taken as the one-element list models keep
-        /// reaching for.
+        /// Local paths; a single string becomes a one-element list.
         #[serde(deserialize_with = "one_or_many_paths")]
         files: Vec<String>,
     },
@@ -185,51 +168,40 @@ where
     })
 }
 
-/// Root session namespace of the interactive chrome tool. Living under `agent-tab-` keeps an
-/// agent-run session out of the daemon orphan sweep and inside the protected set of the `mahbot
-/// chrome` frontend (which refuses a bare `session stop` without `--force`), so the prefix must not
-/// change: the run that opened the session is its only closer.
+/// Root session namespace of the chrome tool: `agent-tab-` keeps an agent run out of the daemon
+/// orphan sweep and inside `mahbot chrome`'s protected set, which refuses a bare `session stop`
+/// without `--force` — so the prefix must not change: the run that opened it is its only closer.
 pub(crate) const AGENT_TAB_PREFIX: &str = "agent-tab-";
 
-/// The tab the chrome tool's own dispatch works in when a call names none: a read of an address
-/// uses it too, so the page a run opened is the page it reads.
+/// The tab a call works in when it names none; a read uses it too.
 pub(crate) const DEFAULT_TAB: &str = "default";
 
-/// The Issues row an agent step's un-settled tab group is filed under: a named message, because the
-/// Issues view dedupes on `(message, reason)` and a reworded sentence would file the fact twice.
+/// The Issues row an un-settled tab group is filed under; the view dedupes on `(message, reason)`.
 const SETTLE_ISSUE_MESSAGE: &str = "the agent's browser tab group was not left named and collapsed";
 
-/// The failure texts this module mints for a call that never left mahbot (no CLI, an unspawnable
-/// CLI, mahbot's own bound) — consts so the classifiers cannot drift from the dispatch's texts.
+/// The failure texts minted for a call that never left mahbot — consts, so the classifiers cannot
+/// drift.
 const CLI_UNAVAILABLE: &str = "chrome-use CLI is not available";
 const CLI_SPAWN_FAILED: &str = "Failed to execute chrome-use CLI";
 const CLI_BOUND_EXCEEDED: &str = "chrome-use did not answer within";
 
-/// The one wording for an unusable helper, shared by the availability gate, the dispatch and the
-/// profile-resolution bail. The page rasteriser shares the gate, so the agent's own sentence is
-/// added only where the tool answers a caller ([`ChromeTool::helper_missing_for_agent`]).
+/// The one wording for an unusable helper, shared by the gate, the dispatch and the profile bail.
 const HELPER_MISSING: &str = "chrome-use CLI is not available: the product's own copy of the \
                               helper is absent or unusable, so nothing can reach the browser.";
 
-/// The workspace a dispatch records when the surface has none of its own: link enrichment
-/// summarizes a channel message, not a workspace (see [`crate::logs::StrayEvent::workspace`]).
+/// The workspace recorded when the surface has none: link enrichment summarizes a message.
 const NO_WORKSPACE: &str = "";
 
-/// Physical session namespace of one agent run: `agent-tab-<key>-`, where `key` is a hex digest of
-/// the run's agent id, so every segment of one run resolves the SAME names and a run resumed after
-/// a restart or self-update re-attaches to its tabs; a digest is stable across binary versions,
-/// which the namespace must be. Accepted residuals: a sanitizer-renamed tab carries a
-/// `DefaultHasher` suffix with no cross-release guarantee (its group is still closed at run end),
-/// and a name no agent id derives from is reclaimed only through its live group title
-/// ([`session_namespace`]).
+/// Physical session namespace of one agent run: `agent-tab-<key>-`, `key` a hex digest of the agent
+/// id, so every segment resolves the same names and a resumed run re-attaches; a digest is stable
+/// across binary versions, which the namespace must be. A sanitizer-renamed tab's `DefaultHasher`
+/// suffix has no cross-release guarantee (its group is still closed at run end).
 pub(crate) fn run_session_namespace(agent_id: &str) -> String {
     let hex = crate::util::hex_string(&Sha256::digest(agent_id.as_bytes()));
     format!("{AGENT_TAB_PREFIX}{}-", &hex[..12])
 }
 
-/// The namespace a physical session name carries back — the inverse of [`run_session_namespace`],
-/// for a name read out of the browser. A name that is not one of our run sessions names only
-/// itself.
+/// The namespace a physical name carries back; any other name names only itself.
 pub(crate) fn session_namespace(name: &str) -> &str {
     let Some(key) = name
         .strip_prefix(AGENT_TAB_PREFIX)
@@ -241,30 +213,25 @@ pub(crate) fn session_namespace(name: &str) -> &str {
     if key.is_empty() {
         name
     } else {
-        // The separator found by `split_once` is the byte at this end.
         let namespace_len = AGENT_TAB_PREFIX.len() + key.len() + 1;
         &name[..namespace_len]
     }
 }
 
-/// Every chrome session name ONE agent run's tooling opened, so its release addresses exactly
-/// those.
+/// Every session name one run's tooling opened, so its release addresses exactly those.
 #[derive(Default)]
 pub(crate) struct ChromeRunSessions {
-    /// Namespace of this run (empty for the shared non-agent instance, which passes names through).
+    /// Namespace of this run (empty for the shared instance, which passes names through).
     namespace: String,
-    /// Opened by a caller with no run of its own: the tracker stops its sessions and drops their
-    /// records itself, since no run end will.
+    /// Opened by a caller with no run: the tracker stops them and drops their records.
     ephemeral: bool,
     names: std::sync::Mutex<BTreeSet<String>>,
-    /// Per-tab locks, shared by every tool of the run: two calls naming the same page — a chrome
-    /// action and an address read, say — serialise on it, whichever instance built them.
+    /// Per-tab locks shared by every tool of the run, so two calls on one page serialise.
     tab_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl ChromeRunSessions {
-    /// Tracker for one agent run, live as long as it lives, so the live-namespace guard keeps an
-    /// earlier run's release off the names a later segment of the same id resolves.
+    /// Tracker for one agent run, so the live-namespace guard keeps an earlier release off it.
     pub(crate) fn for_run(agent_id: &str) -> std::sync::Arc<Self> {
         let namespace = run_session_namespace(agent_id);
         super::chrome_release::register_run_namespace(&namespace);
@@ -283,9 +250,8 @@ impl ChromeRunSessions {
     pub(crate) fn track(&self, name: &str) {
         let added = self.names.lock().unwrap_poison().insert(name.to_string());
         if added && self.ephemeral {
-            // Record the session as in flight: the watchdog's stale-session sweep closes any
-            // mahbot-owned session it finds unrecorded, so without this it could cut a read off
-            // mid-page. [`Self::stop_sessions`] forgets the record with the session.
+            // Record the session as in flight: the watchdog's sweep closes any unrecorded
+            // mahbot-owned session.
             let _ = crate::chrome::cli_sessions::note_use(name, false);
         }
     }
@@ -294,8 +260,6 @@ impl ChromeRunSessions {
         self.names.lock().unwrap_poison().iter().cloned().collect()
     }
 
-    /// The lock of the logical tab `tab`, created on first use: calls naming the same page
-    /// serialise, different pages run concurrently.
     fn tab_lock(&self, tab: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.tab_locks
             .lock()
@@ -305,16 +269,13 @@ impl ChromeRunSessions {
             .clone()
     }
 
-    /// Hold the logical tab `tab` for the caller's whole browser operation — a read's text fetch
-    /// and its picture capture alike — so two calls naming one page never interleave.
+    /// Held across a caller's whole operation, so two calls naming one page never interleave.
     pub(crate) async fn lock(&self, tab: &str) -> tokio::sync::OwnedMutexGuard<()> {
         self.tab_lock(tab).lock_owned().await
     }
 
-    /// The tracker a caller with no run of its own — the command line, an automation check — opens
-    /// its sessions under: an ephemeral namespace, so the product's orphan sweep reclaims it if the
-    /// caller is killed, and [`Self::stop_sessions`] closes it when the caller is done. Each call
-    /// gets its own, so two concurrent reads never share a page to interleave on.
+    /// The tracker a caller with no run opens its sessions under: ephemeral, so the orphan sweep
+    /// reclaims it.
     pub(crate) fn ephemeral() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             namespace: format!(
@@ -328,9 +289,8 @@ impl ChromeRunSessions {
         })
     }
 
-    /// Stop every session this tracker opened, and drop the records that named it — the tab
-    /// ledger's and the command-line session ledger's, neither of which any run end will clear for
-    /// an ephemeral namespace. The names are taken, so a later [`Drop`] does not stop them twice.
+    /// Stop every session this tracker opened and drop the records naming it, so a later [`Drop`]
+    /// does not stop them twice.
     pub(crate) async fn stop_sessions(&self) {
         for name in self.take_names() {
             let _ = super::chrome_daemon::stop_session_by_name(&name).await;
@@ -339,7 +299,6 @@ impl ChromeRunSessions {
         super::chrome_tab_ledger::forget_namespace(&self.namespace);
     }
 
-    /// The tracked session names, leaving the set empty.
     fn take_names(&self) -> Vec<String> {
         let mut names = self.names.lock().unwrap_poison();
         std::mem::take(&mut *names).into_iter().collect()
@@ -349,9 +308,7 @@ impl ChromeRunSessions {
 impl Drop for ChromeRunSessions {
     fn drop(&mut self) {
         super::chrome_release::unregister_run_namespace(&self.namespace);
-        // An ephemeral tracker has no run end: stop what it opened and drop its records, so a
-        // command line or a check leaves no tab and no ledger entry behind. Best-effort — the
-        // orphan sweep is the net.
+        // An ephemeral tracker has no run end: stop what it opened and drop its records.
         if self.ephemeral {
             super::chrome_tab_ledger::forget_namespace(&self.namespace);
             let names = self.take_names();
@@ -370,36 +327,27 @@ impl Drop for ChromeRunSessions {
     }
 }
 
-/// One action's output plus the leftover fact of every chrome-use call it ran: `true` when a call
-/// finished while a process it left behind still held that call's output channel
-/// ([`crate::chrome::spawn::CliOutput::leftover_pipes`]). It is a NOTE on the answer
-/// ([`crate::chrome::contract::chrome_leftover_pipe_note`]), never a failure — which is why it
-/// travels beside the output instead of turning into an `Err`.
+/// One action's output plus the leftover fact of every chrome-use call: `true` when a call finished
+/// while a process it left behind still held that call's output channel. A NOTE on the answer,
+/// never a failure — which is why it travels beside the output instead of turning into an `Err`.
 pub(super) struct ActionOutput<T> {
     pub(super) output: T,
     pub(super) leftover_pipes: bool,
 }
 
-/// `tab` names the page in this run's private session; empty or missing means the default page
-/// ([`TAB_ARG`]). Every session is resolved into the run's own namespace (`resolve_session` plus
-/// `ChromeRunSessions`) and handed to that run's release, so concurrent runs can never collide on
-/// or address each other's sessions, while output keeps showing the logical name. Same-tab calls
-/// are serialized by the run's per-tab lock, shared by every tool of the run.
+/// `tab` names the page in this run's private session; empty means the default ([`TAB_ARG`]).
+/// Sessions resolve into the run's own namespace, and same-tab calls serialise on its per-tab lock.
 #[derive(Default)]
 pub struct ChromeTool {
-    /// Path of the most recent `screenshot` action's PNG, read by `image_payload` to attach it.
-    /// Guarded by the action being `Screenshot`, so a stale value is never re-attached to a
-    /// non-screenshot call.
+    /// Path of the latest `screenshot` PNG, read by `image_payload`; only a `Screenshot` sets it.
     last_screenshot: std::sync::Mutex<Option<String>>,
-    /// Session namespace prefix; empty for the shared non-agent instance, whose sessions are swept
-    /// apart.
+    /// Session namespace prefix; empty for the shared instance.
     session_prefix: String,
     chrome_sessions: std::sync::Arc<ChromeRunSessions>,
 }
 
-/// Which readiness gate a call runs: a profile-blind one may refuse a working named profile (and
-/// its relay recovery restarts every session's daemon), so a call pinned to a profile the pre-step
-/// already validated and brought up skips it.
+/// Which readiness gate a call runs: the blind gate may refuse a working named profile, so a pinned
+/// call skips it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Gate {
     ProfileBlind,
@@ -407,8 +355,7 @@ pub(super) enum Gate {
 }
 
 impl ChromeTool {
-    /// A chrome tool for one agent run, sharing its session tracker; the run releases its own
-    /// names.
+    /// A chrome tool for one agent run, sharing its session tracker.
     pub(crate) fn new(chrome_sessions: std::sync::Arc<ChromeRunSessions>) -> Self {
         Self {
             session_prefix: chrome_sessions.namespace().to_string(),
@@ -417,14 +364,10 @@ impl ChromeTool {
         }
     }
 
-    /// Resolve a logical tab name to the physical chrome-use session name: this run's prefix plus
-    /// the sanitized tab. A name already carrying this namespace keeps it, but its tail is
-    /// sanitized the same way, so an echoed-back name can never double-prefix into a different
-    /// session.
+    /// Resolve a logical tab name to the physical session name: this run's prefix plus the
+    /// sanitized tab, an already-prefixed name kept, so an echoed-back one cannot double-prefix.
     pub(super) fn resolve_session(&self, tab: &str) -> String {
         if let Some(tail) = tab.strip_prefix(&self.session_prefix) {
-            // The tail is sanitized like a fresh name, so the result is always `prefix` + a plain
-            // identifier.
             return format!(
                 "{}{}",
                 self.session_prefix,
@@ -435,14 +378,11 @@ impl ChromeTool {
         if clean == tab {
             return format!("{}{clean}", self.session_prefix);
         }
-        // The sanitizer collapses distinct names (char mapping plus the 40-char truncation), so a
-        // raw-name hash suffix keeps distinct tabs apart. `DefaultHasher` has no cross-release
-        // guarantee.
+        // The sanitizer collapses distinct names, so a raw-name hash suffix keeps tabs apart;
+        // `DefaultHasher` has no cross-release guarantee.
         let mut hasher = DefaultHasher::new();
         tab.hash(&mut hasher);
         format!(
-            // Low 32 bits — an 8-hex-char suffix is plenty to disambiguate
-            // the handful of tabs one agent run uses.
             "{}{clean}-{:08x}",
             self.session_prefix,
             hasher.finish() & 0xffff_ffff
@@ -453,19 +393,17 @@ impl ChromeTool {
         self.chrome_sessions.tab_lock(tab).lock_owned().await
     }
 
-    /// Open a URL, wait for network idle, extract clean visible text via `innerText`. Unlike the
-    /// accessibility snapshot, this is plain rendered text: no markup, hidden content or
-    /// `<script>`/`<style>` noise. Falls back to the `get text` verb when the eval fails or answers
-    /// empty; the text then says so, and that `textContent` side can surface rendered-out
-    /// script/style for an element with no text of its own. The tab stays open for the run, and the
-    /// per-tab lock spans navigate + extract so concurrent callers on one tab are serialized.
+    /// Open a URL, wait for network idle, extract clean visible text via `innerText`: no markup,
+    /// hidden content or `<script>`/`<style>` noise. Falls back to the `get text` verb when the
+    /// eval fails or answers empty, and the text then says so — that `textContent` side can
+    /// surface script/style for an element with no text of its own. The tab stays open, and the
+    /// per-tab lock spans navigate + extract.
     pub async fn fetch_page_text(&self, url: &str, tab: &str) -> anyhow::Result<String> {
         crate::util::http::validate_url(url)?;
 
         Self::require_browser(Gate::ProfileBlind).await?;
 
         let _guard = self.acquire_tab_lock(tab).await;
-        // Elapsed time of the whole enrichment dispatch, carried onto the leftover record below.
         let started = Instant::now();
         let mut leftover_pipes = false;
 
@@ -473,11 +411,10 @@ impl ChromeTool {
         leftover_pipes |= opened.leftover_pipes;
         let opened = opened.output;
 
-        // A navigation that ends on the scratch `about:blank` or Chrome's error page never loaded.
+        // A navigation ending on `about:blank` or Chrome's error page never loaded.
         self.bail_on_failed_navigation(tab, url, &opened, NO_WORKSPACE)
             .await?;
 
-        // Wait for network idle (best-effort — no hard error on timeout).
         if let Ok(call) = self
             .run_command(&["wait", "--load", "networkidle"], tab, NO_WORKSPACE)
             .await
@@ -488,9 +425,7 @@ impl ChromeTool {
         let text = self.get_inner_text("body", tab, NO_WORKSPACE).await?;
         leftover_pipes |= text.leftover_pipes;
 
-        // The leftover gets its one durable record, as the tool's own dispatch path does. No note
-        // goes on the returned page text: this call's result is the page, and the record holds that
-        // fact.
+        // The leftover gets its one durable record, as in the dispatch path.
         if leftover_pipes {
             Self::record_leftover(&self.resolve_session(tab), NO_WORKSPACE, started.elapsed());
         }
@@ -498,20 +433,16 @@ impl ChromeTool {
         Ok(text.output)
     }
 
-    /// Close a session tab by name, verified: the group is swept (enumerate → close → re-enumerate)
-    /// so a kill-based close cannot orphan a leftover silently. Only the target session's tabs are
-    /// touched, and only the shared instance sweeps: a run's namespaced sessions are its release's
-    /// business.
+    /// Close a session tab by name, verified (enumerate → close → re-enumerate), so a kill-based
+    /// close cannot orphan silently.
     pub async fn close_session(&self, tab: &str) {
         if self.session_prefix.is_empty() {
             super::chrome_daemon::sweep_session(tab).await;
         }
     }
 
-    /// Fail with a cause when the response shows a failed navigation: the tab never left its
-    /// `about:blank` scratch (session closed — a no-op for a run's own instance) or Chrome
-    /// committed to its error page (the tab stays open, reusable for a retry). No-op when it
-    /// committed.
+    /// Fail with a cause when the navigation failed: the tab never left `about:blank`, or Chrome
+    /// committed to its error page.
     async fn bail_on_failed_navigation(
         &self,
         tab: &str,
@@ -521,8 +452,6 @@ impl ChromeTool {
     ) -> anyhow::Result<()> {
         match crate::chrome::navigation_failure(response) {
             Some(crate::chrome::NavigationFailure::ErrorPage) => {
-                // Best-effort: the net error code the error page rendered; a generic message
-                // otherwise.
                 let code = self
                     .run_command(&["eval", ERROR_PAGE_PROBE_JS], tab, workspace)
                     .await
@@ -553,13 +482,11 @@ impl ChromeTool {
         }
     }
 
-    /// Fail with an actionable error when the CLI is missing or the owner's browser is not
-    /// connected, never reporting a transient probe failure (spawn EAGAIN/EMFILE, timeout) as "not
-    /// installed". The cached readiness gate must never short-circuit the decision: that gate
-    /// RE-ESTABLISHES the connection before an action is dispatched, so bailing on a cached Down
-    /// verdict would leave it down for 10 s. The texts are audience-neutral (the rasteriser shares
-    /// this gate), so the tool's own actions add the agent's sentence through
-    /// [`Self::require_browser`].
+    /// Fail with an actionable error when the CLI is missing or the browser is not connected, never
+    /// reporting a transient probe failure (spawn EAGAIN/EMFILE, timeout) as "not installed". The
+    /// cached gate must never short-circuit: it RE-ESTABLISHES the connection, so bailing on a
+    /// cached Down verdict would leave it down for 10 s. The texts are audience-neutral (the
+    /// rasteriser shares this gate); the tool's own actions add the agent's sentence.
     pub(super) async fn ensure_available(gate: Gate) -> anyhow::Result<()> {
         match super::chrome_daemon::cli_probe().await {
             super::chrome_daemon::CliStatus::Available => {}
@@ -592,15 +519,13 @@ impl ChromeTool {
         Ok(())
     }
 
-    /// [`Self::ensure_available`] plus the agent's own sentence, added in one place.
     async fn require_browser(gate: Gate) -> anyhow::Result<()> {
         Self::ensure_available(gate)
             .await
             .map_err(|error| anyhow::anyhow!("{error}{}", super::chrome_daemon::REPORT_AS_IT_CAME))
     }
 
-    /// [`HELPER_MISSING`] with the sentence the agent's own answers carry, for the bail that runs
-    /// before the readiness probe (the profile is resolved first, so the probe cannot answer for it).
+    /// [`HELPER_MISSING`] with the agent's sentence, for the bail before the readiness probe.
     fn helper_missing_for_agent() -> anyhow::Error {
         anyhow::anyhow!(
             "{HELPER_MISSING}{}",
@@ -608,27 +533,23 @@ impl ChromeTool {
         )
     }
 
-    /// A profile refusal as the tool reports it: the kind it was classified as, then the
-    /// product-terms text — the same framing a failed dispatch uses.
+    /// A profile refusal as the tool reports it: its kind, then the product-terms text.
     fn profile_refusal_error(refused: &crate::chrome::profile::Refusal) -> anyhow::Error {
         anyhow::anyhow!("{}: {}", refused.kind().as_str(), refused.message())
     }
 
-    /// Condition-wait deadlines forwarded as `--timeout`. chrome-use honours them in full, so its
-    /// own reason reaches the agent rather than a mahbot cut-off.
+    /// Condition-wait deadlines forwarded as `--timeout`, so chrome-use's own reason reaches the
+    /// agent.
     const WAIT_DEADLINE: Duration = Duration::from_secs(10);
     const EXPECT_DEADLINE: Duration = Duration::from_secs(20);
 
-    /// The recovery policy of every action: each one is agent work, so chrome-use's relay self-heal
-    /// is always allowed. Shared by the clock derivation and the spawn so the two cannot drift
-    /// apart.
+    /// The recovery policy of every action: each is agent work, so relay self-heal is always
+    /// allowed.
     const ACTION_RECOVERY: CliRecovery = CliRecovery::Allowed;
 
     /// The two clocks of one dispatch, derived in ONE place ([`crate::chrome::clocks`]).
-    /// `wait`/`expect` forward their declared deadline as `--timeout`, which IS their chrome-side
-    /// clock; every other verb's chrome-side clock is [`crate::chrome::CHROME_USE_DECLARED_BUDGET`]
-    /// — one kill margin under the tool's own client tolerance, so chrome-use gives up with its own
-    /// verdict first.
+    /// `wait`/`expect` forward their deadline as `--timeout`; every other verb's is
+    /// [`crate::chrome::CHROME_USE_DECLARED_BUDGET`], one kill margin under the client tolerance.
     fn call_clocks(args: &[&str]) -> ChromeCallClocks {
         match args.first() {
             Some(&"wait") => clocks(Some(Self::WAIT_DEADLINE), Self::ACTION_RECOVERY),
@@ -637,8 +558,7 @@ impl ChromeTool {
         }
     }
 
-    /// Run one chrome-use command and parse the JSON, then record the call on this run's tab
-    /// record: only this call's outcome says what the browser really answered for.
+    /// Run one chrome-use command, parse the JSON, then record the call on this run's tab record.
     async fn run_command(
         &self,
         args: &[&str],
@@ -650,24 +570,12 @@ impl ChromeTool {
         outcome
     }
 
-    /// Note one dispatched call on this run's tab record: the tab's recency — the agent's OWN
-    /// addresses, never the browser's own last-activity stamp, which does not move while the agent
-    /// works in a background tab — and, when the browser really answered for the page, its
-    /// appearance. An appearance that puts the record over the cap names the tab to close; the close
-    /// runs off this call's path, and the tab keeps counting as open until the browser confirms it is
-    /// gone.
-    ///
-    /// A call the browser answered for is a real call even when it failed: it counts as an address
-    /// to a tab the record already holds (the run was there, rather than neglecting it), as an
-    /// appearance for a name the record does not hold (the session's page exists from the moment the
-    /// relay answered it), and as a revival for a name the cap closed. A call that left no page at
-    /// all — never got past the CLI, the daemon or the relay, went to a browser chrome-use launched
-    /// itself, found no page of the session's to drive, or was cut off at mahbot's own bound with
-    /// nothing to attribute it (see [`Self::left_no_page`]) — moves nothing: no tab, no recency, no
-    /// revival, so no live tab is spent on a phantom and none is kept off the cap's list by one.
+    /// Note one dispatched call on this run's tab record: the tab's recency (the agent's own
+    /// addresses, never the browser's stamp) and, when the browser answered, its appearance — over
+    /// the cap it names the tab to close. A call that left no page (see [`Self::left_no_page`])
+    /// moves nothing.
     pub(crate) fn record_addressed(&self, tab: &str, error: Option<&anyhow::Error>) {
-        // The shared non-agent instance keeps no record: no run, and its sessions are the sweep
-        // family.
+        // The shared instance keeps no record: no run, and its sessions are the sweep family.
         if self.session_prefix.is_empty() {
             return;
         }
@@ -682,16 +590,14 @@ impl ChromeTool {
         self.evict_over_cap_tab(&eviction);
     }
 
-    /// The record's own name for `tab`: the namespace is a transport detail, not part of the
-    /// logical name, so a name already carrying it counts as the same tab. A sanitizer-renamed name
-    /// does not round-trip — the two spellings are two logical names, the price of keying by the
-    /// agent's names.
+    /// The record's own name for `tab`: the namespace is a transport detail, so a name carrying it
+    /// is the same tab.
     fn logical_tab<'a>(&'a self, tab: &'a str) -> &'a str {
         tab.strip_prefix(&self.session_prefix).unwrap_or(tab)
     }
 
-    /// Whether a failed dispatch never reached the owner's browser: no spawnable CLI, a daemon or
-    /// relay that never took the call, or a browser chrome-use launched itself.
+    /// Whether a failed dispatch never reached the owner's browser: no CLI, a daemon or relay that
+    /// never took the call.
     fn never_reached_the_owner_browser(message: &str) -> bool {
         never_dispatched_error(message)
             || message.contains(CLI_UNAVAILABLE)
@@ -699,12 +605,12 @@ impl ChromeTool {
             || is_self_launched_browser_error(message)
     }
 
-    /// Whether a failed dispatch left the requested page nowhere in the browser — the one class
-    /// that must not create a tab, refresh its recency, or revive a name the cap closed.
+    /// Whether a failed dispatch left the page nowhere in the browser — the class that must not
+    /// create a tab.
     fn left_no_page(error: &anyhow::Error) -> bool {
         let message = error.to_string();
-        // The no-page classes: the browser's structural ones, the texts this module mints, a call
-        // cut off at mahbot's own bound, and a tab the session cannot drive.
+        // The no-page classes: the browser's structural ones, this module's texts, and a
+        // mahbot-bound cut-off.
         unreached_browser_error(&message)
             || Self::never_reached_the_owner_browser(&message)
             || message.contains(CLI_BOUND_EXCEEDED)
@@ -712,11 +618,8 @@ impl ChromeTool {
     }
 
     /// Close the tab the cap picked, off the agent's path: the over-cap call answers without
-    /// waiting for the close, and the tab keeps counting as open until the browser confirms it is
-    /// gone. The close's reads run in the victim's own session (which carries its profile pin), so
-    /// they mint no page, and the pick is re-checked right before the close (`take_eviction`).
-    /// Accepted residual: a call already in flight is not seen and answers with the unreachable-tab
-    /// failure; the record still ends up right.
+    /// waiting, and the tab counts as open until the browser confirms. Residual: an in-flight call
+    /// answers with the unreachable-tab failure.
     fn evict_over_cap_tab(&self, eviction: &super::chrome_tab_ledger::Eviction) {
         let namespace = self.session_prefix.clone();
         let session = self.resolve_session(&eviction.name);
@@ -730,16 +633,13 @@ impl ChromeTool {
         });
     }
 
-    /// Closed by the cap: the page is gone and addressing the name errors until an `open` mints
-    /// one.
+    /// Closed by the cap: the page is gone until an `open` mints one.
     fn tab_was_closed_by_cap(&self, tab: &str) -> bool {
         !self.session_prefix.is_empty()
             && super::chrome_tab_ledger::is_closed(&self.session_prefix, self.logical_tab(tab))
     }
 
-    /// The refusal for a cap-closed tab: the name is gone until an `open` with an address mints a
-    /// page. Deliberately never phrased as a browser problem — the tool's own record decides,
-    /// unasked.
+    /// The refusal for a cap-closed tab: never phrased as a browser problem.
     fn cap_closed_tab_message(tab: &str) -> String {
         format!(
             "Tab \"{tab}\" no longer exists: the tab limit closed it — a run keeps at most {} \
@@ -750,9 +650,8 @@ impl ChromeTool {
         )
     }
 
-    /// Run one chrome-use command in this run's session and parse the response. The session is
-    /// resolved here, at the single dispatch point, so a missing CLI never registers a pointless
-    /// release.
+    /// Run one chrome-use command in this run's session and parse the response, the session
+    /// resolved here.
     async fn dispatch_command(
         &self,
         args: &[&str],
@@ -774,11 +673,8 @@ impl ChromeTool {
         .await
     }
 
-    /// One chrome-use call in `session`, read the one way every call here is read: the child's EXIT
-    /// decides it; a success carrying chrome-use's browser-replacement note is a failure, the work
-    /// having gone to a browser it launched itself; a cut-off answer names itself; and a leftover
-    /// process still holding the output channel is a NOTE, recorded durably and named in the
-    /// failure text.
+    /// One chrome-use call in `session`: the child's EXIT decides; a success carrying chrome-use's
+    /// browser-replacement note is a failure; a leftover process is a NOTE.
     pub(super) async fn dispatch_call(
         cli: &Path,
         session: &str,
@@ -787,11 +683,9 @@ impl ChromeTool {
         window: ProfileWindow,
         workspace: &str,
     ) -> anyhow::Result<ActionOutput<ChromeResponse>> {
-        // The elapsed time of this dispatch, carried on the durable rows it may write.
         let started = Instant::now();
-        // The profile this call carries, read once: it is the spawn's `--browser` and the
-        // classification's "a profile is in force". A pinned call's helper diagnostic is rewritten;
-        // a profile-blind one is left alone.
+        // The profile this call carries, read once: the spawn's `--browser` and the "a profile is
+        // in force" classification.
         let browser = crate::chrome::profile::browser_arg(args, Some(session));
         let profile = browser.is_some().then_some(Reader::Tool);
         let output =
@@ -801,8 +695,7 @@ impl ChromeTool {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let leftover = output.leftover_pipes;
-        // Every failure leaves through `failed`, so the leftover is named and recorded for all of
-        // them alike, and never becomes the failure itself.
+        // Every failure leaves through `failed`, so the leftover is named and recorded alike.
         let failed = match parse_run_output(
             args.first().copied(),
             output.truncated,
@@ -811,9 +704,7 @@ impl ChromeTool {
             &stderr,
         ) {
             ParsedRun::Ok(response) => {
-                // Deliberately NOT the daemon-down path: daemon and relay may be healthy and what
-                // was lost is the browser connection, so health is left untouched. The failure text
-                // is already its durable record.
+                // Deliberately NOT the daemon-down path: the browser connection is what was lost.
                 if let Some(note) = self_launched_browser_note(&response) {
                     anyhow::anyhow!("{}", self_launched_browser_error(&note))
                 } else {
@@ -848,8 +739,8 @@ impl ChromeTool {
             }
         };
         if leftover {
-            // A helper left running is a fact beside the failure: recorded durably and appended to
-            // the text the agent reads. The failure keeps its own text and classification.
+            // A helper left running is a fact beside the failure: recorded and appended to the
+            // text.
             Self::record_leftover(session, workspace, elapsed);
             return Err(anyhow::anyhow!(
                 "{}",
@@ -859,10 +750,9 @@ impl ChromeTool {
         Err(failed)
     }
 
-    /// Spawn one call under `clocks` and collect its output. A spawn failure and a product-clock
-    /// timeout are the call's own errors, and the timeout path probes the RESOLVED session first: a
-    /// wedged daemon is reported as such and recovered, while a merely slow page keeps the
-    /// product-bound text.
+    /// Spawn one call under `clocks` and collect its output. The timeout path probes the RESOLVED
+    /// session first, so a wedged daemon is recovered while a slow page keeps the product-bound
+    /// text.
     async fn spawn_call(
         cli: &Path,
         args: &[&str],
@@ -886,8 +776,7 @@ impl ChromeTool {
             json: true,
             capture_stderr: true,
             timeout: clocks.kill,
-            // A timed-out/cancelled call must not leave the chrome-use child
-            // running its retry loop in the background.
+            // A timed-out call must not leave the child running its retry loop.
             cancel_kills: true,
             input: None,
             chrome_side: clocks.chrome_side,
@@ -898,9 +787,7 @@ impl ChromeTool {
             CliRun::Output(output) => Ok(output),
             CliRun::SpawnFailure => anyhow::bail!("{CLI_SPAWN_FAILED}"),
             CliRun::TimedOut => {
-                // Distinguish "daemon down/wedged" (fail fast with daemon guidance, wake the
-                // watchdog) from "daemon healthy, that call was just slow". The probe covers the
-                // wedge a status check cannot see.
+                // Distinguish a wedged daemon (fail fast, wake the watchdog) from a slow call.
                 if let Some(down_message) =
                     super::chrome_daemon::health_after_call_timeout(session).await
                 {
@@ -920,11 +807,10 @@ impl ChromeTool {
         }
     }
 
-    /// The durable record (Logs → Issues) of the helper a FINISHED call left behind: chrome-use's
-    /// own session daemon, still holding that call's output channel, stoppable by the recipe the
-    /// record carries as its detail, so the agent's note and the record cannot drift. One record
-    /// per reported fact: the failure branches write it for their call, and the two success paths
-    /// that keep no failure text write it once. `elapsed` is the time that call took.
+    /// The durable record (Logs → Issues) of the helper a FINISHED call left behind, with the
+    /// recipe that stops it as its detail, so the agent's note and the record cannot drift. One
+    /// record per reported fact: the failure branches write it for their call, the two success
+    /// paths that keep no failure text write it once. `elapsed` is the time that call took.
     pub(super) fn record_leftover(session: &str, workspace: &str, elapsed: Duration) {
         crate::logs::record_stray_event(&crate::logs::StrayEvent {
             source: crate::logs::STRAY_SOURCE_CHROME_TOOL,
@@ -938,8 +824,8 @@ impl ChromeTool {
         });
     }
 
-    /// The failure text of a `ParsedRun::Failed` call: chrome-use's error (or the exit status), the
-    /// retry hint, the condition-timeout note and, when it fires, the daemon-down guidance.
+    /// The text of a `ParsedRun::Failed` call: the error or exit status, the retry hint, and the
+    /// daemon-down guidance.
     async fn failed_run_message(
         error: String,
         exit: std::process::ExitStatus,
@@ -954,27 +840,21 @@ impl ChromeTool {
         } else {
             enhance_chrome_error(error)
         };
-        // Classify once: the same decision words the message — a profile refusal is rewritten in
-        // product terms and chrome-use's stale-relay hint is stripped from Timeout messages (this
-        // surface has no `connect` verb).
+        // Classify once: a profile refusal is rewritten in product terms and the stale-relay hint
+        // stripped.
         let (kind, error_msg) = classify_call_failure(code, &error_msg, profile);
         let mut error_msg = with_retry_hint(error_msg, retryable);
         with_condition_timeout_note(verb, kind, &mut error_msg);
-        // The daemon-down guidance REPLACES the classification when it fires, so
-        // it is that text a leftover note follows.
+        // The daemon-down guidance REPLACES the classification when it fires.
         match Self::fail_fast_if_daemon_down(&error_msg, code, session).await {
             Err(guidance) => guidance,
             Ok(()) => anyhow::anyhow!("{}: {error_msg}", kind.as_str()),
         }
     }
 
-    /// Daemon-unavailable signature or envelope code: mark the daemon unhealthy (waking the
-    /// watchdog) and return the guidance at once — the CLI already retried internally.
-    /// Unreachable-tab errors are their own state: fail fast with the unreachable-tab guidance and
-    /// leave health untouched (recovery cannot fix a Chrome-side orphan, and hiding the daemon
-    /// would block other sessions until a healthy probe). A SESSION-unresponsive signature is
-    /// recovered, not just marked down: the wedge is recorded and the session's daemon stopped so
-    /// the next call gets a clean one.
+    /// Daemon-unavailable signature: mark the daemon unhealthy (waking the watchdog) and return the
+    /// guidance. Unreachable-tab errors: fail fast, health untouched. A SESSION-unresponsive
+    /// signature is recovered, its daemon stopped.
     async fn fail_fast_if_daemon_down(
         error: &str,
         code: Option<&str>,
@@ -998,9 +878,8 @@ impl ChromeTool {
         Ok(())
     }
 
-    /// Visible rendered text via `innerText`, falling back to `get text` when it fails or answers
-    /// empty; the note says which reader answered, since the two can differ. The leftover flag
-    /// covers every chrome-use call this action ran.
+    /// Visible rendered text via `innerText`, falling back to `get text`; the note says which
+    /// answered.
     async fn get_inner_text(
         &self,
         selector: &str,
@@ -1044,8 +923,7 @@ impl ChromeTool {
         })
     }
 
-    /// The chrome-use CLI takes a different argument shape per action — this
-    /// builds the correct argument list for each action.
+    /// chrome-use takes a different argument shape per action; this builds each one's list.
     #[expect(clippy::too_many_lines)] // the per-action argv shapes are one cohesive dispatch
     fn build_args(action: &ChromeAction) -> anyhow::Result<Vec<String>> {
         match action {
@@ -1098,8 +976,7 @@ impl ChromeTool {
             } => {
                 let mut args = vec!["type".into(), selector.clone()];
                 if *key_events {
-                    // Action flags BEFORE the `--` shield (everything after
-                    // it is a verbatim value).
+                    // Action flags BEFORE the `--` shield.
                     args.push("--key-events".into());
                 }
                 args.extend(crate::chrome::forms::text_value_argv(text));
@@ -1175,8 +1052,7 @@ impl ChromeTool {
         }
     }
 
-    /// Map the model-facing expect fields into a validated [`ExpectCond`]; errors name the allowed
-    /// values.
+    /// Map the expect fields into a validated [`ExpectCond`]; errors name the allowed values.
     fn build_expect_cond(
         condition: &str,
         selector: Option<&String>,
@@ -1191,8 +1067,7 @@ impl ChromeTool {
                 anyhow::anyhow!("expect condition \"{condition}\" requires \"selector\" ({what})")
             })
         };
-        // Only the comparison conditions take a predicate — a stray one on a
-        // state/count condition is ignored, not an error.
+        // Only the comparison conditions take a predicate; a stray one is ignored, not an error.
         let require_predicate = || {
             parse_predicate(predicate.map_or("equals", String::as_str)).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -1315,9 +1190,7 @@ impl Tool for ChromeTool {
 
         debug!(tab, action = ?action, "chrome action");
 
-        // A cap-closed tab is gone until an `open` with an address mints a page. Decided from the
-        // record before the browser is probed, so the refusal can never read as an "unreachable
-        // browser" error.
+        // A cap-closed tab is gone until an `open` mints a page; decided from the record.
         if self.tab_was_closed_by_cap(&tab) && !matches!(action, ChromeAction::Open { .. }) {
             anyhow::bail!("{}", Self::cap_closed_tab_message(&tab));
         }
@@ -1327,9 +1200,8 @@ impl Tool for ChromeTool {
         // read once and handed to `prepare`, so the call reads the store a single time.
         let session = self.resolve_session(&tab);
         let pinned_before = crate::chrome::profile::pinned(&session);
-        // `prepare` returns a profile exactly when one is in force: the name this call gave, or the
-        // session's own pin. A damaged pin record is not a profile either, so a blind call stays
-        // profile-blind — and is never refused for an internal file's integrity.
+        // `prepare` returns a profile exactly when one is in force; a damaged pin record is not
+        // one.
         let named = requested_profile.is_some()
             || matches!(pinned_before, crate::chrome::profile::PinState::Pinned(_));
         if named {
@@ -1351,18 +1223,13 @@ impl Tool for ChromeTool {
             Err(refused) => return Err(Self::profile_refusal_error(&refused)),
         };
         // Only a pinned session needs tracking here: `prepare` may have recorded a profile for a
-        // call that never dispatches (a failed readiness check, a bring-up that spent its bound),
-        // and the run's own release is what must forget that pin. A profile-blind call that never
-        // dispatches registers nothing, exactly as before profiles existed. `prepare` returns a
-        // profile exactly when one is in force, so `named` is that condition — bound once, so the
-        // early argument check and the gate cannot drift apart.
+        // call that never dispatches, and the run's own release is what must forget that pin. A
+        // profile-blind call that never dispatches registers nothing.
         if named {
             self.chrome_sessions.track(&session);
             Self::require_browser(Gate::ProfileReady).await?;
         } else {
             Self::require_browser(Gate::ProfileBlind).await?;
-            // A profile-blind call is gated before its arguments, exactly as before profiles
-            // existed.
             Self::validate_find(&action)?;
         }
 
@@ -1372,10 +1239,8 @@ impl Tool for ChromeTool {
 
         let mut outcome = self.run_step(&tab, action, &workspace).await;
         // The profile that ACTUALLY served the call, from the helper's own report — never echoed
-        // from the request. A helper reporting another profile than the pinned one is the conflict
-        // refusal, not a quiet success; it is returned after the group settles, so the tab this
-        // step opened still leaves chrome-use's group. A step that never reached the browser
-        // cannot have changed the session's binding, so its report is not read.
+        // from the request. Another one than the pinned profile is the conflict refusal, returned
+        // after the group settles so the tab this step opened still leaves chrome-use's group.
         let mut conflict = None;
         let step_reached = outcome
             .as_ref()
@@ -1394,8 +1259,7 @@ impl Tool for ChromeTool {
             .await
             {
                 Ok(Some(actual)) => {
-                    // The serving profile rides the answer, success and failure alike, so a failed
-                    // step still says which browser it ran in.
+                    // The serving profile rides the answer, success and failure alike.
                     let note = format!("[browser profile: {} ({})]", actual.display, actual.dir);
                     match &mut outcome {
                         Ok(text) => {
@@ -1409,8 +1273,7 @@ impl Tool for ChromeTool {
                 Err(refused) => conflict = Some(Self::profile_refusal_error(&refused)),
             }
         }
-        // The cosmetic tail rides the step inside the same lock; the step's result is already
-        // decided.
+        // The cosmetic tail rides the step inside the same lock.
         self.settle_step_group(&tab, conflict.as_ref().or(outcome.as_ref().err()))
             .await;
         if let Some(conflict) = conflict {
@@ -1424,8 +1287,7 @@ impl Tool for ChromeTool {
         _ws: &Workspace,
         args: &serde_json::Value,
     ) -> Option<crate::tools::ImagePayload> {
-        // Only a successful `screenshot` produces a payload: re-parse so a stale path is never
-        // re-attached.
+        // Only a successful `screenshot` produces a payload, so a stale path is never re-attached.
         let action_value = args.get("action")?.clone();
         let (action_value, _) = normalize_action(action_value, args).ok()?;
         let action: ChromeAction = serde_json::from_value(action_value).ok()?;
@@ -1434,9 +1296,8 @@ impl Tool for ChromeTool {
         }
         let path = self.last_screenshot.lock().unwrap_poison().clone()?;
         let p = PathBuf::from(&path);
-        // Only a real PNG/JPEG/WebP raster opens the decode (fails open on a non-raster or over-cap
-        // file). Accepted residual: a PNG corrupt beyond its IHDR passes the header gate, the
-        // decode fails, and only the textual marker is delivered.
+        // Only a real PNG/JPEG/WebP raster opens the decode. Residual: a PNG corrupt past its IHDR
+        // passes the header gate.
         let meta = crate::util::local_image_to_compressed_data_uri_with_meta(&p)
             .await
             .ok()?;
@@ -1450,20 +1311,17 @@ impl Tool for ChromeTool {
 }
 
 impl ChromeTool {
-    /// One browser step with the per-tab lock already held: the action's dispatch and its output
-    /// formatting. The cosmetic tail is the caller's, so it runs on a failure too.
+    /// One browser step with the per-tab lock held: the dispatch and its output formatting.
     async fn run_step(
         &self,
         tab: &str,
         action: ChromeAction,
         workspace: &str,
     ) -> anyhow::Result<String> {
-        // Elapsed time of the dispatch this action runs (`run_command` measures each call of its
-        // own).
         let started = Instant::now();
 
-        // Whether the call finished while a process it left behind still held its output channel —
-        // a note on the result below, never an error.
+        // Whether a process the call left behind still held its output channel — a note, never an
+        // error.
         let ActionOutput {
             output: body,
             leftover_pipes,
@@ -1518,7 +1376,6 @@ impl ChromeTool {
         };
         if leftover_pipes {
             let session = self.resolve_session(tab);
-            // The durable record, in the same wording the agent's note carries.
             Self::record_leftover(&session, workspace, started.elapsed());
             return Ok(crate::tools::with_note(
                 &body,
@@ -1529,9 +1386,7 @@ impl ChromeTool {
     }
 
     /// Leave this step's tab group as the agent's own — named `✦ agents`, collapsed. Cosmetic and
-    /// best-effort: a failed tail is filed once as the product's own issue and can never fail the
-    /// step. Skipped when the step never reached the owner's browser, for the shared instance, and
-    /// with no CLI.
+    /// best-effort: a failed tail can never fail the step.
     async fn settle_step_group(&self, tab: &str, step: Option<&anyhow::Error>) {
         if self.session_prefix.is_empty()
             || step.is_some_and(|error| Self::never_reached_the_owner_browser(&error.to_string()))
@@ -1553,8 +1408,7 @@ impl ChromeTool {
         }
     }
 
-    /// An explicit non-empty tab passes through as the logical name; missing or empty falls back to
-    /// the per-run default, reported as a normalization note carrying the logical name only.
+    /// A non-empty tab passes through as the logical name; empty falls back to the per-run default.
     fn normalize_tab(args: &Value) -> (String, Option<String>) {
         if let Some(tab) = super::get_opt_str(args, "tab").filter(|s| !s.is_empty()) {
             (tab.to_string(), None)
@@ -1564,8 +1418,7 @@ impl ChromeTool {
         }
     }
 
-    /// Capture the current tab to a PNG under the safe temp root, record its path and describe it.
-    /// The per-tab lock is already held.
+    /// Capture the current tab to a PNG under the temp root, record its path and describe it.
     async fn capture_screenshot(
         &self,
         tab: &str,
@@ -1575,25 +1428,22 @@ impl ChromeTool {
         let path_str = path.to_string_lossy().into_owned();
         let str_args = ["screenshot", path_str.as_str()];
         let call = self.run_command(&str_args, tab, workspace).await?;
-        // The CLI may report success yet write nothing (e.g. a capture that
-        // produced no pixels) — fail loudly so the model does not chase a
-        // phantom image.
+        // The CLI may report success yet write nothing — fail loudly rather than chase a phantom
+        // image.
         if !path.is_file() {
             anyhow::bail!(
                 "Chrome screenshot reported success but no PNG was written at {}",
                 path.display()
             );
         }
-        // A corrupt/truncated PNG would otherwise emit a phantom `[IMAGE:…]`
-        // marker that the payload path fails open on — gate the emission here.
+        // A corrupt PNG would emit a phantom `[IMAGE:…]` marker the payload path fails open on.
         let (width, height) = crate::chrome::files::validate_png(&path)?;
         *self.last_screenshot.lock().unwrap_poison() = Some(path_str.clone());
         let mut output = format!(
             "[Tab: {tab}] Captured a chrome screenshot: {path_str} ({width}x{height}). \
              [IMAGE:{path_str}]"
         );
-        // Pixels that came from another page still make a picture: the capture stands, warning
-        // repeated.
+        // Pixels from another page still make a picture: the capture stands, warning repeated.
         if let Some(warning) = chrome_use_warning(&call.output) {
             use std::fmt::Write as _;
             let _ = write!(
@@ -1609,8 +1459,8 @@ impl ChromeTool {
         })
     }
 
-    /// Path under the pinned temp root (or OS temp in tests). The name is a sanitized tab plus a
-    /// random nonce, so a model-supplied `tab` can never traverse out of the temp root.
+    /// A path under the pinned temp root: a sanitized tab plus a nonce, so a model-supplied `tab`
+    /// cannot traverse out.
     fn screenshot_output_path(tab: &str) -> anyhow::Result<PathBuf> {
         let dir = std::env::temp_dir().join("chrome-screenshots");
         std::fs::create_dir_all(&dir).with_context(|| {
@@ -1624,12 +1474,9 @@ impl ChromeTool {
         Ok(dir.join(format!("{slug}_{nonce:016x}.png")))
     }
 
-    /// Attach local files to the page's file input — the input itself, a hidden one behind a styled
-    /// control, its label, or a container holding it. Every path resolves against the workspace and
-    /// is handed over as the absolute file the result names. Delivery is reported in chrome-use's
-    /// terms; its warning means an unconfirmed attach (a React-style control consumed the files) —
-    /// a degraded SUCCESS, since the files did reach the page, and nothing here claims the page's
-    /// own validation.
+    /// Attach local files to the page's file input — the input, a hidden one, its label, or a
+    /// container. chrome-use's warning means an unconfirmed attach: a degraded SUCCESS, the files
+    /// having reached the page.
     async fn upload(
         &self,
         selector: &str,
@@ -1648,9 +1495,8 @@ impl ChromeTool {
             );
         }
         let mut leftover_pipes = false;
-        // Several files at a one-file input is a FileList no real selection makes; the files module
-        // owns the verdict. A probe that cannot answer never refuses the attach — it says the check
-        // was skipped.
+        // Several files at a one-file input: the files module owns the verdict, and a probe that
+        // cannot answer never refuses the attach.
         let mut unchecked = false;
         if let Some(probe) = one_file_probe(selector, resolved.len()) {
             match self.run_command(&["eval", &probe], tab, workspace).await {
@@ -1674,22 +1520,20 @@ impl ChromeTool {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let call = match self.run_command(&refs, tab, workspace).await {
             Ok(call) => call,
-            // A step the product's clock ended (including the daemon-health verdict after such a
-            // kill) never learned what reached the page: delivery is unknown, and a plain retry is
-            // not the next thing to do.
+            // A step the product's clock ended never learned what reached the page: delivery
+            // unknown.
             Err(error) if Self::upload_delivery_unknown(&error) => {
                 return Err(anyhow::anyhow!(
                     "Delivery is not confirmed — treat the files as not attached, and check the \
                      page before attaching them again: {error}"
                 ));
             }
-            // Any other failure may have streamed part of a file, so it never claims the files are
-            // attached.
+            // Any other failure may have streamed part of a file, so it never claims delivery.
             Err(error) => return Err(anyhow::anyhow!("Attach did not complete — {error}")),
         };
         leftover_pipes |= call.leftover_pipes;
-        // Zero files uploaded is not delivery, so the call fails, keeping counts, files and the
-        // browser's own words.
+        // Zero files uploaded is not delivery: the call fails, keeping counts and the browser's
+        // words.
         if crate::chrome::files::upload_counts(&call.output).0 == Some(0) {
             return Err(anyhow::anyhow!(
                 "Not delivered — {}",
@@ -1709,9 +1553,8 @@ impl ChromeTool {
         text.contains(CLI_BOUND_EXCEEDED) || is_daemon_unavailable_error(&text)
     }
 
-    /// chrome-use's counts, the absolute file each path was read from, and its warning. A warning
-    /// marks a delivered attach the page may have consumed; a zero upload reads as nothing reaching
-    /// the page.
+    /// chrome-use's counts, the absolute file each path came from, and its warning; a zero upload
+    /// means nothing reached the page.
     fn upload_output(
         tab: &str,
         selector: &str,
@@ -1726,7 +1569,7 @@ impl ChromeTool {
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        // Never invent a count chrome-use did not state; a stated zero is the opposite of delivery.
+        // Never invent a count chrome-use did not state.
         let mut output = match uploaded {
             Some(0) => format!(
                 "[Tab: {tab}] Nothing reached the page for \"{selector}\": {paths} — the browser \
@@ -1744,8 +1587,6 @@ impl ChromeTool {
         };
         if let Some(warning) = chrome_use_warning(response) {
             let text = crate::chrome::contract::warning_text(&warning);
-            // A warning rides a delivered attach; with nothing uploaded it is only the browser's
-            // own words.
             if uploaded == Some(0) {
                 let _ = write!(output, "\n\n⚠ chrome-use warning: {text}");
             } else {
@@ -1757,13 +1598,12 @@ impl ChromeTool {
                 );
             }
         } else if let (Some(uploaded), Some(attached)) = (uploaded, attached) {
-            // Only an upload that delivered something can be re-counted by the input.
+            // Only an upload that reached the page has a count to report.
             if uploaded > 0 {
                 if attached == uploaded {
                     output.push_str(" — the file input still holds them");
                 } else {
-                    // The input disagrees with what was sent: report what it holds instead of the
-                    // sent count.
+                    // The input disagrees with what was sent: report what it holds.
                     let _ = write!(output, " — the file input holds {attached} of them");
                 }
             }
@@ -1792,8 +1632,8 @@ impl ChromeTool {
             .ok_or_else(|| anyhow::anyhow!(corrective_action_error(args)))?;
         let profile = match args.get("profile") {
             None | Some(Value::Null) => None,
-            // An empty name is a request like any other: the profile module refuses it as a bad
-            // argument and lists the available profiles, which is how names are discovered.
+            // An empty name is a request like any other: the profile module refuses it and lists
+            // the names.
             Some(Value::String(name)) => Some(name.trim().to_string()),
             Some(other) => anyhow::bail!(
                 "Invalid chrome 'profile' argument: expected a profile name string, got {other}"
@@ -1801,9 +1641,8 @@ impl ChromeTool {
         };
         let (action_value, normalized_note) =
             normalize_action(action_value, args).map_err(|e| anyhow::anyhow!(e))?;
-        // The schema puts `profile` beside `action`; one nested anywhere inside the action object
-        // would be dropped by the action's own deserializer, so the call would silently run in the
-        // helper's own profile.
+        // The schema puts `profile` beside `action`; nested in the action object it would be
+        // dropped and the helper's own profile used.
         if action_value
             .as_object()
             .is_some_and(|map| map.values().any(|inner| inner.get("profile").is_some()))
@@ -1814,12 +1653,12 @@ impl ChromeTool {
                  {{\"action\": {{...}}, \"profile\": \"<name>\"}}."
             );
         }
-        // The note names the reshaping, never the reshaped action: a `fill` carries text the
-        // owner typed, and a note is only ever logged.
+        // The note names the reshaping, never the reshaped action: a `fill` carries text the owner
+        // typed.
         normalized_notes.extend(normalized_note);
 
         let action: ChromeAction = serde_json::from_value(action_value.clone()).map_err(|e| {
-            // Name the expected shape in the hint so the model can self-correct in one round-trip.
+            // Name the expected shape so the model can self-correct in one round-trip.
             let hint = match &action_value {
                 Value::Object(map) if map.contains_key("find") => {
                     " 'find' requires 'by', 'value', and 'action' fields (use 'value' not 'name' for the locator text). Valid 'action' values: click, fill, hover, check, text (use 'text' param only for fill)".to_string()
@@ -1863,8 +1702,8 @@ impl ChromeTool {
                     valid.join(", ")
                 );
             }
-            // mahbot's own allowlist: only the sub-actions this tool models are
-            // accepted, so a helper-side one it does not offer is refused here.
+            // mahbot's allowlist: a helper-side sub-action this tool does not model is refused
+            // here.
             let valid_actions = ["click", "hover", "fill", "check", "text"];
             if !valid_actions.contains(&find_action.as_str()) {
                 anyhow::bail!(
@@ -1878,10 +1717,8 @@ impl ChromeTool {
                      Provide the zero-based index of the element to select."
                 );
             }
-            // For these CSS-selector locators chrome-use's parser consumes
-            // everything after the action as the fill value, so `--name` /
-            // `--exact` would be eaten as fill text — reject instead of
-            // silently stripping them.
+            // chrome-use's parser takes everything after the action as the fill value, so
+            // `--name`/`--exact` would be eaten.
             if (name.is_some() || *exact == Some(true))
                 && matches!(by.as_str(), "nth" | "first" | "last" | "testid")
             {
@@ -1897,8 +1734,7 @@ impl ChromeTool {
     }
 
     /// Build the args, dispatch, and (for `Open`) the blank-navigation guard, the idle wait and the
-    /// auto-snapshot; returns the RAW response, the snapshot text and the leftover fact of every
-    /// step.
+    /// auto-snapshot; returns the RAW response, the snapshot text and the leftover fact.
     async fn run_action(
         &self,
         action: &ChromeAction,
@@ -1911,25 +1747,20 @@ impl ChromeTool {
         let mut leftover_pipes = call.leftover_pipes;
         let response = call.output;
 
-        // A navigation that ends on the scratch `about:blank` or the error page never loaded — fail
-        // loudly.
+        // A navigation ending on `about:blank` or the error page never loaded — fail loudly.
         if let ChromeAction::Open { url } = action {
             self.bail_on_failed_navigation(tab, url, &response, workspace)
                 .await?;
         }
 
-        // After open, wait for network idle, then auto-snapshot so the LLM sees content
-        // immediately. Each of the two is a chrome-use call of its own under [`Self::call_clocks`],
-        // so neither is cut off below chrome-use's own clock (unlike the CLI's product-bounded
-        // `open`).
+        // After open, wait for network idle, then auto-snapshot so the LLM sees content at once.
         let snapshot = if matches!(action, ChromeAction::Open { .. }) {
             let wait_args = ["wait", "--load", "networkidle"];
             if let Ok(call) = self.run_command(&wait_args, tab, workspace).await {
                 leftover_pipes |= call.leftover_pipes;
             }
 
-            // When the snapshot comes back empty (canvas/PDF/SPA shells, capture failure), fall
-            // back to visible text so open still yields something readable.
+            // An empty snapshot (canvas/PDF/SPA shells) falls back to visible text.
             let snap = self
                 .run_command(&["snapshot", "-c"], tab, workspace)
                 .await
@@ -1968,8 +1799,7 @@ impl ChromeTool {
     ) -> String {
         use std::fmt::Write as _;
         // This shared path renders the text-input warnings only; `upload` and `screenshot` carry
-        // their own. The browser-replacement note is never one of these — [`Self::run_command`]
-        // already failed the call.
+        // their own.
         let warning = if matches!(
             action,
             ChromeAction::Fill { .. } | ChromeAction::Type { .. } | ChromeAction::Press { .. }
@@ -2046,11 +1876,9 @@ impl ChromeTool {
         output
     }
 
-    /// Accept the model-facing extract schema: a JSON object or a string holding JSON text (models
-    /// double-encode). It follows chrome-use's grammar — an optional `"rows"` selector and a
-    /// `"fields"` object (field name → selector or `{sel, get, all}`). An absent `"fields"` is
-    /// synthesized from the other keys, with a correction note. Array-shaped objects are rejected,
-    /// not wrapped.
+    /// Accept the model-facing extract schema: an object or a string holding JSON (models
+    /// double-encode) — an optional `"rows"` selector and a `"fields"` object, synthesized when
+    /// absent. Array-shaped objects are rejected.
     fn normalize_extract_schema(schema: &Value) -> anyhow::Result<(Value, Option<String>)> {
         let parsed = match schema {
             Value::Object(_) => schema.clone(),
@@ -2112,11 +1940,8 @@ impl ChromeTool {
     }
 
     /// Schema-driven extraction with the honest-empty gate: a rows selector matching 0 elements
-    /// reports the empty region WITHOUT invoking chrome-use's phantom-row extract (its
-    /// dominant-container auto-detect returns garbage rows on a 0-match, and an invalid rows
-    /// selector triggers the same fallback). A failing count eval is an explicit error. `limit` is
-    /// mahbot-side filtering (chrome-use has no extract limit) and `total` stays honest; `schema`
-    /// is already normalized.
+    /// reports the empty region without chrome-use's phantom-row extract. `limit` is mahbot-side
+    /// filtering; `total` stays honest.
     async fn run_extract(
         &self,
         schema: &Value,
@@ -2189,28 +2014,23 @@ fn sanitize_filename_component(name: &str) -> String {
     out
 }
 
-/// Outcome of parsing one chrome-use CLI output in the tool (see
-/// [`parse_run_output`]).
+/// Outcome of parsing one chrome-use CLI output ([`parse_run_output`]).
 #[derive(Debug)]
 enum ParsedRun {
     Ok(ChromeResponse),
-    /// Failure envelope (or unparseable stdout on a non-zero exit): raw error text, code, retryable
-    /// flag.
+    /// Failure envelope: raw error text, code, retryable flag.
     Failed {
         error: String,
         code: Option<String>,
         retryable: Option<bool>,
     },
-    /// An answer that could not be parsed: not a chrome-use envelope, or cut off (the caller names
-    /// that case).
     Unparseable,
 }
 
 /// Parse one chrome-use CLI output. `expect` is the one action whose `--json` envelope can succeed
-/// on a non-zero exit (verdict in `data.pass`), so envelope-success is trusted over the exit code
-/// there and nowhere else. `truncated` names a product cut-off rather than malformed output. The
-/// parse is the shared tolerant one, so trailing bytes a leftover wrote are ignored. Pure so tests
-/// pin it.
+/// on a non-zero exit (verdict in `data.pass`), so envelope-success is trusted there and nowhere
+/// else. `truncated` names a product cut-off rather than malformed output, and the tolerant parse
+/// ignores trailing bytes a leftover wrote. Pure so tests pin it.
 fn parse_run_output(
     action: Option<&str>,
     truncated: bool,
@@ -2233,8 +2053,7 @@ fn parse_run_output(
     if resp.is_success() && (status_success || action == Some("expect")) {
         return ParsedRun::Ok(resp);
     }
-    // The unusable success-on-non-zero-exit combination for non-expect actions — surface its
-    // details.
+    // The unusable success-on-non-zero-exit combination for non-expect actions.
     ParsedRun::Failed {
         error: resp.error.unwrap_or_default(),
         code: resp.code,
@@ -2242,9 +2061,8 @@ fn parse_run_output(
     }
 }
 
-/// The navigation hint exists because chrome-use's own answer already says to re-check with `get
-/// url`/`snapshot` and recommends a CLI flag this tool does not offer: the agent gets the wait it
-/// can actually make instead.
+/// chrome-use's own answer already says to re-check with `get url`/`snapshot` and recommends a flag
+/// this tool lacks; the agent gets the wait it can make.
 fn enhance_chrome_error(msg: String) -> String {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("unknown ref")
@@ -2264,8 +2082,7 @@ fn enhance_chrome_error(msg: String) -> String {
     }
 }
 
-/// Append the retry hint when chrome-use marked the error `retryable` — a dead end otherwise reads
-/// the same as a transient.
+/// Append the retry hint when chrome-use marked the error `retryable`.
 fn with_retry_hint(error: String, retryable: Option<bool>) -> String {
     if retryable == Some(true) {
         format!("{error} (chrome-use marked this error retryable — a retry may succeed)")
@@ -2297,7 +2114,6 @@ const KNOWN_ACTIONS: &[&str] = &[
     "extract",
 ];
 
-/// Expected action shape, echoed verbatim in corrective errors.
 const EXPECTED_ACTION_SHAPE: &str = "one of: {\"open\":{\"url\":\"https://...\"}}, \
     {\"snapshot\":{\"interactive_only\":bool,\"compact\":bool,\"depth\":int}}, \
     {\"click\":{\"selector\":\"...\"}}, {\"get_text\":{\"selector\":\"...\"}}, \
@@ -2314,12 +2130,11 @@ const EXPECTED_ACTION_SHAPE: &str = "one of: {\"open\":{\"url\":\"https://...\"}
     \"selector\":\"...\",\"count\":int,\"op\":\"==\",\"predicate\":\"equals|contains|matches\",\"name\":\"...\",\"expected\":\"...\"}}, \
     {\"extract\":{\"schema\":{...},\"limit\":int}}";
 
-/// The one statement of what `tab` is: optional; an empty or missing value means the default page.
+/// The one statement of what `tab` is: optional; empty or missing means the default page.
 const TAB_ARG: &str = "`tab` names the page in this run's session; omit it for the default page";
 
-/// The schema's one line for the `profile` argument: the reference
-/// (`src/prompt/reference/chrome.md`) carries the accepted names, the binding rules and the three
-/// refusals.
+/// The schema's line for `profile`: the reference (`src/prompt/reference/chrome.md`) carries the
+/// names and refusals.
 const PROFILE_ARG: &str = "`profile` pins this tab to one Chrome profile";
 
 fn corrective_action_error(received: &Value) -> String {
@@ -2329,8 +2144,8 @@ fn corrective_action_error(received: &Value) -> String {
     )
 }
 
-/// Normalize a model-supplied `action` into the canonical `{"variant": {...}}` tagged form, with a
-/// note describing any recoverable correction; unrecoverable shapes produce a corrective error.
+/// Normalize a model-supplied `action` into the canonical `{"variant": {...}}` form, with a note
+/// for any recoverable correction.
 fn normalize_action(action: Value, args: &Value) -> Result<(Value, Option<String>), String> {
     match action {
         Value::Object(map) if map.len() == 1 => {
@@ -2465,10 +2280,11 @@ fn build_action_from_siblings(name: &str, args: &Value) -> Result<(Value, Option
     }
 }
 
-/// The XML-wrapped shapes observed in production (no general XML parser — only these patterns).
+/// The XML-wrapped shapes observed in production.
 fn parse_xml_action(s: &str) -> Option<(Value, &'static str)> {
     let s = s.trim();
-    // `<open><url>URL</url></open>` or `<open>URL</open>`, whitespace tolerated, stray `</action>` too.
+    // `<open><url>URL</url></open>` or `<open>URL</open>`, whitespace tolerated, stray `</action>`
+    // too.
     let s = s.strip_suffix("</action>").map_or(s, str::trim);
     if let Some(inner) = s.strip_circumfix("<open>", "</open>") {
         let inner = inner.trim();
@@ -2575,8 +2391,8 @@ mod tests {
 
     #[test]
     fn call_clocks_declare_the_verb_clock_and_kill_above_it() {
-        // The kill's arithmetic has ONE home ([`crate::chrome::clocks`]), so these expectations are
-        // expressed through the derivation; what they pin is WHICH clock each verb declares.
+        // The kill's arithmetic has ONE home ([`crate::chrome::clocks`]); these pin WHICH clock
+        // each verb declares.
         let call_clocks = ChromeTool::call_clocks;
         assert_eq!(
             call_clocks(&["wait", "--load", "networkidle"]),
@@ -2586,9 +2402,7 @@ mod tests {
             call_clocks(&["expect", "visible", "#x"]),
             crate::chrome::clocks(Some(ChromeTool::EXPECT_DEADLINE), CliRecovery::Allowed)
         );
-        // Every other verb has no command-level deadline, so the clock mahbot declares IS its
-        // clock: the call runs to that clock and chrome-use reports first, which the product's kill
-        // must always allow.
+        // Every other verb has no command-level deadline, so mahbot's declared clock IS its clock.
         for args in [
             &["open", "https://example.com"][..],
             &["click", "@e1"][..],
@@ -2653,8 +2467,7 @@ mod tests {
                 .expect("no profile");
         assert_eq!(profile, None);
 
-        // An empty name is a request like any other: the profile module refuses it and lists the
-        // available profiles, which is how names are discovered.
+        // An empty name is refused by the profile module, which lists the names.
         let (_, _, profile, _) = ChromeTool::normalize_call(&json!({
             "action": "open",
             "url": "https://example.com",
@@ -2671,8 +2484,7 @@ mod tests {
         .expect_err("a non-string profile is refused");
         assert!(error.to_string().contains("profile"), "{error}");
 
-        // Nested inside the action object it would be dropped by the action's deserializer, so the
-        // call would silently run in the helper's own profile.
+        // Nested in the action object it would be dropped, and the helper's own profile used.
         let error = ChromeTool::normalize_call(&json!({
             "action": {"open": {"url": "https://example.com", "profile": "Profile 8"}}
         }))
@@ -2742,8 +2554,7 @@ mod tests {
 
     #[test]
     fn missing_or_empty_tab_defaults_to_logical_default() {
-        // Missing tab → the stable logical default, reported as a note.
-        // (Per-run physical uniqueness of that default is covered by
+        // Missing tab → the stable logical default, reported as a note. (Per-run uniqueness:
         // session_resolution_namespaces_per_agent_run.)
         let (tab, note) =
             ChromeTool::normalize_tab(&json!({"action":{"open":{"url":"https://example.com"}}}));
@@ -2759,9 +2570,7 @@ mod tests {
         assert!(note.is_none());
     }
 
-    /// A caller with no run opens its sessions under an ephemeral namespace the product sweeps,
-    /// records them so a sweep cannot close one mid-read, and takes them for its own stop; a run's
-    /// tracker leaves its sessions to the run-end release.
+    /// A caller with no run opens its sessions under an ephemeral namespace the product sweeps.
     #[test]
     fn an_ephemeral_tracker_owns_sweepable_sessions() {
         let tracker = ChromeRunSessions::ephemeral();
@@ -2787,8 +2596,6 @@ mod tests {
 
     #[test]
     fn session_resolution_namespaces_per_agent_run() {
-        // The namespace is a pure function of the agent id: a re-derived run resolves the same
-        // names.
         let a = ChromeTool::new(ChromeRunSessions::for_run("run-a"));
         let b = ChromeTool::new(ChromeRunSessions::for_run("run-b"));
         for tab in [DEFAULT_TAB, "docs"] {
@@ -2797,17 +2604,14 @@ mod tests {
             assert!(sa.starts_with(AGENT_TAB_PREFIX) && sb.starts_with(AGENT_TAB_PREFIX));
             assert!(sa.ends_with(tab) && sb.ends_with(tab));
         }
-        // The namespace is a pure function of the run's agent id, so a re-derived run re-attaches
-        // to its tabs.
+        // A pure function of the run's agent id, so a re-derived run re-attaches.
         let resumed = ChromeTool::new(ChromeRunSessions::for_run("run-a"));
         assert_eq!(resumed.resolve_session("docs"), a.resolve_session("docs"));
         let physical = a.resolve_session("docs");
         assert_eq!(a.resolve_session(&physical), physical);
-        // Another run's physical name still lands in THIS run's namespace —
-        // it can never resolve to someone else's session.
+        // Another run's physical name still lands in THIS run's namespace.
         let other_physical = b.resolve_session("docs");
         assert_ne!(a.resolve_session(&other_physical), other_physical);
-        // The shared non-agent instance sanitizes the same way, keeping its own sweepable names.
         assert_eq!(
             ChromeTool::default().resolve_session("link-enricher-3"),
             "link-enricher-3"
@@ -2818,18 +2622,14 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
             "physical session must be charset-safe, got {s}"
         );
-        // Distinct logical names never collapse into one session even when
-        // the sanitizer maps them to the same safe string.
+        // Distinct logical names never collapse into one session.
         assert_ne!(a.resolve_session("a b"), a.resolve_session("a/b"));
-        // The namespace a physical name carries back is the one it was built with, never
-        // re-derived.
         assert_eq!(session_namespace(&physical), run_session_namespace("run-a"));
         assert_eq!(session_namespace("link-enricher-3"), "link-enricher-3");
     }
 
     #[test]
     fn agent_sessions_are_never_orphan_swept() {
-        // The protected `agent-tab-` root keeps the orphan sweep off a live run's session.
         let tool = ChromeTool::new(ChromeRunSessions::for_run("run-namespace"));
         for tab in [DEFAULT_TAB, "docs"] {
             assert!(!crate::tools::chrome_daemon::is_mahbot_session_name(
@@ -2862,8 +2662,7 @@ mod tests {
         let _guard = crate::tools::chrome_daemon::with_health_test_lock().await;
         // Pristine start (a sibling health test may have left a Down fixture).
         crate::tools::chrome_daemon::reset_health();
-        // An orphaned-tab error fails fast with the unreachable-tab guidance and does NOT mark the
-        // daemon unhealthy: the relay and daemon are up, so recovery must not wake for it.
+        // An orphaned-tab error fails fast and does NOT mark the daemon unhealthy: the relay is up.
         let err = ChromeTool::fail_fast_if_daemon_down(
             "Auto-launch failed: Could not drive your Chrome through the ab-connect extension. \
              The tab this session was driving can no longer be resolved (it was closed, or a \
@@ -2902,8 +2701,8 @@ mod tests {
             err.to_string().contains("chrome daemon is down"),
             "expected guidance message, got: {err}"
         );
-        // Site-level failures carrying the coarse `connection_failed` code stay truthful navigation
-        // failures and leave the daemon healthy.
+        // Site-level `connection_failed` errors stay truthful navigation failures and leave the
+        // daemon healthy.
         assert!(
             ChromeTool::fail_fast_if_daemon_down(
                 "chrome-use error: Navigation failed: net::ERR_CONNECTION_REFUSED",
@@ -2931,13 +2730,11 @@ mod tests {
             .await
             .is_ok()
         );
-        // Restore the global health singleton so later agent-constructing
-        // tests don't inherit a hidden chrome tool.
+        // Restore the global health singleton so later tests don't inherit a hidden chrome tool.
         crate::tools::chrome_daemon::reset_health();
     }
 
-    /// Direct pin of the run-level classification: a failed assertion arrives as `success:true`,
-    /// exit 1, verdict in `data`.
+    /// Direct pin of the classification: a failed assertion arrives as `success:true`, exit 1.
     #[test]
     fn parse_run_output_pins_envelope_over_exit_code() {
         let body = json!({"success": true, "data": {"pass": false, "actual": 3, "timedOut": true}});
@@ -2979,8 +2776,7 @@ mod tests {
             other => panic!("expected Failed, got {other:?}"),
         }
 
-        // Trailing bytes a leftover wrote after the envelope are ignored, so a zero-exit call
-        // succeeds.
+        // Trailing bytes a leftover wrote after the envelope are ignored.
         let with_leftover = format!(
             "{}\nsomeone the command left behind is still writing\n",
             json!({"ok": true, "data": {"text": "hi"}})
@@ -2990,8 +2786,7 @@ mod tests {
             ParsedRun::Ok(_)
         ));
 
-        // An answer the product cut off at its cap names itself whatever the
-        // exit status: the truncation, not chrome-use's exit, is the reason.
+        // An answer cut off at the cap names itself whatever the exit status.
         assert!(matches!(
             parse_run_output(None, true, false, "garbage", "relay is down\n"),
             ParsedRun::Unparseable
@@ -3054,7 +2849,7 @@ mod tests {
             payload.attached_annotation()
         );
 
-        // A stale path on the tool must not become a non-screenshot action's image payload.
+        // A stale path must not become a non-screenshot action's image payload.
         *tool.last_screenshot.lock().unwrap_poison() = Some("/tmp/stale.png".to_string());
         let non_screenshot = tool
             .image_payload(
@@ -3069,9 +2864,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The `upload` answer's four rules: chrome-use's counts and the absolute file each path came
-    /// from; a stated zero is never delivery; a consumed input stays a success with its warning; a
-    /// skipped check is a note on that same success.
     #[test]
     fn upload_output_reports_delivery_and_keeps_the_warning_a_success() {
         let resolved = vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")];
@@ -3085,8 +2877,7 @@ mod tests {
         assert!(out.contains("still holds them"), "{out}");
         assert!(!out.contains("⚠"), "{out}");
 
-        // A consumed input warns on an exit-0 success: the files did reach the page, so the attach
-        // stands.
+        // A consumed input warns on an exit-0 success: the files did reach the page.
         let consumed = ChromeResponse {
             success: Some(true),
             data: Some(json!({
@@ -3115,8 +2906,7 @@ mod tests {
         assert!(!out.contains("still holds them"), "{out}");
         assert!(!out.contains("did reach the page"), "{out}");
 
-        // The one-file check the browser could not run is a note, not a failure:
-        // the delivery it could not judge is still the answer.
+        // The check the browser could not run is a note, not a failure.
         let out = ChromeTool::upload_output("default", "#f", &resolved, &kept, true);
         assert!(out.contains("Note:"), "{out}");
         assert!(
@@ -3124,10 +2914,6 @@ mod tests {
             "{out}"
         );
     }
-
-    // The one failure that must not count as a tab: a call that left no page in the browser at all.
-    // Everything the page itself answered — missing element, failed navigation, timeout — is a
-    // page.
 
     #[test]
     fn a_call_that_left_no_page_creates_no_tab() {
@@ -3141,8 +2927,7 @@ mod tests {
                 "This session's previous browser is gone; a fresh one was launched instead.",
             )
             .as_str(),
-            // The browser says the session owns no page under this name — whichever way it was
-            // lost, no tab.
+            // The browser says the session owns no page under this name — no tab.
             "session owns no resolvable tab. The chrome-use extension lost its debugger attach",
         ] {
             assert!(
@@ -3164,7 +2949,6 @@ mod tests {
         }
     }
 
-    /// The tail runs after a failed step unless the failure proves the browser was never reached.
     #[test]
     fn a_cut_off_step_still_owes_its_group_a_settle() {
         for message in [
@@ -3182,15 +2966,12 @@ mod tests {
         }
     }
 
-    /// A cap-closed tab is refused from the tool's own record, before the browser is asked
-    /// anything.
     #[tokio::test]
     #[serial_test::serial(chrome_tabs)]
     async fn a_tab_the_cap_closed_is_refused_before_the_browser_is_asked() {
         let _ledger = crate::tools::chrome_tab_ledger::TestLedgerGuard::install();
         let tool = ChromeTool::new(ChromeRunSessions::for_run("run-cap-refusal"));
         let namespace = tool.session_prefix.clone();
-        // The least-recently addressed tab is the one the record closes.
         for tab in ["docs", "a", "b", "c", "d"] {
             assert!(
                 crate::tools::chrome_tab_ledger::note_addressed(&namespace, tab, true).is_none()
@@ -3221,7 +3002,6 @@ mod tests {
             "the refusal is the tool's own record, never a lost extension attach: {message}"
         );
         assert!(!tool.tab_was_closed_by_cap("a"));
-        // Keyed by the logical name: the same tab spelled as its physical name is the same refusal.
         assert!(tool.tab_was_closed_by_cap(&format!("{namespace}docs")));
     }
 }

@@ -1,52 +1,28 @@
 //! TTL-ladder executor for the OpenRouter provider benchmark.
 //!
-//! This is a STANDALONE bench HTTP path — it deliberately does NOT use
-//! [`crate::providers::compatible`], [`crate::retry`] or the global CONFIG provider stack. It
-//! owns its reqwest client (provided by the full-run orchestrator), its own bounded
-//! non-jittered retry loop and its own spend accounting, so the measurement is independent of
-//! the production agent pipeline.
+//! A STANDALONE bench HTTP path: it deliberately does NOT use [`crate::providers::compatible`],
+//! [`crate::retry`] or the global CONFIG provider stack — it owns its client, its bounded
+//! non-jittered retry loop and its spend accounting, so the measurement is independent of the
+//! production agent pipeline.
 //!
-//! # Protocol
+//! Protocol. Requests are canonical and deterministic, byte-identical across warmup and ladder
+//! rounds so provider prompt caches can be measured. Two byte-identical warmups (W1, W2) establish
+//! the base cache, and W1 gates auth/quota failures before any spend. A provider "does not cache"
+//! ONLY when its raw cached tokens are zero across W2 and every ladder round — W1 is cross-run
+//! contaminated. The TTL ladder is a list of inactivity GAPS (N gaps open N + 1 rounds), and every
+//! endpoint walks the WHOLE ladder: no early stop on a drop, because endpoints are measured
+//! concurrently and a dropped endpoint's bucket is already settled. Retries are at most 3 per round
+//! with fixed sleeps, NEVER jittered — jitter would corrupt the gap measurement. Billed cost
+//! accumulates against a per-provider guard (stops that ladder) and a total cap ([`RunBudget`],
+//! aborts the run). [`RUN_DEADLINE_MINS`] and the abort token race every ladder sleep, while
+//! [`OUTER_TIMEOUT`] is deliberately larger: an in-flight request is not raced against the deadline
+//! and may overshoot it, so a clean truncation must not become a killed run. A pin drift and a
+//! response-cache hit are each re-sent once, then marked Invalid. An endpoint whose ladder did not
+//! run to its end writes one `bench [tag] stopped: <reason>` line from its own task ([`StopLine`]):
+//! the condition is "did not finish its ladder", not the truncation flag, so a final-rung guard or
+//! cap trip is a complete ladder and gets no line.
 //!
-//! - **Canonical deterministic requests**: every body is built from the same base prompt plus
-//!   the verified tool frames of prior rounds, and the prompt prefix is byte-identical across
-//!   warmup and ladder rounds so provider-side prompt caches can be measured.
-//! - **Warmup gate**: two byte-identical warmup requests (W1, W2) establish the base cache; W1
-//!   also gates auth/quota failures before any spend.
-//! - **Cache-hold predicate**: a provider "does not cache" ONLY when its raw cached tokens are
-//!   zero across warmup-2 and every ladder round (warmup-1 is cross-run contaminated). Any
-//!   non-zero observation means it caches, and the bucket comes from the ladder. Providers that
-//!   failed to run are "not measured"; a ladder cut short before its last rung without an
-//!   observed drop is reported as truncated (see [`crate::bench_openrouter::classify`]).
-//! - **TTL ladder**: a list of inactivity GAPS between rounds — a gap list of N entries opens
-//!   N + 1 ladder rounds ([`crate::bench_openrouter::rounds_per_provider`] adds the warmups).
-//!   Each round re-sends the grown conversation after its gap and compares the reported cached
-//!   tokens against the full-hold expectation. Every selected endpoint walks the WHOLE configured
-//!   ladder: there is no early stop on a drop, because endpoints are measured concurrently (the
-//!   run lasts as long as the slowest endpoint) and a dropped endpoint's bucket is already
-//!   settled.
-//! - **Bounded non-jittered retries**: at most 3 attempts per round; sleeps are fixed and NEVER
-//!   jittered — jitter would corrupt the gap measurement.
-//! - **Spend accounting**: per-round billed cost accumulates against a per-provider guard and a
-//!   total cap ([`RunBudget`]); the guard stops this provider's ladder, the cap aborts the run.
-//! - **Deadline + abort**: [`RUN_DEADLINE_MINS`] caps the run, and the per-provider deadline and
-//!   the run-level abort token race every ladder sleep, so a stalled provider cannot hang the
-//!   bench. A full default ladder needs well over an hour of wall clock; the orchestrator wraps
-//!   the whole run in [`OUTER_TIMEOUT`] ([`OUTER_TIMEOUT_MINS`]), which is deliberately larger
-//!   than the deadline: an in-flight request is not raced against the deadline and can overshoot
-//!   it, so a clean truncation must not become a killed run.
-//! - **Pinning verification**: the serving provider is checked against the endpoint's names; a
-//!   drift is retried once and then marked Invalid (`"pin_drift"`).
-//! - **Response-cache detection**: a `hit` in `x-openrouter-cache-status` means OpenRouter
-//!   answered from its response cache without exercising the model — re-sent once after a short
-//!   delay, and marked Invalid (`"response_cache"`) if it persists.
-//! - **Stop lines**: for an endpoint whose ladder did NOT run to its end, the run log carries one
-//!   `bench [tag] stopped: <reason>` line ([`StopReason`]), written by that endpoint's own task
-//!   ([`StopLine`]) at the moment it stops. The condition is "did not complete its ladder", not
-//!   the truncation flag: a final-rung guard or cap trip is a complete ladder and gets no line.
-//!
-//! `run_provider` is driven by the full-run scheduler in [`crate::bench_openrouter`] and returns
-//! a [`ProviderRun`] carrying the tag and the derived cache-hold result.
+//! `run_provider` is driven by the full-run scheduler and returns a [`ProviderRun`].
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -63,28 +39,20 @@ use crate::bench_openrouter::classify::{
 use crate::bench_openrouter::discovery::EndpointInfo;
 use crate::util::{UnwrapPoison, print_stderr};
 
-/// Whole-run deadline (minutes). The orchestrator derives the per-provider deadline from the
-/// run start plus this constant and stores it in [`RunContext::deadline`]; the executor races
-/// it and never computes it. A full default ladder ([`DEFAULT_LADDER_SECS`]) spends the sum of
-/// its gaps asleep, plus every round's request overhead on top, so the deadline has to leave
-/// real room above that sum.
+/// Whole-run deadline (minutes), from which the orchestrator derives the per-provider deadline. The
+/// default ladder alone sleeps 6455 s (over 100 min), so the deadline has to leave real room above
+/// that sum.
 pub(crate) const RUN_DEADLINE_MINS: u64 = 130;
 
-/// Outer timeout (minutes) for the whole run, applied by the orchestrator around the provider
-/// tasks. Declared independently of [`RUN_DEADLINE_MINS`] on purpose: the margin is the
-/// headroom for a request that is already in flight when the deadline fires — in-flight
-/// requests are not raced against the deadline and may overshoot it by their own timeout, and
-/// a clean truncation must not turn into a killed run.
+/// Outer timeout (minutes) for the whole run. Declared independently of [`RUN_DEADLINE_MINS`]: the
+/// margin is headroom for a request already in flight when the deadline fires.
 pub(crate) const OUTER_TIMEOUT_MINS: u64 = 160;
 
-/// [`OUTER_TIMEOUT_MINS`] as the orchestrator's timeout value.
 pub(crate) const OUTER_TIMEOUT: std::time::Duration =
     std::time::Duration::from_mins(OUTER_TIMEOUT_MINS);
 
-/// Default inactivity-gap ladder (seconds). The top rung is one hour, so an endpoint that keeps
-/// a prompt cache for a full hour is distinguishable from one that holds half an hour; the gaps
-/// are the waits BETWEEN rounds, and [`crate::bench_openrouter::rounds_per_provider`] turns the
-/// list into the request count. `BenchOptions::parse` takes its default from here.
+/// Default inactivity-gap ladder (seconds); the top rung is one hour, so a full-hour cache is
+/// distinguishable from a half-hour one.
 pub(crate) const DEFAULT_LADDER_SECS: &[u64] = &[0, 5, 30, 120, 300, 600, 1800, 3600];
 
 const CHAT_COMPLETIONS_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
@@ -93,8 +61,7 @@ const REQUEST_TIMEOUT_SECS: u64 = 120;
 
 const MAX_ATTEMPTS: u32 = 3;
 
-/// Retry sleep floor and ceiling (ms) — Retry-After is clamped into this range; other
-/// retryable statuses sleep the floor. Never jittered.
+/// Retry sleep floor and ceiling (ms) — Retry-After is clamped into this range. Never jittered.
 const RETRY_SLEEP_MIN_MS: u64 = 5_000;
 const RETRY_SLEEP_MAX_MS: u64 = 60_000;
 
@@ -109,8 +76,6 @@ const FILLER_WORDS: &[&str] = &[
     "kilo", "lima", "mike", "november", "oscar", "papa",
 ];
 
-/// The base prompt for one provider run: the harness system prompt plus the user message,
-/// byte-identical across the run's rounds so the prefix is cacheable.
 #[derive(Clone)]
 pub(crate) struct BasePrompt {
     pub system: String,
@@ -118,9 +83,7 @@ pub(crate) struct BasePrompt {
 }
 
 /// Build the base prompt from the harness system prompt, a per-run nonce and the deterministic
-/// filler blob. The nonce is in the user message so different runs are distinguishable in the
-/// API logs while remaining byte-identical within one run; the message also carries the fixed
-/// step-0 instruction (later steps come from the tool results).
+/// filler blob. The nonce keeps runs distinguishable in the API logs, not in the bytes.
 #[must_use]
 pub(crate) fn build_base_prompt(system: &str, nonce: &str, filler: &str) -> BasePrompt {
     BasePrompt {
@@ -131,9 +94,8 @@ pub(crate) fn build_base_prompt(system: &str, nonce: &str, filler: &str) -> Base
     }
 }
 
-/// Deterministic filler blob: numbered lines from [`FILLER_WORDS`] joined with '\n', stopping
-/// once the length reaches `prefix_chars` (a partial final line is fine). No randomness and no
-/// wall clock, so two calls with the same argument are byte-identical.
+/// Deterministic filler blob: numbered lines from [`FILLER_WORDS`] until `prefix_chars` is reached.
+/// No randomness and no wall clock.
 #[must_use]
 pub(crate) fn generate_filler(prefix_chars: usize) -> String {
     let mut out = String::new();
@@ -148,8 +110,6 @@ pub(crate) fn generate_filler(prefix_chars: usize) -> String {
     out
 }
 
-/// One verified tool-call frame: the model called `fast_tool` with a step, and the executor
-/// records the call id and any reasoning fields for the next round's history.
 struct ToolFrame {
     pub id: String,
     pub step: u64,
@@ -157,9 +117,8 @@ struct ToolFrame {
 }
 
 /// Build the message array for a round: `[system, user]` then one assistant(tool_calls) +
-/// tool(result) pair per verified frame, with a frame's `reasoning` keys spread into the
-/// assistant message. The step the round expects lives in the last tool result, NOT in the
-/// prompt prefix — that would change it per round and break the cache measurement.
+/// tool(result) pair per verified frame. The expected step lives in the last tool result, NOT in
+/// the prompt prefix — that would change it per round and break the cache measurement.
 #[must_use]
 fn build_messages(base: &BasePrompt, frames: &[ToolFrame]) -> Vec<serde_json::Value> {
     let mut messages = vec![
@@ -200,10 +159,9 @@ fn build_messages(base: &BasePrompt, frames: &[ToolFrame]) -> Vec<serde_json::Va
     messages
 }
 
-/// The canonical request body for one round. `provider.order` pins the endpoint's tag slug with
-/// fallbacks off; `tool_choice` and a `None` `reasoning_effort` are omitted so byte-identical
-/// requests stay byte-identical. The expected step is not in the body either — it lives in the
-/// tool results.
+/// The canonical request body for one round. `provider.order` pins the tag slug with fallbacks off;
+/// `tool_choice` and a `None` `reasoning_effort` are omitted so byte-identical requests stay
+/// byte-identical.
 #[must_use]
 fn build_request_body(
     model: &str,
@@ -243,8 +201,6 @@ struct PromptTokensDetails {
     pub cached_tokens: Option<u64>,
 }
 
-/// Raw `usage` object, trimmed to what the run consumes (prompt, cached, cost); serde ignores
-/// the other wire fields.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawUsage {
     #[serde(default)]
@@ -257,8 +213,7 @@ struct RawUsage {
     pub cost: Option<f64>,
 }
 
-/// Raw chat-completions response envelope. Every field is optional, so a missing or malformed one
-/// is a parse failure (recorded, not fatal); serde ignores the wire fields the run does not read.
+/// Raw chat-completions envelope. Every field is optional, so a missing one is a parse failure.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawEnvelope {
     #[serde(default)]
@@ -305,9 +260,6 @@ struct RawToolCallFunction {
     pub arguments: Option<String>,
 }
 
-/// Result of one HTTP round (one [`send_round`] call, including its retries), exposing only
-/// what the ladder consumes: the envelope, the error class, the response-cache flag and the
-/// extracted tool-call fields.
 struct RoundOutcome {
     pub envelope: Option<RawEnvelope>,
     pub error_class: Option<String>,
@@ -318,8 +270,8 @@ struct RoundOutcome {
 }
 
 impl RoundOutcome {
-    /// The invalid-round reason for a round without an envelope: the recorded error class, or
-    /// `"http_error"` when none was recorded.
+    /// The invalid-round reason for a round without an envelope: the recorded class, or
+    /// `"http_error"`.
     fn error_reason(&self) -> String {
         self.error_class
             .as_deref()
@@ -328,9 +280,8 @@ impl RoundOutcome {
     }
 }
 
-/// Sleep (ms) before retrying: 429 honors Retry-After clamped into [5000, 60000] (5000 when
-/// absent); any other retryable status sleeps a fixed 5000. Never jittered — jitter would
-/// corrupt the TTL gap measurement.
+/// Sleep (ms) before retrying: 429 honours Retry-After clamped into [5000, 60000]; other retryable
+/// statuses sleep 5000. Never jittered — jitter would corrupt the TTL gap.
 #[must_use]
 fn retry_sleep_ms(status: reqwest::StatusCode, retry_after: Option<u64>) -> u64 {
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -342,8 +293,7 @@ fn retry_sleep_ms(status: reqwest::StatusCode, retry_after: Option<u64>) -> u64 
     }
 }
 
-/// Map a non-2xx status to its error class; retryable statuses (429, 5xx) return `None` so the
-/// caller retries.
+/// Map a non-2xx status to its error class; retryable statuses (429, 5xx) return `None`.
 #[must_use]
 fn classify_http_error(status: reqwest::StatusCode) -> Option<&'static str> {
     match status.as_u16() {
@@ -354,16 +304,12 @@ fn classify_http_error(status: reqwest::StatusCode) -> Option<&'static str> {
     }
 }
 
-/// Send one round's request with bounded, never-jittered retries and return the outcome. Every
-/// failure is recorded inside the [`RoundOutcome`] (never an `Err`): auth/quota/other-4xx set
-/// `error_class` without retrying, retryable statuses and transport/timeout errors are retried,
-/// and a final failure still yields an outcome with the class set. The API key and body are
-/// never logged; at most a `tracing::debug!` per attempt.
+/// Send one round's request with bounded, never-jittered retries. Every failure is recorded inside
+/// the [`RoundOutcome`] (never an `Err`); the API key and body are never logged.
 ///
-/// Retry policy (3 attempts): 429 → Retry-After clamped into [5 s, 60 s], retry; 5xx → 5 s,
-/// retry; transport/timeout → 5 s, retry; 401 → `"auth"`, 402 → `"quota"`, other 4xx →
-/// `"http_4xx"`, no retry; 2xx → inspect `x-openrouter-cache-status` and parse (a parse failure
-/// → `"parse"`).
+/// Retry policy (3 attempts): 429 → Retry-After clamped into [5 s, 60 s]; 5xx, transport and
+/// timeout → 5 s; 401 `"auth"`, 402 `"quota"`, other 4xx `"http_4xx"` with no retry; 2xx → inspect
+/// `x-openrouter-cache-status` and parse (a parse failure → `"parse"`).
 async fn send_round(client: &reqwest::Client, key: &str, body: &serde_json::Value) -> RoundOutcome {
     let mut attempts = 0u32;
     let mut http_status = 0u16;
@@ -426,8 +372,8 @@ async fn send_round(client: &reqwest::Client, key: &str, body: &serde_json::Valu
         }
     }
 
-    // Exhausted retryable statuses leave error_class None — record a concrete class so the
-    // caller can classify the round as failed.
+    // Exhausted retryable statuses leave error_class None — record a concrete class so the caller
+    // can classify the round as failed.
     if error_class.is_none() && envelope.is_none() && http_status != 0 {
         error_class = Some(if http_status == 429 {
             "rate_limited"
@@ -448,8 +394,7 @@ async fn send_round(client: &reqwest::Client, key: &str, body: &serde_json::Valu
     }
 }
 
-/// The first `fast_tool` tool call of the envelope: its parsed `step` argument, its call id,
-/// and a combined reasoning object from the first choice's message.
+/// The first `fast_tool` tool call: its `step` argument, call id and combined reasoning object.
 #[must_use]
 fn extract_tool_call(
     envelope: Option<&RawEnvelope>,
@@ -476,7 +421,6 @@ fn extract_tool_call(
     (step, call.id.clone(), combine_reasoning(&choice.message))
 }
 
-/// Combine a message's reasoning fields into one object when any are present.
 #[must_use]
 fn combine_reasoning(msg: &RawMessage) -> Option<serde_json::Value> {
     let mut obj = serde_json::Map::new();
@@ -496,7 +440,6 @@ fn combine_reasoning(msg: &RawMessage) -> Option<serde_json::Value> {
     }
 }
 
-/// Aggregated usage of one round — only the fields the cache-hold predicate and the budget need.
 #[derive(Debug, Clone, Default)]
 struct RoundUsage {
     pub prompt_tokens: Option<u64>,
@@ -504,8 +447,8 @@ struct RoundUsage {
     pub cost: Option<f64>,
 }
 
-/// Cached tokens from a raw usage object: `prompt_tokens_details.cached_tokens`, falling back
-/// to the Anthropic-style `prompt_cache_hit_tokens`.
+/// Cached tokens: `prompt_tokens_details.cached_tokens`, falling back to the Anthropic-style
+/// `prompt_cache_hit_tokens`.
 #[must_use]
 fn raw_cached(u: &RawUsage) -> Option<u64> {
     u.prompt_tokens_details
@@ -581,35 +524,27 @@ impl RunBudget {
 /// Why an endpoint's ladder stopped before its last rung.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StopReason {
-    /// A warmup round failed: the round's own error class — `transport`/`timeout` for a request
-    /// that never landed, `http_4xx`/`http_5xx`/`rate_limited`/`parse` for an HTTP or body
-    /// failure, `auth`/`quota` for a refusal. Naming the class is what keeps a transport failure
-    /// and a timeout, or a refusal and an HTTP error, from reading alike.
+    /// A warmup round failed: the round's own error class, so a transport failure never reads like
+    /// a timeout or a refusal like an HTTP error.
     WarmupFailed(String),
-    /// This endpoint's own spend crossed the per-provider guard: its ladder stops, the run goes
-    /// on.
     SpendGuardTripped,
-    /// The total cap was crossed: this endpoint's ladder stops and the run aborts.
     SpendCapTripped,
-    /// [`RUN_DEADLINE_MINS`] fired.
     RunDeadlineReached,
     /// The run-level abort token fired — another endpoint's cap trip or refusal, or the outer
-    /// timeout. Names the cause class, never the abort's recorded reason.
+    /// timeout.
     RunAborted(AbortCause),
     /// The endpoint's task died (a panic or a cancelled task) without a result.
     TaskDied,
 }
 
 impl StopReason {
-    /// The stop line: the same stream and the same `bench [tag]` prefix as the per-rung lines,
-    /// with a shape of its own (`stopped: …`, never `rung …`) so a reader that counts rung lines
-    /// is unaffected.
+    /// The stop line: the same `bench [tag]` stream as the per-rung lines, with a shape of its own
+    /// (`stopped: …`, never `rung …`).
     #[must_use]
     fn line(&self, tag: &str) -> String {
         format!("bench [{tag}] stopped: {}", self.describe())
     }
 
-    /// Plain and factual — the class of the stop, never a verdict on the endpoint.
     #[must_use]
     fn describe(&self) -> String {
         match self {
@@ -623,8 +558,6 @@ impl StopReason {
     }
 }
 
-/// The class of a run-level abort — what a stop line names in place of the abort's recorded
-/// reason, which carries a dollar amount and the aborting endpoint's tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AbortCause {
     SpendCap,
@@ -634,8 +567,7 @@ pub(crate) enum AbortCause {
 }
 
 impl AbortCause {
-    /// The cause of a warmup refusal, `None` for every other class: a transport, timeout, HTTP or
-    /// parse failure gates only that endpoint's ladder and never aborts the run.
+    /// The cause of a warmup refusal, `None` for every other class.
     #[must_use]
     fn refusal(class: &str) -> Option<Self> {
         match class {
@@ -660,8 +592,7 @@ pub(crate) struct RunContext {
     budget: RunBudget,
     deadline: Instant,
     abort: CancellationToken,
-    /// The FIRST run-level abort: one record holding the cause class (for the stop lines) and the
-    /// human reason (for the report), so the two cannot disagree.
+    /// The FIRST run-level abort: the cause class and the human reason in one record.
     abort_record: std::sync::Mutex<Option<AbortRecord>>,
 }
 
@@ -682,9 +613,7 @@ impl RunContext {
     }
 
     /// Abort the whole run: record `cause` and `reason`, then cancel the token every ladder sleep
-    /// races. The record goes first, so a ladder that wakes on the token always reads the cause
-    /// it names; the first cause wins, so a provider that crosses the cap and then fails its
-    /// warmup cannot rename the run's cause.
+    /// races. The record goes first, so a woken ladder always reads the cause it names.
     pub(crate) fn abort(&self, cause: AbortCause, reason: String) {
         self.abort_record
             .lock()
@@ -698,12 +627,10 @@ impl RunContext {
         self.abort.is_cancelled()
     }
 
-    /// Resolves when the run-level abort fires.
     async fn aborted(&self) {
         self.abort.cancelled().await;
     }
 
-    /// The abort's human reason, for the report — never for a stop line.
     #[must_use]
     pub(crate) fn abort_reason(&self) -> Option<String> {
         self.abort_record
@@ -713,7 +640,6 @@ impl RunContext {
             .map(|r| r.reason.clone())
     }
 
-    /// The stop reason for a ladder cut by the run-level abort: the cause class only.
     #[must_use]
     fn abort_stop(&self) -> StopReason {
         // `abort` records the cause before cancelling the token and is the only canceller.
@@ -731,15 +657,13 @@ impl RunContext {
 pub(crate) struct ProviderRun {
     pub tag: String,
     pub cache_hold_bucket: String,
-    /// True iff the ladder ended before its last rung without an observed drop, i.e. exactly
-    /// when `cache_hold_bucket` carries the classify module's truncation suffix — both come from
-    /// [`is_truncated`].
+    /// True iff the ladder ended before its last rung with no observed drop — exactly when
+    /// `cache_hold_bucket` carries the truncation suffix; both come from [`is_truncated`].
     pub truncated: bool,
 }
 
 impl ProviderRun {
-    /// A provider that never produced a usable response (warmup or transport failure): `not
-    /// measured`, and not a truncated row — its ladder was never going to run.
+    /// A provider that never produced a usable response: `not measured`, and not a truncated row.
     #[must_use]
     pub(crate) fn not_measured(tag: String) -> Self {
         Self {
@@ -750,11 +674,7 @@ impl ProviderRun {
     }
 
     /// A provider whose warmups succeeded but whose ladder never ran (the warmup alone tripped the
-    /// spend guard or the total cap): the ladder ended before its first rung with no observed drop,
-    /// so the answer could still have changed. The row reads `not measured (ladder truncated)` —
-    /// never a bare `not measured`, which would claim the endpoint produced nothing usable. Built
-    /// through the same predicate and formatter as every other truncated row, so the suffix cannot
-    /// drift.
+    /// budget): the row reads `not measured (ladder truncated)`, never a bare `not measured`.
     #[must_use]
     pub(crate) fn ladder_never_ran(tag: String) -> Self {
         Self {
@@ -765,11 +685,9 @@ impl ProviderRun {
     }
 }
 
-/// Writes an endpoint's stop line when its task ends without finishing its ladder.
-///
-/// Armed pessimistically as [`StopReason::TaskDied`] and disarmed by [`Self::complete`], so one
-/// place covers every exit — a panic, a cancelled task, an early return — and the line is written
-/// by the endpoint's own task, at the moment it stops.
+/// Writes an endpoint's stop line when its task ends without finishing its ladder. Armed
+/// pessimistically as [`StopReason::TaskDied`] and disarmed by [`Self::complete`], so one place
+/// covers every exit.
 pub(crate) struct StopLine {
     tag: String,
     reason: Option<StopReason>,
@@ -786,17 +704,14 @@ impl StopLine {
         }
     }
 
-    /// Record why the endpoint stopped; written when the guard drops.
     fn stop(&mut self, reason: StopReason) {
         self.reason = Some(reason);
     }
 
-    /// The ladder ran to its last rung: no line.
     fn complete(&mut self) {
         self.reason = None;
     }
 
-    /// The line the guard will write, `None` once the ladder completed.
     #[must_use]
     fn pending(&self) -> Option<String> {
         self.reason.as_ref().map(|reason| reason.line(&self.tag))
@@ -817,10 +732,8 @@ fn stop_reason(completed: bool, stop: Option<StopReason>) -> Option<StopReason> 
     stop.filter(|_| !completed)
 }
 
-/// Run one provider's warmup + TTL ladder. Never panics on provider behavior: every failure
-/// degrades to a `not measured` row (a warmup or transport failure), a truncated row (the warmup
-/// alone tripped the spend guard or cap), or a ladder-derived bucket. `stop_line` is settled on
-/// every path, so an early return has to name its cause.
+/// Run one provider's warmup + TTL ladder. `stop_line` is settled on every path, so an early return
+/// has to name its cause.
 #[expect(
     clippy::too_many_arguments,     // the full protocol inputs; bundled would obscure the call site
     clippy::too_many_lines,         // one long sequential protocol implementation
@@ -841,13 +754,11 @@ pub(crate) async fn run_provider(
 ) -> ProviderRun {
     let tag = endpoint.tag.clone();
 
-    // W1: warmup 1 — the auth/quota gate before any spend
     let w_body = build_request_body(model, base, &[], &tag, reasoning_effort, ROUND_MAX_TOKENS);
     let outcome_w1 = send_round(client, key, &w_body).await;
 
-    // A failed W1 round gates the ladder: auth/quota abort the whole run; any
-    // other error class skips this provider's ladder without touching the run
-    // token (no wasted W2 + ladder spend).
+    // A failed W1 round gates the ladder: auth/quota abort the whole run; any other class skips
+    // this provider's ladder without touching the run token.
     if let Some(class) = outcome_w1.error_class.as_deref() {
         stop_line.stop(StopReason::WarmupFailed(class.to_string()));
         if let Some(cause) = AbortCause::refusal(class) {
@@ -859,33 +770,28 @@ pub(crate) async fn run_provider(
         return ProviderRun::not_measured(tag);
     }
 
-    // W2: warmup 2 — byte-identical; the base-cache sample
     let outcome_w2 = send_round(client, key, &w_body).await;
     let w2_cached = cached_tokens_of(outcome_w2.envelope.as_ref());
     let w2_is_response_cache = outcome_w2.response_cache_hit;
-    // A response-cache hit is not a genuine provider measurement (OpenRouter
-    // answered from its response cache without running the model): its cached
-    // tokens are stale. Exclude it from both the base-cache anchor and the
-    // zero-cache predicate. (prompt_tokens stays trustworthy — it is derived from
-    // the request, not the cache state.)
+    // A response-cache hit is not a genuine measurement (OpenRouter answered from its own cache),
+    // so its cached tokens are stale: exclude it from the base-cache anchor and the zero-cache
+    // predicate. (prompt_tokens stays trustworthy.)
     let base_cached = if w2_is_response_cache { 0 } else { w2_cached };
     let w2_prompt_tokens = outcome_w2
         .envelope
         .as_ref()
         .and_then(|e| e.usage.as_ref())
         .and_then(|u| u.prompt_tokens);
-    // The zero-cache predicate uses W2 + ladder rounds only (W1 is excluded by
-    // construction since it is cross-run contaminated).
+    // The zero-cache predicate uses W2 + ladder rounds only (W1 is cross-run contaminated).
     let mut cached_observations: Vec<u64> = if w2_is_response_cache {
         Vec::new()
     } else {
         vec![w2_cached]
     };
 
-    // Warmup spend counts against the budget: the cap covers ALL billed usage, not just ladder
-    // rounds. The record — and the cap abort it can trigger — happens BEFORE the W2 gate: a run
-    // that has crossed its cap must cancel the other providers' ladder sleeps whatever this
-    // provider's row ends up saying.
+    // Warmup spend counts against the budget: the cap covers ALL billed usage. The record — and the
+    // cap abort it can trigger — happens BEFORE the W2 gate, so a run past its cap cancels the
+    // other providers' ladder sleeps.
     let w_cost = usage_from(outcome_w1.envelope.as_ref()).cost.unwrap_or(0.0)
         + usage_from(outcome_w2.envelope.as_ref()).cost.unwrap_or(0.0);
     let (over_guard, over_cap) = context.budget.record(&tag, w_cost);
@@ -893,10 +799,8 @@ pub(crate) async fn run_provider(
         context.abort(AbortCause::SpendCap, context.budget.cap_exceeded_reason());
     }
 
-    // W2 failure gates the ladder symmetrically with W1: auth/quota abort the whole run; any
-    // other error class skips this provider's ladder (running it with base_cached=0 would
-    // mis-scale every classification and burn the full ladder on likely-failing rounds). A
-    // failed warmup is `not measured` whatever the budget says — its ladder never started.
+    // W2 failure gates the ladder symmetrically with W1; running it with base_cached=0 would
+    // mis-scale every classification.
     if let Some(class) = outcome_w2.error_class.as_deref() {
         stop_line.stop(StopReason::WarmupFailed(class.to_string()));
         if let Some(cause) = AbortCause::refusal(class) {
@@ -908,8 +812,8 @@ pub(crate) async fn run_provider(
         return ProviderRun::not_measured(tag);
     }
 
-    // Both warmups succeeded but their cost alone tripped the budget: the ladder ends before
-    // its first rung with no observed drop, so the row is truncated, not "not measured".
+    // Both warmups succeeded but their cost alone tripped the budget: the ladder ends before its
+    // first rung with no observed drop, so the row is truncated.
     if over_cap || over_guard {
         stop_line.stop(if over_cap {
             StopReason::SpendCapTripped
@@ -924,7 +828,6 @@ pub(crate) async fn run_provider(
     let mut classifications: Vec<CacheClassification> = Vec::new();
     let mut nominal_gaps: Vec<f64> = Vec::new();
     let mut round0_prompt_tokens: Option<u64> = None;
-    // Why the loop broke; `None` when it never did. Every break names its cause.
     let mut ladder_stop: Option<StopReason> = None;
     for r in 0..rounds {
         if context.is_aborted() {
@@ -955,13 +858,10 @@ pub(crate) async fn run_provider(
         let mut round_billed = usage_from(outcome.envelope.as_ref()).cost.unwrap_or(0.0);
         let mut invalid_reason: Option<String> = None;
 
-        // 1. Envelope present? (send_round already recorded the error class.)
         if outcome.envelope.is_none() {
             invalid_reason = Some(outcome.error_reason());
         }
 
-        // 2. Response-cache detection: a hit means OpenRouter answered from
-        //    its response cache without exercising the model — re-send once.
         if invalid_reason.is_none() && outcome.response_cache_hit {
             tokio::time::sleep(Duration::from_secs(RESPONSE_CACHE_RETRY_DELAY_SECS)).await;
             outcome = send_round(client, key, &body).await;
@@ -973,8 +873,6 @@ pub(crate) async fn run_provider(
             }
         }
 
-        // 3. Pin verification: the serving provider must match the pinned
-        //    endpoint. An absent provider is unverifiable, not drift.
         if invalid_reason.is_none() {
             let serving = outcome
                 .envelope
@@ -998,8 +896,6 @@ pub(crate) async fn run_provider(
             }
         }
 
-        // 4. Tool-call validation: the model must call fast_tool with
-        //    step == next_step.
         if invalid_reason.is_none() {
             match outcome.tool_call_step {
                 Some(step) if step == next_step => {}
@@ -1040,8 +936,6 @@ pub(crate) async fn run_provider(
         let reasoning = outcome.reasoning.clone();
 
         let usage = usage_from(outcome.envelope.as_ref());
-        // Response-cache-hit rounds are Invalid for bucketing and their cached tokens are
-        // stale — they must not count toward the zero-cache predicate.
         if !outcome.response_cache_hit {
             cached_observations.push(usage.cached_tokens.unwrap_or(0));
         }
@@ -1101,11 +995,8 @@ pub(crate) async fn run_provider(
     }
 
     let any_cached = cached_observations.iter().any(|&c| c > 0);
-    // Derived, never tracked: every iteration that starts pushes exactly one classification, so
-    // the ladder ran to its last rung iff the count matches. A guard or cap that trips on the
-    // LAST rung therefore cannot mark a complete ladder truncated, and a future `break` needs no
-    // bookkeeping for the flag. The flag and the bucket's suffix then come from the one predicate,
-    // so a row can never be marked without saying so (or vice versa).
+    // Derived, never tracked: every started iteration pushes exactly one classification, so a guard
+    // that trips on the LAST rung cannot mark a complete ladder truncated.
     let completed = classifications.len() == rounds;
     let truncated = is_truncated(completed, &classifications);
     let cache_hold_bucket =
@@ -1136,9 +1027,7 @@ pub(crate) async fn run_provider(
 mod tests {
     use super::*;
 
-    /// The run's cause is the first one recorded: a provider that crosses the cap and then fails
-    /// its warmup must not rename the abort. The cause class is recorded with the reason, so the
-    /// stop line that names the class and the report that names the reason cannot disagree.
+    /// The run's cause is the first one recorded, so a later failure cannot rename the abort.
     #[test]
     fn the_first_abort_reason_wins() {
         let ctx = RunContext::new(RunBudget::new(1.0, 0.5), Instant::now());
@@ -1152,8 +1041,8 @@ mod tests {
         );
     }
 
-    /// An aborted run's stop line names the cause class only: the abort's recorded reason holds a
-    /// dollar amount and the aborting endpoint's tag, and neither may reach the line.
+    /// An aborted run's stop line names the cause class only: the recorded reason holds a dollar
+    /// amount and the aborting endpoint's tag, and neither may reach the line.
     #[test]
     fn an_abort_stop_line_drops_the_dollar_amount_and_the_foreign_tag() {
         let ctx = RunContext::new(RunBudget::new(1.0, 0.5), Instant::now());
@@ -1176,15 +1065,14 @@ mod tests {
         let line = ctx.abort_stop().line("acme/fp8");
         assert_eq!(line, "bench [acme/fp8] stopped: run aborted (auth refusal)");
         assert!(!line.contains("other/endpoint"), "{line}");
-        // The report still carries the full reason.
         assert_eq!(
             ctx.abort_reason().as_deref(),
             Some("warmup failed (auth); provider 'other/endpoint'")
         );
     }
 
-    /// The guard is armed pessimistically: a task that dies (a panic, a cancellation) writes its
-    /// line, a settled stop writes the reason it recorded, and a completed ladder writes nothing.
+    /// The guard is armed pessimistically: a dead task writes its line, a settled stop writes the
+    /// reason it recorded, a completed ladder writes nothing.
     #[test]
     fn the_stop_guard_is_armed_as_a_death_until_the_ladder_settles() {
         let armed = StopLine::new("acme/fp8".to_string());

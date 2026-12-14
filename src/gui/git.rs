@@ -1,11 +1,5 @@
-//! Git state management — branch info, sync, diff stats, branch modal.
-//!
-//! Extracted from the monolithic `Dashboard::update` (mod.rs) to reduce
-//! coupling between git operations and the rest of the dashboard UI.
-//!
-//! The Dashboard owns a single `git_state: GitState` field and routes
-//! [`Message::Git`](super::Message::Git) messages to it. Cross-modal
-//! coordination (diff modal ↔ branch modal mutual exclusion) is handled at the Dashboard level.
+//! Git state — branch info, sync, diff stats, branch modal, owned by the Dashboard as one
+//! `GitState` and driven by [`Message::Git`](super::Message::Git).
 
 use super::dialog;
 use super::theme;
@@ -27,17 +21,12 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Broadcast for workspace file-change events. The fff-search watcher callback
-/// sends here (non-blocking) from its dedicated thread; the iced
-/// [`super::common::broadcast_stream_producer`] subscription consumes it and
-/// emits [`GitMessage::FileChanged`]. Capacity is generous so a burst of events
-/// never blocks the sender.
+/// Broadcast for file-change events: the watcher thread sends non-blocking, the subscription turns
+/// it into [`GitMessage::FileChanged`]. Capacity is generous so a burst never blocks.
 pub(super) static FILE_CHANGE_TX: OnceLock<tokio::sync::broadcast::Sender<()>> = OnceLock::new();
 
-/// Initialise the git file-change broadcast. Called from [`crate::gui::init_git_file_change_tx`]
-/// in `main` before the iced application runs — the subscription producer uses
-/// `FILE_CHANGE_TX.get()` and a missing source yields an immediately-ending
-/// stream, which iced's subscription tracker does not re-spawn.
+/// Initialise the broadcast before iced runs: a missing source yields an immediately-ending stream,
+/// which iced's subscription tracker never re-spawns.
 pub(super) fn init_file_change_tx() {
     let _ = FILE_CHANGE_TX.set(tokio::sync::broadcast::channel(64).0);
 }
@@ -50,20 +39,16 @@ const LOCAL_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(300);
 
 pub(crate) const REMOTE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Bounded wait for a lazily-created workspace engine's file watcher to become
-/// ready before registering the file-change watch. Registration happens once per
-/// workspace selection — there is no retry loop.
+/// Bounded wait for a lazily-created engine's watcher: one registration per selection, no retry.
 const WATCH_READY_WAIT: Duration = Duration::from_secs(30);
 
 pub(super) fn nowhere_message(reason: &str) -> String {
     format!("Nowhere to push: {reason}")
 }
 
-/// The logs target of a git sync failure row.
 const GIT_SYNC_TARGET: &str = "git-sync";
 
-/// The toast for a finished sync: git's own report, or — when nothing could be
-/// pushed — the reason, so a push that did not happen is never reported as one that did.
+/// The toast for a finished sync: git's report, or the reason nothing was pushed.
 fn sync_toast(report: GitSyncReport) -> super::ToastMessage {
     let output = report.output.trim();
     match report.not_pushed {
@@ -77,10 +62,8 @@ fn sync_toast(report: GitSyncReport) -> super::ToastMessage {
     }
 }
 
-/// The toast for a failed sync. Its message already opens with the step that failed, so it is
-/// shown as-is rather than behind the generic `Failed: ` frame; a result that belongs to a
-/// workspace no longer on screen also names it, so the toast cannot be read as a failure of what
-/// is on screen now.
+/// The toast for a failed sync, shown as-is (the message opens with the failed step) and naming a
+/// workspace that is no longer on screen.
 fn failure_toast(
     workspace: &str,
     failure: &GitFailure,
@@ -94,11 +77,7 @@ fn failure_toast(
     })
 }
 
-/// Git state owned by the Dashboard.
-///
-/// All git-related fields are encapsulated here. The Dashboard accesses
-/// state via query methods (`current_branch()`, `is_modal_open()`, etc.)
-/// and drives updates via [`GitMessage`].
+/// Git state owned by the Dashboard, driven by [`GitMessage`].
 pub struct GitState {
     workspace_path: Option<PathBuf>,
     diff_stats: Option<DiffStats>,
@@ -113,99 +92,62 @@ pub struct GitState {
     branch_error: Option<String>,
     new_branch_name: super::common::SingleLineEditorState,
 
-    /// The last sync-path failure on this branch: the pull, the push, or asking the destination
-    /// what it carries. The toast is gone after four seconds and the tooltip cannot be read at
-    /// length, so the branch modal shows this in full until the next sync attempt replaces it.
+    /// The last sync-path failure on this branch, shown in the modal in full: the toast expires and
+    /// the tooltip cannot be read at length.
     last_sync_failure: Option<GitFailure>,
-    /// The identity of the sync press in flight. Its own result is what may release
-    /// [`Self::syncing`], so a result for a press a selection change abandoned never releases a
-    /// control whose newer press is still running.
+    /// Identity of the press in flight: only its own result releases [`Self::syncing`].
     sync_press: Option<u64>,
-    /// The next press identity: monotonic and never reset, so no two presses share one.
+    /// The next press identity: monotonic, never reset, so no two presses share one.
     sync_press_seq: u64,
-    /// The reason already filed in the logs per workspace, keyed by the workspace it belongs to.
-    /// The destination probe runs on a timer, so one reason is filed once — again only when it
-    /// changes or after a success in between — instead of a row a minute into a store whose
-    /// warnings are never pruned, and returning to a workspace does not re-file what it filed.
+    /// The reason already filed in the logs per workspace: the probe runs on a timer, so one reason
+    /// is filed once — again only when it changes or after a success.
     filed_failure: HashMap<String, String>,
 
-    /// Workspace name for the currently selected workspace, used to resolve the
-    /// per-workspace [`SharedFilePicker`](fff_search::SharedFilePicker) watch
-    /// by name (the registry is keyed by workspace name, not path). `Some`
-    /// exactly when [`Self::has_filesystem_path`] is.
+    /// Selected workspace's name, which resolves its
+    /// [`SharedFilePicker`](fff_search::SharedFilePicker) watch; `Some` exactly when
+    /// [`Self::has_filesystem_path`] is.
     workspace_name: Option<String>,
-    /// One-shot flag: a [`GitMessage::WorktreeSnapshot`] result was applied for
-    /// the current generation (Ok or Err), so [`Self::take_status_forward`]
-    /// should hand the editor the (possibly last-known-good) statuses. Set on
-    /// every current-generation snapshot result; reset by [`Self::clear`],
-    /// [`Self::set_workspace_path`], and [`Self::take_status_forward`].
+    /// One-shot: a current-generation snapshot applied and [`Self::take_status_forward`] owes the
+    /// editor its statuses.
     statuses_dirty: bool,
-    /// Generation for local refreshes (diff stats + current branch). Each
-    /// local refresh captures the current value and only applies while it is
-    /// current, so stale/out-of-order results never overwrite newer state.
+    /// Generation for local refreshes: a result applies only while its captured value is current.
     local_generation: u64,
     remote_generation: u64,
-    /// When the last event-driven local refresh ran — the throttle gate for
-    /// coalescing bursts of file-change events.
+    /// When the last event-driven local refresh ran: the throttle gate for bursts of change events.
     last_local_refresh: Option<Instant>,
-    /// A file-change event arrived during the throttle window and a local
-    /// refresh is still owed; fired by the scoped deferred-refresh timer once the window elapses.
+    /// An event arrived inside the throttle window and its refresh is still owed.
     local_refresh_pending: bool,
-    /// When the last remote sync (remote state + fetch) ran. Only updated by an
-    /// actual remote sync — a workspace switch alone does not defer the periodic timer.
+    /// When the last remote sync ran; a workspace switch does not defer the timer.
     last_remote_refresh: Option<Instant>,
-    /// The active file-change watch subscription id. `Some` only when a watch
-    /// was successfully registered on the current workspace's picker.
+    /// The active file-change watch subscription id; `Some` only after a watch was registered.
     watch_id: Option<WatchId>,
 }
 
-/// Messages for the git sub-state.
-///
-/// Analogous to [`DiffMessage`](super::diff::DiffMessage) — the Dashboard
-/// wraps these in [`Message::Git`](super::Message::Git) and routes them to [`GitState::update`].
+/// Messages for the git sub-state, wrapped by the Dashboard and routed to [`GitState::update`].
 #[derive(Debug, Clone)]
 pub enum GitMessage {
-    /// Result of `run_git_worktree_snapshot`. Carries the refresh generation;
-    /// results from a superseded generation are discarded. `Ok` on genuine
-    /// success (including a clean tree); `Err` on transient failure keeps
-    /// the cached last-known-good value. Either outcome marks the statuses
-    /// for forwarding to the editor so its in-flight flag cannot stick.
+    /// A worktree snapshot with its refresh generation; a superseded one is discarded, `Err` keeps
+    /// the last-known-good, and either outcome owes the editor a forward.
     WorktreeSnapshot(u64, Result<GitWorktreeSnapshot, String>),
     CurrentBranch(u64, Result<String, String>),
-    /// Result of `run_git_remote_state`. Carries behind (against the branch's
-    /// own update source) plus where a push would go; an in-sync state is a
-    /// genuine result and is stored, and `Ok(None)` means `HEAD` names no branch
-    /// (nothing to sync). `Err` keeps the last-known-good state. Same generation
-    /// semantics as [`GitMessage::WorktreeSnapshot`] but against
-    /// [`GitState::remote_generation`].
+    /// Remote state with its generation: in-sync is a genuine result, `Ok(None)` means `HEAD` names
+    /// no branch, `Err` keeps the last-known-good.
     RemoteState(u64, Result<Option<GitRemoteState>, String>),
 
-    /// A workspace file-change event arrived from the fff-search watcher. The
-    /// local git refresh (diff stats + branch) is throttled/coalesced here.
+    /// A watcher file-change event; the local refresh is throttled here.
     FileChanged,
-    /// A manual commit completed (diff modal). A commit is a ref-only change
-    /// (HEAD + `.git/index`) that the file watcher never reports, so the footer
-    /// is refreshed promptly.
+    /// A manual commit: ref-only (`HEAD` + `.git/index`), so the watcher never reports it.
     RefreshAfterCommit,
-    /// A pipeline auto-commit completed (sanitation phase committed a ticket).
-    /// Carries the repo path so the footer refresh is applied only when it
-    /// matches the currently-viewed workspace.
+    /// A pipeline auto-commit; carries the repo path so only the displayed workspace refreshes.
     PipelineCommit(PathBuf),
 
-    /// Periodic 60s tick from the standalone remote-sync subscription. Runs the
-    /// remote-state + `git fetch` sync and also refreshes the local footer — the
-    /// recovery path for ref-only/commit-only changes (bare commit, fetch, push,
-    /// `checkout -c`) that produce no file-change event. Runs for every
-    /// workspace, watched or not.
+    /// 60s tick: remote sync plus a local footer refresh, the recovery path for ref-only changes
+    /// that raise no file-change event.
     PeriodicSyncTick,
-    /// Fired by the scoped self-rescheduling timer armed when a file-change event
-    /// was deferred by the 300ms local-refresh throttle. Fires the owed local
-    /// refresh, or reschedules itself when a newer event restarted the throttle
-    /// window. A stale timer firing with no owed refresh is a no-op.
+    /// The deferred timer: fires the owed refresh, or reschedules when a newer event restarted the
+    /// window; a stale firing is a no-op.
     DeferredLocalRefresh,
-    /// Result of a deferred file-change watch registration. Carries the
-    /// registration generation; results from a superseded generation (a
-    /// workspace switch raced the deferred registration) are discarded.
+    /// A deferred watch registration with its generation; a superseded one is discarded.
     WatchRegistered(u64, Result<WatchId, String>),
 
     ListBranches(Result<Vec<String>, String>),
@@ -216,16 +158,15 @@ pub enum GitMessage {
     BranchQueryChanged(super::editor_widget::EditorAction),
 
     Sync,
-    /// A sync press finished. `id` is the press it belongs to, and `workspace`/`branch` are what
-    /// it was pressed for: a result that lands after a switch belongs to what was on screen then,
-    /// not now, so it is never attributed to what replaced it.
+    /// A press finished; `workspace`/`branch` are what it was pressed for, so a result after a
+    /// switch is never misattributed.
     SyncResult {
         id: u64,
         workspace: String,
         branch: Option<String>,
         result: Result<GitSyncReport, GitFailure>,
     },
-    /// Copy the remembered failure's full text, which the modal also shows selectable.
+    /// Copy the remembered failure's full text.
     CopyFailure,
 
     Switch(String),
@@ -294,23 +235,16 @@ impl GitState {
         self.show_branch_modal
     }
 
-    /// Whether a workspace filesystem path is set, i.e. the dashboard resolved a
-    /// workspace for the current selection: git operations can proceed and the
-    /// footer git status may render. Set and cleared only by
-    /// [`Self::set_workspace_path`], so it tracks the resolution.
+    /// Whether the selection resolved to a workspace path: git can proceed and the footer may
+    /// render. Set only by [`Self::set_workspace_path`].
     #[must_use]
     pub fn has_filesystem_path(&self) -> bool {
         self.workspace_path.is_some()
     }
 
-    /// Clear all cached git info (diff stats, per-file statuses, branch, remote state, modal, and
-    /// the remembered sync failure).
-    /// Does **not** clear `workspace_path`, `workspace_name`, the watch state, the refresh
-    /// throttle/timer state, or the filed-failure record (which is per workspace and outlives a
-    /// selection) — the first four are managed explicitly by [`Self::set_workspace_path`] and the
-    /// periodic/deferred timers, the last by `file_failure` and the sync result arms.
-    /// Bumps both generations so refresh results still in flight for the previous state
-    /// are discarded as stale.
+    /// Clear cached git info and the remembered sync failure, keeping `workspace_path`, the watch
+    /// and throttle state, and the per-workspace filed-failure record. Bumps both generations so
+    /// in-flight results are discarded.
     pub fn clear(&mut self) {
         self.diff_stats = None;
         self.file_statuses.clear();
@@ -323,28 +257,17 @@ impl GitState {
         self.show_branch_modal = false;
         self.new_branch_name.clear();
         self.syncing = false;
-        // A failure belongs to the branch that produced it: the new selection starts without
-        // one, and a press still in flight for the previous workspace no longer owns the
-        // control (its result is still toasted and filed for its own workspace).
+        // A failure belongs to the branch that produced it; a press in flight for the old workspace
+        // no longer owns the control.
         self.last_sync_failure = None;
         self.sync_press = None;
         self.local_generation += 1;
         self.remote_generation += 1;
     }
 
-    /// Set the workspace name and filesystem path, and trigger an eager refresh
-    /// of git info (diff stats, per-file statuses, branch, remote state for the new workspace).
-    /// Clears all cached state first and re-registers the file-change watch for
-    /// the new workspace (one deferred attempt when the engine's watcher is
-    /// ready — no retry loop; registration failure is a WARN and the workspace
-    /// stays unwatched until the next switch).
-    ///
-    /// `name` is `Some` only for a workspace the dashboard resolved; `None`
-    /// means nothing is resolved (the footer git status is hidden then), so
-    /// there is nothing to watch.
-    ///
-    /// Returns a batch of [`Task`]s that produce [`GitMessage`] results
-    /// when the async operations complete.
+    /// Set the workspace name and path and eagerly refresh its git info, clearing cached state
+    /// first. Re-registers the watch (one deferred attempt, no retry). `name` is `Some` only for a
+    /// resolved workspace.
     pub fn set_workspace_path(
         &mut self,
         name: Option<String>,
@@ -354,16 +277,13 @@ impl GitState {
         self.clear();
         self.workspace_name = name;
         self.workspace_path = path.map(PathBuf::from);
-        // Reset the local throttle for the new workspace (nothing refreshed yet).
         self.last_local_refresh = None;
         self.local_refresh_pending = false;
-        // Register the file-change watch (one deferred attempt — no retry).
         let watch_task = self.try_register_watch();
         match &self.workspace_path {
             Some(p) => {
-                // Mark the local throttle as just-refreshed so a watcher echo of
-                // the eager refresh does not double-fire. The remote timer is NOT
-                // reset here — a switch alone must not defer the periodic fetch.
+                // Stamp the throttle so a watcher echo does not double-fire; the remote timer is
+                // NOT reset, since a switch must not defer the fetch.
                 self.last_local_refresh = Some(Instant::now());
                 Task::batch([
                     Self::refresh_local(p.clone(), self.local_generation),
@@ -375,14 +295,9 @@ impl GitState {
         }
     }
 
-    /// Resolve the statuses to forward to the editor, if the last
-    /// current-generation snapshot applied (Ok or Err) has not yet been
-    /// claimed. Returns `Some((workspace_name, statuses))` once, resetting the
-    /// one-shot flag; `None` when nothing new is pending.
-    ///
-    /// `workspace_name` is the workspace the snapshot belongs to (`None` while
-    /// nothing is resolved) — passed through so the editor can drop a forward
-    /// that no longer matches its selected workspace.
+    /// Resolve the statuses to forward to the editor once, resetting the one-shot flag; `None` when
+    /// nothing is pending. The name travels so the editor can drop a forward that no longer matches
+    /// its selected workspace.
     pub(crate) fn take_status_forward(
         &mut self,
     ) -> Option<(Option<String>, HashMap<String, GitFileStatus>)> {
@@ -397,19 +312,10 @@ impl GitState {
     pub fn update(&mut self, msg: GitMessage) -> Task<GitMessage> {
         match msg {
             GitMessage::WorktreeSnapshot(generation, result) => {
-                // Only apply current-generation snapshots. On `Ok` store both
-                // the stats and the per-file statuses; on `Err` keep the
-                // last-known-good values so the footer controls don't flicker.
-                // Either outcome flags the statuses for forwarding so the
-                // editor re-renders with last-known-good (its in-flight flag
-                // must never stick on a transient error).
-                //
-                // A stale-generation snapshot is dropped without forwarding —
-                // safe because the generation only moves when a newer refresh
-                // (workspace switch, throttle fire, periodic sync) starts, and
-                // that newer refresh produces its own current-generation
-                // forward. The editor's in-flight guard therefore resolves
-                // with the superseding snapshot, never the dropped one.
+                // Only current-generation snapshots apply; `Err` keeps the last-known-good so the
+                // footer does not flicker, and either outcome flags the statuses so the editor's
+                // in-flight flag never sticks. Skipping the forward for a stale one is safe: the
+                // newer refresh forwards its own.
                 if generation == self.local_generation {
                     if let Ok(snapshot) = result {
                         self.diff_stats = Some(snapshot.stats);
@@ -423,7 +329,7 @@ impl GitState {
                 if generation == self.local_generation
                     && let Ok(branch) = result
                 {
-                    // A failure belongs to the branch that was checked out when it happened.
+                    // A failure belongs to the branch checked out then.
                     if self
                         .current_branch
                         .as_deref()
@@ -439,12 +345,10 @@ impl GitState {
                 if generation == self.remote_generation
                     && let Ok(state) = result
                 {
-                    // The probe describes the branch it asked for: a state that arrived after the
-                    // checked-out branch changed is not what the modal or the log may attribute
-                    // here. Before the branch has resolved (a switch batches both refreshes) the
-                    // current generation is the evidence there is, and it does belong to this
-                    // workspace — gating on a branch that is not known yet would drop the first
-                    // failure the owner sees after selecting a workspace.
+                    // The probe describes the branch it asked for, so a state that arrived after
+                    // the branch changed is not attributable here. Before the branch resolves, the
+                    // generation is the evidence — gating on an unknown branch would drop the first
+                    // failure after a selection.
                     let same_branch = state.as_ref().is_some_and(|state| {
                         self.current_branch
                             .as_deref()
@@ -458,9 +362,8 @@ impl GitState {
                             DestinationProbe::Unknown {
                                 failure: Some(failure),
                             } => self.remember_probe_failure(failure),
-                            // A probe that answered is the success in between that makes a
-                            // later failure of the same reason news again; one that never ran
-                            // (another fetch held the ref locks) proves nothing either way.
+                            // A probe that answered is the success that makes a later failure of
+                            // the same reason news again; one that never ran proves nothing.
                             DestinationProbe::Carries | DestinationProbe::Absent => {
                                 if let Some(workspace) = &self.workspace_name {
                                     self.filed_failure.remove(workspace);
@@ -475,13 +378,11 @@ impl GitState {
             }
 
             GitMessage::FileChanged => self.on_file_changed(),
-            // A manual commit is a ref-only change the watcher never reports,
-            // so refresh the footer promptly (same as other git operations).
+            // A commit is ref-only and the watcher never reports it: refresh promptly.
             GitMessage::RefreshAfterCommit => self.refresh_after_git_op(),
             GitMessage::PipelineCommit(path) => {
-                // Only refresh the footer when the committed workspace is the
-                // one currently displayed — commits to other workspaces must
-                // not trigger a needless git subprocess batch.
+                // Refresh only for the displayed workspace: another one's commit must not spawn
+                // git.
                 if self.workspace_path.as_deref() == Some(path.as_path()) {
                     self.refresh_after_git_op()
                 } else {
@@ -490,12 +391,9 @@ impl GitState {
             }
 
             GitMessage::PeriodicSyncTick => {
-                // Periodic remote sync (remote state + fetch). The timer also
-                // refreshes the local footer (diff stats + branch) so
-                // ref-only/commit-only changes that never reach the file
-                // watcher still surface here, for every workspace. Clearing an
-                // owed event-driven refresh avoids a redundant deferred-local
-                // refresh firing right after the periodic one.
+                // Remote sync plus a local footer refresh, so ref-only changes that never reach the
+                // watcher surface. Clearing the owed refresh avoids a deferred one firing right
+                // after.
                 let now = Instant::now();
                 if self
                     .last_remote_refresh
@@ -519,8 +417,7 @@ impl GitState {
                 }
             }
             GitMessage::DeferredLocalRefresh => {
-                // Overlapping timers are safe: the pending flag makes a stale
-                // firing a no-op, so only the timer responsible for the owed refresh acts.
+                // Overlapping timers are safe: the pending flag makes a stale firing a no-op.
                 if !self.local_refresh_pending {
                     return Task::none();
                 }
@@ -532,14 +429,14 @@ impl GitState {
                         Task::none()
                     }
                     None => {
-                        // A newer event restarted the throttle window — reschedule.
+                        // A newer event restarted the window — reschedule.
                         self.arm_deferred_refresh(now)
                     }
                 }
             }
             GitMessage::WatchRegistered(generation, result) => {
-                // Only apply current-generation registrations — a workspace
-                // switch raced the deferred registration and superseded it.
+                // Only current-generation registrations apply: a switch may have superseded this
+                // one.
                 if generation != self.local_generation {
                     return Task::none();
                 }
@@ -553,11 +450,8 @@ impl GitState {
                         );
                     }
                     Err(e) => {
-                        // Registration failed (watcher not ready within the
-                        // bounded wait, or the engine could not be created).
-                        // No retry: the workspace stays unwatched (periodic
-                        // sync still refreshes the footer) until the next
-                        // workspace switch re-attempts.
+                        // No retry: the workspace stays unwatched until the next switch
+                        // re-attempts.
                         tracing::warn!(
                             error = %e,
                             workspace = %self.workspace_name.as_deref().unwrap_or("<none>"),
@@ -617,9 +511,8 @@ impl GitState {
                 if self.syncing {
                     return Task::none();
                 }
-                // A press needs a workspace to sync; the branch is only how the result is
-                // attributed, and the first tick after a workspace switch may not have resolved
-                // it yet.
+                // A press needs a workspace; the branch only attributes the result and may not have
+                // resolved yet.
                 let (Some(path), Some(workspace)) =
                     (self.workspace_path.clone(), self.workspace_name.clone())
                 else {
@@ -646,17 +539,14 @@ impl GitState {
                 branch,
                 result,
             } => {
-                // Only the press in flight releases its own control: a result for a press that a
-                // selection change already abandoned must not re-enable a control whose newer
-                // press is still running, and a press whose branch was switched under it must
-                // not leave the control disabled.
+                // Only the press in flight releases its control: an abandoned press must not
+                // re-enable a newer one, nor leave it disabled.
                 if self.sync_press == Some(id) {
                     self.sync_press = None;
                     self.syncing = false;
                 }
-                // Whatever the screen shows now, the result belongs to the workspace and branch
-                // that produced it: it is toasted, and a failure is filed for that workspace.
-                // Only the branch modal is scoped to what is on screen.
+                // The result belongs to the workspace and branch that produced it: toasted and
+                // filed there. Only the modal is scoped to the screen.
                 let same_workspace = self.workspace_name.as_deref() == Some(workspace.as_str());
                 let on_screen = same_workspace
                     && branch
@@ -664,8 +554,7 @@ impl GitState {
                         .is_none_or(|pressed| self.current_branch.as_deref() == Some(pressed));
                 match result {
                     Ok(report) => {
-                        // The attempt succeeded: the remembered failure is over, and a later
-                        // recurrence of the same reason is news again.
+                        // Success ends the remembered failure: a later recurrence is news again.
                         self.filed_failure.remove(&workspace);
                         if !on_screen {
                             return Task::done(GitMessage::Toast(sync_toast(report)));
@@ -673,15 +562,14 @@ impl GitState {
                         self.last_sync_failure = None;
                         Task::batch([
                             Task::done(GitMessage::Toast(sync_toast(report))),
-                            // A sync (pull/push) moved refs and possibly files, so
-                            // refresh promptly — the watcher is silent to ref-only changes.
+                            // A sync moved refs and possibly files: refresh, since the watcher is
+                            // silent to refs.
                             self.refresh_after_git_op(),
                         ])
                     }
                     Err(failure) => {
                         self.file_failure(&workspace, &failure);
-                        // A press's own result replaces whatever the modal showed, and is what
-                        // the screen may attribute to the branch it was pressed on.
+                        // A press's own result replaces what the modal showed.
                         if on_screen {
                             self.last_sync_failure = Some(failure.clone());
                         }
@@ -762,9 +650,8 @@ impl GitState {
         }
     }
 
-    /// The remembered sync failure for the branch modal: the claim, git's reason, and a copy
-    /// control. The text is selectable and already credential-scrubbed and length-capped, and the
-    /// bounded scroll keeps a long report from stretching the dialog.
+    /// The remembered sync failure for the branch modal, with a copy control; the text is already
+    /// scrubbed and length-capped.
     fn failure_block(&self) -> Element<'_, GitMessage> {
         let Some(failure) = self.last_sync_failure.as_ref() else {
             return container(text("")).into();
@@ -797,11 +684,8 @@ impl GitState {
         .into()
     }
 
-    /// Keep the destination probe's failure for the branch modal and file it for the workspace on
-    /// screen.
-    ///
-    /// The probe runs every minute, so its failure must not bury what the owner's own press
-    /// reported: it never replaces a press's result, while a press replaces whatever was there.
+    /// Keep the probe's failure for the modal and file it. It never replaces a press's own result,
+    /// while a press replaces whatever was there.
     fn remember_probe_failure(&mut self, failure: &GitFailure) {
         let presses_own = self
             .last_sync_failure
@@ -816,11 +700,9 @@ impl GitState {
         self.file_failure(&workspace, failure);
     }
 
-    /// File the failure in the product's logs, attributed to `workspace` — the one it belongs to,
-    /// which is not necessarily the one on screen — and once per distinct cause. The reason is
-    /// already scrubbed of credentials and length-capped, so the never-pruned row cannot grow
-    /// with a pathological report, and the record is kept per workspace, so a result that arrives
-    /// after a switch is still filed without disturbing the workspace on screen.
+    /// File the failure in the product's logs, attributed to the `workspace` it belongs to (not
+    /// necessarily the one on screen) and once per distinct cause; the reason is already scrubbed
+    /// and capped.
     fn file_failure(&mut self, workspace: &str, failure: &GitFailure) {
         let key = failure.dedupe_key();
         if self.filed_failure.get(workspace) == Some(&key) {
@@ -848,10 +730,10 @@ impl GitState {
         match result {
             Ok(()) => {
                 self.show_branch_modal = false;
-                // The failure belonged to the branch that was checked out then.
+                // The failure belonged to the branch checked out then.
                 self.last_sync_failure = None;
-                // A branch switch/create moved refs and possibly files, so
-                // refresh promptly — the watcher is silent to ref-only changes.
+                // A switch moved refs and possibly files: refresh, since the watcher is silent to
+                // refs.
                 let refresh = self.refresh_after_git_op();
                 Task::batch([
                     Task::done(GitMessage::Toast(super::ToastMessage::SuccessMsg(
@@ -867,10 +749,8 @@ impl GitState {
         }
     }
 
-    /// Render the branch management dialog content (search, branch list,
-    /// create section) with the corner close cross. Does **not** wrap in a
-    /// modal backdrop — the Dashboard wraps it in a small centered dialog so
-    /// the close message is consistent with the rest of the overlay stack.
+    /// Render the branch dialog content, unwrapped: the Dashboard puts it in a centered dialog so
+    /// the close message matches the overlay stack.
     pub fn view(&self) -> Element<'_, GitMessage> {
         let search_input = super::widgets::single_line_editor(
             &self.branch_search_query.buffer,
@@ -926,9 +806,8 @@ impl GitState {
             container(text("")).into()
         };
 
-        // The last sync failure, in full: the toast is gone in four seconds and the sync
-        // control's tooltip cannot be read at length or copied, so this is where the reason
-        // stays.
+        // The last sync failure in full: the toast expires and the tooltip cannot be read at
+        // length.
         let failure_elem = self.failure_block();
 
         let create_input = super::widgets::single_line_editor(
@@ -985,19 +864,12 @@ async fn with_ws_path<T>(
     }
 }
 
-/// One deferred attempt to register the file-change watch on a workspace's
-/// picker, blocking off the UI thread until the engine's watcher is ready.
+/// One deferred attempt to register the file-change watch, blocking off the UI thread until the
+/// watcher is ready. Reuses an engine an agent search already created (the common path). No retry
+/// loop: the caller warns and the workspace stays unwatched until the next switch.
 ///
-/// Lazily initialises the engine (creating it + spawning the background scan)
-/// if it does not already exist, then registers an empty-pattern watch over the
-/// whole tree. The engine may already exist from an agent search; reusing it is
-/// the common path. On `WatcherNotReady` (initial scan still running) or engine
-/// creation failure, returns `Err` — there is no retry loop; the caller warns
-/// and the workspace stays unwatched until the next switch (the periodic sync
-/// still refreshes the footer).
-///
-/// The watcher callback runs on the watcher's dedicated thread and must only do
-/// a non-blocking send — never lock the picker (deadlock).
+/// The callback runs on the watcher's dedicated thread and must only do a non-blocking send — never
+/// lock the picker (deadlock).
 async fn register_watch_task(name: String, path: String) -> Result<WatchId, String> {
     tokio::task::spawn_blocking(move || {
         let entry = match crate::workspace_index::get_engine_by_name(&name) {
@@ -1023,12 +895,8 @@ async fn register_watch_task(name: String, path: String) -> Result<WatchId, Stri
 }
 
 impl GitState {
-    /// Spawn two parallel async tasks to refresh the local working-tree state
-    /// (diff stats + per-file statuses + current branch). Results carry
-    /// `generation` and are applied by [`Self::update`] only while the local
-    /// generation is current — stale or out-of-order results are dropped.
-    /// Transient git failures surface as `Err` and leave the cached
-    /// last-known-good values untouched.
+    /// Refresh the local working-tree state (diff stats, statuses, branch); a transient failure
+    /// leaves the last-known-good values untouched.
     fn refresh_local(path: PathBuf, generation: u64) -> Task<GitMessage> {
         if crate::git::commands::resolve_git_top_level(&path).is_none() {
             return Task::none();
@@ -1057,13 +925,9 @@ impl GitState {
         Task::batch([stats_task, branch_task])
     }
 
-    /// Spawn a remote refresh: best-effort `git fetch` (when `fetch` is set)
-    /// followed by the branch's remote state. `fetch=true` first updates the
-    /// remote-tracking refs so the state reflects upstream. A fetch failure
-    /// (offline/timeout/no remote) is logged at debug level and the state is
-    /// still computed. Resolving a push destination that is not the branch's
-    /// tracked remote asks that remote directly, so its count never depends on
-    /// what happens to be fetched.
+    /// Best-effort `git fetch` (when `fetch` is set) then the branch's remote state. A fetch
+    /// failure is logged at debug and the state still computed. A destination that is not the
+    /// tracked remote is asked directly, so its count never depends on what was fetched.
     fn refresh_remote(path: PathBuf, generation: u64, fetch: bool) -> Task<GitMessage> {
         if crate::git::commands::resolve_git_top_level(&path).is_none() {
             return Task::none();
@@ -1083,10 +947,7 @@ impl GitState {
         )
     }
 
-    /// Handle a workspace file-change event: coalesce bursts into at most one
-    /// local refresh per [`LOCAL_REFRESH_MIN_INTERVAL`]. If the throttle window
-    /// has elapsed, refresh now; otherwise mark the refresh as owed and arm the
-    /// deferred-refresh timer.
+    /// Coalesce bursts into at most one local refresh per [`LOCAL_REFRESH_MIN_INTERVAL`].
     fn on_file_changed(&mut self) -> Task<GitMessage> {
         let now = Instant::now();
         match self.fire_local_refresh(now) {
@@ -1099,10 +960,8 @@ impl GitState {
         }
     }
 
-    /// Arm the scoped timer that fires the owed local refresh once the remaining
-    /// throttle window (floored at 1 ms) elapses. A window that has not elapsed
-    /// implies the throttle was recorded; the fallback duration degrades a
-    /// violated invariant instead of panicking the GUI update loop.
+    /// Arm the timer for the remaining window (floored at 1 ms); the fallback degrades a violated
+    /// invariant instead of panicking the update loop.
     fn arm_deferred_refresh(&self, now: Instant) -> Task<GitMessage> {
         debug_assert!(
             self.last_local_refresh.is_some(),
@@ -1115,26 +974,22 @@ impl GitState {
                     .saturating_sub(now.duration_since(last))
                     .max(Duration::from_millis(1))
             });
-        // Sleep constructed lazily at first poll (inside the async block) —
-        // creating it eagerly here would panic off the tokio runtime context.
+        // The sleep is built at first poll inside the block: eagerly it would panic off the
+        // runtime.
         Task::perform(async move { tokio::time::sleep(remaining).await }, |()| {
             GitMessage::DeferredLocalRefresh
         })
     }
 
-    /// Fire an event-driven local refresh if the local-refresh throttle window
-    /// has elapsed: record the throttle, clear any owed refresh, bump the local
-    /// generation, and spawn the refresh task. Returns [`None`] when the window
-    /// has not elapsed (or there is no workspace path), leaving any owed refresh
-    /// pending for the scoped deferred-refresh timer.
+    /// Fire the local refresh if the window elapsed, recording the throttle and bumping the
+    /// generation; [`None`] leaves it to the deferred timer.
     fn fire_local_refresh(&mut self, now: Instant) -> Option<Task<GitMessage>> {
         if self
             .last_local_refresh
             .is_none_or(|t| now.duration_since(t) >= LOCAL_REFRESH_MIN_INTERVAL)
         {
-            // Only advance the throttle/generation when there is a workspace to
-            // refresh — a path-less refresh would otherwise consume the throttle
-            // window for nothing.
+            // Only advance the throttle with a workspace to refresh: a path-less one would consume
+            // it for nothing.
             let path = self.workspace_path.clone()?;
             self.last_local_refresh = Some(now);
             self.local_refresh_pending = false;
@@ -1145,10 +1000,8 @@ impl GitState {
         }
     }
 
-    /// Refresh local + remote state promptly after a git operation (sync,
-    /// branch switch/create). The watcher is silent to ref-only changes, so
-    /// these paths must refresh explicitly. Marks the local throttle as
-    /// just-refreshed so the watcher's echo of the operation coalesces.
+    /// Refresh local and remote state after a git operation (the watcher is silent to ref-only
+    /// changes), stamping the throttle so the echo coalesces.
     fn refresh_after_git_op(&mut self) -> Task<GitMessage> {
         let Some(path) = self.workspace_path.clone() else {
             return Task::none();
@@ -1176,15 +1029,9 @@ impl GitState {
         }
     }
 
-    /// Register the file-change watch on the current workspace's picker.
-    ///
-    /// Requires a resolved (name, path) pair — `None` means no workspace is
-    /// selected. Returns a single deferred [`Task`] that, once the engine's
-    /// watcher is ready, registers an empty-pattern whole-tree watch. This is
-    /// ONE attempt, not a retry loop: if the engine must be created lazily or
-    /// the watcher is not ready within [`WATCH_READY_WAIT`], the resulting
-    /// [`GitMessage::WatchRegistered`] carries the error and the workspace stays
-    /// unwatched until the next switch.
+    /// Register the watch on the current picker, requiring a resolved (name, path) pair. ONE
+    /// deferred attempt: if the watcher is not ready within [`WATCH_READY_WAIT`], the message
+    /// carries the error.
     fn try_register_watch(&mut self) -> Task<GitMessage> {
         let (Some(name), Some(path)) = (
             self.workspace_name.clone(),
@@ -1214,7 +1061,6 @@ mod tests {
         s
     }
 
-    /// A remote state whose destination probe failed (`Some`) or never ran (`None`).
     fn probe_state(failure: Option<GitFailure>) -> GitRemoteState {
         GitRemoteState {
             branch: "main".into(),
@@ -1227,8 +1073,7 @@ mod tests {
         }
     }
 
-    /// A failure the owner's press produced stays until the next press, and a probe failure —
-    /// which runs every minute — never buries it. The probe only fills an empty slot.
+    /// A press's failure stays until the next press; a probe failure never buries it.
     #[test]
     fn test_press_failure_outlives_probe_failure() {
         let mut s = state_with_gen(7);
@@ -1280,8 +1125,8 @@ mod tests {
         });
         assert_eq!(s.last_sync_failure, None);
 
-        // With nothing remembered, the probe's own failure is what the modal shows. A successful
-        // press arms the footer's refresh, which bumps the generation the probe result must match.
+        // With nothing remembered the probe's failure is shown; a successful press bumped the
+        // generation it must match.
         let generation = s.remote_generation;
         let _ = s.update(GitMessage::RemoteState(
             generation,
@@ -1295,8 +1140,7 @@ mod tests {
         assert_eq!(s.last_sync_failure, None);
     }
 
-    /// The first probe failure after a workspace switch is kept even though the branch has not
-    /// resolved yet: the generation already says the state belongs to this workspace.
+    /// The first probe failure after a switch is kept though the branch has not resolved yet.
     #[test]
     fn test_first_probe_failure_before_branch_resolves_is_kept() {
         let mut s = state_with_gen(7);

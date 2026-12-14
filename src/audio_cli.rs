@@ -1,35 +1,10 @@
-//! `mahbot audio` — the product's own speech engines on the command line.
+//! `mahbot audio` — the product's own speech engines on the command line: `transcribe` turns a
+//! recording into text on standard output, `speak` turns text into a spoken WAV file.
 //!
-//! Two operations, both the product's own engines and nothing else: `transcribe` turns an
-//! existing recording into text on standard output, `speak` turns text into a spoken WAV file.
-//! Both run on every platform. Neither needs the running product — this command line is
-//! dispatched before the instance lock — and neither touches its stores or settings: both read
-//! the machine-wide speech model folder ([`crate::speech`]), each set obtained the way the
-//! product obtains it (once, saying so on standard error, no retry loop). A recording in a format
-//! this machine has no decoder of its own for is converted by the product's own copy of its media
-//! toolchain — the copy already installed, never one fetched here.
-//!
-//! The product's spoken-replies switch is not this command's: it governs what the app says
-//! aloud, while these operations are explicit requests carrying their own
-//! destination — nothing is read from the settings and nothing changed there. `speak` renders
-//! through the very path the app speaks a phrase through, so a file made here sounds like the
-//! product speaking; the whole text is spoken, and a text the engine cannot speak to its end
-//! fails the command rather than being cut short.
-//!
-//! The four exit classes are the product's own ([`crate::cli::Exit`]), and what separates them
-//! is who judges. This command judges the words and the values they carry (a flag no operation
-//! takes, a destination it cannot write, a recording the recogniser does not take) — the caller's
-//! own misuse. What the ENGINE judges is a failed operation. What is missing to run at all is the
-//! environment: a model folder that is not there or cannot be written, or the media toolchain a
-//! recording's format is read through.
-//!
-//! The order is deliberate: the words first (an operation no word names, a flag this operation
-//! does not take, one given twice, one with no value), then what the caller handed over, then
-//! the work itself — because a typo must not cost a model download. The models are obtained
-//! only after all of that, the work is done, and only then is anything printed or written.
-//!
-//! A read-only shell must never admit this family: `speak` writes a file at a path the caller
-//! names, so the guard the inspecting roles hold lists it among its refusals.
+//! Neither needs the running product — this line is dispatched before the instance lock — nor
+//! touches its stores; a recording with no decoder here is converted by the installed media
+//! toolchain. The order is deliberate: the words, then what was handed over, then the work, because
+//! a typo must not cost a model download.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -37,12 +12,11 @@ use std::path::PathBuf;
 use crate::cli::{Exit, grammar};
 use crate::util::{print_stderr, print_stdout};
 
-// One flag of one operation: the value it carries and the line the help shows.
+// One flag of one operation: its value and its help line.
 struct Flag {
-    /// The spelling without its dashes (`--text` is `text`).
+    /// The spelling without its dashes.
     name: &'static str,
-    /// Whether the caller has to give it — the help says so beside the flag, and [`parse`] refuses
-    /// its absence before reading any value.
+    /// Whether the caller has to give it; [`parse`] refuses its absence before reading a value.
     required: bool,
     /// One line for the operation's help.
     purpose: &'static str,
@@ -80,8 +54,7 @@ impl Operation {
         }
     }
 
-    /// The flags this operation takes — one list for the parser and the help both, so neither can
-    /// name a flag the other does not read, nor disagree about which are required.
+    /// The flags this operation takes — one list for the parser and the help both.
     const fn flags(self) -> &'static [Flag] {
         match self {
             Self::Transcribe => &[Flag {
@@ -125,8 +98,7 @@ enum Invocation {
     Speak(Speak),
 }
 
-/// What `speak` carries. The text is kept as the caller spelled it: the preparation the product
-/// speaks through is applied to it, never the caller's words rewritten.
+/// What `speak` carries: the text exactly as the caller spelled it.
 struct Speak {
     text: String,
     output: PathBuf,
@@ -141,11 +113,9 @@ enum Tail {
     Values(Vec<(&'static str, String)>),
 }
 
-/// Read one operation's flag tail — the tokens after the operation word. The grammar is
-/// [`crate::cli::grammar`]'s and a value is read VERBATIM: the very next token, whatever it looks
-/// like (`--text -h` is the text `-h`). This command refuses only what is its own — a token that is
-/// no flag, a flag this operation does not take, one given twice, one with no value — and names the
-/// flag, never its value: a mistyped value is the caller's business.
+/// Read one operation's flag tail: [`crate::cli::grammar`]'s, a value read VERBATIM as the next
+/// token, whatever it looks like (`--text -h` is the text `-h`). Only this command's own refusals,
+/// naming the flag.
 fn parse_flags(operation: Operation, tokens: &[String]) -> Result<Tail, String> {
     let flags = operation.flags();
     let mut values: Vec<(&'static str, String)> = Vec::new();
@@ -195,9 +165,7 @@ fn parse(args: &[String]) -> Result<Invocation, String> {
             .find(|(given, _)| *given == name)
             .map(|(_, value)| value.clone())
     };
-    // The operation's own list says which flags are required, so the first one it calls required
-    // and the tail lacks ends the parse here — which makes the lookups below safe: every required
-    // value is present.
+    // The operation's list names the required flags, so the lookups below are safe.
     if let Some(flag) = operation
         .flags()
         .iter()
@@ -221,8 +189,7 @@ fn parse(args: &[String]) -> Result<Invocation, String> {
     }
 }
 
-// What these operations are — one block for both helps, so a caller entering through one
-// operation's own help reads the same contract as one reading the family's.
+// One block for both helps, so either entry reads the same contract.
 const ENGINE_HELP: &str = "\nA frontend onto the product's own speech engines: everything happens \
      on this machine and nothing is sent anywhere. The engines need their model set and nothing \
      else — both read the machine-wide speech model folder — not the product's settings, not its \
@@ -238,7 +205,7 @@ const ENGINE_HELP: &str = "\nA frontend onto the product's own speech engines: e
      the app itself says aloud; these operations are explicit requests with their own \
      destination — they neither need that switch nor change it.\n";
 
-/// The exit classes, word for word the numbering a script reads (see [`Exit`]).
+/// The exit classes, the numbering a script reads.
 const EXIT_CLASS_HELP: &str = "\nExit codes:\n  0  the operation was carried out\n  1  the engine \
      could not do the work\n  2  the environment — a component this command needs is not there: \
      the model set, or the media toolchain a recording's format is read through\n  3  this \
@@ -246,13 +213,13 @@ const EXIT_CLASS_HELP: &str = "\nExit codes:\n  0  the operation was carried out
      \nThe words are read before anything is fetched, so a malformed invocation is misuse and \
      never an environment failure.\n";
 
-/// Where the two streams go — shared by both helps for the same reason.
+/// Where the two streams go, shared by both helps.
 const OUTPUT_HELP: &str = "\nOutput:\n  stdout  transcribe: the recognised text, and nothing at \
      all when the recording holds no speech; speak: the path of the file, when the destination \
      was a directory and this command named the file itself\n  stderr  everything this command \
      itself has to say\n";
 
-/// `mahbot audio -h`: what this command is and what a caller reads back from it.
+/// `mahbot audio -h`: what this command is.
 #[must_use]
 fn top_help() -> String {
     let mut out =
@@ -282,7 +249,7 @@ fn top_help() -> String {
     out
 }
 
-/// `mahbot audio <operation> -h`: what one operation does and the flags it takes.
+/// `mahbot audio <operation> -h`: what one operation does.
 #[must_use]
 fn operation_help(operation: Operation) -> String {
     let mut out = String::new();
@@ -337,8 +304,7 @@ fn operation_help(operation: Operation) -> String {
     out
 }
 
-// `mahbot audio` — the process exit code. Help goes to stdout and the caller's misuse is answered
-// from the words alone. The two operations themselves live in [`engine`].
+// The process exit code: help on stdout, misuse answered from the words alone.
 
 pub async fn run(args: &[String]) -> i32 {
     match parse(args) {
@@ -356,8 +322,7 @@ pub async fn run(args: &[String]) -> i32 {
     }
 }
 
-/// Refuse what was asked for as the caller's own mistake: his words cannot mean it, or cannot be
-/// done as asked.
+/// Refuse what was asked for as the caller's own mistake.
 fn misuse(reason: &str) -> i32 {
     print_stderr(&format!("mahbot audio: {reason}"));
     print_stderr("run 'mahbot audio -h' for usage.");
@@ -380,14 +345,12 @@ mod engine {
     /// true in principle too.
     const CHOSEN_NAME_TRIES: usize = 3;
 
-    /// What the caller handed over, judged before anything is fetched: a typo must not cost a model
-    /// download. `Err` is the exit class of the refusal.
+    /// What the caller handed over, judged before anything is fetched.
     pub(super) fn judge(input: &Path) -> Result<(), i32> {
-        // The type is read before anything is opened, because opening is what waits — a FIFO named
-        // like a recording would hold it until somebody writes into it.
+        // The type is read before anything is opened, because opening is what waits.
         match std::fs::metadata(input) {
             Ok(metadata) if metadata.is_file() => {}
-            // A directory has metadata too, and is not a recording either.
+            // A directory has metadata too, and is not a recording.
             Ok(_) => {
                 return Err(misuse(&format!(
                     "'{}' is not a file to transcribe",
@@ -396,9 +359,7 @@ mod engine {
             }
             Err(e) => return Err(misuse(&cannot_read(input, &e))),
         }
-        // The recogniser's own rule, asked of the recogniser itself: what the file's bytes are,
-        // and, for bytes that name no codec, a name the media path reads as a sound. Opening is
-        // part of asking, so an unreadable input is the caller's mistake, not a failed operation.
+        // The recogniser's own rule: an unreadable input is the caller's mistake.
         let sound = match sound_of_file(input) {
             Err(e) => return Err(misuse(&cannot_read(input, &e))),
             Ok(Some(sound)) => sound,
@@ -411,9 +372,7 @@ mod engine {
                 )));
             }
         };
-        // A sound this machine has no decoder for is read through the product's own copy of ffmpeg,
-        // and this command never installs one: a missing copy is refused before the models are
-        // fetched for a file that could not be read.
+        // No decoder here: read through the installed ffmpeg, refused before the models.
         if sound == Sound::Managed && crate::ffmpeg::installed().is_none() {
             print_stderr(&format!(
                 "mahbot audio: '{}' is a sound this machine has no decoder for, and the product's \
@@ -445,15 +404,14 @@ mod engine {
 
         match transcribe_file_async(input, INFERENCE_TIMEOUT).await {
             Ok(text) => {
-                // No speech found is an answer, not a failure: nothing at all on stdout, so a
-                // script can tell it from an empty line.
+                // No speech found is an answer: nothing on stdout at all.
                 let text = text.trim();
                 if !text.is_empty() {
                     print_stdout(text);
                 }
                 Exit::Ok.code()
             }
-            // The bound is told by the TYPE the failure carries, never by its wording.
+            // The bound is told by the TYPE the failure carries, never its wording.
             Err(e) if e.downcast_ref::<InferenceTimedOut>().is_some() => {
                 print_stderr(&format!(
                     "mahbot audio: the recording is longer than the local recogniser will take — \
@@ -472,7 +430,7 @@ mod engine {
         }
     }
 
-    /// `speak`: the text into a spoken file, where the caller says to write it.
+    /// `speak`: the text into a spoken file.
     pub(super) async fn speak(request: &Speak) -> i32 {
         // What the caller asked for, before anything is fetched.
         if request.text.trim().is_empty() {
@@ -483,7 +441,7 @@ mod engine {
             Err(reason) => return misuse(&reason),
         };
 
-        // The set is obtained before the reading: a failure here is the environment's.
+        // The set is obtained before the reading.
         if let Err(e) = synth::ensure_ready_once(|dir| {
             announce_fetch(dir, "speech synthesis");
         })
@@ -495,8 +453,7 @@ mod engine {
             return Exit::Environment.code();
         }
 
-        // The whole reading is rendered before anything is written, so a text that cannot be spoken
-        // in full leaves nothing at the destination.
+        // The whole reading is rendered before anything is written, so nothing is left behind.
         let wav = match synth::render_speech_wav(&request.text).await {
             Ok(wav) => wav,
             Err(e) => {
@@ -517,9 +474,7 @@ mod engine {
         }
     }
 
-    /// Say on standard error that a model set is being fetched — a command line has only its
-    /// standard error. Said as a fetch begins (before the first byte), and only when one begins at
-    /// all: a set already on disk is silent, a first use that downloads gigabytes is not.
+    /// Say on standard error that a model set is being fetched.
     fn announce_fetch(dir: &Path, what: &str) {
         print_stderr(&format!(
             "mahbot audio: fetching the {what} model set into {} — fetched once, and only when it \
@@ -528,33 +483,25 @@ mod engine {
         ));
     }
 
-    /// The refusal for an input that cannot be read at all — the same whether the type probe or the
-    /// open found it.
+    /// The refusal for an input that cannot be read at all.
     fn cannot_read(path: &Path, e: &std::io::Error) -> String {
         format!("'{}' cannot be read: {e}", path.display())
     }
 
-    /// Where the spoken file goes: the path the caller named, or a fresh name this command picks
-    /// inside a directory he named.
+    /// Where the spoken file goes: the path named, or a fresh name in a directory.
     pub(super) enum Destination {
         /// The caller named the file itself.
         Named(PathBuf),
-        /// The caller named a directory; the name is chosen when the file is created, so it cannot
-        /// collide.
+        /// The caller named a directory; the name is chosen at the create.
         Chosen(PathBuf),
     }
 
-    /// Read what `--output` names, before anything is fetched or rendered. The name is also where
-    /// the caller says which container he wants, and uncompressed WAV is the only one the product
-    /// writes. The destination directory is the caller's to make: this command never creates one.
+    /// Read what `--output` names before anything is fetched: WAV is the only container written.
     pub(super) fn resolve_destination(output: &Path) -> Result<Destination, String> {
         if output.is_dir() {
             return Ok(Destination::Chosen(output.to_path_buf()));
         }
-        // A name with an extension names a container, and uncompressed WAV is the only one the
-        // product writes. Absence is not a reason here — every new destination is absent — so a
-        // container this command cannot write is refused for what it is, whether or not something
-        // of that name is already there.
+        // Another container is refused for what it is, whether or not the name is taken.
         if output
             .extension()
             .is_some_and(|extension| !extension.eq_ignore_ascii_case("wav"))
@@ -565,8 +512,7 @@ mod engine {
                 output.display()
             ));
         }
-        // Nothing after a dot and nothing at that path: the caller named the directory he expected
-        // to find, and this command creates none.
+        // Nothing after a dot and nothing there: the caller named a directory.
         if output.extension().is_none() && !output.exists() {
             return Err(format!(
                 "'{}' is not there — this command creates nothing, so name a '.wav' file in a \
@@ -579,8 +525,7 @@ mod engine {
             && !parent.as_os_str().is_empty()
             && !parent.is_dir()
         {
-            // Why it cannot be used is what the caller needs to hear: a parent that is there and is
-            // not a directory is not a missing one.
+            // A parent that is there and is not a directory is not a missing one.
             return Err(if parent.exists() {
                 format!(
                     "'{}' cannot be written: '{}' is not a directory, and this command does not \
@@ -601,7 +546,7 @@ mod engine {
         Ok(Destination::Named(output.to_path_buf()))
     }
 
-    /// The refusal for a destination already taken, said the same way whether the name was checked
+    /// The refusal for a destination already taken — one message whether the name was refused
     /// before the work or lost the race at the create.
     fn already_exists(path: &Path) -> String {
         format!(
@@ -610,14 +555,12 @@ mod engine {
         )
     }
 
-    /// The refusal for audio that could not be written — the same whether the caller named the file
-    /// or this command chose the name.
+    /// The refusal for audio that could not be written.
     fn cannot_write(path: &Path, e: &std::io::Error) -> String {
         format!("{} could not be written: {e}", path.display())
     }
 
-    /// Write the rendered audio where the destination points, returning the path when this command
-    /// picked the name.
+    /// Write the rendered audio where the destination points.
     fn write_audio(destination: &Destination, wav: &[u8]) -> Result<Option<PathBuf>, String> {
         match destination {
             Destination::Named(path) => match write_new(path, wav) {
@@ -630,8 +573,7 @@ mod engine {
                     let path = dir.join(format!("mahbot-speech-{}.wav", crate::generate_id()));
                     match write_new(&path, wav) {
                         Ok(()) => return Ok(Some(path)),
-                        // The name was taken between choosing and creating: another name is one
-                        // call away.
+                        // The name was taken between choosing and creating: another is a call away.
                         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                         Err(e) => return Err(cannot_write(&path, &e)),
                     }
@@ -641,9 +583,7 @@ mod engine {
         }
     }
 
-    /// Create `path` and write the audio into it. `create_new` makes "never overwritten" true even
-    /// against a file that appeared a moment ago, and a failed write removes what it created — a
-    /// failure leaves nothing behind.
+    /// Create `path` and write the audio into it; a failed write removes it.
     fn write_new(path: &Path, wav: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
         let mut file = std::fs::OpenOptions::new()
@@ -658,7 +598,7 @@ mod engine {
         Ok(())
     }
 
-    /// A list of names as a sentence reads them: `a, b or c`, and just `a` for one.
+    /// A list of names as a sentence reads them.
     fn listed<I, S>(names: I) -> String
     where
         I: IntoIterator<Item = S>,
@@ -695,8 +635,7 @@ mod tests {
             Ok(Destination::Named(_))
         ));
         assert!(resolve_destination(&existing).is_err_and(|r| r.contains("never overwrites")));
-        // A container this command cannot write is refused for THAT, whether or not the name is
-        // already there.
+        // A container this command cannot write is refused for THAT.
         std::fs::write(dir.path().join("taken.ogg"), b"x").unwrap();
         for unsupported in ["absent.ogg", "taken.ogg"] {
             assert!(
@@ -708,8 +647,7 @@ mod tests {
                  for that whether or not it is there"
             );
         }
-        // A name with nothing after a dot and nothing at that path is the directory the caller
-        // expected to find.
+        // A name with nothing after a dot and nothing there is the directory expected.
         for absent_dir in ["no-such-dir", "no-extension"] {
             assert!(
                 resolve_destination(&dir.path().join(absent_dir)).is_err_and(|reason| {
@@ -730,9 +668,7 @@ mod tests {
         );
     }
 
-    /// A sound this machine has no decoder for is refused before the models are fetched for a file
-    /// that could not be read, and the formats this machine reads itself are never refused for the
-    /// toolchain's absence.
+    /// No decoder here is refused before the models are fetched.
     #[serial_test::serial(ffmpeg_live, ffmpeg_releases)] // relocates the install root, points the release hook
     #[test]
     fn a_format_that_needs_the_toolchain_is_refused_before_any_fetch() {
@@ -750,7 +686,7 @@ mod tests {
         let note = home.path().join("note.mp3");
         std::fs::write(&note, b"\0\0\0\0\0\0\0\0").unwrap();
         assert_eq!(judge(&note), Ok(()));
-        // A file that is not a recording at all is the caller's mistake, not a missing tool.
+        // A file that is not a recording is the caller's mistake.
         let text = home.path().join("notes.txt");
         std::fs::write(&text, b"words").unwrap();
         assert_eq!(judge(&text), Err(Exit::Usage.code()));

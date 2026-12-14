@@ -1,24 +1,16 @@
 //! Making the product's own tools visible in the owner's own search path.
 //!
-//! One guarded block in the file the owner's own shell reads names the standard
-//! directories and nothing else: the old private tools folder is never put on the
-//! search path. The decision is remade after each successful read of his environment,
-//! from the path that environment carries; his files are read only to recognise the
-//! blocks the product itself wrote, so a stale or duplicated block is replaced by
-//! exactly one correct block and a block an earlier release left in another shell's
-//! startup file is taken out wherever it sits. A shell whose startup file cannot be
-//! resolved gets no block, and then no earlier block is taken out anywhere either —
-//! one of them may be the only thing keeping a directory on his search path.
+//! One guarded block in the file the owner's shell reads names the standard directories and nothing
+//! else; the old private tools folder is never added. A block an earlier release left elsewhere is
+//! taken out wherever it sits, but only once his own file holds a correct block — one of them may
+//! be the only thing keeping a directory on his path.
 //!
-//! A rewrite preserves the file's remaining bytes and its permissions, follows a
-//! symlinked configuration file rather than replacing the link, and lands atomically;
-//! Windows gets the `Path` value written as the system writes it, without expanding
-//! the references existing entries contain. When nothing can be done safely, nothing
-//! is written and the reason is recorded at WARN — the level that survives the 8-hour
-//! INFO retention — once per distinct reason, carrying no value read from the owner's environment.
-//!
-//! [`sync`] is the only entry point, called by
-//! [`crate::shell_env::run_reader_loop`] with the environment it just published.
+//! A rewrite keeps the remaining bytes, permissions and symlinks and lands atomically; on Windows
+//! the `Path` value is written as the system writes it, without expanding the references existing
+//! entries contain. When nothing can be done safely nothing is written and the reason is recorded
+//! at WARN — the level that survives the 8-hour INFO retention — once per distinct reason,
+//! carrying no value read from the owner's environment. [`sync`] is the only entry point
+//! ([`crate::shell_env::run_reader_loop`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,46 +18,38 @@ use std::sync::{Arc, Mutex};
 use crate::shell_env::OwnerEnv;
 use crate::util::UnwrapPoison;
 
-/// The line opening a block the product appended to the owner's startup file,
-/// byte-compatible with what is already in owners' files.
+/// The line opening a block, byte-compatible with what is already in owners' files.
 #[cfg(unix)]
 const BLOCK_START: &str = "# >>> mahbot managed binaries >>>";
 
 #[cfg(unix)]
 const BLOCK_END: &str = "# <<< mahbot managed binaries <<<";
 
-/// Make the product's own directories visible in the owner's own search path, from the
-/// environment the owner's commands get: never from the text of his files, and never
-/// before a read has succeeded. The work is blocking, so it rides the blocking pool —
-/// the reader's next read waits for it, nothing on a command's path does.
+/// Make the product's own directories visible from the environment his commands get. Blocking.
 pub(crate) async fn sync(env: Arc<OwnerEnv>) {
     #[cfg(any(unix, windows))]
     if tokio::task::spawn_blocking(move || sync_blocking(&env))
         .await
         .is_err()
     {
-        // A panic in the blocking work is recorded at WARN rather than disappearing with
-        // the join handle. The join error's own display is the panic payload, which is not
-        // guaranteed free of a value out of the owner's environment.
+        // A panic in the blocking work is recorded at WARN; the join display may carry his
+        // environment.
         begin_sync();
         record_failure("the work that makes the product's own tools visible did not finish");
         end_sync();
     }
-    // A target with neither a shell startup file nor a user `Path` value has nothing to
-    // make visible.
+    // No shell startup file and no user `Path` value: nothing to make visible.
     #[cfg(not(any(unix, windows)))]
     drop(env);
 }
 
-/// [`sync`] on the platform's own module, with one whole sync's failure bookkeeping.
+/// [`sync`] on the platform's own module, with one sync's failure bookkeeping.
 #[cfg(any(unix, windows))]
 fn sync_blocking(env: &OwnerEnv) {
     let dirs = visible_dirs();
     begin_sync();
     if dirs.is_empty() {
-        // A host where neither directory resolves has nothing to put on a search path, and
-        // an empty body would render as a trailing entry naming the current directory. It
-        // is still worth a record: the owner would otherwise never learn why.
+        // No directory resolved: an empty body would name the current directory. Still a record.
         record_failure(
             "the product's own tools have no directory to make visible (the owner's home \
              directory could not be resolved)",
@@ -79,16 +63,12 @@ fn sync_blocking(env: &OwnerEnv) {
     end_sync();
 }
 
-/// The directories the owner's own terminal must resolve by bare name: the folder the
-/// product is installed in ([`crate::util::managed_bin::mahbot_install_dir`]), the browser
-/// helper's own directory, and the runtime's own directory. The system-wide directory is
-/// not named (it is on his search path by default), and neither is the private tools
-/// folder an earlier release used.
+/// The directories his terminal must resolve by bare name: install, browser helper, runtime.
 #[cfg(any(unix, windows))]
 #[must_use]
 fn visible_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    // The product's own directory, named as itself rather than through the helper's.
+    // The product's own directory, not the helper's.
     dirs.extend(crate::util::managed_bin::mahbot_install_dir());
     // On Windows the helper sits beside the product; on unix its fallback is the parent.
     #[cfg(not(unix))]
@@ -97,11 +77,9 @@ fn visible_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Whether `dir` is NOT visible in the `PATH` the owner's own environment carries, the
-/// occurrences the product's own contribution could have supplied (`made_of_them` of them)
-/// excluded. An occurrence beyond those is the owner's own and is the only thing that
-/// counts as visible. Entries are compared the way the platform compares them ([`same_entry`]).
-/// Windows passes `0`: its user `Path` entries are recognised separately, by `entry_names`.
+/// Whether `dir` is NOT visible in his `PATH`, the block's own occurrences excluded. Entries are
+/// compared the way the platform compares them ([`same_entry`]); Windows passes `0`, recognising
+/// its user `Path` entries separately.
 #[cfg(any(unix, windows))]
 #[must_use]
 fn dir_missing(env: &OwnerEnv, dir: &Path, made_of_them: usize) -> bool {
@@ -112,8 +90,7 @@ fn dir_missing(env: &OwnerEnv, dir: &Path, made_of_them: usize) -> bool {
         <= made_of_them
 }
 
-/// The entries of the `PATH` the owner's environment carries, split the platform's own way
-/// (`:` on unix, `;` on Windows).
+/// The entries of his `PATH`, split the platform's way (`:` on unix, `;` on Windows).
 #[cfg(any(unix, windows))]
 #[must_use]
 fn path_entries(env: &OwnerEnv) -> Vec<PathBuf> {
@@ -125,31 +102,25 @@ fn path_entries(env: &OwnerEnv) -> Vec<PathBuf> {
         })
 }
 
-/// The separators a path on this host may end with, which name the same directory as the
-/// text without them: `/` everywhere, `\` as well on Windows. On unix `\` is an ordinary
-/// name byte, so an entry spelled `~/.local/bin\` names a directory of its own.
+/// The separators a path here may end with: `/` everywhere, `\` too on Windows.
 #[cfg(any(unix, windows))]
 const TRAILING_SEPARATORS: &[char] = if cfg!(unix) { &['/'] } else { &['/', '\\'] };
 
-/// Whether a `PATH` entry of this host or one of the product's own directories names `dir`,
-/// compared the way the platform's own lookup compares them: byte for byte on unix,
-/// case-insensitively on Windows, a trailing separator ignored either way.
+/// Whether a `PATH` entry or one of our directories names `dir`, compared the platform's way.
 #[cfg(any(unix, windows))]
 #[must_use]
 fn same_entry(entry: &Path, dir: &Path) -> bool {
     names(entry, dir, TRAILING_SEPARATORS, cfg!(not(unix)))
 }
 
-/// Whether an entry of a Windows `Path` value names `dir`: the same comparison, with both
-/// of a Windows path's separators ignored.
+/// Whether a Windows `Path` entry names `dir`, both separators ignored.
 #[cfg(any(windows, test))]
 #[must_use]
 fn same_entry_windows(entry: &Path, dir: &Path) -> bool {
     names(entry, dir, &['/', '\\'], true)
 }
 
-/// Whether `entry` and `dir` are the same directory: their text equal once a trailing
-/// separator in `separators` is ignored. A path of nothing but separators is left as it stands.
+/// Whether `entry` and `dir` are the same directory: equal once a trailing separator is ignored.
 #[cfg(any(unix, windows))]
 #[must_use]
 fn names(entry: &Path, dir: &Path, separators: &[char], fold_case: bool) -> bool {
@@ -171,9 +142,7 @@ fn names(entry: &Path, dir: &Path, separators: &[char], fold_case: bool) -> bool
     }
 }
 
-/// The lines a sync can record, kept as two sets rather than one: a sync touches several of
-/// the owner's files, so a reason is compared against the previous whole sync. Without that
-/// a reason that keeps failing would be one WARN row per read.
+/// The reasons one sync records, as two sets, so a persistent failure stays one row.
 #[cfg(any(unix, windows))]
 struct Failures {
     /// The reasons the sync in progress has recorded.
@@ -193,14 +162,12 @@ static FAILURES: Mutex<Failures> = Mutex::new(Failures {
 const PATH_FAILURE_MESSAGE: &str =
     "could not make the product's own tools visible in the owner's own search path";
 
-/// The audit line both platforms write when one of the product's own directories is put into
-/// what the owner's own shell reads.
+/// The audit line both platforms write when a directory is put into what his shell reads.
 #[cfg(any(unix, windows))]
 const PATH_VISIBLE_MESSAGE: &str =
     "made the product's own tools visible in the owner's own search path";
 
-/// One refusal for both platforms: a directory whose text cannot be written into the owner's
-/// own configuration without changing what it means there.
+/// One refusal for both: a directory that cannot be written without changing its meaning.
 #[cfg(any(unix, windows))]
 const UNSAFE_DIRECTORY: &str = "a directory that cannot be written into the owner's own search \
                                 path (the product's own tools directory looks unsafe)";
@@ -211,9 +178,7 @@ fn begin_sync() {
     FAILURES.lock().unwrap_poison().current.clear();
 }
 
-/// Record a failure of the sync in progress, once per distinct reason — the sync in progress
-/// and the one before it both count, so one reason from two files is one row. The line carries
-/// the reason and nothing else, never a value read from the owner's environment.
+/// Record a failure once per distinct reason; the line carries no value from his environment.
 #[cfg(any(unix, windows))]
 fn record_failure(reason: &str) {
     {
@@ -231,8 +196,7 @@ fn record_failure(reason: &str) {
     tracing::warn!(reason = %reason, "{PATH_FAILURE_MESSAGE}");
 }
 
-/// Close the sync: its reasons become the ones the next sync compares against, so a failure
-/// that persists stays one row while one that comes back is reported again.
+/// Close the sync: its reasons become the ones the next compares against.
 #[cfg(any(unix, windows))]
 fn end_sync() {
     let mut failures = FAILURES.lock().unwrap_poison();
@@ -245,21 +209,16 @@ fn end_sync() {
 enum Written {
     /// Nothing: it already says exactly what it must.
     Nothing,
-    /// One of the product's own directories is on his search path because of this write, and from
-    /// nowhere else. A block counts as having reached his search path even where the file it sits
-    /// in is not one his shell reads ([`read_earlier_blocks`] holds that approximation), so a
-    /// directory only such a block named is never reported here.
+    /// A directory is on his search path because of this write and from nowhere else. A block
+    /// counts as having reached it even where the file it sits in is not one his shell reads
+    /// ([`read_earlier_blocks`] holds that approximation), so a directory only such a block named
+    /// is never reported here.
     Added,
-    /// Nothing was added by that same measure: the write changed the product's own earlier
-    /// contribution — a block brought to the current spelling or taken out, duplicate `Path`
-    /// entries — whichever copy had put it there. By the same approximation this is also what a
-    /// write that does reach his real search path is reported as.
+    /// Nothing added: the write only changed the product's own earlier contribution.
     Removed,
 }
 
-/// The owner's own `PATH` is set by his shell's startup files, so the block goes into the one
-/// file the shell he actually runs reads — never one invented for him, and never a file whose
-/// mere presence would change which files that shell reads.
+/// His `PATH` comes from his startup files, so the block goes into the file his shell reads.
 #[cfg(unix)]
 mod unix {
     use std::fs;
@@ -271,8 +230,7 @@ mod unix {
         dir_missing, record_failure, same_entry,
     };
 
-    /// Bring the owner's startup file in line with `dirs`. His shell and home are resolved once
-    /// here and handed to [`run`]: the shell only says which startup file is his.
+    /// Bring his startup file in line with `dirs`; shell and home are resolved once, for [`run`].
     pub(super) fn sync(env: &OwnerEnv, dirs: &[PathBuf]) {
         let (shell, home) = crate::shell_env::owner_shell_and_home();
         let name = shell.as_deref().map(crate::shell_env::shell_basename);
@@ -280,8 +238,8 @@ mod unix {
         let outcome = match (name.as_deref(), home.as_deref()) {
             (Some(name), Some(home)) => run(name, home, env, &inherited, dirs).map(|written| match written {
                 Written::Nothing => {}
-                // A write into his own file happens once, when the block is first needed or has
-                // to change, so this is the audit line for a change to his configuration.
+                // A write into his own file happens once, when the block is first needed or must
+                // change.
                 Written::Added => {
                     tracing::info!(shell = name, "{PATH_VISIBLE_MESSAGE}");
                 }
@@ -305,22 +263,16 @@ mod unix {
         }
     }
 
-    /// The entries of the search path the daemon itself was started with: the read's shell
-    /// inherits this process's environment and applies the owner's startup files on top, so an
-    /// entry here may be the product's own block's, not the owner's own arrangement.
+    /// The search path the daemon was started with, so an entry here may be the block's own.
     fn inherited_path_entries() -> Vec<PathBuf> {
         std::env::var_os("PATH")
             .map_or_else(Vec::new, |value| std::env::split_paths(&value).collect())
     }
 
-    /// Resolve the file today's block belongs in, read it and every other file the product may
-    /// have left a block in, and rewrite today's file when what it must say differs from what it
-    /// says. Nothing else is written until his own file holds its block, so a write that fails
-    /// there cannot cost him a directory an earlier block was the only source of; each rewrite is
-    /// atomic, and a crash between the files leaves an earlier block standing until the next read.
-    /// `inherited` is the search path the daemon itself was started with, which the read's shell
-    /// inherited: it is what tells an occurrence the product's own block left behind from one the
-    /// owner's own arrangement gives him (see [`Self::inherited_path_entries`]).
+    /// Resolve today's file, read it and every other file a block may sit in, and rewrite today's
+    /// when it differs; a failure there cannot cost him a directory an earlier block alone gave.
+    /// `inherited` is the search path the daemon was started with: it tells an occurrence the
+    /// product's own block left behind from one the owner's own arrangement gives him.
     fn run(
         shell: &str,
         home: &Path,
@@ -328,27 +280,20 @@ mod unix {
         inherited: &[PathBuf],
         dirs: &[PathBuf],
     ) -> Result<Written, String> {
-        // Refuse before anything is read or written: with a directory the block cannot name on
-        // this shell, today's file can get no block — and taking the earlier blocks out would
-        // leave him without the directory they were keeping on his search path.
+        // Refuse before anything is read: a nameless directory costs today's file its block.
         render(shell, dirs, home)?;
-        // A shell with no startup file the product can resolve is the same case, and the
-        // reason is recorded instead.
+        // A shell with no resolvable startup file is the same case, recorded as a reason.
         let target = target_file(shell, home, env)?;
         remove_leftover_temp(&target);
-        // A missing file is an empty one, read before any of his files is written: one that
-        // cannot be read is as much a reason not to touch the others as one that cannot be written.
+        // A missing file is an empty one; an unreadable one is as good a reason to stop here.
         let existing = read_startup_file(&target, FILE_UNREADABLE)?.unwrap_or_default();
         let regions = block_regions(&existing);
-        // The product's own earlier blocks are read wherever they could sit, and the rewrite
-        // each of those files needs is held back until his own file is in place.
+        // The earlier blocks are read wherever they could sit; their rewrites wait for his own
+        // file.
         let mut made = vec![0; dirs.len()];
         let strips = read_earlier_blocks(home, env, &target, dirs, &mut made);
         add_contributions(&existing, &regions, dirs, home, &mut made);
-        // An entry the daemon itself was started with is not the owner's evidence: the shell
-        // that started it had the product's own block applied too. Counting only the fresh
-        // occurrences would read the block's own work as his arrangement and take the block out
-        // of the file his terminal reads, so they count against the block instead.
+        // An entry the daemon started with is not his evidence, so it counts against the block.
         for (count, dir) in made.iter_mut().zip(dirs) {
             if *count > 0 {
                 *count += inherited
@@ -357,8 +302,7 @@ mod unix {
                     .count();
             }
         }
-        // Only what his own environment does not already give him is named: naming it again
-        // would put it on his search path twice.
+        // Only what his environment does not already give him is named.
         let missing: Vec<PathBuf> = dirs
             .iter()
             .zip(&made)
@@ -371,13 +315,10 @@ mod unix {
             strip_earlier_blocks(strips);
             return Ok(Written::Nothing);
         };
-        // Everything else waits on this write: a failure here leaves the earlier blocks where
-        // they are.
+        // Everything else waits on this write; a failure leaves the earlier blocks where they are.
         write_atomically(&target, &content)?;
         strip_earlier_blocks(strips);
-        // A write is an addition only where it is what puts a directory of the product's own on
-        // his search path: the directory his own environment does not have at all and no earlier
-        // block named.
+        // A write adds only a directory his environment lacks and no earlier block named.
         let added = dirs
             .iter()
             .zip(&made)
@@ -389,8 +330,7 @@ mod unix {
         })
     }
 
-    /// One earlier block of the product's own, with the content that file must have once it is
-    /// gone.
+    /// One earlier block, with the content the file must have once it is gone.
     struct Strip {
         /// The shell that file belongs to, which only says which file it is.
         shell: &'static str,
@@ -398,29 +338,11 @@ mod unix {
         content: String,
     }
 
-    /// Read every startup file that could hold an earlier block of the product's own, count how
-    /// many times each of `dirs` those blocks name (today's own file is counted by the caller),
-    /// and report what each of those files must be rewritten to. Nothing is written here: the
-    /// strips are applied by [`strip_earlier_blocks`], once his own file holds its block.
-    ///
-    /// An earlier release appended the same block to `~/.zshrc` and `~/.bashrc` — whichever
-    /// belonged to the login shell, and both when that could not be determined — so a block can
-    /// sit in a file today's shell never reads, and one naming the old private tools folder would
-    /// leave that folder on the owner's search path. Only a block the product itself wrote is
-    /// taken out (see [`block_regions`]); every other byte is left as it is, and no block is ever
-    /// added to these files.
-    ///
-    /// Every block found here is counted here and taken out here, which is what keeps a directory
-    /// of `dirs` from being dropped: what a counted block contributed is either still on his
-    /// search path without it or named by today's block (see [`dir_missing`]). A block naming the
-    /// private tools folder is counted for nothing and leaves his search path with the block.
-    ///
-    /// Counting a block approximates its having reached his search path. The ordinary error is
-    /// harmless — a block in a file he does not source is still counted, so a directory can be
-    /// named once more by today's block, and the read after the next one settles it. A body entry
-    /// [`add_contributions`] cannot read at all is the one harmful direction: it is counted for
-    /// nothing while its block is taken out, and reaching it takes a hand-edit of a block the
-    /// product wrote.
+    /// Read every startup file that could hold an earlier block, count how many times each of
+    /// `dirs` those blocks name, and report what each must be rewritten to. Nothing is written
+    /// here: the strips are applied by [`strip_earlier_blocks`], once his own file holds its block.
+    /// Only a block the product wrote is taken out ([`block_regions`]), and every block found is
+    /// counted ([`dir_missing`]).
     fn read_earlier_blocks(
         home: &Path,
         env: &OwnerEnv,
@@ -453,8 +375,7 @@ mod unix {
         strips
     }
 
-    /// Take the earlier blocks out, [once the owner's own file holds its
-    /// block](run), recording the change rather than per-start noise.
+    /// Take the earlier blocks out [once his own file holds its block](run), recording the change.
     fn strip_earlier_blocks(strips: Vec<Strip>) {
         for Strip {
             shell,
@@ -472,9 +393,8 @@ mod unix {
         }
     }
 
-    /// The startup files the product may have left its own block in, besides the one the owner's
-    /// own shell reads today: the plain `~/.zshrc` and `~/.bashrc` an earlier release appended to
-    /// for the login shell, plus the file every other shell the product knows reads.
+    /// The startup files a block may sit in besides today's: `~/.zshrc`, `~/.bashrc`, other
+    /// shells'.
     fn candidates(env: &OwnerEnv, home: &Path, target: &Path) -> Vec<(&'static str, PathBuf)> {
         let mut files = vec![
             ("zsh", home.join(".zshrc")),
@@ -487,9 +407,7 @@ mod unix {
         if let Ok(file) = env_startup_file(env) {
             files.push(("sh", file));
         }
-        // Files are recognised by what they really are: `~/.zshrc` symlinked to
-        // `$ZDOTDIR/.zshrc` is one startup file, and sweeping it as another would take today's
-        // block out on every read and let [`run`] put it back.
+        // Files are recognised by what they really are: a symlinked `~/.zshrc` is one file.
         let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let mut seen: Vec<PathBuf> = vec![canonical(target)];
         let mut kept: Vec<(&'static str, PathBuf)> = Vec::with_capacity(files.len());
@@ -507,11 +425,11 @@ mod unix {
     /// The reason a startup file that could not be read is recorded with.
     const FILE_UNREADABLE: &str = "the owner's startup file could not be read";
 
-    /// The same, for one of the other files the product may have left a block in.
+    /// The same, for one of the other files.
     const FILE_WITH_AN_EARLIER_BLOCK: &str =
         "a startup file holding an earlier mahbot block could not be read";
 
-    /// The content of one of the owner's own startup files, or `None` when it does not exist.
+    /// One startup file's content, or `None` when it does not exist.
     fn read_startup_file(path: &Path, what: &str) -> Result<Option<String>, String> {
         match fs::read_to_string(path) {
             Ok(content) => Ok(Some(content)),
@@ -520,11 +438,8 @@ mod unix {
         }
     }
 
-    /// The file the owner's own terminal really reads for `shell`, which is not the same file for
-    /// every shell or on every unix: macOS starts all of these as login shells, elsewhere each
-    /// shell reads the file its own convention names, and an unknown shell is refused rather than
-    /// guessed at ([`crate::shell_env::knows_shell`]). This is the only file a block is ever
-    /// written into — a block an earlier release left elsewhere is taken out, nothing added.
+    /// The file his terminal really reads for `shell`; an unknown shell is refused
+    /// ([`knows_shell`]).
     fn target_file(shell: &str, home: &Path, env: &OwnerEnv) -> Result<PathBuf, String> {
         let macos = cfg!(target_os = "macos");
         match shell {
@@ -545,13 +460,12 @@ mod unix {
         }
     }
 
-    /// `~/.zshrc`, or `$ZDOTDIR/.zshrc` when the owner moved zsh's own startup directory.
+    /// `~/.zshrc`, or `$ZDOTDIR/.zshrc` when he moved zsh's startup directory.
     fn zsh_startup_file(home: &Path, env: &OwnerEnv) -> PathBuf {
         env_dir(env, "ZDOTDIR").map_or_else(|| home.join(".zshrc"), |dir| dir.join(".zshrc"))
     }
 
-    /// `~/.config/fish/config.fish`, or `$XDG_CONFIG_HOME/fish/config.fish` when the owner moved
-    /// fish's configuration directory.
+    /// `~/.config/fish/config.fish`, or `$XDG_CONFIG_HOME/fish/config.fish` when he moved it.
     fn fish_startup_file(home: &Path, env: &OwnerEnv) -> PathBuf {
         env_dir(env, "XDG_CONFIG_HOME").map_or_else(
             || home.join(".config").join("fish").join("config.fish"),
@@ -559,8 +473,7 @@ mod unix {
         )
     }
 
-    /// The directory the owner's own environment names in `name`, or none when the variable is
-    /// absent, empty, or not an absolute path.
+    /// The directory his environment names in `name`, or none when absent, empty or not absolute.
     fn env_dir(env: &OwnerEnv, name: &str) -> Option<PathBuf> {
         env.vars()
             .iter()
@@ -569,8 +482,7 @@ mod unix {
             .filter(|dir| dir.is_absolute())
     }
 
-    /// The first of the login profile files a login bash reads when it exists, else
-    /// `~/.bash_profile`.
+    /// The first login profile file bash reads when it exists, else `~/.bash_profile`.
     fn login_profile_file(home: &Path) -> PathBuf {
         [".bash_profile", ".bash_login", ".profile"]
             .iter()
@@ -579,9 +491,7 @@ mod unix {
             .unwrap_or_else(|| home.join(".bash_profile"))
     }
 
-    /// The one startup file an interactive POSIX shell reads on a non-macOS unix: the file `$ENV`
-    /// names. A relative value is refused like an empty one — the shell resolves it against its
-    /// own directory, not the daemon's.
+    /// The one startup file an interactive POSIX shell reads elsewhere: the file `$ENV` names.
     fn env_startup_file(env: &OwnerEnv) -> Result<PathBuf, String> {
         env.vars()
             .iter()
@@ -593,17 +503,14 @@ mod unix {
             })
     }
 
-    /// The body line [`render`] writes and [`body_entries`] reads back: the product's directories
-    /// after whatever the owner's own path already holds.
+    /// The body line [`render`] writes and [`body_entries`] reads back.
     const SH_BODY_PREFIX: &str = "export PATH=\"$PATH:";
     const SH_BODY_SUFFIX: &str = "\"";
     const FISH_BODY_PREFIX: &str = "set -gx PATH $PATH ";
 
-    /// The block body without its markers: one line that puts `dirs` after whatever the owner's
-    /// own path already holds, so his own installs keep precedence. Empty for an empty list — an
-    /// empty body would name the current directory. fish's `PATH` is a list and `set -gx PATH`
-    /// appends to it; `fish_add_path` is deliberately not used, because it is a function an older
-    /// fish may not have.
+    /// The block body: one line putting `dirs` after his own path, so his installs keep precedence.
+    /// `set -gx PATH` appends to fish's list; `fish_add_path` is deliberately not used, because it
+    /// is a function an older fish may not have.
     fn render(shell: &str, dirs: &[PathBuf], home: &Path) -> Result<String, String> {
         if dirs.is_empty() {
             return Ok(String::new());
@@ -621,11 +528,7 @@ mod unix {
     }
 
     /// One directory as the shell line spells it: `$HOME/<relative>`, refused unless it really is
-    /// inside the home whose startup file the block goes into — and with fish's unquoted form in
-    /// mind, where a `set` would split a directory holding whitespace and a glob character would
-    /// expand. The home check is also the precondition [`run`] applies before anything is written,
-    /// so a state it refuses cannot leave the owner's other files stripped. The byte check guards
-    /// the interpolation rather than today's two directories.
+    /// inside the home whose file gets the block.
     fn render_dir(dir: &Path, home: &Path, fish: bool) -> Result<String, String> {
         let Ok(relative) = dir.strip_prefix(home) else {
             return Err(
@@ -635,25 +538,23 @@ mod unix {
             );
         };
         let relative = relative.to_string_lossy();
-        // `"`, `` ` ``, `$` and `\` end the posix form's quoting early, a newline splits the
-        // file, and `:` separates the entries of the posix form.
+        // `"`, `` ` ``, `$` and `\` end posix quoting; a newline splits the file, `:` separates
+        // entries.
         if relative.contains(['"', '`', '$', '\\', '\n', ':']) {
             return Err(UNSAFE_DIRECTORY.to_string());
         }
         let token = format!("$HOME/{relative}");
-        // The fish form is unquoted: whitespace would split the line and a glob character would
-        // expand.
+        // The fish form is unquoted: whitespace splits the line and a glob expands.
         if fish && token.contains([' ', '\t', '*', '?', '[']) {
             return Err(UNSAFE_DIRECTORY.to_string());
         }
         Ok(token)
     }
 
-    /// The file's new full content, or `None` when the file already is what it must be. `regions`
-    /// are the product's own previous appends ([`block_regions`]) and `desired` the body of the
-    /// block the file must carry — empty when his own environment already gives him every
-    /// directory, which is why it also says whether a block is written. Those appends are taken
-    /// out first, whatever they name; everything else comes back byte for byte.
+    /// The file's new content, or `None` when it already is what it must be. `regions` are the
+    /// product's own previous appends ([`block_regions`]) and `desired` the block body the file
+    /// must carry — empty when his environment already gives him every directory, which is why it
+    /// also says whether a block is written; those appends are taken out first, whatever they name.
     fn planned_content(existing: &str, regions: &[Range<usize>], desired: &str) -> Option<String> {
         let appended = block_text(desired);
         // Already exactly right, including the owner's own file mode.
@@ -664,16 +565,15 @@ mod unix {
         match (regions.is_empty(), desired.is_empty()) {
             // Nothing to add and nothing of the product's own to take out.
             (true, true) => None,
-            // The directories are visible from his environment, so nothing is added — but a stale
-            // or duplicated block is still taken out.
+            // The directories are visible from his environment, so nothing is added; a stale block
+            // still goes.
             (_, true) => Some(cleaned),
             // Otherwise exactly one correct block follows everything else the file held.
             _ => Some(append_block(&cleaned, desired)),
         }
     }
 
-    /// `content` with one freshly rendered block appended. A last line without a newline is
-    /// closed first, so the block never continues a line of the owner's own.
+    /// `content` with one freshly rendered block appended; a last line without a newline is closed.
     fn append_block(content: &str, desired: &str) -> String {
         let mut out = String::from(content);
         if !out.is_empty() && !out.ends_with('\n') {
@@ -683,22 +583,19 @@ mod unix {
         out
     }
 
-    /// The block as it is written today, byte for byte: one leading newline before the start
-    /// marker and one trailing newline after the end marker — exactly what an append of an earlier
-    /// release wrote, so a file it touched is recognised.
+    /// The block as written today: a leading newline, the markers, one body line, a trailing
+    /// newline.
     fn block_text(desired: &str) -> String {
         format!("\n{BLOCK_START}\n{desired}\n{BLOCK_END}\n")
     }
 
-    /// The byte ranges of `content` the product's own previous appends occupy: the run from a
-    /// [`BLOCK_START`] line through the [`BLOCK_END`] line that follows it, with the newline its
-    /// append wrote in front — the exact shape [`append_block`] leaves. A pair counts only when
-    /// exactly one line sits between the markers, so a stray marker or any second line takes
-    /// nothing of the owner's with it.
+    /// The ranges of `content` the product's own appends occupy, the newline in front included —
+    /// the exact shape [`append_block`] leaves. A pair counts only when exactly one line sits
+    /// between the markers, so a stray marker takes nothing of the owner's with it.
     fn block_regions(content: &str) -> Vec<Range<usize>> {
         let mut regions: Vec<Range<usize>> = Vec::new();
-        // The line the marker opened on and whether a body line has been seen: 0 = no body line
-        // yet, 1 = exactly the one body line the product writes, 2 = a run the product never wrote.
+        // The marker's line and whether a body line was seen: 0 = none, 1 = the product's, 2 =
+        // never.
         let mut opened: Option<(usize, u8)> = None;
         let mut offset = 0;
         for line in content.split_inclusive('\n') {
@@ -709,11 +606,8 @@ mod unix {
                 opened = Some((line_start, 0));
             } else if text == BLOCK_END {
                 if let Some((from, 1)) = opened.take() {
-                    // The newline the append wrote in front of the marker is taken back, so a strip
-                    // removes exactly what an append added. It is the append's own when the file
-                    // begins with it or a blank line precedes the marker; directly under one of the
-                    // owner's lines it is his, and taking it would glue two of his lines together.
-                    // `claimed` keeps a region from taking a newline the region before it owns.
+                    // The newline the append wrote in front is taken back, so a strip removes
+                    // exactly what it added.
                     let claimed = regions.last().map_or(0, |previous| previous.end);
                     let appended = from > claimed
                         && from > 0
@@ -737,8 +631,7 @@ mod unix {
         !body_entries(text).is_empty()
     }
 
-    /// The directories one body line names, in the spelling the block writes them, for either
-    /// form (posix or fish). Empty for a line that is not a body line at all.
+    /// The directories one body line names, in either form; empty for a line that is not one.
     fn body_entries(line: &str) -> Vec<&str> {
         if let Some(rest) = line.strip_circumfix(SH_BODY_PREFIX, SH_BODY_SUFFIX) {
             return rest.split(':').collect();
@@ -750,16 +643,10 @@ mod unix {
     }
 
     /// Add, for each of `counts`, how many times the product's own appends in `content` name that
-    /// directory, so the occurrences in the owner's own `PATH` can be reduced by exactly those.
-    ///
-    /// An entry counts when it *names* the directory the way the platform's own lookup reads one
-    /// ([`same_entry`]): absolute or as the `$HOME/<relative>` token today's block writes, with or
-    /// without a trailing separator, through a leading home reference however a hand-edit spells
-    /// it. Counting by exact text would leave a respelled entry counted for nothing while its
-    /// block is taken out all the same, and a count coming up short is what costs him a directory
-    /// (see [`read_earlier_blocks`]). The count is per directory, never per block: an earlier
-    /// block names a folder the block does not name today, so counting blocks would credit a
-    /// directory with occurrences it never had.
+    /// directory, compared as the platform's lookup reads one ([`same_entry`]) — absolute or as
+    /// the `$HOME/<relative>` token. The count is per directory, never per block: an earlier block
+    /// names a folder today's does not, so counting blocks would credit a directory with
+    /// occurrences it never had.
     fn add_contributions(
         content: &str,
         regions: &[Range<usize>],
@@ -781,8 +668,7 @@ mod unix {
         }
     }
 
-    /// `entry` with a leading home reference — `$HOME/`, `${HOME}/`, `~/` — replaced by the
-    /// owner's own home. Anything else, a `$HOME` not followed by a separator included, stands.
+    /// `entry` with a leading home reference (`$HOME/`, `${HOME}/`, `~/`) replaced by his home.
     fn expand_home(entry: &str, home: &Path) -> String {
         for reference in ["$HOME", "${HOME}", "~"] {
             if let Some(rest) = entry.strip_prefix(reference)
@@ -808,11 +694,8 @@ mod unix {
         cleaned
     }
 
-    /// Replace `target` with `content` in one atomic step, keeping everything about the file that
-    /// is not its content. A symlinked configuration file is written through, including a link
-    /// whose destination does not exist yet ([`resolved_target`]), a missing directory is created,
-    /// and the write lands on a sibling temp file renamed over the target, carrying the target's
-    /// own permissions.
+    /// Replace `target` with `content` atomically: a symlink is written through, even a dangling
+    /// one.
     fn write_atomically(target: &Path, content: &str) -> Result<(), String> {
         let resolved = resolved_target(target);
         if let Some(parent) = resolved.parent()
@@ -828,9 +711,7 @@ mod unix {
         let Some(tmp) = temp_path(&resolved) else {
             return Err("the owner's startup file has no name to write next to".to_string());
         };
-        // Whatever sits at the staging name is a leftover from an interrupted write — or something
-        // else in the owner's own home. Removing it (the link itself, never what it points at) is
-        // what keeps a write from landing through it.
+        // Whatever sits at the staging name is a leftover write; remove the link, never its target.
         let _ = fs::remove_file(&tmp);
         if let Err(e) = write_temp(&tmp, &resolved, content) {
             let _ = fs::remove_file(&tmp);
@@ -856,15 +737,14 @@ mod unix {
             .map(|name| resolved.with_file_name(format!("{}.mahbot_tmp", name.to_string_lossy())))
     }
 
-    /// Remove the temp file an interrupted write may have left beside `target`.
+    /// Remove the temp file an interrupted write may have left.
     fn remove_leftover_temp(target: &Path) {
         if let Some(tmp) = temp_path(&resolved_target(target)) {
             let _ = fs::remove_file(tmp);
         }
     }
 
-    /// The path a write to `target` must land on: whatever a symlink at `target` points at — even
-    /// when that file does not exist yet — or `target` itself.
+    /// Where a write to `target` must land: what a symlink there points at, even when missing.
     fn resolved_target(target: &Path) -> PathBuf {
         let Ok(destination) = fs::read_link(target) else {
             return target.to_path_buf();
@@ -876,8 +756,8 @@ mod unix {
         fs::canonicalize(&dest).unwrap_or(dest)
     }
 
-    /// The temp file's own write: created fresh, never opened, with the target's own permissions,
-    /// so the content is never briefly readable under the process umask — and, because the umask
+    /// The temp file's write: created fresh, never opened, with the target's own permissions, so
+    /// the content is never briefly readable under the process umask — and, because the umask
     /// masks what `open` is given, those exact bits are set again before the rename.
     fn write_temp(tmp: &Path, target: &Path, content: &str) -> std::io::Result<()> {
         use std::io::Write as _;
@@ -898,8 +778,7 @@ mod unix {
         Ok(())
     }
 
-    /// A failure's reason for the log: the module's own sentence with only the I/O kind appended.
-    /// Never the path and never the `io::Error`'s display, which carry the owner's own files.
+    /// A failure's reason for the log: the module's sentence plus the I/O kind, never a path.
     #[must_use]
     fn io_reason(what: &str, error: &std::io::Error) -> String {
         format!("{what} ({})", error.kind())
@@ -927,8 +806,7 @@ mod unix {
             OwnerEnv::new(vec![(OsString::from("PATH"), OsString::from(path))])
         }
 
-        /// The two halves [`run`] runs around the write of the owner's own file, with what each
-        /// file's earlier blocks contributed.
+        /// The two halves [`run`] runs around the write, with what each file's earlier blocks gave.
         fn sweep(home: &Path, env: &OwnerEnv, target: &Path, dirs: &[PathBuf]) -> Vec<usize> {
             let mut made = vec![0; dirs.len()];
             let strips = read_earlier_blocks(home, env, target, dirs, &mut made);
@@ -1303,9 +1181,7 @@ mod unix {
             );
         }
 
-        /// `install.sh` writes this product's own block and the product then keeps it in step,
-        /// so the two must spell it the same way: markers byte for byte, and a body line this
-        /// module reads back naming the folder the product's update moves itself into.
+        /// `install.sh` writes this block too, so both spell it the same: markers byte for byte.
         #[test]
         fn the_install_script_writes_the_product_s_own_block() {
             let script =
@@ -1359,8 +1235,7 @@ mod unix {
     }
 }
 
-/// The reasons one sync records are compared against the sync before it — the bookkeeping
-/// both platforms share — so it is exercised here.
+/// The per-sync reason bookkeeping both platforms share, exercised here.
 #[cfg(all(test, any(unix, windows)))]
 mod failure_tests {
     use super::{FAILURES, begin_sync, end_sync, record_failure};
@@ -1390,17 +1265,14 @@ mod failure_tests {
     }
 }
 
-/// The `Path` value the owner's own environment must end up holding, or `None` when the value
-/// already is what it must be. Pure text work, so these rules hold on every host.
+/// The `Path` value his environment must end up holding, or `None` when it already is.
 ///
-/// Each of the product's own directories keeps its first entry where it is and loses every later
-/// one, so his order is never changed and no directory is named twice; a directory with no entry
-/// is added as the literal path the platform resolved, but only when his own environment carries
-/// it from nowhere else. `raw` is the value as the key holds it, or `None` when the key holds no
-/// value at all — the two are not the same state, because a value that is there keeps the empty
-/// entries it has (an empty entry names the current directory, his own arrangement). The
-/// [`Written`] says whether the write puts a directory on his search path or only takes the
-/// product's own duplicates out.
+/// Each of the product's own directories keeps its first entry and loses every later one; one
+/// with no entry is added only when his environment carries it from nowhere else. `raw` is the
+/// value as the key holds it, `None` when the key holds no value at all — not the same state,
+/// since a value that is there keeps the empty entries it has (an empty entry names the current
+/// directory). [`Written`] says whether the write puts a directory on his path or only takes
+/// duplicates out.
 #[cfg(any(windows, test))]
 fn planned_path_value(
     raw: Option<&str>,
@@ -1412,8 +1284,7 @@ fn planned_path_value(
     let mut kept: Vec<&str> = Vec::with_capacity(entries.len());
     let mut present = vec![false; dirs.len()];
     for entry in entries {
-        // The first entry naming one of the directories stays where it is; every later one is a
-        // duplicate.
+        // The first entry naming one of the directories stays; every later one is a duplicate.
         if let Some(index) = dirs.iter().position(|dir| entry_names(entry, dir, env))
             && std::mem::replace(&mut present[index], true)
         {
@@ -1424,15 +1295,13 @@ fn planned_path_value(
 
     let mut written = Written::Removed;
     let mut value = kept.join(";");
-    // Whether the value already holds an entry: the owner's own entries are always still there —
-    // an empty one included, which he is appended to rather than written over — while a key
-    // holding no value has none.
+    // Whether the value already holds an entry: his own are always there, an empty one included.
     let mut holds_an_entry = !kept.is_empty();
     for (index, dir) in dirs.iter().enumerate() {
         if present[index] || !dir_missing(env, dir, 0) {
             continue;
         }
-        // `%` expands and `;` splits the entry the owner's environment reads.
+        // `%` expands and `;` splits the entry his environment reads.
         let text = dir.to_string_lossy();
         if text.contains(['%', ';']) {
             return Err(UNSAFE_DIRECTORY.to_string());
@@ -1444,8 +1313,7 @@ fn planned_path_value(
         holds_an_entry = true;
         written = Written::Added;
     }
-    // What the value was, absence included: a key holding none with nothing to add is left alone,
-    // because writing would create exactly the empty entry the product must never leave behind.
+    // What the value was, absence included: a key holding none with nothing to add is left alone.
     let changed = match raw {
         Some(raw) => value != raw,
         None => !value.is_empty(),
@@ -1453,10 +1321,7 @@ fn planned_path_value(
     Ok(changed.then_some((value, written)))
 }
 
-/// Whether a raw `Path` entry names `dir`: compared the way that platform's own lookup compares
-/// them, with the references the entry contains resolved from the owner's own environment — what
-/// the platform and the helper's own installer do before using or comparing one. Only ever used
-/// to recognise an entry: a reference is never written out expanded.
+/// Whether a raw `Path` entry names `dir`, references resolved; never written out expanded.
 #[cfg(any(windows, test))]
 #[must_use]
 fn entry_names(entry: &str, dir: &Path, env: &OwnerEnv) -> bool {
@@ -1464,8 +1329,7 @@ fn entry_names(entry: &str, dir: &Path, env: &OwnerEnv) -> bool {
         || same_entry_windows(Path::new(&resolve_references(entry, env)), dir)
 }
 
-/// `text` with every `%NAME%` the owner's environment defines replaced by its value. A `%`
-/// without a partner, and an undefined name, are left as they stand.
+/// `text` with every `%NAME%` his environment defines replaced; unpaired and undefined ones stand.
 #[cfg(any(windows, test))]
 #[must_use]
 fn resolve_references(text: &str, env: &OwnerEnv) -> String {
@@ -1493,8 +1357,7 @@ fn resolve_references(text: &str, env: &OwnerEnv) -> String {
     out
 }
 
-/// Windows has no startup file to append to: the owner's own `Path` value lives in his
-/// environment key, which is the place `setx` writes and a terminal opened afterwards reads.
+/// Windows has no startup file: his `Path` lives in his environment key, where `setx` writes.
 #[cfg(windows)]
 mod windows {
     use std::path::PathBuf;
@@ -1511,15 +1374,13 @@ mod windows {
     use super::{OwnerEnv, PATH_VISIBLE_MESSAGE, Written, planned_path_value, record_failure};
     use crate::util::registry::{os_reason, utf16_text, wide};
 
-    /// The per-user environment key. The machine-wide environment is deliberately left alone:
-    /// nothing here is the owner's own unless it is per-user.
+    /// The per-user environment key; the machine-wide one is left alone.
     const ENVIRONMENT_KEY: &str = "Environment";
 
     /// The value name, spelled `Path`; value names are case-insensitive there anyway.
     const PATH_NAME: &str = "Path";
 
-    /// How long the change broadcast waits for one window to answer: generous for a busy program,
-    /// bounded so a hung one cannot hold the reader.
+    /// How long the broadcast waits for one window: bounded so a hung one cannot hold the reader.
     const BROADCAST_TIMEOUT_MS: u32 = 5_000;
 
     /// The owner's own `Path` value as the key holds it: its type and its raw text.
@@ -1530,8 +1391,8 @@ mod windows {
 
     pub(super) fn sync(env: &OwnerEnv, dirs: &[PathBuf]) {
         match run(env, dirs) {
-            // A write into his own environment happens once, when the value is first needed or has
-            // to change, so this is the audit line for a change to it.
+            // A write into his environment happens once, when the value is first needed or must
+            // change.
             Ok(Written::Added) => {
                 tracing::info!("{PATH_VISIBLE_MESSAGE}");
             }
@@ -1546,7 +1407,7 @@ mod windows {
         }
     }
 
-    /// Read the value, decide what it must become, and store it — the key closed on every path out.
+    /// Read the value, decide what it must become, and store it; the key is closed on every path.
     fn run(env: &OwnerEnv, dirs: &[PathBuf]) -> Result<Written, String> {
         let key = open_key()?;
         let outcome = match plan(key, env, dirs) {
@@ -1563,8 +1424,7 @@ mod windows {
     fn open_key() -> Result<HKEY, String> {
         let name = wide(ENVIRONMENT_KEY);
         let mut key: HKEY = std::ptr::null_mut();
-        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the
-        // call, `key` is ours to fill, and the call has no other precondition.
+        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call, `key` is ours.
         let status = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
@@ -1583,9 +1443,7 @@ mod windows {
         Ok(key)
     }
 
-    /// The value the key must end up holding — its type and its text — or `None` when the value
-    /// already is what it must be. The type is the one the owner's value already has, so a
-    /// `REG_EXPAND_SZ` stays one and a reference he adds later still expands.
+    /// The value the key must end up holding, in the type it already has, or `None` when it is.
     fn plan(key: HKEY, env: &OwnerEnv, dirs: &[PathBuf]) -> Result<Option<Planned>, String> {
         let current = query_value(key)?;
         let kind = current.as_ref().map_or(REG_EXPAND_SZ, |value| value.kind);
@@ -1607,14 +1465,12 @@ mod windows {
         written: Written,
     }
 
-    /// The owner's own `Path` value, or `None` when the key holds none. The size is queried first
-    /// and the buffer allocated here, as the API documents, so nothing is left to free.
+    /// His `Path` value, or `None` when the key holds none; the size is queried first.
     fn query_value(key: HKEY) -> Result<Option<RawValue>, String> {
         let name = wide(PATH_NAME);
         let mut kind: REG_VALUE_TYPE = 0;
         let mut size: u32 = 0;
-        // SAFETY: a size query — no data pointer — as the API documents, with
-        // `name` outliving the call and the two out-parameters ours.
+        // SAFETY: a size query — no data pointer — with `name` outliving the call.
         let status = unsafe {
             RegQueryValueExW(
                 key,
@@ -1641,8 +1497,7 @@ mod windows {
         let capacity = size as usize;
         let mut data = vec![0u8; capacity];
         let mut read = size;
-        // SAFETY: `data` holds `capacity` bytes and `read` tells the API how many
-        // of them it may fill; `name` outlives the call.
+        // SAFETY: `data` holds `capacity` bytes, `read` says how many to fill, `name` outlives.
         let status = unsafe {
             RegQueryValueExW(
                 key,
@@ -1665,8 +1520,7 @@ mod windows {
         }))
     }
 
-    /// Store the value with the type it already has, then tell running programs the environment
-    /// changed.
+    /// Store the value with the type it already has, then tell running programs.
     fn store(key: HKEY, kind: REG_VALUE_TYPE, text: &str) -> Result<(), String> {
         let name = wide(PATH_NAME);
         let mut data: Vec<u16> = text.encode_utf16().collect();
@@ -1674,8 +1528,7 @@ mod windows {
         let Ok(bytes) = u32::try_from(data.len() * std::mem::size_of::<u16>()) else {
             return Err("the owner's own Path value is too long to store".to_string());
         };
-        // SAFETY: `name` and `data` are the NUL-terminated UTF-16 value name and
-        // value data the API reads, and both outlive the call.
+        // SAFETY: `name` and `data` are the NUL-terminated UTF-16 name and data, both outliving.
         let status = unsafe {
             RegSetValueExW(
                 key,
@@ -1696,12 +1549,10 @@ mod windows {
         Ok(())
     }
 
-    /// Tell running programs the environment changed — the same broadcast `setx` makes. Best
-    /// effort: a window that does not answer in time is not a failure of the write.
+    /// Tell running programs the environment changed — the broadcast `setx` makes. Best effort.
     fn broadcast_change() {
         let payload = wide(ENVIRONMENT_KEY);
-        // SAFETY: `payload` is a NUL-terminated UTF-16 string that outlives the
-        // call; the send is bounded by the timeout and its result is not used.
+        // SAFETY: `payload` is a NUL-terminated UTF-16 string that outlives the bounded send.
         unsafe {
             SendMessageTimeoutW(
                 HWND_BROADCAST,
@@ -1716,8 +1567,7 @@ mod windows {
     }
 }
 
-/// The rules [`planned_path_value`] applies are pure text work: the value is always split the
-/// Windows way, because that is what reads it.
+/// [`planned_path_value`]'s rules are pure text work: the value is always split the Windows way.
 #[cfg(test)]
 mod tests {
     use super::*;

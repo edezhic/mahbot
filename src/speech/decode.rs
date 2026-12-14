@@ -1,24 +1,15 @@
 //! The recogniser's input: a recording decoded to mono f32 at its own rate, which the engine
 //! resamples.
 //!
-//! What a recording's codec is comes from its bytes, never from its name. Three codecs this process
-//! reads itself — WAV of plain PCM or float, OGG/Opus (a voice note arrives as one) and MP3 — and
-//! every other sound the product's media handling reads (Vorbis, AAC, ALAC, FLAC, AMR, companded or
-//! ADPCM WAV, AIFF, CAF, WMA, AC-3) is converted by the product's own copy of ffmpeg first. That
-//! copy is used only where it is already in place: asking for a transcription never installs one.
-//!
-//! [`crate::util::AUDIO_EXTENSIONS`] is the accept-set — the very names the media path reads as a
-//! sound — so a file under one of them is taken even when its bytes name no codec this process
-//! knows. The bytes decide the codec, and so whether a recording is decoded here or converted; the
-//! name says only that a file is a recording at all, and, when the bytes say nothing, which decoder
-//! this process already has for it. A conversion is one at a time, so a burst of attachments
-//! converts one after another.
+//! The codec comes from the bytes, never the name: WAV (PCM or float), OGG/Opus and MP3 are decoded
+//! here, everything else is converted first by the product's own ffmpeg copy, used only where it is
+//! already in place. The name only says a file is a recording at all, and which decoder it gets
+//! when the bytes say nothing. Conversions run one at a time.
 
 use anyhow::{Context as _, Result, bail};
 use std::path::Path;
 use tracing::warn;
 
-/// The codecs this process decodes itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AudioFormat {
     Wav,
@@ -29,20 +20,18 @@ pub(crate) enum AudioFormat {
 /// What the recogniser makes of a recording.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Sound {
-    /// A codec this process decodes itself.
     InProcess(AudioFormat),
-    /// A sound this process has no decoder for: the product's media toolchain reads it.
+    /// No decoder here: the product's media toolchain reads it.
     Managed,
 }
 
-/// The RIFF/WAVE encodings this process reads itself: plain PCM of 8, 16, 24 or 32 bits, and
-/// 32-bit float.
+/// The RIFF/WAVE encodings read here: PCM of 8, 16, 24 or 32 bits, and 32-bit float.
 const PCM: u16 = 1;
 const FLOAT: u16 = 3;
-/// The extensible form of the `fmt ` chunk, which names the real encoding in its sub-format GUID.
+/// The extensible `fmt ` chunk, which names the real encoding in a GUID.
 const EXTENSIBLE: u16 = 0xFFFE;
 
-/// ASF's header GUID, which is what a WMA file begins with.
+/// ASF's header GUID: a WMA file begins with it.
 const ASF_MAGIC: [u8; 16] = [
     0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
 ];
@@ -50,18 +39,16 @@ const ASF_MAGIC: [u8; 16] = [
 /// AC-3's sync word.
 const AC3_SYNC: [u8; 2] = [0x0B, 0x77];
 
-/// What a recording's bytes are, or `None` when they are not a sound at all.
+/// What a recording's bytes are; `None` when not a sound.
 fn sound_of(bytes: &[u8]) -> Option<Sound> {
     match after_id3(bytes) {
-        // A tagged file: the tag says nothing about the codec, so the frames behind it decide — and
-        // frames that name nothing are the ordinary tagged MP3, whose tag minimp3 skips.
+        // A tagged file: the frames behind the tag decide.
         Some(frames) => sound_of_frames(frames).or(Some(Sound::InProcess(AudioFormat::Mp3))),
         None => sound_of_frames(bytes),
     }
 }
 
-/// The bytes after a leading ID3v2 tag, when the whole tag is there: its own header carries its
-/// length, so the frames behind it are found exactly rather than guessed at.
+/// The bytes after a leading ID3v2 tag, whose header carries its length.
 fn after_id3(bytes: &[u8]) -> Option<&[u8]> {
     let size = bytes.get(6..10).filter(|_| bytes.starts_with(b"ID3"))?;
     let length = size.iter().fold(0usize, |length, byte| {
@@ -70,11 +57,10 @@ fn after_id3(bytes: &[u8]) -> Option<&[u8]> {
     bytes.get(length.saturating_add(10)..)
 }
 
-/// What the bytes themselves are, with no tag in front of them.
+/// What the bytes are, with no tag in front.
 fn sound_of_frames(bytes: &[u8]) -> Option<Sound> {
     if is_wav(bytes) {
-        // The encoding is in the `fmt ` chunk: plain PCM and float are decoded here, and anything
-        // else — companded, ADPCM, a codec riding in a WAV — is the toolchain's.
+        // The `fmt ` chunk decides: PCM and float here, else the toolchain's.
         return Some(match wav_layout(bytes) {
             Some(wav) if wav.in_process() => Sound::InProcess(AudioFormat::Wav),
             _ => Sound::Managed,
@@ -86,7 +72,6 @@ fn sound_of_frames(bytes: &[u8]) -> Option<Sound> {
     if is_mpeg_sync(bytes) {
         return Some(mpeg_sound(bytes));
     }
-    // Every other container the media path reads: the codec inside it is the toolchain's business.
     (bytes.starts_with(b"fLaC")
         || bytes.starts_with(b"caff")
         || bytes.starts_with(&ASF_MAGIC)
@@ -97,32 +82,26 @@ fn sound_of_frames(bytes: &[u8]) -> Option<Sound> {
     .then_some(Sound::Managed)
 }
 
-/// Whether these bytes begin a RIFF/WAVE file.
 fn is_wav(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
 }
 
-/// Whether these bytes begin an AIFF or AIFC file.
 fn is_aiff(bytes: &[u8]) -> bool {
     bytes.len() >= 12
         && &bytes[0..4] == b"FORM"
         && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC")
 }
 
-/// Whether these bytes begin a 3GPP AMR file.
 fn is_amr(bytes: &[u8]) -> bool {
     bytes.starts_with(b"#!AMR\n") || bytes.starts_with(b"#!AMR-WB\n")
 }
 
-/// Whether these bytes begin an M4A or M4B recording: an MP4 family file, whose first box is
-/// `ftyp` in every file written to the specification.
+/// Whether these bytes begin an M4A or M4B: an MP4 family file, first box `ftyp`.
 fn is_mp4(bytes: &[u8]) -> bool {
     matches!(bytes.get(4..8), Some(b"ftyp"))
 }
 
-/// Whether these bytes begin an MPEG audio frame: the frame sync, then a header whose version,
-/// bitrate and sample rate are ones the format defines. The sync is only eleven bits — a text file
-/// beginning with a byte-order mark carries it — so the rest of the header is checked as well.
+/// Whether these bytes begin an MPEG audio frame: the sync, then a defined header.
 fn is_mpeg_sync(bytes: &[u8]) -> bool {
     let (Some(first), Some(second), Some(third)) = (bytes.first(), bytes.get(1), bytes.get(2))
     else {
@@ -130,16 +109,15 @@ fn is_mpeg_sync(bytes: &[u8]) -> bool {
     };
     *first == 0xFF
         && second & 0xE0 == 0xE0
-        // The version field: 0b01 is reserved.
+        // Version field: 0b01 is reserved.
         && second & 0x18 != 0x08
-        // The bitrate index: 0b1111 is not a bitrate.
+        // Bitrate index: 0b1111 is not a bitrate.
         && third >> 4 != 0x0F
-        // The sample rate index: 0b11 is reserved.
+        // Sample rate index: 0b11 is reserved.
         && (third >> 2) & 0x03 != 0x03
 }
 
-/// Raw MPEG audio: layer III is MP3, which minimp3 reads here; the ADTS form of AAC (a zero layer
-/// field) and the earlier layers are the toolchain's.
+/// Raw MPEG audio: layer III is MP3, read here; the rest is not.
 fn mpeg_sound(bytes: &[u8]) -> Sound {
     if bytes[1] & 0x06 == 0x02 {
         Sound::InProcess(AudioFormat::Mp3)
@@ -148,8 +126,7 @@ fn mpeg_sound(bytes: &[u8]) -> Sound {
     }
 }
 
-/// An OGG stream's first packet names its codec: Opus is decoded here (a voice note is one), and
-/// everything else an OGG can carry is the toolchain's.
+/// An OGG first packet names its codec: Opus here, else the toolchain's.
 fn ogg_sound(bytes: &[u8]) -> Sound {
     let first = ogg::reading::PacketReader::new(std::io::Cursor::new(bytes))
         .read_packet()
@@ -161,22 +138,18 @@ fn ogg_sound(bytes: &[u8]) -> Sound {
     }
 }
 
-/// How much of a file is read to ask what it holds: every container's identification header sits
-/// well inside this.
+/// How much of a file is read to ask what it holds.
 const HEAD: usize = 64 * 1024;
 
-/// What the recogniser makes of this file: its bytes first, and, for bytes that name no codec, a
-/// name the media path already reads as a sound — so a recording that path would read is never
-/// refused here. `None` is a file that is not a recording at all.
+/// What this file is: its bytes first, then a name the media path reads as a sound.
 pub(crate) fn sound_of_file(path: &Path) -> std::io::Result<Option<Sound>> {
     sniff(path).map(|(_, _, sound)| sound)
 }
 
-/// The bytes a sniff needed, whether they are the whole file, and what they name.
+/// The bytes a sniff needed, and whether they are the whole file.
 fn sniff(path: &Path) -> std::io::Result<(Vec<u8>, bool, Option<Sound>)> {
     let (head, whole) = read_head(path)?;
-    // A WAV's codec is only in its `fmt ` chunk, which a chunk list running past the head hides:
-    // such a file is read whole, so a WAV is never taken for something it is not.
+    // A WAV's codec is only in its `fmt ` chunk, which a chunk list past the head hides.
     if !whole && is_wav(&head) && wav_layout(&head).is_none() {
         let bytes = std::fs::read(path)?;
         let sound = sound_of(&bytes).or_else(|| named_sound(path));
@@ -186,7 +159,6 @@ fn sniff(path: &Path) -> std::io::Result<(Vec<u8>, bool, Option<Sound>)> {
     Ok((head, whole, sound))
 }
 
-/// The file's first [`HEAD`] bytes, and whether they are the whole file.
 fn read_head(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
     use std::io::Read as _;
     let mut head = Vec::with_capacity(HEAD);
@@ -197,10 +169,7 @@ fn read_head(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
     Ok((head, whole))
 }
 
-/// The sound a file's name claims when its bytes name no codec: the decoder this process has for
-/// that name, or, for a name only the toolchain reads, the toolchain's. A name says a file is a
-/// recording and never which codec it holds — but a name the process already had a decoder for must
-/// not come to depend on the toolchain because its bytes are not recognised.
+/// The sound a name claims when its bytes name no codec: its decoder here, or the toolchain's.
 fn named_sound(path: &Path) -> Option<Sound> {
     if !crate::util::is_audio_extension(path) {
         return None;
@@ -214,10 +183,10 @@ fn named_sound(path: &Path) -> Option<Sound> {
     })
 }
 
-/// One conversion at a time: a burst of recordings must not put several decodes on the machine.
+/// One conversion at a time: a burst must not put several decodes on the machine.
 static CONVERTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// A recording as the engine's input, or the marker that its codec is the toolchain's.
+/// A recording as the engine's input, or the toolchain marker.
 enum Read {
     /// Decoded here: the samples, and the rate they were taken at.
     Ready(Vec<f32>, u32),
@@ -225,8 +194,7 @@ enum Read {
     Convert,
 }
 
-/// The whole recording as the engine's input: mono f32 at its own rate, decoded here when the codec
-/// is one this process reads and converted first when it is not.
+/// The whole recording as the engine's input: mono f32 at its own rate.
 pub(crate) async fn samples_of(path: &Path) -> Result<(Vec<f32>, u32)> {
     let owned = path.to_owned();
     match tokio::task::spawn_blocking(move || read(&owned))
@@ -238,8 +206,7 @@ pub(crate) async fn samples_of(path: &Path) -> Result<(Vec<f32>, u32)> {
     }
 }
 
-/// A recording read in one pass: the codec from its head, then the sound itself decoded here when
-/// the codec is one this process reads.
+/// A recording read in one pass: the codec from its head, then the sound.
 fn read(path: &Path) -> Result<Read> {
     let (bytes, whole, sound) =
         sniff(path).with_context(|| format!("Failed to read audio file: {}", path.display()))?;
@@ -259,8 +226,7 @@ fn read(path: &Path) -> Result<Read> {
     }
 }
 
-/// A file this process reads itself, decoded — a piece of a media read's sound track, which the
-/// toolchain has already written as a WAV.
+/// A file read here, decoded: a piece of a media read's sound track.
 pub(crate) fn decode_file_in_process(path: &Path) -> Result<(Vec<f32>, u32)> {
     match read(path)? {
         Read::Ready(samples, rate) => Ok((samples, rate)),
@@ -271,11 +237,7 @@ pub(crate) fn decode_file_in_process(path: &Path) -> Result<(Vec<f32>, u32)> {
     }
 }
 
-/// A sound this process has no decoder for, as the engine's input: the product's own copy of ffmpeg
-/// converts it to the 16 kHz mono WAV the WAV decoder takes. The copy already in place is used, and
-/// never one fetched for it, so a transcription downloads nothing; one conversion runs at a time.
-/// The conversion carries ffmpeg's own bound — the engine's bound is the recognition pass's, as it
-/// has always been.
+/// No decoder here: ffmpeg converts it to 16 kHz mono WAV, one at a time.
 async fn convert(path: &Path) -> Result<(Vec<f32>, u32)> {
     use crate::ffmpeg::FfmpegError;
 
@@ -308,8 +270,7 @@ async fn convert(path: &Path) -> Result<(Vec<f32>, u32)> {
     .context("Audio decode task panicked")?
 }
 
-/// Decode bytes this process reads itself to mono f32 at their own rate. A file that declares its
-/// format but holds no frames decodes to nothing: silence is not a failure to read it.
+/// Decode bytes read here to mono f32 at their own rate; no frames decodes to nothing.
 fn decode_in_process(bytes: &[u8], format: AudioFormat, path: &Path) -> Result<(Vec<f32>, u32)> {
     if bytes.len() < 8 {
         bail!("Audio file too small: {}", path.display());
@@ -321,19 +282,17 @@ fn decode_in_process(bytes: &[u8], format: AudioFormat, path: &Path) -> Result<(
     }
 }
 
-/// A RIFF/WAVE file's chunks: the encoding its `fmt ` chunk declares and where its sound sits.
+/// A WAV's chunks: the declared encoding, and where its sound sits.
 struct Wav {
     format: u16,
     channels: u16,
     rate: u32,
     bits: u16,
-    /// The `data` chunk: where the sound starts and how long it is.
     sound: (usize, usize),
 }
 
 impl Wav {
-    /// Whether this process decodes the encoding itself: plain PCM of 8, 16, 24 or 32 bits, or
-    /// 32-bit float. Anything else — companded, ADPCM, a codec riding in a WAV — is converted.
+    /// Whether this process decodes the encoding: PCM 8-32 bits or float 32.
     fn in_process(&self) -> bool {
         matches!(
             (self.format, self.bits),
@@ -342,9 +301,7 @@ impl Wav {
     }
 }
 
-/// Walk a RIFF/WAVE file's chunk list rather than assuming it, so a file with metadata chunks
-/// before (or after) its sound still reads. The last `data` chunk is the sound. `None` when the
-/// bytes are not RIFF/WAVE, or declare no format or no sound.
+/// Walk a WAV's chunk list rather than assume it; the last `data` chunk is the sound.
 fn wav_layout(bytes: &[u8]) -> Option<Wav> {
     if !is_wav(bytes) {
         return None;
@@ -365,7 +322,6 @@ fn wav_layout(bytes: &[u8]) -> Option<Wav> {
                 channels = u16::from_le_bytes([bytes[body + 2], bytes[body + 3]]);
                 rate = u32::from_le_bytes(bytes[body + 4..body + 8].try_into().unwrap_or_default());
                 bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
-                // The extensible form names the real encoding in its sub-format GUID.
                 if format == Some(EXTENSIBLE) && len >= 26 && body + 26 <= bytes.len() {
                     format = Some(u16::from_le_bytes([bytes[body + 24], bytes[body + 25]]));
                 }
@@ -387,8 +343,7 @@ fn wav_layout(bytes: &[u8]) -> Option<Wav> {
     })
 }
 
-/// A RIFF/WAVE file into mono f32 at its declared rate: PCM 8/16/24/32-bit and IEEE float 32,
-/// WAVE_FORMAT_EXTENSIBLE included, any channel count averaged to mono.
+/// A WAV into mono f32 at its declared rate: PCM 8/16/24/32 and float 32, averaged to mono.
 #[expect(clippy::cast_precision_loss)]
 fn decode_wav(data: &[u8], path: &Path) -> Result<(Vec<f32>, u32)> {
     let Some(wav) = wav_layout(data) else {
@@ -409,8 +364,7 @@ fn decode_wav(data: &[u8], path: &Path) -> Result<(Vec<f32>, u32)> {
         bits,
         sound: (from, len),
     } = wav;
-    // The encoding is the whole of the decoder: the router sends a WAV here only when it holds one
-    // of these, and anything else is refused rather than read as samples it is not.
+    // The encoding is the whole decoder: anything else is refused.
     let sample: fn(&[u8]) -> f32 = match (format, bits) {
         (PCM, 8) => |bytes| f32::from(bytes[0]) / 128.0 - 1.0,
         (PCM, 16) => |bytes| f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0,
@@ -430,9 +384,7 @@ fn decode_wav(data: &[u8], path: &Path) -> Result<(Vec<f32>, u32)> {
     };
     let width = usize::from(bits / 8);
     let frames = len / (width * usize::from(channels));
-    // A WAV whose data chunk holds no frames is a valid file holding no sound — a piece cut past
-    // the end of the track is exactly that — so it decodes to nothing rather than failing the
-    // recording it was cut from.
+    // No frames is a valid file holding no sound, so it decodes to nothing.
     if frames == 0 {
         return Ok((Vec::new(), rate));
     }
@@ -449,9 +401,7 @@ fn decode_wav(data: &[u8], path: &Path) -> Result<(Vec<f32>, u32)> {
     Ok((samples, rate))
 }
 
-/// Decode an OGG/Opus file into mono f32 samples at 16 kHz: `ogg` demuxing and the
-/// pure-Rust `opus_decoder` (no C dependencies, no unsafe code). The decoder is built
-/// at 16 kHz, which is what the engine reads, so the file is never resampled.
+/// Decode an OGG/Opus file into mono f32 at 16 kHz through the pure-Rust `opus_decoder`.
 fn decode_opus_from_ogg(data: &[u8], path: &Path) -> Result<(Vec<f32>, u32)> {
     use ogg::reading::PacketReader;
     use std::io::Cursor;
@@ -495,8 +445,7 @@ fn decode_opus_from_ogg(data: &[u8], path: &Path) -> Result<(Vec<f32>, u32)> {
             continue;
         }
 
-        // Skip the OpusTags comment header — metadata, not audio: feeding it to decode_float
-        // produces a spurious decode error.
+        // Skip the OpusTags header: decode_float reports it as an error.
         if packet_data.starts_with(b"OpusTags") {
             continue;
         }
@@ -505,8 +454,7 @@ fn decode_opus_from_ogg(data: &[u8], path: &Path) -> Result<(Vec<f32>, u32)> {
             continue; // Empty packet
         }
 
-        // Decode to f32. Max packet: ~120 ms at 48 kHz stereo = 5760 samples/channel; the buffer
-        // has margin for multichannel.
+        // Max packet: ~120 ms at 48 kHz stereo = 5760 samples/channel; the buffer has margin.
         let max_pcm_len = 5760 * channels.max(2);
         let mut pcm = vec![0.0f32; max_pcm_len];
         let Some(dec) = decoder.as_mut() else {
@@ -517,8 +465,7 @@ fn decode_opus_from_ogg(data: &[u8], path: &Path) -> Result<(Vec<f32>, u32)> {
                 if channels == 1 {
                     samples.extend_from_slice(&pcm[..n_per_channel]);
                 } else {
-                    // Stereo → mono by averaging the midpoint: no overflow, and it rounds
-                    // identically to (l + r) * 0.5 for normal samples.
+                    // Stereo → mono by the midpoint: no overflow, rounds like (l + r) * 0.5.
                     for i in 0..n_per_channel {
                         samples.push(pcm[i * 2].midpoint(pcm[i * 2 + 1]));
                     }
@@ -537,9 +484,7 @@ fn decode_opus_from_ogg(data: &[u8], path: &Path) -> Result<(Vec<f32>, u32)> {
     Ok((samples, sample_rate))
 }
 
-/// Decode an MP3 file into mono f32 samples at the file's sample rate through
-/// `minimp3` — a Rust wrapper over the minimp3 C library, so this is a C compiler build
-/// dependency.
+/// Decode an MP3 into mono f32 at its own rate through `minimp3`, a C library wrapper.
 #[expect(clippy::cast_precision_loss)]
 fn decode_mp3(data: &[u8], path: &Path) -> Result<(Vec<f32>, u32)> {
     use minimp3::Decoder as Mp3Decoder;
@@ -591,8 +536,7 @@ fn decode_mp3(data: &[u8], path: &Path) -> Result<(Vec<f32>, u32)> {
 mod tests {
     use super::*;
 
-    /// A RIFF/WAVE file of `frames` frames: `bits` per sample, `channels` channels,
-    /// every frame carrying the same value.
+    /// A WAV of `frames` frames: `bits` per sample, `channels` channels, all the same value.
     fn wav(bits: u16, format: u16, channels: u16, rate: u32, frames: usize) -> Vec<u8> {
         let width = usize::from(bits / 8);
         let data = vec![0u8; frames * width * usize::from(channels)];
@@ -621,8 +565,7 @@ mod tests {
         out
     }
 
-    /// An OGG stream whose first packet is `packet`, written by the crate's own muxer so the page
-    /// is one a reader really accepts.
+    /// An OGG stream whose first packet is `packet`, from the crate's own muxer.
     fn ogg(packet: &[u8]) -> Vec<u8> {
         use ogg::writing::{PacketWriteEndInfo, PacketWriter};
         let mut out = Vec::new();
@@ -633,7 +576,7 @@ mod tests {
         out
     }
 
-    /// `frames` behind an ID3v2 tag of `tag` bytes, as a tagged file carries them.
+    /// `frames` behind an ID3v2 tag of `tag` bytes.
     fn tagged(tag: usize, frames: &[u8]) -> Vec<u8> {
         let mut out = b"ID3\x04\x00\x00".to_vec();
         let size = u32::try_from(tag).expect("a small tag");
@@ -645,8 +588,7 @@ mod tests {
         out
     }
 
-    /// A tag in front of the frames says nothing about the codec: the frames behind it decide, and
-    /// frames that name nothing are the ordinary tagged MP3.
+    /// A tag says nothing about the codec: the frames behind it decide.
     #[test]
     fn a_tag_never_decides_the_codec() {
         let adts = [0xFF, 0xF1, 0x50, 0x80, 0, 0, 0, 0];
@@ -656,19 +598,16 @@ mod tests {
             sound_of(&tagged(64, &mp3)),
             Some(Sound::InProcess(AudioFormat::Mp3))
         );
-        // A tag whose frames name nothing at all is the ordinary tagged MP3: minimp3 skips the tag
-        // and reads the frames behind it.
+        // Frames that name nothing are the ordinary tagged MP3: minimp3 skips the tag.
         assert_eq!(
             sound_of(&tagged(64, b"\0\0\0\0")),
             Some(Sound::InProcess(AudioFormat::Mp3))
         );
-        // A tag that claims more bytes than the file holds hides its frames: the bytes name no
-        // codec, and the name the file carries decides.
+        // A tag claiming more bytes than the file holds hides its frames.
         assert_eq!(sound_of(b"ID3\x04\x00\x00\x7F\x7F\x7F\x7F"), None);
     }
 
-    /// An OGG stream's first packet names its codec: Opus is decoded here (a voice note is one),
-    /// and Vorbis is the toolchain's.
+    /// An OGG first packet names its codec: Opus here, Vorbis in the toolchain.
     #[test]
     fn the_codec_inside_decides_not_the_name() {
         assert_eq!(
@@ -681,9 +620,7 @@ mod tests {
     }
 
     #[serial_test::serial(ffmpeg_live, ffmpeg_releases)]
-    /// A file under a name the media path reads is a recording even when its bytes name no codec
-    /// this process knows — and the bytes still decide the codec, so a name never overrides one
-    /// they name.
+    /// A file under a name the media path reads is a recording even when its bytes say nothing.
     #[test]
     fn a_files_name_says_what_it_is_but_never_what_it_holds() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -692,7 +629,7 @@ mod tests {
             std::fs::write(&path, bytes).expect("a file");
             path
         };
-        // Bytes that name no codec: the name says what the file is, and which decoder it gets.
+        // Bytes that name no codec: the name says which decoder it gets.
         assert_eq!(
             sound_of_file(&file("a.m4a", b"\0\0\0\0\0\0\0\0")).expect("a file"),
             Some(Sound::Managed)
@@ -701,7 +638,7 @@ mod tests {
             sound_of_file(&file("a.wav", b"\0\0\0\0\0\0\0\0")).expect("a file"),
             Some(Sound::InProcess(AudioFormat::Wav))
         );
-        // Bytes that name one decide it, whatever the name says: Vorbis in an .ogg, A-law in a .wav.
+        // Bytes that name one decide it, whatever the name says.
         assert_eq!(
             sound_of_file(&file("a.ogg", &ogg(b"\x01vorbis\0\0\0\0"))).expect("a file"),
             Some(Sound::Managed)

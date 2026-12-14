@@ -1,11 +1,7 @@
-//! Nightly memory inventory: once a night, per account, ask that account's Assistant to tidy a
-//! personal memory file that has grown past the tidy trigger — well below the ceiling at which
-//! the render starts cutting it, so the nudge arrives while the memory still reaches the
-//! assistant whole.
+//! Nightly memory inventory: ask each account's Assistant to tidy a memory file grown past the tidy
+//! trigger — well below the ceiling where the render starts cutting it.
 //!
-//! At most one asking per account per local day (the day is recorded BEFORE the ask, so a crash
-//! cannot ask twice), and accounts are asked one at a time — each queued turn is awaited before the
-//! next account, so the passes never run side by side.
+//! At most one ask per account per local day, recorded BEFORE the ask so a crash cannot ask twice.
 
 use std::time::Duration;
 
@@ -14,15 +10,13 @@ use tracing::{debug, info, warn};
 
 const INVENTORY_HOUR: u32 = 3;
 
-/// Wake interval — the same half-hour tick the product's other nightly work
-/// uses. The window is an hour wide, so a running daemon gets one or two ticks
-/// inside it and a tick outside it does nothing.
+/// The product's half-hour nightly tick; the window is an hour wide.
 const TICK: Duration = Duration::from_mins(30);
 
-/// How long a turn may take to appear before an idle assistant counts as finished.
+/// Grace for a turn to appear before an idle assistant counts as finished.
 const TURN_START_WAIT: Duration = Duration::from_secs(30);
 
-/// Hard bound on one queued turn: past it the pass moves to the next account rather than wait.
+/// Hard bound on one queued turn; past it the pass moves on.
 const TURN_WAIT: Duration = Duration::from_mins(10);
 
 const TURN_POLL: Duration = Duration::from_secs(5);
@@ -70,8 +64,6 @@ async fn inventory_pass() {
         let Some(memory) = read_memory(&user).await else {
             continue;
         };
-        // The render trims a file section before measuring it, so measure the
-        // same text.
         let memory = memory.trim();
         if !crate::prompt::memory_tidy_due(memory) {
             continue;
@@ -95,19 +87,14 @@ async fn inventory_pass() {
     }
 }
 
-/// The account's memory file text, or `None` when it has none or the file is
-/// not readable text — nothing to measure and nothing to ask about.
 async fn read_memory(user: &str) -> Option<String> {
     let path = crate::users::personal_workspace_path(user).join(crate::prompt::MEMORY_FILE);
     tokio::fs::read_to_string(path).await.ok()
 }
 
-/// The notice for a memory that renders as `memory`. The asset holds three sections in order —
-/// the opening for a memory that still renders whole, the opening for one past the ceiling, and
-/// the body both share. A missing section costs the notice a
-/// paragraph, never its delivery.
+/// The notice for a memory that renders as `memory`: the asset's sections are the whole opening,
+/// the past-ceiling opening and the shared body.
 fn notice(memory: &str) -> String {
-    // The render trims a file section before measuring it; measure and count the same text.
     let memory = memory.trim();
     let sections = crate::prompt::load_prompt_sections("memory_inventory_notice.md");
     let opening = if crate::prompt::memory_renders_whole(memory) {
@@ -132,9 +119,8 @@ fn notice(memory: &str) -> String {
     )
 }
 
-/// Wait until the assistant's queued turn is over, so the next account is asked
-/// after it rather than beside it. `false` means the product is shutting down or
-/// draining and the pass must stop.
+/// Wait for the assistant's queued turn, so accounts are asked one at a time; `false` means
+/// shutdown or drain.
 async fn wait_for_turn(agent_id: &str) -> bool {
     let started = tokio::time::Instant::now();
     let mut running = false;
@@ -166,8 +152,6 @@ async fn wait_for_turn(agent_id: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The notice states the memory's real size and the regime it is in — whole up to the
-    /// ceiling, cut past it — so it never contradicts the truncation marker in the same turn.
     #[test]
     fn the_notice_tells_the_truth_for_each_regime() {
         let whole = notice(&"a".repeat(15_000));
@@ -176,7 +160,7 @@ mod tests {
         assert!(whole.contains("20000"), "{whole}");
         assert!(!whole.contains("only its first"), "{whole}");
 
-        // The boundary is the render's own: 20,000 still whole, 20,001 cut.
+        // The render's own boundary: 20,000 still whole, 20,001 cut.
         assert!(notice(&"a".repeat(20_000)).contains("still reaches you whole"));
         assert!(notice(&"a".repeat(20_001)).contains("only its first 20000"));
 

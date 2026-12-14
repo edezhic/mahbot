@@ -1,18 +1,15 @@
 //! The product's settings, changeable without a window.
 //!
-//! One [`Setting`] per stored key. [`get`] reads one back whole with its effective value — defaults
-//! resolved, a credential masked to a hint — and [`set`] writes one and reports what it did.
-//! [`list`] is a summary sized for an ordinary tool answer: a long value is clipped, a catalogue to
-//! its count and first few models, and [`get`] carries any one value whole. No `get`, `list` or
-//! `set` answer runs past one read-back: a value that would not come back whole is refused, a
-//! credential is stored whole and read back as a hint, and a row another surface left longer is
-//! refused rather than cut — so the framework's output budget never truncates one. The reference
-//! and the `about` README are the exceptions: both are printed whole, the reference with its size
-//! pinned by a test and the README held identical to the file the product ships.
+//! One [`Setting`] per stored key: [`get`] reads one back whole with its effective value, [`set`]
+//! writes one, [`list`] summarises. No answer runs past one read-back — a value that would not come
+//! back whole is refused rather than cut, and a credential is stored whole and read back as a hint.
 //!
 //! A write settles its row before it applies the effect, so a failed row write moves nothing; the
 //! audio switches then move the pipelines, and start-at-login applies the OS registration, which
 //! can fail on its own and says which half landed.
+//!
+//! The reference and `about` are the exceptions: both print whole — the reference's size is pinned
+//! by a test, and the README is held identical to the shipped file.
 use crate::config::{
     CONFIG, CONFIG_KEY_AUTOLAUNCH, CONFIG_KEY_AUTOUPDATE, CONFIG_KEY_DEEPSEEK_KEY,
     CONFIG_KEY_EXA_KEY, CONFIG_KEY_IMAGE_GEN_MODELS, CONFIG_KEY_MANAGER_MODEL,
@@ -23,31 +20,24 @@ use crate::config::{
 };
 use anyhow::{anyhow, bail};
 
-/// The reference text: every action and every field of this surface and of the `workspace` tool.
 pub(crate) fn reference() -> &'static str {
     static REFERENCE: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| crate::prompt::load_prompt("config_reference.md"));
     &REFERENCE
 }
 
-/// The product's own README, the copy this binary ships: what the system is, what it does and how
-/// it is set up. The `about` action and `mahbot config about` both answer with it, so an assistant
-/// new to a machine learns what it is running in — and it is static text, so neither route needs a
-/// running instance, a lock or a source tree. Embedded from the file itself, so the two cannot
-/// drift; a test reads the same file back.
+/// The product's own README, the copy this binary ships, embedded so it cannot drift.
 pub(crate) fn about() -> &'static str {
     include_str!("../README.md")
 }
 
-/// The one setting form whose suffix is not fixed: a model's provider priority. A form rather
-/// than a setting, so it is no [`Setting`] variant — `get` and `set` recognise it by prefix.
+/// The one setting form whose suffix is not fixed: a model's provider priority, recognised by
+/// prefix.
 const PROVIDER_ORDER_PREFIX: &str = "provider_order:";
 
-/// Every setting this surface serves, one variant each: the name is the stored key, so a setting
-/// cannot be advertised under a name nothing writes, and the read-back is an exhaustive match — a
-/// new variant is a compile error until it is described. The write falls back to storing the value
-/// as the setting's own row ([`Setting::set`]), so a variant with nothing to apply needs no arm.
-/// The iteration order (the declaration order) is the order `list` prints.
+/// Every setting this surface serves, one variant each: the name is the stored key, and the
+/// read-back is an exhaustive match, so a new variant cannot be left undescribed. The declaration
+/// order is the order `list` prints.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, strum::EnumIter)]
 pub(crate) enum Setting {
     ProviderKey,
@@ -105,8 +95,7 @@ impl Setting {
         Self::all().find(|setting| setting.name() == name)
     }
 
-    /// Whether the value is a credential: [`get`] masks it and [`list`] leaves it out. A URL or a
-    /// numeric id is not one.
+    /// Whether the value is a credential: [`get`] masks it and [`list`] leaves it out.
     const fn is_secret(self) -> bool {
         matches!(
             self,
@@ -120,8 +109,7 @@ impl Setting {
     }
 }
 
-/// A credential's read-back: that it is set, plus its last four characters when it is long
-/// enough for a hint to say nothing else. Never the value.
+/// A credential's read-back: that it is set, plus its last four characters. Never the value.
 pub(crate) fn mask(value: Option<&str>) -> String {
     match value.map(str::trim).filter(|value| !value.is_empty()) {
         None => "not set".to_string(),
@@ -144,9 +132,8 @@ fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
-/// Parse a switch's new value: the words a person and a model both reach for. Anything else is a
-/// usage error rather than a silent "off". `local` / `cloud` are not switch words — they name the
-/// Telegram mode, which [`crate::telegram_bot_api::Mode::parse`] reads on its own.
+/// Parse a switch's new value; anything else is a usage error rather than a silent "off". `local`
+/// and `cloud` are not switch words: they name the Telegram mode, which its own parser reads.
 fn parse_switch(value: &str) -> anyhow::Result<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "on" | "true" | "yes" | "1" | "enabled" => Ok(true),
@@ -157,7 +144,6 @@ fn parse_switch(value: &str) -> anyhow::Result<bool> {
     }
 }
 
-/// The error every guessed name gets: it says what is wrong and where the real list is.
 fn unknown_setting(name: &str) -> anyhow::Error {
     anyhow!(
         "unknown setting '{name}' — the `reference` action of this tool (`mahbot config \
@@ -165,27 +151,21 @@ fn unknown_setting(name: &str) -> anyhow::Error {
     )
 }
 
-/// Whether this build can update itself: only one the release pipeline delivered can.
 pub(crate) fn autoupdate_available() -> bool {
     crate::self_update::update_mode() == crate::self_update::UpdateMode::Downloaded
 }
 
-/// Why auto-update cannot act here — the one sentence the read-back's inert suffix and the write's
-/// refusal both state.
+/// Why auto-update cannot act here — the sentence the read-back and the write both state.
 const AUTOUPDATE_INERT: &str = "this build does not update itself";
 
-/// Whether start-at-login can be offered at all: only a published copy registers itself at
-/// login. A host whose service the system manages is refused later, by the registration itself.
+/// Whether start-at-login can be offered at all: only a published copy registers itself at login.
 pub(crate) fn autolaunch_available() -> bool {
     crate::self_update::is_published_copy()
 }
 
-/// Why start-at-login cannot act here — the one sentence the read-back's inert suffix and the
-/// write's refusal both state.
+/// Why start-at-login cannot act here — the sentence the read-back and the write both state.
 const AUTOLAUNCH_INERT: &str = "this build does not register at login — only a published copy does";
 
-/// The hint under the start-at-login switch, from the read the page already made: a masked host says
-/// why nothing registers and what undoes the mask; every other host what the switch does.
 pub(crate) fn autolaunch_hint(mask: Option<crate::autostart::Mask>) -> String {
     match mask {
         Some(mask) => format!(
@@ -197,13 +177,12 @@ pub(crate) fn autolaunch_hint(mask: Option<crate::autostart::Mask>) -> String {
 }
 
 /// The routing form's model, when `name` is that form. The bare word yields `Some("")`, so the
-/// caller's own "needs a model" message answers it rather than "unknown setting".
+/// caller's own "needs a model" message answers it.
 fn order_model(name: &str) -> Option<&str> {
     name.strip_prefix(PROVIDER_ORDER_PREFIX)
         .or_else(|| (name == PROVIDER_ORDER_PREFIX.trim_end_matches(':')).then_some(""))
 }
 
-/// The routing form's shape, for the bare word — `get` and `set` answer it the same way.
 fn provider_order_usage() -> String {
     format!(
         "usage: `provider_order` needs a model — `provider_order:<model>`, e.g. \
@@ -212,14 +191,13 @@ fn provider_order_usage() -> String {
     )
 }
 
-/// The one `name = value` line a read-back prints — [`get`]'s answer and every write's, so the
-/// shape is defined once.
+/// The one `name = value` line a read-back prints, shared by [`get`] and every write.
 fn read_back_line(name: &str, description: &str) -> String {
     format!("{name} = {description}")
 }
 
-/// One setting's effective value, as a `name = value` line. A value longer than one answer can
-/// carry is refused rather than cut: the promise is that a single setting reads whole.
+/// One setting's effective value as a `name = value` line; a value too long for one answer is
+/// refused.
 pub(crate) async fn get(name: &str) -> anyhow::Result<String> {
     let name = name.trim();
     let config = CONFIG.snapshot();
@@ -240,8 +218,6 @@ pub(crate) async fn get(name: &str) -> anyhow::Result<String> {
     )
 }
 
-/// The models whose routing rows are shown and summarised: the two slots, each resolved to the
-/// model in use — one row per distinct model, which is what a routing row is keyed by.
 pub(crate) fn routing_slots(config: &ConfigData) -> std::collections::BTreeSet<String> {
     [
         crate::config::resolve_or(
@@ -257,15 +233,13 @@ pub(crate) fn routing_slots(config: &ConfigData) -> std::collections::BTreeSet<S
     .collect()
 }
 
-/// Every non-secret setting's effective value, one line each, credentials left out and named in a
-/// closing line. A summary, not a dump: a catalogue is its count and first few models, no line runs
-/// past [`SUMMARY_LINE_BYTES`], and the login registration is not probed — [`get`] reads any one
-/// setting whole.
+/// Every non-secret setting's effective value, one line each, credentials named in a closing line.
+/// A summary: a catalogue is its count and first few models, and no line runs past
+/// [`SUMMARY_LINE_BYTES`].
 pub(crate) async fn list() -> String {
     summary(&CONFIG.snapshot()).await
 }
 
-/// [`list`] for one snapshot.
 async fn summary(config: &ConfigData) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -276,8 +250,8 @@ async fn summary(config: &ConfigData) -> String {
         );
         let _ = writeln!(out, "{}", crate::util::cut_bytes(&line, SUMMARY_LINE_BYTES));
     }
-    // One line per distinct slot model, which is what the routing rows are keyed by: a row for any
-    // other model is honoured by the router but is read with `get`, not here.
+    // One line per distinct slot model, which is what a routing row is keyed by; a row for any
+    // other model is read with `get`.
     for model in routing_slots(config) {
         let line = read_back_line(
             &format!("{PROVIDER_ORDER_PREFIX}{model}"),
@@ -297,17 +271,12 @@ async fn summary(config: &ConfigData) -> String {
     out
 }
 
-/// The product's own order when it has none for a model.
 const NO_BUILT_IN_ORDER: &str = "the product's own order (none for this model)";
 
-/// Why a stored priority order is inert: a custom chat endpoint does no provider routing. The
-/// read-back appends it, scoped to chat because a media model's order keeps applying — media
-/// always targets OpenRouter.
+/// Why a stored priority order is inert: a custom chat endpoint does no provider routing.
 const ROUTING_INERT: &str = " (inert for chat — a custom chat endpoint uses no provider routing)";
 
-/// A model's provider priority as the product actually uses it: the saved row, else the built-in
-/// list the row would fall back to. A custom chat endpoint has one provider and never consults
-/// these rows, so the read-back says the row is inert rather than reporting an order nothing reads.
+/// A model's provider priority as the product uses it: the saved row, else the built-in list.
 fn effective_order(config: &ConfigData, model: &str) -> String {
     let stored = config
         .model_routings
@@ -318,8 +287,8 @@ fn effective_order(config: &ConfigData, model: &str) -> String {
     order_answer(config, model, &stored)
 }
 
-/// The order a routing row prints once `value` is stored — the write's own answer, and the read-back
-/// when the row holds it. `""` clears the row, so the product's own order answers instead.
+/// The order a routing row prints once `value` is stored; `""` clears the row, so the product's own
+/// order answers instead.
 fn order_answer(config: &ConfigData, model: &str, value: &str) -> String {
     let order = match crate::config::trimmed_or_none(value) {
         Some(value) => value,
@@ -344,48 +313,36 @@ fn routing_answer(name: &str, cleared: bool, order: &str) -> String {
     }
 }
 
-/// How much a read-back says.
 #[derive(Clone, Copy)]
 enum Detail {
     /// One setting's value in full. `probe` also pays for the OS reads only a single-setting read
-    /// needs — start-at-login's login registration, a `launchctl` call on macOS and a registry read
-    /// on Windows.
+    /// needs.
     Full { probe: bool },
     /// One line of [`list`]: a catalogue is its count and first few models.
     Summary,
 }
 
 impl Detail {
-    /// One setting's value in full, without the OS reads only a single-setting read pays for —
-    /// what a write answers with, since it already knows the state it left.
+    /// One setting's value in full, without the OS reads — what a write answers with.
     const SETTLED: Self = Self::Full { probe: false };
 }
 
-/// How many models a summary names before it counts the rest.
 const SUMMARY_MODELS: usize = 4;
 
-/// The longest a model name runs inside a summary line, in bytes.
 const SUMMARY_MODEL_BYTES: usize = 40;
 
-/// The longest line [`list`] prints for one setting, whatever is stored. Bytes, the unit the
-/// tool-output budget is measured in: [`crate::util::cut_bytes`] holds the bound for a value of
-/// multi-byte characters too, so the whole summary fits
-/// [`crate::util::TOOL_OUTPUT_BUDGET_BYTES`] and arrives uncut.
+/// The longest line [`list`] prints for one setting, in bytes — the unit the tool-output budget
+/// uses, so [`crate::util::cut_bytes`] holds the bound and the whole summary arrives uncut.
 const SUMMARY_LINE_BYTES: usize = 200;
 
-/// The most a single read-back may run: the tool-output budget, which is what a whole answer has
-/// to fit. [`get`] promises one setting whole, so nothing is stored that could not come back
-/// within it.
+/// The most a single read-back may run: the tool-output budget [`get`]'s promise must fit.
 pub(crate) const MAX_READ_BACK_BYTES: usize = crate::util::TOOL_OUTPUT_BUDGET_BYTES;
 
-/// A provider write's answer: the value line every `set` answers with, then the report `setup`
-/// rendered. The one place the two are joined, so a test can measure the whole answer.
 pub(crate) fn answer_with_report(name: &str, shown: &str, report: &str) -> String {
     format!("{}\n{report}", read_back_line(name, shown))
 }
 
-/// Refuse an answer longer than [`MAX_READ_BACK_BYTES`]: the framework cuts anything past one
-/// read-back, so a value whose answer could not come back whole is refused rather than stored.
+/// Refuse an answer longer than [`MAX_READ_BACK_BYTES`], past which the framework cuts.
 fn ensure_answer_fits(name: &str, len: usize) -> anyhow::Result<()> {
     anyhow::ensure!(
         len <= MAX_READ_BACK_BYTES,
@@ -396,15 +353,12 @@ fn ensure_answer_fits(name: &str, len: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// [`ensure_answer_fits`] for a `name = value` read-back — what [`get`] prints and what a plain
-/// setting's write answers.
 fn ensure_reads_back_whole(name: &str, value: &str) -> anyhow::Result<()> {
     ensure_answer_fits(name, read_back_line(name, value).len())
 }
 
-/// Refuse a read whose answer would not fit [`MAX_READ_BACK_BYTES`]. A row another surface stored
-/// (the window, `setup`) can be longer than this one ever writes, and a refusal that says so is
-/// better than a value cut in half.
+/// Refuse a read whose answer would not fit: a row another surface stored can be longer than this
+/// one writes, and a refusal that says so beats a value cut in half.
 fn whole_read(name: &str, line: String) -> anyhow::Result<String> {
     anyhow::ensure!(
         line.len() <= MAX_READ_BACK_BYTES,
@@ -415,9 +369,8 @@ fn whole_read(name: &str, line: String) -> anyhow::Result<String> {
     Ok(line)
 }
 
-/// The same bound for a write's answer, which carries the report of what the write did. The write
-/// has already landed when the answer is composed, so the refusal says that: cutting the report
-/// would lose its tail, and silence about the write would be worse.
+/// The same bound for a write's answer: the write has already landed, so a cut would lose the
+/// report's tail.
 fn whole_answer(name: &str, answer: String) -> anyhow::Result<String> {
     anyhow::ensure!(
         answer.len() <= MAX_READ_BACK_BYTES,
@@ -430,8 +383,8 @@ fn whole_answer(name: &str, answer: String) -> anyhow::Result<String> {
 }
 
 impl Setting {
-    /// The effective value, defaults resolved. The match is exhaustive: a setting with no
-    /// read-back is a compile error.
+    /// The effective value, defaults resolved. The match is exhaustive: a setting with no read-back
+    /// is a compile error.
     async fn describe(self, config: &ConfigData, detail: Detail) -> String {
         use std::fmt::Write as _;
         match self {
@@ -500,7 +453,7 @@ impl Setting {
     }
 }
 
-/// A switch's line: `on` plus the durable reason it cannot act on this host, when there is one.
+/// A switch's line: `on` plus the durable reason it cannot act on this host.
 fn switch_line(on: bool, inert: Option<&'static str>) -> String {
     match (on, inert) {
         (true, Some(reason)) => format!("on (inert — {})", as_clause(reason)),
@@ -508,8 +461,8 @@ fn switch_line(on: bool, inert: Option<&'static str>) -> String {
     }
 }
 
-/// A status sentence as a clause after "inert —": the same words the row shows, lowercased at the
-/// start, so one literal serves both places.
+/// A status sentence as a clause after "inert —", lowercased at the start so one literal serves
+/// both.
 fn as_clause(sentence: &str) -> String {
     let mut chars = sentence.chars();
     chars.next().map_or_else(String::new, |first| {
@@ -551,16 +504,12 @@ fn describe_search(config: &ConfigData) -> String {
 }
 
 /// The start-at-login read-back: the owner's decision, whether the login registration is really in
-/// place, and — on a build that cannot register — that the decision is inert beside them, since the
-/// machine may still carry a registration an earlier published copy made.
-///
-/// The registration is an OS read (`launchctl` on macOS, the registry on Windows), so only a
-/// single-setting read pays for it.
+/// place, and — on a build that cannot register — that the decision is inert, since the machine may
+/// still carry an earlier copy's registration.
 async fn describe_autolaunch(config: &ConfigData, detail: Detail) -> String {
     let decision = crate::config::flag_on(config.autolaunch.as_deref());
     match detail {
-        // The mask that overrides the registration comes from the same read, so the switch cannot
-        // describe two hosts.
+        // The mask comes from the same read, so the switch cannot describe two hosts.
         Detail::Full { probe: true } => {
             autolaunch_line(decision, read_login_registration().await.into())
         }
@@ -568,9 +517,8 @@ async fn describe_autolaunch(config: &ConfigData, detail: Detail) -> String {
     }
 }
 
-/// The login registration as far as it is known: not read at all — the summary, or a write that
-/// already has the OS's answer — read but unanswered, the OS's own answer, or a masked service unit,
-/// which registers nothing at login whatever the OS says about a stale enablement.
+/// The login registration as far as it is known: not read, read but unanswered, the OS's own
+/// answer, or a masked service unit that registers nothing at login.
 #[derive(Clone, Copy)]
 enum Registration {
     NotRead,
@@ -597,9 +545,7 @@ impl From<crate::autostart::LoginRead> for Registration {
     }
 }
 
-/// The start-at-login line, shared by the read-back and the write so the two cannot describe the
-/// same switch differently: the decision, the login registration when it was read, and the inert
-/// suffix a build that cannot register carries.
+/// The start-at-login line, shared by the read-back and the write so the two cannot disagree.
 fn autolaunch_line(decision: bool, registration: Registration) -> String {
     use std::borrow::Cow;
     use std::fmt::Write as _;
@@ -632,8 +578,6 @@ fn resolved(stored: Option<&str>, fallback: &str) -> String {
     }
 }
 
-/// A catalogue's read-back: the models in use, or the default model. A summary names the count and
-/// the first few; [`get`] reads the whole list.
 fn catalogue_line(stored: Option<&str>, fallback: &str, detail: Detail) -> String {
     let Some(models) = stored
         .map(crate::config::parse_newline_list)
@@ -661,18 +605,16 @@ fn catalogue_line(stored: Option<&str>, fallback: &str, detail: Detail) -> Strin
     line
 }
 
-/// Set one setting and report what it did; the change lands at once, with nothing left for a
-/// restart. A value whose read-back would not fit one whole answer is refused before anything is
-/// written, and an answer that would not fit — a provider write's own report — is refused rather
-/// than cut.
+/// Set one setting and report what it did; the change lands at once. A value whose read-back would
+/// not fit one whole answer is refused before anything is written.
 pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
     let name = name.trim();
     let value = value.trim();
     let answer = if let Some(model) = order_model(name) {
         let model = model.trim();
         anyhow::ensure!(!model.is_empty(), "{}", provider_order_usage());
-        // The answer is measured before the write: `name = order`, or `name cleared — …` when the
-        // row is emptied, with the inert sentence a custom chat endpoint appends.
+        // The answer is measured before the write, with the inert sentence a custom chat endpoint
+        // appends.
         let planned = routing_answer(
             name,
             value.is_empty(),
@@ -680,8 +622,7 @@ pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
         );
         ensure_answer_fits(name, planned.len())?;
         let stored = crate::config::persist_settled_routing_order(model, value).await?;
-        // The effective order, not the row: a cleared row falls back to the product's own order,
-        // and a custom chat endpoint makes either inert — `get` says the same thing.
+        // The effective order, not the row: a cleared row falls back to the product's own order.
         routing_answer(
             name,
             stored.is_empty(),
@@ -693,15 +634,11 @@ pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
             .set(value)
             .await?
     };
-    // A provider write appends a report whose own error text is unbounded, so the answer is
-    // checked here too — refused, never cut, since a cut would lose the report's tail.
     whole_answer(name, answer)
 }
 
 impl Setting {
-    /// Write the setting. A name that is not a [`Setting`] never reaches this; every variant either
-    /// has its own arm — the ones with something to apply — or is stored as its own row by the
-    /// fallback.
+    /// Write the setting. A variant with nothing to apply is stored as its own row by the fallback.
     async fn set(self, value: &str) -> anyhow::Result<String> {
         // Only a value `get` prints whole has to fit one answer: a credential reads back as a hint
         // whatever it holds.
@@ -709,9 +646,7 @@ impl Setting {
             ensure_reads_back_whole(self.name(), value)?;
         }
         match self {
-            // The provider's rows are written by [`crate::setup`], which validates them; this route
-            // only forwards the two values it can carry. Neither is cleared here: `setup` refuses a
-            // blank key, and settling the endpoint back is its own explicit request.
+            // The provider's rows are written by [`crate::setup`], which validates them.
             Self::ProviderKey | Self::ProviderEndpoint => {
                 anyhow::ensure!(
                     !value.is_empty(),
@@ -724,17 +659,15 @@ impl Setting {
                     }
                 );
                 let report = crate::setup::run(&serde_json::json!({ self.name(): value })).await?;
-                // The value first, the way every other `set` answers, so a caller need not read
-                // prose for it; `setup`'s own report follows, because its warnings (a key the
-                // platform refused, an endpoint that does not answer) are what it did.
+                // The value first, the way every other `set` answers; `setup`'s own report follows.
                 Ok(answer_with_report(
                     self.name(),
                     &settled_description(self).await,
                     &report,
                 ))
             }
-            // A custom endpoint's key names nothing on its own: `setup` writes it with the endpoint
-            // it belongs to, and refuses it alone — so this route says where it is written.
+            // A custom endpoint's key names nothing on its own: `setup` writes it with its
+            // endpoint.
             Self::ProviderEndpointKey => bail!(
                 "usage: `provider_endpoint_key` is written with its endpoint — call `setup` with \
                  both `provider_endpoint` and `provider_endpoint_key` (see the `reference` action)"
@@ -750,40 +683,35 @@ impl Setting {
             Self::TtsEnabled => set_switch(self, value, apply_speech_output_toggle).await,
             Self::Autoupdate => set_autoupdate(value).await,
             Self::Autolaunch => set_autolaunch(value).await,
-            // Every other setting is a stored string with nothing to apply beyond its row.
             other => set_stored_string(other, value).await,
         }
     }
 }
 
 /// What [`get`] answers for `setting`: its effective value, defaults resolved. Every write answers
-/// with this too, so the read-back request is defined once.
+/// with this too.
 async fn settled_description(setting: Setting) -> String {
     setting.describe(&CONFIG.snapshot(), Detail::SETTLED).await
 }
 
-/// The [`get`] line for `setting`: its name and the value in use.
 async fn settled_line(setting: Setting) -> String {
     read_back_line(setting.name(), &settled_description(setting).await)
 }
 
-/// A setting whose whole effect is its row: persist it and report the effective value — masked for
-/// a credential, and the value in use afterwards when the call cleared it.
+/// A setting whose whole effect is its row: persist it and report the effective value.
 async fn set_stored_string(setting: Setting, value: &str) -> anyhow::Result<String> {
     crate::config::persist_settled_string_field(setting.name(), value).await?;
     Ok(settled_line(setting).await)
 }
 
-/// How many models a catalogue takes, and how long one name may be. A model-driven `set` could
-/// otherwise store an arbitrarily long row and force a catalogue lookup per entry.
+/// How many models a catalogue takes, and how long one name may be: a model-driven `set` could
+/// otherwise store an arbitrarily long row.
 const MAX_CATALOGUE_ENTRIES: usize = 32;
 const MAX_MODEL_NAME_CHARS: usize = 128;
 
-/// A media catalogue: newline- or comma-separated model names; empty restores the default.
-///
-/// Image models are checked against the catalogue and a model it does not hold is REFUSED; the
-/// check itself fails open when the catalogue cannot be reached, so an outage never blocks a save.
-/// Video models are a free list.
+/// A media catalogue: newline- or comma-separated model names; empty restores the default. Image
+/// models are checked against the catalogue and one it does not hold is REFUSED, but the check
+/// fails open, so an outage never blocks a save. Video models are a free list.
 async fn set_catalogue(setting: Setting, value: &str, validate: bool) -> anyhow::Result<String> {
     let name = setting.name();
     let models: Vec<String> = value
@@ -809,8 +737,7 @@ async fn set_catalogue(setting: Setting, value: &str, validate: bool) -> anyhow:
             long.chars().count()
         );
     }
-    // The answer joins with `, `, and so does `get` — the bound is measured on what both print,
-    // not on the raw input, whose separators may be newlines.
+    // The answer joins with `, `, and so does `get`, so the bound is measured on what both print.
     let joined = models.join(", ");
     ensure_reads_back_whole(name, &joined)?;
     if validate {
@@ -832,8 +759,7 @@ async fn set_catalogue(setting: Setting, value: &str, validate: bool) -> anyhow:
     })
 }
 
-/// A local Telegram Bot API server's credential: shape-checked before the row is written. Only the
-/// value being written is judged — the other half of the pair may still be unset — and an empty
+/// A local Telegram Bot API server's credential: shape-checked before the row is written; an empty
 /// value clears the row.
 async fn set_telegram_credential(setting: Setting, value: &str) -> anyhow::Result<String> {
     if !value.is_empty() {
@@ -871,11 +797,9 @@ async fn set_search_provider(value: &str) -> anyhow::Result<String> {
     Ok(settled_line(Setting::WebSearchProvider).await)
 }
 
-/// The local Bot API mode is an action, not a value: it journals a switch and answers at once.
-/// The credentials must be in place first, and the bot token too — the switch has nothing to
-/// move without one. The answer never claims a switch that was not started: asking for the side
-/// already in force is settled, and says so; and the side being served is read BEFORE the request,
-/// so "until it arrives" cannot be contradicted by a switch that already finished.
+/// The local Bot API mode is an action, not a value: it journals a switch and answers at once. The
+/// credentials and the bot token must be in place first. The answer never claims a switch that was
+/// not started, and the side being served is read BEFORE the request.
 async fn set_local_mode(value: &str) -> anyhow::Result<String> {
     let Some(target) = crate::telegram_bot_api::Mode::parse(value) else {
         bail!(
@@ -900,7 +824,6 @@ async fn set_local_mode(value: &str) -> anyhow::Result<String> {
     }
 }
 
-/// A switch's write: apply it, then answer with the same line [`get`] reads.
 async fn set_switch<F, Fut>(setting: Setting, value: &str, apply: F) -> anyhow::Result<String>
 where
     F: FnOnce(bool) -> Fut,
@@ -926,7 +849,6 @@ async fn set_autoupdate(value: &str) -> anyhow::Result<String> {
     )
     .await?;
     if enabled {
-        // A switch back on must take effect now, not at the next ten-minute tick.
         crate::self_update::nudge_update_tick();
     }
     Ok(read_back_line(CONFIG_KEY_AUTOUPDATE, on_off(enabled)))
@@ -941,12 +863,10 @@ async fn set_autolaunch(value: &str) -> anyhow::Result<String> {
         );
     }
     // The decision is saved before the registration is applied, so a refused registration leaves
-    // the choice standing — but the setting did not take effect, so the call fails and says both
-    // halves rather than reporting a switch it could not throw. A save that never landed is its
-    // own failure: nothing was kept, so the answer must not claim otherwise.
+    // the choice standing — but the call fails and says both halves. A save that never landed is
+    // its own failure: nothing was kept, so the answer must not claim otherwise.
     match apply_autolaunch(enabled).await {
-        // The same line the read-back answers, the OS's own answer included — `unknown` when it
-        // did not say.
+        // The same line the read-back answers, the OS's own answer included.
         Ok(registered) => Ok(read_back_line(
             CONFIG_KEY_AUTOLAUNCH,
             &autolaunch_line(enabled, registered.into()),
@@ -973,15 +893,12 @@ async fn set_autolaunch(value: &str) -> anyhow::Result<String> {
 
 // --- Switch side effects ------------------------------------------------------------------
 
-/// One switch is applied at a time — the row it writes and the pipeline it moves — so two rapid
-/// toggles cannot interleave one's write with the other's move: whichever runs last settles both
-/// halves together, and the pipeline always agrees with the stored value.
+/// One switch is applied at a time — its row and the pipeline it moves — so two rapid toggles
+/// cannot interleave.
 static SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Move the voice pipeline to `enabled`: its own state first (it survives a pipeline restart), then
-/// the command. Nothing reads whether a pipeline was there to take the command — one that is not
-/// running reads the stored state when it starts, so "not running" is not "off", and the read-back
-/// reports only what it can prove ([`crate::audio::no_audio_on_host`]).
+/// Move the voice pipeline to `enabled`: its own state first (it survives a restart), then the
+/// command. "Not running" is not "off": a pipeline that starts later reads the stored state.
 pub(crate) fn sync_voice_state(enabled: bool) {
     crate::audio::voice::set_enabled(enabled);
     let _ = crate::audio::voice::send_command(if enabled {
@@ -991,8 +908,8 @@ pub(crate) fn sync_voice_state(enabled: bool) {
     });
 }
 
-/// The wake-word switch: one refusal — an enrolment the current encoder cannot score refuses to
-/// turn on — then the row, then the pipeline.
+/// The wake-word switch: one refusal — an enrolment the current encoder cannot score — then the
+/// row, then the pipeline.
 pub(crate) async fn apply_voice_toggle(enabled: bool) -> Result<(), String> {
     let _applied = SWITCH.lock().await;
     if enabled && crate::audio::voice::enrollment_unusable() {
@@ -1008,18 +925,14 @@ pub(crate) async fn apply_voice_toggle(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The spoken-replies switch: the row, then the audio output and the model load-or-fetch chain
-/// when turning on. What the host can do about it is the read-back's to report
-/// ([`crate::audio::no_audio_on_host`]), not this helper's to guess.
+/// The spoken-replies switch: the row, then the audio output and the model chain when turning on.
 pub(crate) async fn apply_speech_output_toggle(enabled: bool) -> Result<(), String> {
     let _applied = SWITCH.lock().await;
     write_switch_row(CONFIG_KEY_TTS_ENABLED, enabled).await?;
     if !enabled {
         return Ok(());
     }
-    // One attempt now, on a blocking thread, so the row and the next phrase see its result. What a
-    // failure means is the recovery loop's: it climbs while the switch is on, and stops for good if
-    // the OS refused access.
+    // One attempt now, on a blocking thread, so the row and the next phrase see its result.
     let _ = tokio::task::spawn_blocking(crate::audio::output::ensure_audio_output).await;
     if crate::speech::synth::state() != crate::util::model_state::ModelState::Ready {
         crate::speech::synth::retry();
@@ -1040,8 +953,7 @@ async fn write_switch_row(key: &str, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The OS's own answer on the login registration, read together with the mask that overrides it so
-/// the two come from one look at the host.
+/// The OS's own answer on the login registration, read together with the mask that overrides it.
 pub(crate) async fn read_login_registration() -> crate::autostart::LoginRead {
     tokio::task::spawn_blocking(crate::autostart::read_login)
         .await
@@ -1071,14 +983,13 @@ async fn register_at_login(enabled: bool) -> Result<Option<bool>, String> {
         .map_err(|e| format!("the login registration could not be changed: {e:#}"))
 }
 
-/// Why start-at-login did not take effect, and whether the decision landed before it failed.
+/// Why start-at-login did not take effect, and whether the decision had already landed.
 pub(crate) struct AutolaunchFailure {
     saved: bool,
     pub(crate) message: String,
 }
 
-/// Save the decision, then apply it to the OS login registration; either half can fail with its
-/// own message. `Ok` carries the OS's answer on the registration.
+/// Save the decision, then apply it to the OS login registration; either half can fail.
 pub(crate) async fn apply_autolaunch(enabled: bool) -> Result<Option<bool>, AutolaunchFailure> {
     if let Err(message) = save_autolaunch(enabled).await {
         return Err(AutolaunchFailure {
@@ -1098,8 +1009,6 @@ pub(crate) async fn apply_autolaunch(enabled: bool) -> Result<Option<bool>, Auto
 mod tests {
     use super::*;
 
-    /// A credential's read-back is a hint and never the value — the rule the whole surface turns
-    /// on, tested on the one function that decides it.
     #[test]
     fn a_credential_read_back_is_a_hint_and_never_the_value() {
         assert_eq!(mask(None), "not set");
@@ -1111,8 +1020,6 @@ mod tests {
         assert!(!masked.contains(key) && !masked.contains("0123456789"));
     }
 
-    /// The summary names every non-credential setting and no credential's value, so `list` cannot
-    /// quietly drop a setting or leak one.
     #[tokio::test]
     #[serial_test::serial(config_persist)]
     async fn the_summary_names_every_setting_but_no_credential() {
@@ -1129,13 +1036,10 @@ mod tests {
         }
     }
 
-    /// The summary is a summary: whatever is stored — a value of the widest characters included —
-    /// it arrives whole on the Assistant's route, and a catalogue is its count and first few
-    /// models. `get` has the whole value.
     #[tokio::test]
     async fn the_summary_fits_the_tool_output_budget() {
-        // Four bytes per character: a budget measured in characters would pass here while the
-        // bytes overflowed, which is exactly what must not happen.
+        // Four bytes per character: a character-measured budget would pass while the bytes
+        // overflowed.
         let wide = "😀";
         assert_eq!(
             wide.len(),
@@ -1186,7 +1090,6 @@ mod tests {
         );
         assert!(line.contains('…'), "and marks the rest as left out: {line}");
 
-        // One entry is one model, not "1 models".
         let single = summary(&ConfigData {
             image_gen_models: Some("acme/image".to_string()),
             ..ConfigData::STRUCT_FIELDS_DEFAULT
@@ -1198,9 +1101,6 @@ mod tests {
         );
     }
 
-    /// A value longer than one read-back can deliver is refused before anything is stored: `get`
-    /// promises the value whole, so a row it could never return that way must not exist. Four-byte
-    /// characters are what makes the bound a byte bound — the same value in ASCII would fit.
     #[tokio::test]
     #[serial_test::serial(config_persist)]
     async fn a_value_too_long_to_read_back_is_refused() {
@@ -1225,7 +1125,6 @@ mod tests {
         assert!(hint.len() < 64, "a credential reads back as a hint: {hint}");
         set("exa_key", "").await.expect("settle the key");
 
-        // Nothing was stored, so the read-back is still the built-in default.
         assert!(
             get("manager_model").await.unwrap().contains("(default)"),
             "a refused value never lands"

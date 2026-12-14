@@ -1,49 +1,25 @@
-//! The self-hosted Telegram Bot API server — the optional mode in which the bot
-//! is served by a server this product installs, supervises and updates itself
-//! instead of Telegram's cloud API.
+//! The self-hosted Telegram Bot API server — the optional mode in which the bot is served by a
+//! server this product installs, supervises and updates itself instead of Telegram's cloud API.
 //!
-//! Why it exists: the cloud caps a bot at 20 MB per download and 50 MB per
-//! upload, so a video, archive or document above those arrives refused. A local
-//! server has no download cap and accepts uploads up to 2000 MB, which is the
-//! whole point of the switch.
+//! Why: the cloud caps a bot at 20 MB per download and 50 MB per upload; a local server has no
+//! download cap and accepts uploads up to 2000 MB, which is the point of the switch.
 //!
-//! ## The durable decision
+//! `config_kv.telegram_local_server` is the decision (`"local"`/`"cloud"`), and
+//! `config_kv.telegram_local_migration` the journal of an unfinished switch. Both are written
+//! before the first step runs, so a kill or a reboot resumes where the switch stopped
+//! ([`migrate`]).
 //!
-//! `config_kv.telegram_local_server` is the decision (`"local"`/`"cloud"`) and
-//! `config_kv.telegram_local_migration` is the journal of a switch that has not
-//! finished. Both are written before the first step runs, so a kill, a crash or
-//! a reboot resumes exactly where the switch stopped ([`migrate`]) — no state
-//! exists in which the product has forgotten that a switch was in progress.
+//! [`server`] owns the process: adopted or stopped at boot, probed every minute, restarted with
+//! backoff, stopped on the way out. The record proves itself by its process start time before its
+//! pid is used. Two pollers on one bot token split its updates, so a surviving process is never
+//! joined by a second one.
 //!
-//! ## One server, always
-//!
-//! [`server`] owns the process: started with the service, adopted or stopped at
-//! boot when a previous process survived, probed every minute, restarted with
-//! backoff, and stopped on the way out. The record proves itself by its process
-//! start time before anything is done with its pid — an unprovable record is
-//! dropped and its pid left alone; a port is only ever used for a process proven
-//! that way, and a fresh one is chosen for each start. Two pollers on one bot
-//! token split its updates, so a surviving process is never joined by a second one.
-//!
-//! ## What the transport uses
-//!
-//! [`serving_mode`] follows the side the bot is physically on: the journal records
-//! where the switch started and the two irreversible facts (leaving the cloud,
-//! leaving the local server), and nothing else can move the transport. A request
-//! for the direction already under way keeps that origin; the opposite one begins a
-//! journey from the side the bot is on now.
-//! [`local_endpoint`] is the only endpoint a listener may use in [`Mode::Local`],
-//! and it is published only once the bot has actually arrived there. There is
-//! deliberately no fallback to the cloud: once the bot has left it, a cloud call
-//! would log it back in and split its updates.
-//!
-//! ## What the interface is told
-//!
-//! [`Health`] reports installing, starting and failures, and nothing else: a
-//! local server that is installed and answering has no state word, because "the
-//! process answers" says nothing about Telegram and a bot nobody writes to is not
-//! a fault. A failure carries its reason. A switch waiting for the owner keeps its
-//! own cause in the journal, so it survives a restart and is not overwritten by a later probe.
+//! [`serving_mode`] follows the side the bot is physically on: the journal records where the switch
+//! started and the two irreversible facts, and nothing else moves the transport. [`local_endpoint`]
+//! is the only endpoint a listener may use in [`Mode::Local`], published only once the bot has
+//! arrived; there is deliberately no cloud fallback, since a cloud call would log the bot back in.
+//! [`Health`] reports installing, starting and failures only: a bot nobody writes to is not a
+//! fault.
 
 mod install;
 mod migrate;
@@ -65,8 +41,7 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
-    /// The mode a stored value names, strictly: anything else names none. A
-    /// journal target that cannot be read must not be guessed at.
+    /// The mode a stored value names, strictly; anything else names none.
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value.trim() {
             value if value.eq_ignore_ascii_case("local") => Some(Mode::Local),
@@ -75,8 +50,8 @@ impl Mode {
         }
     }
 
-    /// The configured mode, which falls back to the cloud: an absent or unreadable
-    /// setting means the owner never asked for anything else.
+    /// The configured mode, falling back to the cloud: an absent setting means nothing else was
+    /// asked.
     pub(super) fn from_value(value: Option<&str>) -> Self {
         value.and_then(Self::parse).unwrap_or(Mode::Cloud)
     }
@@ -97,16 +72,10 @@ pub(crate) fn serving_mode() -> Mode {
     serving_from(configured_mode(), migrate::current().as_ref())
 }
 
-/// The mode the transport serves, derived from the durable decision and the
-/// pending switch — never from the mode a switch is heading to.
-///
-/// A switch is a journey between two sides, and the bot is physically on one of
-/// them at every moment: on the side it started from until the journal records
-/// that it left, on the other one after. That is why the journal keeps the
-/// starting side: a switch back starts from the local server with neither fact
-/// recorded, which the target alone cannot tell from a switch that has not yet
-/// left the cloud. Nothing else can move the transport, so a killed switch can
-/// never route it to a server the bot is not on.
+/// The mode the transport serves, from the durable decision and the pending switch — never from the
+/// mode a switch heads to. The bot is on the starting side until the journal records that it left,
+/// which is why the journal keeps that side: a switch back starts from local with neither fact
+/// recorded, which the target alone cannot tell from one still in the cloud.
 fn serving_from(configured: Mode, switch: Option<&migrate::Journal>) -> Mode {
     let Some(switch) = switch else {
         return configured;
@@ -136,12 +105,9 @@ pub(crate) enum Health {
     Down,
 }
 
-/// The feature's state, read by the Settings page at render time.
-///
-/// Two kinds of field live here. `target`, `serving`, `migrating`, `blocked` and
-/// `credentials_set` are derived by [`status`] from the journal and the config on
-/// every read, so a stored value of theirs means nothing; the rest is what the
-/// supervisor last observed and is stored between reads.
+/// The feature's state, read by the Settings page. `target`, `serving`, `migrating`, `blocked` and
+/// `credentials_set` are derived by [`status`] on every read, so a stored value of theirs means
+/// nothing; the rest is what the supervisor last observed.
 #[derive(Clone, Debug)]
 pub(crate) struct Status {
     pub(crate) target: Mode,
@@ -150,7 +116,6 @@ pub(crate) struct Status {
     pub(crate) last_error: Option<String>,
     pub(crate) port: Option<u16>,
     pub(crate) migrating: bool,
-    /// Why the switch is waiting for the owner, when it is.
     pub(crate) blocked: Option<String>,
     pub(crate) credentials_set: bool,
 }
@@ -176,14 +141,9 @@ fn status_cell() -> &'static std::sync::Mutex<Status> {
     STATUS.get_or_init(|| std::sync::Mutex::new(Status::idle()))
 }
 
-/// The current state.
-///
-/// The stored fields (health, port, last error) come from the running
-/// supervisor; the switch's facts are derived here, once per call, from the one
-/// journal read. A pending switch stays `migrating` while it is blocked too: it is
-/// waiting for the owner, not finished. A journal whose only remaining work is the
-/// chat message ([`migrate::Journal::finishing`]) is not migrating — nothing about
-/// the bot is in flight.
+/// The current state. Stored fields come from the supervisor; the switch's facts are derived here
+/// from the one journal read. A blocked switch stays `migrating` — waiting, not finished — while
+/// one whose only work is the chat message is not migrating.
 pub(crate) fn status() -> Status {
     let switch = migrate::current();
     let mut snapshot = status_cell().lock().unwrap_poison().clone();
@@ -202,8 +162,6 @@ pub(crate) fn status() -> Status {
         snapshot.health = Health::Cloud;
         snapshot.port = None;
     } else if snapshot.health == Health::Cloud {
-        // The idle value: a local mode whose server has not been observed yet is
-        // starting, never the cloud's.
         snapshot.health = Health::Starting;
     }
     snapshot
@@ -217,16 +175,13 @@ fn set_status(update: impl FnOnce(&mut Status)) {
     crate::runtime_events::publish(crate::runtime_events::RuntimeEvent::TelegramLocal);
 }
 
-/// The server's Bot API base, when it is serving.
-///
-/// `None` in local mode means no endpoint exists right now, and a listener must
-/// not run at all — pointing it at the cloud would undo the switch.
+/// The server's Bot API base, when it is serving. `None` in local mode means no endpoint exists and
+/// a listener must not run: pointing it at the cloud would undo the switch.
 pub(crate) fn local_endpoint() -> Option<String> {
     let port = status_cell().lock().unwrap_poison().port?;
     Some(format!("http://127.0.0.1:{port}"))
 }
 
-/// The server's own directory tree: the only place a local-mode hand-over may come from.
 pub(crate) fn incoming_files_dir() -> Option<std::path::PathBuf> {
     server::download_root()
 }
@@ -245,9 +200,7 @@ fn credentials_set() -> bool {
     validate_credentials(&api_id, &api_hash).is_ok()
 }
 
-/// The per-field shape problems of a pasted pair, each under the field it is
-/// about. Shape only — whether Telegram accepts the pair is decided at the first
-/// real login, and is reported as the cause Telegram names.
+/// The per-field shape problems of a pasted pair, each under its field.
 pub(crate) fn credential_problems(
     api_id: &str,
     api_hash: &str,
@@ -255,18 +208,15 @@ pub(crate) fn credential_problems(
     (parse_api_id(api_id).err(), parse_api_hash(api_hash).err())
 }
 
-/// Both fields of a well-formed pair. Shape only — whether Telegram accepts the
-/// pair is decided at the first real login, and is reported as the cause Telegram
-/// names. The values a switch launches are [`credentials`]'s.
+/// Both fields of a well-formed pair. Shape only: whether Telegram accepts it is decided at the
+/// first real login.
 pub(crate) fn validate_credentials(api_id: &str, api_hash: &str) -> Result<(), String> {
     parse_api_id(api_id)?;
     parse_api_hash(api_hash)
 }
 
-/// `api_id` as the server takes it, or what is wrong with it. Shape only: an empty
-/// field, a pasted sentence, a number too large for the protocol. This is also the
-/// rule for writing that field alone, where the other half of the pair may still be
-/// unset — a caller judging one field reads its error.
+/// `api_id` as the server takes it, or what is wrong with it. Shape only, and also the rule for
+/// writing that field alone, where the other half may still be unset.
 pub(crate) fn parse_api_id(api_id: &str) -> Result<(), String> {
     let api_id = api_id.trim();
     if api_id.is_empty() {
@@ -314,9 +264,7 @@ const UPDATE_INTERVAL: Duration = Duration::from_hours(1);
 
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_hours(1);
 
-/// Restart delays after a failed start. A start that keeps failing settles at one
-/// attempt an hour instead of spinning; a server that dies between ticks is
-/// restarted on the liveness tick, which is once a minute at worst.
+/// Restart delays after a failed start: one that keeps failing settles at an attempt an hour.
 const RESTART_BACKOFF: [Duration; 4] = [
     Duration::from_secs(5),
     Duration::from_secs(30),
@@ -331,15 +279,12 @@ static FAILURE_NOTIFIED: AtomicBool = AtomicBool::new(false);
 
 static UPDATE_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// One update check at a time: a download outlasting the interval must not be
-/// started beside itself.
+/// One update check at a time: a download outlasting the interval must not run beside itself.
 static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// Prepare the server for this start: adopt or stop what a previous run left,
-/// finish a switch that did not, and start a server the current mode needs.
-///
-/// Called before the Telegram channel is built, so a bot whose mode is local is
-/// only ever started against a server that exists.
+/// Prepare the server for this start — adopt or stop what a previous run left, finish an
+/// interrupted switch, start what the mode needs — before the channel is built, so a local-mode bot
+/// is only started against a server that exists.
 pub async fn prepare_for_boot() -> Boot {
     server::adopt_or_reap().await;
     if let Some(instance) = server::read_record()
@@ -361,9 +306,6 @@ pub async fn prepare_for_boot() -> Boot {
     {
         report_failure(&reason);
     }
-    // One question, the same one the channel itself answers when it is built from
-    // the config: the cloud always has a base, the local mode only once a server
-    // has published its endpoint. The supervisor is what closes the gap.
     if serving_mode() == Mode::Local && local_endpoint().is_none() {
         Boot::Waiting
     } else {
@@ -418,10 +360,7 @@ fn api_cause(reason: &str) -> &str {
         .map_or(reason, |(_, cause)| cause)
 }
 
-/// Send one chat notice to the owner, on the channels the account is bound to.
-///
-/// Best-effort: `false` means the owner could not be reached, and only the caller knows whether
-/// that is worth persisting.
+/// Send one chat notice to the owner, best-effort.
 async fn send_owner_notice(text: &str) -> bool {
     match crate::channels::notify_user(crate::users::ADMIN_USER_NAME, text).await {
         Ok(crate::channels::Delivery::Delivered) => true,
@@ -436,17 +375,13 @@ async fn send_owner_notice(text: &str) -> bool {
     }
 }
 
-/// Whether a local login was refused because Telegram rejected the pasted pair —
-/// the one outcome that only re-entering it can fix.
-///
-/// The server answers in about a second with `Unauthorized: invalid
-/// api-id/api-hash`; retrying with the same values cannot succeed, and the owner
-/// has to correct them. The shape problems the switch blocks on before it starts
-/// name the pair the other way round (`api_id`, `api_hash`), and those are the
-/// same repair: nothing else can change either field.
+/// Whether a local login was refused because Telegram rejected the pasted pair — the one outcome
+/// only re-entering it can fix: the server answers `Unauthorized: invalid api-id/api-hash`, and
+/// retrying the same values cannot succeed. The shape problems the switch blocks on before it
+/// starts name the pair the other way round (`api_id`, `api_hash`) — the same repair.
 pub(crate) fn credentials_rejected(reason: &str) -> bool {
-    // Only the pair's own words: a wrong bot token also answers `Unauthorized`,
-    // and the remedy for that is the token field, not this dialog.
+    // Only the pair's own words: a wrong bot token also answers `Unauthorized`, with another
+    // remedy.
     let reason = reason.to_ascii_lowercase();
     reason.contains("api-id")
         || reason.contains("api-hash")
@@ -454,9 +389,8 @@ pub(crate) fn credentials_rejected(reason: &str) -> bool {
         || reason.contains("api_hash")
 }
 
-/// Ask for the bot to be served from `target`. `false` means nothing was started because that
-/// side is already in force — a second cutover would log the bot out of the cloud again while it
-/// is being served locally — so a caller reporting the call must not announce a switch.
+/// Ask for the bot to be served from `target`. `false` means that side is already in force, so a
+/// caller must not announce a switch.
 pub(crate) async fn request_switch(target: Mode) -> anyhow::Result<bool> {
     if target == Mode::Local {
         if CONFIG.telegram_bot_token().is_none() {
@@ -465,10 +399,9 @@ pub(crate) async fn request_switch(target: Mode) -> anyhow::Result<bool> {
         let (api_id, api_hash) = credentials();
         validate_credentials(&api_id, &api_hash).map_err(anyhow::Error::msg)?;
     }
-    // Liveness is the supervisor's business: asking for the mode that is already
-    // in force must not run the switch again — a second cutover would log the bot
-    // out of the cloud a second time while it is being served locally. A finished
-    // switch whose chat message is still pending is settled too: its own notice is on its way.
+    // Asking for the mode already in force must not run the switch again: a second cutover would
+    // log the bot out of the cloud a second time. A finished switch whose chat message is pending
+    // is settled.
     let settled = configured_mode() == target && (!migrate::pending() || migrate::finishing());
     if settled {
         return Ok(false);
@@ -477,15 +410,10 @@ pub(crate) async fn request_switch(target: Mode) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// The supervisor: keeps the server alive, updated and clean, and finishes any
-/// switch a crash interrupted.
-///
-/// Its whole cost when everything is fine is one tokenless request a minute, and
-/// a `getMe` every five minutes to catch a server that answers but refuses the bot.
+/// The supervisor: keeps the server alive, updated and clean, and finishes an interrupted switch.
+/// Its cost when all is well is one request a minute.
 pub async fn run_supervisor() {
     let mut backoff = 0usize;
-    // `None` means nothing is scheduled: the steady state wakes on the liveness
-    // minute alone, and only a restart that failed wakes the loop earlier.
     let mut retry_at: Option<tokio::time::Instant> = None;
     let mut reachability_at = tokio::time::Instant::now();
     let mut update_at = tokio::time::Instant::now();
@@ -504,13 +432,9 @@ pub async fn run_supervisor() {
         if !crate::shutdown::sleep_or_shutdown(wait).await {
             break;
         }
-        // A switch in flight owns the server: it starts, restarts and removes the
-        // process on its own, so the supervisor stays out of its way until it is
-        // done. A switch *waiting for the owner* is different — whatever serves the
-        // bot meanwhile still has to be kept alive, or the state that needs the
-        // owner's help would also take the bot down with it. It is reconsidered
-        // slowly: a cause that is gone clears by itself, and one that is not costs
-        // one attempt an hour.
+        // A switch in flight owns the server, so the supervisor stays out of its way. A switch
+        // waiting for the owner is different: whatever serves the bot meanwhile must stay alive,
+        // and it is reconsidered slowly, so a cause that is gone clears by itself.
         if migrate::pending() {
             if !migrate::is_blocked() {
                 migrate::resume().await;
@@ -519,18 +443,13 @@ pub async fn run_supervisor() {
                 migrate::resume().await;
             }
         }
-        // Read after the resume, never before: a switch that finished in this tick
-        // must not look like one still running. A journal carrying only the pending
-        // chat message of a finished switch is not one either.
+        // Read after the resume, never before: a switch that finished in this tick must not look
+        // running.
         let switching = migrate::pending() && !migrate::is_blocked() && !migrate::finishing();
-        // A rejected pair cannot log the bot in, so nothing this tick could start
-        // would succeed: the reconnect waits for the values to change, which is
-        // either the owner's dialog or the switch's own retry.
         let waiting_on_pair = migrate::waiting_on_rejected_pair();
 
-        // The guards come first: consuming the flag before them would drop an
-        // installed build whenever a switch is in flight, and the next hourly check
-        // would download the same artifact again.
+        // The guards come first: consuming the flag before them would drop an installed build
+        // whenever a switch is in flight.
         if serving_mode() == Mode::Local
             && !switching
             && UPDATE_INSTALLED.swap(false, Ordering::SeqCst)
@@ -565,10 +484,8 @@ pub async fn run_supervisor() {
                         }
                     }
                 }
-                // A restarted process gets a fresh port, so the listener is rebuilt
-                // whenever the endpoint it was built for is not the one serving — that,
-                // and a boot that raced the server, is why a live server and a live
-                // listener are stated separately.
+                // A restarted process gets a fresh port, so the listener is rebuilt whenever its
+                // endpoint is not the one serving.
                 if up
                     && local_endpoint().is_some()
                     && crate::channels::lifecycle::listener_base(NAME) != local_endpoint()
@@ -601,8 +518,8 @@ pub async fn run_supervisor() {
     }
 }
 
-/// Start the listener against the base the current mode names, from a task: the
-/// supervisor must not wait for a listen loop that never returns.
+/// Start the listener against the base the mode names, from a task: the supervisor must not wait
+/// for a listen loop.
 fn start_listener_after_recovery() {
     tokio::spawn(async move {
         if let Err(e) = crate::channels::lifecycle::restart(NAME) {
@@ -611,27 +528,19 @@ fn start_listener_after_recovery() {
     });
 }
 
-/// Probe the local server and report a failure the settings line can name.
-///
-/// Two facts hide behind "the server works": the process answering on its port,
-/// and the server accepting the bot against it. The first is probed tokenlessly,
-/// the second with `getMe`. Either failure is an error with its reason; both
-/// answering is the healthy state, which has nothing to say — a bot nobody writes
-/// to looks exactly like a busy one from here.
+/// Probe the local server and report a failure the settings line can name. Two facts hide behind
+/// "it works": the process answering on its port, probed tokenlessly, and the server accepting the
+/// bot, probed with `getMe`.
 async fn check_reachability() {
-    // The probe is about the local server, so it runs only while that is what serves
-    // — and not while a switch is in flight, which owns the diagnosis: it knows
-    // which side the bot is on, and a probe of the wrong side would overwrite its
-    // cause. A switch waiting for the owner does not own it: the local server is
-    // what carries the bot then, and a failure of it is exactly what the owner must see.
+    // The probe is about the local server, so it runs only while that serves — and not while a
+    // switch is in flight, which owns the diagnosis. A switch waiting for the owner does not own
+    // it.
     if serving_mode() != Mode::Local
         || (migrate::pending() && !migrate::is_blocked() && !migrate::finishing())
     {
         return;
     }
     let Some(port) = status().port else {
-        // Nothing serves locally, and a switch waiting for the owner is why: the
-        // status must not keep claiming a start that is not running.
         if migrate::is_blocked() {
             set_status(|status| status.health = Health::Down);
         }
@@ -644,8 +553,6 @@ async fn check_reachability() {
         });
         return;
     }
-    // Whether the server knows the token is a fact it can answer, and a refusal is
-    // a failure like any other: the reason the owner needs is the server's own.
     if let (Some(base), Some(token), Some(services)) = (
         local_endpoint(),
         CONFIG.telegram_bot_token(),
@@ -669,12 +576,9 @@ async fn check_reachability() {
     FAILURE_NOTIFIED.store(false, Ordering::SeqCst);
 }
 
-/// Check the release stream and install a newer build, beside the loop.
-///
-/// Off the loop on purpose: a tens-of-megabytes download on a slow link would
-/// otherwise stop the liveness probe, the restart of a crashed server and the
-/// reachability check for its whole duration. The installed build is applied by
-/// [`apply_server_update`] on the next tick.
+/// Check the release stream and install a newer build, beside the loop: a large download would
+/// otherwise stop the liveness probe for its whole duration. Applied by [`apply_server_update`] on
+/// the next tick.
 fn start_server_update() {
     if UPDATE_RUNNING.swap(true, Ordering::SeqCst) {
         return;
@@ -701,28 +605,20 @@ async fn install_newer_build() {
                 Err(reason) => tracing::warn!("telegram-bot-api: update failed: {reason}"),
             }
         }
-        // One-way by construction: an older artifact is never installed over a
-        // newer one, so a server that cannot read state written by a newer build is
-        // never the one chosen.
+        // One-way by construction: an older artifact is never installed over a newer one.
         Ok(_) => {}
-        // A release stream that cannot be read leaves the current build in place:
-        // say so rather than let a server that never updates look up to date.
         Err(reason) => {
             tracing::warn!("telegram-bot-api: the release stream could not be read: {reason}");
         }
     }
 }
 
-/// Restart the server onto the build [`start_server_update`] installed.
-///
-/// The state directory is untouched, so the bot's session survives the swap: the
-/// restarted process picks it up exactly where it was.
+/// Restart the server onto the installed build. The state directory is untouched, so the bot's
+/// session survives the swap.
 async fn apply_server_update() {
     server::stop().await;
     match ensure_local().await {
         Ok(()) => {
-            // The new process listens on a fresh port, so the listener is rebuilt now
-            // rather than at the next tick: the bot is only away for the restart.
             start_listener_after_recovery();
         }
         Err(reason) => report_failure(&reason),
@@ -742,8 +638,8 @@ pub async fn stop_for_exit() {
     }
 }
 
-/// The relay's state as the channel interface asks for it: live, read on every question, because a
-/// relay that restarted on a new port or failed is what a channel must see when it asks.
+/// The relay's state as the channel interface asks for it: read on every question, since a relay
+/// that restarted on a new port is what a channel must see.
 struct RelayState;
 
 impl crate::channels::LocalRelay for RelayState {
@@ -767,7 +663,6 @@ impl crate::channels::LocalRelay for RelayState {
     }
 }
 
-/// The relay as a channel asks about it.
 #[must_use]
 pub fn relay() -> std::sync::Arc<dyn crate::channels::LocalRelay> {
     std::sync::Arc::new(RelayState)
@@ -800,9 +695,8 @@ mod tests {
             Mode::Local
         );
 
-        // Back to the cloud: the local server keeps serving until the bot has left
-        // it. The starting side is what says so — the target alone cannot tell this
-        // apart from a switch that has not left the cloud yet.
+        // Back to the cloud: the local server keeps serving until the bot has left, and the
+        // starting side is what says so.
         assert_eq!(
             serving_from(Mode::Cloud, Some(&switch("local", "cloud", true, false))),
             Mode::Local
@@ -825,12 +719,9 @@ mod tests {
         assert!(credentials_rejected(
             "Telegram rejected the bot token — Unauthorized: invalid api-id/api-hash"
         ));
-        // The shape problems the switch blocks on before the server starts name
-        // the pair the other way round; the same dialog is the only repair.
         assert!(credentials_rejected(
             "api_hash must be 32 hexadecimal characters — the value pasted has 12"
         ));
-        // A wrong bot token is a different remedy and must not open this dialog.
         assert!(!credentials_rejected(
             "Telegram rejected the bot token — Unauthorized"
         ));

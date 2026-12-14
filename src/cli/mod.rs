@@ -1,31 +1,22 @@
 //! Command-line frontends onto the RUNNING product.
 //!
-//! A family here is no second implementation: `mahbot config …`,
-//! `mahbot workspace …`, `mahbot send …`, `mahbot mcp …` and the file families
-//! (`document`, `image`, `video`, `photocraft`, and `read`, whose answer lands in
-//! a folder of its own) carry the operation into the live instance, where the very
-//! tool an agent calls runs it — the same validation and limits, and the same
-//! immediate effect on the product (a `send` hands its message to an agent
-//! one-way). No store is opened or written here, so there is no second writer and
-//! no second copy of any rule. The words that read the product itself rather than
-//! run a tool — `debug`, `trace` and `jobs` — are entry points beside the families,
-//! dispatched before the instance lock so they answer with the product stopped.
+//! A family here is no second implementation: `mahbot config …`, `workspace`, `send`, `mcp` and the
+//! file families carry the operation into the live instance, where the very tool an agent calls
+//! runs it. No store is opened or written here, so there is no second writer and no second copy of
+//! any rule. `debug`, `trace` and `jobs` read the product itself and are dispatched before the
+//! instance lock, so they answer with the product stopped.
 //!
-//! A producing family adds a destination — the COMMAND LINE's own operand, never
-//! a tool argument ([`FlagKind::Destination`]), on the operations that write into
-//! it, and refused where the product's own cleanup would later empty it
-//! ([`resolve_output_dir`]). It is the FALLBACK for the place an operation writes
-//! into, so an operation whose own output flag ([`FlagKind::Output`]) always names
-//! where its files go declares none. A family also takes the CALLER's paths:
-//! relative to this command's directory, `~` against home, a reference file that is
-//! missing or unreadable refused as misuse before anything is sent ([`caller_path`],
-//! [`resolve_embedded_paths`]).
+//! A producing family adds a destination — the COMMAND LINE's own operand, never a tool argument
+//! ([`FlagKind::Destination`]) — refused where the product's cleanup would later empty it
+//! ([`resolve_output_dir`]). It is the FALLBACK for the place an operation writes into, so an
+//! operation whose own [`FlagKind::Output`] always names where its files go declares none.
 //!
-//! Also here: the readiness signal and its waiter, the execution entry point
-//! ([`instance`]), the family registry, the command table ([`entry_point`]), argv
-//! parsing, help and [`Exit`]. The flag grammar is [`grammar`], which [`trace`] and `mahbot audio`
-//! reads too; the browser-automation command and the OpenRouter benchmark read
-//! their own flags and word their own refusals.
+//! Also here: the readiness signal, [`instance`], the family registry, the command table
+//! ([`entry_point`]), argv parsing, help and [`Exit`]. The flag grammar is [`grammar`].
+//!
+//! A family also takes the CALLER's paths: relative to this command's directory, `~` against home,
+//! and a reference file that is missing or unreadable refused as misuse before anything is sent
+//! ([`caller_path`], [`resolve_embedded_paths`]).
 
 pub(crate) mod grammar;
 pub(crate) mod instance;
@@ -38,10 +29,7 @@ use std::sync::OnceLock;
 use crate::db::ipc::{CallAttempt, CallOutcome, CallRequest};
 use crate::util::lock::InstanceLockState;
 
-/// The product's top-level `--help` text: every public entry point, the command-line
-/// families among them. It lives beside the registry so the tie that every entry
-/// point is listed runs in the library's test lane
-/// (`every_entry_point_resolves_and_is_listed_in_the_top_level_usage`).
+/// The product's `--help`: every public entry point must appear here; a test ties the two.
 pub const TOP_LEVEL_USAGE: &str = "\
 mahbot — autonomous agentic engineering system with a GUI dashboard daemon
 
@@ -110,25 +98,18 @@ Environment:
   MAHBOT_HEADLESS=1      Run the service without a window, whatever the display
                          says (a graphical host with an unusable one)";
 
-/// The transport tag the command line's own operations are attributed to: the
-/// one-way `send` reaches the history as a message the owner typed (`gui`) or
-/// spoke (`voice`) does, but recorded as shell-sent. It never reaches the
-/// message itself.
+/// The transport tag the command line's operations are attributed to: recorded as shell-sent.
 pub(crate) const CHANNEL: &str = "cli";
 
-/// Whether this instance can serve a command-line operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ServiceState {
     Starting,
-    /// It finished starting: the whole product, so an operation may be served.
     Ready,
-    /// The instance did not finish starting up: it can never serve one.
     Unavailable,
 }
 
-/// The instance's own service state, as a `watch` so a waiter wakes the moment it
-/// changes. A `OnceLock` because one process is one instance and this sender
-/// never drops, so a subscriber always has a live counterpart.
+/// The instance's service state as a `watch`, so a waiter wakes the moment it changes. A
+/// `OnceLock`, because one process is one instance and this sender never drops.
 static SERVICE: OnceLock<tokio::sync::watch::Sender<ServiceState>> = OnceLock::new();
 
 fn service_sender() -> &'static tokio::sync::watch::Sender<ServiceState> {
@@ -143,43 +124,27 @@ pub fn mark_unavailable() {
     service_sender().send_replace(ServiceState::Unavailable);
 }
 
-/// How an operation's wait for the product ended.
 pub(crate) enum ServiceGate {
-    /// The whole product is up — the operation may run.
     Ready,
-    /// The boot failed: operations can never be served here.
     Unavailable,
-    /// The instance began shutting down: nothing ran, so the caller may retry.
     NotAccepted,
-    /// Neither finished nor failed within [`SERVICE_READY_TIMEOUT`] — a wedged
-    /// boot. Nothing ran, so the caller is told instead of being held forever.
+    /// Neither finished nor failed within [`SERVICE_READY_TIMEOUT`] — a wedged boot. Nothing ran.
     StillStarting,
 }
 
-/// How long an operation waits for the instance to finish starting before it is
-/// refused: a wedged boot must not hold the caller with no answer. Once the instance
-/// has taken the operation on, it is never given up on.
+/// How long an operation waits for the instance to start before it is refused: a wedged boot must
+/// not hold the caller with no answer.
 const SERVICE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Wait until this instance can serve a command-line operation.
-///
-/// Nothing is served before [`mark_ready`]: until then the product is not the
-/// WHOLE product, and a `mahbot_config` action or a workspace registration would
-/// land in a half-built instance. The caller is never simply dropped: the wait
-/// resolves on `Ready`, on `Unavailable`, on
-/// [`StillStarting`](ServiceGate::StillStarting) after [`SERVICE_READY_TIMEOUT`], or
-/// when the shutdown token fires — where
-/// [`NotAccepted`](ServiceGate::NotAccepted) carries nothing run, so the caller
-/// may retry safely.
+/// Wait until this instance can serve a command-line operation: nothing is served before
+/// [`mark_ready`], when the product is still half-built. The wait is bounded by
+/// [`SERVICE_READY_TIMEOUT`].
 pub(crate) async fn wait_for_service() -> ServiceGate {
     let mut rx = service_sender().subscribe();
     let shutdown = crate::shutdown::shutdown_token();
-    // One bound for the whole wait, not one per wake-up.
     let bound = tokio::time::sleep(SERVICE_READY_TIMEOUT);
     tokio::pin!(bound);
     loop {
-        // The product has begun its exit: nothing new is taken on, whatever the
-        // state says (nothing ran, so the caller may retry).
         if shutdown.is_cancelled() {
             return ServiceGate::NotAccepted;
         }
@@ -191,8 +156,6 @@ pub(crate) async fn wait_for_service() -> ServiceGate {
         tokio::select! {
             changed = rx.changed() => {
                 if changed.is_err() {
-                    // A process-lifetime static that dropped means the process is
-                    // tearing down, where nothing can be served.
                     return ServiceGate::NotAccepted;
                 }
             }
@@ -206,29 +169,17 @@ pub(crate) async fn wait_for_service() -> ServiceGate {
     }
 }
 
-/// The exit-code classes a command line here separates — the same numbering the
-/// browser-automation command and `mahbot audio` use.
+/// The exit-code classes a command line here separates — the same numbering `mahbot audio` uses.
 ///
-/// Who judges separates misuse from failure. Misuse is what a frontend settles
-/// without the target: a word or flag nobody has, a flag with no value, a token
-/// that is no flag, an argument that is not text — and, for a frontend that opens
-/// files itself, the filesystem's verdict on the paths it was handed. Everything
-/// the TARGET judges is a failed operation instead. A frontend that only CARRIES the
-/// operation (this one) holds no copy of the target's rules, so it never guesses a
-/// class; `mahbot audio`, which RUNS its target, may judge that target's published
-/// vocabulary as misuse. Each family's help says what its classes mean.
+/// Who judges separates misuse from failure: what a frontend settles without the target is misuse,
+/// everything the TARGET judges is a failed operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Exit {
     Ok = 0,
-    /// Not carried out, carried out only in part, or an outcome unknowable after
-    /// the call went out (it may have happened — never the environment's class).
+    /// Not carried out, or carried out only in part, or unknowable after the call went out.
     Failed = 1,
-    /// Nothing ran: the environment — the instance, the engine, its models, or a
-    /// component the operation's input needs — could not take the operation on. The
-    /// environment, not the operation.
     Environment = 2,
-    /// The caller's own mistake: what this command rejects before the product is asked,
-    /// never the product's own judgement (the split is stated on this enum).
+    /// The caller's own mistake: what this command rejects before the product is asked.
     Usage = 3,
 }
 
@@ -238,55 +189,36 @@ impl Exit {
     }
 }
 
-/// One command-line family: the frontend onto one capability of the product, carried by
-/// exactly one of its tools.
 pub(crate) struct Family {
     pub(crate) word: &'static str,
     pub(crate) tool: &'static str,
-    /// The protocol value this family's operation frames carry: the generation of the
-    /// surface it needs. A family whose surface has not changed since a generation the
-    /// channel already serves carries that generation's value and keeps working against
-    /// a product one build behind; a family added since, or one whose surface gained
-    /// arguments an older product would ignore, carries a newer value, so a product that
-    /// does not know it refuses the call as the environment's class instead of
-    /// misanswering it (see [`crate::db::ipc`]).
+    /// The protocol value this family's operation frames carry: the generation of the surface it
+    /// needs. A newer value makes an older product refuse the call instead of misanswering it.
     pub(crate) protocol: &'static str,
-    /// One line for `mahbot -h`, and the family's own help opening on it.
     pub(crate) purpose: &'static str,
-    /// What follows the family's word: an operation to run, or nothing at all.
     pub(crate) surface: Surface,
     /// The family's own `reference` text, as an embedded asset path. Only a family that publishes
-    /// one answers `mahbot <word> reference`: an operation list names it, and a standalone family
-    /// (no action to carry it) says so here.
+    /// one answers `mahbot <word> reference`.
     pub(crate) reference: Option<&'static str>,
 }
 
 pub(crate) enum Surface {
-    /// `mahbot <word> <operation> [flags]`: one operation per sub-command, each
-    /// running the family's tool.
     Operations(&'static [Operation]),
-    /// The family IS its operation: `mahbot <word> [flags]`, no operation word at
-    /// all, and the args carry no `action` key.
     Standalone(&'static [Flag]),
 }
 
-/// One command-line operation: the action it runs (where the tool has one) and its
-/// flags. It runs the family's tool ([`Family::tool`]).
 #[derive(Clone, Copy)]
 pub(crate) struct Operation {
-    /// The tool's own `action` value, or `None` where the tool takes no action
-    /// (the picture tool and the video tool): the operation then IS that tool.
+    /// The tool's own `action` value, or `None` where the tool takes no action (the picture tool
+    /// and the video tool): the operation then IS that tool.
     pub(crate) action: Option<&'static str>,
-    /// One line for the family's help and the operation's own help.
     pub(crate) purpose: &'static str,
     /// The flags this operation takes, in the order its help lists them.
     pub(crate) flags: &'static [Flag],
 }
 
-/// The sub-command word of one operation, derived rather than written down so a
-/// sub-command can never be spelled a way its tool or action is not: the action
-/// with `_` written `-` (`fill_template` → `fill-template`), or the tool's own
-/// name with the family word dropped (`image_gen` in `image` → `gen`).
+/// The sub-command word of one operation, derived so it can never be spelled a way its tool or
+/// action is not (`fill_template` → `fill-template`, `image_gen` in `image` → `gen`).
 fn operation_word(family: &Family, operation: &Operation) -> String {
     match operation.action {
         Some(action) => action.replace('_', "-"),
@@ -299,14 +231,12 @@ fn operation_word(family: &Family, operation: &Operation) -> String {
     }
 }
 
-/// The argument carrying the picture tool's generations: its flags are one
-/// generation's own settings, so this command builds the single generation it
-/// asks for itself — every other tool's flags ARE its arguments.
+/// The argument carrying the picture tool's generations: its flags are one generation's own
+/// settings, so this command builds the single generation it asks for itself.
 const GENERATIONS_ARG: &str = "generations";
 
-/// Fold the picture tool's flat flags into the one generation this command asks for,
-/// with the prompt left beside it and a flag left out left out of the generation
-/// too, where the tool reads it as unset.
+/// Fold the picture tool's flat flags into the one generation this command asks for, a flag left
+/// out left out of the generation too.
 fn fold_one_generation(args: &mut serde_json::Value) {
     /// The settings one picture's generation carries — the tool schema's own entries.
     const GENERATION_SETTINGS: &[&str] = &["images", "aspect_ratio", "size"];
@@ -325,15 +255,8 @@ fn fold_one_generation(args: &mut serde_json::Value) {
     );
 }
 
-/// Whether this family's operations produce FILES — derived from the flags the
-/// registry already carries rather than stated a second time: a producing family has
-/// the destination flag ([`FlagKind::Destination`]) on at least one operation, and no
-/// other family carries one anywhere, which is what the registry test holds. Which
-/// operation carries it is that operation's own business: the destination is the
-/// FALLBACK for the place an operation writes into, so one that writes no file of its
-/// own (`photocraft commands`) declares none, and so does one whose own flag
-/// ([`FlagKind::Output`]) always names where its files go (`photocraft batch`) —
-/// neither advertises a destination it would ignore.
+/// Whether this family's operations produce FILES: a producing family has [`FlagKind::Destination`]
+/// on at least one operation, and no other family carries one anywhere.
 #[must_use]
 fn produces_files(family: &Family) -> bool {
     match family.surface {
@@ -347,17 +270,10 @@ fn produces_files(family: &Family) -> bool {
     }
 }
 
-/// The words a family answers to, as a usage line states them: the operation's
-/// own sub-command word where the family's tool takes no `action`, `<operation>`
-/// where an `action` picks one, `[flags]` alone where the family IS its
-/// operation — derived from the registry, so no help can advertise a stale word
-/// (`every_entry_point_is_listed_in_the_top_level_usage`).
 #[must_use]
 fn family_syntax(family: &Family) -> String {
     match family.surface {
         Surface::Standalone(_) => format!("mahbot {} [flags]", family.word),
-        // A second action-less operation would derive the same word (see `operation_word`), so
-        // the registry holds at most one; a family gaining a second brings its own form with it.
         Surface::Operations([operation]) if operation.action.is_none() => format!(
             "mahbot {} {} [flags]",
             family.word,
@@ -369,121 +285,67 @@ fn family_syntax(family: &Family) -> String {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Flag {
-    /// The tool's own argument name; the command-line spelling is derived from it
-    /// (`ticket_id` → `--ticket-id`), so a flag can never be spelled a way the tool
-    /// does not read. The exception is the destination flag
-    /// ([`FlagKind::Destination`]), whose name is the command line's own.
+    /// The tool's own argument name; the command-line spelling is derived from it (`ticket_id` →
+    /// `--ticket-id`), so a flag can never be spelled a way the tool does not read.
     pub(crate) arg: &'static str,
     pub(crate) kind: FlagKind,
-    /// One line for the operation's help.
     pub(crate) purpose: &'static str,
 }
 
-/// How a flag carries its value — the shape of the tool argument it fills.
-///
-/// Two spellings are this command line's own, read the same way by every kind
-/// that carries one: `./@…` is the literal text beginning with `@` (the escape
-/// exists because a text value may legitimately begin with it), and — for the
-/// kinds that say so ([`Self::has_file_form`]) — `@<file>` IS what that file
-/// holds. A kind whose value names a path also RESOLVES it (see [`caller_path`]):
-/// a `Path` its one value, a `PathList` every entry, a `Structured` every string
-/// the fields it carries name, a `Directory` its one folder — and an
-/// `UncheckedPath`, an `Output` and an `AddressOrPath` too, minus the proof that
-/// the path is there.
+/// How a flag carries its value — the shape of the tool argument it fills. `./@…` is the literal
+/// text beginning with `@`, and — for the kinds that say so ([`Self::has_file_form`]) — `@<file>`
+/// IS what that file holds. A kind whose value names a path also RESOLVES it (see [`caller_path`]):
+/// a `Path` its one value, a `PathList` every entry, a `Structured` every string its fields name, a
+/// `Directory` its folder — and an `UncheckedPath`, an `Output` and an `AddressOrPath` too, minus
+/// the proof it is there.
 #[derive(Clone, Copy)]
 pub(crate) enum FlagKind {
-    /// One value per occurrence: `--name bob`, read as text or — like the kinds
-    /// below — taken from a FILE by writing `@<file>`.
     Value,
-    /// One value per occurrence taken VERBATIM, with no `@<file>` form: a value
-    /// that may legitimately begin with `@`, like an npm package name
-    /// (`--target @scope/server`). The `./@…` escape still gives a value that
-    /// begins with `@`; this kind exists so a bare `@name` is the name, never a
-    /// file.
+    /// One value per occurrence taken VERBATIM, with no `@<file>` form: a value that may begin with
+    /// `@`, like an npm package name (`--target @scope/server`).
     Text,
-    /// One value per occurrence that NAMES A FILE on this machine
-    /// (`--path report.pdf`), resolved before it is sent: a relative one in the
-    /// directory this command was run in, and `~` against the home directory. The
-    /// product has a working directory of its own, and a relative path sent on
-    /// would name a different file there. It must also be there and readable —
-    /// that is the caller's misuse, while a URL is left to the product.
-    /// No `@<file>` form: the value already names the file.
+    /// One value per occurrence that NAMES A FILE here (`--path report.pdf`), resolved before it is
+    /// sent: a relative one in the directory this command was run in, `~` against home. It must
+    /// also be readable, which is the caller's misuse.
     Path,
-    /// One path per occurrence that NEED NOT BE THERE YET — a destination the
-    /// operation creates (`--output new.png`), or a folder whose contents are its
-    /// input. Resolved exactly as [`Path`](Self::Path) is; only the proof is
-    /// absent, because a path that is not there yet is the ordinary case and
-    /// whether it is usable is the tool's to judge.
-    /// No `@<file>` form: the value already names the path.
+    /// One path per occurrence that NEED NOT BE THERE YET — a destination the operation creates, or
+    /// a folder whose contents are its input. No `@<file>` form.
     UncheckedPath,
-    /// One path OR address per occurrence (`--path ./report.txt`,
-    /// `--path https://example.test/`): a value the reader's own test
-    /// ([`crate::util::http::address_of`]) recognises as an address travels
-    /// VERBATIM, so the instance's own rule judges it — and refuses a `file://`
-    /// spelling as an address rather than this frontend looking it up as a path.
-    /// Anything else resolves exactly as [`UncheckedPath`](Self::UncheckedPath)
-    /// does, with no proof it is there: a folder is as valid as a file.
-    /// No `@<file>` form: the value already names the file or the address.
+    /// One path OR address per occurrence: an address the reader's own test
+    /// ([`crate::util::http::address_of`]) recognises travels VERBATIM; anything else resolves as
+    /// [`UncheckedPath`](Self::UncheckedPath) does.
     AddressOrPath,
-    /// One DIRECTORY per occurrence (`--path ./proj`): resolved exactly as
-    /// [`Path`](Self::Path) is, and it must be there — the folder a workspace is
-    /// asked to manage is one that exists, so a typo is the caller's misuse here
-    /// rather than a product-side "no such folder".
-    /// No `@<file>` form: the value names the folder.
+    /// One DIRECTORY per occurrence (`--path ./proj`): resolved as [`Path`](Self::Path) is, and it
+    /// must be there — a typo is misuse here. No `@<file>` form.
     Directory,
-    /// One NUMBER per occurrence (`--duration 8`). A value that is no JSON number
-    /// travels as the text it is, so the tool's own refusal — not this
-    /// frontend's — is what the caller gets: whether a value is acceptable is the
-    /// tool's to judge.
+    /// One NUMBER per occurrence (`--duration 8`). A value that is no JSON number travels as text,
+    /// so the tool's own refusal is what the caller gets.
     Number,
-    /// Repeatable, one array entry per occurrence — taken VERBATIM, so an entry
-    /// that itself holds a comma is unambiguous. An EMPTY value is the EMPTY list
-    /// (`--tools=`), which tools read differently from an absent key
-    /// (`update_custom_role` clears the role's tools with it). An occurrence
-    /// starting with `@` names a FILE holding the entries as a JSON array of
-    /// strings; the `./@…` escape gives an entry that begins with `@`.
+    /// Repeatable, one array entry per occurrence — taken VERBATIM, so an entry holding a comma is
+    /// unambiguous. An EMPTY value is the EMPTY list (`--tools=`). An occurrence starting with `@`
+    /// names a FILE holding a JSON array of strings.
     List,
-    /// [`List`](Self::List)'s file-naming form: the same array of texts, with
-    /// every entry (and the file named after `@`) resolved the way
-    /// [`Path`](Self::Path) resolves its one value.
+    /// [`List`](Self::List)'s file-naming form: the same array of texts, every entry resolved the
+    /// way [`Path`](Self::Path) resolves its one value.
     PathList,
-    /// One STRUCTURED value per occurrence, for an object or an array of objects:
-    /// the JSON it is written as, or `@<file>` naming a file that holds it. A
-    /// value that is no JSON is sent on verbatim for the tool to judge; a file
-    /// that cannot be read, or holds no JSON, is this command line's own misuse.
-    ///
-    /// The field names it carries are the ones a REFERENCE FILE stands under — the
-    /// `image` of a block, of an edit that places one — and every string there is
-    /// resolved like a [`Path`](Self::Path) value, since the product would resolve
-    /// them against its own directories.
+    /// One STRUCTURED value per occurrence: the JSON it is written as, or `@<file>` naming a file
+    /// that holds it. A value that is no JSON is sent on verbatim for the tool to judge; a file
+    /// that cannot be read is this command line's misuse. Its field names are a REFERENCE FILE's.
     Structured(&'static [&'static str]),
-    /// A switch, for a boolean argument: the bare `--full` and `--full=true` are
-    /// `true`, `--full=false` the `false` a bare switch cannot carry. Both must be
-    /// spellable — an argument left out is the tool's own default, which is not
-    /// `false` where the default is the provider's (a video's `--generate-audio`).
+    /// A switch, for a boolean argument: `--full` and `--full=true` are `true`, `--full=false` the
+    /// `false` a bare switch cannot carry.
     Present,
-    /// The operation's OWN output flag: one path per occurrence naming where its produced files go
-    /// (`--output new.png`), resolved exactly as [`UncheckedPath`](Self::UncheckedPath) is. A call
-    /// that gives it takes the place from it, so the destination ([`Destination`](Self::Destination))
-    /// is only the fallback for a call that leaves it out.
+    /// The operation's OWN output flag: one path per occurrence naming where its produced files go.
+    /// A call that gives it takes the place from it, so the destination is only the fallback.
     Output,
-    /// The destination of the files the operation produces — the command line's
-    /// OWN operand, and the single flag no tool reads: the exception the whole
-    /// registry turns on (see the module docs). No `@<file>` form: it names a
-    /// directory itself.
+    /// The destination of the produced files — the command line's OWN operand, and the single flag
+    /// no tool reads. No `@<file>` form.
     Destination,
 }
 
 impl FlagKind {
-    /// Whether this kind reads its value from the file its `@<file>` form names.
-    ///
-    /// The kinds whose value can be long or structured — a text, a list, a
-    /// structure — have it, so a caller is never capped by the command line's own
-    /// length. [`Path`](Self::Path), [`UncheckedPath`](Self::UncheckedPath),
-    /// [`AddressOrPath`](Self::AddressOrPath), [`Output`](Self::Output) and
-    /// [`Destination`](Self::Destination) do not: their value names the file (or
-    /// directory) itself. [`Number`](Self::Number) and [`Present`](Self::Present) do not
-    /// either: neither carries text.
+    /// Whether this kind reads its value from the file its `@<file>` form names: the long or
+    /// structured kinds have it, the path kinds and the textless ones do not.
     #[must_use]
     const fn has_file_form(&self) -> bool {
         matches!(
@@ -493,9 +355,8 @@ impl FlagKind {
     }
 }
 
-/// The `read` family's word — the one family whose surface is a READING. Named here because the
-/// read-only shell refuses it by its own rule ([`crate::tools::shell::readonly`]), and the registry
-/// and that rule must not spell it two ways.
+/// The `read` family's word — the one family whose surface is a READING. The read-only shell
+/// refuses it by its own rule, which must not spell it two ways.
 pub(crate) const READ_WORD: &str = "read";
 
 const PROFILE_READ: Operation = Operation {
@@ -509,7 +370,6 @@ const PROFILE_READ: Operation = Operation {
     }],
 };
 
-/// Accept a workspace's profile — served by both families.
 const PROFILE_CONFIRM: Operation = Operation {
     action: Some("confirm_profile"),
     purpose: "Accept a workspace's profile — the pipeline runs from the next stage round",
@@ -520,7 +380,6 @@ const PROFILE_CONFIRM: Operation = Operation {
     }],
 };
 
-/// Change part of a workspace's profile — served by both families.
 const PROFILE_SET: Operation = Operation {
     action: Some("set_profile"),
     purpose: "Change part of a workspace's profile; an unedited field keeps following the \
@@ -551,7 +410,6 @@ const PROFILE_SET: Operation = Operation {
     ],
 };
 
-/// Return a workspace's profile to the default — served by both families.
 const PROFILE_RESET: Operation = Operation {
     action: Some("reset_profile"),
     purpose: "Return every profile field to the shipped default, keeping the confirmation",
@@ -562,20 +420,16 @@ const PROFILE_RESET: Operation = Operation {
     }],
 };
 
-/// The command lines this file fronts: the admin Assistant's own toolset — the
-/// tool each family names, and nothing else the owner holds is reachable through
-/// the channel. Words are derived from here ([`family_words`],
-/// [`producing_families`]), so no surface keeps a list of its own to go stale.
+/// The command lines this file fronts: the admin Assistant's own toolset — the tool each family
+/// names, and nothing else the owner holds. Words are derived from here, so no surface keeps a
+/// stale list.
 pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "config",
         tool: "mahbot_config",
         reference: None,
         // Its surface gained the staffable-stage vocabulary, so it carries the generation that
-        // knows it: a product built before it would accept `analysis` as a stage and staff a phase
-        // that no longer has a slot, and the frame is refused as an unknown store instead, with
-        // nothing run. The generations it carried before are still served for a frontend one build
-        // behind.
+        // knows it: an older product would staff a phase that no longer has a slot.
         protocol: crate::db::ipc::CALL_STORE_PROFILE_STAGES,
         purpose: "Read and write the running product's settings — provider and endpoint, models, \
                   media, web search, Telegram, audio, updates, accounts, grants, custom roles, a \
@@ -838,8 +692,6 @@ pub(crate) const FAMILIES: &[Family] = &[
                     purpose: "The custom role to delete",
                 }],
             },
-            // The profile, reached through the product's configuration tool as well as through
-            // `mahbot workspace`: one table, one implementation.
             PROFILE_READ,
             PROFILE_CONFIRM,
             PROFILE_SET,
@@ -850,8 +702,6 @@ pub(crate) const FAMILIES: &[Family] = &[
         word: "workspace",
         tool: "workspace",
         reference: None,
-        // Its surface gained the staffable-stage vocabulary — see
-        // [`CALL_STORE_PROFILE_STAGES`](crate::db::ipc::CALL_STORE_PROFILE_STAGES).
         protocol: crate::db::ipc::CALL_STORE_PROFILE_STAGES,
         purpose: "Work with the running product's workspaces — add, delete or re-analyse one, \
                   its commands, its profile, the active project and its maintenance — \
@@ -893,9 +743,6 @@ pub(crate) const FAMILIES: &[Family] = &[
                     },
                     Flag {
                         arg: "path",
-                        // A folder, not a reference file: resolved where this command runs and
-                        // proved to be a directory there, so a mistyped path is refused in the
-                        // caller's own directory.
                         kind: FlagKind::Directory,
                         purpose: "Path to the project directory to add",
                     },
@@ -911,12 +758,9 @@ pub(crate) const FAMILIES: &[Family] = &[
                     purpose: "The managed workspace to delete",
                 }],
             },
-            // `pause` (and `resume`, which says the same) act on ONE workspace or
-            // the whole fleet, told apart by ABSENCE: with no `--workspace` the
-            // args carry no `workspace` key at all, and that absence IS the
-            // fleet-wide form. Naming one is then the only field allowed — the tool
-            // refuses a stray field so a fleet-wide write can never be widened by
-            // accident, so never invent one and never send a `null`.
+            // `pause` (and `resume`) act on ONE workspace or the whole fleet, told apart by
+            // ABSENCE: with no `--workspace` the args carry no `workspace` key at all, and that
+            // absence IS the fleet-wide form. Never invent one and never send a `null`.
             Operation {
                 action: Some("pause"),
                 purpose: "Freeze one managed workspace, or every one when none is named",
@@ -928,7 +772,6 @@ pub(crate) const FAMILIES: &[Family] = &[
                               written, whatever its status)",
                 }],
             },
-            // See `pause`: the same fleet-wide rule, the same absent key.
             Operation {
                 action: Some("resume"),
                 purpose: "Resume one managed workspace, or every one when none is named",
@@ -1030,7 +873,6 @@ pub(crate) const FAMILIES: &[Family] = &[
                     },
                 ],
             },
-            // The same four operations `mahbot config` serves — one table, one implementation.
             PROFILE_READ,
             PROFILE_CONFIRM,
             PROFILE_SET,
@@ -1100,16 +942,11 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "send",
         tool: "send",
-        // The one family whose own reference is a file rather than a `reference` operation: the
-        // surface has no action to name, so `mahbot send reference` is a lone word this frontend
-        // answers itself (see [`run`]).
         reference: Some("reference/send.md"),
-        // The chain argument `for`, the schema argument `extract`, the id the acknowledgement names,
-        // the folder a chain step inherits and the delivery switch are this build's own: a product
-        // built before them would run step one as the final one, drop the schema, deliver prose,
-        // answer without an id, run an inheriting step in the caller's folder, or ignore a request
-        // for no delivery — so the frame carries a value of its own and an older instance refuses it
-        // as the environment's class instead.
+        // The chain argument `for`, the schema argument `extract`, the id the acknowledgement
+        // names, the folder a chain step inherits and the delivery switch are this build's own: an
+        // older product would run step one as the final one, drop the schema, or ignore a request
+        // for no delivery.
         protocol: crate::db::ipc::CALL_STORE_SEND_DELIVER,
         purpose: "Hand one message to an agent and finish — the answer arrives later in your \
                   assistant's conversation, and the acknowledgement prints the job id that \
@@ -1122,8 +959,6 @@ pub(crate) const FAMILIES: &[Family] = &[
                 purpose: "The work to hand over; make it self-contained — the addressee cannot \
                           see your conversation (required)",
             },
-            // The address vocabulary's own words, which `tools::send` checks name
-            // every address and every argument an address requires.
             Flag {
                 arg: "addressee",
                 kind: FlagKind::Value,
@@ -1185,16 +1020,12 @@ pub(crate) const FAMILIES: &[Family] = &[
             },
         ]),
     },
-    // These families front the tools every Assistant holds regardless of account (the
-    // media models resolve per-user), so the command line reaches what the owner's own
-    // assistant can already do. What it adds is the DESTINATION ([`FlagKind::Destination`]).
     Family {
         word: "document",
         tool: "document",
         reference: None,
-        // This build's own families: a product built before them serves no such
-        // tool, so the call comes back as the environment's class — nothing ran —
-        // rather than as a failed operation.
+        // This build's own families: a product built before them serves no such tool, so the call
+        // comes back as the environment's class — nothing ran — rather than as a failed operation.
         protocol: crate::db::ipc::CALL_STORE,
         purpose: "Produce a document with its document tool — write, fill a template, edit an \
                   Office file, every PDF operation, and a rendered picture",
@@ -1409,9 +1240,8 @@ pub(crate) const FAMILIES: &[Family] = &[
         tool: "video_gen",
         reference: None,
         // The video family's surface gained the reference, frame-anchor and reference-image
-        // arguments. A product one build behind accepts the frame and ignores them, billing a
-        // fresh clip where an edit was asked for; its own generation makes that a refusal (the
-        // environment's class — nothing ran) instead of a wrong, paid operation.
+        // arguments. A product one build behind accepts the frame and ignores them, billing a fresh
+        // clip where an edit was asked for.
         protocol: crate::db::ipc::CALL_STORE_VIDEO,
         purpose: "Produce a clip from a description, or from a reference — a clip to edit, a \
                   picture to start from, or its first and last frames",
@@ -1439,8 +1269,7 @@ pub(crate) const FAMILIES: &[Family] = &[
         tool: "photocraft",
         reference: None,
         // A family this build added: a product built before it does not know this value, so the
-        // frame is refused as an unknown store — nothing ran — rather than answered as a failed
-        // operation by a build that serves no such tool.
+        // frame is refused as an unknown store — nothing ran.
         protocol: crate::db::ipc::CALL_STORE_PHOTO,
         purpose: "Edit an existing image with the running product's own PhotoCraft engine",
         surface: Surface::Operations(&[
@@ -1485,13 +1314,10 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "mcp",
         tool: crate::tools::McpTool::NAME,
-        // The one departure from family-equals-tool: the model sees a four-action dispatcher, and
-        // the management operations stay on the command line.
         reference: Some("mcp_reference.md"),
-        // The surface gained `call` and `describe`: a product built before them would answer a
-        // failed tool as a success, spill a large answer into a pointer file and refuse a tool's
-        // schema on a connection that has not started, so the frame is refused as an unknown store
-        // — nothing ran — rather than answered in a shape a script cannot use.
+        // The surface gained `call` and `describe`: an older product would answer a failed tool as
+        // a success and spill a large answer into a pointer file, so the frame is refused as an
+        // unknown store.
         protocol: crate::db::ipc::CALL_MCP_INVOKE,
         purpose: "Add, connect and grant MCP servers — remote over HTTP or local through bun or \
                   uvx — inspect what they offer, and call one of their tools",
@@ -1709,7 +1535,6 @@ const RENDER_PAGE_FLAG: Flag = Flag {
               deck's own page, sheet or slide",
 };
 
-/// The reader's input: a file, a folder or an address.
 const READ_PATH_FLAG: Flag = Flag {
     arg: "path",
     kind: FlagKind::AddressOrPath,
@@ -1740,8 +1565,6 @@ const READ_AS_FLAG: Flag = Flag {
               out; the folder this command writes has no such limit",
 };
 
-/// The destination every producing operation carries: the command line's OWN
-/// operand, the one flag no tool reads (see [`FlagKind::Destination`]).
 const OUTPUT_DIR_FLAG: Flag = Flag {
     arg: "output_dir",
     kind: FlagKind::Destination,
@@ -1751,8 +1574,6 @@ const OUTPUT_DIR_FLAG: Flag = Flag {
               there instead",
 };
 
-/// The base name of what it produces — every document operation but `render`, which the tool
-/// names itself, and the read family, whose folder it names.
 const DOCUMENT_FILE_NAME_FLAG: Flag = Flag {
     arg: "file_name",
     kind: FlagKind::Value,
@@ -1766,14 +1587,12 @@ const DOCUMENT_FORMAT_FLAG: Flag = Flag {
     purpose: "The format to write: docx, pptx, xlsx or pdf",
 };
 
-/// `create`'s slide size (a `pdf_text`'s `size` is a font size, its own flag).
 const DOCUMENT_SLIDE_SIZE_FLAG: Flag = Flag {
     arg: "size",
     kind: FlagKind::Value,
     purpose: "A pptx slide size: widescreen, standard or portrait; unnamed is the tool's own default deck",
 };
 
-/// The document tool's `content` argument — `create`'s blocks, for every format but xlsx.
 const DOCUMENT_CONTENT_FLAG: Flag = Flag {
     arg: "content",
     kind: FlagKind::Structured(&["image"]),
@@ -1802,7 +1621,6 @@ const DOCUMENT_SHEETS_FLAG: Flag = Flag {
               its 'rows' and its own fields",
 };
 
-/// The document tool's `metadata` argument — every operation that writes a PDF.
 const DOCUMENT_METADATA_FLAG: Flag = Flag {
     arg: "metadata",
     kind: FlagKind::Structured(&[]),
@@ -1812,7 +1630,6 @@ const DOCUMENT_METADATA_FLAG: Flag = Flag {
               to the write",
 };
 
-/// The one input most operations act on.
 const DOCUMENT_PATH_FLAG: Flag = Flag {
     arg: "path",
     kind: FlagKind::Path,
@@ -1834,15 +1651,13 @@ const DOCUMENT_PAGES_FLAG: Flag = Flag {
               with '@<file>'; left out, every page",
 };
 
-/// The document tool's `edits` argument, whose `add_image` names a reference
-/// file — so the list resolves that `image` where the command runs.
+/// The document tool's `edits`: its `add_image` names a reference file, resolved where it runs.
 const IMAGE_EDITS_FLAG: Flag = Flag {
     arg: "edits",
     kind: FlagKind::Structured(&["image"]),
     purpose: EDITS_PURPOSE,
 };
 
-/// What the `edits` argument is, as every operation that takes it states it.
 const EDITS_PURPOSE: &str = "The edits to apply, as a JSON array — one object per edit, naming the \
                               operation it is ('format_text', 'set_cell', 'add_slide', …) beside \
                               its own fields";
@@ -1921,14 +1736,12 @@ const DOCUMENT_ROTATE_FLAG: Flag = Flag {
     purpose: "The text's own rotation, in degrees",
 };
 
-/// `pdf_image`'s placed width, or `pdf_resize`'s new page width.
 const DOCUMENT_WIDTH_FLAG: Flag = Flag {
     arg: "width",
     kind: FlagKind::Number,
     purpose: "The width, in points: a picture's placed width, or the page width a resize makes",
 };
 
-/// `pdf_image`'s placed height, or `pdf_resize`'s new page height.
 const DOCUMENT_HEIGHT_FLAG: Flag = Flag {
     arg: "height",
     kind: FlagKind::Number,
@@ -2027,8 +1840,6 @@ const VIDEO_SEED_FLAG: Flag = Flag {
               frame anchors",
 };
 
-/// The video tool's `video_url` argument: the clip to edit, and the edit
-/// form's own input.
 const VIDEO_URL_FLAG: Flag = Flag {
     arg: "video_url",
     kind: FlagKind::Path,
@@ -2051,15 +1862,12 @@ const VIDEO_LAST_FRAME_FLAG: Flag = Flag {
               the frame-anchor form, which excludes a clip and reference pictures",
 };
 
-/// The one input most operations act on — a document, or the folder a batch processes.
 const PHOTOCRAFT_INPUT_FLAG: Flag = Flag {
     arg: "input",
     kind: FlagKind::UncheckedPath,
     purpose: "The document to work on, or with a batch the folder to process",
 };
 
-/// Where a run writes its file, or the folder a batch writes into — the operation's own output, so a
-/// call that gives it takes the place from it and the destination is only the fallback.
 const PHOTOCRAFT_OUTPUT_FLAG: Flag = Flag {
     arg: "output",
     kind: FlagKind::Output,
@@ -2067,7 +1875,6 @@ const PHOTOCRAFT_OUTPUT_FLAG: Flag = Flag {
               write into",
 };
 
-/// The vendor command chain — one object per step, its id beside its params.
 const PHOTOCRAFT_CHAIN_FLAG: Flag = Flag {
     arg: "chain",
     kind: FlagKind::Structured(&[]),
@@ -2077,7 +1884,6 @@ const PHOTOCRAFT_CHAIN_FLAG: Flag = Flag {
               array from a file",
 };
 
-/// The new document a `run` starts from instead of opening one.
 const PHOTOCRAFT_CANVAS_FLAG: Flag = Flag {
     arg: "canvas",
     kind: FlagKind::Structured(&[]),
@@ -2085,7 +1891,6 @@ const PHOTOCRAFT_CANVAS_FLAG: Flag = Flag {
               '{\"width\": 800, \"height\": 600}'; a fresh output for one is PNG",
 };
 
-/// The `commands` operation's narrowing text.
 const PHOTOCRAFT_FILTER_FLAG: Flag = Flag {
     arg: "filter",
     kind: FlagKind::Value,
@@ -2093,7 +1898,6 @@ const PHOTOCRAFT_FILTER_FLAG: Flag = Flag {
               documentation",
 };
 
-/// A batch's output extension.
 const PHOTOCRAFT_FORMAT_FLAG: Flag = Flag {
     arg: "format",
     kind: FlagKind::Value,
@@ -2101,29 +1905,26 @@ const PHOTOCRAFT_FORMAT_FLAG: Flag = Flag {
               conversion writes",
 };
 
-/// A batch's encoder quality.
 const PHOTOCRAFT_QUALITY_FLAG: Flag = Flag {
     arg: "quality",
     kind: FlagKind::Number,
     purpose: "The encoder quality, 1 to 100",
 };
 
-/// A batch's layered TIFF output.
 const PHOTOCRAFT_TIFF_LAYERS_FLAG: Flag = Flag {
     arg: "tiff_layers",
     kind: FlagKind::Present,
     purpose: "Keep layers in TIFF output — a `format` of tif or tiff keeps them anyway",
 };
 
-/// The `user` argument of the account actions, shared by `bind-telegram`, `unbind-telegram`,
-/// `delete-user`, `grant-tool` and `revoke-tool` so the five cannot describe it differently.
+/// The `user` argument of the account actions, shared by the five that take it so they cannot
+/// describe it differently.
 const USER_FLAG: Flag = Flag {
     arg: "user",
     kind: FlagKind::Value,
     purpose: "The user's name",
 };
 
-/// The `tool` argument of the grant actions — see [`USER_FLAG`].
 const GRANT_TOOL_FLAG: Flag = Flag {
     arg: "tool",
     kind: FlagKind::Value,
@@ -2131,77 +1932,56 @@ const GRANT_TOOL_FLAG: Flag = Flag {
               folder of your personal workspace",
 };
 
-/// One of the command lines this module fronts, resolved from its word by
-/// [`entry_point`]. Opaque on purpose: the gate and the dispatch cannot disagree.
+/// One of the command lines this module fronts. Opaque on purpose: the gate and the dispatch cannot
+/// disagree.
 pub struct Cli(&'static Family);
 
-/// Resolve a command-line word to its family: the registry lookup under
-/// [`entry_point`].
 #[must_use]
 fn family(word: &str) -> Option<Cli> {
     FAMILIES.iter().find(|family| family.word == word).map(Cli)
 }
 
-/// The word the login registration passes, so a start the system made at login can
-/// tell itself apart from a hand launch. Hidden like `__grep-engine`.
 pub(crate) const LOGIN_START_ARG: &str = "__login-start";
 
-/// One entry point a launch's first word can name: the binary's whole command table,
-/// the families beside the fixed words. The ladder dispatches on this answer alone,
-/// so a word with no variant here is refused as the caller's own misuse.
+/// One entry point a launch's first word can name: the binary's whole command table. The ladder
+/// dispatches on this answer alone, so a word with no variant is refused as the caller's misuse.
 pub enum EntryPoint {
     /// `mahbot` with no first word: the dashboard daemon.
     Daemon,
-    /// `mahbot paused`: the daemon, with every managed workspace paused before
-    /// the poll loop starts.
+    /// `mahbot paused`: the daemon, with every managed workspace paused before the poll loop
+    /// starts.
     Paused,
-    /// `mahbot __login-start`: the daemon as the login registration starts it — not a
-    /// second launch and it raises nothing, its window hidden until the tray brings it up
-    /// (and shown at once when there is no tray icon to bring it back).
+    /// `mahbot __login-start`: the daemon as the login registration starts it — not a second launch
+    /// and it raises nothing, its window hidden until the tray brings it up.
     LoginStart,
-    /// `-h`/`--help`.
     Help,
-    /// `-V`/`--version`.
     Version,
     /// `mahbot debug` — the read-only query tool ([`crate::db::debug`]).
     Debug,
     /// `mahbot trace` — the product's own record, read by tail or byte range.
     Trace,
-    /// `mahbot __grep-engine` — the shell's own grep serving.
     GrepEngine,
-    /// `mahbot __env-dump` — the shell-environment reader's child dumper.
     EnvDump,
-    /// `mahbot bench-openrouter` — the standalone provider benchmark.
     BenchOpenRouter,
-    /// `mahbot audio` — the speech command.
     Audio,
-    /// `mahbot chrome` — the browser-automation command.
     Chrome,
-    /// `mahbot ask` — one conversation, one answer, from the command line. Not a family: its
-    /// operation is not a tool.
     Ask,
-    /// `mahbot jobs` — a dispatched job's state and answer, read from its record.
     Jobs,
-    /// One of the command-line families ([`FAMILIES`]).
     Family(Cli),
 }
 
 impl EntryPoint {
-    /// Whether this entry point is one of the hidden verbs the running service spawns to do its own
-    /// work — the shell's grep serving and the shell-environment dumper. Its records belong to the
-    /// streams its spawn site gave it, so it installs neither the death recorder nor the panic hook:
-    /// nothing the service runs as part of itself writes into the service's own record. A
-    /// command-line frontend the owner (or an agent) runs is a launch of its own, not this, and
-    /// still records a panic or a death.
+    /// Whether this entry point is one of the hidden verbs the running service spawns for its own
+    /// work. It installs neither the death recorder nor the panic hook: nothing the service runs as
+    /// part of itself writes into the service's record.
     #[must_use]
     pub fn is_service_child(&self) -> bool {
         matches!(self, Self::GrepEngine | Self::EnvDump)
     }
 }
 
-/// Resolve a launch's first word — `None` when it had none — to the entry point it
-/// names, or `None` when this build has no such word. The words are compiled in, so
-/// an instance takes no part in the answer.
+/// Resolve a launch's first word to the entry point it names, or `None` when this build has no such
+/// word. The words are compiled in, so an instance takes no part in the answer.
 #[must_use]
 pub fn entry_point(word: Option<&str>) -> Option<EntryPoint> {
     Some(match word {
@@ -2223,11 +2003,10 @@ pub fn entry_point(word: Option<&str>) -> Option<EntryPoint> {
     })
 }
 
-/// Whether this command line fronts `tool` by name. The instance serves a TOOL by
-/// name only for a tool a family fronts, so the tool surface reachable through
-/// the channel is exactly these frontends — never the owner's whole toolset.
-/// `ask` is a command with no tool behind it and is served on its own branch, so
-/// it is not a tool name here ([`crate::ask::OPERATION`]).
+/// Whether this command line fronts `tool` by name. The instance serves a TOOL by name only for a
+/// tool a family fronts, so the tool surface reachable through the channel is exactly these
+/// frontends. `ask` has no tool behind it and is served on its own branch, so it is not a tool name
+/// here ([`crate::ask::OPERATION`]).
 pub(crate) fn fronts_tool(tool: &str) -> bool {
     family_tools().any(|fronted| fronted == tool)
 }
@@ -2241,40 +2020,29 @@ pub(crate) fn family_words() -> impl Iterator<Item = &'static str> {
     FAMILIES.iter().map(|family| family.word)
 }
 
-/// The family words that make files ([`produces_files`]), as the read-only surfaces
-/// name them: backticked, joined by a slash. Derived here alone, so a family added
-/// to the registry is named — and refused — by every one of them without an edit.
+/// The family words that make files ([`produces_files`]), backticked and slash-joined: derived here
+/// alone, so a family added to the registry is named by every read-only surface without an edit.
 pub(crate) fn producing_families() -> String {
     FAMILIES
         .iter()
-        // `read` writes a folder, but it is refused for what a reading reaches, not for what it
-        // produces: the banner names it as the product's own binary, not as a producing family.
         .filter(|family| family.word != READ_WORD && produces_files(family))
         .map(|family| format!("`{}`", family.word))
         .collect::<Vec<_>>()
         .join("/")
 }
 
-/// What an operation's flag tail turned out to be.
 enum Tail {
-    /// The caller asked for the operation's own help — a `-h`/`--help` where a
-    /// flag could stand.
     Help,
-    /// The call to send.
     Call(Parsed),
 }
 
-/// One parsed command line: what is sent with the call.
 struct Parsed {
-    /// The tool's args object: the `action` where the tool takes one, one whose
-    /// tool takes none has no `action` key at all, plus exactly the flags given.
-    /// An absent flag leaves its key ABSENT, never null — the tools tell the two
-    /// apart, and `pause`/`resume` read the absent `workspace` as the fleet-wide form.
+    /// The tool's args object: the `action` where the tool takes one, plus exactly the flags given.
+    /// An absent flag leaves its key ABSENT, never null — the tools tell the two apart, and
+    /// `pause`/`resume` read an absent `workspace` as the fleet-wide form.
     args: serde_json::Value,
-    /// The directory the produced files must go into, exactly as the caller
-    /// spelled it — `None` when the flag was left out. The DESTINATION is not a
-    /// tool argument (see [`FlagKind::Destination`]): it travels beside them, and
-    /// is resolved before anything is sent ([`resolve_output_dir`]).
+    /// The directory the produced files must go into, as the caller spelled it — `None` when the
+    /// flag was left out. The DESTINATION is not a tool argument.
     output_dir: Option<String>,
 }
 
@@ -2282,15 +2050,10 @@ fn flag_spelling(arg: &str) -> String {
     arg.replace('_', "-")
 }
 
-/// Parse one operation's flag tail — the tokens after the operation word.
-///
-/// The grammar is [`grammar`]; what is this frontend's own is the handling under
-/// it, with a `List` accumulating an entry per occurrence. Every reason names a
-/// flag and never a VALUE — a mistyped secret must not travel back out — and a
-/// token that is no flag is not echoed either. What this frontend judges by itself
-/// is [`Exit::Usage`]; a value the tool refuses travels as written and is a failed
-/// operation, which is why a `Number` or a `Structured` value that is neither
-/// travels as the text it is.
+/// Parse one operation's flag tail — the tokens after the operation word. Every reason names a flag
+/// and never a VALUE — a mistyped secret must not travel back out — and a token that is no flag is
+/// not echoed either. A value the tool refuses travels as written, which is why a `Number` or a
+/// `Structured` value that is neither travels as text.
 ///
 /// `action` is the tool's own action, and `None` where the tool takes none.
 fn parse_flags(
@@ -2307,8 +2070,6 @@ fn parse_flags(
         );
     }
     let mut output_dir: Option<String> = None;
-    // The flags already given, so a repeat is refused rather than silently kept,
-    // and the `List` entries, which become the array at the end.
     let mut given: Vec<&'static str> = Vec::new();
     let mut lists: Vec<(&'static str, Vec<serde_json::Value>)> = Vec::new();
     let spellings: Vec<String> = flags.iter().map(|flag| flag_spelling(flag.arg)).collect();
@@ -2372,13 +2133,9 @@ fn parse_flags(
     }))
 }
 
-/// Put one value-carrying flag's value where it belongs: into the args object for
-/// every kind a tool reads, and aside for the destination, which no tool reads.
-///
-/// The `@` file form and the `./@…` escape are read off the value once, here, for
-/// every kind; reading a FILE is only the kinds that have that form
-/// ([`FlagKind::has_file_form`]). A flag whose value names a path itself is never
-/// read from a file: it names the file.
+/// Put one value-carrying flag's value where it belongs: into the args object for every kind a tool
+/// reads, and aside for the destination, which no tool reads. The `@` file form and the `./@…`
+/// escape are read off the value once, here.
 fn take_value(
     flag: &Flag,
     value: &str,
@@ -2396,7 +2153,6 @@ fn take_value(
     };
     match flag.kind {
         FlagKind::Destination => *output_dir = Some(value.to_string()),
-        // `Text` is a `Value` with no file form: `has_file_form` keeps `@name` the name it spells.
         FlagKind::Value | FlagKind::Text => {
             let held = match file {
                 Some(file) => text_from_file(&flag_spelling(flag.arg), file)?,
@@ -2435,10 +2191,9 @@ fn take_value(
             args.insert(arg, structured);
         }
         FlagKind::List | FlagKind::PathList => {
-            // One array entry per occurrence, verbatim: never split on its commas,
-            // so `name:kind1,kind2` stays one tool specification. An EMPTY value
-            // empties the list as of that point ([`FlagKind::List`]); a path list
-            // resolves every entry the way a single path is resolved.
+            // One array entry per occurrence, verbatim: never split on its commas, so
+            // `name:kind1,kind2` stays one tool specification. An EMPTY value empties the list as
+            // of that point.
             let named = matches!(flag.kind, FlagKind::PathList);
             let entries = if let Some(index) = lists.iter().position(|(held, _)| *held == flag.arg)
             {
@@ -2448,7 +2203,6 @@ fn take_value(
                 let index = lists.len() - 1;
                 &mut lists[index].1
             };
-            // A path list resolves every entry the way a single path is resolved.
             let mut entry = |value: &str| -> Result<(), String> {
                 let held = if named {
                     caller_path(flag, value)?
@@ -2473,8 +2227,8 @@ fn take_value(
     Ok(())
 }
 
-/// The JSON a `Number` flag carries: the number it is, else the text — whether the
-/// tool takes it is the tool's to judge.
+/// The JSON a `Number` flag carries: the number it is, else the text — whether the tool takes it is
+/// the tool's to judge.
 fn number_or_text(value: &str) -> serde_json::Value {
     serde_json::from_str::<serde_json::Value>(value)
         .ok()
@@ -2482,22 +2236,20 @@ fn number_or_text(value: &str) -> serde_json::Value {
         .unwrap_or_else(|| serde_json::Value::String(value.to_string()))
 }
 
-/// A switch given a value that is no boolean: the form is spelled out, so the
-/// caller is told what to write and not only what was wrong.
+/// A switch given a value that is no boolean: the form is spelled out, so the caller is told what
+/// to write and not only what was wrong.
 fn bool_switch_misuse(name: &str) -> String {
     format!("flag '--{name}' is a switch: write it bare for true, or '--{name}=false' for false")
 }
 
-/// Whether a value is no path of this command's to resolve: empty, or an http(s) address. It travels
-/// as written, and the tool says why it cannot use it.
+/// Whether a value is no path of this command's to resolve: empty, or an http(s) address. It
+/// travels as written, and the tool says why it cannot use it.
 fn names_no_path(value: &str) -> bool {
     value.is_empty() || crate::util::is_http_url(value)
 }
 
 /// A path a flag names, resolved the way every path this command line sends is: `~` expands against
-/// the home directory and a relative path resolves in the directory this command was run in — the
-/// product's working directory is another one, so a path sent on as written would name a different
-/// file. A value that names no path of this command's to resolve travels as written.
+/// home, a relative path resolves in the directory this command was run in.
 fn resolved_path(value: &str) -> String {
     if names_no_path(value) {
         return value.to_string();
@@ -2505,14 +2257,13 @@ fn resolved_path(value: &str) -> String {
     resolve_against_cwd(value)
 }
 
-/// [`resolved_path`]'s one resolution rule, for a value already known to name a path.
 fn resolve_against_cwd(value: &str) -> String {
     let expanded = crate::util::expand_tilde(value);
     if expanded.is_absolute() {
         expanded.to_string_lossy().into_owned()
     } else {
-        // No working directory to resolve against: the value travels as the
-        // caller wrote it, and the product says why it cannot open it.
+        // No working directory to resolve against: the value travels as the caller wrote it, and
+        // the product says why it cannot open it.
         std::env::current_dir().map_or_else(
             |_| value.to_string(),
             |here| here.join(expanded).to_string_lossy().into_owned(),
@@ -2520,8 +2271,6 @@ fn resolve_against_cwd(value: &str) -> String {
     }
 }
 
-/// A path a flag names, or an address the reader recognises: an address travels as written (the
-/// instance's own rule judges it), a path resolves where this command runs.
 fn caller_address_or_path(value: &str) -> String {
     if crate::util::http::address_of(value).is_some() {
         return value.to_string();
@@ -2529,12 +2278,10 @@ fn caller_address_or_path(value: &str) -> String {
     resolved_path(value)
 }
 
-/// A REFERENCE path a flag names, as the caller meant it and checked: resolved
-/// like every path ([`resolve_against_cwd`]), and the reference material must be THERE,
-/// readable and a REGULAR file. The product reads it with no timeout, so a pipe
-/// with no writer or an endless device would hold the daemon forever. Missing or
-/// unreadable is misuse, judged from metadata alone before anything is sent, so
-/// the refusal cannot block; a URL is left to the product.
+/// A REFERENCE path a flag names, as the caller meant it and checked: resolved like every path
+/// ([`resolve_against_cwd`]), and the material must be THERE, readable and a REGULAR file. The
+/// product reads it with no timeout, so a pipe would hold the daemon forever. Missing or unreadable
+/// is misuse.
 fn caller_path(flag: &Flag, value: &str) -> Result<String, String> {
     if names_no_path(value) {
         return Ok(value.to_string());
@@ -2559,9 +2306,8 @@ fn caller_path(flag: &Flag, value: &str) -> Result<String, String> {
     Ok(path)
 }
 
-/// A DIRECTORY a flag names, as the caller meant it and checked: resolved like every path
-/// ([`resolve_against_cwd`]), and it must be there and be a directory — a folder the caller
-/// mistyped is their misuse, judged from metadata alone before anything is sent.
+/// A DIRECTORY a flag names: resolved like every path ([`resolve_against_cwd`]), and it must be
+/// there and be a directory — a typo is misuse.
 fn caller_directory(flag: &Flag, value: &str) -> Result<String, String> {
     if names_no_path(value) {
         return Ok(value.to_string());
@@ -2579,12 +2325,9 @@ fn caller_directory(flag: &Flag, value: &str) -> Result<String, String> {
     }
 }
 
-/// Resolve every reference file a structured value names under one of `fields` (a
-/// document's image block, an edit that places a picture), which the product would
-/// otherwise resolve against its OWN directories (a workspace's `generated/`, a
-/// personal workspace's `uploads/`). Each string there, and each string of an array
-/// there, is resolved like a `--path` value ([`caller_path`]); a member of another
-/// shape is left to the tool.
+/// Resolve every reference file a structured value names under one of `fields`, which the product
+/// would otherwise resolve against its OWN directories. Each string there is resolved like a
+/// `--path` value.
 fn resolve_embedded_paths(
     flag: &Flag,
     fields: &'static [&'static str],
@@ -2610,8 +2353,8 @@ fn resolve_embedded_paths(
     Ok(())
 }
 
-/// One member a structured value names a reference file under: the string it is,
-/// or every string of the array it is.
+/// One member a structured value names a reference file under: the string it is, or every string of
+/// the array it is.
 fn resolve_embedded_path(flag: &Flag, member: &mut serde_json::Value) -> Result<(), String> {
     match member {
         serde_json::Value::String(text) => *text = caller_path(flag, text)?,
@@ -2627,18 +2370,13 @@ fn resolve_embedded_path(flag: &Flag, member: &mut serde_json::Value) -> Result<
     Ok(())
 }
 
-/// Upper bound on the file a flag's `@<file>` form may read: a value travels as one
-/// argument, so a file far past any command line is a mistaken path rather than a
-/// value — and the bound keeps an endless file from becoming an out-of-memory.
+/// Upper bound on the file a flag's `@<file>` form may read: a value travels as one argument, so a
+/// file far past any command line is a mistaken path.
 const MAX_VALUE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The text of the file a flag's `@<file>` form names — the ONE read every value
-/// form shares, so no two of them can guard differently.
-///
-/// The file must be a REGULAR file of a bounded size: the parse has no timeout, so
-/// a pipe (`--prompt @<fifo>`) would hold the command forever and an endless device
-/// (`--prompt @/dev/zero`) would read until memory ran out. That is the caller's
-/// own misuse, and the reason names the FLAG and never the path.
+/// The text of the file a flag's `@<file>` form names — the ONE read every value form shares. The
+/// file must be a REGULAR file of a bounded size: the parse has no timeout, so a pipe would hold
+/// the command forever and an endless device would read until memory ran out.
 fn value_file_text(spelling: &str, file: &str, what: &str) -> Result<String, String> {
     let unusable = |why: &str| {
         format!(
@@ -2661,9 +2399,8 @@ fn value_file_text(spelling: &str, file: &str, what: &str) -> Result<String, Str
     std::fs::read_to_string(&path).map_err(|_| unusable("could not be read"))
 }
 
-/// The text the file a value flag's `@<file>` form names holds, without one
-/// trailing line break — a file's last newline is the file's, not the value's. A
-/// file it cannot use is misuse, and the reason names the FLAG, never the path.
+/// The text the file a value flag's `@<file>` form names holds, without one trailing line break — a
+/// file's last newline is the file's, not the value's.
 fn text_from_file(spelling: &str, file: &str) -> Result<String, String> {
     let text = value_file_text(spelling, file, "the value")?;
     Ok(text
@@ -2674,8 +2411,8 @@ fn text_from_file(spelling: &str, file: &str) -> Result<String, String> {
         .to_string())
 }
 
-/// Read the file a `Structured` flag's `@<file>` form names and take the JSON it
-/// holds; a file it cannot use is misuse, the reason naming the FLAG, not the path.
+/// Read the file a `Structured` flag's `@<file>` form names and take the JSON it holds; a file it
+/// cannot use is misuse, the reason naming the FLAG, not the path.
 fn json_from_file(flag: &Flag, file: &str) -> Result<serde_json::Value, String> {
     let spelling = flag_spelling(flag.arg);
     let text = value_file_text(&spelling, file, "the value")?;
@@ -2687,8 +2424,6 @@ fn json_from_file(flag: &Flag, file: &str) -> Result<serde_json::Value, String> 
     })
 }
 
-/// Read the file a `List` flag's `@<file>` form names and take the entries it
-/// holds — a JSON array of strings, and nothing else.
 fn list_entries_from_file(flag: &Flag, file: &str) -> Result<Vec<serde_json::Value>, String> {
     let spelling = flag_spelling(flag.arg);
     let text = value_file_text(&spelling, file, "the entries as a JSON array")?;
@@ -2705,8 +2440,6 @@ fn list_entries_from_file(flag: &Flag, file: &str) -> Result<Vec<serde_json::Val
     }
 }
 
-/// The exit classes a family's help states: one skeleton, so no two can word it differently, and
-/// the one set of sentences the split on [`Exit`] means.
 fn exit_class_help() -> &'static str {
     "\nExit codes:\n  0  the operation was carried out\n  1  the product took the call and it did \
      not go through — it refused the call, carried it out only in part, or the exchange was severed \
@@ -2718,10 +2451,8 @@ fn exit_class_help() -> &'static str {
      was carried out, not how far it got.\n"
 }
 
-/// What one of these command lines IS — shared by every help, so a caller entering
-/// through an operation's help learns the same contract as one reading the family's. `excepted`
-/// qualifies the sentence that asks for the instance, and is empty where every operation crosses to
-/// it: a family that prints a text itself states the exception there, not in a line below it.
+/// What one of these command lines IS — shared by every help. `excepted` qualifies the sentence
+/// that asks for the instance.
 fn running_contract_help(excepted: &str) -> String {
     format!(
         "\nA frontend onto the RUNNING product, acting with the \
@@ -2733,7 +2464,7 @@ fn running_contract_help(excepted: &str) -> String {
 }
 
 /// What a static-text operation's help says instead of the running contract: this command answers
-/// it itself ([`StaticText`]), so nothing about it depends on the product being up.
+/// it itself ([`StaticText`]).
 const LOCAL_TEXT_CONTRACT_HELP: &str = "\nA text this command carries itself, printed word for \
      word: it needs no running instance, no lock and no source tree, and the tool of the same \
      surface returns the same text.\n";
@@ -2742,8 +2473,8 @@ const LOCAL_TEXT_CONTRACT_HELP: &str = "\nA text this command carries itself, pr
 const OUTPUT_HELP: &str = "\nOutput:\n  stdout  the product's answer, word for word\n  stderr  \
      this command's own diagnostics\n";
 
-/// How a value may be given from a file — shared by every help, because the form
-/// belongs to this command line rather than to any family's flags.
+/// How a value may be given from a file — shared by every help, because the form belongs to this
+/// command line rather than to any family's flags.
 const VALUE_FILE_HELP: &str = "\nValues:\n  A text value, a list or a structure may also be given \
      from a FILE by writing `@<file>`: a text value is the file's whole text (without one trailing \
      line break), while a list and a structure must hold JSON there. Write `./@…` for a value that \
@@ -2751,11 +2482,6 @@ const VALUE_FILE_HELP: &str = "\nValues:\n  A text value, a list or a structure 
      file or a directory itself — any path flag, `--path` and `--output-dir` among them — takes no \
      file form.\n";
 
-/// What a producing family's help adds to the tool's own flags: where produced
-/// files go, and how the caller's paths are read — shared by every help of such a
-/// family. The destination row is rendered from the registry
-/// ([`OUTPUT_DIR_FLAG`]), so its spelling and description are stated once, and
-/// the "Paths" paragraph belongs here because the resolution is this frontend's.
 fn producing_help() -> String {
     let mut out = String::from("\nWhere produced files go:\n");
     out.push_str(&flag_rows(std::iter::once(&OUTPUT_DIR_FLAG)));
@@ -2773,17 +2499,13 @@ fn producing_help() -> String {
     out
 }
 
-/// `mahbot <word> -h`: what this family's command line is and what a caller reads. A family that
-/// publishes a `reference` closes on where its whole surface is written down. The texts it prints
-/// itself ([`StaticText`]) are excepted in the sentence that asks for the instance, so no line of
-/// this help claims one they do not need.
 fn family_help(family: &Family) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "mahbot {} — {}", family.word, family.purpose);
     match family.surface {
         Surface::Operations(operations) => {
-            // Named from the operation list alone: the help must not load either text to say
-            // which operations skip the instance.
+            // Named from the operation list alone: the help must not load either text to say which
+            // operations skip the instance.
             let static_texts: Vec<String> = operations
                 .iter()
                 .filter_map(|operation| static_text(family, operation))
@@ -2834,7 +2556,6 @@ fn family_help(family: &Family) -> String {
                  whose argument it names.\n\n  -h, --help  Print this help and exit\n"
             });
         }
-        // The family word IS the operation: no operation list below.
         Surface::Standalone(flags) => {
             out.push_str(&running_contract_help(""));
             let _ = write!(out, "\nUsage: {}\n", family_syntax(family));
@@ -2851,7 +2572,7 @@ fn family_help(family: &Family) -> String {
     out.push_str(VALUE_FILE_HELP);
     // Where the whole surface is written down: the asset a `reference` operation prints, here and
     // with no instance behind it. The hint names `reference` because that is the operation it
-    // means — another locally printed text is not one.
+    // means.
     if publishes_reference(family) {
         let _ = writeln!(
             out,
@@ -2862,9 +2583,7 @@ fn family_help(family: &Family) -> String {
     out
 }
 
-/// Whether `family` publishes a `reference` — the text its help closes by naming. An operation
-/// list names it; a standalone family has no action to carry it, so it says so on the family
-/// itself and the frontend answers a lone `reference` word (see [`run`]).
+/// Whether `family` publishes a `reference` — the text its help closes by naming.
 fn publishes_reference(family: &Family) -> bool {
     family.reference.is_some()
         || matches!(
@@ -2876,8 +2595,8 @@ fn publishes_reference(family: &Family) -> bool {
         )
 }
 
-/// A flag's purpose with the shared vocabulary filled in, from the rules themselves,
-/// so the help cannot drift from the schema and the reading.
+/// A flag's purpose with the shared vocabulary filled in, from the rules themselves, so the help
+/// cannot drift from the schema.
 fn flag_purpose(flag: &Flag) -> String {
     flag.purpose
         .replace("{{pdf_metadata_fields}}", &pdf_metadata_fields_spelled())
@@ -2894,7 +2613,6 @@ fn pdf_metadata_fields_spelled() -> String {
     crate::util::listed(&keys, "and")
 }
 
-/// The flag table of a help: one width-aligned row per flag.
 fn flag_rows<'a>(flags: impl IntoIterator<Item = &'a Flag>) -> String {
     let rows: Vec<(String, String)> = flags
         .into_iter()
@@ -2934,8 +2652,6 @@ fn flag_rows<'a>(flags: impl IntoIterator<Item = &'a Flag>) -> String {
     out
 }
 
-/// A help's flag table: the destination is stated separately, being the command
-/// line's own operand, and a table with nothing else in it says so.
 fn flag_table(flags: &[Flag]) -> String {
     let flags: Vec<&Flag> = flags
         .iter()
@@ -2948,8 +2664,7 @@ fn flag_table(flags: &[Flag]) -> String {
 }
 
 /// `mahbot <word> <operation> -h`: what one operation does and the flags it takes — plus the
-/// contract that operation really has, since a caller may enter here: the running product for
-/// one carried to it, this command's own answer for a static text.
+/// contract it really has.
 fn operation_help(family: &Family, operation: &Operation) -> String {
     let word = operation_word(family, operation);
     let mut out = String::new();
@@ -2982,26 +2697,20 @@ fn operation_help(family: &Family, operation: &Operation) -> String {
     out
 }
 
-/// The action whose answer is static text this command prints itself, the way it prints its own
-/// help: the one embedded reference asset ([`crate::settings::reference`]), which names every
-/// action and field of both settings surfaces.
+/// The action whose answer is static text this command prints itself: the one embedded reference
+/// asset ([`crate::settings::reference`]).
 const REFERENCE: &str = "reference";
 
-/// The action that answers with the product's own README ([`crate::settings::about`]): what the
-/// system is, for an assistant that has just met it on another machine.
 const ABOUT: &str = "about";
 
-/// The texts this command answers itself, the way it prints its own help.
 #[derive(Clone, Copy)]
 enum StaticText {
     Reference,
     About,
-    /// A family's own reference text, from the asset its `reference` names.
     Family(&'static str),
 }
 
 impl StaticText {
-    /// The action that publishes this text.
     const fn action(self) -> &'static str {
         match self {
             Self::Reference | Self::Family(_) => REFERENCE,
@@ -3010,7 +2719,7 @@ impl StaticText {
     }
 
     /// The text itself. Both are static, so printing them here is what makes the terminal's bytes
-    /// and the tool's the same, and what lets them answer with the product stopped or absent.
+    /// and the tool's the same, and lets them answer with the product stopped.
     fn text(self) -> String {
         match self {
             Self::Reference => crate::settings::reference().to_string(),
@@ -3021,10 +2730,7 @@ impl StaticText {
 }
 
 /// The static text `operation` answers with — `None` for every operation carried to the running
-/// product. The operation itself decides: an answer must not depend on a word elsewhere, or a
-/// renamed family would route a text through the instance and fail for want of one. A family that
-/// ships its own reference says so on the family; every other one answers with the settings
-/// reference.
+/// product.
 fn static_text(family: &Family, operation: &Operation) -> Option<StaticText> {
     match operation.action? {
         REFERENCE => Some(
@@ -3038,18 +2744,15 @@ fn static_text(family: &Family, operation: &Operation) -> Option<StaticText> {
 }
 
 /// What a static text is printed as: its own bytes without the one trailing line break, which
-/// [`crate::util::print_stdout`] puts back — so stdout carries the shipped text verbatim.
+/// [`crate::util::print_stdout`] puts back.
 pub(crate) fn printed_line(text: &str) -> &str {
     text.strip_suffix('\n').unwrap_or(text)
 }
 
 /// Run one family's command line, returning the process exit code.
 ///
-/// The product's answer goes to STDOUT exactly as it worded it; everything this
-/// command says on its own goes to STDERR, help to stdout, and the exit code is
-/// what a script reads ([`Exit`]). An operation's destination is resolved HERE —
-/// and only when that operation writes into it — before the environment is probed:
-/// it is misuse this command judges by itself, so nothing is sent.
+/// The product's answer goes to STDOUT exactly as it worded it; everything this command says on its
+/// own goes to STDERR, help to stdout, and the exit code is what a script reads ([`Exit`]).
 pub async fn run(cli: Cli, args: &[String]) -> i32 {
     let family = cli.0;
     let (mut parsed, flags) = match family.surface {
@@ -3071,18 +2774,15 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
                 Ok(Tail::Call(parsed)) => {
                     // Static text — the reference or the README — is answered HERE, the way `-h`
                     // is: no storage root, no lock and no call, and both routes print the same
-                    // bytes. The printer's own line break is the one the text already ends with, so
-                    // it is neither doubled nor run into the next prompt.
+                    // bytes.
                     if let Some(text) = static_text(family, operation) {
                         crate::util::print_stdout(printed_line(&text.text()));
                         return Exit::Ok.code();
                     }
                     (parsed, operation.flags)
                 }
-                // A `-h` where a flag could stand is this operation's help — the rule
-                // the browser-automation command follows too, turning a would-be usage
-                // error into help. Where a VALUE stands it is that value instead (see
-                // `parse_flags`): a script must never read success for a run that did not happen.
+                // A `-h` where a flag could stand is this operation's help, turning a would-be
+                // usage error into help. Where a VALUE stands it is that value instead.
                 Ok(Tail::Help) => {
                     crate::util::print_stdout(&operation_help(family, operation));
                     return Exit::Ok.code();
@@ -3090,14 +2790,13 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
                 Err(reason) => return misuse(family.word, &reason),
             }
         }
-        // The family word IS the operation and the tool takes no `action`, so the
-        // first token is already a flag: a bare `mahbot send` sends nothing and the
-        // product refuses it as the missing message — a failed operation, since this
-        // frontend never judges what the tool requires.
+        // The family word IS the operation and the tool takes no `action`, so the first token is
+        // already a flag: a bare `mahbot send` sends nothing and the product refuses it as the
+        // missing message.
         Surface::Standalone(flags) => {
-            // A lone `reference` is the family's own on-demand text, answered here the way `-h`
-            // is: a word that stands where a flag must, so it can never be a value and the flag
-            // syntax is unchanged. Only a family that ships one answers it.
+            // A lone `reference` is the family's own on-demand text, answered here the way `-h` is:
+            // a word that stands where a flag must, so it can never be a value. Only a family that
+            // ships one answers it.
             if args.len() == 1
                 && args[0] == REFERENCE
                 && let Some(asset) = family.reference
@@ -3118,21 +2817,21 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
     };
     let tool = family.tool;
 
-    // The picture tool's flags are one generation's settings, and this asks for one
-    // picture: it builds that generation itself.
+    // The picture tool's flags are one generation's settings, and this asks for one picture: it
+    // builds that generation itself.
     if tool == "image_gen" {
         fold_one_generation(&mut parsed.args);
     }
 
-    // The destination, like the words: an operation that writes into it takes it from
-    // there, and a place it cannot write into is misuse, judged before the probe.
+    // The destination, like the words: an operation that writes into it takes it from there, and a
+    // place it cannot write into is misuse, judged before the probe.
     let output_dir = match destination(flags, &parsed) {
         Ok(dir) => dir,
         Err(reason) => return misuse(family.word, &reason),
     };
 
-    // These commands act ON the running product and cannot run otherwise, so the
-    // storage root and the instance lock are settled before anything is sent.
+    // These commands act ON the running product and cannot run otherwise, so the storage root and
+    // the instance lock are settled before anything is sent.
     let root = match running_root(family.word).await {
         Ok(root) => root,
         Err(code) => return code,
@@ -3156,15 +2855,12 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
     decision.code.code()
 }
 
-/// The running product's storage root, or the class to exit with when there is
-/// none to send to.
+/// The running product's storage root, or the class to exit with when there is none to send to.
 ///
-/// The probe is the same fail-closed one `mahbot debug` routes on: an `Unknown`
-/// lock is never read as "no instance is running". A FREE lock is not "nothing is
-/// running" either — a product restarting or updating itself releases it for the
-/// seconds the replacement needs — so it is ridden out over the window the channel
-/// itself uses (`MAHBOT_IPC_BOUND_TIMEOUT_SECS`), and only a window that stays
-/// free is reported as nothing running.
+/// The probe is the same fail-closed one `mahbot debug` routes on: an `Unknown` lock is never read
+/// as "no instance is running". A FREE lock is not that either — a product restarting releases it
+/// for the seconds the replacement needs — so it is ridden out over
+/// `MAHBOT_IPC_BOUND_TIMEOUT_SECS`.
 async fn running_root(word: &str) -> Result<std::path::PathBuf, i32> {
     let root = match crate::config::default_config_dir() {
         Ok(root) => root,
@@ -3196,7 +2892,6 @@ async fn running_root(word: &str) -> Result<std::path::PathBuf, i32> {
                 ));
                 return Err(Exit::Environment.code());
             }
-            // Between boots, or a probe that could not settle: wait and look again.
             InstanceLockState::Free | InstanceLockState::Unknown(_) => {}
         }
         tokio::time::sleep(crate::db::ipc::retry_backoff(attempt)).await;
@@ -3204,23 +2899,19 @@ async fn running_root(word: &str) -> Result<std::path::PathBuf, i32> {
     }
 }
 
-/// Report a misuse on STDERR and hand back its class: the reason, then the line
-/// that says how to see the right form. Nothing was sent and nothing judged.
 fn misuse(word: &str, reason: &str) -> i32 {
     crate::util::print_stderr(&format!("mahbot {word}: {reason}"));
     crate::util::print_stderr(&format!("run 'mahbot {word} -h' for usage."));
     Exit::Usage.code()
 }
 
-/// What an `ask` command line turned out to be.
 enum AskTail {
     Help,
     Call(serde_json::Value),
 }
 
-/// Run `mahbot ask`, returning the process exit code. It is its own front end: it judges its own
-/// syntax ([`parse_ask`]) and its own answer streams ([`ask_verdict`]), and carries the call to the
-/// running product over the same channel every family uses.
+/// Run `mahbot ask`, returning the process exit code. It judges its own syntax ([`parse_ask`]) and
+/// its own answer streams ([`ask_verdict`]).
 pub async fn run_ask(args: &[String]) -> i32 {
     let parsed = match parse_ask(args) {
         Ok(AskTail::Help) => {
@@ -3253,8 +2944,8 @@ pub async fn run_ask(args: &[String]) -> i32 {
 
 /// Parse `mahbot ask`'s own command line. Its `--turn` is bespoke — the value always begins with a
 /// role and a colon, and the ordinary list file form does not apply — so this command judges its
-/// own syntax rather than borrowing a family parser. `--extract` keeps the ordinary `@<file>` form,
-/// whose unreadable file is this command's misuse.
+/// own syntax. `--extract` keeps the ordinary `@<file>` form, whose unreadable file is this
+/// command's misuse.
 fn parse_ask(tokens: &[String]) -> Result<AskTail, String> {
     let mut turns: Vec<crate::ask::AskTurn> = Vec::new();
     let mut extract: Option<String> = None;
@@ -3296,8 +2987,7 @@ fn parse_ask(tokens: &[String]) -> Result<AskTail, String> {
 
 /// One `--turn` value: the role, a colon, then literal text or `@<file>`. Only the FIRST colon
 /// separates them, so a content may hold colons freely. A relative path resolves where this command
-/// runs, never against the running product's own directory; `./@…` is the escape for literal text
-/// that itself begins with `@`.
+/// runs.
 fn turn_of(value: &str) -> Result<crate::ask::AskTurn, String> {
     let (role, content) = value.split_once(':').ok_or_else(|| {
         "a `--turn` value is '<role>:<content>' — the role (system, user or assistant), a colon, \
@@ -3331,9 +3021,6 @@ fn turn_of(value: &str) -> Result<crate::ask::AskTurn, String> {
     })
 }
 
-/// `--extract`'s value: the schema text, or `@<file>` naming a file that holds it — the ordinary
-/// flag file form. An unreadable file is this command's misuse, unlike a turn's `@`, whose
-/// unreadable file is the product's refusal. `flag` is the spelling the refusal names.
 fn schema_of(value: &str, flag: &str) -> Result<String, String> {
     if let Some(literal) = value.strip_prefix("./@") {
         return Ok(format!("@{literal}"));
@@ -3344,9 +3031,8 @@ fn schema_of(value: &str, flag: &str) -> Result<String, String> {
     }
 }
 
-/// `ask`'s own reading of one attempt. [`verdict`] already puts an answer on stdout whatever its
-/// outcome and a reason with no answer on stderr; the one difference is the cut answer's
-/// diagnostic, which names the cut instead of the generic "carried out only in part".
+/// `ask`'s own reading of one attempt: [`verdict`]'s, except that the cut answer's diagnostic names
+/// the cut instead of the generic "carried out only in part".
 fn ask_verdict(attempt: CallAttempt) -> Verdict {
     let cut =
         matches!(&attempt, CallAttempt::Answered(reply) if reply.outcome == CallOutcome::Partial);
@@ -3362,8 +3048,7 @@ fn ask_verdict(attempt: CallAttempt) -> Verdict {
 }
 
 /// `mahbot ask -h`: one conversation, one answer, its own streams and exit classes. It states the
-/// shared contract, the shared exit classes and the shared output block, so no two helps word the
-/// skeleton differently, and adds the sentences only `ask` needs.
+/// shared contract, exit classes and output block, so no two helps word the skeleton differently.
 fn ask_help() -> String {
     let mut out =
         String::from("mahbot ask — one conversation, one answer, from the command line\n");
@@ -3417,11 +3102,8 @@ fn ask_help() -> String {
     out
 }
 
-/// The directory this call's produced files go into, or `None` when it needs none. The destination is
-/// the FALLBACK for the place an operation writes into: it is resolved only for an operation that
-/// carries it ([`FlagKind::Destination`]), and only when the call left that operation's own output
-/// flag ([`FlagKind::Output`]) out — a call that named its output takes the place from there. So
-/// nothing is resolved, and nothing can be refused, for a directory that would never be used.
+/// The directory this call's produced files go into, or `None` when it needs none. The destination
+/// is the FALLBACK: resolved only when the call left the operation's own [`FlagKind::Output`] out.
 fn destination(flags: &[Flag], parsed: &Parsed) -> Result<Option<String>, String> {
     let names_its_own = flags
         .iter()
@@ -3435,17 +3117,13 @@ fn destination(flags: &[Flag], parsed: &Parsed) -> Result<Option<String>, String
     resolve_output_dir(parsed.output_dir.as_deref()).map(Some)
 }
 
-/// Resolve a producing command's destination — the `--output-dir` value, or the
-/// directory this command was run in — into the absolute directory the produced
-/// files go into, or the reason it cannot be used. Shared with the `mahbot chrome` screenshot.
+/// Resolve a producing command's destination — the `--output-dir` value, or the directory this
+/// command was run in — into the absolute directory the produced files go into, or the reason it
+/// cannot be used. Shared with the `mahbot chrome` screenshot.
 ///
-/// It is resolved where this command runs, never against the product's working
-/// directory; it must already exist (no directory is created for the caller) and
-/// must not be a place the product keeps for itself, where a produced file would
-/// not stay ([`cleanup_governed`]). Every failure is the caller's misuse, judged
-/// before anything is sent. The one gap: a daemon whose temp environment differs
-/// from this process's may scan a root this process cannot name
-/// ([`crate::temp::cleanup_scan_roots_unpinned`]).
+/// It is resolved where this command runs, never against the product's working directory; it must
+/// already exist and must not be a place the product keeps for itself ([`cleanup_governed`]). Every
+/// failure is the caller's misuse.
 pub(crate) fn resolve_output_dir(named: Option<&str>) -> Result<String, String> {
     let (raw, what) = match named {
         Some(value) => (
@@ -3474,29 +3152,21 @@ pub(crate) fn resolve_output_dir(named: Option<&str>) -> Result<String, String> 
             "{what} is {place} — a produced file must go to a directory of your own"
         ));
     }
-    // A destination the caller cannot write into is the caller's own to fix, judged
-    // here so the exit code says "your invocation" and nothing is sent. `access(2)`
-    // answers it on unix without writing into the caller's directory; off unix the
-    // product's own refusal is the answer.
+    // A destination the caller cannot write into is theirs to fix, judged here so the exit code
+    // says "your invocation" and nothing is sent.
     #[cfg(unix)]
     if !crate::util::dir_is_writable(&resolved) {
         return Err(format!("{what} cannot be written into"));
     }
-    // The plain spelling, so the value that travels is the one the caller wrote.
     Ok(crate::util::strip_verbatim_prefix(&resolved)
         .to_string_lossy()
         .into_owned())
 }
 
-/// The place the product keeps for itself that `dir` lies in, or `None` when the
-/// directory is the caller's own to use.
-///
-/// The roots come from [`crate::temp`] — the module that owns where the product's
-/// cleaner may act, so the two cannot disagree — plus its data directory, whose
-/// stores and personal-workspace `generated`/`uploads` (swept by its media sweep once a
-/// day old) are its own. The test is on the RESOLVED path,
-/// so a link into one of them is refused all the same ([`crate::util::is_within`]),
-/// and a machine's temp area is refused as a whole.
+/// The place the product keeps for itself that `dir` lies in, or `None` when the directory is the
+/// caller's own. The roots come from [`crate::temp`] — the module that owns where the cleaner may
+/// act — plus its data directory, whose `generated`/`uploads` its media sweep empties once a day
+/// old. The test is on the RESOLVED path, so a link into one of them is refused all the same.
 fn cleanup_governed(dir: &std::path::Path) -> Option<&'static str> {
     const DATA_DIR: &str = "the product's own data directory, where it keeps its own files";
     const TEMP: &str = "the product's own temporary area, which its cleanup keeps empty";
@@ -3515,30 +3185,27 @@ fn cleanup_governed(dir: &std::path::Path) -> Option<&'static str> {
     None
 }
 
-/// What an argument the process cannot read as text is told — the same sentence
-/// everywhere, never naming it: the bytes may be a value the caller meant as a secret.
+/// What an argument the process cannot read as text is told — the same sentence everywhere, never
+/// naming it: the bytes may be a value the caller meant as a secret.
 const NON_TEXT_ARGUMENT: &str = "an argument that is not valid text was given — no entry point \
                                  and no value can be read from it, and it is not printed here; \
                                  check what you passed";
 
-/// Refuse an argument the runner cannot read as text, returning this command line's
-/// misuse class — needed before the entry point can even be told, since a non-text
-/// `argv[1]` names none of them, and the panic the text-only reader raises would
-/// break the classes a script reads and print the caller's own bytes.
+/// Refuse an argument the runner cannot read as text, returning the misuse class — needed before
+/// the entry point can be told, since a non-text `argv[1]` names none of them.
 #[must_use]
 pub fn refuse_non_text_argument() -> i32 {
     crate::util::print_stderr(&format!("mahbot: {NON_TEXT_ARGUMENT}"));
     Exit::Usage.code()
 }
 
-/// What a first word no entry point has is told. It is never echoed
-/// ([`grammar::read_token`]): a first word is as likely a stray secret as a typo.
+/// What a first word no entry point has is told. It is never echoed ([`grammar::read_token`]): a
+/// first word is as likely a stray secret as a typo.
 const UNKNOWN_ENTRY_POINT: &str = "the first word names no entry point of this build — nothing \
                                    was started; run 'mahbot -h' for the commands this build has";
 
-/// Refuse a first word this build has no entry point for, returning this command
-/// line's misuse class. It must not fall through to the daemon, where it would start
-/// one or report the instance lock instead of the caller's own mistake.
+/// Refuse a first word this build has no entry point for. It must not fall through to the daemon,
+/// where it would start one instead of reporting the caller's own mistake.
 #[must_use]
 pub fn refuse_unknown_entry_point() -> i32 {
     crate::util::print_stderr(&format!("mahbot: {UNKNOWN_ENTRY_POINT}"));
@@ -3546,27 +3213,20 @@ pub fn refuse_unknown_entry_point() -> i32 {
 }
 
 struct Verdict {
-    /// The product's own answer, printed to stdout verbatim — present whenever it answered
-    /// the operation itself, a refusal included.
+    /// The product's own answer, printed to stdout verbatim — present whenever it answered the
+    /// operation itself, a refusal included.
     answer: Option<String>,
-    /// This command's own diagnostic, printed to stderr.
     diagnostic: Option<String>,
     code: Exit,
 }
 
-/// Classify one attempt at an operation. A pure function of the attempt, so the
-/// decision can be read — and tested — with no socket near it.
+/// Classify one attempt at an operation. A pure function of the attempt, so the decision can be
+/// read — and tested — with no socket near it.
 ///
-/// An answer the product gave goes to stdout whatever its outcome: the exit code,
-/// not the text, says whether the operation was carried out, and a partial run adds
-/// one short diagnostic, so the caller need not read the product's wording for a
-/// verdict. A refusal is the product's answer on stdout with the failed class. An
-/// operation never taken on has no
-/// answer: the product's wording (or this command's) goes to stderr and the class is
-/// the environment's. An exchange severed after the frame went out is NOT the
-/// environment's — it may have happened — so it is a failed operation, and the
-/// diagnostic states once that the outcome is unknown and that it was deliberately
-/// not sent again.
+/// An answer the product gave goes to stdout whatever its outcome: the exit code says whether the
+/// operation was carried out. An operation never taken on has no answer: the wording goes to stderr
+/// and the class is the environment's. An exchange severed after the frame went out is NOT the
+/// environment's — it may have happened — so it is a failed operation.
 fn verdict(word: &str, attempt: CallAttempt) -> Verdict {
     match attempt {
         CallAttempt::Answered(reply) => match reply.outcome {
@@ -3589,27 +3249,23 @@ fn verdict(word: &str, attempt: CallAttempt) -> Verdict {
                 code: Exit::Failed,
             },
             // A reason rather than a result: nothing to print on the answer stream. Only `ask`
-            // produces it, and it reads exactly as its own verdict would — the reason on stderr,
-            // nothing on stdout, the failed class.
+            // produces it, and it reads as its own verdict would — the reason on stderr, the failed
+            // class.
             CallOutcome::Failed => Verdict {
                 answer: None,
                 diagnostic: Some(format!("mahbot {word}: {}", reply.answer)),
                 code: Exit::Failed,
             },
-            // A product that did not take the operation on: `Unavailable` reaches the
-            // caller as the instance answered it (an unrestricted socket, a failed or
-            // unfinished boot, whose sentence says whether a retry may help), and
-            // `NotAccepted` is folded into `NotServed` by the wire client. Nothing was
-            // answered about the operation itself, so the instance's sentence becomes
-            // this command's diagnostic, prefixed like the rest.
+            // A product that did not take the operation on: `Unavailable` reaches the caller as the
+            // instance answered it, and `NotAccepted` is folded into `NotServed` by the wire
+            // client.
             CallOutcome::NotAccepted | CallOutcome::Unavailable => Verdict {
                 answer: None,
                 diagnostic: Some(format!("mahbot {word}: {}", reply.answer)),
                 code: Exit::Environment,
             },
         },
-        // Never reached the product: nothing ran, and this command's wording says what
-        // to do next.
+        // Never reached the product: nothing ran, and this command's wording says what to do next.
         CallAttempt::NotServed(reason) => Verdict {
             answer: None,
             diagnostic: Some(format!("mahbot {word}: {reason}")),
@@ -3623,9 +3279,8 @@ fn verdict(word: &str, attempt: CallAttempt) -> Verdict {
             )),
             code: Exit::Environment,
         },
-        // Nothing readable came back after the frame went out: the operation may have
-        // been carried out, so this is a failed operation, never the environment's —
-        // stated ONCE, with the cause in parentheses and no claim about the class.
+        // Nothing readable came back after the frame went out: the operation may have been carried
+        // out, so this is a failed operation, never the environment's — stated ONCE.
         CallAttempt::Severed(e) => Verdict {
             answer: None,
             diagnostic: Some(format!(
@@ -3643,13 +3298,9 @@ mod tests {
     use crate::db::ipc::CallReply;
     use crate::tools::custom::AccountTools;
 
-    /// Every entry point this build has is discoverable from `mahbot -h` — the
-    /// families in the derived form ([`family_syntax`]), the rest by their own word —
-    /// so none is reachable only by someone who already knew it, `mahbot audio`
-    /// above all on a platform where it can only refuse. Resolution is pinned word
-    /// by word, so a misrouting is caught here rather than by a run, and both
-    /// directions are held: a word with no entry point resolves to nothing and never
-    /// falls back to the daemon, which is the one wordless entry.
+    /// Every entry point this build has is discoverable from `mahbot -h`. Resolution is pinned word
+    /// by word, and a word with no entry point resolves to nothing rather than falling back to the
+    /// daemon.
     #[test]
     fn every_entry_point_resolves_and_is_listed_in_the_top_level_usage() {
         assert!(matches!(entry_point(Some("-h")), Some(EntryPoint::Help)));
@@ -3732,7 +3383,6 @@ mod tests {
         assert!(entry_point(Some("frobnicate")).is_none());
     }
 
-    /// The admin Assistant's own toolset — the toolset the command line fronts.
     fn admin_toolset() -> Vec<Box<dyn crate::Tool>> {
         crate::Role::Assistant.tools(
             &crate::workspace::test_ws("test"),
@@ -3749,16 +3399,13 @@ mod tests {
     }
 
     /// Whether a family's tool is the model's dispatcher rather than the command line's tool: it
-    /// advertises exactly the actions the dispatcher declares, none of which the command line runs.
-    /// Every other family's command line is its tool's surface, action for action — so a tool that
-    /// loses an action fails that exact check instead of slipping through this one.
+    /// advertises exactly the actions the dispatcher declares.
     fn model_dispatcher(family: &Family, schema: &serde_json::Value) -> bool {
         if !matches!(family.surface, Surface::Operations(_)) {
             return false;
         }
         let action = &schema["properties"]["action"];
         if action["enum"].as_array().is_none() && action["oneOf"].as_array().is_none() {
-            // A tool that states no actions is not a dispatcher.
             return false;
         }
         let mut theirs = tool_actions(schema);
@@ -3768,7 +3415,6 @@ mod tests {
         theirs == declared
     }
 
-    /// The action words a tool's schema publishes: its `action` enum, or its `oneOf` keys.
     fn tool_actions(schema: &serde_json::Value) -> Vec<&str> {
         let action = &schema["properties"]["action"];
         if let Some(actions) = action["enum"].as_array() {
@@ -3791,17 +3437,12 @@ mod tests {
             .collect()
     }
 
-    /// Whether a tool's actions declare their OWN arguments (`oneOf`) rather than
-    /// sharing one set beside the action (`enum`): only the former sweeps per
-    /// operation, the latter stating its arguments once for every action.
     fn declares_per_action_arguments(tool: &str) -> bool {
         tool_schema(tool)["properties"]["action"]
             .get("enum")
             .is_none()
     }
 
-    /// The arguments one command line can fill: the tool's whole top-level set, or —
-    /// where actions declare their own — the action's entry plus those beside it.
     fn argument_schema(
         family: &Family,
         operation: &Operation,
@@ -3814,8 +3455,8 @@ mod tests {
         let Some(action) = operation.action else {
             return top;
         };
-        // An enum-shaped action states only WHICH action runs: its arguments
-        // stand beside it at the tool's top level.
+        // An enum-shaped action states only WHICH action runs: its arguments stand beside it at the
+        // tool's top level.
         if !declares_per_action_arguments(family.tool) {
             return top.into_iter().filter(|(key, _)| key != "action").collect();
         }
@@ -3834,8 +3475,6 @@ mod tests {
         let declared = entry["properties"]
             .as_object()
             .unwrap_or_else(|| panic!("'{action}' must declare its properties"));
-        // A root argument an action opts into belongs to that action: keeping the root
-        // copy would demand a form for it where the action refuses it.
         let per_action: Vec<&str> = entries
             .iter()
             .flat_map(|entry| entry["properties"].as_object().into_iter())
@@ -3848,9 +3487,8 @@ mod tests {
             .filter(|(key, _)| key != "action" && !per_action.contains(&key.as_str()))
             .collect();
         args.extend(declared.clone());
-        // `render` is the one document action that names its output itself — the tool draws the
-        // picture under a name of its own — so the root `file_name` every other action reads is
-        // no argument of it, and the command line must not offer a flag the action would ignore.
+        // `render` is the one document action that names its output itself, so the command line
+        // must not offer a `file_name` flag the action would ignore.
         if action == "render" {
             args.remove("file_name");
         }
@@ -3873,7 +3511,6 @@ mod tests {
         repeated
     }
 
-    /// The registry a test parses against: `mahbot <family> <operation>`.
     fn operation(family_word: &str, operation_word: &str) -> &'static Operation {
         let family = family_of(family_word);
         match family.surface {
@@ -3912,10 +3549,8 @@ mod tests {
         }
     }
 
-    /// The command line and the tools must agree on what exists, in both directions:
-    /// an operation the tool cannot run, an action the command line cannot reach, a
-    /// duplicate on either side. A tool taking no `action` has none in the registry
-    /// either.
+    /// The command line and the tools must agree on what exists, in both directions: an operation
+    /// the tool cannot run, an action the command line cannot reach, a duplicate on either side.
     #[test]
     fn operations_match_the_tools_own_actions() {
         for family in FAMILIES {
@@ -3936,8 +3571,7 @@ mod tests {
             let taken: Vec<&str> = ours.iter().flatten().copied().collect();
             if model_dispatcher(family, &schema) {
                 // The model sees the dispatcher and the command line its management set, two
-                // surfaces with nothing in common. `reference` is answered from the family's own
-                // text (`Family::reference`), never a call, so the two lists are never compared.
+                // surfaces with nothing in common.
                 continue;
             }
             if taken.is_empty() {
@@ -3962,7 +3596,6 @@ mod tests {
                 duplicates(theirs.iter().copied()).is_empty(),
                 "'{tool}' repeats an action"
             );
-            // The command line's surface is the tool's own, action for action.
             let mut theirs: Vec<String> = theirs.into_iter().map(str::to_string).collect();
             let mut ours: Vec<String> = taken.into_iter().map(str::to_string).collect();
             ours.sort_unstable();
@@ -3975,10 +3608,9 @@ mod tests {
         }
     }
 
-    /// A tool's arguments reach the tool as one JSON object, and the family's classes hold: an
-    /// inline value that is not a JSON object is refused before the server is called — the
-    /// operation's failure — while a file that cannot be read or holds no JSON is this command's own
-    /// misuse. `{}` is the object a tool that takes none is called with.
+    /// A tool's arguments reach the tool as one JSON object: an inline value that is not a JSON
+    /// object is refused before the server is called, while a file that cannot be read or holds no
+    /// JSON is this command's misuse.
     #[test]
     fn a_tools_arguments_reach_it_as_one_json_object() {
         use serde_json::json;
@@ -4008,7 +3640,8 @@ mod tests {
             .args["arguments"],
             json!({})
         );
-        // Not JSON: forwarded as the string it is — the tool refuses it before the server is called.
+        // Not JSON: forwarded as the string it is — the tool refuses it before the server is
+        // called.
         assert_eq!(
             parsed(
                 "mcp",
@@ -4036,11 +3669,10 @@ mod tests {
         );
     }
 
-    /// A line `mahbot mcp search` prints runs as printed: the printed line — quoting and all — is
-    /// split the way a shell would and handed to the command line's own parser, so every value the
-    /// registry declares comes back as itself. A value beginning with `@` is the one the grammar
-    /// would otherwise read differently: it names a file to `--arg`. The parser is the judge, not
-    /// the eye, so a printer and a grammar that drift apart fail here.
+    /// A line `mahbot mcp search` prints runs as printed: it is split the way a shell would and
+    /// handed to the command line's own parser, so every value the registry declares comes back as
+    /// itself. A value beginning with `@` is the one the grammar would otherwise read as a file for
+    /// `--arg`; the parser is the judge, not the eye, so a drifted printer fails here.
     #[test]
     fn a_printed_mcp_add_line_parses_back_to_what_it_means() {
         use serde_json::json;
@@ -4084,7 +3716,6 @@ mod tests {
         assert_eq!(args["env"], json!(["ACME_KEY=v"]));
     }
 
-    /// One command line of a family, as the tie sweeps it: name, tool, arguments, flags.
     struct CommandLine {
         called: String,
         tool: &'static str,
@@ -4099,7 +3730,6 @@ mod tests {
         }
     }
 
-    /// The command lines of one family, as the ties sweep them: name, tool, arguments, flags.
     fn command_lines(family: &'static Family) -> Vec<CommandLine> {
         match family.surface {
             Surface::Operations(operations) => operations
@@ -4117,8 +3747,6 @@ mod tests {
                     .as_object()
                     .expect("the tool's properties")
                     .clone();
-                // The read family's `file_name` names the folder its answer is written into,
-                // where the tool's answer goes into a conversation: no tool argument carries it.
                 if tool == "read" {
                     arguments.insert(
                         "file_name".to_string(),
@@ -4135,17 +3763,12 @@ mod tests {
         }
     }
 
-    /// Every argument a tool reads — bar the action — must have a command-line form, so
-    /// a new argument cannot arrive with no way to set it. Swept per OPERATION where
-    /// actions declare their OWN arguments ([`declares_per_action_arguments`]): a flag
-    /// one operation omits is a real hole a union would hide, while where the actions
-    /// share one set the union is the right rule.
+    /// Every argument a tool reads — bar the action — must have a command-line form, so a new
+    /// argument cannot arrive with no way to set it.
     #[test]
     fn every_tool_argument_has_a_command_line_form() {
         for family in FAMILIES {
             if model_dispatcher(family, &tool_schema(family.tool)) {
-                // The model's dispatcher arguments have no command-line form by design; the
-                // management flags are tied to the tool's own const list above.
                 continue;
             }
             let lines = command_lines(family);
@@ -4193,9 +3816,9 @@ mod tests {
         }
     }
 
-    /// Every family declares a protocol value the listener serves — plain strings in two
-    /// modules, so nothing else can see a family sent under an unknown value, whose every
-    /// call would come back as an unknown store (see [`crate::db::ipc`]).
+    /// Every family declares a protocol value the listener serves, so nothing can send a family
+    /// under an unknown value, whose every call would come back as an unknown store (see
+    /// [`crate::db::ipc`]).
     #[test]
     fn every_family_carries_a_protocol_value_the_listener_serves() {
         for cli in FAMILIES {
@@ -4208,7 +3831,7 @@ mod tests {
         }
         // Only a family whose surface this build added or changed carries a newer value: one the
         // channel has already served keeps the older value, so a product one build behind still
-        // serves it. The lists are the checkpoint for that decision.
+        // serves it.
         let current: Vec<&str> = FAMILIES
             .iter()
             .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE)
@@ -4304,9 +3927,7 @@ mod tests {
         }
     }
 
-    /// A help states the contract its operation really has and the exit classes: the running
-    /// product for one carried to it, this command's own answer for a static text — and the classes
-    /// split by who judged the call (see [`Exit`]).
+    /// A help states the contract its operation really has and the exit classes.
     fn assert_help_contract(help: &str, is_static: bool) {
         assert!(
             !help.contains("{{"),
@@ -4324,8 +3945,8 @@ mod tests {
             );
         }
         // Class 1 is a call the product took on and judged, class 2 one it was in no state to take
-        // on, and a refusal's own words — often beginning "usage:" — are on stdout, so the code
-        // says whether the operation was carried out, not how far it got.
+        // on, and a refusal's own words are on stdout, so the code says whether the operation was
+        // carried out.
         for required in [
             "the product took the call and it did not go through",
             "it refused the call",
@@ -4358,14 +3979,9 @@ mod tests {
         }
     }
 
-    /// Both helps carry the whole contract — a running product, these commands acting with
-    /// the owner's authority, the exit classes — so a caller entering through an
-    /// operation's help learns no less. A static text is the exception on both: its own help
-    /// states that this command answers it, and the family help excepts it where it states
-    /// the contract, so neither claims an instance the text does not need. A standalone
-    /// family has no operation help, so its family help carries the usage line and every
-    /// flag row. The family help also closes by naming the detailed help where the family
-    /// publishes a `reference`, and says nothing of one where it does not.
+    /// Both helps carry the whole contract — a running product, these commands acting with the
+    /// owner's authority, the exit classes. A static text is the exception on both. A standalone
+    /// family has no operation help, so its family help carries the usage line and every flag row.
     #[test]
     fn every_help_states_the_contract_it_really_has_and_the_exit_classes() {
         for family in FAMILIES {
@@ -4395,8 +4011,6 @@ mod tests {
             for (is_static, help) in &helps {
                 assert_help_contract(help, *is_static);
             }
-            // The family help states the exception in the sentence that claims the instance: a
-            // claim with a static text in the list, contradicted a paragraph later, is false.
             if let Surface::Operations(operations) = family.surface {
                 let has_static = operations
                     .iter()
@@ -4417,8 +4031,7 @@ mod tests {
             }
             let helps: Vec<&String> = helps.iter().map(|(_, help)| help).collect();
             // The family help closes by naming the detailed help where the family publishes one:
-            // the same asset its `reference` operation prints, so a caller reading the operation
-            // list learns where every action and field is written down.
+            // the same asset its `reference` operation prints.
             let closing = format!(
                 "Every action and field in full: run 'mahbot {} reference'.",
                 family.word
@@ -4438,10 +4051,8 @@ mod tests {
                     helps[0]
                 );
             }
-            // A producing family states the destination wherever it applies: the family help always,
-            // and an operation's own help exactly when that operation carries one — an operation
-            // whose own flag always names where its files go must not advertise a destination it
-            // would ignore.
+            // A producing family states the destination wherever it applies: the family help
+            // always, and an operation's own help exactly when that operation carries one.
             if produces_files(family) {
                 assert!(
                     helps[0].contains("--output-dir <dir>"),
@@ -4468,7 +4079,6 @@ mod tests {
         }
     }
 
-    /// Anything this frontend can judge by itself is misuse, its reason naming the flag.
     #[test]
     fn parsing_refuses_misuse_without_echoing_a_value() {
         /// One misuse case: the tokens, the flag its reason names, and the values never echoed.
@@ -4539,7 +4149,6 @@ mod tests {
             }
         }
 
-        // A secret that was given stays out of the next mistake's reason.
         let reason = parse(
             "config",
             "setup-telegram-bot",
@@ -4561,9 +4170,8 @@ mod tests {
         );
     }
 
-    /// A path that need not exist yet — the photocraft family's, whose `run` output and `batch`
-    /// folders are destinations rather than references — resolves exactly where the command runs,
-    /// and demands nothing of the filesystem: the tool judges what it was handed.
+    /// A path that need not exist yet — the photocraft family's `run` output and `batch` folders —
+    /// resolves where the command runs, and demands nothing of the filesystem.
     #[test]
     fn a_destination_path_need_not_exist_and_resolves_where_the_command_runs() {
         let here = std::env::current_dir().expect("a working directory");
@@ -4575,7 +4183,6 @@ mod tests {
             &["--input", "Cargo.toml", "--output", "out.png"],
         );
         assert_eq!(p.args["output"], relative("out.png"));
-        // The input of a batch is a folder, so it takes the same unchecked resolution.
         let p = parsed(
             "photocraft",
             "batch",
@@ -4583,14 +4190,12 @@ mod tests {
         );
         assert_eq!(p.args["input"], relative("photos"));
         assert_eq!(p.args["output"], relative("out"));
-        // An http(s) address is no path to resolve, in either kind.
         let p = parsed(
             "photocraft",
             "inspect",
             &["--input", "https://example.com/a.png"],
         );
         assert_eq!(p.args["input"], "https://example.com/a.png");
-        // An absolute path and `~` are resolved the same way here as everywhere.
         let absolute = relative("plate.psd");
         let p = parsed("photocraft", "inspect", &["--input", &absolute]);
         assert_eq!(p.args["input"], absolute);
@@ -4606,11 +4211,9 @@ mod tests {
         }
     }
 
-    /// A file the caller names — a reference path, a path inside a structured value, a file
-    /// a value is read from — must be a REGULAR file it can read: a pipe would hold the
-    /// command forever (neither the parse nor the product has a timeout), an endless device
-    /// would exhaust memory, and a value file far past any command line is a mistaken path.
-    /// All of it is judged before anything is sent, naming the FLAG and never the path.
+    /// A file the caller names must be a REGULAR file it can read: a pipe would hold the command
+    /// forever, an endless device would exhaust memory. All of it is judged before anything is
+    /// sent, naming the FLAG.
     #[test]
     #[expect(clippy::too_many_lines)] // one section per way a named file can be unusable
     fn the_file_the_caller_names_must_be_a_regular_file_it_can_read() {
@@ -4641,7 +4244,6 @@ mod tests {
         .expect("one missing entry of a path list is misuse");
         assert!(reason.contains("--paths"), "{reason}");
 
-        // A URL is not a path at all.
         let p = parsed(
             "video",
             "gen",
@@ -4671,8 +4273,8 @@ mod tests {
             "a reason must never carry a path value: {reason}"
         );
 
-        // The same rule for a file a VALUE is read from, with a bound on its size since a
-        // value travels as one argument.
+        // The same rule for a file a VALUE is read from, with a bound on its size since a value
+        // travels as one argument.
         let values = crate::util::test::test_root().join("cli-value-file-guards");
         std::fs::create_dir_all(&values).expect("a place for the guard fixtures");
         let reason = parse(
@@ -4711,7 +4313,6 @@ mod tests {
                     .err()
                     .expect("a pipe is not a reference file");
                 assert!(reason.contains("regular file"), "{reason}");
-                // The structured fields a value carries are held to it too.
                 let content = format!(
                     r#"[{{"type": "image", "image": "{}"}}]"#,
                     fifo.to_string_lossy()
@@ -4726,7 +4327,6 @@ mod tests {
                 assert!(reason.contains("--content"), "{reason}");
                 assert!(reason.contains("regular file"), "{reason}");
 
-                // A pipe a VALUE would be read from is refused the same way.
                 let value_fifo = values.join("value.fifo");
                 let _ = std::fs::remove_file(&value_fifo);
                 let path = std::ffi::CString::new(value_fifo.to_string_lossy().as_bytes())
@@ -4751,14 +4351,12 @@ mod tests {
         }
     }
 
-    /// The destination is resolved on this machine, in the directory this command was run
-    /// in: a missing one, or one that is no directory, is misuse, and one the product
-    /// keeps for itself is refused however it is spelled.
+    /// The destination is resolved on this machine, in the directory this command was run in: a
+    /// missing one, or one that is no directory, is misuse.
     #[test]
     fn the_destination_is_resolved_and_the_products_own_places_are_refused() {
-        // The default destination is the directory this command was run in. A tree under a
-        // governed root is refused like any other place — the rule is about the PLACE — so
-        // the default and the same directory named explicitly agree.
+        // The default destination is the directory this command was run in. A tree under a governed
+        // root is refused like any other place — the rule is about the PLACE.
         let cwd = std::env::current_dir().expect("a working directory");
         let cwd_string = cwd.to_string_lossy().into_owned();
         let named = resolve_output_dir(Some(&cwd_string)).ok();
@@ -4781,15 +4379,13 @@ mod tests {
         assert!(reason.contains("cannot be used"), "{reason}");
         assert!(!absent.exists(), "the command must create no directory");
 
-        // A destination that is a file is misuse: it is not a directory.
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let reason = resolve_output_dir(Some(&file.to_string_lossy()))
             .expect_err("a file is not a destination");
         assert!(reason.contains("is not a directory"), "{reason}");
 
-        // The product's own temporary area, however it is spelled — a link into it is
-        // refused too. The check is on the RESOLVED path, so a machine without the area
-        // has nothing to refuse.
+        // The product's own temporary area, however it is spelled — a link into it is refused too.
+        // The check is on the RESOLVED path, so a machine without the area has nothing to refuse.
         let temp = std::env::temp_dir();
         if temp.is_dir() {
             let reason = resolve_output_dir(Some(&temp.to_string_lossy()))
@@ -4807,9 +4403,8 @@ mod tests {
             }
         }
 
-        // The product's own data directory, and everything under it. The rule is asserted
-        // without the filesystem: a machine without the directory has nothing resolvable
-        // inside it, not a usable destination.
+        // The product's own data directory, and everything under it. The rule is asserted without
+        // the filesystem: a machine without the directory has nothing resolvable inside it.
         let data = crate::config::default_config_dir().expect("the storage root resolves");
         let inside = data.join("somewhere");
         assert!(
@@ -4823,7 +4418,6 @@ mod tests {
         }
     }
 
-    /// What one attempt becomes: where each part goes and the class a script reads.
     #[test]
     fn attempt_decisions_map_to_the_documented_streams_and_exit_codes() {
         let done = verdict(
@@ -4924,7 +4518,6 @@ mod tests {
             &["document", "no-such-operation"],
             &["image", "gen", "--nope"],
             &["video", "gen", "--prompt"],
-            // The destination is judged here too: a place that is not there is misuse.
             &[
                 "image",
                 "gen",
@@ -4933,7 +4526,6 @@ mod tests {
                 "--output-dir",
                 "/no/such/place",
             ],
-            // A family that produces nothing does not take the destination.
             &["workspace", "list", "--output-dir", "/tmp"],
         ];
         for invocation in invocations {
@@ -4952,8 +4544,8 @@ mod tests {
         tokens.iter().map(ToString::to_string).collect()
     }
 
-    /// The arguments one `ask` command line carries, read back as the instance reads them — so the
-    /// two sides of the contract are checked against each other.
+    /// The arguments one `ask` command line carries, read back as the instance reads them — the two
+    /// sides of the contract checked against each other.
     fn ask_call(tokens: &[&str]) -> crate::ask::AskArgs {
         match parse_ask(&ask_tokens(tokens)) {
             Ok(AskTail::Call(args)) => {
@@ -4963,8 +4555,6 @@ mod tests {
         }
     }
 
-    /// A literal content that begins with `@` is written with the existing escape, and a content
-    /// that does not begin with `@` stays literal.
     #[test]
     fn ask_reads_the_file_form_and_its_escape() {
         let args = ask_call(&[

@@ -36,11 +36,9 @@ use anyhow::{Context as _, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tracing::error;
 
-// The product's historical spellings of the shared vocabulary. The definitions live in the channel
-// interface ([`crate::channels::contract`]); these aliases keep every product call site on its own
-// import path. `UnwrapPoison` and `truncate` stay `pub` because they were public here before the
-// move; the rest are the crate's own. A doc link or a test with no code use names the definition
-// directly instead.
+// The product's spelling of the shared vocabulary defined in `crate::channels::contract`: aliases
+// keep every product call site on its own import path. `UnwrapPoison` and `truncate` are `pub` (the
+// crate's published surface); the rest are the crate's own.
 pub(crate) use crate::channels::contract::{
     DATA_URI_OMITTED_PREFIX, DELIVERABLE_IMAGE_EXTENSIONS, INBOUND_IMAGE_MAX_INPUT_BYTES,
     RECORDED_PATH_MAX_CHARS, canonical_or_self, caseless_name_key, escape_html, extension_of,
@@ -52,8 +50,7 @@ use crate::channels::contract::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_ma
 pub use crate::channels::contract::{UnwrapPoison, truncate};
 
 /// The note a picture leaves behind when it is not delivered: the marker's byte size, so the model
-/// can see a picture was attached at this point and how big it was. Shared by [`strip_data_uris`]
-/// and the request picture cap ([`crate::session::image_cap`]), so there is one omission shape.
+/// can see a picture was attached here and how big it was.
 #[must_use]
 pub(crate) fn data_uri_omitted_note(marker: &str) -> String {
     format!(
@@ -66,13 +63,9 @@ pub(crate) fn data_uri_omitted_note(marker: &str) -> String {
 /// byte-count placeholder.
 ///
 /// Data URIs are the only unbounded payloads in history, and stripping them keeps compaction dumps
-/// under the read tool's file-size cap; a path-based marker stays verbatim because the file it points
-/// at stays openable, and a non-IMAGE kind carrying a `data:image/` path is a malformed marker that
-/// is left alone.
-///
-/// Called for compaction dumps and, through [`crate::channels::persist_content`], for the enriched
-/// content of a message whose markers name inbound attachments (document ingestion produces
-/// `[IMAGE:data:...]` parts that must not reach chat history).
+/// under the read tool's file-size cap; a path-based marker stays verbatim because the file it
+/// points at stays openable. A non-IMAGE kind carrying a `data:image/` path is a malformed marker,
+/// left alone.
 pub(crate) fn strip_data_uris(text: &str) -> String {
     MEDIA_MARKER_RE
         .replace_all(text, |caps: &regex::Captures| {
@@ -118,19 +111,15 @@ mod data_uri_strip_tests {
     }
 }
 
-/// Provenance tag prepended to every synthetic User-role image message the agent loop injects, so a
-/// vision-capable model can tell a tool-injected image from a user upload. Consumed by the
-/// image-strip path so a stripped message reads cleanly.
+/// Provenance tag on each synthetic User-role image message, so a model can tell it from an upload.
 pub(crate) const INJECTED_IMAGE_TAG: &str = "<injected-tool-result-image>";
 
 /// Compose the synthetic User-role message carrying the images one round attached: the provenance
-/// tag, then one marker per picture, in the order they were attached. Every marker is an
-/// `[IMAGE:…]`: the conversation keeps the picture like any other it was sent.
+/// tag, then one marker per picture in the order they were attached.
 ///
 /// One message per round, not per image: the provider-input-image strip rewrites only the most
 /// recent User-role message, so batching keeps every image of the round clearable when the provider
-/// rejects one — including the images it did not object to, since that request is the one that
-/// failed.
+/// rejects one.
 #[must_use]
 pub(crate) fn injected_image_user_message(markers: &[String]) -> String {
     let mut message = String::from(INJECTED_IMAGE_TAG);
@@ -141,9 +130,6 @@ pub(crate) fn injected_image_user_message(markers: &[String]) -> String {
     message
 }
 
-/// [`truncate_bytes`] with the cut marked by an ellipsis that counts against `max_bytes`, so a
-/// caller composing byte-bounded output can trust the bound; nothing is left of a text with no room
-/// for it.
 #[must_use]
 pub(crate) fn cut_bytes(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -156,17 +142,15 @@ pub(crate) fn cut_bytes(text: &str, max_bytes: usize) -> String {
 }
 
 /// Word character classification shared by the shell grep engine's `-w` handling and editor word
-/// navigation. The grep side is a conservative approximation of unicode `\w` that gates the `-w` →
-/// `(?:pat)` translation. The two are identical today; a deliberate one-sided divergence (e.g.
-/// ASCII-only for GNU-grep parity) must split this helper rather than silently change the other
-/// subsystem.
+/// navigation. A deliberate one-sided divergence must split this helper rather than silently change
+/// the other subsystem.
 #[must_use]
 pub(crate) fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Current Unix timestamp in milliseconds since the epoch, `0` if the clock is set before it. `u64`
-/// carries timestamps ~500 million years out.
+/// Milliseconds since the Unix epoch, `0` if the clock is set before it. The `u64` cast cannot
+/// truncate: it carries timestamps ~500 million years out.
 #[must_use]
 #[expect(clippy::cast_possible_truncation)]
 pub(crate) fn unix_millis() -> u64 {
@@ -176,17 +160,13 @@ pub(crate) fn unix_millis() -> u64 {
         .as_millis() as u64
 }
 
-/// Whether a process with this id is still there: a process this one may not ask about counts as
-/// there on unix (only a pid the system reports no such process for is gone), and on Windows a
-/// handle that cannot be opened for a plain existence query reads as gone.
 #[must_use]
 #[cfg(unix)]
 pub(crate) fn process_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
-    // SAFETY: signal 0 sends nothing — it asks the system whether the process exists,
-    // and touches no memory.
+    // SAFETY: signal 0 sends nothing — it asks whether the process exists and touches no memory.
     if unsafe { libc::kill(pid, 0) } == 0 {
         return true;
     }
@@ -214,16 +194,13 @@ pub(crate) fn millis_i64(elapsed: std::time::Duration) -> i64 {
     i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// Parse an env var as a whole number of seconds, falling back to `default_secs`. Shared by every
-/// bounded wait armed from an `MAHBOT_*_SECS` setting, so the override pattern lives in one place;
-/// `0` produces an immediate timeout — deliberate for tests.
+/// Parse an env var as a whole number of seconds, falling back to `default_secs`. `0` is an
+/// immediate timeout — deliberate for tests.
 #[must_use]
 pub(crate) fn env_duration_secs(name: &str, default_secs: u64) -> std::time::Duration {
     duration_secs(std::env::var(name).ok().as_deref(), default_secs)
 }
 
-/// [`env_duration_secs`]'s rule without the environment read: what a knob's raw value means. Its
-/// own test drives it directly, so a pin on a bound needs no process-global move.
 #[must_use]
 pub(crate) fn duration_secs(raw: Option<&str>, default_secs: u64) -> std::time::Duration {
     let secs = raw
@@ -236,8 +213,6 @@ pub(crate) fn duration_secs(raw: Option<&str>, default_secs: u64) -> std::time::
 mod duration_secs_tests {
     use super::*;
 
-    /// The rule every `MAHBOT_*_SECS` bound shares: unset or unreadable is the default, a value is
-    /// taken as whole seconds, and zero is an immediate timeout rather than "no bound".
     #[test]
     fn a_knob_is_whole_seconds_with_the_default_for_anything_unreadable() {
         assert_eq!(duration_secs(None, 7), std::time::Duration::from_secs(7));
@@ -268,12 +243,11 @@ pub(crate) fn hex_string(bytes: &[u8]) -> String {
         })
 }
 
-/// Verify a file's SHA-256 against the hex digest it is pinned to, streaming it rather
-/// than loading it (model files run to gigabytes).
+/// Verify a file's SHA-256 against the hex digest it is pinned to, streaming it rather than loading
+/// it.
 ///
-/// Hashed with `aws-lc-rs`, which uses the machine's own SHA-256 instructions: the speech model
-/// check runs once per start over gigabytes, and a portable digest (sha2's default on arm64)
-/// runs at a fifth of that. A download keeps sha2, hashing each piece as it arrives.
+/// `aws-lc-rs` uses the machine's SHA-256 instructions: the speech model check runs over gigabytes
+/// once per start, where a portable digest runs at a fifth of the speed.
 pub(crate) fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
     use std::io::Read as _;
 
@@ -298,9 +272,6 @@ pub(crate) fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-/// The fact that tells one process apart from a later one holding the same number: a pid is
-/// reused across a reboot, and only the process's own start time says "this is still the one a
-/// record named". Shared by every child the product adopts across a restart.
 #[must_use]
 pub(crate) fn process_identity(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
@@ -396,19 +367,15 @@ pub(crate) fn wide_path(path: &Path) -> Option<Vec<u16>> {
 }
 
 /// Whether `candidate` is `base` itself or lies below it, compared after both sides have dropped
-/// the Windows verbatim prefix ([`strip_verbatim_prefix`]) — that strip is what makes a
-/// canonicalized candidate and a stored base comparable. Lexical, component-wise and case-sensitive
-/// (a drive letter's case is folded by the platform while a path is parsed), so a sibling sharing a
-/// name prefix stays outside.
+/// the Windows verbatim prefix — that strip is what makes a canonicalized candidate and a stored
+/// base comparable.
 #[must_use]
 pub(crate) fn is_within(candidate: &Path, base: &Path) -> bool {
     strip_verbatim_prefix(candidate).starts_with(strip_verbatim_prefix(base))
 }
 
-/// Whether this process may create a file in the directory `dir`: `access(2)` answers it — through
-/// the group/other-write bit and through a read-only mount, as a shell's `[ -w dir ]` does — and
-/// nothing is written. Unix-only: the other answer is a probe file in the directory, and both
-/// callers are unix-only.
+/// Whether this process may create a file in `dir`: `access(2)` answers it, as a shell's `[ -w dir
+/// ]` does, and nothing is written.
 #[cfg(unix)]
 #[must_use]
 pub(crate) fn dir_is_writable(dir: &Path) -> bool {
@@ -417,8 +384,8 @@ pub(crate) fn dir_is_writable(dir: &Path) -> bool {
     let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
         return false;
     };
-    // SAFETY: `path` is a valid NUL-terminated C string that outlives the call
-    // and `access` only reads it.
+    // SAFETY: `path` is a valid NUL-terminated C string that outlives the call and `access` only
+    // reads it.
     unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
 }
 
@@ -431,10 +398,9 @@ pub(crate) fn strip_suffix_ignoring_case<'a>(s: &'a str, suffix: &str) -> Option
 }
 
 /// Write a JSON record to `path` atomically: the whole payload to a sibling `json.tmp`, then a
-/// rename. A reader never sees a torn file, and a crash — a self-update kill included — leaves
-/// the previous record in place rather than half of a new one. The caller owns the payload and
-/// whatever lock serializes its writers: two writers sharing the one `.tmp` could publish a torn
-/// file. The failure is returned rather than logged — each record decides how loudly to say it.
+/// rename, so a reader never sees a torn file and a crash leaves the previous record in place. The
+/// caller owns the lock that serializes writers: two sharing the one `.tmp` could publish a torn
+/// file.
 pub(crate) fn write_json_record(path: &Path, json: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     if let Some(parent) = path.parent() {
@@ -444,8 +410,6 @@ pub(crate) fn write_json_record(path: &Path, json: &str) -> std::io::Result<()> 
     std::fs::rename(tmp, path)
 }
 
-/// Extract a human-readable message from a panic payload returned by
-/// [`catch_unwind`](futures_util::FutureExt::catch_unwind).
 #[must_use]
 pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(msg) = payload.downcast_ref::<&str>() {
@@ -459,20 +423,13 @@ pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 /// Write `text` followed by one newline to stdout. A failed write is discarded.
 ///
-/// **Policy — a notice is never a panic.** The prints that belong to a launch — top-level usage and
-/// version notices, and the line a subcommand returning an error prints — go through these two
+/// **Policy — a notice is never a panic.** The prints that belong to a launch go through these two
 /// rather than the standard macros, which panic on a write that really fails (a closed pipe, a full
-/// disk). The subcommand CLIs that always run with wired stdio (`debug`'s own usage and argument
-/// errors, chrome, the OpenRouter benchmark) still print through the macros. The families of
-/// [`crate::cli`] and `mahbot audio …` print through these writers too: their exit code, not the
-/// delivered text, reports whether the operation was carried out, so a closed pipe must not turn it
-/// into a crash.
-/// A windowed launch may have no standard streams — the library discards a write to an absent
-/// handle (`handle_ebadf`), a lost notice and never a fatal one. A detached Unix launch, a launch
-/// given no streams at all and the update hand-off all print into the capture the service installs
-/// at start-up, which turns every line into an `output` event of `<root>/trace.log`
-/// ([`crate::trace::install_output_capture`]); the panic report the runtime prints lands in the
-/// same capture, beside the hook's own `panic` event.
+/// disk). The CLIs that always run with wired stdio still print through the macros. The
+/// `mahbot audio …` families print through these too: their exit code, not the delivered text,
+/// reports whether the operation was carried out, so a closed pipe must not turn it into a crash. A
+/// windowed launch may have no streams at all, and a detached launch prints into the capture the
+/// service installs ([`crate::trace`]).
 #[doc(hidden)]
 pub fn print_stdout(text: &str) {
     use std::io::Write as _;
@@ -485,7 +442,6 @@ pub fn print_stderr(text: &str) {
     let _ = writeln!(std::io::stderr(), "{text}");
 }
 
-/// Log panics/cancellations from a `join_all` batch of task results, keeping the loop alive.
 pub(crate) fn log_join_failures(
     results: Vec<Result<(), tokio::task::JoinError>>,
     panic_log: &str,
@@ -503,32 +459,28 @@ pub(crate) fn log_join_failures(
     }
 }
 
-/// Byte trigger for failure-detail dumps (error chains, raw verdict responses). Retry-exhaustion
-/// chains embed up to 13 per-attempt errors and comment dumps are read verbatim by downstream
-/// agents, so the sandwich keeps the head (outermost context) and tail (last attempt's cause); the
-/// omission marker it inserts is additional to this number (see [`truncate_sandwich`]).
+/// Byte trigger for failure-detail dumps (error chains, raw verdict responses): retry-exhaustion
+/// chains embed up to 13 per-attempt errors, so the sandwich keeps the head (outermost context) and
+/// tail (last attempt's cause).
 pub(crate) const FAILURE_DETAIL_CAP: usize = 24_000;
 
 /// Canonical mask+truncate failure-comment detail: mask model control tokens, then
-/// sandwich-truncate at [`FAILURE_DETAIL_CAP`], so dumps rendered here keep one ordering and
-/// cap. The mask runs before the cut, so a truncation can never leave half a token behind. Some
-/// adjacent sites deliberately diverge — an early return and a truncate-then-mask raw dump — and
-/// are intentionally not unified here.
+/// sandwich-truncate at [`FAILURE_DETAIL_CAP`]. The mask runs before the cut, so a truncation never
+/// leaves half a token behind. Adjacent sites deliberately diverge (an early return, a
+/// truncate-then-mask raw dump) and are intentionally not unified here.
 #[must_use]
 pub(crate) fn failure_detail(text: &str, label: &str) -> String {
     let text = control_token::neutralize(text);
     truncate_sandwich(text.as_ref(), FAILURE_DETAIL_CAP, label)
 }
 
-/// The line a line-count cut puts in place of the lines it dropped — `"... (N lines omitted)"`, the
-/// `verb` being "omitted" for a head/tail cut or "truncated" for a head-only cap — so every such cut
-/// reads the same way. A byte cut or a line-width cut says so in its own words.
+/// The line a line-count cut puts in place of the dropped lines — `"... (N lines omitted)"` —
+/// `verb` being "omitted" for a head/tail cut or "truncated" for a head-only cap.
 #[must_use]
 pub(crate) fn omitted_lines(omitted: usize, verb: &str) -> String {
     format!("... ({omitted} lines {verb})")
 }
 
-/// Append `line` to `body` as its own line.
 pub(crate) fn push_line(body: &mut String, line: &str) {
     if !body.is_empty() {
         body.push('\n');
@@ -537,10 +489,7 @@ pub(crate) fn push_line(body: &mut String, line: &str) {
 }
 
 /// Where a capture stopped before the end of a stream: a sentence rather than an ellipsis, so a
-/// reader of the output (an agent, or a record built from it) sees that the middle is missing
-/// instead of taking the gap for the program's own text. The shell splices it between a stream's
-/// head and its end as a line of its own, and [`excerpt::failure_excerpt`] keeps it whatever else it
-/// cuts.
+/// reader sees that the middle is missing instead of taking the gap for the program's own text.
 pub(crate) const TRUNCATED_MIDDLE: &str =
     "... (the middle of this output was not captured: it exceeded the capture limit)";
 
@@ -548,10 +497,8 @@ pub(crate) const TRUNCATED_MIDDLE: &str =
 /// an omission marker between them, or the input unchanged if it fits.
 ///
 /// `max_bytes` is a trigger, not a bound: head + tail + marker exceeds it by the marker's own
-/// length. The
-/// marker is `"... (N bytes omitted at {label} truncation)\n"`. The head cut floors and the tail
-/// cut ceils,
-/// so a multi-byte character the tail lands inside moves into the omitted span, never split.
+/// length. The head cut floors and the tail cut ceils, so a multi-byte character the tail lands
+/// inside moves into the omitted span, never split.
 #[must_use]
 pub(crate) fn truncate_sandwich(s: &str, max_bytes: usize, label: &str) -> String {
     if s.len() <= max_bytes {
@@ -561,10 +508,8 @@ pub(crate) fn truncate_sandwich(s: &str, max_bytes: usize, label: &str) -> Strin
     let tail_bytes = max_bytes / 3;
     let head_end = s.floor_char_boundary(head_bytes);
     let tail_start = s.ceil_char_boundary(s.len() - tail_bytes);
-    // `head_bytes + tail_bytes <= max_bytes < s.len()`, and flooring the head
-    // only shrinks it while ceiling the tail only grows it, so the cuts stay
-    // ordered; a ratio change that breaks that counts zero omitted bytes instead
-    // of panicking inside tool output formatting.
+    // `head_bytes + tail_bytes <= max_bytes < s.len()`, and flooring the head only shrinks it while
+    // ceiling the tail only grows it, so the cuts stay ordered.
     debug_assert!(
         head_end < tail_start,
         "sandwich cuts overlap: head_end={head_end} tail_start={tail_start} max_bytes={max_bytes}"
@@ -600,16 +545,10 @@ fn data_uri_of(path: &std::path::Path, bytes: &[u8]) -> String {
     format!("data:{mime};base64,{}", STANDARD.encode(bytes))
 }
 
-/// Longest-side cap for each bounded-JPEG re-encode in this module: the shared
-/// re-encode behind [`local_image_to_compressed_data_uri_with_meta`] (used by
-/// every ingestion path — the `read` tool, chrome/computer screenshots,
-/// document page images, inbound channel media) scales the longest side down to
-/// this many pixels, aspect-preserving.
+/// Longest-side cap for each bounded-JPEG re-encode in this module, aspect-preserving.
 pub(crate) const INBOUND_IMAGE_MAX_SIDE: u32 = 1024;
 const INBOUND_IMAGE_JPEG_QUALITY: u8 = 85;
 
-/// Result of bounded inbound-image compression: the encoded copy, both sizes from the one decode,
-/// and the source-format label, all for annotation rendering.
 pub(crate) struct CompressedImageMeta {
     pub data_uri: String,
     pub sizes: RasterSizes,
@@ -617,10 +556,8 @@ pub(crate) struct CompressedImageMeta {
 }
 
 /// Read a local image file and return a bounded-JPEG data URI plus both sizes of the picture
-/// (longest side [`INBOUND_IMAGE_MAX_SIDE`], quality [`INBOUND_IMAGE_JPEG_QUALITY`], alpha
-/// flattened onto white, EXIF orientation applied): the encoded copy's dimensions — the pixels the
-/// model is given — and the file's own, both from the one decode, so neither can disagree with the
-/// other.
+/// (longest side [`INBOUND_IMAGE_MAX_SIDE`], EXIF orientation applied): the encoded copy's
+/// dimensions and the file's own, both from the one decode, so neither can disagree.
 pub(crate) async fn local_image_to_compressed_data_uri_with_meta(
     path: &std::path::Path,
 ) -> anyhow::Result<CompressedImageMeta> {
@@ -658,10 +595,8 @@ pub(crate) struct RasterSizes {
 }
 
 /// One bounded compression step for inbound photos: decode, apply EXIF orientation, downscale the
-/// longest side to [`INBOUND_IMAGE_MAX_SIDE`] (aspect-preserving, Triangle filter, min 1 px),
-/// flatten alpha onto white and re-encode as JPEG at [`INBOUND_IMAGE_JPEG_QUALITY`]. Returns the
-/// bytes, both sizes and the uppercase source label (`"PNG" | "JPEG" | "WEBP"`, else `"IMAGE"`); the
-/// input-size ceiling is the caller's.
+/// longest side to [`INBOUND_IMAGE_MAX_SIDE`], flatten alpha onto white and re-encode as JPEG.
+/// Returns the bytes, both sizes and the uppercase source label.
 fn compress_inbound_image(bytes: &[u8]) -> anyhow::Result<(Vec<u8>, RasterSizes, String)> {
     let format = match image::guess_format(bytes) {
         Ok(f) => image_format_native_label(f).unwrap_or("IMAGE"),
@@ -690,10 +625,8 @@ fn compress_jpeg_core(
     use image::GenericImageView;
     let mut img = image::load_from_memory(bytes)
         .with_context(|| format!("Failed to decode {label} image"))?;
-    // EXIF orientation is metadata, not pixels: `load_from_memory` returns the stored pixels and
-    // the encoder starts from an empty EXIF buffer, so over-cap phone JPEGs would be re-encoded
-    // rotated. Apply the tag before downscaling so the output dimensions reflect the true
-    // orientation.
+    // EXIF orientation is metadata, not pixels: `load_from_memory` returns the stored pixels, so
+    // the rotation is applied here.
     if let Some(orientation) = exif_orientation(bytes) {
         img.apply_orientation(orientation);
     }
@@ -740,33 +673,28 @@ fn compress_jpeg_core(
     ))
 }
 
-/// Input-size ceiling for the reference-image compression path (aligned with the video tool's
-/// 50 MB clip cap): over-cap files are read fully before compression, so this bounds
-/// pathological inputs.
+/// Input-size ceiling for the reference-image compression path, aligned with the video tool's
+/// 50 MB clip cap: over-cap files are read fully before compression, so this bounds pathological
+/// inputs.
 const MAX_REFERENCE_INPUT_BYTES: u64 = 50 * 1024 * 1024;
 
-/// Combined input-size ceiling across all references of one request: the per-image ceiling does not
-/// bound a multi-reference total, and the fail-open path (no catalog cap) would otherwise hold up
-/// to 16 × 50 MB of source bytes in memory before the body budget runs.
+/// Combined ceiling across all references of one request: the per-image ceiling does not bound a
+/// total, and the fail-open path would otherwise hold up to 16 × 50 MB in memory.
 const MAX_TOTAL_REFERENCE_INPUT_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Bound on a reference-image read: guards the metadata→read window where a path swapped to a FIFO
-/// could otherwise block forever (the is_file check runs on the pre-read metadata). The blocked
-/// read task lingers until the special file resolves, but the tool call errors visibly instead of
-/// hanging.
+/// could otherwise block forever. The tool call errors visibly instead of hanging.
 const REFERENCE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
 const JPEG_DATA_URI_PREFIX: &str = "data:image/jpeg;base64,";
 
-/// JPEG bytes as the data URI an `[IMAGE:]` marker carries.
 #[must_use]
 pub(crate) fn jpeg_data_uri(bytes: &[u8]) -> String {
     format!("{JPEG_DATA_URI_PREFIX}{}", STANDARD.encode(bytes))
 }
 
 /// Compression ladder: (downscale factor, JPEG quality) steps, mildest first. A same-format PNG
-/// re-encode can GROW the file (+3% measured), so every step crosses to JPEG with alpha flattened;
-/// later steps downscale. The ladder is a small fixed bound (~6 steps).
+/// re-encode can GROW the file, so every step crosses to JPEG with alpha flattened.
 const REFERENCE_COMPRESSION_LADDER: &[(f32, u8)] = &[
     (1.0, 85),
     (1.0, 70),
@@ -776,14 +704,11 @@ const REFERENCE_COMPRESSION_LADDER: &[(f32, u8)] = &[
     (0.5, 45),
 ];
 
-/// A validated reference image for a generation request: under-cap images pass through unchanged,
-/// over-cap ones are compressed via the bounded ladder. Held in memory only — no disk artifacts.
+/// A validated reference image: under-cap ones pass through, over-cap ones climb the ladder.
 pub(crate) struct ReferenceImage {
     data_uri: String,
-    /// Original file bytes kept for later ladder steps (aggregate body budget); holding them avoids
-    /// a re-read (no TOCTOU window). Emptied by [`ReferenceImage::release_source_bytes`] and never
-    /// empty before that (the content sniffer refuses empty input), so empty means the image is
-    /// final.
+    /// Original file bytes kept for later ladder steps; holding them avoids a re-read. Emptied by
+    /// `release_source_bytes`, so empty means the image is final.
     source_bytes: Vec<u8>,
     next_step: usize,
 }
@@ -800,8 +725,7 @@ impl ReferenceImage {
     }
 
     /// Apply the next compression step (used by the aggregate body budget). The guard keeps a
-    /// caller that
-    /// skipped [`ReferenceImage::has_compression_left`] from panicking on the ladder index.
+    /// caller from stepping past the ladder.
     pub(crate) fn compress_more(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.has_compression_left(),
@@ -819,16 +743,13 @@ impl ReferenceImage {
     }
 }
 
-/// Load a reference image for generation: validate existence, the input-size
-/// ceiling, and regular-file-ness via metadata BEFORE any read; then the
-/// format (PNG/JPEG/WebP by extension AND content sniff); compress over-cap
-/// images via the bounded ladder until they fit `max_bytes`.
+/// Load a reference image for generation: validate existence, the input-size ceiling and
+/// regular-file-ness from metadata BEFORE any read; then the format (by extension AND content);
+/// then compress until it fits.
 pub(crate) async fn load_reference_image(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> anyhow::Result<ReferenceImage> {
-    // Metadata-first: a missing file reports not-found (not a format error), pathological inputs
-    // are refused unread, and special files (FIFOs) are refused so the read cannot block forever.
     let meta = tokio::fs::metadata(path)
         .await
         .with_context(|| format!("Failed to access reference image {}", path.display()))?;
@@ -845,8 +766,8 @@ pub(crate) async fn load_reference_image(
             meta.len(),
         );
     }
-    // Extension gate before reading: HEIC/HEIF, GIF, BMP and unknown files are rejected without
-    // reading them (a 49 MB HEIC must not be read just to be refused).
+    // Extension gate before reading: HEIC/HEIF, GIF, BMP and unknown files are rejected without a
+    // read.
     check_reference_extension(path)?;
     let bytes = tokio::time::timeout(REFERENCE_READ_TIMEOUT, tokio::fs::read(path))
         .await
@@ -901,10 +822,6 @@ pub(crate) async fn load_reference_image(
     }
 }
 
-/// Pre-flight combined-size check for multi-reference requests: sums metadata lengths BEFORE any
-/// file is
-/// read, so a pathological total is refused without loading the references (the per-image ceiling
-/// does not bound the sum).
 pub(crate) async fn check_reference_total_input(paths: &[PathBuf]) -> anyhow::Result<()> {
     let mut total: u64 = 0;
     for path in paths {
@@ -922,8 +839,8 @@ pub(crate) async fn check_reference_total_input(paths: &[PathBuf]) -> anyhow::Re
     Ok(())
 }
 
-/// Deliberately its own list rather than [`DELIVERABLE_IMAGE_EXTENSIONS`]: the delivery set answers
-/// what the product delivers, and a widening of it must not silently widen this gate.
+/// Deliberately its own list rather than [`DELIVERABLE_IMAGE_EXTENSIONS`]: a widening of the
+/// delivery set must not silently widen this gate.
 fn check_reference_extension(path: &Path) -> anyhow::Result<()> {
     let ext = path
         .extension()
@@ -988,9 +905,7 @@ fn raster_decoder(bytes: &[u8]) -> Option<impl image::ImageDecoder + '_> {
 }
 
 /// A raster picture's own pixel size, read from its bytes: content-sniffed and post-EXIF, so a
-/// caller states the same figure the attachment annotation does for the same file. `None` when the
-/// bytes hold no raster picture mahbot can decode — vector art, an unsupported codec, a header that
-/// names no picture.
+/// caller states the same figure the attachment annotation does.
 fn raster_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     use image::ImageDecoder as _;
     let mut decoder = raster_decoder(bytes)?;
@@ -1001,9 +916,6 @@ fn raster_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some(oriented_dimensions(dimensions, orientation))
 }
 
-/// Read a raster file's own pixel size from disk, as [`raster_dimensions`] reports it. Over the
-/// inbound decode cap a file has no size to state: the attachment path refuses it for the same
-/// reason.
 pub(crate) async fn local_raster_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
     if tokio::fs::metadata(path).await.ok()?.len() > INBOUND_IMAGE_MAX_INPUT_BYTES {
         return None;
@@ -1011,9 +923,8 @@ pub(crate) async fn local_raster_dimensions(path: &std::path::Path) -> Option<(u
     raster_dimensions(&tokio::fs::read(path).await.ok()?)
 }
 
-/// Apply an EXIF orientation to a size alone. `image` offers no size-only form of
-/// `DynamicImage::apply_orientation`, so the quarter-turn tags are listed here; the agreement test
-/// pins this against a real decode.
+/// Apply an EXIF orientation to a size alone: `image` has no size-only form of
+/// `DynamicImage::apply_orientation`, so the quarter-turn tags are listed here.
 fn oriented_dimensions(
     (width, height): (u32, u32),
     orientation: image::metadata::Orientation,
@@ -1044,31 +955,25 @@ fn flatten_alpha_onto_white(img: &image::DynamicImage) -> image::RgbImage {
     rgb
 }
 
-/// The containers a sound rides in, as the managed ffmpeg reads them — the counterpart of the
-/// channel interface's `VIDEO_EXTENSIONS` table for the media path, and the recognise route's
-/// accept-set ([`crate::speech::decode`]): a name decides only that a file is a recording. Which
-/// codec it holds, and so whether the process decodes it itself, comes from its bytes.
+/// The containers a sound rides in, as the managed ffmpeg reads them: a name decides only that a
+/// file is a recording. Which codec it holds comes from its bytes.
 pub(crate) const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "mp3", "ogg", "oga", "m4a", "m4b", "aac", "flac", "opus", "wma", "aiff", "aif", "amr",
     "caf", "ac3",
 ];
 
 /// Recognized image extensions — what the product calls an image by name: the delivery picture set
-/// ([`DELIVERABLE_IMAGE_EXTENSIONS`]) plus heic/heif, passed to a provider unmangled (never locally
-/// decoded). Read by the video tool's image inputs (reference images and frame anchors) and by the
-/// OOXML reader's media classification.
+/// plus heic/heif, passed to a provider unmangled.
 pub(crate) const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "heic", "heif"];
 
-/// The extensions a file is read as text by, whatever its bytes say: a name the caller gave as
-/// text wins over the encoding test. Read by the document converter's classification and by the
-/// read tool's, so the two can never disagree about what a `.txt` is.
+/// The extensions a file is read as text by, whatever its bytes say. Shared by the document
+/// converter and the read tool, so the two cannot disagree about what a `.txt` is.
 pub(crate) const PLAIN_TEXT_EXTENSIONS: &[&str] = &[
     "md", "markdown", "txt", "text", "rst", "adoc", "org", "csv", "json", "yaml", "yml", "toml",
     "log",
 ];
 
-/// The product-level cap on one file wherever the product bounds one: the composer's attach limit,
-/// the read tool's document-container cap and the document tool's input cap. Not a transfer limit.
+/// The product-level cap on one file wherever the product bounds one. Not a transfer limit.
 pub(crate) const FILE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 
 #[must_use]
@@ -1101,7 +1006,6 @@ pub(crate) fn mime_for_extension(path: &std::path::Path) -> &'static str {
     }
 }
 
-/// `name` with `n` before its extension: the one spelling a second file of a name takes.
 #[must_use]
 pub(crate) fn suffixed_name(name: &str, n: u32) -> String {
     let stem = name_stem(name);
@@ -1109,8 +1013,7 @@ pub(crate) fn suffixed_name(name: &str, n: u32) -> String {
     format!("{}{ext}", numbered(stem, n))
 }
 
-/// How many suffixes a taken name is moved through before a caller gives up: a folder holding this
-/// many copies of one name is the owner's to clean, not the call's to search.
+/// How many suffixes a taken name is moved through before a caller gives up.
 pub(crate) const MAX_NAME_SUFFIXES: u32 = 1000;
 
 fn numbered(name: &str, n: u32) -> String {
@@ -1122,9 +1025,8 @@ fn numbered(name: &str, n: u32) -> String {
 }
 
 /// The first leaf under `dir` that `claim` accepts, walking `leaf`'s attempts in order. The claim
-/// IS the
-/// collision check: two concurrent callers must not pick the same leaf, so a check-then-act probe
-/// would let them overwrite each other.
+/// IS the collision check — a check-then-act probe would let two concurrent callers overwrite each
+/// other.
 async fn claim_unique<T>(
     dir: &Path,
     leaf: impl Fn(u32) -> String,
@@ -1145,8 +1047,7 @@ async fn claim_unique<T>(
 /// is taken, and return the open handle with its path — the collision check is [`claim_unique`]'s.
 ///
 /// Whatever is written through the handle must be FLUSHED before the path is handed on: a
-/// `tokio::fs::File` reports a write complete once its last chunk reached the blocking pool, so a
-/// caller that returns the path can pass on a file that is still empty.
+/// `tokio::fs::File` reports a write complete once its last chunk reached the blocking pool.
 pub(crate) async fn create_unique_file(
     dir: &Path,
     name: &str,
@@ -1176,10 +1077,7 @@ pub(crate) async fn create_unique_dir(dir: &Path, name: &str) -> std::io::Result
     Ok(path)
 }
 
-/// Write `bytes` into a newly created unique file `dir`/`name` and answer its path — a complete
-/// file or
-/// nothing: a failed write removes the reservation rather than leave a short file behind a path
-/// someone will be handed (see [`create_unique_file`] for the flush).
+/// Write `bytes` into a newly created unique file `dir`/`name` and answer its path.
 pub(crate) async fn write_unique_file(
     dir: &Path,
     name: &str,
@@ -1199,8 +1097,7 @@ pub(crate) async fn write_unique_file(
     Ok(path)
 }
 
-/// Strip common ANSI escape codes (colors, bold, underline, cursor movement) from a string, keeping
-/// the visible content — for shell output and any text that may carry control sequences.
+/// Strip common ANSI escape codes (colors, bold, underline, cursor movement) from a string.
 #[must_use]
 pub(crate) fn strip_ansi_escapes(input: &str) -> String {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1213,18 +1110,12 @@ pub(crate) fn strip_ansi_escapes(input: &str) -> String {
 }
 
 /// Extract a provider error detail string from an error-body JSON value with a conservative cascade
-/// over the envelope fields providers actually use: the wrapped shape (`{"error": {...}}` /
-/// `{"error": "msg"}`), the bare error object and a bare JSON string.
+/// over the fields providers actually use: the wrapped shape (`{"error": {...}}` / `{"error":
+/// "msg"}`), the bare error object and a bare JSON string.
 ///
-/// Cascade:
-/// 1. `message` — the standard field; callers that surfaced `error.message` keep that behaviour.
-/// 2. `metadata.raw` — OpenRouter forwards the upstream provider's raw error body here when the
-///    top-level message is generic; the raw text is often itself JSON, whose detail is preferred.
-/// 3. `metadata.provider_error_code` — the upstream provider's error code.
-/// 4. `code`, then `type` — bare identifiers when nothing richer exists.
-///
-/// Used by the image-generation and web-search tool error paths and the input-image-rejection
-/// builder.
+/// `message` first, then `metadata.raw` (OpenRouter forwards the upstream body here when the
+/// top-level message is generic, and the raw text is often itself JSON), then
+/// `metadata.provider_error_code`, then `code`/`type`.
 #[must_use]
 pub(crate) fn extract_provider_error_detail(error: &serde_json::Value) -> Option<String> {
     if let serde_json::Value::String(s) = error
@@ -1303,8 +1194,7 @@ pub(crate) fn cargo_bin_dir() -> Option<PathBuf> {
 
 /// Strip surrounding double-quotes and unescape C-style escapes: if the input starts and ends with
 /// `"`, the quotes go and [`unescape_c_style`] runs on the inner content; otherwise it is returned
-/// as-is (git only C-quotes paths that contain trigger characters). The same approach as git's
-/// `unquote_c_style`.
+/// as-is.
 #[must_use]
 pub(crate) fn unquote_c_style(raw: &str) -> Option<String> {
     if let Some(inner) = raw.strip_circumfix('"', '"') {
@@ -1318,9 +1208,8 @@ pub(crate) fn unquote_c_style(raw: &str) -> Option<String> {
 /// `\"`/`\\`, `\t` `\n` `\a` `\b` `\f` `\r` `\v`, and `\0`–`\3` plus 1–3 octal digits.
 ///
 /// Malformed escapes return `None`: a dangling `\`, an unrecognized escape letter, and `\4`–`\7`
-/// followed by
-/// a digit. Octal bytes go through `String::from_utf8_lossy` on the assembled sequence, so
-/// multi-byte characters stay intact: `caf\303\251.txt` → `café.txt`.
+/// followed by a digit. Octal bytes go through `String::from_utf8_lossy`, so multi-byte characters
+/// stay intact.
 fn unescape_c_style(input: &str) -> Option<String> {
     let mut result = Vec::with_capacity(input.len());
     let bytes = input.as_bytes();
@@ -1401,8 +1290,6 @@ fn unescape_c_style(input: &str) -> Option<String> {
 mod media_mime_tests {
     use super::*;
 
-    // A mislabelled file (photo.png holding JPEG bytes) must produce a data-URI whose MIME matches
-    // the bytes, so the decoder's declared-subtype check accepts it instead of dropping the image.
     #[tokio::test]
     async fn data_uri_mime_follows_bytes_not_extension() {
         let img = image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]));
@@ -1434,7 +1321,6 @@ mod truncate_tests {
 
     #[test]
     fn sandwich_large_input() {
-        // Input well over the limit — classic head/tail sandwich with label
         let line = "hello world\n".repeat(200_000);
         assert!(line.len() > 1_048_576, "input should exceed 1MB");
         let result = truncate_sandwich(&line, 1_048_576, "output");
@@ -1478,8 +1364,6 @@ mod reference_image_tests {
         assert!(decoded.len() as u64 <= CAP);
     }
 
-    /// A reference the loader cannot use is refused, and the refusal names which of the two reasons
-    /// it was: a container the pipeline never reads, or bytes that are not an image at all.
     #[tokio::test]
     async fn a_reference_that_cannot_be_used_is_refused_with_its_reason() {
         let cases: [(&str, &[u8], &str); 2] = [

@@ -1,6 +1,5 @@
-//! Home page — native GUI chat interface for the app's own admin identity: one conversation
-//! with the Assistant in the admin's personal workspace. The footer workspace picker selects the
-//! workspace the work that follows runs in — never the conversation.
+//! Home page — native GUI chat with the Assistant in the admin's personal workspace. The footer
+//! workspace picker selects where the work that follows runs — never the conversation.
 
 use crate::ChatDirection;
 use crate::Role;
@@ -24,54 +23,38 @@ use super::menus::{ContextMenu, MenuItem};
 use super::theme;
 use super::widgets::{BubbleSide, align_bubble};
 
-/// Dedup-set prune trigger: past this many IDs, `seen_ids` is pruned to the most recent
-/// [`DEDUP_RETAIN`].
 const DEDUP_PRUNE_THRESHOLD: usize = 500;
 
 const DEDUP_RETAIN: usize = 200;
 
-/// Debounce window (ms) after a text/reply change before the draft is persisted to disk.
 const DRAFT_SETTLE_MS: u64 = 700;
 
-/// How soon after the page is drawn the composer takes the keyboard: long enough for the frame
-/// that shows it, short enough to be imperceptible.
 const FOCUS_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Scrollable ID for the chat message list, used for snap-to-end after history loads.
 pub(super) const CHAT_SCROLL_ID: Id = Id::new("home_chat_scroll");
 
-/// Focus id for the composer editor, used to refocus it after selecting a reply target and when
-/// the page opens or is navigated to.
 const CHAT_COMPOSER_ID: Id = Id::new("home_chat_composer");
 
 #[derive(Debug, Clone)]
 struct DisplayMessage {
-    /// Row id in storage (`Some` for entries read from chat_history) or `None` for what is only on
-    /// screen. Only the `Some` entries are the stored history a load replaces.
+    /// Row id in storage, `None` for an on-screen-only entry; only the `Some` ones a load replaces.
     pub id: Option<i64>,
     pub message_id: String,
     pub content: String,
     pub direction: ChatDirection,
     pub agent_role: Option<String>,
-    /// Timestamp for the relative-time label and for load reconciliation: the stored row's own, or
-    /// — for an on-screen-only message — the instant of the event that produced it.
+    /// For the time label and reconciliation: the stored row's own, or the event's instant.
     pub timestamp: Option<String>,
     pub reply_reference: Option<ReplyReference>,
     pub md_items: Vec<iced::widget::markdown::Item>,
-    /// The body's attachments (pictures, named files), in body order, drawn as one block above
-    /// the text.
     pub attachments: Vec<super::media_markers::MediaAttachment>,
-    /// True for an optimistic placeholder pushed before the pipeline confirmation arrives; the
-    /// `ChatEvent::Message` handler replaces these.
+    /// An optimistic placeholder the `ChatEvent::Message` handler replaces.
     pub is_optimistic: bool,
 }
 
-/// Build a [`DisplayMessage`] from raw parts. Media-preprocesses content and parses markdown;
-/// divider directions skip markdown (rendered as rules).
-///
-/// Markers resolve against the conversation's own workspace — Home shows the admin's personal
-/// conversation, so that is the root. A marker whose target is a reference becomes an attachment,
-/// whatever its direction, and one whose file has gone still does.
+/// Build a [`DisplayMessage`] from raw parts: media-preprocessed content and parsed markdown
+/// (skipped for divider rows). Markers resolve against the admin's personal workspace; a reference
+/// target, or a file that has gone, becomes an attachment.
 #[expect(clippy::too_many_arguments)]
 fn display_message(
     id: Option<i64>,
@@ -128,7 +111,6 @@ impl From<ChatHistoryEntry> for DisplayMessage {
     }
 }
 
-/// The toast naming what an intake could not attach; nothing when it refused nothing.
 fn refused_toast(refused: &[String]) -> Task<HomeMessage> {
     if refused.is_empty() {
         return Task::none();
@@ -138,10 +120,9 @@ fn refused_toast(refused: &[String]) -> Task<HomeMessage> {
     )))
 }
 
-/// The onboarding's second step — the Assistant's "hi mah bot" greeting — as a task. Fired after
-/// each history load (so the greeting joins the rendered transcript) and when the provider picker
-/// closes; `kickoff_onboarding` itself is a no-op unless a provider is configured and the state is
-/// still `Init`, so the repeated firing is harmless.
+/// The onboarding's second step, the Assistant's greeting, as a task: fired after each history load
+/// and when the provider picker closes. `kickoff_onboarding` no-ops unless a provider is
+/// configured.
 pub(crate) fn onboarding_kickoff_task() -> Task<HomeMessage> {
     Task::perform(
         async { crate::onboarding::kickoff_onboarding(crate::users::ADMIN_USER_NAME).await },
@@ -149,8 +130,8 @@ pub(crate) fn onboarding_kickoff_task() -> Task<HomeMessage> {
     )
 }
 
-/// Remove a send's staged copy on the runtime: a discard can land while a large staging copy is
-/// still running, so it must not hold the update thread.
+/// Remove a send's staged copy on the runtime: it can land while a large copy runs, so it must not
+/// hold the update thread.
 fn discard_staged(dirs: Vec<String>) {
     if dirs.is_empty() {
         return;
@@ -158,23 +139,18 @@ fn discard_staged(dirs: Vec<String>) {
     tokio::spawn(async move { super::attachment::discard(&dirs).await });
 }
 
-/// Open the platform's own file chooser for the composer's attach button: several files at once,
-/// no type filtered, a folder ignored by the intake; a cancelled chooser changes nothing. Native
-/// modal, so it runs on a blocking thread and the window keeps painting.
-///
-/// The dialog API has no failure of its own — a cancelled chooser and one that never appeared both
-/// come back empty — so with no portal and no `zenity` the button does nothing.
+/// Open the platform's file chooser for the attach button: several files, no type filter, a folder
+/// ignored. Native modal, so it runs on a blocking thread; with no portal and no `zenity` the
+/// button does nothing.
 async fn pick_attachment_files() -> Result<Option<Vec<std::path::PathBuf>>, String> {
     tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_files())
         .await
         .map_err(|error| format!("The file chooser could not be opened: {error}"))
 }
 
-/// Derive the [`ReplyReference`] captured for a reply-to action. User messages are the admin's
-/// own, so they resolve to the admin's canonical name; agent messages use the shared author-label
-/// derivation. Author and snippet both get angle brackets stripped (the snippet via
-/// [`normalize_reply_text`], which also HTML-decodes, collapses newlines, maps media markers and
-/// caps the text).
+/// Derive the [`ReplyReference`] for a reply-to action: user messages resolve to the admin's name,
+/// agent messages use the shared author-label derivation. Author and snippet get angle brackets
+/// stripped.
 #[must_use]
 fn reply_reference_for(
     direction: ChatDirection,
@@ -192,8 +168,6 @@ fn reply_reference_for(
     )
 }
 
-/// Shared lead row of both reply renderings: reply glyph and muted snippet, already spaced and
-/// center-aligned. Callers may `push` extra trailing elements (e.g. the dismiss button).
 fn reply_lead_row(reply: &ReplyReference) -> iced::widget::Row<'_, HomeMessage> {
     row![
         lucide::reply::<iced::Theme, iced::Renderer>()
@@ -207,9 +181,6 @@ fn reply_lead_row(reply: &ReplyReference) -> iced::widget::Row<'_, HomeMessage> 
     .align_y(Alignment::Center)
 }
 
-/// Render the reply preview bar shown between the message list and the
-/// composer when a reply reference is pending: the shared reply row (the
-/// snippet's own cap produces the ellipsis) with a dismiss control.
 fn reply_preview(reply: &ReplyReference) -> Element<'_, HomeMessage> {
     let dismiss = button(
         lucide::x::<iced::Theme, iced::Renderer>()
@@ -230,9 +201,6 @@ fn reply_preview(reply: &ReplyReference) -> Element<'_, HomeMessage> {
     .into()
 }
 
-/// Composer attach button: opens the platform's file chooser. It sits in the composer action
-/// toolbar before the send button and is inert while the composer is (the graceful drain disables
-/// both).
 fn attach_control(disabled: bool) -> Element<'static, HomeMessage> {
     super::widgets::icon_tooltip_button(
         lucide::paperclip::<iced::Theme, iced::Renderer>()
@@ -250,18 +218,14 @@ fn attach_control(disabled: bool) -> Element<'static, HomeMessage> {
     )
 }
 
-/// The composer action toolbar beyond the send button: the voice controls, then the attach control.
-///
-/// `recording` is the caller's single derivation of "a recording the composer owns is running" —
-/// the same bool the send button's empty rule takes, so the two cannot disagree.
+/// The composer action toolbar beyond the send button: voice controls, then attach. `recording` is
+/// the caller's single derivation of "the composer owns a running recording".
 fn composer_controls(
     voice_status: &crate::audio::voice::VoiceStatus,
     recording: bool,
     draining: bool,
 ) -> Vec<Element<'static, HomeMessage>> {
     let mut controls = if recording {
-        // The recording replaces the mic; its cancel control discards it and leaves the field as
-        // it is.
         vec![recording_dot(), cancel_recording_control()]
     } else {
         vec![mic_control(voice_status)]
@@ -271,9 +235,8 @@ fn composer_controls(
 }
 
 fn mic_control(voice_status: &crate::audio::voice::VoiceStatus) -> Element<'static, HomeMessage> {
-    // The mic is busy while the pipeline owns it for a recording or any transcription — the button
-    // must not look active when a new recording would be rejected. (A composer-owned recording
-    // renders the dot, not this button.)
+    // The mic is busy while the pipeline owns it for a recording or transcription: it must not look
+    // active when a new recording would be rejected.
     let mic_busy = voice_status.mic_busy();
 
     super::widgets::icon_tooltip_button(
@@ -292,10 +255,7 @@ fn mic_control(voice_status: &crate::audio::voice::VoiceStatus) -> Element<'stat
     )
 }
 
-/// The recording indicator: a red dot fading in and out while a recording runs. Passive — no
-/// press, no tooltip.
 fn recording_dot() -> Element<'static, HomeMessage> {
-    // Padded and centred in the row of icon buttons beside it: a step smaller than their glyphs.
     container(super::pulse::pulse_dot(
         theme::composer_icon(theme::TEXT_10),
         theme::STATUS_ERROR,
@@ -304,8 +264,7 @@ fn recording_dot() -> Element<'static, HomeMessage> {
     .into()
 }
 
-/// Cancel control for the running recording — whichever way it started: it is dropped, and the
-/// field keeps its text and attachments exactly as they are.
+/// Drops the running recording, whichever way it started; the field keeps its text and attachments.
 fn cancel_recording_control() -> Element<'static, HomeMessage> {
     super::widgets::icon_tooltip_button(
         lucide::circle_x::<iced::Theme, iced::Renderer>()
@@ -321,25 +280,20 @@ fn cancel_recording_control() -> Element<'static, HomeMessage> {
 
 #[derive(Debug, Clone)]
 pub enum HomeMessage {
-    /// The selected workspace changed (footer picker, Settings, or the read-back of the stored
-    /// selection). Recorded only: the conversation does not depend on it.
+    /// The selected workspace changed. Recorded only: the conversation does not depend on it.
     WorkspaceChanged(String),
     InputChanged(super::editor_widget::EditorAction),
-    /// Attachments joined the message being composed, and the names the size cap turned away.
     Attach {
         attachments: Vec<super::attachment::Attachment>,
         refused: Vec<String>,
     },
     PickAttachments,
-    /// The file chooser returned: the files picked, nothing for a cancelled chooser, or why it
-    /// could not open.
     AttachmentsPicked(Result<Option<Vec<std::path::PathBuf>>, String>),
     RemoveAttachment(usize),
     FocusComposerOnce,
     SendMessage,
-    /// The composer's attachments are staged (or the copy failed) and the send continues here, off
-    /// the update thread. `generation` names the send, so a result for one that was cleared
-    /// meanwhile delivers nothing; `voice` is the dictated part the message leads with.
+    /// The attachments are staged (or the copy failed) and the send continues here, off the update
+    /// thread. `generation` names the send; `voice` is the dictated part it leads with.
     Staged {
         generation: u64,
         voice: Option<String>,
@@ -347,14 +301,12 @@ pub enum HomeMessage {
         attachments: Vec<super::attachment::Attachment>,
         result: Result<super::attachment::Staged, String>,
     },
-    /// The whole conversation loaded from the store, in one read. `generation` is the load counter
-    /// the read was issued under: a result whose generation is no longer current belongs to a
-    /// superseded load and is dropped.
+    /// The conversation loaded in one read. `generation` is the counter the read was issued under:
+    /// a result whose generation is no longer current is dropped.
     HistoryLoaded {
         entries: Vec<ChatHistoryEntry>,
         generation: u64,
     },
-    /// History load failed. Carries the generation, so a failure from a superseded load is dropped.
     HistoryLoadError {
         generation: u64,
         error: String,
@@ -363,86 +315,69 @@ pub enum HomeMessage {
     StreamLagged,
     ScrollChanged(scrollable::Viewport),
     LinkClicked(String),
-    /// A `[FILE:…]` reveal finished: `Ok` needs no action, an error becomes an error toast.
     FileRevealed(Result<(), String>),
     ClearChat,
-    /// Copy a chat message's raw markdown content to the clipboard — the exact stored/transmitted
-    /// text (original media markers included), not the rendered view.
     CopyMessage(String),
-    /// Reply to a displayed chat message: capture its author + snippet as the pending reply
-    /// reference and focus the composer. Carries what derives author/snippet
-    /// (direction/agent_role/content) — deliberately not the whole [`DisplayMessage`], whose parsed
-    /// markdown would be dead weight.
+    /// Reply to a message: capture its author and snippet as the pending reference and focus the
+    /// composer. Carries only what derives them, not the parsed [`DisplayMessage`].
     ReplyTo {
         direction: ChatDirection,
         agent_role: Option<String>,
         content: String,
     },
     CancelReply,
-    /// A composer-draft debounce has settled — persist the current draft. `generation` is the
-    /// counter captured when the edit was staged; a settle whose generation no longer matches is
-    /// stale and dropped, so per-keystroke and out-of-order writes are impossible.
+    /// A draft debounce settled — persist it. `generation` was captured when the edit was staged; a
+    /// settle that no longer matches is dropped.
     DraftSaveSettled {
         generation: u64,
     },
     ChatCleared,
     ChatClearError(String),
-    /// Toast notification to show via Dashboard.
-    /// Intercepted by Dashboard; never reaches Home's own update handler.
+    /// Toast to show via Dashboard, which intercepts it; never reaches Home's update handler.
     Toast(ToastMessage),
     TypingTick,
-    /// Timeout safety net: if `sending` stays stuck for 30+ seconds, auto-clear it. Carries the
-    /// generation counter so a stale timeout cannot disturb a fresh send.
+    /// Timeout safety net: auto-clear `sending` after 30 s, generation-guarded so a stale timeout
+    /// cannot disturb a fresh send.
     SendingTimeout(u64),
     StartVoiceRecording,
-    /// Cancel control clicked: stop the recording and discard it, leaving the field as it is.
     StopVoiceRecordingDiscard,
-    /// Progress of a voice recording, whichever way it started: the field is committed when it
-    /// stops and the message goes out once the transcript joins it.
+    /// A voice recording's progress: the field is committed when it stops, the message goes out
+    /// once the transcript joins it.
     VoiceRecording(RecordingEvent),
-    /// The onboarding kickoff's task finished; the greeting's own chat event carries the rest.
     OnboardingKickoffDone,
 }
 
 pub struct HomeState {
-    /// The footer workspace picker's selection, recorded for the send path (the workspace the work
-    /// that follows runs in). The conversation does not depend on it.
     selected_workspace: Option<String>,
-    /// Load counter for the conversation read: advanced by every load. A result carrying a
-    /// superseded generation is dropped, so a slow load can never overwrite a newer one.
+    /// Load counter: a superseded generation is dropped, so a slow load never overwrites a newer
+    /// one.
     history_gen: u64,
     messages: Vec<DisplayMessage>,
     seen_ids: HashSet<String>,
     editor_content: super::editor_widget::EditorBuffer,
-    /// Files and images attached to the next send. Not persisted with the draft — a draft is text
-    /// and its reply only.
+    /// Files and images for the next send; a draft is text and its reply only, never these.
     attachments: Vec<super::attachment::Attachment>,
-    /// The composer is to take the keyboard once this page has been drawn: a focus operation
-    /// applies to the frame already on screen, so it is sent one tick later, never in the task that
-    /// switched the page.
+    /// The composer takes the keyboard once the page has been drawn: focus applies to the frame
+    /// already on screen, so it is sent one tick later.
     pending_focus: bool,
     sending: bool,
     typing: bool,
     typing_tick_state: u8,
-    /// Names the send in flight, so a stale result is ignored: bumped when a timeout guard is armed
-    /// and when the conversation is cleared.
+    /// Names the send in flight so a stale result is ignored: bumped on a timeout and on a clear.
     sending_gen: u64,
     auto_scroll_enabled: bool,
     undo_stack: super::common::UndoStack,
-    /// Captured {author, snippet} of the message being replied to; `Some` while a reply preview is
-    /// shown above the composer, cleared on send, cancel or chat clear.
+    /// {author, snippet} being replied to; `Some` while the preview shows, cleared on send, cancel
+    /// or clear.
     pending_reply: Option<ReplyReference>,
     drafts: Arc<crate::channels::chat_draft::DraftStore>,
     draft_save: super::common::DebounceState,
-    /// Persistent failure of the last conversation read, rendered in place of the empty-chat hint
-    /// so a failed read is never mistaken for an empty history; cleared on the next success.
+    /// Failure of the last read, rendered in place of the empty-chat hint so it is never mistaken
+    /// for an empty history; cleared on the next success.
     history_error: Option<String>,
-    /// The message a voice recording owns in the composer: from the recording's start (the mic
-    /// press or the wake word's) until the field is committed, then the committed content until the
-    /// transcript joins it (or the attempt fails and it comes back). The dot, the cancel control
-    /// and the send press all read it, so they can never disagree about whether a recording runs.
+    /// The message a recording owns, from its start until the transcript joins it. The dot, the
+    /// cancel control and the send press all read it, so they cannot disagree.
     voice_message: Option<VoiceMessage>,
-    /// When the composer last posted a discarded-recording notice, for the notice window.
     voice_notice_at: Option<std::time::Instant>,
     /// When the composer last posted a lost-message notice: a discard must not silence a failure.
     voice_error_at: Option<std::time::Instant>,
@@ -450,28 +385,26 @@ pub struct HomeState {
 
 #[derive(Debug)]
 enum VoiceMessage {
-    /// A recording owns the field: a press commits it, and the transcript that follows completes
-    /// the message.
+    /// A recording owns the field: a press commits it, the transcript completes the message.
     Recording,
-    /// The press took the field's content; the message waits for the recording's transcript (see
-    /// [`HomeState::in_flight`] for what that lock means).
+    /// The press took the field's content; the message waits for the transcript (see
+    /// [`HomeState::in_flight`]).
     Committed {
         text: String,
         attachments: Vec<super::attachment::Attachment>,
     },
 }
 
-/// A voice notice the composer posts, and the window it counts against — the same split the
-/// pipeline keeps between discards and failures.
+/// A voice notice the composer posts and the window it counts against — the pipeline's own split
+/// between discards and failures.
 #[derive(Clone, Copy)]
 enum VoiceNotice {
     Discarded(&'static str),
     Failed(&'static str),
 }
 
-/// The content of a sent message: its dictated part first (already carrying the spoken marker),
-/// then the attachment markers, then the typed text — blank-line separated, so an ordinary send
-/// keeps its markers-then-caption shape and a voice message reads transcript → attachments → text.
+/// A sent message's content: the dictated part (with the spoken marker), the attachment markers,
+/// then the typed text, blank-line separated.
 fn compose_content(voice: Option<&str>, markers: &str, text: &str) -> String {
     voice
         .into_iter()
@@ -481,9 +414,9 @@ fn compose_content(voice: Option<&str>, markers: &str, text: &str) -> String {
         .join("\n\n")
 }
 
-/// The instant a stored timestamp names, or `None` when it is absent or not a timestamp the clock
-/// produced. Compared as instants, not as text: `db::now()` strings vary in fractional digits and
-/// carry an offset, so their text order is the clock's only by accident.
+/// The instant a stored timestamp names, or `None` when absent; compared as instants, not text —
+/// `db::now()` strings vary in fractional digits and carry an offset, so their text order is only
+/// accidentally the clock's.
 fn instant(timestamp: Option<&str>) -> Option<DateTime<Utc>> {
     timestamp.and_then(|ts| crate::db::parse_utc_timestamp(ts).ok())
 }
@@ -518,46 +451,40 @@ impl HomeState {
         }
     }
 
-    /// Whether `workspace` is the admin's own personal workspace (`personal:admin`) — the only
-    /// workspace the conversation lives in, and the test for whether a live event belongs to it.
+    /// Whether `workspace` is the admin's personal workspace, the only one the conversation lives
+    /// in.
     fn is_admin_personal_workspace(workspace: &str) -> bool {
         crate::users::personal_user_name(workspace).is_some_and(crate::users::is_admin_name)
     }
 
-    /// The workspace the conversation belongs to: the admin's own personal space. The Assistant is
-    /// pinned to it, so everything this chat receives — the admin's text, agent replies, the notice
-    /// written when a turn fails — is tagged with it, and nothing else is.
+    /// The conversation's workspace: the admin's personal space, where the Assistant is pinned.
     fn conversation_workspace() -> String {
         crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME)
     }
 
-    /// The conversation's filesystem root: a relative marker target in this chat names a file in
-    /// the admin's personal workspace, and nothing else.
+    /// The conversation's root: a relative marker target names a file in the admin's workspace.
     fn conversation_workspace_path() -> std::path::PathBuf {
         crate::users::personal_workspace_path(crate::users::ADMIN_USER_NAME)
     }
 
-    /// Open the app's own conversation: bring the persisted composer draft back and load the
-    /// conversation. This is the app-opening load route — the load hangs off the screen opening,
-    /// never off a selection arriving.
+    /// Open the app's own conversation: restore the draft and load. The load hangs off the screen
+    /// opening, never off a selection arriving.
     pub fn open(&mut self) -> Task<HomeMessage> {
         self.restore_draft();
         self.arm_composer_focus();
         self.refresh_history()
     }
 
-    /// Give the composer the keyboard on the next frame — its focus is what lets a paste land in
-    /// the input without a click first.
+    /// Take the keyboard next frame, so a paste lands in the input without a click first.
     pub(super) fn arm_composer_focus(&mut self) {
-        // The field is about to own the text-selection shortcuts; a transcript block left active
-        // by an earlier press must not also take them.
+        // The field takes the text-selection shortcuts; a transcript block left active must not
+        // also take them.
         super::selectable::deactivate();
         self.pending_focus = true;
     }
 
-    /// Load the conversation — the admin's own single chat, in their personal workspace,
-    /// independent of the selected workspace. One read carries the whole of what the cap keeps:
-    /// there is nothing older to fetch.
+    /// Load the conversation, independent of the selected workspace. One read carries all the cap
+    /// keeps: nothing older exists.
     fn refresh_history(&mut self) -> Task<HomeMessage> {
         self.history_gen = self.history_gen.wrapping_add(1);
         let generation = self.history_gen;
@@ -583,30 +510,26 @@ impl HomeState {
         )
     }
 
-    /// Replace the stored history with `entries`. What is on screen but not stored (the message
-    /// being sent, a live arrival) is kept, and nothing is ever shown twice; no task is
-    /// issued (the caller batches the snap and the onboarding check).
+    /// Replace the stored history with `entries`, keeping what is on screen but not stored and
+    /// never showing anything twice. Issues no task: the caller batches the snap and onboarding
+    /// check.
     fn replace_stored_history(&mut self, entries: Vec<ChatHistoryEntry>) {
         let mut kept: Vec<DisplayMessage> = std::mem::take(&mut self.messages)
             .into_iter()
             .filter(|m| m.id.is_none())
             .collect();
         let stored: Vec<DisplayMessage> = entries.into_iter().map(DisplayMessage::from).collect();
-        // Anything the page carries in its own right goes in favour of the stored copy: a live
-        // arrival and a pending send already confirmed both show under the pipeline's id.
+        // Anything the page carries goes in favour of the stored copy: a live arrival and a
+        // confirmed pending send both show under the pipeline's id.
         let stored_ids: HashSet<&str> = stored.iter().map(|m| m.message_id.as_str()).collect();
-        // A pending send still shows under its local id, and a lag can drop exactly its
-        // confirmation — leaving the bubble while the page brings the row back under the
-        // pipeline's id. Matching the two is a heuristic: the row of that send is a page row
-        // written from here, so not older than the bubble it confirms, while an older row with the
-        // same text is the user having sent it before. An unmatched bubble goes when its
-        // confirmation arrives.
+        // A pending send shows under its local id, and a lag can drop exactly its confirmation,
+        // leaving the bubble while the page brings the row back under the pipeline's id.
         kept.retain(|msg| {
             if stored_ids.contains(msg.message_id.as_str()) {
                 return false;
             }
-            // Only a pending send is reconciled, and only against a bubble carrying the send's own
-            // instant — with nothing to compare, the bubble stays.
+            // Only a pending send is reconciled, and only against a bubble carrying its instant;
+            // with nothing to compare, the bubble stays.
             if !msg.is_optimistic {
                 return true;
             }
@@ -619,9 +542,8 @@ impl HomeState {
                     && instant(s.timestamp.as_deref()).is_some_and(|at| at >= sent_at)
             })
         });
-        // What is kept goes back where it belongs: both an unstored live message and
-        // a pending send carry the instant of the event that produced them, and
-        // go before the first stored message that is newer.
+        // Kept messages go back where they belong: an unstored arrival and a pending send carry
+        // their instant and go before the first newer stored message.
         let mut merged = stored;
         for msg in kept {
             let at = instant(msg.timestamp.as_deref()).and_then(|ts| {
@@ -637,11 +559,8 @@ impl HomeState {
             .extend(self.messages.iter().map(|m| m.message_id.clone()));
     }
 
-    /// Snapshot the current composer state (text + pending reply) into the
-    /// draft store and schedule a debounced persist after `delay_ms`.
-    ///
-    /// The in-memory mutation happens synchronously at schedule time — the
-    /// file write lags behind the debounce, so the in-memory draft is always current.
+    /// Snapshot the composer (text + reply) into the draft store and schedule a debounced persist;
+    /// the in-memory mutation is synchronous, so the draft is always current.
     fn capture_draft(&mut self, delay_ms: u64) -> Task<HomeMessage> {
         let text = self.editor_content.text();
         let reply = self.pending_reply.clone();
@@ -651,22 +570,17 @@ impl HomeState {
             .map(|generation| HomeMessage::DraftSaveSettled { generation })
     }
 
-    /// Bring the persisted draft back into the composer; called once when the
-    /// chat starts.
     fn restore_draft(&mut self) {
         let draft = self.drafts.get();
         self.editor_content.set_text(&draft.text);
         self.pending_reply = draft.reply;
     }
 
-    /// Remove the stored draft and schedule a persist — used on send, after the
-    /// composer has been cleared.
     fn drop_draft(&mut self) {
         self.drafts.remove();
         self.drafts.clone().persist_async();
     }
 
-    /// Produce a snap-to-end task if auto-scroll is enabled.
     fn maybe_snap(&self) -> Task<HomeMessage> {
         if self.auto_scroll_enabled {
             iced::widget::operation::snap_to_end(CHAT_SCROLL_ID)
@@ -675,12 +589,10 @@ impl HomeState {
         }
     }
 
-    /// Replace an optimistic placeholder with a confirmed pipeline message.
-    ///
-    /// If `optimistic_id` matches a locally-inserted optimistic message, swaps in the real
-    /// [`DisplayMessage`], marks the canonical ID as seen, clears `sending`, and returns
-    /// `Some(snap_task)` so the caller can early-return. When the stored copy is already on screen
-    /// the bubble is the same message and is dropped instead. `None` when nothing was replaced.
+    /// Replace an optimistic placeholder with the confirmed message: swaps in the real
+    /// [`DisplayMessage`], marks the canonical ID as seen, clears `sending`, returns
+    /// `Some(snap_task)`. `None` when nothing was replaced — a stored copy already on screen is the
+    /// same message and is dropped instead.
     #[expect(clippy::too_many_arguments)]
     fn replace_optimistic(
         &mut self,
@@ -698,16 +610,13 @@ impl HomeState {
                 .iter()
                 .position(|m| m.is_optimistic && m.message_id == *opt_id)
             {
-                // The canonical copy is already shown, so the bubble is the same
-                // message a second time — it goes, the stored copy stays.
+                // The canonical copy is already shown: the bubble goes.
                 if self.seen_ids.contains(message_id) {
                     self.messages.remove(pos);
                     self.sending = false;
                     return Some(self.maybe_snap());
                 }
-                // Fall back to the optimistic bubble's own reference when the
-                // confirmed event carries none (robustness for agent/derived
-                // confirmations that drop the reference).
+                // Fall back to the bubble's reference when the confirmed event carries none.
                 let reply = reply_reference.or_else(|| self.messages[pos].reply_reference.clone());
                 self.messages[pos] = display_message(
                     None,
@@ -719,11 +628,8 @@ impl HomeState {
                     reply,
                     false,
                 );
-                // Track the canonical ID for dedup — the optimistic ID was
-                // never added to seen_ids.
                 self.seen_ids.insert(message_id.to_string());
-                // User's own message confirmed by pipeline — clear sending
-                // so the button re-enables.
+                // The user's own message confirmed: clear `sending` so the button re-enables.
                 self.sending = false;
                 return Some(self.maybe_snap());
             }
@@ -731,9 +637,8 @@ impl HomeState {
         None
     }
 
-    /// Try to deduplicate a message by its ID: `true` when it was already seen (the caller should
-    /// bail). Fresh IDs go into `seen_ids`, which is pruned to the most recent [`DEDUP_RETAIN`]
-    /// once it exceeds [`DEDUP_PRUNE_THRESHOLD`].
+    /// `true` when the ID was already seen (the caller bails). A fresh ID goes into `seen_ids`,
+    /// pruned past [`DEDUP_PRUNE_THRESHOLD`] to [`DEDUP_RETAIN`].
     fn try_dedup(&mut self, message_id: &str) -> bool {
         if self.seen_ids.contains(message_id) {
             return true;
@@ -753,13 +658,8 @@ impl HomeState {
         false
     }
 
-    /// Update typing/sending state from a message's direction and sender.
-    ///
-    /// An agent reply for the admin clears both `typing` and `sending`; the admin's own message
-    /// echo clears `sending` only — the typing indicator persists until an agent responds.
-    ///
-    /// Does nothing when `workspace` is not the conversation's own: live work on project tickets
-    /// must not clear the conversation's state.
+    /// An agent reply clears `typing` and `sending`; the admin's own echo clears `sending` only.
+    /// Does nothing outside the conversation's own workspace.
     fn update_sending_state(&mut self, direction: ChatDirection, user_name: &str, workspace: &str) {
         if !Self::is_admin_personal_workspace(workspace) {
             return;
@@ -774,12 +674,9 @@ impl HomeState {
         }
     }
 
-    /// Append a chat message if it belongs to the conversation: the admin's own chat in their
-    /// personal workspace. Nothing else is shown here, so what is shown live can never disagree
-    /// with what a later load reads.
-    ///
-    /// Does nothing when `user_name` is not the admin or `workspace` is not the conversation's own.
-    /// Takes ownership of the fields to avoid extra clones; call
+    /// Append a message if it belongs to the conversation — the admin's own chat in their personal
+    /// workspace — so what is shown live cannot disagree with a later load. Does nothing when
+    /// `user_name` is not the admin or `workspace` is not the conversation's own; call
     /// [`maybe_snap()`](Self::maybe_snap) unconditionally after this.
     #[expect(clippy::too_many_arguments)]
     fn append_message(
@@ -820,9 +717,8 @@ impl HomeState {
             } else {
                 "No messages yet. Type something below to start."
             };
-            // A failed read must render in place of the empty hint and stay
-            // until a successful read replaces it — a log line or toast is
-            // not enough.
+            // A failed read renders in place of the empty hint and stays until a successful one
+            // replaces it — a log line is not enough.
             let body: Element<'_, HomeMessage> = if let Some(err) = &self.history_error {
                 super::widgets::error_banner(err)
             } else {
@@ -873,17 +769,14 @@ impl HomeState {
 
                     let is_user = msg.direction == ChatDirection::User;
 
-                    // The body as two blocks: the attachments it carries (one
-                    // group, in body order) above its whole text. Nothing draws
-                    // a picture inline, so no text can be swallowed by one.
+                    // Two blocks: the attachments above the whole text. Nothing draws a picture
+                    // inline, so no text is swallowed.
                     let content: Element<'_, HomeMessage> = super::media_markers::body(
                         &msg.attachments,
                         &msg.md_items,
                         theme::markdown_settings(),
                         HomeMessage::LinkClicked,
-                        // Nothing parsed and nothing to draw: the raw content
-                        // stands in (an empty body, or one whose only content
-                        // the preprocessing strips).
+                        // Nothing parsed: the raw content stands in.
                         || {
                             super::widgets::selectable_text(&msg.content, theme::TEXT_PRIMARY)
                                 .size(theme::TEXT_13)
@@ -894,7 +787,6 @@ impl HomeState {
                     let bubble_body: Element<'_, HomeMessage> = if is_user {
                         content
                     } else {
-                        // Strip the numeric role suffix (e.g. "analyst_3" → "analyst").
                         let maybe_role = msg
                             .agent_role
                             .as_deref()
@@ -936,12 +828,9 @@ impl HomeState {
                         ))
                         .width(Length::FillPortion(3));
 
-                    // Quote header for a replied-to message: rendered above the
-                    // bubble (inside the same context-menu region) so a reply
-                    // stays visually tied to its target. Just the reply glyph and
-                    // the snippet — the quoted author is not named. Direction-
-                    // agnostic: agent messages never carry references today, but
-                    // the header renders whenever one is present.
+                    // Quote header for a replied-to message, above the bubble inside the same
+                    // context-menu region so a reply stays tied to its target: the glyph and
+                    // snippet.
                     let bubble_region: Element<'_, HomeMessage> =
                         if let Some(reply) = &msg.reply_reference {
                             column![reply_lead_row(reply), bubble.width(Length::Fill),]
@@ -952,10 +841,9 @@ impl HomeState {
                             bubble.into()
                         };
 
-                    // Per-bubble context menu: copy the raw markdown content and reply to it
-                    // (hidden on optimistic placeholders; divider rows return earlier). Wrapping
-                    // only the bubble region — not the align_bubble row — keeps the spacer beside
-                    // it a fall-through, so its right-clicks reach the outer menu.
+                    // Per-bubble menu: copy the raw markdown and reply (hidden on optimistic
+                    // placeholders). Wrapping only the bubble, not the align_bubble row, keeps the
+                    // spacer a fall-through for the outer menu.
                     let mut menu_items = vec![MenuItem::new(
                         "Copy message".into(),
                         HomeMessage::CopyMessage(msg.content.clone()),
@@ -997,14 +885,11 @@ impl HomeState {
                     .style(theme::bubble_style(theme::BG_SURFACE, None))
                     .width(Length::FillPortion(3));
 
-                // Typing indicator always renders on the agent (right) side.
                 children.push(align_bubble(typing_bubble, BubbleSide::Right));
             }
 
-            // A failed history read must not leave the transcript looking
-            // current: the failure stays above the loaded messages until a read
-            // succeeds. (This is the resync case — with an empty transcript the
-            // same failure renders in the empty state above.)
+            // A failed read must not leave the transcript looking current: the failure stays above
+            // the messages until a read succeeds.
             if let Some(err) = &self.history_error {
                 children.insert(
                     0,
@@ -1023,37 +908,24 @@ impl HomeState {
             ))
         };
 
-        // The recording's own state decides the controls and the send button's
-        // empty rule — the pipeline status only says whether the mic is free.
         let voice_status = crate::audio::voice::get_status();
         let recording = matches!(self.voice_message, Some(VoiceMessage::Recording));
 
-        // Controls for the composer action toolbar — inert while the composer is
-        // (a drain).
         let controls: Vec<Element<'_, HomeMessage>> =
             composer_controls(&voice_status, recording, draining);
 
-        // Composer strip matches the BG_BASE chat pane so the empty space around
-        // the rounded bubble blends with the page instead of showing a gray panel;
-        // the 8px horizontal padding matches the chat scrollable wrapper's inset,
-        // and the bottom padding matches the shared chat vertical rhythm.
-        // The bubble itself keeps its own elevated styling.
+        // The composer strip matches the BG_BASE chat pane so the space around the rounded bubble
+        // blends with the page; the 8px inset matches the chat scrollable wrapper's.
         let composer: Element<'_, HomeMessage> = super::widgets::chat_composer(
             &self.editor_content,
             HomeMessage::InputChanged,
             HomeMessage::SendMessage,
             "Type a message... (Enter to send, Shift+Enter for newline)",
             super::widgets::ChatComposerOptions {
-                // Input disabled during the graceful drain:
-                // sends are blocked while draining.
                 sending: self.in_flight() || draining,
-                // The action toolbar sits below the editor, so no reserved
-                // height is needed.
                 min_height: 44.0,
                 max_height: 330.0,
                 controls,
-                // An attachment-only message still sends, and so does a running
-                // recording (the voice is the content): keep the button live.
                 grey_on_empty: self.attachments.is_empty() && !recording,
                 send_tooltip: if recording {
                     "stop recording and send"
@@ -1065,9 +937,8 @@ impl HomeState {
             },
         );
 
-        // Attachment chips sit above the input bubble, in the same strip, and
-        // only while the message has something attached. Picture tiles are
-        // taller than file chips, so the row centres on their shared middle.
+        // Attachment chips sit above the input bubble only while something is attached; picture
+        // tiles are taller, so the row centres on their middle.
         let composer: Element<'_, HomeMessage> = if self.attachments.is_empty() {
             composer
         } else {
@@ -1093,8 +964,6 @@ impl HomeState {
             .width(Length::Fill)
             .into();
 
-        // Shown between the message list and the composer while a reply target
-        // is pending; the dismiss control cancels it.
         let reply_preview: Element<'_, HomeMessage> = match &self.pending_reply {
             Some(reply) => reply_preview(reply),
             None => Space::new().height(0).into(),
@@ -1110,20 +979,19 @@ impl HomeState {
     pub fn subscription(&self) -> iced::Subscription<HomeMessage> {
         let mut subs = vec![iced::Subscription::run(chat_stream_producer)];
 
-        // The typing-indicator tick only advances while the user is actually
-        // typing; subscribe it only then to avoid waking the runtime at 2Hz
-        // when idle. The handler already no-ops when `self.typing` is false.
+        // Subscribe the typing tick only while the user types, to avoid waking the runtime at 2 Hz
+        // when idle.
         if self.typing {
             subs.push(iced::Subscription::run(typing_tick));
         }
 
-        // The focus tick exists only until the composer has taken the keyboard.
+        // The focus tick lives only until the composer has taken the keyboard.
         if self.pending_focus {
             subs.push(iced::time::every(FOCUS_TICK).map(|_| HomeMessage::FocusComposerOnce));
         }
 
-        // A running recording's progress — the dot pulses on its own clock, so
-        // no tick subscription is needed.
+        // A running recording's progress — the dot pulses on its own clock, so no tick subscription
+        // is needed.
         subs.push(iced::Subscription::run(voice_recording_stream));
 
         iced::Subscription::batch(subs)
@@ -1133,9 +1001,6 @@ impl HomeState {
     pub fn update(&mut self, msg: HomeMessage) -> Task<HomeMessage> {
         match msg {
             HomeMessage::WorkspaceChanged(ws_name) => {
-                // Recorded for the send path only: the selection decides the
-                // workspace the work that follows runs in, and the conversation
-                // is not its to touch.
                 self.selected_workspace = Some(ws_name);
                 Task::none()
             }
@@ -1166,9 +1031,6 @@ impl HomeState {
                 Task::perform(pick_attachment_files(), HomeMessage::AttachmentsPicked)
             }
             HomeMessage::AttachmentsPicked(result) => {
-                // The chooser took the keyboard; the composer takes it back
-                // whether files arrived, the choice was cancelled, or the chooser
-                // never opened.
                 self.arm_composer_focus();
                 match result {
                     Ok(Some(paths)) => {
@@ -1201,10 +1063,8 @@ impl HomeState {
                 result,
             } => {
                 if generation != self.sending_gen {
-                    // A send cleared while its copy ran: nothing will deliver
-                    // it, so the staged copy goes back and the files with it. A
-                    // dictated part it carried goes with the conversation the
-                    // user cleared.
+                    // A send cleared while its copy ran: nothing will deliver it, so the staged
+                    // copy and its files go back.
                     if let Ok(staged) = &result {
                         discard_staged(staged.dirs.clone());
                     }
@@ -1214,9 +1074,8 @@ impl HomeState {
                 match result {
                     Ok(staged) => self.deliver(voice.as_deref(), &text, staged, attachments),
                     Err(error) => {
-                        // Nothing of this send reached the transcript, so no
-                        // bubble to remove — and a dictated part it carried is
-                        // gone with it.
+                        // Nothing of this send reached the transcript, so there is no bubble to
+                        // remove — and a dictated part it carried is gone with it.
                         self.send_failed(
                             &text,
                             attachments,
@@ -1241,61 +1100,45 @@ impl HomeState {
             }
             HomeMessage::HistoryLoadError { generation, error } => {
                 tracing::warn!(error = %error, "Home: failed to load chat history");
-                // A failure from a superseded load belongs to a transcript the
-                // page has left: it must not paint itself over the current one.
+                // A superseded load's failure must not paint itself over the current transcript.
                 if generation == self.history_gen {
                     self.history_error = Some(error);
                 }
                 Task::none()
             }
             HomeMessage::ClearChat => {
-                // Clear messages synchronously first (prevents flash).
                 self.messages.clear();
                 self.seen_ids.clear();
                 self.sending = false;
-                // A voice message the cleared conversation was waiting for goes
-                // with it: its transcript must not deliver into the fresh one. A
-                // recording still capturing ends here too — its cancel control
-                // went with the chat, so leaving it running would record into
-                // nothing that could stop it.
+                // A voice message the cleared chat waited for goes with it, as does a capturing
+                // one.
                 if let Some(VoiceMessage::Recording) = std::mem::take(&mut self.voice_message) {
                     crate::audio::voice::send_command(
                         crate::audio::voice::VoiceCommand::StopRecordingDiscard,
                     );
                 }
-                // A copy staged for the conversation being cleared must not
-                // deliver into the fresh one; its generation no longer matches.
+                // A copy staged for the cleared conversation must not deliver into the fresh one.
                 self.sending_gen = self.sending_gen.wrapping_add(1);
                 self.typing = false;
                 self.typing_tick_state = 0;
                 self.pending_reply = None;
-                // The transcript this failure described is gone; the reload the
-                // `ChatCleared` callback issues reports its own outcome.
                 self.history_error = None;
-                // A load in flight describes the transcript this clear just
-                // dropped: superseding it keeps it from landing in front of the reload.
+                // A load in flight describes the dropped transcript: superseding it keeps it from
+                // landing in front of the reload.
                 self.history_gen = self.history_gen.wrapping_add(1);
-                // A deliberate clear empties the screen (including a message
-                // being sent), so the reset conversation is shown from its own
-                // beginning at the bottom.
+                // A deliberate clear shows the reset conversation from its bottom.
                 self.auto_scroll_enabled = true;
-                // Capture synchronously (not from the ChatCleared callback): the
-                // reply is dropped but the draft text is kept.
                 let draft = self.capture_draft(DRAFT_SETTLE_MS);
                 let sender = crate::users::ADMIN_USER_NAME.to_string();
                 let clear_task = Task::perform(
                     async move {
-                        // Clear the session the admin actually talks to — the
-                        // same resolution as routing and the chat /clear command (see
-                        // [`crate::users::resolve_session_target`]): the
-                        // workspace resolves from the admin's DB record, never
-                        // from the GUI picker position, and the Assistant is
-                        // pinned to it — so the cleared session is always the
-                        // admin's personal-workspace session.
+                        // Clear the session the admin actually talks to — the same resolution as
+                        // routing and the chat /clear command: the workspace comes from the admin's
+                        // DB record, never the GUI picker.
                         let (effective_role, ws) =
                             crate::users::resolve_session_target(&sender).await;
-                        // Fail-closed: a failed abandon aborts the clear — the
-                        // session was not cleared, so no divider is inserted.
+                        // Fail-closed: a failed abandon aborts the clear, so no divider is
+                        // inserted.
                         if let Err(e) = crate::session::clear_session(
                             &sender,
                             effective_role.as_str(),
@@ -1310,7 +1153,6 @@ impl HomeState {
                             );
                             return Err(e.to_string());
                         }
-                        // Insert a divider marker instead of deleting history.
                         let store = crate::channels::chat_history::store();
                         match store.insert_divider(&sender, &ws.name).await {
                             Ok(()) => Ok(()),
@@ -1333,9 +1175,7 @@ impl HomeState {
                 Task::batch([draft, clear_task])
             }
             HomeMessage::ChatCleared => {
-                // Belt and suspenders: ClearChat already cleared the message
-                // list and this callback reloads the conversation, so drop any
-                // pending reply explicitly.
+                // ClearChat already emptied the list and this reloads; drop any pending reply.
                 self.pending_reply = None;
                 let toast = Task::done(HomeMessage::Toast(ToastMessage::SuccessMsg(
                     "Session cleared".to_string(),
@@ -1343,8 +1183,7 @@ impl HomeState {
                 Task::batch([self.refresh_history(), toast])
             }
             HomeMessage::CopyMessage(content) => {
-                // Raw markdown copy — no toast, matching the editor's
-                // copy-path context-menu actions.
+                // Raw markdown copy — no toast, matching the editor's copy-path context menu.
                 iced::clipboard::write(content)
             }
             HomeMessage::ReplyTo {
@@ -1358,9 +1197,7 @@ impl HomeState {
                     &content,
                 ));
                 let draft = self.capture_draft(DRAFT_SETTLE_MS);
-                // Refocus the composer so the user can type the reply
-                // immediately, matching the select-to-focus affordance
-                // established by the composer's `Id`. The field takes the
+                // Refocus the composer so the reply can be typed at once; the field takes the
                 // text-selection shortcuts with the keyboard.
                 super::selectable::deactivate();
                 Task::batch([
@@ -1407,9 +1244,8 @@ impl HomeState {
                         return task;
                     }
 
-                    // Sending/typing state is cleared before the dedup: a confirmation whose
-                    // row a load already brought in is dropped below, and it must still free
-                    // the composer rather than leave the send guard holding it.
+                    // Sending/typing is cleared before the dedup: a confirmation a load already
+                    // brought in is dropped below and must still free the composer.
                     self.update_sending_state(direction, &user_name, &workspace);
 
                     if self.try_dedup(&message_id) {
@@ -1434,8 +1270,8 @@ impl HomeState {
                     is_typing,
                     workspace,
                 } => {
-                    // Apply user + workspace filter — only show typing indicator
-                    // for the admin in the conversation's own workspace.
+                    // Only the admin, in the conversation's own workspace, shows a typing
+                    // indicator.
                     if crate::users::is_admin_name(&user_name)
                         && Self::is_admin_personal_workspace(&workspace)
                     {
@@ -1448,31 +1284,27 @@ impl HomeState {
                 }
             },
             HomeMessage::StreamLagged => {
-                // Resync through the one load path. Clearing `sending` is the
-                // safety net for an agent response the lag swallowed —
-                // otherwise the send button stays stuck.
+                // Resync through the one load path; clearing `sending` is the safety net for a
+                // response the lag swallowed.
                 self.sending = false;
                 self.refresh_history()
             }
             HomeMessage::ScrollChanged(viewport) => {
-                // The fit check must stay first: `relative_offset` divides by
-                // the content/viewport height difference, so a fitting
-                // transcript reads as not-pinned there (exact fit is 0/0).
+                // The fit check must stay first: `relative_offset` divides by the height
+                // difference, so a fitting transcript reads as not-pinned (exact fit is 0/0).
                 self.auto_scroll_enabled = viewport.content_bounds().height
                     <= viewport.bounds().height
                     || viewport.relative_offset().y >= 0.99;
                 Task::none()
             }
             HomeMessage::Toast(_) => {
-                // Intercepted by the Dashboard (Toast → toast stack). No-op fallback.
+                // Nothing to schedule: a toast carries no page state.
                 Task::none()
             }
             HomeMessage::LinkClicked(url) => {
                 if let Some(target) = super::media_markers::file_link_target(&url) {
                     let target = target.to_string();
                     let workspace = HomeState::conversation_workspace_path();
-                    // The reveal stats and spawns a launcher: keep it out of the
-                    // update handler.
                     Task::perform(
                         async move {
                             super::media_markers::reveal_file_marker(&target, Some(&workspace))
@@ -1495,30 +1327,24 @@ impl HomeState {
                 Task::none()
             }
             HomeMessage::SendingTimeout(generation) => {
-                // Only clear sending if the generation counter matches —
-                // a stale timeout from a previous send should be ignored.
                 if generation == self.sending_gen && self.sending {
                     self.sending = false;
                 }
                 Task::none()
             }
             HomeMessage::StartVoiceRecording => {
-                // A window the composer already owns belongs to a running
-                // recording — whichever way it started — so this press adds
-                // nothing to it.
+                // A window the composer already owns belongs to a running recording, so this press
+                // adds nothing.
                 if self.voice_message.is_some() {
                     return Task::none();
                 }
-                // Best-effort pre-flight check surfaced by the pipeline itself
-                // (single source of truth for the blocked-state mapping). The
-                // pipeline remains the authoritative guard — this predicate can
-                // drift on transient transitions but covers the common cases.
+                // Best-effort pre-flight check from the pipeline (the single source for the
+                // blocked-state mapping); the pipeline stays the authoritative guard.
                 if let Some(msg) = crate::audio::voice::recording_blocked_reason() {
                     return Task::done(HomeMessage::Toast(ToastMessage::Warning(msg.to_string())));
                 }
-                // The recording's message owns the field from here: a press
-                // commits it, and the pipeline's outcome resolves it. With no
-                // pipeline to record, nothing owns anything.
+                // The recording's message owns the field from here: a press commits it, the
+                // pipeline's outcome resolves it.
                 if !crate::audio::voice::send_command(
                     crate::audio::voice::VoiceCommand::StartRecording,
                 ) {
@@ -1528,15 +1354,13 @@ impl HomeState {
                 Task::none()
             }
             HomeMessage::StopVoiceRecordingDiscard => {
-                // Only a still-capturing recording can be discarded: once the
-                // field is committed to its message, dropping the audio would
-                // strand that message.
+                // Only a still-capturing recording can be discarded: dropping audio after the
+                // commit would strand that message.
                 if !matches!(self.voice_message, Some(VoiceMessage::Recording)) {
                     return Task::none();
                 }
-                // The composer drops its own message window, so nothing waits
-                // for this recording's outcome — and with the window gone, so is
-                // this control: it can never be left dead over a live recording.
+                // The composer drops its own message window, so nothing waits for this recording —
+                // and this control goes with the window.
                 self.voice_message = None;
                 crate::audio::voice::send_command(
                     crate::audio::voice::VoiceCommand::StopRecordingDiscard,
@@ -1548,9 +1372,7 @@ impl HomeState {
         }
     }
 
-    /// Send button or Enter in the editor. While a recording owns the field —
-    /// whichever way it started — the press belongs to its message (see
-    /// [`Self::send_voice_message`]).
+    /// Send button or Enter. While a recording owns the field, the press belongs to its message.
     fn send_message(&mut self) -> Task<HomeMessage> {
         if self.voice_message.is_some() {
             return self.send_voice_message();
@@ -1562,34 +1384,27 @@ impl HomeState {
         self.send_taken(None, text, attachments)
     }
 
-    /// A press while a recording owns the field: commit what it holds — the
-    /// message is on its way with the field's content from this moment — and stop
-    /// the recording, so its transcript joins that one message. A press after the
-    /// commit finds the message already in flight and does nothing.
+    /// A press while a recording owns the field: commit what it holds and stop the recording, so
+    /// its transcript joins that message. A press after the commit does nothing.
     fn send_voice_message(&mut self) -> Task<HomeMessage> {
         if matches!(self.voice_message, Some(VoiceMessage::Committed { .. })) {
             return Task::none();
         }
         if let Err(refusal) = self.commit_voice_content() {
-            // The field keeps its content, and a recording still capturing can
-            // carry it on a later press.
             return refusal;
         }
         if crate::audio::voice::send_command(crate::audio::voice::VoiceCommand::StopRecordingSend) {
             return Task::none();
         }
-        // Nothing took the stop, so no transcript will ever join the committed
-        // message: give the field back and say the voice part is gone.
+        // Nothing took the stop, so no transcript will join the message: give the field back.
         if let Some(VoiceMessage::Committed { text, attachments }) = self.voice_message.take() {
             return self.send_failed(&text, attachments, None, true, Self::send_refused_toast());
         }
         Task::none()
     }
 
-    /// Commit the field to the recording's message: its content leaves the
-    /// composer and waits for the transcript. Idempotent — a window that is
-    /// already resolved is left alone, so the recording's own stop after a press
-    /// finds it done.
+    /// Commit the field to the recording's message: its content leaves the composer and waits for
+    /// the transcript. Idempotent, so the recording's own stop after a press finds it done.
     fn commit_voice_content(&mut self) -> Result<(), Task<HomeMessage>> {
         if !matches!(self.voice_message, Some(VoiceMessage::Recording)) {
             return Ok(());
@@ -1599,9 +1414,8 @@ impl HomeState {
         Ok(())
     }
 
-    /// Take the composer's content for a send: validate it and empty the field.
-    /// `has_voice` says the send carries a dictated part, which is content on its
-    /// own — a recording that captured nothing typed or attached still sends itself.
+    /// Take the composer's content for a send: validate it and empty the field. `has_voice` says
+    /// the send carries a dictated part, content on its own.
     fn take_composer_content(
         &mut self,
         has_voice: bool,
@@ -1610,8 +1424,8 @@ impl HomeState {
         let trimmed = super::common::send_guard(
             &text,
             self.in_flight(),
-            // Attachments alone are a message, and so is a recording; the length
-            // limit applies to the typed text only.
+            // Attachments alone are a message, and so is a recording; the length limit applies to
+            // the typed text only.
             super::common::SendRules::Chat {
                 has_content: has_voice || !self.attachments.is_empty(),
             },
@@ -1622,16 +1436,13 @@ impl HomeState {
             },
         )?;
 
-        // Guard against sending without a selected workspace.
         if self.selected_workspace.is_none() {
             tracing::warn!("Home: attempted to send message without a workspace selected");
             return Err(Task::none());
         }
 
-        // A command is read from the message's first character, and a
-        // message's attachment markers lead its text. A dictated part needs no
-        // guard: the composed message opens with the spoken marker, so nothing
-        // reads it as a command.
+        // A command is read from the message's first character, and attachment markers lead the
+        // text; a dictated part needs no guard, as the spoken marker opens the message.
         if trimmed.starts_with('/') && !self.attachments.is_empty() {
             return Err(Task::done(HomeMessage::Toast(ToastMessage::Warning(
                 "A command cannot carry attachments. Send them in a message of their own."
@@ -1639,27 +1450,24 @@ impl HomeState {
             ))));
         }
 
-        // The send owns its text and files from here on: clearing the composer
-        // now means anything typed or attached while a copy runs is new, and a
-        // failed copy cannot lose it.
+        // The send owns its text and files from here: a failed copy cannot lose what is typed while
+        // it runs.
         self.editor_content.clear();
         self.undo_stack.clear();
         self.drop_draft();
         Ok((trimmed.to_string(), std::mem::take(&mut self.attachments)))
     }
 
-    /// Stage a taken send's attachments and hand the message to the pipeline.
-    /// Staging copies up to the product's file cap, so it runs as a task and the
-    /// send continues in [`HomeMessage::Staged`]; `voice` is the dictated part
-    /// the message leads with, when it has one.
+    /// Stage a taken send's attachments and hand the message to the pipeline. Staging copies up to
+    /// the file cap, so it runs as a task and the send continues in [`HomeMessage::Staged`].
     fn send_taken(
         &mut self,
         voice: Option<String>,
         text: String,
         attachments: Vec<super::attachment::Attachment>,
     ) -> Task<HomeMessage> {
-        // The send is in flight from here: the composer stays locked through the
-        // copy and until the message is acknowledged.
+        // The send is in flight: the composer stays locked through the copy until the message is
+        // acknowledged.
         self.sending = true;
         if attachments.is_empty() {
             return self.deliver(
@@ -1670,10 +1478,8 @@ impl HomeState {
             );
         }
 
-        // Up to the attachment size cap is copied here: stage it off the update
-        // thread so the window keeps painting. The timeout guard is armed for
-        // the copy too, and names this send so a result that arrives after it
-        // was cleared does not deliver anything.
+        // Up to the attachment cap is copied here, off the update thread so the window keeps
+        // painting. The timeout guard covers the copy and names this send.
         let timeout = self.sending_timeout_task();
         let generation = self.sending_gen;
         let staging = attachments.clone();
@@ -1692,25 +1498,20 @@ impl HomeState {
         ])
     }
 
-    /// Whether a send is in flight from the composer: an ordinary one, or a
-    /// voice message whose transcript has not arrived yet.
-    ///
-    /// A voice send puts nothing on the wire until its transcript joins it, so `sending` cannot
-    /// stand for that window; the committed message keeps the composer locked instead, with no
-    /// timeout, because transcribing may take as long as the recording did.
+    /// Whether a send is in flight: an ordinary one, or a voice message awaiting its transcript. A
+    /// voice send puts nothing on the wire, so the committed message locks the composer instead,
+    /// with no timeout — transcribing may take as long as the recording did.
     fn in_flight(&self) -> bool {
         self.sending || matches!(self.voice_message, Some(VoiceMessage::Committed { .. }))
     }
 
-    /// Put a send's attachments back in front of anything attached since.
     fn restore_attachments(&mut self, mut attachments: Vec<super::attachment::Attachment>) {
         attachments.append(&mut self.attachments);
         self.attachments = attachments;
     }
 
-    /// Give a send that never reached the pipeline back to the composer: the
-    /// attachments, the typed text when nothing has been typed since — put back
-    /// as a draft too, since sending cleared it — and no optimistic bubble left behind.
+    /// Give a send that never reached the pipeline back: the attachments, the typed text when
+    /// nothing was typed since (as a draft too), and no bubble left.
     fn restore_send(
         &mut self,
         text: &str,
@@ -1730,8 +1531,6 @@ impl HomeState {
         self.capture_draft(DRAFT_SETTLE_MS)
     }
 
-    /// Take in what an intake produced: the attachments join the message being
-    /// composed, and the names it refused are reported.
     fn attach(
         &mut self,
         attachments: Vec<super::attachment::Attachment>,
@@ -1741,12 +1540,10 @@ impl HomeState {
         refused_toast(refused)
     }
 
-    /// Hand a validated message to the pipeline: its content (see
-    /// [`compose_content`]), an optimistic bubble, and the pending reply cleared
-    /// once it is queued. The composer was cleared when the send started, so
-    /// every way out of here that is not a queued send gives the text and the
-    /// attachments back ([`Self::restore_send`]) — the dictated part cannot come
-    /// back, and its loss is reported.
+    /// Hand a validated message to the pipeline: its content (see [`compose_content`]), an
+    /// optimistic bubble, and the pending reply cleared once queued. The composer was cleared when
+    /// the send started, so a send that is not queued gives text and files back
+    /// ([`Self::restore_send`]) — the dictated part cannot come back, and its loss is reported.
     fn deliver(
         &mut self,
         voice: Option<&str>,
@@ -1757,18 +1554,14 @@ impl HomeState {
         let sender = crate::users::ADMIN_USER_NAME.to_string();
 
         let super::attachment::Staged { dirs, markers } = staged;
-        // The urgent mark is read on the text the user typed, before the
-        // dictated part and the attachment markers are composed around it, so
-        // the optimistic bubble and the stored history show the message without
-        // it. A transcript never decides urgency.
+        // The urgent mark is read on the typed text, before the dictated part and markers are
+        // composed around it; a transcript never decides urgency.
         let (typed, urgent) = crate::util::take_urgent(trimmed);
         let content = compose_content(voice, &markers, &typed);
 
-        // Generate an optimistic ID for non-command messages so the Home page can show the user's
-        // message at once and replace it when the pipeline confirms. A command is read from what
-        // was typed, only when it leads the message; it is NOT optimistically shown, because the
-        // control plane answers it before the GUI broadcast, so the confirmation never arrives and
-        // the entry would be left orphaned.
+        // An optimistic ID lets the page show the user's message at once. A command is read only
+        // when it leads the message and is NOT optimistically shown: the control plane answers it
+        // before the GUI broadcast, so the confirmation never arrives.
         let is_command = voice.is_none() && markers.is_empty() && trimmed.starts_with('/');
         let optimistic_id = if is_command {
             None
@@ -1776,15 +1569,11 @@ impl HomeState {
             Some(crate::generate_id())
         };
 
-        // Push optimistic message immediately so the user sees their own
-        // message without waiting for the pipeline round-trip. The pending
-        // reply reference (if any) attaches to the bubble so the quote header
-        // renders live.
+        // Push the optimistic message so the user sees it without the round-trip; the pending reply
+        // attaches to the bubble so the quote header renders live.
         if let Some(ref opt_id) = optimistic_id {
             let reply = self.pending_reply.clone();
-            // Carries the instant it was sent: the load reconciles it against
-            // the stored copy of the same send (see `replace_stored_history`).
-            // A user bubble renders no time label, so this is not displayed.
+            // Carries the instant it was sent, which the load reconciles against the stored copy.
             self.messages.push(display_message(
                 None,
                 opt_id.clone(),
@@ -1797,10 +1586,8 @@ impl HomeState {
             ));
         }
 
-        // Capture the pending reply reference for the confirmed message — a
-        // command-based message (no optimistic bubble) still carries it so it
-        // surfaces on the confirmed bubble via the ChatEvent. Cleared only
-        // after the send is queued (see below).
+        // Capture the pending reply for the confirmed message — a command (no bubble) still carries
+        // it to the ChatEvent. Cleared only after the send is queued.
         let reply = self.pending_reply.clone();
 
         let mut msg = crate::channels::ChannelMessage::new(sender.clone(), "gui", content);
@@ -1812,9 +1599,8 @@ impl HomeState {
         msg.dictated = voice.is_some();
         msg.urgent = urgent;
 
-        // Push to GUI_MESSAGE_TX. A send that never reaches the pipeline gives
-        // its staged copy back, so a retry does not leave it in the temp root,
-        // and gives the composer back what it cleared.
+        // Push to GUI_MESSAGE_TX; a send that never reaches the pipeline gives its staged copy back
+        // and the composer what it cleared.
         let Some(tx) = crate::GUI_MESSAGE_TX.get() else {
             tracing::error!("Home: GUI_MESSAGE_TX not initialized");
             discard_staged(msg.attachment_dirs);
@@ -1838,16 +1624,13 @@ impl HomeState {
             );
         }
 
-        // The send was queued: drop the pending reply so the preview clears.
         self.pending_reply = None;
 
-        // Snap to end on optimistic push if auto-scroll enabled.
         Task::batch([self.sending_timeout_task(), self.maybe_snap()])
     }
 
-    /// Give a send that could not go out back to the composer, report `why`, and
-    /// — when it carried a dictated part, which no other message can carry —
-    /// report that loss too.
+    /// Give a send that could not go out back to the composer, report `why`, and the lost dictated
+    /// part.
     fn send_failed(
         &mut self,
         text: &str,
@@ -1873,10 +1656,9 @@ impl HomeState {
         ))
     }
 
-    /// Report a recording's outcome in the conversation, at most one of its
-    /// class per [`crate::audio::voice::NOTICE_INTERVAL`] — the windows the
-    /// pipeline's own notices keep, so a rapid repeat cannot become a stream and
-    /// a discard cannot silence a failure.
+    /// Report a recording's outcome, at most one of its class per
+    /// [`crate::audio::voice::NOTICE_INTERVAL`]: a rapid repeat cannot become a stream, and a
+    /// discard cannot silence a failure.
     fn voice_notice(&mut self, notice: VoiceNotice) -> Task<HomeMessage> {
         let (at, message) = match notice {
             VoiceNotice::Discarded(message) => (&mut self.voice_notice_at, message),
@@ -1889,16 +1671,13 @@ impl HomeState {
         Task::future(crate::audio::voice::broadcast_notice(message)).discard()
     }
 
-    /// Take in a voice recording's progress. Every outcome resolves the message
-    /// the recording owns: the transcript completes it, a silent recording leaves
-    /// only the field's own content to send, and a lost one gives the field back
-    /// and says why.
+    /// Take in a recording's progress. Every outcome resolves the message it owns: the transcript
+    /// completes it, a silent recording leaves the field's content, a lost one gives the field
+    /// back.
     fn voice_recording(&mut self, event: RecordingEvent) -> Task<HomeMessage> {
         match event {
-            // A recording began — the wake word's; a mic press opens the window
-            // itself. One message at a time: a window still committed to an
-            // earlier recording cannot take a second transcript, so this
-            // recording is dropped rather than poured into that message.
+            // A recording began. One message at a time: a window still committed to an earlier
+            // recording cannot take a second transcript, so this one is dropped.
             RecordingEvent::Started => {
                 if matches!(self.voice_message, Some(VoiceMessage::Committed { .. })) {
                     crate::audio::voice::send_command(
@@ -1909,10 +1688,8 @@ impl HomeState {
                 }
                 Task::none()
             }
-            // A stopped recording: a press committed the field already, and both
-            // the ten-minute cap and the wake word's silence end stop one no press
-            // did. A refused commit keeps the field — the loss is reported when
-            // the transcript has nowhere to go.
+            // A stopped recording: a press may already have committed the field, and the cap and
+            // the wake word's silence stop one no press did. A refused commit keeps the field.
             RecordingEvent::Stopped => match self.commit_voice_content() {
                 Ok(()) => Task::none(),
                 Err(refusal) => refusal,
@@ -1921,16 +1698,13 @@ impl HomeState {
                 Some(VoiceMessage::Committed { text, attachments }) => {
                     self.send_taken(Some(transcript), text, attachments)
                 }
-                // The press was refused (too long, no workspace): the words
-                // exist only in this recording.
                 Some(VoiceMessage::Recording) => self.voice_notice(VoiceNotice::Failed(
                     crate::audio::voice::VOICE_UNSENT_NOTICE,
                 )),
                 None => Task::none(),
             },
-            // The recording caught nothing to say: the field's own content, if
-            // it holds any, goes out as an ordinary message, and an empty one is
-            // told the recording was discarded.
+            // The recording caught nothing: the field's content, if any, goes out as an ordinary
+            // message; an empty one is told the recording was discarded.
             RecordingEvent::NoSpeech => {
                 self.send_without_words(Some(crate::audio::voice::NO_SPEECH_NOTICE))
             }
@@ -1939,24 +1713,18 @@ impl HomeState {
                     let restored = self.restore_send(&text, attachments, None);
                     Task::batch([restored, self.voice_notice(VoiceNotice::Failed(notice))])
                 }
-                // The field was never committed: only the recording is lost, and
-                // the notice names why.
+                // Never committed: only the recording is lost, and the notice names why.
                 Some(VoiceMessage::Recording) => self.voice_notice(VoiceNotice::Failed(notice)),
-                // The message went with a cleared chat; the user cleared the
-                // conversation on purpose.
                 None => Task::none(),
             },
-            // A start that did not take: the window it opened closes, and a
-            // message a press already committed can never get a transcript. The
-            // recording contributed nothing, so the field's own content goes out
-            // — and the pipeline's own notice already said why it never began.
+            // A start that did not take: the window closes and a press-committed message can never
+            // get a transcript, so the field's content goes out.
             RecordingEvent::NotStarted => self.send_without_words(None),
         }
     }
 
-    /// Resolve a recording that brought no words: what the press committed goes
-    /// out as an ordinary message, and a message with nothing in it is reported
-    /// as a discarded recording only when `discard` names the notice.
+    /// Resolve a recording that brought no words: what the press committed goes out as an ordinary
+    /// message, an empty one reported as discarded when `discard` names the notice.
     fn send_without_words(&mut self, discard: Option<&'static str>) -> Task<HomeMessage> {
         match self.voice_message.take() {
             Some(VoiceMessage::Committed { text, attachments })
@@ -1968,15 +1736,12 @@ impl HomeState {
                 Some(notice) => self.voice_notice(VoiceNotice::Discarded(notice)),
                 None => Task::none(),
             },
-            // Nothing was committed: the field keeps its own content and lost nothing.
             Some(VoiceMessage::Recording) | None => Task::none(),
         }
     }
 
-    /// Arm the 30-second SendingTimeout guard: if `sending` stays true for 30
-    /// seconds (silent agent failure, crash, cancellation), auto-clear it. The
-    /// generation counter prevents a stale timeout from clearing `sending`
-    /// during a new send.
+    /// Arm the 30-second `SendingTimeout` guard: auto-clear `sending` if it stays true, the
+    /// generation stopping a stale timeout from clearing a new send.
     fn sending_timeout_task(&mut self) -> Task<HomeMessage> {
         self.sending_gen = self.sending_gen.wrapping_add(1);
         let generation = self.sending_gen;
@@ -2003,13 +1768,9 @@ fn chat_stream_producer() -> impl futures_util::Stream<Item = HomeMessage> {
     })
 }
 
-/// Stream producer for a voice recording's progress: the composer commits
-/// the field as the recording stops and completes the message once the
-/// transcript is known.
+/// Stream producer for a recording's progress: the composer commits the field as it stops.
 fn voice_recording_stream() -> impl futures_util::Stream<Item = HomeMessage> {
     super::common::broadcast_stream_producer(16, &crate::audio::voice::RECORDING, |output, item| {
-        // A lagged stream loses no press: the events are one per recording
-        // and the channel is far larger than that.
         Box::pin(async move {
             if let Some(event) = item {
                 let _ = output.send(HomeMessage::VoiceRecording(event)).await;
@@ -2018,7 +1779,6 @@ fn voice_recording_stream() -> impl futures_util::Stream<Item = HomeMessage> {
     })
 }
 
-/// Emit `TypingTick` every 500ms for the typing indicator animation.
 fn typing_tick() -> impl futures_util::Stream<Item = HomeMessage> {
     iced::stream::channel(
         1,
@@ -2056,11 +1816,9 @@ mod tests {
 
     fn make_home_state(workspace: &str) -> HomeState {
         let mut state = HomeState::new();
-        // Hermetic draft store bound to a throwaway temp dir so tests never
-        // touch the real draft file.
+        // Hermetic draft store bound to a throwaway temp dir so tests never touch the real draft
+        // file.
         state.drafts = hermetic_draft_store();
-        // The selection is recorded for the send path only: the conversation
-        // does not depend on it.
         state.selected_workspace = Some(workspace.to_string());
         state
     }
@@ -2088,8 +1846,7 @@ mod tests {
         entry
     }
 
-    /// A draft store backed by a unique throwaway file under one shared test
-    /// temp dir, so tests never touch the real draft file.
+    /// A draft store on a unique throwaway file in one shared test temp dir.
     fn hermetic_draft_store() -> Arc<crate::channels::chat_draft::DraftStore> {
         static DIR: std::sync::LazyLock<tempfile::TempDir> =
             std::sync::LazyLock::new(|| tempfile::tempdir().unwrap());
@@ -2103,12 +1860,9 @@ mod tests {
     #[test]
     fn the_chat_has_one_draft_and_a_workspace_switch_leaves_it_alone() {
         let mut state = make_home_state("ws1");
-        // Typing captures synchronously into the one draft.
         let _ = state.update(HomeMessage::InputChanged(EditorAction::Insert('h')));
         assert_eq!(state.drafts.get().text, "h");
 
-        // The workspace swap does not touch the composer: the text stays, and
-        // the draft is still the same single draft.
         for picker in ["ws2", "ws1"] {
             let _ = state.update(HomeMessage::WorkspaceChanged(picker.to_string()));
             assert_eq!(state.editor_content.text(), "h", "case {picker}: text kept");
@@ -2129,14 +1883,11 @@ mod tests {
             generation,
         };
 
-        // A failed read of the current load is retained; a failure from a
-        // superseded load is dropped.
         let _ = state.update(error("db down", g));
         assert_eq!(state.history_error.as_deref(), Some("db down"));
         let _ = state.update(error("stale", g.wrapping_sub(1)));
         assert_eq!(state.history_error.as_deref(), Some("db down"));
 
-        // A superseded load replaces nothing and keeps the current failure.
         let _ = state.update(loaded(Vec::new(), g.wrapping_sub(1)));
         assert_eq!(state.history_error.as_deref(), Some("db down"));
         assert!(
@@ -2144,11 +1895,9 @@ mod tests {
             "a superseded load replaces nothing"
         );
 
-        // A successful load of the current generation clears it.
         let _ = state.update(loaded(Vec::new(), g));
         assert!(state.history_error.is_none());
 
-        // A clear drops the failure and supersedes a load still in flight.
         let _ = state.update(error("db down", g));
         assert!(state.history_error.is_some());
         let in_flight = state.history_gen;
@@ -2179,8 +1928,8 @@ mod tests {
         }
     }
 
-    /// A message the page keeps but the store does not: a live arrival or a pending
-    /// send, with its own instant and id.
+    /// A message the page keeps but the store does not: a live arrival or a pending send, with its
+    /// own instant and id.
     fn seed_msg(
         message_id: &str,
         content: &str,
@@ -2195,12 +1944,10 @@ mod tests {
         message
     }
 
-    /// An optimistic composer bubble waiting for its confirmation.
     fn bubble(id: &str, content: &str) -> DisplayMessage {
         make_msg(id, content, ChatDirection::User, None, true)
     }
 
-    /// A message the pipeline delivered, already on screen.
     fn live(id: &str, content: &str, direction: ChatDirection) -> DisplayMessage {
         make_msg(id, content, direction, None, false)
     }
@@ -2208,8 +1955,8 @@ mod tests {
     #[test]
     fn append_message_takes_only_the_conversations_own_messages() {
         let admin = crate::users::ADMIN_USER_NAME;
-        // (case, (user, workspace or `None` for the conversation's own,
-        // direction, agent role), what the page holds afterwards)
+        // (case, (user, workspace or `None` for the conversation's own, direction, agent role),
+        // what the page holds afterwards)
         let cases = [
             (
                 "the admin's own message is appended",
@@ -2289,8 +2036,8 @@ mod tests {
             })
         };
 
-        // The project the picker selects is where the work that follows runs —
-        // not where the conversation's live traffic lands.
+        // The project the picker selects is where the work that follows runs — not where the
+        // conversation's live traffic lands.
         let mut state = make_home_state("ws1");
         state.sending = true;
         let _ = state.update(message("ws1", "project-1"));
@@ -2304,17 +2051,14 @@ mod tests {
         assert!(!state.sending, "its own live traffic clears the send");
     }
 
-    /// A stored message the page already shows, with its row id.
     fn stored(id: &str, content: &str, db_id: i64) -> DisplayMessage {
         seed_msg(id, content, ChatDirection::User, None, false, Some(db_id))
     }
 
-    /// A live message the page keeps: never stored, carrying its instant.
     fn unstored(id: &str, content: &str, at: &str) -> DisplayMessage {
         seed_msg(id, content, ChatDirection::Agent, Some(at), false, None)
     }
 
-    /// A pending send whose confirmation has not arrived.
     fn pending(id: &str, content: &str, at: &str) -> DisplayMessage {
         seed_msg(id, content, ChatDirection::User, Some(at), true, None)
     }
@@ -2355,8 +2099,6 @@ mod tests {
             },
             ReloadCase {
                 name: "a kept unstored message goes back among the stored ones",
-                // A live message the store never received carries the timestamp of the
-                // event that produced it.
                 on_screen: vec![unstored("unstored-1", "intro", SENT)],
                 seen: &[],
                 stored: &[(5, "reply", "the reply", Some(LATER))],
@@ -2431,7 +2173,6 @@ mod tests {
 
     #[test]
     fn send_message_sends_only_non_blank_text_and_returns_an_untaken_send() {
-        // (case, composer text)
         let cases = [
             ("empty content", ""),
             ("whitespace-only content", "   "),
@@ -2452,9 +2193,8 @@ mod tests {
         }
     }
 
-    /// Put the composer where a mic press leaves it: a recording owns the field,
-    /// which holds `text`. The returned receiver stands in for the pipeline that
-    /// took the start, so a press's stop is taken too.
+    /// Put the composer where a mic press leaves it: a recording owns the field holding `text`. The
+    /// returned receiver stands in for the pipeline, so a press's stop is taken.
     fn a_recording_owns_the_field(
         state: &mut HomeState,
         text: &str,

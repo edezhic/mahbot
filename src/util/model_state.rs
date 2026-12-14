@@ -1,9 +1,7 @@
-//! The speech engines' lazy-load lifecycle: Uninit → Loading → Ready → Released / Failed, as one
-//! atomic state, and [`ModelLoadGuard`] — the Loading→Failed Drop guard that keeps a panicking
-//! background load from leaving the state stuck in `Loading`. `crate::speech::load` is its only
-//! user.
-//!
-//! Memory ordering: `Acquire` loads, `Release` stores, `AcqRel`/`Acquire` compare-exchange.
+//! The speech engines' lazy-load lifecycle as one atomic state, plus [`ModelLoadGuard`], the
+//! Loading→Failed Drop guard that keeps a panicking background load from leaving the state stuck in
+//! `Loading`. `crate::speech::load` is its only user. `Acquire` loads, `Release` stores,
+//! `AcqRel`/`Acquire` compare-exchange.
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[repr(u8)]
@@ -13,15 +11,12 @@ pub(crate) enum ModelState {
     Loading = 1,
     Ready = 2,
     Failed = 3,
-    /// The engine was loaded and has since been dropped for being idle: the next use loads it
-    /// again. Distinct from [`ModelState::Uninit`], so a surface can say the engine is released
-    /// rather than that it was never started.
+    /// Loaded once and since dropped for idleness, unlike [`ModelState::Uninit`]: a surface can say
+    /// released, not never started.
     Released = 4,
 }
 
 impl ModelState {
-    /// Decode a raw `u8` back into a [`ModelState`] — the production decoder for
-    /// [`AtomicModelState::load`] and `compare_exchange`.
     pub(crate) const fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Loading,
@@ -53,8 +48,6 @@ impl AtomicModelState {
         self.load(Ordering::Acquire) == ModelState::Ready
     }
 
-    /// Atomically compare-and-exchange the current state (see
-    /// [`AtomicU8::compare_exchange`] for ordering).
     pub(crate) fn compare_exchange(
         &self,
         expected: ModelState,
@@ -68,12 +61,9 @@ impl AtomicModelState {
             .map_err(ModelState::from_u8)
     }
 
-    /// Atomically transition `from` → `to` (AcqRel success, Acquire failure), returning
-    /// `true` if the CAS succeeded.
-    ///
-    /// A failed CAS means another task already moved the state, so the call is a no-op — the
-    /// caller must not spawn duplicate work. A `Failed → Uninit` reset is normally followed by
-    /// an `Uninit → Loading` site that spawns the download loop (two-step retry dance).
+    /// Atomically `from` → `to` (AcqRel success, Acquire failure). A failed CAS means another task
+    /// moved the state: the caller must not spawn duplicate work. A `Failed → Uninit` reset is
+    /// normally followed by an `Uninit → Loading` that spawns the download loop.
     #[must_use]
     pub(crate) fn transition(&self, from: ModelState, to: ModelState) -> bool {
         self.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
@@ -81,12 +71,8 @@ impl AtomicModelState {
     }
 }
 
-/// Drop guard that transitions a model-loading state from [`ModelState::Loading`] to
-/// [`ModelState::Failed`].
-///
-/// Tokio swallows a panic in the background download task; without this guard the state
-/// would stay stuck in `Loading`, silently disabling the feature until restart. On success
-/// or explicit terminal failure the CAS is a no-op.
+/// Loading→Failed on drop: tokio swallows a panic in the background load task, and without this the
+/// state would stay stuck in `Loading`, silently disabling the feature.
 pub(crate) struct ModelLoadGuard<'a>(&'a AtomicModelState);
 
 impl<'a> ModelLoadGuard<'a> {

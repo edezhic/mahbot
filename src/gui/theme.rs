@@ -17,7 +17,6 @@ pub const BG_SURFACE: Color = Color::from_rgb(0.110, 0.106, 0.102); // #1c1b1a
 pub const BG_ELEVATED: Color = Color::from_rgb(0.157, 0.153, 0.149); // #282726
 
 // Hairlines: the pale text colour at low alpha, so a surface reads as bounded without a hard line.
-// The RGB is shared with body text and the hover/pressed fills, so only the alpha sets the strength.
 pub const BORDER: Color = Color::from_rgba(0.808, 0.804, 0.765, 0.04);
 pub const BORDER_STRONG: Color = Color::from_rgba(0.808, 0.804, 0.765, 0.06);
 
@@ -32,9 +31,8 @@ pub const ACCENT_LIGHT: Color = Color::from_rgb(0.357, 0.749, 0.710); // #5bbfb5
 pub const ACCENT_PRESSED: Color = Color::from_rgb(0.18, 0.55, 0.52); // #2e8c85
 pub const ACCENT_DIM: Color = Color::from_rgba(0.227, 0.663, 0.624, 0.3);
 
-// Find match highlights (Flexoki amber #D0A215): the current match at higher alpha for
-// prominence, the others at low alpha as a background tint. Both are distinct from the
-// ACCENT_DIM teal used for selection.
+// Find match highlights (Flexoki amber #D0A215): the current match at higher alpha, the others as a
+// tint. Both are distinct from the ACCENT_DIM teal used for selection.
 pub const FIND_MATCH_DIM: Color = Color::from_rgba(0.816, 0.635, 0.082, 0.25);
 pub const FIND_MATCH_CURRENT: Color = Color::from_rgba(0.816, 0.635, 0.082, 0.45);
 
@@ -73,18 +71,15 @@ pub fn log_level_color(level: &str) -> (Color, Color) {
     }
 }
 
-/// Role badge colors from [`crate::agent::role::role_info()`] — the single source of truth, so
-/// a role the palette does not name cannot silently fall through to black.
+/// Role badge colors from [`crate::agent::role::role_info()`], the single source of truth, so an
+/// unnamed role cannot fall through to black.
 const fn badge_bg(fg: Color) -> Color {
     Color::from_rgba(fg.r, fg.g, fg.b, 0.1)
 }
 
-/// Returns the badge (foreground, background) color for a role name.
-///
-/// Accepts canonical names, derivative names carrying a trailing `_<digits>` suffix (stripped by
-/// [`crate::channels::reply::strip_agent_role_suffix`], the same rule the reply author label
-/// uses) and the joint-comment stage roles, including the retired stages' labels historical
-/// comments still carry. Unknown strings — LLM API roles included — fall back to a muted grey.
+/// The badge (foreground, background) color for a role name: canonical names, derivative names with
+/// a trailing `_<digits>` suffix, and the joint-comment stage roles (the retired stages' labels
+/// included). Unknown strings — LLM API roles included — fall back to a muted grey.
 #[must_use]
 #[allow(clippy::trivially_copy_pass_by_ref)]
 pub const fn role_badge_color_for(role: &crate::Role) -> (Color, Color) {
@@ -94,16 +89,9 @@ pub const fn role_badge_color_for(role: &crate::Role) -> (Color, Color) {
     (fg, badge_bg(fg))
 }
 
-/// Returns the badge (foreground, background) color for a role name string.
-///
-/// Accepts canonical names, derivative names with a trailing `_<digits>` suffix, and the
-/// joint-comment stage roles ("Analysis"/"Verification", plus the retired stages' labels that
-/// historical comments carry). The suffix is stripped by
-/// [`crate::channels::reply::strip_agent_role_suffix`], so a derivative name renders as its base
-/// role; unknown strings — LLM API roles included — fall back to a muted grey.
-///
-/// The background member is always the foreground at 0.1 alpha ([`badge_bg`]), the fallback
-/// included, so consumers can use the second member directly.
+/// The badge (foreground, background) for a role name: canonical names, derivative names with a
+/// `_<digits>` suffix, and the joint-comment stage roles. Unknown strings fall back to muted grey;
+/// the background is always [`badge_bg`] of the foreground.
 #[must_use]
 pub fn role_badge_color(role: &str) -> (Color, Color) {
     // Stage-name comment roles, resolved through the shared inverse mapping so the badge cannot
@@ -122,8 +110,8 @@ pub fn role_badge_color(role: &str) -> (Color, Color) {
     (TEXT_MUTED, badge_bg(TEXT_MUTED))
 }
 
-/// Returns the Lucide icon widget for a given agent role; callers apply `.size()`, `.color()`
-/// and `.into()` to style it.
+/// Returns the Lucide icon widget for a given agent role; callers apply `.size()`, `.color()` and
+/// `.into()` to style it.
 #[must_use]
 #[allow(clippy::trivially_copy_pass_by_ref)]
 pub fn role_icon(role: &crate::Role) -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
@@ -160,12 +148,10 @@ pub fn workspace_profile_icon() -> iced::widget::Text<'static, iced::Theme, iced
     lucide::users_round()
 }
 
-/// The chat-style role icon and its badge foreground color for a ticket-comment author label, or
-/// `None` when the label must render as plain muted text.
-/// Only the exact author values the pipeline writes today resolve: the joint-verdict stage names
-/// (via [`crate::pipeline::verdict::stage_role`], which also carries the retired stages' labels),
-/// the canonical agent names and "diagnostics". Legacy or unexpected values intentionally return
-/// `None`.
+/// The role icon and badge foreground for a ticket-comment author label, or `None` when the label
+/// renders as plain muted text. Only the values the pipeline writes resolve: the joint-verdict
+/// stage names (via [`crate::pipeline::verdict::stage_role`]), the canonical agent names and
+/// `diagnostics`; legacy ones return `None`.
 #[must_use]
 pub fn comment_author_icon(
     author: &str,
@@ -191,7 +177,6 @@ pub fn comment_author_icon(
     }
 }
 
-/// Dashboard default font (JetBrains Mono), registered via `.default_font()` in `main.rs`.
 pub const JETBRAINS_MONO: iced::Font = iced::Font {
     family: iced::font::Family::Name("JetBrains Mono"),
     weight: iced::font::Weight::Normal,
@@ -207,16 +192,14 @@ pub const FONT_BOLD: iced::Font = iced::Font {
 
 pub const FONT_REGULAR: iced::Font = JETBRAINS_MONO;
 
-/// Italic variant of JetBrains Mono (narration text).
 pub const FONT_ITALIC: iced::Font = iced::Font {
     family: iced::font::Family::Name("JetBrains Mono"),
     style: iced::font::Style::Italic,
     ..iced::Font::DEFAULT
 };
 
-// f32 is the only type iced 0.14 accepts for both `Into<Pixels>` and `Into<Padding>`, so the
-// whole scale is f32. Deliberately shared beyond body text: icons and the editor/diff buffer font
-// sit on the same rungs, so a change here moves those too.
+// f32 is the only type iced 0.14 accepts for both `Into<Pixels>` and `Into<Padding>`, so the whole
+// scale is f32. Deliberately shared: icons and the editor/diff font sit on the same rungs.
 pub const TEXT_10: f32 = 10.0;
 pub const TEXT_11: f32 = 11.0;
 pub const TEXT_12: f32 = 12.0;
@@ -225,9 +208,8 @@ pub const TEXT_14: f32 = 14.0;
 pub const TEXT_16: f32 = 16.0;
 pub const TEXT_24: f32 = 24.0;
 
-/// Glyph scale of the chat input panel: every icon it draws takes its size through
-/// [`composer_icon`], so one knob enlarges them all by the same factor. Text, padding, spacing
-/// and alignment stay on the shared rungs.
+/// Glyph scale of the chat input panel: every icon takes its size through [`composer_icon`], so one
+/// knob enlarges them all. Text, padding and spacing stay on the shared rungs.
 pub const COMPOSER_ICON_SCALE: f32 = 1.25;
 
 /// `size` at [`COMPOSER_ICON_SCALE`] — the composer's copy of a `TEXT_*` rung.
@@ -260,35 +242,31 @@ pub const PAD_14: f32 = 14.0;
 pub const PAD_16: f32 = 16.0;
 pub const PAD_18: f32 = 18.0;
 pub const PAD_24: f32 = 24.0;
-/// The radius the platform rounds a window's own corners with: macOS at 10 pt, Windows 11 at
-/// 8 px (Windows 10 keeps square corners and ignores the request). The window's own chrome insets
-/// itself clear of it, and the floating corner control rounds its opposite corner with it.
+/// The radius the platform rounds a window's own corners with: macOS 10 pt, Windows 11 8 px
+/// (Windows 10 ignores the request). The chrome insets itself clear of it, and the floating corner
+/// control rounds its opposite corner with it.
 pub const WINDOW_CORNER_RADIUS: f32 = if cfg!(target_os = "macos") { 10.0 } else { 8.0 };
-/// Page-level base-container padding (the de-facto 24px inset shared by every page).
 pub const PAGE_PADDING: f32 = PAD_24;
 
-/// Body text size (px) of the transcript markdown renderer. The sessions-page collapse
-/// measurement measures body elements at this size, so a font-size change cannot silently drift
-/// the measured wrap count from the actual render.
+/// Body text size of the transcript markdown renderer. The sessions-page collapse measurement
+/// measures body elements at this size, so a change here cannot drift the measured wrap count from
+/// the render.
 pub const MARKDOWN_TEXT_SIZE: f32 = TEXT_13;
 
-/// Narration text size (px) — the italic line on Running Agents cards and on the transcript.
 pub const NARRATION_TEXT_SIZE: f32 = TEXT_14;
 
-/// Markdown rendering settings consistent with the Flexoki dark theme.
 #[must_use]
 pub fn markdown_settings() -> iced::widget::markdown::Settings {
     markdown_settings_with(FONT_REGULAR, MARKDOWN_TEXT_SIZE)
 }
 
-/// Markdown rendering settings for narration bodies: italic face at [`NARRATION_TEXT_SIZE`].
 #[must_use]
 pub fn narration_markdown_settings() -> iced::widget::markdown::Settings {
     markdown_settings_with(FONT_ITALIC, NARRATION_TEXT_SIZE)
 }
 
-/// Markdown rendering settings with an explicit body face and size. Fenced code blocks always
-/// stay in the regular face while body and inline code take `font`.
+/// Markdown rendering settings with an explicit body face and size. Fenced code blocks always stay
+/// in the regular face while body and inline code take `font`.
 #[must_use]
 fn markdown_settings_with(font: iced::Font, text_size: f32) -> iced::widget::markdown::Settings {
     let style = iced::widget::markdown::Style {
@@ -306,8 +284,6 @@ fn markdown_settings_with(font: iced::Font, text_size: f32) -> iced::widget::mar
     iced::widget::markdown::Settings::with_text_size(text_size, style)
 }
 
-// All TicketPhase variants exhaustively matched — no catch-all.
-
 #[must_use]
 pub const fn ticket_phase_color(phase: TicketPhase) -> (Color, Color) {
     use TicketPhase::{
@@ -315,7 +291,6 @@ pub const fn ticket_phase_color(phase: TicketPhase) -> (Color, Color) {
         Verification,
     };
     match phase {
-        // Early phases — cool/muted, neutral
         Backlog => (
             Color::from_rgb(0.808, 0.804, 0.765),
             Color::from_rgb(0.176, 0.176, 0.176),
@@ -328,27 +303,22 @@ pub const fn ticket_phase_color(phase: TicketPhase) -> (Color, Color) {
             Color::from_rgb(0.784, 0.863, 0.949),
             Color::from_rgb(0.114, 0.216, 0.310),
         ),
-        // Queued — olive gateway (Manager→Engineer)
         Queued => (
             Color::from_rgb(0.902, 0.863, 0.784),
             Color::from_rgb(0.263, 0.224, 0.114),
         ),
-        // Active phases — warm
         InDevelopment => (
             Color::from_rgb(0.941, 0.878, 0.784),
             Color::from_rgb(0.380, 0.216, 0.078),
         ),
-        // Sanitation phases — neutral gray
         InSanitation => (
             Color::from_rgb(0.788, 0.788, 0.788),
             Color::from_rgb(0.310, 0.310, 0.310),
         ),
-        // Verification — the merged agentic code review + functional check
         Verification => (
             Color::from_rgb(0.816, 0.816, 0.933),
             Color::from_rgb(0.184, 0.216, 0.380),
         ),
-        // Unblocking phases — distinct
         Done => (
             Color::from_rgb(0.753, 0.816, 0.753),
             Color::from_rgb(0.114, 0.176, 0.114),
@@ -364,8 +334,8 @@ pub const fn ticket_phase_color(phase: TicketPhase) -> (Color, Color) {
     }
 }
 
-// Priority uses the same muted-tone approach as phase badges: lighter readable text on darker
-// backgrounds. P0 red (failed-like), P1 orange, P2 yellow, P3/P4+ green (passed/done-like).
+// Priority uses the phase badges' muted tone: lighter text on darker backgrounds. P0 red, P1
+// orange, P2 yellow, P3/P4+ green.
 
 #[must_use]
 pub fn ticket_priority_color(priority: i64) -> (Color, Color) {
@@ -414,9 +384,8 @@ pub const fn ticket_label_color(label: TicketLabel) -> (Color, Color) {
 /// One-shot guard to log timestamp parse failure only once.
 static TIMESTAMP_PARSE_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// Format an ISO 8601 timestamp into a human-readable absolute form in local time ("Jun 5,
-/// 21:54"). Storage stays UTC; only the displayed wall-clock is converted. On parse failure the
-/// first 16 characters are returned.
+/// An ISO 8601 timestamp as a local-time label ("Jun 5, 21:54"). Storage stays UTC; only the
+/// displayed wall-clock is converted. On parse failure the first 16 characters are returned.
 #[must_use]
 pub fn format_timestamp(ts: &str) -> String {
     if let Ok(dt) = crate::db::parse_utc_timestamp(ts) {
@@ -431,8 +400,8 @@ pub fn format_timestamp(ts: &str) -> String {
     }
 }
 
-/// The local-time HH:MM:SS portion of an ISO 8601 timestamp. Char-boundary safe; on parse
-/// failure the raw slice is kept, so malformed inputs degrade to their stored wall-clock.
+/// The local-time HH:MM:SS portion of an ISO 8601 timestamp. Char-boundary safe; on parse failure
+/// the raw slice is kept.
 pub fn format_hhmmss(ts: &str) -> String {
     if let Ok(dt) = crate::db::parse_utc_timestamp(ts) {
         dt.with_timezone(&chrono::Local)
@@ -445,9 +414,8 @@ pub fn format_hhmmss(ts: &str) -> String {
     }
 }
 
-/// A relative timestamp label for a chat message against the supplied local `now`: today as
-/// HH:MM, yesterday as "yesterday", older as "X days ago". Clock skew is treated as today and an
-/// invalid timestamp renders as an empty string.
+/// A relative timestamp label against the supplied local `now`: today as HH:MM, yesterday as
+/// "yesterday", older as "X days ago". Clock skew counts as today; an invalid stamp renders empty.
 #[must_use]
 pub fn format_relative_time(ts: &str, now: chrono::DateTime<chrono::Local>) -> String {
     let Ok(dt) = crate::db::parse_utc_timestamp(ts) else {
@@ -464,9 +432,9 @@ pub fn format_relative_time(ts: &str, now: chrono::DateTime<chrono::Local>) -> S
     }
 }
 
-/// Compact session-length format: raw below 1,000, one decimal in the k-range, one decimal
-/// at/above one million. Values that would round up past a unit boundary render in the next unit
-/// (999_999 → "1.0M").
+/// Compact session length: raw below 1,000, one decimal in the k-range, one decimal above a
+/// million. A value that would round up past a unit boundary renders in the next unit (999_999 →
+/// "1.0M").
 #[expect(clippy::cast_precision_loss)] // token counts are far below f64's 2^53 exact range
 pub(crate) fn format_compact_tokens(tokens: u64) -> String {
     if tokens < 1_000 {
@@ -503,33 +471,26 @@ pub fn workspace_status_color(status: WorkspaceStatus) -> (Color, Color) {
     }
 }
 
-/// Log entry fade‑in duration (ms).
 pub const ANIM_LOG_FADE_MS: u64 = 100;
 
-/// A [`scrollable::Scrollbar`] with thin 6px dimensions, used by every scrollable widget for a
-/// consistent appearance.
 #[must_use]
 pub fn thin_scrollbar() -> scrollable::Scrollbar {
     scrollable::Scrollbar::new().width(6).scroller_width(6)
 }
 
-/// A vertical [`scrollable::Direction`] with the thin scrollbar — prefer this over spelling out
-/// `scrollable::Direction::Vertical(theme::thin_scrollbar())` at every call site.
 #[must_use]
 pub fn vertical_scrollbar() -> scrollable::Direction {
     scrollable::Direction::Vertical(thin_scrollbar())
 }
 
-/// A horizontal [`scrollable::Direction`] with the thin scrollbar, embedded (zero spacing) so
-/// the rail occupies layout space: iced reserves it only while the content overflows.
 #[must_use]
 pub fn horizontal_scrollbar() -> scrollable::Direction {
     scrollable::Direction::Horizontal(thin_scrollbar().spacing(0.0))
 }
 
-/// Standard scrollbar style for the dark Flexoki theme: [`TEXT_PRIMARY`] as the scroller base,
-/// at 0.4 active, 0.6 hovered and 0.8 dragged. The rail is transparent and both borders are
-/// rounded at 2px.
+/// Standard scrollbar style for the dark Flexoki theme: [`TEXT_PRIMARY`] as the scroller base, at
+/// 0.4 active, 0.6 hovered and 0.8 dragged; the rail is transparent and both borders rounded at
+/// 2px.
 #[must_use]
 pub fn scrollbar_style(theme: &iced::Theme, status: scrollable::Status) -> scrollable::Style {
     let base = scrollable::default(theme, status);
@@ -556,7 +517,6 @@ pub fn scrollbar_style(theme: &iced::Theme, status: scrollable::Status) -> scrol
     }
 }
 
-/// Transparent button with no background, for icon-only buttons embedded in bars and toolbars.
 #[must_use]
 pub fn button_transparent(
     _: &iced::Theme,
@@ -568,8 +528,6 @@ pub fn button_transparent(
     }
 }
 
-/// Transparent-background button style with a hover/press highlight — the shared factory for the
-/// composer's icon controls and dropdown menu items.
 #[must_use = "button style factory returns a style closure"]
 fn transparent_button_style(
     hover: Color,
@@ -599,8 +557,6 @@ fn transparent_button_style(
     }
 }
 
-/// Icon-only button with a subtle hover/press background. `disabled: true` suppresses the
-/// highlight.
 #[must_use = "button style factory returns a style closure"]
 pub fn icon_button_style(
     disabled: bool,
@@ -608,14 +564,12 @@ pub fn icon_button_style(
     transparent_button_style(HOVER_STRONG, ACCENT_DIM, 6.0, disabled)
 }
 
-/// Label color for editor tab bars: [`ACCENT`] on the active tab, [`TEXT_SECONDARY`] on the
-/// others.
 #[must_use]
 pub fn tab_label_color(is_active: bool) -> Color {
     if is_active { ACCENT } else { TEXT_SECONDARY }
 }
 
-/// Tab-button style: active tabs use [`BG_ELEVATED`], hovered [`HOVER`], otherwise [`BG_SURFACE`].
+/// Tab button: active tabs use [`BG_ELEVATED`], hovered [`HOVER`], otherwise [`BG_SURFACE`].
 pub fn tab_button_style(
     is_active: bool,
 ) -> impl Fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style {
@@ -639,7 +593,6 @@ pub fn tab_button_style(
     }
 }
 
-/// Danger button (Delete, Purge, Clear). Uses Flexoki error red.
 #[must_use]
 pub fn button_danger(
     _: &iced::Theme,
@@ -667,7 +620,6 @@ pub fn button_danger(
     }
 }
 
-/// Secondary/neutral button (Cancel, Close). Uses Flexoki surface tones.
 #[must_use]
 pub fn button_secondary(
     _: &iced::Theme,
@@ -695,8 +647,6 @@ pub fn button_secondary(
     }
 }
 
-/// Primary button: the accent fill that marks the one action a surface exists for (the provider
-/// picker's confirm).
 #[must_use]
 pub fn button_primary(
     _: &iced::Theme,
@@ -720,7 +670,6 @@ pub fn button_primary(
     }
 }
 
-/// Shared text-button factory: hover/pressed background plus the enabled text color.
 fn button_text_style(
     status: iced::widget::button::Status,
     enabled_color: Color,
@@ -746,7 +695,6 @@ fn button_text_style(
     }
 }
 
-/// Text-only danger button (Cancel in modals, delete triggers).
 #[must_use]
 pub fn button_text_danger(
     _theme: &iced::Theme,
@@ -755,7 +703,6 @@ pub fn button_text_danger(
     button_text_style(status, STATUS_ERROR)
 }
 
-/// Text-only button (inline actions, footer entries). Minimal Flexoki styling.
 #[must_use]
 pub fn button_text(
     _theme: &iced::Theme,
@@ -764,12 +711,10 @@ pub fn button_text(
     button_text_style(status, TEXT_PRIMARY)
 }
 
-/// The floating corner control's button — the hide control on the chat, the back button on every
-/// other page, so the corner looks the same whichever page is shown. The platform rounds the
-/// window's own corner over its top-left, so the control carries a surface of its own that rounds
-/// the opposite corner with the same radius — the two read as one shape. The surface is opaque in
-/// every state, at rest included: a translucent one would take the page's colour under the pointer
-/// and stop reading as the window's corner.
+/// The floating corner control — the chat's hide control, the back button elsewhere. The platform
+/// rounds the window's own corner over its top-left, so the control's surface rounds the opposite
+/// corner with the same radius, and it stays opaque in every state: a translucent one would take
+/// the page's colour under the pointer.
 #[must_use]
 pub fn window_control_button(
     theme: &iced::Theme,
@@ -804,8 +749,6 @@ pub fn pick_list_style(_theme: &iced::Theme, _status: pick_list::Status) -> pick
     }
 }
 
-/// Flexoki-dark style for the expanded menu of a [`fn@pick_list`], matching the ContextMenu
-/// overlay look. The menu's internal overflow scrollbar is styled by iced's default catalog.
 #[must_use]
 pub fn pick_list_menu_style(_theme: &iced::Theme) -> iced::overlay::menu::Style {
     iced::overlay::menu::Style {
@@ -862,7 +805,6 @@ pub fn checkbox_style(_theme: &iced::Theme, status: checkbox::Status) -> checkbo
         checkbox::Status::Disabled { is_checked: true } => (ACCENT_DIM, BG_BASE, None),
         checkbox::Status::Disabled { is_checked: false } => (BG_SURFACE, TEXT_FAINT, Some(BORDER)),
     };
-    // A marked box is filled outright; an empty one is drawn by its border.
     let (border_color, border_width) = match border {
         Some(color) => (color, 1.0),
         None => (Color::TRANSPARENT, 0.0),
@@ -879,8 +821,6 @@ pub fn checkbox_style(_theme: &iced::Theme, status: checkbox::Status) -> checkbo
     }
 }
 
-/// Shared container style factory: background fill plus border parameters. The wrappers below
-/// delegate here so the variants stay in one place.
 pub(crate) fn container_style(
     bg: Color,
     radius: f32,
@@ -898,15 +838,11 @@ pub(crate) fn container_style(
     }
 }
 
-/// Style for tooltip containers: elevated background with subtle rounded corners and a hairline
-/// border, so a tooltip stays readable whatever is underneath it.
 #[must_use]
 pub fn tooltip_style(_theme: &iced::Theme) -> container::Style {
     container_style(BG_ELEVATED, 6.0, 1.0, BORDER_STRONG)
 }
 
-/// Style for a control drawn over arbitrary content (the picture-tile remove cross): a dark
-/// translucent scrim under the glyph, legible on a bright picture and distinct on a dark one.
 #[must_use]
 pub fn scrim_style(_theme: &iced::Theme) -> container::Style {
     container_style(
@@ -917,8 +853,6 @@ pub fn scrim_style(_theme: &iced::Theme) -> container::Style {
     )
 }
 
-/// Style for chat message bubbles and the typing indicator: shared padding/radius/border, with
-/// the background parameterized and `text_color` optional.
 pub fn bubble_style(
     bg: Color,
     text_color: Option<Color>,
@@ -935,31 +869,26 @@ pub fn bubble_style(
     }
 }
 
-/// Style for bar containers (find/replace, go-to-line): flat elevated background, no radius.
 #[must_use]
 pub fn container_bar(_theme: &iced::Theme) -> container::Style {
     container_style(BG_ELEVATED, 0.0, 0.0, Color::TRANSPARENT)
 }
 
-/// Style for surface cards: 1px border, 4px corners — ticket sections, comment cards, log rows.
 #[must_use]
 pub fn surface_card_style(_theme: &iced::Theme) -> container::Style {
     container_style(BG_SURFACE, 4.0, 1.0, BORDER)
 }
 
-/// Style for elevated cards: 1px border, 4px corners — board cards and session round cards.
 #[must_use]
 pub fn elevated_card_style(_theme: &iced::Theme) -> container::Style {
     container_style(BG_ELEVATED, 4.0, 1.0, BORDER)
 }
 
-/// Style for modal dialog containers: elevated background, 8px corners, a strong border.
 #[must_use]
 pub fn dialog_container_style(_theme: &iced::Theme) -> container::Style {
     container_style(BG_ELEVATED, 8.0, 1.0, BORDER_STRONG)
 }
 
-/// Style for the base page background: the BG_BASE fill with no border.
 #[must_use]
 pub fn base_container_style(_theme: &iced::Theme) -> container::Style {
     container_style(BG_BASE, 0.0, 0.0, Color::TRANSPARENT)
@@ -971,7 +900,6 @@ pub fn surface_container_style(_theme: &iced::Theme) -> container::Style {
     container_style(BG_SURFACE, 0.0, 0.0, Color::TRANSPARENT)
 }
 
-/// Style for badge pills: a rounded container with the given background and no border.
 pub fn pill_style(bg: Color) -> impl Fn(&iced::Theme) -> container::Style {
     move |_theme: &iced::Theme| container_style(bg, 4.0, 0.0, Color::TRANSPARENT)
 }
@@ -1017,8 +945,8 @@ mod tests {
                 "a hairline keeps the pale text colour; only its alpha moves"
             );
             for surface in [BG_BASE, BG_SURFACE, BG_ELEVATED] {
-                // The faintest line (BORDER over BG_ELEVATED) steps 0.0235; under 0.02 it has
-                // sunk into the surface it bounds.
+                // The faintest line (BORDER over BG_ELEVATED) steps 0.0235; under 0.02 it has sunk
+                // into the surface it bounds.
                 let step = step(line, surface);
                 assert!(
                     step >= 0.02,
@@ -1060,13 +988,10 @@ mod tests {
             .single()
             .unwrap();
         let off = *now.offset();
-        // (name, stamp date, expected label); fixed dates, local offset taken
-        // from the fixed `now`, so no wall-clock or DST drift can enter.
         let cases: &[(&str, &str, &str)] = &[
             ("earlier today", "2026-08-28", "09:15"),
             ("yesterday", "2026-08-27", "yesterday"),
             ("three days ago", "2026-08-25", "3 days ago"),
-            // A future instant is still "today": only the clock is shown.
             ("future today", "2026-08-29", "09:15"),
             ("not a timestamp", "", ""),
         ];

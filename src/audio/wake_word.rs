@@ -1,20 +1,13 @@
-//! Wake word: the enrolled phrase and the streaming wiring around the inference crate's
-//! decision.
+//! Wake word: the enrolled phrase and the streaming wiring around the inference crate's decision.
 //!
-//! The decision itself — the prototype, the negative calibration, the rolling score, the
-//! threshold set, the adaptive threshold and the scoring call — is the engine's
-//! ([`mahbot_inference::wake`]). This module owns only what the engine does not provide: the
-//! persisted enrolment record, the capture of VAD-gated windows, the order in which they are fed
-//! (two consecutive windows per encoder pass), the segment clock and the cooldown clock, and the
-//! enrolment quality gates.
+//! The decision itself — prototype, calibration, rolling score, thresholds, adaptive threshold and
+//! scoring call — is the engine's ([`mahbot_inference::wake`]). This module owns the persisted
+//! enrolment, the VAD-gated window capture and their order (two consecutive windows per encoder
+//! pass), the segment and cooldown clocks, and the enrolment quality gates.
 //!
-//! Enrolment embeds each accepted utterance one clip at a time ([`mahbot_inference::listen`]);
-//! live detection queues two consecutive windows and embeds them in one pass, which resolves a
-//! fire up to one scoring stride (~160 ms) later than a one-window pass. That delay is the
-//! accepted price of halving the passes through the encoder.
+//! Live detection embeds two windows in one pass, costing up to one scoring stride (~160 ms).
 //!
-//! The persisted record is schema 3. A record from the old encoder (schema 2 and earlier) cannot
-//! be scored by the engine and is refused, never migrated: the owner enrols again.
+//! The persisted record is schema 3; an older one cannot be scored and is refused, never migrated.
 
 use anyhow::Result;
 use mahbot_inference::listen;
@@ -28,34 +21,30 @@ use tracing::{debug, warn};
 /// Re-arm delay after an accepted fire, so a rapid consecutive false trigger cannot follow.
 pub(crate) const WAKE_WORD_COOLDOWN: Duration = Duration::from_secs(3);
 
-/// Serialization schema version for [`WakeWordEnrollment`]. Records from the old encoder carry a
-/// lower version and are refused at load — there is no migration path.
+/// Schema version; an older record is refused at load.
 const ENROLLMENT_SCHEMA_VERSION: u32 = 3;
 
-/// The phrase the enrolment is for. The engine carries it with the record; the product's UI never
-/// asks for it.
+/// The enrolled phrase: the engine carries it with the record, so the UI never asks.
 const WAKE_PHRASE: &str = "mahbot";
 
-/// The persisted enrolment: the prototype, the negative calibration and the anti-prototypes the
-/// engine scores with. The threshold set is not stored — the engine's shipped set applies, so a
-/// tuning change reaches every existing enrolment.
+/// The persisted enrolment. The threshold set is not stored, so a tuning change reaches every
+/// existing enrolment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WakeWordEnrollment {
     #[serde(default)]
     pub(crate) schema_version: u32,
-    /// L2-normalized mean of the accepted utterance embeddings.
+    /// L2-normalized mean of the accepted embeddings.
     pub(crate) prototype: Vec<f32>,
     pub(crate) utterance_count: usize,
     #[serde(default)]
     pub(crate) neg_mean: f32,
     #[serde(default)]
     pub(crate) neg_std: f32,
-    /// Raw 99th percentile of the negative cosine distribution — diagnostics only.
+    /// Raw 99th percentile of negatives — diagnostics only.
     #[serde(default)]
     pub(crate) neg_p99: f32,
     #[serde(default)]
     pub(crate) n_negatives: usize,
-    /// Up to [`wake::MAX_NEGATIVE_PROTOTYPES`] L2-normalized negative centroids.
     #[serde(default)]
     pub(crate) negative_prototypes: Vec<Vec<f32>>,
     pub(crate) created_at: String,
@@ -63,7 +52,6 @@ pub(crate) struct WakeWordEnrollment {
 }
 
 impl WakeWordEnrollment {
-    /// Whether the engine can score this record: the current schema and a usable prototype.
     pub(crate) fn usable(&self) -> bool {
         self.schema_version == ENROLLMENT_SCHEMA_VERSION
             && !self.prototype.is_empty()
@@ -76,7 +64,7 @@ impl WakeWordEnrollment {
                 .all(|p| p.len() == self.prototype.len())
     }
 
-    /// The engine's own enrolment, with the shipped threshold set.
+    /// The engine's own enrolment.
     pub(crate) fn engine(&self) -> Enrollment {
         Enrollment {
             phrase: WAKE_PHRASE.to_string(),
@@ -113,18 +101,14 @@ impl WakeWordEnrollment {
     }
 }
 
-/// What one resolved group of windows produced: whether the engine heard the phrase at all (a
-/// fire the segment clock refused still means a person spoke it), and whether the fire was
-/// accepted.
+/// What a resolved group of windows produced: whether the phrase was heard and whether it fired.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Detection {
     pub(crate) heard: bool,
     pub(crate) fired: bool,
 }
 
-/// The streaming wiring around the engine's decision: the VAD-gated window, the windows queued
-/// for a two-window encoder pass, the rolling score, the adaptive threshold, the segment clock and
-/// the cooldown.
+/// The streaming wiring: gated window, queued windows, rolling score, adaptive threshold, clocks.
 pub(crate) struct WakeDetector {
     enrollment: Enrollment,
     geometry: DetectionGeometry,
@@ -159,7 +143,6 @@ impl WakeDetector {
             .is_some_and(|last| last.elapsed() < WAKE_WORD_COOLDOWN)
     }
 
-    /// Feed one VAD hop: speech hops build the gated window, and every hop advances the stride.
     pub(crate) fn note_hop(&mut self, hop: &[f32], speech: bool) {
         self.stride_samples += hop.len();
         if speech {
@@ -169,9 +152,8 @@ impl WakeDetector {
 
     /// Queue the trailing window once a scoring stride has elapsed.
     ///
-    /// Silence still counts once the segment has scored: the same trailing window is re-queued
-    /// across a VAD gap, which is what lets a short phrase fill the rolling window. Before the
-    /// first scored window, a silent stride queues nothing.
+    /// Silence still counts once the segment has scored: the trailing window is re-queued across a
+    /// VAD gap. Before the first scored window, a silent stride queues nothing.
     pub(crate) fn take_stride(&mut self, speech_seen: bool) {
         if self.stride_samples < listen::SCORE_STRIDE_SAMPLES {
             return;
@@ -195,8 +177,7 @@ impl WakeDetector {
         self.pending.len() >= listen::PAIR
     }
 
-    /// Score the queued windows in arrival order through the engine's decision. A fire ends the
-    /// walk: the windows after it are dropped, exactly as the stream would not have scored them.
+    /// Score the queued windows in arrival order. A fire ends the walk: later windows are dropped.
     pub(crate) fn resolve(
         &mut self,
         embed: impl FnOnce(&[Vec<f32>]) -> Result<Vec<Vec<f32>>>,
@@ -217,8 +198,7 @@ impl WakeDetector {
         let thresholds = self.enrollment.thresholds;
         for embedding in &embeddings {
             let total = self.enrollment.score(embedding).soft;
-            // Feed only background scores to the adaptive threshold, so it learns the noise floor
-            // instead of being contaminated by the scores it is meant to detect.
+            // Feed only background scores to the adaptive threshold, so it learns the noise floor.
             let adaptive_value = if total < self.geometry.reset {
                 self.adaptive
                     .feed(total, &thresholds, self.geometry.static_threshold)
@@ -246,8 +226,7 @@ impl WakeDetector {
                 continue;
             }
             detection.heard = true;
-            // A fire counts only near the start of its segment; past that position the match is
-            // inert until the segment ends.
+            // A fire counts only near the start of its segment; past that the match is inert.
             if self.segment_steps > wake::WAKE_WORD_MAX_SEGMENT_STEPS {
                 continue;
             }
@@ -259,8 +238,7 @@ impl WakeDetector {
         detection
     }
 
-    /// A segment ended: score the lone window it left waiting in the old state, then clear the
-    /// per-segment state so nothing accumulates across utterances.
+    /// A segment ended: score its lone waiting window, then clear the per-segment state.
     pub(crate) fn close_segment(
         &mut self,
         embed: impl FnOnce(&[Vec<f32>]) -> Result<Vec<Vec<f32>>>,
@@ -270,8 +248,7 @@ impl WakeDetector {
         detection
     }
 
-    /// The post-fire reset: the gated window, the queued windows and the rolling scores go; the
-    /// adaptive state and the cooldown clock stay.
+    /// The post-fire reset: windows and rolling scores go; the adaptive state and cooldown stay.
     pub(crate) fn soft_reset(&mut self) {
         self.score_window.clear();
         self.segment_steps = 0;
@@ -285,7 +262,7 @@ impl WakeDetector {
         self.adaptive.reset();
     }
 
-    /// The stream reset: everything, the cooldown included.
+    /// The stream reset: everything, cooldown included.
     pub(crate) fn reset_stream(&mut self) {
         self.reset_segment();
         self.last_fire = None;
@@ -314,11 +291,11 @@ pub(crate) fn build_enrollment(
     )
 }
 
-/// Centroid-consistency gate for the enrolment set: the prototype needs
-/// [`wake::MIN_ENROLLMENT_UTTERANCES`] utterances with at least ceil(N ×
+/// The enrolment set's consistency gate: the prototype needs
+/// [`wake::MIN_ENROLLMENT_UTTERANCES`] utterances, at least ceil(N ×
 /// [`wake::ENROLLMENT_CONSISTENCY_MIN_FRACTION`]) of them at cosine ≥
-/// [`wake::ENROLLMENT_CONSISTENCY_MIN_SIMILARITY`] to the centroid. `Ok(centroid)` on pass, else
-/// `Err` with a user-facing message.
+/// [`wake::ENROLLMENT_CONSISTENCY_MIN_SIMILARITY`] to the centroid; `Ok(centroid)` or a user-facing
+/// `Err`.
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -354,9 +331,7 @@ pub(crate) fn consistency_check(utterance_embeddings: &[Vec<f32>]) -> Result<Vec
     Ok(centroid)
 }
 
-/// Self-test the enrolment: each utterance embedding is fed through the engine's rolling score
-/// (three times, the number of windows a phrase spans) with a fresh window and the static
-/// threshold. `Ok(())` when enough trigger, else `Err` with a user-facing message.
+/// Self-test the enrolment: each embedding is scored three times with a fresh window.
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -421,8 +396,7 @@ mod tests {
 
     #[test]
     fn an_old_encoder_record_is_refused() {
-        // Schema 2 carried the old encoder's embedding and a nested calibration; the unknown keys
-        // are ignored and the version alone refuses it.
+        // Schema 2's unknown keys are ignored; the version alone refuses it.
         let v2 = r#"{"schema_version":2,"embedding_dim":1024,"prototype":[0.1,0.2],
                      "utterance_count":10,"calibration":{"neg_mean":0.1,"neg_std":0.02,
                      "neg_p99":0.2,"n_negatives":11},"negative_prototypes":[],

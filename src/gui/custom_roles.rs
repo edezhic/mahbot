@@ -1,6 +1,6 @@
-//! Custom roles area state: the admin-defined agent records — the list, the create/edit window's
-//! state and the pending deletion (rendered by [`super::settings`]). The list only changes through
-//! the admin's own actions, so it is read on navigation and after every mutation, never polled.
+//! Custom roles area state: the admin-defined agent records, the create/edit window and the pending
+//! deletion. The list changes only through admin actions, so it is read on navigation and after
+//! every mutation, never polled.
 
 use crate::custom_role::{self, CustomRole, CustomRoleBehavior};
 
@@ -10,41 +10,23 @@ use super::editor_widget::{EditorAction, EditorBuffer};
 
 #[derive(Debug, Clone)]
 pub(crate) enum CustomRolesMessage {
-    /// Read the list from the store.
     Refresh,
-    /// A read finished. `Err` keeps the last loaded list on screen.
     Refreshed(Result<Vec<CustomRole>, String>),
-    /// Open the window on an empty record.
     OpenCreate,
-    /// Open the window on the named record.
     OpenEdit(String),
-    /// Close the create/edit window.
     CloseEditor,
-    /// A shared-editor action on the name field.
     Name(EditorAction),
-    /// A shared-editor action on the prompt editor.
     Prompt(EditorAction),
-    /// Pick how the role branches when a launch does not name one.
     SetBehavior(CustomRoleBehavior),
-    /// Mark or unmark one tool of the catalogue.
     ToggleTool(String),
-    /// Mark or unmark one KIND of a catalog tool that has a kind vocabulary.
     ToggleToolKind { tool: String, kind: String },
-    /// Mark or unmark one script of the admin's shared folder.
     ToggleScript(String),
-    /// The scripts present in the shared folder finished reading. `Err` keeps the last loaded set.
     ScriptsLoaded(Result<Vec<String>, String>),
-    /// Submit the open window: create the record, or save the edited one.
     SubmitEditor,
-    /// Result of a submit. An error keeps the window open with it.
     SubmitResult(Result<(), String>),
-    /// Open the delete confirmation for the named record.
     DeleteRequest(String),
-    /// Delete the record the confirmation is open for.
     ConfirmDelete,
-    /// Close the delete confirmation without deleting.
     DismissDelete,
-    /// Result of a delete. An error is shown by the section's banner.
     DeleteResult(Result<(), String>),
 }
 
@@ -52,26 +34,21 @@ pub(crate) struct CustomRolesState {
     pub(crate) roles: Vec<CustomRole>,
     pub(crate) loaded: bool,
     pub(crate) error: Option<String>,
-    /// The custom-tool scripts present in the admin's shared folder, as of the last read.
     pub(crate) scripts: Vec<String>,
-    /// The open create/edit window; `None` when closed.
     pub(crate) editor: Option<RoleEditor>,
-    /// The role name a delete confirmation is open for; `None` when closed.
     pub(crate) delete_target: Option<String>,
 }
 
 pub(crate) struct RoleEditor {
-    /// `Some(name)` when editing an existing record (the name then cannot be changed).
+    /// `Some(name)` when editing; the name cannot then change.
     pub(crate) original: Option<String>,
     pub(crate) name: EditorBuffer,
     pub(crate) prompt: EditorBuffer,
     pub(crate) behavior: CustomRoleBehavior,
     pub(crate) tools: Vec<String>,
-    /// The tool catalogue the picker offers, captured when the window opened: it constructs the
-    /// tool objects and reads CONFIG, so it must not be rebuilt on every render pass.
+    /// The tool catalogue, captured when the window opened: it reads CONFIG, so it is not rebuilt
+    /// per render.
     pub(crate) catalog: Vec<&'static str>,
-    /// The custom-tool scripts the shared folder held at the last read — loaded with the page's
-    /// role list and refreshed while the window is open.
     pub(crate) scripts: Vec<String>,
     pub(crate) in_flight: bool,
     pub(crate) error: Option<String>,
@@ -91,9 +68,8 @@ impl RoleEditor {
         let name_buffer = EditorBuffer::with_text(name, None);
         name_buffer.set_single_line(true);
         let catalog = crate::Role::custom_role_tool_catalog();
-        // The stored names are kept as they are: a name this installation cannot serve right now
-        // stays marked, so a mere open-and-save never drops it, and the picker shows it as
-        // unavailable so it can still be removed deliberately.
+        // The stored names are kept as they are: one this installation cannot serve stays marked,
+        // so an open-and-save never drops it.
         Self {
             original,
             name: name_buffer,
@@ -107,9 +83,8 @@ impl RoleEditor {
         }
     }
 
-    /// The kinds of `tool` the record currently holds, in interface order. A bare entry holds the
-    /// tool's narrowest kind. The read is the lenient one the launch path uses
-    /// ([`crate::tools::grants::parse_lossy`]): one unparsable entry drops itself alone.
+    /// The kinds of `tool` the record holds, in interface order; a bare entry holds the narrowest.
+    /// Read leniently, as the launch path does, so one unparsable entry drops itself alone.
     pub(crate) fn held_kinds(&self, tool: &str) -> Vec<String> {
         crate::tools::grants::parse_lossy(&self.tools)
             .into_iter()
@@ -118,14 +93,12 @@ impl RoleEditor {
             .unwrap_or_default()
     }
 
-    /// Mark or unmark one kind of a tool with a kind vocabulary — a thin call to
-    /// [`crate::tools::grants::toggle`], which owns the grammar and the interface order.
+    /// Toggle one kind through [`crate::tools::grants::toggle`], which owns the grammar and order.
     fn toggle_kind(&mut self, tool: &str, kind: &str) {
         self.tools = crate::tools::grants::toggle(&self.tools, tool, kind);
     }
 
-    /// Mark or unmark one script: each script is its own entry (`custom:<script>`), so several sit
-    /// in one list and none collapses into another.
+    /// Toggle one script: each is its own `custom:<script>` entry.
     fn toggle_script(&mut self, name: &str) {
         let entry = crate::tools::grants::script_entry(name);
         match self.tools.iter().position(|held| held == &entry) {
@@ -155,21 +128,18 @@ impl CustomRolesState {
             Task::perform(custom_role::list(), |res| {
                 CustomRolesMessage::Refreshed(res.map_err(|e| e.to_string()))
             }),
-            // The scripts a role may be handed are the ones present now, read with the records so
-            // the picker's choices and the list on screen come from the same moment.
+            // The scripts present now, read with the records so picker and list share a moment.
             Task::perform(crate::tools::custom::script_names(), |res| {
                 CustomRolesMessage::ScriptsLoaded(res.map_err(|e| e.to_string()))
             }),
         ])
     }
 
-    /// Dismiss the open window and the delete confirmation (Escape).
     pub(crate) fn close_dialogs(&mut self) {
         self.editor = None;
         self.delete_target = None;
     }
 
-    /// Whether the editor or the delete confirmation is open.
     pub(crate) fn dialog_open(&self) -> bool {
         self.editor.is_some() || self.delete_target.is_some()
     }
@@ -186,6 +156,7 @@ impl CustomRolesState {
                 Task::none()
             }
             CustomRolesMessage::Refreshed(Err(e)) => {
+                // A failed read keeps the roles already listed and replaces only the error.
                 self.error = Some(e);
                 Task::none()
             }
@@ -201,8 +172,7 @@ impl CustomRolesState {
                 Task::none()
             }
             CustomRolesMessage::OpenEdit(name) => {
-                // The list is the source the window is filled from: a name it no longer holds
-                // opens nothing.
+                // The window is filled from the list: a name it no longer holds opens nothing.
                 if let Some(role) = self.roles.iter().find(|r| r.name == name) {
                     self.editor = Some(RoleEditor::new(
                         Some(role.name.clone()),
@@ -221,7 +191,7 @@ impl CustomRolesState {
             }
             CustomRolesMessage::Name(action) => {
                 if let Some(editor) = &self.editor {
-                    // The window's buffers are their own state, so an action applies directly.
+                    // The window's buffers are their own state.
                     editor.name.perform_action(action);
                 }
                 Task::none()
@@ -240,9 +210,9 @@ impl CustomRolesState {
             }
             CustomRolesMessage::ToggleTool(name) => {
                 if let Some(editor) = &mut self.editor {
-                    // An entry is identified by its tool name: unticking an entry this
-                    // installation cannot serve must remove it rather than add a second one. A
-                    // script entry names a script, never a tool, so it is never touched here.
+                    // An entry is identified by its tool name: unticking an entry this installation
+                    // cannot serve must remove it rather than add a second one. A script entry
+                    // names a script, never a tool, so it is never touched here.
                     match editor.tools.iter().position(|entry| {
                         !crate::tools::grants::is_script_entry(entry)
                             && crate::tools::grants::tool_name(entry) == name.as_str()
@@ -269,15 +239,14 @@ impl CustomRolesState {
             }
             CustomRolesMessage::ScriptsLoaded(Ok(scripts)) => {
                 self.scripts = scripts;
-                // A window already open follows the read: a script deleted while it was open is
-                // then shown as unavailable rather than vanishing from the record.
+                // An open window follows the read: a script deleted meanwhile shows as unavailable.
                 if let Some(editor) = &mut self.editor {
                     editor.scripts.clone_from(&self.scripts);
                 }
                 Task::none()
             }
             CustomRolesMessage::ScriptsLoaded(Err(e)) => {
-                // The picker keeps the last loaded set; a save still validates against the disk.
+                // The picker keeps the last loaded set; a save validates against the disk.
                 tracing::warn!(error = %e, "Failed to read the shared folder's scripts");
                 Task::none()
             }
@@ -289,12 +258,12 @@ impl CustomRolesState {
                 if editor.in_flight {
                     return Task::none();
                 }
-                // Nothing is validated here: the record's own validators are the authority.
+                // Nothing is validated here: the record's validators are the authority.
                 let name = editor.name.text().trim().to_string();
                 let prompt = editor.prompt.text();
                 let tools = editor.tools.clone();
                 let behavior = editor.behavior;
-                // An edit addresses the record by the name it was opened on — it never renames.
+                // An edit addresses the record by its opened name and never renames.
                 let original = editor.original.clone();
                 editor.in_flight = true;
                 Task::perform(
@@ -319,11 +288,10 @@ impl CustomRolesState {
             CustomRolesMessage::SubmitResult(Ok(())) => {
                 self.editor = None;
                 self.error = None;
-                // The list is re-read, so the saved record shows what the store now holds.
+                // The list is re-read, so the saved record shows what the store holds.
                 Task::done(CustomRolesMessage::Refresh)
             }
             CustomRolesMessage::SubmitResult(Err(e)) => {
-                // The window stays open on what it holds, with the reason.
                 if let Some(editor) = &mut self.editor {
                     editor.in_flight = false;
                     editor.error = Some(e);
@@ -353,11 +321,9 @@ impl CustomRolesState {
             }
             CustomRolesMessage::DeleteResult(Ok(())) => {
                 self.error = None;
-                // The card leaves through the re-read.
                 Task::done(CustomRolesMessage::Refresh)
             }
             CustomRolesMessage::DeleteResult(Err(e)) => {
-                // The record is still there — the banner says why it stayed.
                 self.error = Some(e);
                 Task::none()
             }
@@ -384,9 +350,8 @@ mod tests {
         }
     }
 
-    /// Each script is its own entry in the same list: marking two keeps both, unmarking one leaves
-    /// the other, and a script named like a tool is a different entry from that tool. A script read
-    /// while the window is open updates the choices it offers.
+    /// Each script is its own entry: marking two keeps both, and a script named like a tool is a
+    /// different entry.
     #[test]
     fn script_marks_are_individual_entries() {
         let mut state = CustomRolesState::new();

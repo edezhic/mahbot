@@ -1,13 +1,11 @@
 //! `Session` — the single source of truth for conversation persistence, owning the in-memory
 //! history of the current turn.
 //!
-//! A turn: `Session::default()`; [`init`](Session::init) loads the persisted history and the token
-//! length; the turn's messages land via [`append_turn_message`](Session::append_turn_message) after
-//! the universal resume-completion step; the agent loop pushes and persists during tool rounds; and
-//! [`finalize`](Session::finalize) persists the final assistant response.
-//!
-//! An empty unpersisted tail at finalize is a no-op (everything is already durable) and is surfaced
-//! to the caller to log.
+//! A turn: `Session::default()`; [`init`](Session::init) loads the persisted history and token
+//! length; the turn's messages land via [`append_turn_message`](Session::append_turn_message); the
+//! agent loop pushes and persists during tool rounds; [`finalize`](Session::finalize) persists the
+//! final assistant response. An empty unpersisted tail at finalize is a no-op, surfaced to the
+//! caller to log.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -33,82 +31,67 @@ use super::TranscriptSnapshot;
 
 #[derive(Default)]
 pub(crate) struct Session {
-    /// In-memory history for the current turn: system prompt, conversation and the latest message.
     history: Vec<ChatMessage>,
     /// Leading `history` entries already persisted: `history[..persisted_len]` mirrors the DB
-    /// contiguously and the rest is exactly the unpersisted tail (failed appends, tool traffic
-    /// awaiting commit, the final answer). Every successful persist advances this prefix over the
-    /// span it wrote.
+    /// contiguously, the rest is exactly the unpersisted tail. Every successful persist advances
+    /// this prefix over the span it wrote.
     persisted_len: usize,
-    /// Real provider-reported session length (input + output tokens of the most recent successful
-    /// agent call), loaded at [`init`](Self::init) and updated after every agent call. `None` for
-    /// sessions that never recorded a value (approved no-backfill semantics) and for sessions whose
-    /// value the last compaction cleared.
+    /// Real provider-reported session length, loaded at [`init`](Self::init) and updated after
+    /// every agent call. `None` for sessions that never recorded one and for those the last
+    /// compaction cleared.
     token_length: Option<u64>,
-    /// Pictures the conversation holds — [`crate::session::image_cap`]'s gate, so the common
-    /// at-or-below-cap request costs no history walk. Kept in step with `history` at every mutation
-    /// and recorded in `session_metadata.image_count`; established from the loaded history on first
-    /// use (`None` there = never counted).
+    /// Pictures the conversation holds — [`crate::session::image_cap`]'s gate, so an
+    /// at-or-below-cap request costs no history walk. Kept in step with `history` and recorded in
+    /// `session_metadata.image_count`; established from the loaded history on first use (a stored
+    /// `None` means never counted).
     image_count: usize,
-    /// Shared lock-free holder this session publishes live transcript snapshots into; `None` when
-    /// the session is not attached to a running agent (tests, detached sessions). Set by
-    /// [`attach_transcript`](Self::attach_transcript) from `Agent::new`.
+    /// Shared lock-free holder this session publishes live transcript snapshots into; `None` for a
+    /// session not attached to a running agent. Set by
+    /// [`attach_transcript`](Self::attach_transcript).
     transcript: Option<Arc<ArcSwap<TranscriptSnapshot>>>,
-    /// The launch this session runs under: a custom role's authorial definition plus resolved
-    /// branch address, or a worker branch's address. `Some` for a branch session, `None` for
-    /// built-in roles.
+    /// The launch this session runs under: a custom role's definition plus resolved branch address,
+    /// or a worker branch's address. `None` for built-in roles.
     pub(crate) launch: Option<crate::Launch>,
-    /// Whether this run staffs a pipeline stage: a stage is not a branch, so it records no branch
-    /// metadata, and it is the one custom-role run that carries a workspace context.
+    /// Whether this run staffs a pipeline stage: a stage is not a branch, and it is the one
+    /// custom-role run that carries a workspace context.
     pub(crate) staffs_stage: bool,
-    /// The account this run acts for — its admin flag and grant list, which decide the gated
-    /// built-in tools and the model surfaces. Set by [`crate::Agent::new`]; the default (a guest
-    /// with nothing granted) for every run that is not an Assistant.
+    /// The account this run acts for — its admin flag and grant list, which decide the gated tools
+    /// and model surfaces. Set by [`crate::Agent::new`].
     pub(crate) account: AccountTools,
-    /// The provider this conversation holds, so every model call of a run goes to the same one. It
-    /// survives a restart, a resumed run and a re-dispatched agent: loaded at
-    /// [`init`](Self::init) and kept in step by the caller that resolves it.
+    /// The provider this conversation holds, so every model call of a run goes to the same one,
+    /// across a restart, a resume and a re-dispatch.
     provider: Option<crate::providers::selection::StoredProvider>,
 }
 
-/// What one turn's per-turn blocks produced, for [`Session::append_turn_message`].
 #[derive(Default)]
 struct TurnBlocks {
-    /// The message with the blocks composed onto it.
     content: String,
-    /// The models snapshot to persist with the message, when a model change was announced.
     snapshot: Option<ModelSnapshot>,
-    /// The activity state to record once the message is stored.
     activity: Option<Location>,
-    /// The transcript rows an unreadable message left, to be written ahead of the message.
     unreadable_lines: Vec<ChatMessage>,
 }
 
 /// Outcome of a [`Session::finalize`] call. The guard is deliberately logging-free: whether an
-/// empty unpersisted tail is expected (a drain cut after the last commit) or anomalous depends on
-/// shutdown state this module does not track, so the caller logs with full attribution.
+/// empty tail is expected (a drain cut) or anomalous depends on shutdown state this module does not
+/// track, so the caller logs with full attribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionFlush {
-    /// The unpersisted tail was flushed and the persisted prefix advanced.
     Flushed,
     /// Nothing was unpersisted — everything committed is already durable; the caller decides
-    /// whether the no-op is expected (drain) or a genuine anomaly.
+    /// whether the no-op is expected.
     NoUnpersistedTail,
 }
 
-/// Outcome of [`Session::rewrite_message`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RewriteOutcome {
-    /// The message was durably rewritten and the in-memory entry swapped.
     Rewritten,
-    /// The addressed message is in the unpersisted tail, where a positional UPDATE would hit a
-    /// different row — a conservative no-op that leaves the caller its original error path.
+    /// The message is in the unpersisted tail, where a positional UPDATE would hit a different row
+    /// — a conservative no-op.
     UnpersistedTailNoop,
 }
 
 /// The unresolved tool calls of the session's LAST tool-call frame plus the frame-level context the
-/// sleep-delivery guard needs on resume: whether the frame carried non-empty raw text (never
-/// delivered in a tool round) and how many calls the round bundled.
+/// sleep-delivery guard needs.
 pub(crate) struct PendingToolFrame {
     pub calls: Vec<crate::ToolCall>,
     pub has_text: bool,
@@ -116,12 +99,9 @@ pub(crate) struct PendingToolFrame {
 }
 
 /// Render the fixed system block a custom role's session opens with, right after the shared
-/// identity sentence ([`role_opening`]): this launch's folder and the system, plus the delivery
-/// rule every agent that can produce files is taught ([`crate::prompt::media_delivery`]) — a custom
-/// role may be granted the media tools, and learns nothing from the built-in role prompts. The role
-/// itself is the administrator's authorial text ([`crate::Launch::prompt`]), which follows as the
-/// second system part. A launch in a different folder re-renders it (see
-/// [`Session::append_turn_message`]).
+/// identity sentence: this launch's folder and system, plus the media-delivery rule — a custom role
+/// may be granted the media tools and learns nothing from the built-in prompts. The role's own
+/// authorial text ([`crate::Launch::prompt`]) follows as the second system part.
 fn custom_role_block(ws: &Workspace) -> String {
     substitute(
         &load_prompt("context/custom_role.md"),
@@ -133,34 +113,24 @@ fn custom_role_block(ws: &Workspace) -> String {
     )
 }
 
-/// A role's opening — the first system message of its session: the shared identity sentence
-/// ([`context/agent_preamble.md`]) every agent's description starts with, then the role's own text
-/// unchanged.
 fn role_opening(text: &str) -> String {
     let preamble = load_prompt("context/agent_preamble.md");
     format!("{}\n\n{text}", preamble.trim())
 }
 
 impl Session {
-    // Begin a turn: load the persisted history and the real session length, record the persisted
-    // prefix and publish the initial transcript snapshot. The turn's user message — and the
-    // first-turn system prompt caching that goes with it — comes separately via
-    // [`append_turn_message`](Self::append_turn_message), after the orchestrator's
-    // resume-completion step has settled any dangling tool calls.
+    // Begin a turn: load the persisted history and session length, record the persisted prefix and
+    // publish the initial transcript snapshot. The user message comes separately via
+    // [`append_turn_message`], after the resume-completion step settled any dangling tool calls.
 
     pub(crate) async fn init(&mut self, agent_id: &str) -> Result<()> {
         self.history = crate::session::store().load(agent_id).await;
 
-        // Load the real session length so `maybe_summarize` and the Running Agents card see it from
-        // the start of the turn; `None` (never recorded) is treated as below the summarization
-        // threshold.
         self.token_length = crate::session::store().get_token_length(agent_id).await;
 
-        // The recorded picture count gates the request cap; a session that predates the column (or
-        // whose count a truncate cleared) is counted here once, so the per-round check stays a
-        // comparison.
-        // The count is established from a strict read: `load` above fails open to an empty history,
-        // and recording that as the count would let every later over-cap request through.
+        // The recorded picture count gates the request cap; a session that predates the column is
+        // counted here once, from a strict read — recording `load`'s fail-open empty history would
+        // let every later over-cap request through.
         self.image_count = match crate::session::store().get_image_count(agent_id).await {
             Some(count) => count,
             None => match crate::session::store().load_checked(agent_id).await {
@@ -168,14 +138,14 @@ impl Session {
                     let count = crate::session::image_cap::count(&history);
                     // Record only for a session that has rows: the write would otherwise create a
                     // `session_metadata` row for an empty session (and resurrect one `/clear`
-                    // removed). The first append records the count with its rows.
+                    // removed).
                     if !history.is_empty()
                         && let Err(e) = crate::session::store()
                             .set_image_count(agent_id, count)
                             .await
                     {
-                        // Fail open: the in-memory count is still right for this turn, and the next
-                        // init retries the record.
+                        // Fail open: the in-memory count is right for this turn, and the next init
+                        // retries the record.
                         tracing::warn!(
                             agent_id = %agent_id,
                             error = %e,
@@ -184,7 +154,6 @@ impl Session {
                     }
                     count
                 }
-                // Unrecorded: the next init establishes it rather than trusting a partial read.
                 Err(e) => {
                     tracing::warn!(
                         agent_id = %agent_id,
@@ -196,27 +165,20 @@ impl Session {
             },
         };
 
-        // The conversation's provider: every model call of this run must go to the provider the
-        // conversation already holds, so a restart or a re-dispatched agent resumes on it instead of
-        // re-selecting (and re-paying for a cold prompt cache). `None` = none yet, select fresh.
+        // Every model call of this run must go to the provider the conversation already holds, so a
+        // restart resumes on it instead of re-selecting (and re-paying for a cold cache).
         self.provider = crate::session::store().get_provider(agent_id).await;
 
-        // All loaded history above is persisted — record the prefix so finalize appends only new
-        // output.
         self.persisted_len = self.history.len();
 
-        // Publish the initial snapshot so the Running Agents card shows the loaded state from the
-        // start.
         self.publish_transcript();
 
         Ok(())
     }
 
     /// Append a turn's messages and session context into the loaded session. A turn answers one
-    /// message, or several when an urgent message cut the previous turn: each lands as its own user
-    /// message in arrival order. The per-turn blocks — personal-workspace report, the note of a
-    /// message that arrived and could not be read, model-change line, activity line — ride the
-    /// FIRST message only, so a turn carrying several never repeats them.
+    /// message, or several when an urgent one cut the previous turn, in arrival order. The per-turn
+    /// blocks ride the FIRST message only.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn append_turn_messages(
         &mut self,
@@ -253,10 +215,9 @@ impl Session {
 
     /// Append this turn's user message and session context. The append half of [`init`](Self::init)
     /// lives here so the orchestrator can run the resume-completion step in between: the session
-    /// loads WITHOUT the new message, the dangling tool calls are settled after their frame, and
-    /// only then does the message land. An empty `msg` is a no-op. `turn_first` says whether this
-    /// message is its turn's first (the per-turn blocks ride only that one); `round_ts` pins its
-    /// timestamp, so parallel members write byte-identical first messages, and `None` stamps now.
+    /// loads WITHOUT the new message, the dangling calls are settled, then it lands. An empty `msg`
+    /// is a no-op; `turn_first` marks the turn's first message; `round_ts` pins the timestamp so
+    /// parallel members write byte-identical first messages.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn append_turn_message(
         &mut self,
@@ -273,8 +234,6 @@ impl Session {
         if !msg.is_empty() {
             let is_new = self.history.is_empty();
 
-            // Every per-turn block rides the turn's first message only, so a turn carrying several
-            // never repeats them.
             let TurnBlocks {
                 content,
                 snapshot: new_snapshot,
@@ -306,10 +265,9 @@ impl Session {
                 msgs.push(crate::session::user_msg_with_ts(&content, round_ts));
 
                 // Batch-write all messages and session context atomically. A launch session's
-                // leading context block is `msgs` minus the one turn message, and its length is
-                // recorded in the SAME transaction so a later folder change rebuilds the block from
-                // what was WRITTEN, not from live workspace state. The unreadable-message rows sit
-                // after the block and ahead of the turn message.
+                // leading context block is `msgs` minus the turn message, and its length is
+                // recorded in the SAME transaction so a later folder change rebuilds what was
+                // WRITTEN.
                 let block_len = self.launch.as_ref().map(|_| msgs.len() - 1);
                 let at = msgs.len() - 1;
                 msgs.splice(at..at, unreadable_lines);
@@ -325,11 +283,9 @@ impl Session {
                     Self::persist_active_models_snapshot(agent_id, &snapshot).await;
                 }
             } else {
-                // A launch's folder is named on EVERY use, so the cached opening context block must
-                // follow the folder the branch now works in — a custom role's or a worker branch's
-                // (the block is the session's leading system run); the conversation after it is
-                // never touched. The recorded folder is read BEFORE the append below rewrites it:
-                // it is what tells a change from a repeat use of the same folder.
+                // A launch's folder is named on EVERY use, so the cached opening block must follow
+                // the folder the branch now works in. The recorded folder is read BEFORE the append
+                // rewrites it: it tells a change from a repeat use.
                 if self.launch.is_some()
                     && let Some(previous) = crate::session::store()
                         .session_workspace_name(agent_id)
@@ -337,21 +293,16 @@ impl Session {
                     && previous != ws.name
                 {
                     // Refreshed for EVERY folder change, including one whose previous folder no
-                    // longer resolves: the block's length was recorded when it was written, so
-                    // nothing about the old folder is needed.
+                    // longer resolves: the block's recorded length is all that is needed.
                     self.refresh_context_block(agent_id, ws, role, work, user_name)
                         .await?;
-                    // The launch landed in a different folder than the one recorded, so the engine
-                    // the branch held for that folder is now unreferenced — release it (the new
-                    // folder's engine is created on demand).
+                    // The branch landed in a different folder, so the engine it held for the old
+                    // one is unreferenced — release it.
                     crate::workspace_index::release_path_named_engine(&previous);
                 }
-                // Caching: the system prompt is NOT rebuilt on every turn; the session DB caches
-                // the full first-turn message set. The rebuild paths are the folder change above
-                // and `apply_summary` below.
+                // Caching: the system prompt is NOT rebuilt every turn; the session DB caches the
+                // first-turn message set. Only the folder change above and `apply_summary` rebuild.
                 let user_msg = crate::session::user_msg_with_ts(&content, round_ts);
-                // The unreadable-message rows land in the same transaction, ahead of the message
-                // that carries their note.
                 let mut batch = unreadable_lines;
                 batch.push(user_msg);
                 crate::session::store()
@@ -362,10 +313,8 @@ impl Session {
                     )
                     .await?;
                 // Refresh the change-detection baseline only after the message carrying the
-                // change-info is persisted — otherwise a failed append would lose the change-info
-                // while advancing the baseline, so a retry could never communicate the switch.
-                // Residual window: a successful append with a failed baseline write leaves a stale
-                // baseline, so the next message re-fires the same change-info — benign and
+                // change-info is persisted — a failed append must not advance it. A successful
+                // append with a failed baseline write merely re-fires the change-info:
                 // self-healing.
                 if let Some(snapshot) = new_snapshot {
                     Self::persist_active_models_snapshot(agent_id, &snapshot).await;
@@ -379,8 +328,8 @@ impl Session {
         Ok(())
     }
 
-    /// Record what only makes sense once the append landed: the activity state the message carries,
-    /// and a branch session's kind and address. A failed write of either is reported, not fatal.
+    /// Record what only makes sense once the append landed: the activity state and a branch
+    /// session's kind and address. A failed write is reported, not fatal.
     async fn record_post_append(&self, agent_id: &str, activity: Option<Location>) {
         if let Some(location) = activity
             && let Err(e) = crate::session::store()
@@ -393,12 +342,9 @@ impl Session {
                 "Failed to record the user-activity reference"
             );
         }
-        // A branch session records its kind and address — a custom role's name and the identifier
-        // it continues, or a worker branch's `None` role name and its branch name — on EVERY
-        // appending turn, so the dead-session poller can resume the branch as the same kind without
-        // parsing the agent ID. Outside the first-turn branch, so one failed first-turn write cannot
-        // leave the branch permanently unrecorded. A stage staffed by a custom role carries a launch
-        // too, but it is a stage: it is not a branch and records nothing here.
+        // A branch session records its kind and address on EVERY appending turn, so the
+        // dead-session poller can resume it as the same kind without parsing the agent id. Outside
+        // the first-turn branch, so one failed first-turn write cannot leave it unrecorded.
         if !self.staffs_stage
             && let Some(launch) = &self.launch
             && let Err(e) = crate::session::store()
@@ -421,11 +367,8 @@ impl Session {
     }
 
     /// Rebuild a launch session's opening context block for the folder the branch now works in: the
-    /// block is the session's leading system run and its length is recorded in the same transaction
-    /// whenever it is written. It is measured by that recorded length — never by re-rendering the
-    /// previous folder, whose length follows live state (skills on disk, workspace context,
-    /// automations) and could drift. A session predating the record is measured from the history
-    /// itself.
+    /// block is the session's leading system run, measured by its recorded length — never by
+    /// re-rendering the previous folder, whose length follows live state and could drift.
     async fn refresh_context_block(
         &mut self,
         agent_id: &str,
@@ -439,8 +382,8 @@ impl Session {
             .await
             .unwrap_or_else(|| {
                 // Recorded before the column existed: the block is the leading run of system
-                // messages — which stops at an unreadable-message row, since that one is the
-                // product speaking mid-conversation and not part of the block.
+                // messages, which stops at an unreadable-message row — the product speaking
+                // mid-conversation.
                 self.history
                     .iter()
                     .take_while(|message| {
@@ -448,8 +391,6 @@ impl Session {
                     })
                     .count()
             })
-            // Written with the block it describes, so it always fits; clamped so the slice cannot
-            // panic.
             .min(self.history.len());
         let (fresh, _) = Self::build_context_messages(
             ws,
@@ -464,7 +405,6 @@ impl Session {
         let fresh_len = fresh.len();
         let mut rebuilt = fresh;
         rebuilt.extend_from_slice(&self.history[previous_block_len..]);
-        // The rewritten block and its length land in one transaction.
         crate::session::store()
             .replace_messages(agent_id, &rebuilt, Some(fresh_len), false)
             .await?;
@@ -474,16 +414,14 @@ impl Session {
         Ok(())
     }
 
-    // Attach the shared lock-free holder this session publishes live transcript snapshots into.
-    // Called by `Agent::new` after registering the holder in the global accessor; must run before
-    // the first mutation.
-
+    /// Attach the shared lock-free holder this session publishes live transcript snapshots into.
+    /// `Agent::new` calls it after registering the holder in the global accessor; it must run
+    /// before the first mutation.
     pub(crate) fn attach_transcript(&mut self, holder: Arc<ArcSwap<TranscriptSnapshot>>) {
         self.transcript = Some(holder);
     }
 
-    /// Publish a fresh read-only snapshot of the current history and token count. Copy-on-write:
-    /// one history clone per publish. No-op when no holder is attached (detached sessions, tests).
+    /// Publish a fresh read-only snapshot of the history and token count. No-op without a holder.
     fn publish_transcript(&self) {
         if let Some(holder) = &self.transcript {
             let snapshot = TranscriptSnapshot {
@@ -491,15 +429,12 @@ impl Session {
                 token_count: self.token_length,
             };
             holder.store(Arc::new(snapshot));
-            // Live transcript content changed → the Running Agents cards and footer need a
-            // re-render.
             crate::runtime_events::publish(RuntimeEvent::Registries);
         }
     }
 
-    /// The last message that is actually durable — what a reader of the store sees. A signature
-    /// taken from the in-memory tail would not match it when the turn ended with an unpersisted
-    /// message.
+    /// The last message that is actually durable — what a reader of the store sees, unlike the
+    /// in-memory tail.
     #[must_use]
     pub(crate) fn persisted_tail(&self) -> Option<&ChatMessage> {
         self.history[..self.persisted_len].last()
@@ -520,16 +455,13 @@ impl Session {
         self.image_count
     }
 
-    /// The provider this conversation holds, as last loaded or recorded.
     #[must_use]
     pub(crate) fn provider(&self) -> Option<&crate::providers::selection::StoredProvider> {
         self.provider.as_ref()
     }
 
-    /// Record the conversation's provider. The in-memory value advances only when the session's
-    /// metadata row took it, so a write that landed nowhere (a conversation whose first append has
-    /// not created the row yet) or failed is retried by the next model call — it is never an error
-    /// the run must stop for, and never a provider the next run wrongly believes it has.
+    /// Record the conversation's provider. The in-memory value advances only when the metadata row
+    /// took it, so a write that landed nowhere is retried by the next model call.
     pub(crate) async fn set_provider(
         &mut self,
         agent_id: &str,
@@ -545,15 +477,12 @@ impl Session {
                 "Failed to record the session's provider"
             );
         }
-        // Only a write that matched the row advances the in-memory pair; one that landed nowhere is
-        // retried by the next model call, exactly like a failed one.
         if let Ok(true) = outcome {
             self.provider = stored;
         }
     }
 
-    /// Update the in-memory length after a successful agent call. The durable write is the caller's
-    /// ([`crate::Agent::record_session_usage`]).
+    /// In-memory only: the durable write is the caller's (`Agent::record_session_usage`).
     pub(crate) fn set_token_length(&mut self, token_length: Option<u64>) {
         self.token_length = token_length;
         self.publish_transcript();
@@ -565,17 +494,13 @@ impl Session {
         self.image_count += crate::session::image_cap::count(&self.history[from..]);
     }
 
-    /// Append an assistant message (final response or intermediate tool-call) to in-memory history
-    /// only.
     pub(crate) fn push_assistant(&mut self, content: String) {
         self.history.push(ChatMessage::assistant(content));
         self.publish_transcript();
     }
 
     /// Persist any unpersisted tail plus `messages` in one transaction, then deliver `messages` to
-    /// memory and advance `persisted_len` over the whole persisted span. On failure nothing is
-    /// delivered (the caller aborts or delivers unpersisted). `messages` must not already be in the
-    /// unpersisted tail.
+    /// memory and advance `persisted_len` over the whole span. On failure nothing is delivered.
     pub(crate) async fn persist_messages(
         &mut self,
         agent_id: &str,
@@ -590,17 +515,13 @@ impl Session {
             .batch_append(agent_id, &batch)
             .await?;
         self.persisted_len += batch.len();
-        // The store's increment counted the flushed tail plus `messages`; the tail was counted here
-        // when it was pushed, so only `messages` is new.
         self.take_persisted(messages.iter().cloned());
         self.publish_transcript();
         Ok(())
     }
 
-    /// The calls of the session's LAST tool-call frame whose results are missing — the universal
-    /// resume-completion input. Walks back to the last assistant tool-call frame, then forward over
-    /// the Tool-role entries it resolved. `None` when nothing is missing or no (decodable) frame
-    /// exists.
+    /// The calls of the session's LAST tool-call frame whose results are missing — the
+    /// resume-completion input.
     pub(crate) fn pending_tool_frame(&self) -> Option<PendingToolFrame> {
         let frame_idx = self.history.iter().rposition(super::is_tool_call_frame)?;
         let Some(super::DecodedNativeHistoryMessage::Assistant {
@@ -641,10 +562,7 @@ impl Session {
         }
     }
 
-    /// Test-only thin wrapper: the store's self-transactional settle, mirrored into memory.
-    /// Production calls
-    /// [`SessionStore::settle_tool_results_tx`](super::SessionStore::settle_tool_results_tx) inside
-    /// the agent's atomic settle+terminalize transaction and mirrors only after the commit.
+    /// Test-only thin wrapper over the store's self-transactional settle, mirrored into memory.
     #[cfg(test)]
     pub(crate) async fn settle_tool_results(
         &mut self,
@@ -659,8 +577,6 @@ impl Session {
         Ok(())
     }
 
-    /// Mirror a store settle's returned sequence into memory: truncate after the tool-call frame
-    /// and replay the final sequence verbatim.
     pub(crate) fn mirror_settled(&mut self, settled: Vec<super::SettledRow>) -> Result<()> {
         let Some(frame_idx) = self.history.iter().rposition(super::is_tool_call_frame) else {
             debug_assert!(
@@ -669,8 +585,6 @@ impl Session {
             );
             return Ok(());
         };
-        // The rows after the frame are dropped and replaced by the replayed sequence: take their
-        // pictures out before the truncate, then count each replayed row as it lands.
         let dropped = crate::session::image_cap::count(&self.history[frame_idx + 1..]);
         self.history.truncate(frame_idx + 1);
         self.image_count = self.image_count.saturating_sub(dropped);
@@ -688,24 +602,18 @@ impl Session {
         Ok(())
     }
 
-    /// Deliver `messages` to memory without persisting them (store append failed); the next
-    /// successful persist flushes them in order.
     pub(crate) fn push_messages_unpersisted(&mut self, messages: &[ChatMessage]) {
         self.take_persisted(messages.iter().cloned());
         self.publish_transcript();
     }
 
-    /// Durable rewrite of the history message at `index`: persist the new content to the store
-    /// FIRST, then swap the in-memory history entry.
-    ///
-    /// Ordering invariant: the store write happens before the in-memory swap, so a persist failure
-    /// leaves the in-memory history untouched and the caller can fall back to the original error
-    /// path without a half-repaired continuation or a swallowed error.
+    /// Durable rewrite of the history message at `index`: persist to the store FIRST, then swap the
+    /// in-memory entry, so a persist failure leaves memory untouched and the caller keeps its error
+    /// path.
     ///
     /// `history[..persisted_len]` mirrors the DB rows contiguously in `id` order, so `index`
-    /// addresses the same row in both places **only while it is within the persisted prefix**
-    /// (`index < persisted_len`). An index in the unpersisted tail returns
-    /// [`RewriteOutcome::UnpersistedTailNoop`] instead of corrupting a different row.
+    /// addresses the same row in both places **only while it is within the persisted prefix**; an
+    /// index in the tail returns [`RewriteOutcome::UnpersistedTailNoop`].
     pub(crate) async fn rewrite_message(
         &mut self,
         agent_id: &str,
@@ -719,9 +627,7 @@ impl Session {
         crate::session::store()
             .rewrite_message_at(agent_id, index, &content)
             .await?;
-        // The swap changes only this message's pictures (the image strip removes them), so the live
-        // count moves by that delta; the durable value follows, and a failed write only costs the
-        // next init a recount — the repair itself already landed.
+        // The swap changes only this message's pictures, so the live count moves by that delta.
         let previous = crate::session::image_cap::count(std::slice::from_ref(&self.history[index]));
         self.history[index].content = content;
         let replacement =
@@ -741,16 +647,13 @@ impl Session {
         Ok(RewriteOutcome::Rewritten)
     }
 
-    /// Replace the in-memory and persisted history with a compacted version: a fresh system prompt
-    /// (via `build_context_messages`), the `summary_text`, the latest [`super::RETENTION_PER_SIDE`]
-    /// user messages and assistant answers from the pre-compaction history (tool traffic excluded),
-    /// plus every message from `turn_start` on. Before persisting, the messages this compaction
-    /// deletes are dumped via [`super::compaction_dump`] and the path is appended to the summary
-    /// message so the agent can re-read the dropped content; a dump failure is fail-open. Producing
-    /// the summary text is [`crate::Agent::summarize`]'s job. KV-cache preservation: the Agent calls
-    /// this with byte-identical parameters (model, reasoning effort, tools, pinned provider) so the
-    /// provider reuses the cached prefix. On a persist failure the full in-memory history is kept
-    /// and the next turn reloads from the DB.
+    /// Replace the in-memory and persisted history with a compacted version: a fresh system prompt,
+    /// the `summary_text`, the latest [`super::RETENTION_PER_SIDE`] user/assistant messages (tool
+    /// traffic excluded), plus every message from `turn_start` on. The messages this compaction
+    /// deletes are dumped via [`super::compaction_dump`] and the path appended to the summary; a
+    /// dump failure is fail-open. KV-cache: the Agent calls this with byte-identical parameters so
+    /// the provider reuses the cached prefix. On a persist failure the full in-memory history is
+    /// kept.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn apply_summary(
         &mut self,
@@ -762,7 +665,6 @@ impl Session {
         user_name: &str,
         turn_start: usize,
     ) {
-        // Build the fresh system prompt (it may have changed since session start).
         let (mut compacted, snapshot) = Self::build_context_messages(
             ws,
             role,
@@ -773,17 +675,13 @@ impl Session {
             self.staffs_stage,
         )
         .await;
-        // The leading context block is exactly `compacted` here; a launch session records its
-        // length.
         let context_block_len = compacted.len();
 
-        // Append the summary, then the retained latest turns in chronological order. The newest
-        // user message is already among them — no separate re-append here.
+        // Append the summary, then the retained turns in chronological order.
         let prefix = load_prompt("context/summary_prefix.md");
         let retained = crate::session::select_retention_window(&self.history, turn_start);
         // Dump what this compaction deletes BEFORE persisting, so the path rides in the persisted
-        // summary; a persist failure orphans the dump (accepted: its lifecycle is in
-        // `compaction_dump`).
+        // summary; a persist failure orphans the dump (accepted).
         let dump_path = super::compaction_dump::dump_deleted_messages(
             agent_id,
             &self.history,
@@ -804,14 +702,12 @@ impl Session {
         compacted.push(ChatMessage::system(summary));
         compacted.extend(retained);
 
-        // Persist the compacted history; only on success does the in-memory history follow. On
-        // failure the full in-memory history stays — the next turn reloads from the DB and retries.
+        // Persist the compacted history; only on success does the in-memory history follow.
         if let Err(e) = crate::session::store()
             .replace_messages(
                 agent_id,
                 &compacted,
                 self.launch.as_ref().map(|_| context_block_len),
-                // A compaction: the recorded length clears in the same transaction.
                 true,
             )
             .await
@@ -825,18 +721,12 @@ impl Session {
         }
         self.history = compacted;
         self.persisted_len = self.history.len();
-        // The store SET the same absolute count from the rows it wrote.
         self.image_count = crate::session::image_cap::count(&self.history);
-        // The store cleared the length in the same transaction; the product shows no count until
-        // the reply.
         self.token_length = None;
         self.publish_transcript();
-        // Refresh the change-detection baseline when the block was (re)rendered: it is the newest
-        // authoritative state, and a stale snapshot would fire a spurious change-info on the first
-        // turn after every compaction. Sections that did not re-render (catalog down) keep their
-        // old baseline so a mid-session switch of that model still surfaces as a change line. When
-        // no block rendered at all the baseline is left untouched for the same reason (accepted
-        // fail-open gap: the block is only re-rendered here).
+        // Refresh the change-detection baseline when the block was (re)rendered: a stale snapshot
+        // would fire a spurious change-info after every compaction. Sections that did not re-render
+        // keep their old baseline (accepted gap: the block is only re-rendered here).
         let block_rendered = snapshot.image.is_some() || snapshot.video.is_some();
         if matches!(role, Role::Assistant) && block_rendered {
             let merged = Self::merge_active_models_snapshot(agent_id, &snapshot).await;
@@ -844,11 +734,9 @@ impl Session {
         }
     }
 
-    // Flush any unpersisted history tail to the store and advance the persisted prefix — the final
-    // assistant answer, or just delivered comments on aborted turns. No-op on an empty tail (a
-    // drain cut after the last tool-group commit, or a turn with no output), so a retained answer
-    // is never duplicated; the no-op is surfaced as [`SessionFlush::NoUnpersistedTail`] for the
-    // caller to log with attribution. Skipped by the agent-level cancel path.
+    // Flush any unpersisted history tail and advance the persisted prefix. No-op on an empty tail,
+    // so a retained answer is never duplicated; the no-op surfaces as
+    // [`SessionFlush::NoUnpersistedTail`]. Skipped by the agent-level cancel path.
 
     pub(crate) async fn finalize(&mut self, agent_id: &str) -> Result<SessionFlush> {
         debug_assert!(self.persisted_len <= self.history.len());
@@ -859,34 +747,23 @@ impl Session {
         Ok(SessionFlush::Flushed)
     }
 
-    /// Build fresh system prompt + the work unit's ticket block for the current turn: the
-    /// system-level messages plus the model snapshot rendered in the `<active-models-opts>` block
-    /// (`Default` when none was injected). `account` decides a guest's role prompt and model block;
-    /// the admin holds every gated tool.
+    /// Build fresh system prompt + the work unit's ticket block for the current turn. `account`
+    /// decides a guest's role prompt and model block; the admin holds every gated tool.
     ///
-    /// Message order, which the cached prefix depends on: the role's opening ([`role_opening`] —
-    /// the shared identity sentence plus the role description), the universal rules
-    /// ([`rule_blocks`]), onboarding guide (the admin's Assistant while onboarding), active-models
-    /// opts (Assistant, holding only the models the account has a tool for), then the workspace tail
-    /// ([`Self::workspace_tail`]): workspace boilerplate
-    /// (`<workspace-context>` carries `MEMORY.md` only for the account's own Assistant), skills,
-    /// automations, personal files, workspaces, custom tools, custom roles, board context (Manager),
-    /// ticket block.
+    /// Message order, which the cached prefix depends on: the role's opening, the universal rules,
+    /// onboarding guide, active-models opts, then the workspace tail ([`Self::workspace_tail`]):
+    /// workspace boilerplate (`<workspace-context>` carries `MEMORY.md` only for the account's own
+    /// Assistant), skills, automations, personal files, workspaces, custom tools, custom
+    /// roles, board context (Manager), ticket block.
     ///
-    /// Caching contract: called directly by [`Session::apply_summary`] when rebuilding context after
-    /// compaction, and by [`Self::append_turn_message`], which adds the per-turn user message after
-    /// it. The Assistant block is re-emitted on compaction, so long sessions never lose the
-    /// capability info.
+    /// Called by [`Session::apply_summary`] and by [`Self::append_turn_message`]. The Assistant
+    /// block is re-emitted on compaction, so long sessions never lose the capability info.
     ///
-    /// Custom roles: a [`Role::Custom`] session opens with the fixed [`custom_role_block`] (under
-    /// the same identity sentence), the launch's authorial text and then the universal rules, and a
-    /// role whose record names custom-tool scripts then reads the same `<custom-tools>` catalogue
-    /// block the admin's Assistant gets, filtered to its own scripts. Every other built-in-role
-    /// block is deliberately absent, because the administrator's own words are the whole
-    /// definition — unless the role staffs a pipeline stage (`staffs_stage`), which gives it the
-    /// shared workspace tail: a stage is still a stage, whoever runs it. The catalogue block is
-    /// built with the prompt, so an edited tool list shows from the next session — the accepted
-    /// staleness of the whole block.
+    /// A [`Role::Custom`] session opens with the fixed [`custom_role_block`], the launch's
+    /// authorial text and then the universal rules, plus the `<custom-tools>` catalogue when its
+    /// record names scripts. Every other built-in block is deliberately absent — the
+    /// administrator's words are the whole definition — unless the role staffs a stage
+    /// (`staffs_stage`), which gives it the shared workspace tail.
     async fn build_context_messages(
         ws: &Workspace,
         role: &Role,
@@ -897,22 +774,15 @@ impl Session {
         staffs_stage: bool,
     ) -> (Vec<ChatMessage>, ModelSnapshot) {
         let is_admin = account.is_admin();
-        // A `Role::Custom` session ALWAYS opens with the custom prompt. A launch without one (a
-        // mis-routed envelope, an old row, a bug) renders the fixed block with an empty authorial
-        // part instead of falling through to the built-in path, which would
-        // `load_prompt("role/custom.md")` and panic (there is no such asset). The message router
-        // already refuses a launch-less custom-role job.
+        // A `Role::Custom` session ALWAYS opens with the custom prompt: a launch without one
+        // renders the fixed block with an empty authorial part instead of falling through to the
+        // built-in path, which would `load_prompt("role/custom.md")` and panic.
         if role == &Role::Custom {
             let mut msgs = vec![ChatMessage::system(role_opening(&custom_role_block(ws)))];
             msgs.push(ChatMessage::system(
                 launch.map_or("", |launch| launch.prompt.as_str()),
             ));
-            // The rules follow the role's own text, as they follow a built-in role's: they are
-            // additional to it, never a replacement for it.
             msgs.extend(rule_blocks(*role, is_admin));
-            // The dispatcher a role holds points at this block, so a role that names scripts always
-            // gets it — the usable ones it holds, or the unavailable form when none is usable. No
-            // scripts means no dispatcher and no block.
             let scripts = launch.map_or_else(Vec::new, |launch| {
                 crate::tools::grants::scripts_of(&launch.tools)
             });
@@ -921,8 +791,6 @@ impl Session {
                     crate::tools::custom::role_context_block(&scripts).await,
                 ));
             }
-            // The same rule for the MCP catalogue: a role that names a connection holds the
-            // dispatcher and gets the block, and only the connections it holds appear.
             let connections = launch.map_or_else(Vec::new, |launch| {
                 crate::tools::grants::connections_of(&launch.tools)
             });
@@ -933,9 +801,8 @@ impl Session {
                     msgs.push(ChatMessage::system(block));
                 }
             }
-            // A custom role staffing a stage keeps the stage's tail — its workspace context, skills
-            // and ticket — but the context in it is the general summary: a custom role has no
-            // discovered context of its own.
+            // A custom role staffing a stage keeps the stage's tail, but the context in it is the
+            // general summary: a custom role has no discovered context of its own.
             if staffs_stage {
                 msgs.extend(Self::workspace_tail(ws, role, user_name, account, work).await);
             }
@@ -947,12 +814,9 @@ impl Session {
         msgs.push(ChatMessage::system(role_opening(&role_description)));
         msgs.extend(rule_blocks(*role, is_admin));
 
-        // Onboarding guide (the admin's Assistant only, while onboarding is live): it disappears
-        // once the state is `Finished`. The greeting kickoff persists `Finished` BEFORE the
-        // pipeline builds the greeting's session (many async hops against one config_kv upsert), so
-        // the state check alone would miss the guide — the kickoff also arms a process-local flag
-        // that this build consumes once. After that the state can only move `Init` → `Finished`.
-        // Guests receive no onboarding.
+        // Onboarding guide (the admin's Assistant, while onboarding is live): it disappears at
+        // `Finished`. The greeting kickoff persists `Finished` BEFORE the pipeline builds the
+        // greeting's session, so the kickoff also arms a process-local flag consumed once.
         if matches!(role, Role::Assistant) && is_admin {
             let live = crate::config::CONFIG.onboarding_stage()
                 != crate::config::OnboardingState::Finished;
@@ -963,10 +827,8 @@ impl Session {
             }
         }
 
-        // Assistant sessions carry the <active-models-opts> block: the active
-        // image/video models' parameter envelope, rendered from the live
-        // catalogs plus static per-model editing nuances. Fail-open — no
-        // block when nothing renders (catalogs unavailable, no nuances).
+        // Assistant sessions carry the <active-models-opts> block: the active image/video models'
+        // parameter envelope. Fail-open — no block when nothing renders.
         let mut snapshot = ModelSnapshot::default();
         if matches!(role, Role::Assistant)
             && let Some((block, rendered)) =
@@ -980,11 +842,9 @@ impl Session {
         (msgs, snapshot)
     }
 
-    /// The tail every session shares, whoever runs it: the workspace boilerplate carrying the
-    /// working role's workspace context, the skills, the Assistant's own snapshots (never for a
-    /// custom role), the board context (the Manager's) and the work unit's `<current-ticket>` block.
-    /// `role` decides every block that belongs to one role — including which workspace summary the
-    /// boilerplate carries beside the project's own files.
+    /// The tail every session shares: the workspace boilerplate with the working role's context,
+    /// the skills, the Assistant's own snapshots (never for a custom role), the board context and
+    /// the `<current-ticket>` block.
     async fn workspace_tail(
         ws: &Workspace,
         role: &Role,
@@ -1037,14 +897,10 @@ impl Session {
         if !skills.is_empty() {
             msgs.push(ChatMessage::system(skills::skills_to_prompt(&skills, ws)));
         }
-        // Assistant sessions carry the user's automation snapshot, the personal
-        // folder's shape (its immediate child folders with their file counts —
-        // never a path), the managed workspace list (the admin's Assistant
-        // only), the custom-tool catalogue and the custom-role listing (the
-        // admin's Assistant only) — the same snapshot-at-session-start contract
-        // as the board block below.
+        // Assistant sessions carry the automation snapshot, the personal folder's shape, the
+        // managed workspace list (admin only), the custom-tool catalogue and the custom-role
+        // listing (admin only) — snapshot at session start.
         if matches!(role, Role::Assistant) {
-            // A guest sees only the connections granted to it; the owner sees every one.
             let mcp_scope = if is_admin {
                 crate::mcp::McpScope::All
             } else {
@@ -1082,12 +938,10 @@ impl Session {
         msgs
     }
 
-    // Persist the `<active-models-opts>` baseline after the system prompt (re)build. Only the model
-    // ids actually rendered are recorded (fail-open: a section absent from the block gets no
-    // baseline, so a later switch of it never fires a change-info). An empty snapshot clears any
-    // baseline — at first turn nothing rendered, so there is nothing to compare against. At
-    // compaction the caller merges in the preserved baseline for sections that did not re-render
-    // and only calls this when it did.
+    // Persist the `<active-models-opts>` baseline after the system prompt (re)build: only the ids
+    // actually rendered (fail-open: a section absent from the block gets no baseline, so switching
+    // it never fires a change-info). An empty snapshot clears any baseline. At compaction the
+    // caller merges in the preserved baseline and only calls this when something re-rendered.
     async fn persist_active_models_snapshot(agent_id: &str, snapshot: &ModelSnapshot) {
         let json =
             (snapshot.image.is_some() || snapshot.video.is_some()).then(|| snapshot.to_json());
@@ -1099,8 +953,7 @@ impl Session {
         }
     }
 
-    /// Extend a freshly rendered snapshot with the preserved baseline for sections that did not
-    /// render, so a mid-session switch of that model can still surface as a change line.
+    /// Fill unrendered sections from the stored baseline, so a later switch still shows a change.
     async fn merge_active_models_snapshot(
         agent_id: &str,
         rendered: &ModelSnapshot,
@@ -1122,11 +975,8 @@ impl Session {
     }
 
     /// The message one turn writes with the blocks it carries, from the top: the activity note, the
-    /// personal-workspace report, an unreadable-message note, and — nearest the user's own text —
-    /// a later Assistant turn's machine change-info (a first turn's system prompt holds the models
-    /// instead). Only a turn's first message carries them. The session-start
-    /// `<workspace-structure>` block cannot stand in for the report: it is a shape — folder names
-    /// with counts, never a path — so it cannot say what the user just touched.
+    /// personal-workspace report, an unreadable-message note and, nearest the user's text, a later
+    /// Assistant turn's machine change-info. Only a turn's first message carries them.
     #[expect(clippy::too_many_arguments)]
     async fn turn_blocks(
         agent_id: &str,
@@ -1166,11 +1016,9 @@ impl Session {
         }
     }
 
-    /// Detect a mid-session image/video model change against the persisted baseline, driven by the
-    /// user's per-user model picks. A guest is compared only on the sides it holds a tool for, so a
-    /// model it cannot use never fires a change line. On a change, returns the message with a
-    /// change-info block prepended plus the snapshot to persist (the caller persists it only after
-    /// the message is stored); otherwise the message unchanged and no snapshot.
+    /// Detect a mid-session image/video model change against the persisted baseline. A guest is
+    /// compared only on the sides it holds a tool for. On a change, returns the message with a
+    /// change-info block prepended plus the snapshot to persist.
     async fn prepend_model_change(
         agent_id: &str,
         msg: &str,
@@ -1186,9 +1034,6 @@ impl Session {
         };
         let current = ModelSnapshot::from_user(user_name, account).await;
 
-        // Advance only the changed model(s): a model whose section never rendered must not enter
-        // the baseline through an unrelated change, or a later switch of it would fire for an id
-        // never shown.
         let mut advanced = previous.clone();
         let mut changed = Vec::new();
         if let (Some(old), Some(new)) = (previous.image.as_deref(), current.image.as_deref())
@@ -1207,8 +1052,6 @@ impl Session {
             return (msg.to_string(), None);
         }
 
-        // Both catalog fetches run concurrently (each internally timeout-bounded), so a dual switch
-        // costs one bounded wall-clock duration, not two sequential ones.
         let blocks = join_all(
             changed
                 .into_iter()
@@ -1216,15 +1059,11 @@ impl Session {
         )
         .await;
 
-        // The change-info is the newest authoritative state for the changed model(s): the caller
-        // refreshes the baseline once the message is persisted, so the next message does not
-        // re-fire it.
         (format!("{}\n\n{msg}", blocks.join("\n")), Some(advanced))
     }
 
-    /// Build a change-info block for one model: "old → new" plus the new model's capabilities from
-    /// the catalog (or its static edit nuances when the catalog is unavailable); a change-only line
-    /// otherwise.
+    /// Build a change-info block for one model: "old → new" plus its capabilities from the catalog
+    /// (or its static edit nuances); a change-only line otherwise.
     async fn model_change_block(kind: ModelKind, old: &str, new: &str) -> String {
         match crate::tools::active_models::render_section(kind, new).await {
             Some(section) => format!(
@@ -1243,9 +1082,8 @@ impl Session {
     }
 }
 
-/// Build a board-state context block for the Manager role: active tickets for the workspace, in the
-/// same style as the `list_tickets` tool. `None` for other roles or when there are no active
-/// tickets.
+/// A board-state context block for the Manager: active tickets for the workspace, in the
+/// `list_tickets` style. `None` for other roles or when nothing is active.
 async fn build_board_context(ws: &Workspace, role: &Role) -> Option<String> {
     if !matches!(role, Role::Manager) {
         return None;
@@ -1271,14 +1109,10 @@ async fn build_board_context(ws: &Workspace, role: &Role) -> Option<String> {
     Some(output)
 }
 
-/// Upper char bound for a workspace's collapsed discovery-summary line.
 const MAX_WORKSPACE_SUMMARY_CHARS: usize = 1000;
 
-/// Fetch the data for the Assistant's context blocks. Fail-open per store: an uninitialized store
-/// or a read error yields empty data, so the block is omitted — the same contract as
-/// `build_board_context`. The automation fetch, the workspace fetch, the personal-folder walk and
-/// the custom-role listing run concurrently, and the per-workspace context reads are batched via
-/// `join_all`.
+/// Fetch the data for the Assistant's context blocks. Fail-open per store: a read error yields
+/// empty data, so the block is omitted.
 async fn fetch_assistant_context(
     user_name: &str,
     is_admin: bool,
@@ -1306,8 +1140,6 @@ async fn fetch_assistant_context(
         let Ok(all) = workspaces.list().await else {
             return Vec::new();
         };
-        // Defensive: personal workspaces are never managed rows, but never
-        // let one leak into the block (or pay a context read for it).
         let managed: Vec<Workspace> = all
             .into_iter()
             .filter(|w| !w.name.starts_with("personal:"))
@@ -1327,8 +1159,6 @@ async fn fetch_assistant_context(
         if !is_admin {
             return Vec::new();
         }
-        // The store may not be up yet mid-boot: a missing store omits the
-        // block instead of panicking (fail-open, like the sibling blocks).
         if CUSTOM_ROLES.get().is_none() {
             return Vec::new();
         }
@@ -1343,8 +1173,8 @@ async fn fetch_assistant_context(
 }
 
 /// Whether the file-derived workspace context carries the account's personal memory (`MEMORY.md`):
-/// only the Assistant of the account whose personal workspace it is. No other role receives it, and
-/// a `MEMORY.md` in a managed workspace is nobody's continuity record.
+/// only the Assistant of the account whose personal workspace it is. A `MEMORY.md` in a managed
+/// workspace is nobody's continuity record.
 fn carries_personal_memory(ws: &Workspace, role: Role, user_name: &str) -> bool {
     matches!(role, Role::Assistant)
         && crate::users::is_valid_personal_user_name(user_name)
@@ -1352,8 +1182,7 @@ fn carries_personal_memory(ws: &Workspace, role: Role, user_name: &str) -> bool 
 }
 
 /// The rules every run carries, right after its opening: where it may write, and that the
-/// repository's git state is not its to touch. The admin's Assistant works outside the workspace on
-/// purpose, so it gets the frame that says so (and names what stays closed) instead.
+/// repository's git state is not its to touch. The admin's Assistant gets the frame that says so.
 fn rule_blocks(role: Role, is_admin: bool) -> Vec<ChatMessage> {
     if matches!(role, Role::Assistant) && is_admin {
         vec![ChatMessage::system(load_prompt(
@@ -1368,11 +1197,8 @@ fn rule_blocks(role: Role, is_admin: bool) -> Vec<ChatMessage> {
 }
 
 /// Compose the Assistant-only system-prompt blocks from pre-fetched data. Pure and fail-open: a
-/// block is omitted when its content is empty, and the workspace list and custom-role listing are
-/// the admin's Assistant's only. Order: automations → personal files → workspaces → custom tools →
-/// custom roles. The custom-tool block always renders (the catalogue has a brief "nothing
-/// available" form); the custom-role block is omitted when no roles exist. The caller gates on
-/// `role == Assistant` before fetching.
+/// block is omitted when its content is empty. Order: automations → personal files → workspaces →
+/// custom tools → custom roles.
 fn assistant_context_blocks(
     is_admin: bool,
     automations: &[Automation],
@@ -1412,8 +1238,6 @@ fn assistant_context_blocks(
     blocks
 }
 
-/// Render one line per automation — the `list_automations` shape plus the interval for periodic
-/// ones. `None` when there are no automations.
 fn render_automation_lines(automations: &[Automation]) -> Option<String> {
     if automations.is_empty() {
         return None;
@@ -1438,9 +1262,8 @@ fn render_automation_lines(automations: &[Automation]) -> Option<String> {
     Some(out.trim_end().to_string())
 }
 
-/// Render one entry per managed workspace — name, status, path, plus a one-line collapsed discovery
-/// summary when one exists. A workspace without a summary is still listed. Personal rows are
-/// filtered upstream in [`fetch_assistant_context`]. `None` when nothing remains.
+/// One entry per managed workspace — name, status, path, plus a collapsed discovery summary when
+/// one exists. Personal rows are filtered upstream. `None` when nothing remains.
 fn render_workspace_lines(workspaces: &[(Workspace, Option<String>)]) -> Option<String> {
     let mut out = String::new();
     for (ws, summary) in workspaces {
@@ -1459,13 +1282,11 @@ fn render_workspace_lines(workspaces: &[(Workspace, Option<String>)]) -> Option<
     (!out.is_empty()).then(|| out.trim_end().to_string())
 }
 
-/// Upper char bound for a role's collapsed prompt opening: only the opening is quoted, the full
-/// prompt being read at launch time.
+/// Bound on a role's quoted prompt opening; the full prompt is read at launch time.
 const MAX_ROLE_EXCERPT_CHARS: usize = 500;
 
-/// Render one entry per custom role: name, behaviour token and the administrator's chosen tool set
-/// on the first line, the opening of the authored prompt on the second. `None` when no roles are
-/// defined — unlike the custom-tool catalogue, this block is omitted rather than rendered empty.
+/// One entry per custom role: name, behaviour token and tool set on the first line, the opening of
+/// the authored prompt on the second. `None` when no roles are defined.
 fn render_custom_role_lines(roles: &[CustomRole]) -> Option<String> {
     if roles.is_empty() {
         return None;
@@ -1488,19 +1309,17 @@ fn render_custom_role_lines(roles: &[CustomRole]) -> Option<String> {
     Some(out.trim_end().to_string())
 }
 
-/// The opening of a role's authored prompt: whitespace collapsed to single spaces, then cut to
+/// The opening of a role's authored prompt: whitespace collapsed, then cut to
 /// [`MAX_ROLE_EXCERPT_CHARS`] on a char boundary (a role's text may be Russian) with an ellipsis.
-/// Never a model-written summary, never the rendered launch prompt.
+/// Never a model-written summary.
 fn role_prompt_excerpt(prompt: &str) -> String {
     let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     crate::util::truncate(&collapsed, MAX_ROLE_EXCERPT_CHARS)
 }
 
 /// The session-start `<workspace-structure>` picture for the user's personal folder: its immediate
-/// child folders with the number of files beneath each plus the files sitting directly in it — the
-/// material the change report watches (see [`crate::session::personal_changes`]), rendered without
-/// a single path. `None` when the name cannot address a folder, the folder does not exist, it shows
-/// nothing of the user's, or it cannot be walked (fail-open). The walk runs on the blocking pool.
+/// child folders with file counts plus the files directly in it, rendered without a single path.
+/// `None` when it shows nothing of the user's or cannot be walked.
 async fn fetch_personal_files(user_name: &str) -> Option<String> {
     if !crate::users::is_valid_personal_user_name(user_name) {
         return None;
@@ -1514,9 +1333,7 @@ async fn fetch_personal_files(user_name: &str) -> Option<String> {
     .flatten()
 }
 
-/// The discovered workspace summary the working role reads: its own, or — a custom role has no
-/// discovered context of its own — the general summary a single non-agent model call receives.
-/// `None` when no summary exists; the project's own files reach the prompt either way.
+/// The discovered workspace summary the working role reads; `None` when none exists.
 async fn lookup_workspace_context(ws: &Workspace, role: &Role) -> Option<String> {
     if matches!(role, Role::Custom) {
         return crate::prompt::stored_general_context(ws).await;
@@ -1532,18 +1349,15 @@ mod tests {
     use super::*;
 
     /// Mid-session change detection: switching image AND video models against a persisted baseline
-    /// fires one change-info per model (change-only lines — both catalog caches are seeded
-    /// fail-open, so no network I/O), returns the new snapshot for the caller to persist after the
-    /// message append, and does not re-fire once the baseline is advanced. A missing baseline is a
-    /// no-op.
+    /// fires one change-info per model and does not re-fire once advanced.
     #[tokio::test]
     #[serial_test::serial(active_models)]
     async fn prepend_model_change_detects_switch_and_refreshes_baseline() {
         let user = "test_assistant_change_user";
         crate::util::test::init_test_stores().await;
         // Empty-catalog seeds: both lookups return a fresh empty catalog with no network fetch, so
-        // the change path exercises the change-only fallback hermetically. Unlike a `None` seed
-        // (negative-cache residue), the caches stay Fresh — no cross-test coupling.
+        // the change path exercises the change-only fallback hermetically, and the caches stay
+        // Fresh.
         crate::tools::media_catalog::image::seed_cache(Some(std::sync::Arc::new(
             crate::tools::media_catalog::image::ImageCatalog::default(),
         )));
@@ -1586,8 +1400,7 @@ mod tests {
         assert!(out.ends_with("\n\nhello"));
         let new_snapshot = new_snapshot.expect("snapshot returned for persistence");
 
-        // Baseline refreshed (as the caller does after a successful append) → the same switches do
-        // not re-fire.
+        // Persist the new baseline as a caller does: the same switches must not re-fire.
         crate::session::store()
             .set_active_models(agent_id, Some(&new_snapshot.to_json()))
             .await
@@ -1612,7 +1425,6 @@ mod tests {
     async fn rewrite_message_persists_then_swaps_the_addressed_index() {
         crate::util::test::init_test_stores().await;
         let agent_id = "test_rewrite_ok";
-        // The in-memory history must mirror the store (persisted prefix).
         let seed = vec![
             ChatMessage::system("role"),
             ChatMessage::user("[IMAGE:/tmp/a.png] first"),
@@ -1626,15 +1438,12 @@ mod tests {
         session.history = seed;
         session.persisted_len = session.history.len();
 
-        // The addressed row is the ASSISTANT one: a leaked token lands in a model reply, so the
-        // rewrite must follow the index, not "the last user message".
         let outcome = session
             .rewrite_message(agent_id, 2, "rewritten".to_string())
             .await
             .unwrap();
         assert_eq!(outcome, RewriteOutcome::Rewritten);
 
-        // In-memory swap happened AFTER the durable write.
         assert_eq!(session.history[2].content, "rewritten");
         assert_eq!(
             session.history[1].content, "[IMAGE:/tmp/a.png] first",
@@ -1651,8 +1460,7 @@ mod tests {
     async fn rewrite_message_persist_failure_leaves_history_untouched() {
         crate::util::test::init_test_stores().await;
         let agent_id = "test_rewrite_persist_fail";
-        // Seed a DIFFERENT agent's row so the table is non-empty: the positional UPDATE for
-        // `agent_id` finds no row at that index — the store reports 0 rows and errors.
+        // A different agent's row: the positional UPDATE for `agent_id` finds no row at index 1.
         crate::session::store()
             .batch_append(
                 "other_agent",
@@ -1685,8 +1493,7 @@ mod tests {
     }
 
     /// A message that could not be read is written into the transcript by the conversation's own
-    /// next turn — one product line immediately ahead of that turn's message, in the same append —
-    /// and never by the listener that received it, so a running turn's bookkeeping stays its own.
+    /// next turn, never by the listener that received it.
     #[tokio::test]
     async fn an_unreadable_line_is_written_by_the_next_turn_ahead_of_its_message() {
         crate::util::test::init_test_stores().await;
@@ -1743,9 +1550,8 @@ mod tests {
     }
 
     /// The personal memory (`MEMORY.md`) is the owning account's Assistant-only continuity record:
-    /// another role in that folder gets none of it, another account's Assistant gets none of it, a
-    /// `MEMORY.md` in a managed workspace reaches nobody, and a non-agent model call carries none
-    /// either.
+    /// another role, another account's Assistant, a managed workspace and a non-agent model call
+    /// all get none of it.
     #[tokio::test]
     #[serial_test::serial(active_models)] // seeds the process-global catalog caches
     async fn personal_memory_reaches_only_the_owning_assistant() {
@@ -1771,7 +1577,6 @@ mod tests {
         }
 
         crate::util::test::init_test_stores().await;
-        // Empty catalog seeds keep the Assistant block hermetic (no network).
         crate::tools::media_catalog::image::seed_cache(Some(std::sync::Arc::new(
             crate::tools::media_catalog::image::ImageCatalog::default(),
         )));
@@ -1785,13 +1590,10 @@ mod tests {
         std::fs::write(personal.as_path().join("MEMORY.md"), MEMORY).unwrap();
         std::fs::write(personal.as_path().join("README.md"), SHARED).unwrap();
 
-        // The owner's Assistant keeps the section, unchanged.
         let assistant = context(&personal, crate::Role::Assistant, user).await;
         assert!(assistant.contains("--- MEMORY.md ---"));
         assert!(assistant.contains(MEMORY));
 
-        // Every other role in the same folder renders without it; the rest of the material still
-        // renders.
         for role in [
             crate::Role::Manager,
             crate::Role::Engineer,
@@ -1814,12 +1616,9 @@ mod tests {
             );
         }
 
-        // Another account's Assistant in that folder does not inherit it.
         let stranger = context(&personal, crate::Role::Assistant, "memory_gate_other").await;
         assert!(!stranger.contains(MEMORY));
 
-        // A managed workspace's `MEMORY.md` is nobody's continuity record, while its other context
-        // files still reach the prompt.
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("MEMORY.md"), MEMORY).unwrap();
         std::fs::write(dir.path().join("README.md"), SHARED).unwrap();
@@ -1834,7 +1633,6 @@ mod tests {
             assert!(rendered.contains(SHARED));
         }
 
-        // A non-agent model call carrying the workspace context carries none.
         let mut messages = Vec::new();
         crate::prompt::prepend_general_context(&mut messages, &personal).await;
         assert!(

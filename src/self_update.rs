@@ -1,87 +1,34 @@
-//! Self-update logic — single-instance guarding, obtaining the new version,
-//! putting it in place, and restart.
+//! Self-update: single-instance guarding, obtaining the new version, putting it in place, restart.
 //!
-//! Two modes, chosen at runtime by [`update_mode`]. A **downloaded copy**
-//! ([`UpdateMode::Downloaded`]) — a published release file, the package
-//! registry's source cache, a moved copy, or a copy whose build source is gone —
-//! downloads this system's ready-made release file, extracts it, puts it at the
-//! standard per-user location (swapping the working file in place when that is
-//! already where the copy runs from, else placing it there and taking the working
-//! file away) and restarts. A **source tree** ([`UpdateMode::SourceTree`]) runs
-//! `cargo install --path <tree> --root <temp_install> --locked --target-dir
-//! <temp_build>`, swaps, and restarts.
+//! Two modes ([`update_mode`]): a downloaded copy fetches this system's release file, extracts it,
+//! puts it at the standard per-user location and restarts; a source tree runs `cargo install --path
+//! <tree>` into a temp root, swaps and restarts. A downloaded copy also updates itself while the
+//! Autoupdate switch is on ([`auto_update_target`]).
 //!
-//! Both converge on one tail: the new file becomes the one the replacement runs
-//! from, the admin is notified, in-flight work is drained, the databases are
-//! checkpointed, and a replacement is started from that file before `exit(0)`. A
-//! running executable cannot be replaced in place on Windows, so the source-tree
-//! build lands in a temp root and is swapped in via `self_replace` (rename-aside
-//! of the running exe, copy in, deferred deletion) — the product no longer copies
-//! itself into any toolchain's directory, in either mode.
+//! Both converge on one tail ([`finalize_update_and_restart`]): drain, checkpoint the databases,
+//! remove the temp roots, release the lock, start a replacement from the new file, `exit(0)`.
+//! Windows cannot replace a running executable in place, so a source build is swapped in via
+//! `self_replace`; under the installer's systemd unit the update execs the new binary in place
+//! instead, keeping the PID so the unit and its cgroup survive ([`exec_in_place`]).
 //!
-//! Under a systemd unit there is no replacement process to start: the unit tracks this
-//! PID, so the update execs the new binary in place — same PID, same unit, same cgroup —
-//! and the service keeps running under it ([`exec_in_place`]). A unit the owner masked
-//! counts as that registration too: nothing runs under it, so the in-place exec is then
-//! only how this process replaces its own image.
+//! A downloaded update takes the release's change list down with itself
+//! ([`capture_update_announcement`]), and the new version's first start hands it to the admin's
+//! assistant as one tagged message ([`announce_update_to_assistant`]); the list is kept until a
+//! notice has actually been handed over, so a start that does not announce still announces it
+//! later, while a first install and a restart with nothing owed say nothing.
 //!
-//! A downloaded copy also updates *itself*: the periodic release check
-//! ([`run_update_availability_refresh`]) starts the very same update with no
-//! prompt while the owner's Autoupdate switch is on, and a round the restart cuts
-//! is re-driven after the boot. With the switch off the check still runs and the
-//! button offers the update. Which copies update themselves, and for which
-//! release, is the whole of [`auto_update_target`].
+//! Release contract, mirrored by the workflow and the install scripts:
+//! `{base}/releases/latest/download/version.txt` holds `<version>\n`, and a version's archive is
+//! `{base}/releases/download/v{version}/mahbot-<version>-<os>-<arch>.<ext>` (`tar.gz` on
+//! macOS/Linux, `zip` on Windows, one file at its root) with `changelog.txt` beside it.
+//! [`RELEASE_BASE_URL_ENV`] and [`UPDATE_TO_VERSION_ENV`] drive a whole update with no window from
+//! another release host, for tests only.
 //!
-//! The product is its own release host: [`RELEASE_REPO`] (`CARGO_PKG_REPOSITORY`)
-//! holds one release per version, and the release workflow, the install scripts
-//! and this file mirror one contract — the newest release's version file is
-//! `{base}/releases/latest/download/version.txt` and holds `<version>\n`; a
-//! version's archive is `{base}/releases/download/v{version}/{name}`, `{name}`
-//! being `mahbot-<version>-<os>-<arch>.<ext>` with the (`os`, `arch`) pair
-//! [`crate::util::managed_bin::host_os_arch`] returns and `tar.gz` on macOS/Linux,
-//! `zip` on Windows, holding exactly one file at its root; every release whose
-//! body lists changes carries that same text as `changelog.txt` under
-//! `releases/download/v{version}/`, and its release page
-//! (`releases/tag/v{version}`) carries it too. No hosting-service API is called —
-//! only those download URLs.
-//!
-//! A downloaded update takes that change list down with itself
-//! ([`capture_update_announcement`]), and the first start of the new version hands
-//! it to the admin's assistant as one tagged message in its ordinary queue
-//! ([`announce_update_to_assistant`]). An update that brought no usable list — a
-//! failed fetch, one made by the install scripts, a release published before the
-//! list travelled with it — is answered from the running version's release while
-//! the notice is composed; failing that too, the notice says the list is
-//! unavailable and names the release page. The captured list is kept until a
-//! notice has actually been handed over, so a start that does not announce — a
-//! build from source, an unfinished setup, a process that stops early — still
-//! announces it later. A first install and a restart of the same version with
-//! nothing owed say nothing.
-//!
-//! ## Test-only hooks
-//!
-//! [`RELEASE_BASE_URL_ENV`] and [`UPDATE_TO_VERSION_ENV`] drive a whole update
-//! with no window, from a release host other than the product's own
-//! ([`run_env_named_update`]): the version must be named outright, because a test
-//! release is published with a pre-release tag and is deliberately
-//! undiscoverable. Both are unset in every ordinary run. Moving only the base
-//! leaves the hook inert (it drives an update only for a named version) while the
-//! check — and with it the unattended trigger — reads that other host.
-//!
-//! Single-instance enforcement is an exclusive whole-file lock on `mahbot.lock`,
-//! released explicitly before the hand-off spawn — see [`acquire_lock`] and
-//! [`crate::util::lock`]. The WAL checkpoint before `exit(0)` is a clean store
-//! handoff: `std::process::exit(0)` bypasses all Rust destructors, so Turso
-//! connections are never properly closed; the TRUNCATE leaves an empty WAL, and
-//! committed data is already fsync-durable at COMMIT.
-//!
-//! ## macOS Gatekeeper safety
-//!
-//! Spawning a binary triggers async code-signing validation; deleting the spawn
-//! target during it produces empty stderr (SIGKILL by `syspolicyd`). The spawn
-//! target is always the working file the update left in place — never a temp
-//! root — and the temp roots are removed before the lock release and spawn (see
-//! [`finalize_update_and_restart`]).
+//! Single-instance enforcement is an exclusive whole-file lock on `mahbot.lock`, released before
+//! the hand-off spawn. The WAL checkpoint before `exit(0)` is a clean store handoff: `exit(0)`
+//! bypasses destructors, so TRUNCATE leaves an empty WAL and committed data is already durable.
+//! Deleting the spawn target during code-signing validation makes macOS `syspolicyd` SIGKILL the
+//! child, so the target is always the working file, never a temp root.
 
 use crate::channels::ChannelMessage;
 use crate::util::UnwrapPoison;
@@ -96,50 +43,36 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
-/// The embedded package version (`CARGO_PKG_VERSION`): authoritative for the
-/// running binary, and what a downloaded copy's self-update compares the release
-/// host's version against.
+/// The embedded package version (`CARGO_PKG_VERSION`): authoritative for the running binary and
+/// what a downloaded copy compares the release host's version against.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Environment marker the updating parent sets (to `"1"`) on the replacement
-/// instance it spawns; [`acquire_lock`] owns what it does. [`take_handoff_marker`]
-/// reads it and clears it as the first instruction of `main`, so it describes this
-/// launch alone: a `mahbot` started from a shell the instance spawned is an ordinary
-/// launch, refused at once rather than made to wait out the hand-off.
+/// Env marker the updating parent sets on the instance it spawns; [`acquire_lock`] waits on it and
+/// [`take_handoff_marker`] reads and clears it as `main`'s first instruction, so it describes this
+/// launch alone — a `mahbot` a spawned instance started from a shell is refused at once.
 const HANDOFF_ENV: &str = "MAHBOT_UPDATE_HANDOFF";
 
-/// Environment marker the updating parent sets on the replacement instance it
-/// spawns — `"1"` when the window it replaces was hidden, `"0"` otherwise — so the
-/// window opens as it was left (see `gui::app_window`). Written on every spawn,
-/// never left to inheritance: the parent may itself have come back hidden.
+/// Env marker the updating parent sets on the replacement: `"1"` when the window it replaces was
+/// hidden. Written on every spawn, never inherited — the parent may itself have come back hidden.
 const START_HIDDEN_ENV: &str = "MAHBOT_START_HIDDEN";
 
-/// The launch this marker makes open hidden: the updater's replacement of a hidden
-/// window (see [`START_HIDDEN_ENV`]).
 #[must_use]
 pub fn starts_hidden() -> bool {
     std::env::var(START_HIDDEN_ENV).is_ok_and(|value| value == "1")
 }
 
-/// How long a hand-off-marked instance waits for the previous instance to release
-/// the location before refusing ([`acquire_lock`]).
 const HANDOFF_LOCK_WAIT: Duration = Duration::from_secs(10);
 
-/// Poll interval of the hand-off wait.
 const HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Acquire an exclusive whole-file lock on `mahbot.lock` in `storage_root` (typically
-/// [`crate::config::default_config_dir`]), refusing if another instance holds it. The
-/// guard lives in `INSTANCE_LOCK` for the process lifetime and is released on termination
-/// (`exit(0)` included) unless [`FlockGuard::release`] did so first — `util::lock` owns
-/// that story.
+/// Acquire the whole-file lock on `mahbot.lock` in `storage_root`, refusing if another instance
+/// holds it; the guard lives in `INSTANCE_LOCK` for the process lifetime (`util::lock` owns that).
 ///
-/// A hand-off-marked instance (see [`HANDOFF_ENV`]) *waits* instead: the parent releases
-/// the lock before spawning, but the child can reach this point before that release is
-/// visible, and refusing would abandon a completed update's restart. The wait is bounded
-/// by [`HANDOFF_LOCK_WAIT`], then falls through to the ordinary refusal; an unmarked
-/// process is refused at once, with no sleeps. Panics if called more than once (only
-/// `main` at startup calls it).
+/// A hand-off-marked instance *waits*: the parent releases the lock before spawning, but the child
+/// can arrive before that release is visible, and refusing would abandon a completed update's
+/// restart. The wait is bounded by [`HANDOFF_LOCK_WAIT`] and then falls through to the ordinary
+/// refusal; an unmarked process is refused at once, with no sleeps. Panics if called more than once
+/// (only `main` at startup calls it).
 pub fn acquire_lock(storage_root: &Path) -> Result<()> {
     let lock_path = crate::util::lock::lock_file_path(storage_root);
 
@@ -173,9 +106,7 @@ pub fn acquire_lock(storage_root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Poll for the previous instance's release until [`HANDOFF_LOCK_WAIT`] expires,
-/// then fall back to the ordinary refusal. Reached only by a hand-off-marked
-/// instance whose immediate attempt already failed.
+/// Poll for the previous instance's release until [`HANDOFF_LOCK_WAIT`] expires, then refuse.
 fn wait_for_handoff(lock_path: &Path) -> Result<File> {
     let deadline = std::time::Instant::now() + HANDOFF_LOCK_WAIT;
     while std::time::Instant::now() < deadline {
@@ -187,42 +118,31 @@ fn wait_for_handoff(lock_path: &Path) -> Result<File> {
     Err(second_instance_refusal(lock_path))
 }
 
-/// Whether this launch is the updater's replacement of a previous instance
-/// ([`HANDOFF_ENV`]), which takes the location over rather than being a second
-/// launch of the product. Read from [`take_handoff_marker`], never from the live
-/// environment: the marker is this launch's alone.
+/// Whether this launch is the updater's replacement ([`HANDOFF_ENV`]) — this launch's alone.
 #[must_use]
 pub fn is_handoff() -> bool {
     *HANDOFF.get().unwrap_or(&false)
 }
 
-/// The hand-off fact, captured once by [`take_handoff_marker`].
 static HANDOFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-/// Read the hand-off marker and clear it from the environment, so nothing this instance starts
-/// inherits it: a `mahbot` launched from a shell it spawned would otherwise take the hand-off wait
-/// and then be refused with exit 1 instead of the ordinary "already running" at once. Called as the
-/// first instruction of `main`, where the process has one thread — the condition
-/// [`std::env::remove_var`] requires.
+/// Read the hand-off marker and clear it, so nothing this instance starts inherits it; called as
+/// `main`'s first instruction, where there is one thread.
 pub fn take_handoff_marker() {
     let _ = HANDOFF.set(read_and_clear_handoff_marker());
 }
 
-/// The read and the clear, apart from the once-per-process cell so both halves are testable.
 fn read_and_clear_handoff_marker() -> bool {
     let set = std::env::var(HANDOFF_ENV).is_ok_and(|value| value == "1");
-    // SAFETY: the caller is the first instruction of `main`, before any thread or runtime exists,
-    // so nothing can be reading the environment while it is changed.
+    // SAFETY: the caller is `main`'s first instruction, before any thread or runtime exists.
     unsafe { std::env::remove_var(HANDOFF_ENV) };
     set
 }
 
-/// The wording every instance refusal carries. It is a matched surface — the shell
-/// tool recognises a stale self-update binary by it
-/// (`shell::grep_engine::STALE_BINARY_LOCK_MSG`) — so it must not change.
+/// The wording every instance refusal carries — a matched surface
+/// (`shell::grep_engine::STALE_BINARY_LOCK_MSG`), so it must not change.
 pub(crate) const INSTANCE_REFUSAL_PREFIX: &str = "Another instance of mahbot is already running";
 
-/// The error a launch gets when another instance holds the location.
 fn second_instance_refusal(lock_path: &Path) -> anyhow::Error {
     anyhow!(
         "{INSTANCE_REFUSAL_PREFIX} (lock file: {}). \
@@ -231,22 +151,14 @@ fn second_instance_refusal(lock_path: &Path) -> anyhow::Error {
     )
 }
 
-/// Whether `error` is [`acquire_lock`]'s refusal rather than a failure of the lock
-/// itself (an unreadable directory, an OS error).
+/// Whether `error` is [`acquire_lock`]'s refusal rather than a lock failure.
 #[must_use]
 pub fn is_instance_refusal(error: &anyhow::Error) -> bool {
     error.to_string().starts_with(INSTANCE_REFUSAL_PREFIX)
 }
 
-/// Open the file (creating it if needed) and take an exclusive whole-file lock
-/// without blocking. `Ok(Some(file))` holds the lock — the caller must keep the
-/// `File` alive for its lifetime; `Ok(None)` means another handle holds it (another
-/// process, or a second descriptor here, which the kernel treats as independent);
-/// `Err` is a non-retryable OS error. A second acquisition on a path is refused
-/// here rather than waited for.
-///
-/// Callers: [`acquire_lock`], which creates the directory first, the hand-off poll,
-/// and [`reacquire_instance_lock`], which returns early while it still holds its own guard.
+/// Open the file (creating it) and take an exclusive whole-file lock without blocking; `Ok(None)`
+/// means another handle holds it — keep the `File` alive.
 fn try_acquire_lock(path: &Path) -> Result<Option<File>> {
     let file = open_lock_file(path)
         .with_context(|| format!("failed to open lock file {}", path.display()))?;
@@ -260,8 +172,6 @@ fn try_acquire_lock(path: &Path) -> Result<Option<File>> {
     }
 }
 
-/// Open (or create) the lock file with the standard options, for production and
-/// tests alike.
 fn open_lock_file(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -271,9 +181,8 @@ fn open_lock_file(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-/// A guard holding the instance lock file. [`release`](FlockGuard::release) unlocks
-/// explicitly and then closes the handle; the drop does the same at the latest.
-/// [`reacquire_instance_lock`] covers a failed spawn that leaves this process alive.
+/// A guard holding the instance lock file: [`release`](FlockGuard::release) unlocks explicitly then
+/// closes; drop does the same.
 struct FlockGuard {
     file: Option<File>,
     lock_path: PathBuf,
@@ -289,10 +198,8 @@ impl std::fmt::Debug for FlockGuard {
 }
 
 impl FlockGuard {
-    /// Release the lock: unlock the file explicitly, then close the handle.
-    /// Idempotent. The explicit unlock is what the update hand-off relies on — see
-    /// `util::lock`'s module doc for why the close-time release is not enough. A
-    /// failed unlock only warns: the close still releases the lock.
+    /// Release the lock: unlock explicitly, then close. Idempotent — the explicit unlock is what
+    /// the update hand-off relies on.
     fn release(&mut self) {
         if let Some(file) = self.file.take() {
             if let Err(e) = file.unlock() {
@@ -307,12 +214,11 @@ impl FlockGuard {
     }
 }
 
-/// Global instance lock, held for the process lifetime so [`execute_update`] can
-/// release and re-acquire it.
+/// Global instance lock, held for the process lifetime so [`execute_update`] can release and
+/// re-acquire it.
 static INSTANCE_LOCK: OnceLock<Mutex<FlockGuard>> = OnceLock::new();
 
-/// Release the instance lock so a child process can acquire it on startup: called
-/// just before spawning the replacement. No-op if unset or already released.
+/// Release the instance lock so the child can acquire it: called just before spawning.
 async fn release_instance_lock() {
     if let Some(mutex) = INSTANCE_LOCK.get() {
         let mut guard = mutex.lock().await;
@@ -320,11 +226,8 @@ async fn release_instance_lock() {
     }
 }
 
-/// Re-acquire the instance lock after a failed spawn: [`spawn_new_instance_from`]
-/// failed, the process stays alive, and it must re-claim the location. A recoverable
-/// path — it runs after every agent was cancelled and shutdown signalled, and no
-/// browser session is closed on the way out (a session ends by its own lifetime or
-/// an explicit `session stop`; see [`crate::chrome::cli_sessions`]).
+/// Re-acquire the instance lock after a failed spawn: the process stays alive and must re-claim the
+/// location.
 async fn reacquire_instance_lock() -> Result<()> {
     let mutex = INSTANCE_LOCK
         .get()
@@ -353,30 +256,21 @@ async fn reacquire_instance_lock() -> Result<()> {
     }
 }
 
-/// Where the product's own releases live: this crate's repository, one release per
-/// version — published by the release workflow, downloaded by the install scripts
-/// and by this file, so it is the single source of truth for all three.
+/// Where the product's releases live: this crate's repository, one release per version — the single
+/// source of truth.
 pub(crate) const RELEASE_REPO: &str = env!("CARGO_PKG_REPOSITORY");
 
-/// Test-only: the release base a driven update downloads from, in place of
-/// [`RELEASE_REPO`].
 const RELEASE_BASE_URL_ENV: &str = "MAHBOT_RELEASE_BASE_URL";
 
-/// Test-only: the version a driven update moves to, named outright so no
-/// newest-release lookup is needed.
 const UPDATE_TO_VERSION_ENV: &str = "MAHBOT_UPDATE_TO_VERSION";
 
-/// How long downloading this system's archive may take. Generous on purpose — tens
-/// of megabytes over a slow link — but still a hard deadline, so a stalled transfer
-/// cannot hang the update.
+/// How long downloading this system's archive may take — generous, but a hard deadline so a stalled
+/// transfer cannot hang the update.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(30);
-/// How long the host's own `sw_vers`/`getconf` answer may take ([`host_probe`]).
-/// A probe still running after this is read as one that answered nothing, which
-/// refuses nothing.
+/// How long the host's `sw_vers`/`getconf` answer may take; a probe still running counts as one
+/// that answered nothing, which refuses nothing.
 const HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The release base every download is built from — [`RELEASE_REPO`] unless
-/// [`RELEASE_BASE_URL_ENV`] moved it.
 fn release_base_url() -> String {
     std::env::var(RELEASE_BASE_URL_ENV).unwrap_or_else(|_| RELEASE_REPO.to_string())
 }
@@ -385,10 +279,8 @@ fn latest_version_url(base: &str) -> String {
     format!("{base}/releases/latest/download/version.txt")
 }
 
-/// The name of this system's archive for `version`:
-/// `mahbot-<version>-<os>-<arch>.<ext>`, `zip` on Windows and `tar.gz` elsewhere.
-/// The release workflow names the assets exactly like this and the install scripts
-/// read the same names back, so the three must stay in step.
+/// The name of this system's archive: `mahbot-<version>-<os>-<arch>.<ext>`, `zip` on Windows and
+/// `tar.gz` elsewhere.
 fn asset_name(version: &semver::Version, os: &str, arch: &str) -> String {
     let extension = if os == "windows" { "zip" } else { "tar.gz" };
     format!("mahbot-{version}-{os}-{arch}.{extension}")
@@ -401,32 +293,25 @@ fn asset_url(base: &str, version: &semver::Version, os: &str, arch: &str) -> Str
     )
 }
 
-/// The floors the published files are built against: the deployment target both
-/// macOS legs pass to the compiler, the glibc of the Linux base, and the Windows
-/// build each Windows file is for (1809 on x86_64, Windows 11 on ARM — every Windows
-/// 10 on ARM is below the ARM64 file). A system below its floor has no file that can
-/// load, so it is refused like an os/arch with none published. The macOS and Linux
-/// floors are shared with every other prebuilt artifact (`ffmpeg`), because a
-/// checksum-correct archive that needs a newer system still cannot start.
+/// The floors the published files are built against: the macOS deployment target, the Linux base's
+/// glibc, and the Windows build each file is for (1809 on x86_64, Windows 11 on ARM — every
+/// Windows 10 on ARM is below the ARM64 file). Below its floor a system is refused like an os/arch
+/// with none.
 pub(crate) const MACOS_FLOOR: (u32, u32) = (14, 0);
 pub(crate) const GLIBC_FLOOR: (u32, u32) = (2, 35);
 const WINDOWS_X86_64_FLOOR: u32 = 17_763;
 const WINDOWS_ARM64_FLOOR: u32 = 22_000;
 
-/// The opening of every refusal for a system with no published file for it — the
-/// same words both install scripts begin theirs with.
+/// The opening of every refusal for a system with no published file — the words both install
+/// scripts begin theirs with.
 const NO_RELEASE_FILE: &str = "MahBot has no file for this system";
 
-/// The refusal for a Linux host with no glibc at all: a file built for glibc has
-/// nothing to load against there. `install.sh` prints these words too.
+/// The refusal for a Linux host with no glibc at all; `install.sh` prints these words too.
 const NO_GLIBC_FOUND: &str =
     "the released Linux files are built for glibc, and no glibc was found on this system";
 
-/// The plain reason this system has no published release file for it, or `None`
-/// when it has one: the floors above and, on Linux, the musl loader
-/// ([`crate::util::managed_bin::linux_host_is_musl`]). Only what the host actually
-/// answers is consulted — one that does not answer is not refused — and the install
-/// scripts refuse the same systems, so no file is ever put in place that cannot load.
+/// The plain reason this system has no published release file, or `None` when it has one: the
+/// floors above and, on Linux, the musl loader.
 async fn absent_release_file() -> Option<String> {
     if cfg!(target_os = "linux") {
         let report = host_probe("getconf", &["GNU_LIBC_VERSION"]).await;
@@ -452,8 +337,6 @@ async fn absent_release_file() -> Option<String> {
     }
     if cfg!(target_os = "windows") {
         let (floor, requirement) = if cfg!(target_arch = "aarch64") {
-            // Every Windows 10 on ARM — below Windows 11's own first build — is below
-            // the ARM64 file.
             (WINDOWS_ARM64_FLOOR, "Windows 11 on ARM")
         } else {
             (WINDOWS_X86_64_FLOOR, "Windows 10 version 1809")
@@ -467,35 +350,30 @@ async fn absent_release_file() -> Option<String> {
     None
 }
 
-/// The Windows build this host runs, when it can be read: `RtlGetVersion`, not
-/// `GetVersionExW`, which reports Windows 8's version for an image carrying no
-/// compatibility manifest (this one does not), and every published Windows file is
-/// newer than that. `None` when it cannot be read — nothing is refused on a guess.
+/// The Windows build this host runs, when readable: `RtlGetVersion`, not `GetVersionExW`, which
+/// reports Windows 8 for an image with no manifest.
 #[cfg(windows)]
 fn windows_build() -> Option<u32> {
     use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 
-    // SAFETY: every field is an integer or a fixed array of them, so all-zero is a
-    // valid value; the size field below is what the call reads.
+    // SAFETY: every field is an integer or a fixed array of them, so all-zero is valid.
     let mut info = unsafe { std::mem::zeroed::<OSVERSIONINFOW>() };
     info.dwOSVersionInfoSize =
         u32::try_from(std::mem::size_of_val(&info)).expect("a struct of a few words");
-    // SAFETY: `info` is a live, zeroed, correctly sized `OSVERSIONINFOW`, and the
-    // call fills exactly the words its size field describes.
+    // SAFETY: `info` is a live, zeroed, correctly sized `OSVERSIONINFOW`, and the call fills
+    // exactly the words its size field describes.
     let status = unsafe { RtlGetVersion(&raw mut info) };
     (status == 0 && info.dwBuildNumber != 0).then_some(info.dwBuildNumber)
 }
 
-/// Not Windows: there is no Windows build here to read.
 #[cfg(not(windows))]
 fn windows_build() -> Option<u32> {
     None
 }
 
-/// Ask the host what it is the way the install scripts ask it (`sw_vers`,
-/// `getconf`): the trimmed stdout when it exits successfully, and nothing at all
-/// otherwise — including when it does not answer in time.
+/// Ask the host what it is the way the install scripts do (`sw_vers`, `getconf`): the trimmed
+/// stdout, or nothing — including on timeout.
 async fn host_probe(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = tokio::process::Command::new(program);
     #[cfg(windows)]
@@ -508,10 +386,8 @@ async fn host_probe(program: &str, args: &[&str]) -> Option<String> {
     (output.status.success() && !text.is_empty()).then_some(text)
 }
 
-/// Whether `version` (`major[.minor[…]]`) is below `floor`. Parts are whole numbers —
-/// a minor of 4 is not four tenths of 2.35 — a missing minor counts as zero, and a
-/// part that is not a whole number is a version this cannot compare: below the floor,
-/// as the install script's own check refuses it.
+/// Whether `version` is below `floor`: whole-number parts, a missing minor is zero, a non-numeric
+/// part is below.
 fn version_below_floor(version: &str, floor: (u32, u32)) -> bool {
     let mut parts = version.trim().split('.');
     let major = parts.next().and_then(|part| part.parse::<u32>().ok());
@@ -525,25 +401,19 @@ fn version_below_floor(version: &str, floor: (u32, u32)) -> bool {
     }
 }
 
-/// Whether a `getconf GNU_LIBC_VERSION` report names glibc at all: another libc's
-/// report names none, and neither does no report.
+/// Whether a `getconf GNU_LIBC_VERSION` report names glibc at all.
 fn names_glibc(report: &str) -> bool {
     report.starts_with("glibc ")
 }
 
-/// Which of the two ways a Linux host has no published file for it its own answers
-/// amount to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinuxRefusal {
     GlibcBelowFloor,
     NoGlibc,
 }
 
-/// The refusal a Linux host's own answers amount to, or `None` when the published
-/// file is one it can load: a glibc at or above [`GLIBC_FLOOR`] loads, one below it
-/// does not. A host naming no glibc — another libc's report, or no answer at all — is
-/// judged by musl's loader being there, the check the vendor installers make: musl
-/// beside glibc is not a musl system. A host with neither is not refused.
+/// The refusal a Linux host's answers amount to, or `None` when the file can load: glibc at or
+/// above [`GLIBC_FLOOR`] loads; no glibc is judged by musl's loader.
 fn linux_refusal(report: Option<&str>, musl_loader: bool) -> Option<LinuxRefusal> {
     if report.is_some_and(glibc_below_floor) {
         return Some(LinuxRefusal::GlibcBelowFloor);
@@ -551,8 +421,7 @@ fn linux_refusal(report: Option<&str>, musl_loader: bool) -> Option<LinuxRefusal
     (!report.is_some_and(names_glibc) && musl_loader).then_some(LinuxRefusal::NoGlibc)
 }
 
-/// Whether a `getconf GNU_LIBC_VERSION` report names a glibc below the floor. A
-/// report this does not recognise is not a refusal.
+/// Whether a report names a glibc below the floor. An unrecognised report is not a refusal.
 fn glibc_below_floor(report: &str) -> bool {
     report
         .strip_prefix("glibc ")
@@ -564,11 +433,9 @@ fn current_version() -> Result<semver::Version> {
         .with_context(|| format!("embedded version {VERSION} is not valid semver"))
 }
 
-/// The version a driven update was told to move to, when it named one other than the
-/// running version — `None` in every ordinary run. Read by both the availability
-/// check and the update itself, so a driven update cannot be shown one version and
-/// given another. Taken in either spelling: the release's mark carries the `v`
-/// (`v0.7.0`), the version itself and every URL built from it do not.
+/// The version a driven update was told to move to. Both the check and the update read it, so a
+/// driven update cannot be shown one version and given another; either spelling, with or without
+/// the `v`.
 #[must_use]
 fn update_target_override() -> Option<semver::Version> {
     let named = std::env::var(UPDATE_TO_VERSION_ENV).ok()?;
@@ -578,10 +445,8 @@ fn update_target_override() -> Option<semver::Version> {
     (named != current).then_some(named)
 }
 
-/// HTTP client for the release check: a descriptive User-Agent and a short timeout so
-/// a hung network never stalls the refresh loop for long. A build failure surfaces as
-/// `Err`; both callers tolerate it and report it, and the periodic one retries on its
-/// next tick.
+/// HTTP client for the release check: a descriptive User-Agent and a short timeout so a hung
+/// network never stalls the refresh loop.
 fn release_http_client() -> Result<&'static reqwest::Client> {
     /// Short: this is a check, and the tick retries anyway.
     const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -602,10 +467,9 @@ fn release_http_client() -> Result<&'static reqwest::Client> {
         .map_err(|e| anyhow!("{e}"))
 }
 
-/// The newest published version held by the release host's version file. A version
-/// carrying a pre-release part is ignored (`Ok(None)`): a test release is published
-/// that way and must never be discovered by an ordinary copy. A malformed body and a
-/// network failure both surface as `Err`, which callers tolerate silently.
+/// The newest published version held by the release host's version file; a pre-release part is
+/// ignored (`Ok(None)`), so a test release is never discovered. A malformed body and a network
+/// failure are `Err`, which callers tolerate silently.
 async fn fetch_latest_release_version() -> Result<Option<semver::Version>> {
     let url = latest_version_url(&release_base_url());
     let response = release_http_client()?
@@ -626,20 +490,16 @@ async fn fetch_latest_release_version() -> Result<Option<semver::Version>> {
     discoverable_version(&body)
 }
 
-/// The version a version file's body names, or `None` when it names a test release: a
-/// pre-release is never offered to an ordinary copy, which keeps test releases from
-/// reaching anybody who did not ask for one (a driven update names it outright
-/// through [`UPDATE_TO_VERSION_ENV`]).
+/// The version a version file's body names, or `None` when it names a test release — never offered
+/// to an ordinary copy.
 fn discoverable_version(body: &str) -> Result<Option<semver::Version>> {
     let version = semver::Version::parse(body.trim())
         .context("the newest release version file does not hold a version")?;
     Ok(version.pre.is_empty().then_some(version))
 }
 
-/// Check the product's own release host for a newer version of itself: `Ok(Some)` when
-/// one is published, `Ok(None)` when up to date, `Err` on a failed check (the caller
-/// retries later — a failed check is never a user-visible error). A version named
-/// through [`UPDATE_TO_VERSION_ENV`] is reported as-is, with no lookup at all.
+/// Check the release host for a newer version: `Ok(Some)` when one is published, `Ok(None)` when up
+/// to date, `Err` on a failed check.
 async fn check_download_update() -> Result<Option<semver::Version>> {
     if let Some(named) = update_target_override() {
         return Ok(Some(named));
@@ -650,24 +510,16 @@ async fn check_download_update() -> Result<Option<semver::Version>> {
     Ok((latest > current_version()?).then_some(latest))
 }
 
-/// How the running binary was obtained — selects the self-update strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UpdateMode {
     SourceTree,
     Downloaded,
 }
 
-/// Classify the update mode from a manifest-directory probe (`CARGO_MANIFEST_DIR`).
-///
-/// The probe cannot simply look for `Cargo.toml`: the package registry extracts its
-/// crates into `$CARGO_HOME/registry/src` and `$CARGO_HOME/git/checkouts`, both of
-/// which contain one. So: the registry's source-cache layout (`registry/src` or
-/// `git/checkouts` as path segments; CARGO_HOME may be custom, so no `.cargo` prefix
-/// is required) means a downloaded copy, and is checked *first* because cargo's
-/// `git/checkouts` entries are full non-bare clones with a real `.git` directory;
-/// then `.git` at the manifest dir, or a reachable `Cargo.toml` (a source-tarball
-/// extract or a moved checkout still rebuilds fine), means a working tree; with no
-/// source at all the build source is gone, so the ready-made file is the only way forward.
+/// Classify the update mode from a manifest-directory probe: it cannot just look for `Cargo.toml`,
+/// which the registry's `$CARGO_HOME/registry/src` and `git/checkouts` also hold — so the
+/// source-cache layout means a downloaded copy, checked *first* because those entries are full
+/// clones with a real `.git`.
 fn classify_update_mode(manifest_dir: &Path) -> UpdateMode {
     if is_registry_source_cache(manifest_dir) {
         return UpdateMode::Downloaded;
@@ -682,9 +534,8 @@ fn classify_update_mode(manifest_dir: &Path) -> UpdateMode {
     }
 }
 
-/// Whether `manifest_dir` is the package registry's own source cache — a build from
-/// source whose update strategy is nonetheless "download". The layout is matched as
-/// adjacent path segments, separator-agnostic (Windows uses backslashes).
+/// Whether `manifest_dir` is the package registry's source cache — a source build whose strategy is
+/// nonetheless "download".
 fn is_registry_source_cache(manifest_dir: &Path) -> bool {
     let mut prev: Option<&std::ffi::OsStr> = None;
     for component in manifest_dir.components() {
@@ -701,62 +552,49 @@ fn is_registry_source_cache(manifest_dir: &Path) -> bool {
     false
 }
 
-/// Whether this binary is one of the product's ready-made published files. A
-/// checkout, a source-tarball extract and the package registry's source cache all
-/// keep a build source and none was delivered by the release pipeline — even though
-/// the registry cache updates by downloading. Bound once: the Settings page asks on
-/// every frame and the answer cannot change while the process runs.
+/// Whether this binary is one of the product's published files. A checkout, a source-tarball
+/// extract and the registry's cache all keep a build source. Bound once: the Settings page asks
+/// every frame.
 pub(crate) fn is_published_copy() -> bool {
     static PUBLISHED: OnceLock<bool> = OnceLock::new();
     *PUBLISHED.get_or_init(|| is_published_copy_at(Path::new(env!("CARGO_MANIFEST_DIR"))))
 }
 
-/// [`is_published_copy`] for a manifest-directory probe: the mode says the file was
-/// downloaded, minus the one source build that also downloads — the registry cache.
 fn is_published_copy_at(manifest_dir: &Path) -> bool {
     classify_update_mode(manifest_dir) == UpdateMode::Downloaded
         && !is_registry_source_cache(manifest_dir)
 }
 
-/// Determine how the running binary was installed — see [`UpdateMode`]. Bound once, for the same
-/// reason as [`is_published_copy`].
+/// Determine how the binary was installed — see [`UpdateMode`]. Bound once, like
+/// [`is_published_copy`].
 #[must_use]
 pub(crate) fn update_mode() -> UpdateMode {
     static MODE: OnceLock<UpdateMode> = OnceLock::new();
     *MODE.get_or_init(|| classify_update_mode(Path::new(env!("CARGO_MANIFEST_DIR"))))
 }
 
-/// A point-in-time snapshot of the shared availability cache, passed by value to pure
-/// predicates like [`should_show_update`] so they read a consistent view instead of
-/// observing intermediate writes.
+/// A point-in-time snapshot of the availability cache, passed by value so pure predicates read a
+/// consistent view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UpdateAvailability {
-    /// Mode-aware: always true for a source copy, true for a downloaded one only once
-    /// the release host has a newer version.
+    /// Mode-aware: always true for a source copy, else true only once a newer release exists.
     pub(crate) available: bool,
     pub(crate) in_progress: bool,
 }
 
-/// Process-local, single-source-of-truth cache of self-update availability and
-/// progress, read by the GUI (button, tooltip, finalize guards) and the chat menu so the
-/// surfaces cannot diverge. Reset implicitly on boot, so an already-installed
-/// update is never advertised across a restart and a release whose unattended attempt
-/// failed is tried once more by the fresh process.
+/// Process-local cache of availability and progress, read by the GUI and the chat menu so the
+/// surfaces cannot diverge; reset on boot.
 struct UpdateCache {
-    /// Seeded by [`update_cache`], then written by [`refresh_update_cache`], which
-    /// never touches `in_progress`.
+    /// Seeded by [`update_cache`]; only [`refresh_update_cache`] writes it.
     available: AtomicBool,
-    /// The newest published version a downloaded copy found — the GUI's "Update MahBot
-    /// to vX" tooltip. `None` for a source copy, and for a downloaded one that is up to
-    /// date or not yet checked.
+    /// The newest published version a downloaded copy found — the GUI's tooltip. `None` for a
+    /// source copy or an up-to-date one.
     latest: std::sync::Mutex<Option<semver::Version>>,
-    /// Claimed atomically by the triggers (see [`claim_update_start`]), kept set by
-    /// [`execute_update`] and cleared by it on failure; a successful update exits.
+    /// Claimed atomically by the triggers, kept set by [`execute_update`] and cleared by it on
+    /// failure.
     in_progress: AtomicBool,
-    /// The release whose own unattended attempt failed, written by that trigger alone:
-    /// no later check attempts it again nor anything not strictly newer, which keeps a
-    /// release that downloads but does not install from re-draining the product on
-    /// every tick (see [`auto_update_target`]).
+    /// The release whose own unattended attempt failed: no later check attempts it, so a release
+    /// that downloads but does not install cannot re-drain the product every tick.
     auto_failed: std::sync::Mutex<Option<semver::Version>>,
 }
 
@@ -780,39 +618,27 @@ pub(crate) fn update_availability() -> UpdateAvailability {
     }
 }
 
-/// The newest published version a downloaded copy found (see
-/// [`refresh_update_cache`]).
 #[must_use]
 pub(crate) fn update_latest() -> Option<semver::Version> {
     update_cache().latest.lock().unwrap_poison().clone()
 }
 
-/// Whether an update is currently in flight (download/build running, the finalizing
-/// window inclusive).
 #[must_use]
 pub(crate) fn update_in_progress() -> bool {
     update_availability().in_progress
 }
 
-/// The release whose own unattended attempt failed, if any (see
-/// [`auto_update_target`]): `None` for every release a *manual* attempt failed for —
-/// only the unattended trigger's own failures are remembered.
 #[must_use]
 fn auto_failed_version() -> Option<semver::Version> {
     update_cache().auto_failed.lock().unwrap_poison().clone()
 }
 
-/// Remember the release the unattended trigger's own attempt failed for, so no later
-/// check in this process retries it (see [`auto_update_target`]).
 fn record_auto_update_failure(version: &semver::Version) {
     *update_cache().auto_failed.lock().unwrap_poison() = Some(version.clone());
 }
 
-/// Claim the shared in-progress flag for an update about to run, `false` when one
-/// already runs. Every trigger claims here before [`execute_update`], so an update can
-/// never start twice — neither from two of the same kind nor from two different ones —
-/// and the loser stands down instead of reporting the collision [`execute_update`]
-/// would return. [`execute_update`] keeps the flag set and clears it on failure.
+/// Claim the shared in-progress flag, `false` when an update already runs: every trigger claims
+/// here, so an update never starts twice.
 pub(crate) fn claim_update_start() -> bool {
     update_cache()
         .in_progress
@@ -820,17 +646,15 @@ pub(crate) fn claim_update_start() -> bool {
         .is_ok()
 }
 
-/// Pure visibility predicate for the `/update` menu entry: offered when the cached
-/// availability says so. The menu reflects the cache and issues no request per
-/// refresh; the GUI button reads [`update_availability`] directly.
+/// Pure visibility predicate for the `/update` menu entry: offered when the cached availability
+/// says so.
 #[must_use]
 pub(crate) fn should_show_update(availability: UpdateAvailability) -> bool {
     availability.available
 }
 
-/// Write the release check's finding into the shared cache and tell the GUI when it
-/// changed — the update button must appear when the check finds a release, not at the
-/// next unrelated repaint.
+/// Write the check's finding into the shared cache and tell the GUI when it changed — the button
+/// must appear at once, not at the next repaint.
 fn set_availability(latest: Option<semver::Version>) {
     let cache = update_cache();
     let available = latest.is_some();
@@ -848,12 +672,9 @@ fn set_availability(latest: Option<semver::Version>) {
     }
 }
 
-/// Refresh the shared update-availability cache once. A source copy seeds
-/// `available = true` (idempotent, no network). A downloaded copy runs the release
-/// check, keeping the last-known availability on a transient failure so a network blip
-/// never hides a discovered update. While an update is in flight the check is skipped
-/// outright — a long download would otherwise waste a request per tick — and
-/// `in_progress` is re-checked after the await so the result cannot clobber it.
+/// Refresh the availability cache once: a source copy seeds `available = true`; a downloaded one
+/// runs the check, keeping the last-known value on a transient failure. In-flight updates skip it,
+/// and `in_progress` is re-checked after the await.
 async fn refresh_update_cache() {
     let cache = update_cache();
     match update_mode() {
@@ -879,22 +700,18 @@ async fn refresh_update_cache() {
     }
 }
 
-/// Wakes [`run_update_availability_refresh`] for a tick now. A nudge arriving before
-/// the loop waits is kept until it does.
+/// Wakes [`run_update_availability_refresh`] for a tick now; a nudge arriving before the loop waits
+/// is kept.
 static TICK_NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// Run an availability tick now instead of at the next interval: what re-enabling the
-/// Autoupdate switch does, so its promise holds without a restart.
+/// Run an availability tick now: what re-enabling the Autoupdate switch does.
 pub(crate) fn nudge_update_tick() {
     TICK_NOW.notify_one();
 }
 
-/// Periodic refresh of the shared update-availability cache, and the unattended update
-/// of a downloaded copy. Spawned from the background task set (cancellable via the
-/// global shutdown token), it ticks at once — so a fresh downloaded copy is not hidden
-/// until the first interval — then every 10 minutes, or at once when
-/// [`nudge_update_tick`] asks. Every tick is also what gives
-/// [`start_automatic_update_if_found`] the finding it decides on.
+/// Periodic refresh of the availability cache, and the unattended update of a downloaded copy: at
+/// once (so a fresh copy does not wait an interval for its first answer), then every 10 minutes or
+/// on a nudge.
 pub async fn run_update_availability_refresh() {
     loop {
         refresh_update_cache().await;
@@ -910,21 +727,13 @@ pub async fn run_update_availability_refresh() {
     }
 }
 
-/// How long an unattended update waits for the product to come fully up — the stores,
-/// the channels and the notification path — so an early failure is reportable.
+/// How long an unattended update waits for the product to come fully up, so an early failure is
+/// reportable.
 const UNATTENDED_SETTLE: Duration = Duration::from_secs(15);
 
-/// The release this copy must move to by itself, if any — the whole rule of the
-/// unattended trigger, pure so it can be read and tested as one thing.
-///
-/// Never a trigger: a copy built from a working tree ([`UpdateMode::SourceTree`]),
-/// since installing there rebuilds that tree — possibly from half-finished edits, and
-/// again on every check while the tree is there; a version named through
-/// [`UPDATE_TO_VERSION_ENV`] (`named`), which is the hook's own update and must not be
-/// raced; a release the availability flag offers that is not newer than the running
-/// version, the flag being permanently true on a source copy; and a release no newer
-/// than one whose own attempt already failed (`failed`), which keeps a release that
-/// downloads but does not install from re-draining the product on every tick.
+/// The release this copy must move to by itself, if any: never a working tree (installing rebuilds
+/// it), a version named through [`UPDATE_TO_VERSION_ENV`], or one not newer than the running
+/// version or than a failed attempt.
 fn auto_update_target(
     mode: UpdateMode,
     named: bool,
@@ -944,12 +753,11 @@ fn autoupdate_enabled() -> bool {
     crate::config::flag_on(crate::config::CONFIG.autoupdate().as_deref())
 }
 
-/// The unattended trigger: run the release check's finding by itself, after every
-/// availability refresh. The update it starts is the ordinary one in full — same
-/// download, drain, checkpoint, restart and recovery — nobody pressed anything.
+/// The unattended trigger: run the check's finding after every availability refresh; the update it
+/// starts is the ordinary one in full.
 async fn start_automatic_update_if_found() {
-    // Off means nothing installs itself; the check keeps running, so the button still
-    // reports the release, and an update in flight is never cancelled here.
+    // Off means nothing installs itself; the check keeps running, so the button still reports the
+    // release.
     if !autoupdate_enabled() {
         return;
     }
@@ -969,22 +777,18 @@ async fn start_automatic_update_if_found() {
         return;
     };
 
-    // The product must be fully up before an unattended attempt starts, so an early
-    // failure is reportable rather than lost.
+    // The product must be fully up before an unattended attempt starts, so an early failure is
+    // reportable.
     if !crate::shutdown::sleep_or_shutdown_or_drain(UNATTENDED_SETTLE).await {
         return;
     }
-    // Losing the claim to an update that started meanwhile is not a failure: nothing
-    // is reported and the release is not remembered as failed.
+    // Losing the claim to an update that started meanwhile is not a failure: nothing is reported
+    // and the release is not remembered.
     if !claim_update_start() {
         return;
     }
-    // Detached, like the environment-driven hook: the update owns the drain hand-off
-    // and must outlive the shutdown token it triggers itself, while this loop is
-    // cancelled by exactly that token. The attempt is pinned to `target`, and
-    // [`execute_update`] remembers that release as failed before clearing the
-    // in-progress flag, so the next check can neither retry it nor start another
-    // attempt in between.
+    // Detached, like the environment hook: the update owns the drain hand-off and must outlive the
+    // shutdown token it triggers. The attempt is pinned to `target`.
     tokio::spawn(async move {
         if let Err(e) = execute_update(Some(&target)).await {
             error!(error = %e, "The automatic update did not complete");
@@ -993,38 +797,27 @@ async fn start_automatic_update_if_found() {
     });
 }
 
-/// Global mutex ensuring only one update runs at a time: a second trigger gets an
-/// immediate error via [`try_lock`](Mutex::try_lock).
+/// Global mutex ensuring only one update runs at a time: a second trigger gets an immediate error.
 static UPDATE_MUTEX: Mutex<()> = Mutex::const_new(());
 
-/// The build from this working tree is done; the restart is reported by
-/// [`UPDATE_RESTART_MSG`].
 pub(crate) const UPDATE_BUILD_COMPLETE_MSG: &str = "✅ Build complete.";
 
-/// The downloaded file is in place; the restart is reported by
-/// [`UPDATE_RESTART_MSG`].
 pub(crate) const UPDATE_DOWNLOAD_COMPLETE_MSG: &str = "✅ Update downloaded and put in place.";
 
-/// Sent as the restart phase begins — nothing has restarted yet when this goes out.
 pub(crate) const UPDATE_RESTART_MSG: &str =
     "🔄 Waiting for work in progress to finish before the restart…";
 
-/// `config_kv` keys of the update notice's durable state. Owned by this subsystem —
-/// preserved by the config store's orphan purge.
+/// `config_kv` keys of the update notice's durable state, preserved by the config store's orphan
+/// purge.
 pub(crate) const UPDATE_LAST_RUN_VERSION_KV_KEY: &str = "update_last_run_version";
 pub(crate) const UPDATE_PENDING_CHANGELOG_KV_KEY: &str = "update_pending_changelog";
 
-/// The change list captured during an update, waiting for the first start of the
-/// version it belongs to.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct PendingChangelog {
     version: String,
-    /// `None` when the update could not take the list down: the start asks the release
-    /// for it again while composing the notice.
     changes: Option<String>,
 }
 
-/// What a start must do about the update notice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpdateNotice {
     Unchanged,
@@ -1032,16 +825,11 @@ enum UpdateNotice {
     Announce,
 }
 
-/// The whole rule of which starts produce an update notice.
-///
-/// A restart of the same version says nothing — unless the update left a list for it,
-/// so a start that stopped between composing the notice and handing it over is
-/// repeated rather than silenced. A build from source never announces, whatever its
-/// version string says, and keeps what the update left for a copy that can show it. An
-/// installation that has not finished setup records a first install, because there is
-/// no assistant to tell, but an update it was *given* waits — neither version nor list
-/// is touched, so the first start after setup announces it. A published copy with
-/// finished setup announces, including over a version record an older build wrote.
+/// Which starts produce an update notice. A restart of the same version says nothing — unless the
+/// update left a list for it, so a start that stopped between composing and handing over is
+/// repeated rather than silenced. A source build never announces; an unfinished setup records a
+/// first install but an update it was *given* waits; a published copy with finished setup
+/// announces.
 fn update_notice_action(
     last_run: Option<&str>,
     current: &str,
@@ -1072,8 +860,6 @@ fn update_notice_action(
     }
 }
 
-/// Write the version this start runs from, reporting a failed write rather than hiding
-/// it: the caller decides whether its own contract can go on.
 async fn record_notice_state(store: &crate::config_db::ConfigStore, version: &str) -> bool {
     match store.set_kv(UPDATE_LAST_RUN_VERSION_KV_KEY, version).await {
         Ok(()) => true,
@@ -1084,8 +870,6 @@ async fn record_notice_state(store: &crate::config_db::ConfigStore, version: &st
     }
 }
 
-/// The change list captured for `version`, when the record belongs to it: an
-/// unparseable one is the only case treated as absent.
 fn pending_changelog_from_str(raw: &str, version: &str) -> Option<PendingChangelog> {
     let pending: PendingChangelog = match serde_json::from_str(raw) {
         Ok(pending) => pending,
@@ -1097,9 +881,8 @@ fn pending_changelog_from_str(raw: &str, version: &str) -> Option<PendingChangel
     (pending.version == version).then_some(pending)
 }
 
-/// The change list captured for `version`, when the record belongs to it; one of
-/// another version is left in place for a release that may still start. A failed read
-/// is an error, so the caller settles nothing on this start.
+/// The change list captured for `version`, when the record belongs to it; one of another version is
+/// left for a release that may still start.
 async fn pending_changelog(
     store: &crate::config_db::ConfigStore,
     version: &str,
@@ -1110,9 +893,8 @@ async fn pending_changelog(
     Ok(pending_changelog_from_str(&raw, version))
 }
 
-/// The notice itself: one self-contained, tagged block carrying the version and the
-/// release's change list, or — with no list to carry — the plain statement that it is
-/// unavailable and the release page it can be read on.
+/// The notice itself: one self-contained, tagged block carrying the version and the change list, or
+/// — with no list — the statement that it is unavailable and the release page.
 fn update_notice_text(version: &str, changes: Option<&str>, release_page: &str) -> String {
     match changes {
         Some(changes) => crate::prompt::substitute(
@@ -1126,11 +908,8 @@ fn update_notice_text(version: &str, changes: Option<&str>, release_page: &str) 
     }
 }
 
-/// Tell the admin's assistant once that the product was updated to this version,
-/// carrying that release's change list. Called once at daemon start, after the message
-/// pipeline is up: the notice enters the assistant's ordinary queue exactly as a
-/// message from the owner does. See [`settle_update_notice`] for what this start may
-/// and may not settle.
+/// Tell the admin's assistant once that the product was updated, carrying that release's change
+/// list; called after the pipeline is up.
 pub async fn announce_update_to_assistant() {
     settle_update_notice(
         crate::config_db::store(),
@@ -1149,10 +928,8 @@ pub async fn announce_update_to_assistant() {
     .await;
 }
 
-/// One start's whole notice flow: read the durable state, decide what this start owes,
-/// obtain the change list the update did not bring, hand the notice over, and only then
-/// record the version and drop the list. Store, fetch and delivery come from the caller
-/// so the flow is exercisable without the global store, the network and the queue.
+/// One start's whole notice flow: read the durable state, decide what this start owes, obtain the
+/// list the update did not bring, hand the notice over, then record the version.
 async fn settle_update_notice(
     store: &crate::config_db::ConfigStore,
     version: &str,
@@ -1161,8 +938,7 @@ async fn settle_update_notice(
     fetch_changes: impl AsyncFnOnce(&str) -> Option<String>,
     deliver: impl FnOnce(String),
 ) {
-    // Both reads settle what this start owes, so a failed one settles nothing: nothing
-    // recorded, nothing dropped, and the next start decides again.
+    // Both reads settle what this start owes, so a failed one settles nothing.
     let last_run = match store.get_kv(UPDATE_LAST_RUN_VERSION_KV_KEY).await {
         Ok(last_run) => last_run,
         Err(e) => {
@@ -1189,13 +965,10 @@ async fn settle_update_notice(
     ) {
         UpdateNotice::Unchanged => {}
         UpdateNotice::RecordSilently => {
-            // Its outcome is only load-bearing where a notice follows; a failed write
-            // is retried at the next start.
             record_notice_state(store, version).await;
         }
         UpdateNotice::Announce => {
             let release_page = release_page_url(&release_base_url(), version);
-            // Only a record belonging to this version is spent at the end.
             let captured = pending.is_some();
             let changes = match pending.and_then(|pending| pending.changes) {
                 Some(changes) => Some(changes),
@@ -1214,9 +987,8 @@ async fn settle_update_notice(
                 &release_page,
             ));
             info!(version, "Told the admin assistant about the update");
-            // The once-only record goes down only after the hand-over, and the list
-            // only after the record: a start stopping in between repeats the notice,
-            // the lesser fault than silence.
+            // The once-only record goes down only after the hand-over, and the list after the
+            // record: a start stopping in between repeats the notice.
             if !record_notice_state(store, version).await {
                 return;
             }
@@ -1227,12 +999,11 @@ async fn settle_update_notice(
     }
 }
 
-/// The release's change list, read while the notice is composed: the second and last
-/// time it is asked for, so a fetch that failed before the restart does not decide what
-/// the notice says.
+/// The release's change list, read while the notice is composed: a fetch that failed before the
+/// restart does not decide what it says.
 async fn changelog_at_notice_time(version: &str) -> Option<String> {
-    // The client's own deadline is the update transport's generous one; what bounds
-    // this read is [`CHANGELOG_TIMEOUT`] inside the fetch.
+    // The client's own deadline is the update transport's generous one; what bounds this read is
+    // [`CHANGELOG_TIMEOUT`] inside the fetch.
     let client = match crate::util::http::build_download_client(DOWNLOAD_TIMEOUT) {
         Ok(client) => client,
         Err(e) => {
@@ -1243,27 +1014,22 @@ async fn changelog_at_notice_time(version: &str) -> Option<String> {
     fetch_release_changelog(&client, version).await
 }
 
-/// The URL of a release's change list — the release body's own text, published as an
-/// asset so an update can take it down before the restart and a start that has none can
-/// still read it.
+/// The URL of a release's change list — the release body's own text, published as an asset so an
+/// update can take it down before the restart and a start without one can still read it.
 fn changelog_url(base: &str, version: &str) -> String {
     format!("{base}/releases/download/v{version}/changelog.txt")
 }
 
-/// The release page of `version` — where the same change list is published for a person
-/// to read, and what the notice names when it cannot carry the list.
+/// The release page of `version` — what the notice names when it cannot carry the list.
 fn release_page_url(base: &str, version: &str) -> String {
     format!("{base}/releases/tag/v{version}")
 }
 
-/// How long the release's change list may take before the update or the notice goes on
-/// without it: the real cap on both attempts, since the client outlives it.
+/// How long the change list may take before the update or the notice goes on without it.
 const CHANGELOG_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Read a release's change list, if it carries one. A missing asset (a release
-/// published before the list travelled with the build) and an empty one are both
-/// `None`, and nothing but `None` is remembered, so a failure here never marks the list
-/// unavailable for good.
+/// Read a release's change list, if it carries one. A missing asset and an empty one are both
+/// `None`, and nothing but `None` is remembered.
 async fn fetch_release_changelog(client: &reqwest::Client, version: &str) -> Option<String> {
     let url = changelog_url(&release_base_url(), version);
     let fetch = async {
@@ -1296,18 +1062,15 @@ async fn fetch_release_changelog(client: &reqwest::Client, version: &str) -> Opt
     }
 }
 
-/// Record the release's change list for the first start of `version`, while the update
-/// still runs: that start may be offline, and would otherwise announce "unavailable"
-/// while the list exists. Only the download path captures, and the file it installs is
-/// a published copy, so the notice this record waits for will actually be sent.
+/// Record the release's change list for the first start of `version`, while the update still runs:
+/// that start may be offline.
 async fn capture_update_announcement(
     store: &crate::config_db::ConfigStore,
     version: &str,
     changes: Option<String>,
 ) {
-    // A list already recorded for this version is never replaced, and an unreadable
-    // record is never written over: a list that came down the first time must not be
-    // lost to a later attempt whose fetch came back empty.
+    // A list already recorded for this version is never replaced, and an unreadable record is never
+    // written over: a list that came down must not be lost to a later empty fetch.
     match pending_changelog(store, version).await {
         Ok(Some(pending)) if pending.changes.is_some() => {
             debug!(version, "The release's change list is already captured");
@@ -1335,51 +1098,36 @@ async fn capture_update_announcement(
     }
 }
 
-/// The target every partly-finished update is recorded under, and the message it is
-/// recorded with. Durable rather than a tracing line because the process restarts
-/// moments later, and one row per distinct reason so it never repeats.
+/// The target every partly-finished update is recorded under: durable, since the process restarts
+/// moments later, one row per reason.
 const UPDATE_UNFINISHED_TARGET: &str = "mahbot::self_update";
 const UPDATE_UNFINISHED_MESSAGE: &str = "the update could not be completed in full";
 
-/// A step of an update that could not be done, as it is recorded durably and told to
-/// the admin.
 struct UnfinishedStep {
-    /// The whole of what is recorded — never a path or anything taken from the owner's environment.
+    /// The whole of what is recorded — never a path or anything from the owner's environment.
     reason: &'static str,
-    /// A step that stops the update is already reported by the ordinary failure line, so
-    /// its record raises no second sentence about the same fact; a step the update goes
-    /// on past would otherwise be told nowhere.
+    /// A step that stops the update is already reported by the ordinary failure line; a step the
+    /// update goes on past would otherwise be told nowhere.
     stops_update: bool,
 }
 
-/// The standard per-user programs directory could not be written to, so the new version
-/// could not be put where the install scripts put it. The update stops here and the copy
-/// already there keeps working.
+/// The standard per-user programs directory could not be written to. The copy already there keeps
+/// working.
 const STANDARD_DIR_UNUSABLE: UnfinishedStep = UnfinishedStep {
     reason: "the standard per-user programs directory could not be written to",
     stops_update: true,
 };
 
-/// A second copy of the product — the one this instance came from when it moved itself,
-/// or the one the old way of installing left in the toolchain's directory — could not be
-/// removed. One reason for both, because they are the same failing step on the same kind
-/// of file; the update goes through, so this is the only word the admin gets about it.
+/// A second copy of the product — the one this instance came from, or the one `cargo install` left
+/// in the toolchain's directory — could not be removed.
 const SECOND_COPY_REMAINS: UnfinishedStep = UnfinishedStep {
     reason: "a second copy of the product could not be taken away",
     stops_update: false,
 };
 
-/// Record a partly-finished update durably, and tell the admin about it once — when this
-/// call is what recorded the row, and when the ordinary failure line does not already
-/// name the same failing step (see [`UnfinishedStep::stops_update`]).
-///
-/// The record is the shared Issues-view one ([`crate::logs::record_issue_once`]), which
-/// writes straight into the logs store — the update path calls `exit(0)`, so a
-/// `tracing::warn!` alone would be lost — and never writes a reason the store already
-/// holds. Which shape warns: a fact no row carries
-/// ([`crate::logs::IssueWrite::NotRecorded`]), because this path exits right after.
-/// Which notifies: only a row this call wrote; one the store already holds was told by
-/// the run that recorded it.
+/// Record a partly-finished update durably and tell the admin once; it writes into the logs store
+/// because the path calls `exit(0)`. The notice goes out only for a row this call wrote, and not
+/// when the ordinary failure line already names the same step ([`UnfinishedStep::stops_update`]).
 async fn record_update_unfinished(step: UnfinishedStep) {
     let recorded = crate::logs::record_issue_once(
         UPDATE_UNFINISHED_MESSAGE,
@@ -1389,11 +1137,9 @@ async fn record_update_unfinished(step: UnfinishedStep) {
     )
     .await;
     match recorded {
-        // Fall through: the ordinary failure line does not mention the non-fatal steps.
         crate::logs::IssueWrite::Written => {}
         crate::logs::IssueWrite::AlreadyRecorded => return,
-        // This path exits right after, and the shared writer's warning is about the
-        // store, not about what was lost — so this line names the fact itself.
+        // This path exits right after, so this line names the loss the shared writer does not.
         crate::logs::IssueWrite::NotRecorded => {
             warn!(
                 reason = step.reason,
@@ -1402,7 +1148,6 @@ async fn record_update_unfinished(step: UnfinishedStep) {
             return;
         }
     }
-    // A fatal step adds nothing: the ordinary failure line already names it.
     if step.stops_update {
         return;
     }
@@ -1410,21 +1155,18 @@ async fn record_update_unfinished(step: UnfinishedStep) {
     notify_admin(&message).await;
 }
 
-/// Set while [`execute_update`] runs its finalizing window (drain through `exit(0)`).
-/// The update path owns the process then: the GUI exit path waits
-/// ([`update_is_finalizing`]) instead of exiting, so a platform quit, a close or SIGINT
-/// cannot abort the checkpoint and leave the instance down without a replacement.
+/// Set while [`execute_update`] runs its finalizing window (drain through `exit(0)`). The GUI exit
+/// path waits ([`update_is_finalizing`]) instead, so a quit or SIGINT cannot abort the checkpoint
+/// and leave the instance down.
 static UPDATE_FINALIZING: AtomicBool = AtomicBool::new(false);
 
-/// True while [`execute_update`] is finalizing: the instance is shut down, with the
-/// checkpoint, temp-root cleanup, lock release, spawn and `exit(0)` pending.
 #[must_use]
 pub fn update_is_finalizing() -> bool {
     UPDATE_FINALIZING.load(Ordering::SeqCst)
 }
 
-/// Verify `cargo` is on PATH, with an error naming what it was needed for. The
-/// build-from-sources path only: updating a downloaded copy never runs cargo.
+/// Verify `cargo` is on PATH, with an error naming what it was needed for. The build-from-sources
+/// path only.
 async fn verify_cargo_on_path(action: &str) -> Result<()> {
     let mut cmd = tokio::process::Command::new("cargo");
     #[cfg(windows)]
@@ -1442,34 +1184,20 @@ async fn verify_cargo_on_path(action: &str) -> Result<()> {
     }
 }
 
-/// Execute a self-update, dispatching on the update mode: a source tree builds into a
-/// temp root, swaps and restarts; a downloaded copy fetches this system's release file,
-/// puts it at the standard per-user location and restarts.
-///
-/// The GUI button, the chat `/update` command and the unattended trigger claim the
-/// shared in-progress flag ([`claim_update_start`]) before they get here, so only one
-/// update runs at a time; the environment-driven hook does not claim — it can never run
-/// beside the unattended trigger, so `UPDATE_MUTEX` alone serializes it.
-///
-/// `auto_target` is the release the unattended trigger's own attempt is pinned to, and
-/// on failure that same release is remembered as failed *before* the in-progress flag
-/// is cleared. Every other caller passes `None`, so no check can start another attempt
-/// for the release in between.
-///
-/// On success this never returns (`std::process::exit(0)`); on failure it returns an error.
+/// Execute a self-update, dispatching on the update mode. Callers claim the in-progress flag first,
+/// except the environment hook, which `UPDATE_MUTEX` alone serializes. `auto_target` is the
+/// unattended release, remembered as failed *before* the flag is cleared so no check can start
+/// another attempt for it in between. On success this never returns.
 pub(crate) async fn execute_update(auto_target: Option<&semver::Version>) -> Result<()> {
     let Some(_guard) = UPDATE_MUTEX.try_lock().ok() else {
         anyhow::bail!("{UPDATE_IN_PROGRESS_MSG}");
     };
-    // Already claimed by the caller; set here too so the GUI and the `/update` gate
-    // report the update and the exit-request/finalize guards key off it.
     update_cache().in_progress.store(true, Ordering::SeqCst);
     let result = match update_mode() {
         UpdateMode::SourceTree => execute_source_tree_update().await,
         UpdateMode::Downloaded => execute_downloaded_update(auto_target).await,
     };
     if result.is_err() {
-        // Remembered while the flag is still held; a failed manual attempt never is.
         if let Some(target) = auto_target {
             record_auto_update_failure(target);
         }
@@ -1478,12 +1206,9 @@ pub(crate) async fn execute_update(auto_target: Option<&semver::Version>) -> Res
     result
 }
 
-/// Drive a whole update with no window at all, when a version was named through
-/// [`UPDATE_TO_VERSION_ENV`]: returns immediately unless that version differs from the
-/// running one *and* this copy updates by downloading, then waits for the stores and
-/// channels before running [`execute_update`], reporting a failure instead of
-/// restarting anything. The hook terminates by itself — the replacement sees the named
-/// version as its own and does nothing.
+/// Drive a whole update with no window, when a version was named through [`UPDATE_TO_VERSION_ENV`]:
+/// returns unless it differs from the running one *and* this copy downloads updates. The hook
+/// terminates by itself: the replacement sees the named version as its own and does nothing.
 pub async fn run_env_named_update() {
     if update_target_override().is_none() || update_mode() != UpdateMode::Downloaded {
         return;
@@ -1496,8 +1221,6 @@ pub async fn run_env_named_update() {
     }
 }
 
-/// The build-from-sources self-update: `cargo install --path` into a temp root, swap the
-/// running binary, restart. See [`execute_update`] for the concurrent-guard and exit contracts.
 async fn execute_source_tree_update() -> Result<()> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = manifest_dir.join("Cargo.toml");
@@ -1514,10 +1237,8 @@ async fn execute_source_tree_update() -> Result<()> {
 
     notify_admin("🔄 Update started — building from source…").await;
 
-    // Held in scope so an install/spawn failure RAII-cleans them; `exit(0)` on success
-    // bypasses RAII, so the finalize tail removes them before the lock release and
-    // spawn. The cold release rebuild is several-GB, and the temp roots land on the
-    // boot volume with the repo, so no cross-volume fallback is warranted.
+    // Held in scope so a failure RAII-cleans them; `exit(0)` bypasses RAII, so the finalize tail
+    // removes them before the lock release.
     let temp_install_root =
         tempfile::tempdir().context("Failed to create temp install root for self-update")?;
     let temp_build_dir =
@@ -1526,8 +1247,8 @@ async fn execute_source_tree_update() -> Result<()> {
     let build_dir = temp_build_dir.path().to_path_buf();
 
     // The build never touches the repo's `target/` (which would overwrite a running
-    // `target/release` artifact), and cwd is the storage root — guaranteed writable,
-    // unlike the launch dir.
+    // `target/release` artifact), and cwd is the storage root — guaranteed writable, unlike the
+    // launch dir.
     run_cargo_with_timeout(
         &[
             OsStr::new("install"),
@@ -1553,27 +1274,15 @@ async fn execute_source_tree_update() -> Result<()> {
     finalize_source_tree_update(&fresh_binary, vec![install_root, build_dir]).await
 }
 
-/// The downloaded-copy self-update: fetch this system's ready-made release file, extract
-/// it, put it at the standard per-user location, and restart. See [`execute_update`] for
-/// the concurrent-guard and exit contracts.
-///
-/// `pinned` is the release the unattended trigger's own attempt goes after, so the
-/// release attempted and the release remembered on failure are the same one. Every other
-/// caller passes `None`; the environment hook's named version comes from
-/// [`update_target_override`] instead, and the two are never set together.
+/// The downloaded-copy self-update: fetch this system's release file, extract it, install it,
+/// restart. `pinned` is the unattended release.
 async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<()> {
-    // A system with no published file for it is refused before anything happens: a file
-    // that cannot load would leave no working copy, the one state an update must never
-    // produce. The install scripts refuse the same systems.
     if let Some(reason) = absent_release_file().await {
         anyhow::bail!("{reason} — no update was made.");
     }
 
-    // The pinned release is taken outright — the check that offered it proved it newer.
-    // A version named through [`UPDATE_TO_VERSION_ENV`] is taken outright too, any
-    // version being a deliberate step. The ordinary path reads the newest published
-    // release and only ever moves forward, and nothing is installed when the version
-    // cannot be determined.
+    // The pinned release is taken outright, as is one named through [`UPDATE_TO_VERSION_ENV`]; the
+    // ordinary path only moves forward.
     let target = if let Some(pinned) = pinned {
         pinned.clone()
     } else if let Some(named) = update_target_override() {
@@ -1591,10 +1300,9 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
         latest
     };
 
-    // The file the new version goes in place of — or is placed at: the standard per-user
-    // programs location the install scripts use. A location that cannot be resolved cannot be
-    // written to either, so it is the same failing step as a placement that fails, and nothing
-    // is downloaded.
+    // The file the new version goes in place of — or is placed at: the standard per-user programs
+    // location the install scripts use. A location that cannot be resolved is the same failing step
+    // as a failed placement.
     let Some(dest) = crate::util::managed_bin::mahbot_install_dir()
         .map(|dir| dir.join(crate::util::managed_bin::product_file_name()))
     else {
@@ -1604,8 +1312,6 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
 
     notify_admin("🔄 Update started — downloading the new version…").await;
 
-    // The temp dir is held in scope for the whole update (RAII on error; removed in the
-    // finalize tail, before the lock release and spawn).
     let temp_dir = tempfile::tempdir().context("Failed to create temp dir for self-update")?;
     let (os, arch) = crate::util::managed_bin::host_os_arch().map_err(|e| anyhow!("{e}"))?;
     let name = asset_name(&target, os, arch);
@@ -1614,16 +1320,13 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
     let client = crate::util::http::build_download_client(DOWNLOAD_TIMEOUT)
         .context("Failed to build the download client for self-update")?;
     let archive = temp_dir.path().join(&name);
-    // The change list comes down alongside the archive so the start after the restart —
-    // which may be offline — still has it; its request is capped at [`CHANGELOG_TIMEOUT`],
-    // so a slow or missing asset never costs the update itself.
+    // The change list comes down with the archive so the start after the restart, which may be
+    // offline, still has it.
     let (downloaded, changes) = tokio::join!(
         crate::util::http::download_verified(
             &client,
             &url,
             &archive,
-            // The product's own file: published beside the version that names it, so
-            // there is deliberately no checksum to verify it against.
             "",
             Some(DOWNLOAD_TIMEOUT),
             crate::util::http::DownloadSizeCheck::Exact,
@@ -1644,13 +1347,10 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
     )
     .map_err(|e| anyhow!("Failed to extract {name}: {e}"))?;
 
-    // When the running file IS the standard location the swap rewrites it in place and
-    // the restart target is that same path; otherwise this copy "moves itself" there —
-    // the new file is placed at the standard location, which becomes the restart target.
+    // When the running file IS the standard location the swap rewrites it in place; otherwise this
+    // copy "moves itself" there.
     let current_exe = std::env::current_exe().context("Failed to resolve current_exe()")?;
     let (spawn_path, relocated) = if canonicalize_safe(&current_exe) == canonicalize_safe(&dest) {
-        // The running file IS the standard location, so the swap rewrites it in place. A swap that
-        // fails leaves the copy that is there working.
         if let Err(e) = self_replace::self_replace(&fresh) {
             record_update_unfinished(STANDARD_DIR_UNUSABLE).await;
             return Err(e).with_context(|| format!("Failed to swap binary at {}", fresh.display()));
@@ -1664,13 +1364,9 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
         (dest.clone(), true)
     };
 
-    // Take away the copies a working installation must not leave behind: the one this
-    // instance came from when this copy moved itself, and the one `cargo install mahbot`
-    // left in the toolchain's directory — retried at every update, in case an earlier one
-    // failed. The running image needs the platform's own removal: `self_delete` unlinks
-    // it on unix and, on Windows, renames it aside and schedules the deletion. A leftover
-    // is recorded durably, never fatal, and logged below the owner's view since the
-    // failure carries the platform's own path and all.
+    // Remove the copies a working installation must not leave behind — this instance's own, and
+    // `cargo install mahbot`'s in the toolchain directory — retried every update. The running image
+    // needs `self_delete`; a leftover is recorded durably, never fatal.
     if relocated && let Err(e) = self_replace::self_delete() {
         debug!(error = %e, "Could not remove the copy this instance came from");
         record_update_unfinished(SECOND_COPY_REMAINS).await;
@@ -1682,12 +1378,8 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
         record_update_unfinished(SECOND_COPY_REMAINS).await;
     }
 
-    // Recorded for the first start of the new version; a release carrying no list is
-    // recorded without one, and that start asks again. Neither case can fail the update.
     capture_update_announcement(crate::config_db::store(), &version, changes).await;
 
-    // Before the shutdown in [`finalize_update_and_restart`]: the owner's channels must
-    // still be live.
     notify_admin(UPDATE_DOWNLOAD_COMPLETE_MSG).await;
     notify_admin(UPDATE_RESTART_MSG).await;
 
@@ -1695,15 +1387,11 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
     finalize_update_and_restart(&spawn_path, vec![temp_dir.path().to_path_buf()]).await
 }
 
-/// The copy the old way of installing leaves behind — the product's own file in the
-/// toolchain's binary directory (`$CARGO_HOME/bin`, else `~/.cargo/bin`) — when one is
-/// there that is neither the running file nor the file this update just put in place.
-///
-/// Computed fresh from the toolchain's convention rather than remembered, so the leftover
-/// of a failed move is still found by later updates; the path is never part of what gets
-/// recorded. `dest` is excluded because a `CARGO_HOME` can name the install directory
-/// itself (`~/.local` on unix), whose binary directory *is* the standard location:
-/// removing that would take away the file just placed.
+/// The copy the old way of installing leaves behind — the product's file in the toolchain's binary
+/// directory (`$CARGO_HOME/bin`, else `~/.cargo/bin`) — when it is neither the running file nor the
+/// one this update placed. Computed fresh from the convention, so a failed move's leftover is found
+/// later. `dest` is excluded: a `CARGO_HOME` may name the install directory itself (`~/.local`),
+/// whose binary directory *is* the standard location.
 fn legacy_copy(dest: &Path) -> Option<PathBuf> {
     let path = crate::util::cargo_bin_dir()?.join(crate::util::managed_bin::product_file_name());
     if !path.is_file() {
@@ -1717,24 +1405,17 @@ fn legacy_copy(dest: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Path to the freshly built binary inside a cargo install temp root:
-/// `<install_root>/bin/mahbot` (`.exe` on Windows).
 fn temp_bin_path(install_root: &Path) -> PathBuf {
     install_root
         .join("bin")
         .join(crate::util::managed_bin::product_file_name())
 }
 
-/// The build-from-sources tail, after `cargo install --path` produced the fresh binary
-/// at `<temp_install>/bin/mahbot`: validate it exists and is non-empty (a silent empty
-/// swap would strand the instance), capture `current_exe()` BEFORE the swap — it is the
-/// restart target — swap via `self_replace` (the fresh file differs from the running exe,
-/// which self-replace requires on Windows), notify, then hand off to
-/// [`finalize_update_and_restart`].
-///
-/// `cleanup_paths` are removed at the end of that tail: on any error the caller's
-/// `TempDir` values are still in scope and clean themselves up, while `exit(0)` bypasses
-/// RAII on the success path.
+/// The build-from-sources tail: validate the fresh binary is non-empty (an empty swap would strand
+/// the instance), capture `current_exe()` BEFORE the swap — it is the restart target — swap via
+/// `self_replace` (the fresh file must differ from the running exe, as Windows requires), notify,
+/// then hand off to [`finalize_update_and_restart`], which removes `cleanup_paths` (`exit(0)`
+/// bypasses RAII).
 async fn finalize_source_tree_update(
     fresh_binary: &Path,
     cleanup_paths: Vec<PathBuf>,
@@ -1754,56 +1435,39 @@ async fn finalize_source_tree_update(
     self_replace::self_replace(fresh_binary)
         .with_context(|| format!("Failed to swap binary at {}", fresh_binary.display()))?;
 
-    // Both before the shutdown in [`finalize_update_and_restart`]: the owner's channels
-    // must still be live.
+    // Both before the shutdown in [`finalize_update_and_restart`]: the owner's channels must still
+    // be live.
     notify_admin(UPDATE_BUILD_COMPLETE_MSG).await;
     notify_admin(UPDATE_RESTART_MSG).await;
 
     finalize_update_and_restart(&current_exe, cleanup_paths).await
 }
 
-/// Shared finalize tail for both update paths: graceful drain, the final checkpoint,
-/// temp-dir removal, instance-lock release, independent spawn of the replacement, and
-/// `exit(0)`. `spawn_path` is the working file the update left in place. The ordering is
-/// load-bearing and MUST NOT be rearranged:
+/// Shared finalize tail for both update paths: graceful drain, the final checkpoint, temp-dir
+/// removal, instance-lock release, spawn of the replacement, and `exit(0)`. `spawn_path` is the
+/// working file the update left in place. The ordering is load-bearing and MUST NOT be rearranged:
 ///
-/// 1. The FULL drain (like the tray's quit or ⌘Q, not fast-cancel): in-flight agents
-///    finish their round, the drain-watch fires the global token when none remain (or
-///    force-cancels at the 10-min cap), and the GUI stays up with input disabled. Its
-///    exit path waits ([`update_is_finalizing`]) instead of exiting, so no close, quit
-///    or SIGINT can abort this at the checkpoint. No failure transitions fire — agents
-///    that cannot finish stay `status='launched'` and boot-resume — and
+/// 1. The FULL drain (like the tray's quit, not fast-cancel): in-flight agents finish their round
+///    and the drain-watch fires the global token. The GUI stays up with input disabled and its exit
+///    path waits ([`update_is_finalizing`]), so nothing can abort this at the checkpoint; agents
+///    that cannot finish stay `status='launched'` and boot-resume, and
 ///    `chrome_release::flush_ended_run_chrome_releases` releases what ended runs left queued.
-/// 2. Checkpoint all databases BEFORE releasing the lock or spawning: each store's
-///    reader connections are released first (see `checkpoint_all_databases`), but
-///    `exit(0)` bypasses destructors, so the writing connections are never formally
-///    closed. This is the last checkpoint the retiring process issues — none runs after
-///    the replacement is live, and the GUI exit path waits while finalizing
-///    (`save_and_exit`). No writer can be in flight, the drain stopped them all, but a
-///    periodic round's statement is not a writer and runs detached, so one can outlive a
-///    cancelled round and answer this TRUNCATE blocked: a warn, and the replacement
-///    replays the journal (`src/db/checkpoint.rs` states the same for the round).
-/// 3. Remove the temp update roots BEFORE releasing the lock or spawning: `exit(0)`
-///    bypasses destructors, so the (potentially multi-GB) deletion completes here while
-///    the old process still holds Turso's exclusive open-time fcntl locks — a child
-///    booting while they were held would fail its store open, boot having only a bounded
-///    retry. Holding the instance flock during cleanup also keeps a second instance from
-///    sneaking in. Deleting before the spawn is safe because the spawn target is ALWAYS
-///    the working file the update put in place — `current_exe()` when self-replaced in
-///    place, the standard location when placed there — never a temp root, so cleanup
-///    cannot delete the binary the child is validating (macOS syspolicyd SIGKILLs a
-///    child whose binary is deleted during validation).
+/// 2. Checkpoint all databases BEFORE releasing the lock or spawning: `exit(0)` bypasses
+///    destructors, so the writing connections are never formally closed. A detached statement can
+///    answer the TRUNCATE blocked — a warn, and the replacement replays the journal.
+/// 3. Remove the temp update roots BEFORE releasing the lock or spawning: the (potentially
+///    multi-GB) deletion completes while the old process still holds Turso's open-time fcntl locks,
+///    which a booting child would trip over. Safe before the spawn because the target is ALWAYS the
+///    working file (macOS `syspolicyd` SIGKILLs a child whose binary is deleted).
 /// 4. Release the instance lock so the child can acquire it.
-/// 5. Under a systemd unit, exec the new binary in place ([`exec_in_place`]) and never return:
-///    the unit's main process is this one, so the service survives only if the PID does. An
-///    exec that fails keeps the process alive on the old image and returns `Err` — no detached
-///    replacement is spawned then, since it would run outside the unit the old process left.
-/// 6. Otherwise spawn the new instance marked as the update hand-off ([`HANDOFF_ENV`] — see
-///    [`acquire_lock`]).
+/// 5. Under the installer's systemd unit, exec the new binary in place ([`exec_in_place`]) and
+///    never return: the unit's main process is this one, so the service survives only if the PID
+///    does. A failed exec keeps the old image and returns `Err` — no detached replacement is
+///    spawned then, since it would run outside the unit the old process left.
+/// 6. Otherwise spawn the new instance marked as the update hand-off ([`HANDOFF_ENV`]).
 /// 7. `exit(0)`.
 ///
-/// On spawn failure the process stays alive and returns `Err`, its temp roots already
-/// gone — acceptable, since they are transient update artifacts.
+/// On spawn failure the process stays alive and returns `Err`, its temp roots already gone.
 async fn finalize_update_and_restart(spawn_path: &Path, cleanup_paths: Vec<PathBuf>) -> Result<()> {
     UPDATE_FINALIZING.store(true, Ordering::SeqCst);
     crate::shutdown::drain_begin();
@@ -1813,7 +1477,6 @@ async fn finalize_update_and_restart(spawn_path: &Path, cleanup_paths: Vec<PathB
 
     crate::db::checkpoint::checkpoint_all_databases().await;
 
-    // Best-effort: a stale root left behind must not abort the update.
     for path in &cleanup_paths {
         if let Err(e) = fs::remove_dir_all(path) {
             warn!(
@@ -1824,30 +1487,22 @@ async fn finalize_update_and_restart(spawn_path: &Path, cleanup_paths: Vec<PathB
         }
     }
 
-    // The local Bot API server is a child of this process and this exit runs no
-    // destructors: stopped BEFORE the lock is released, so the replacement cannot adopt
-    // a server this process is about to kill.
+    // The local Bot API server is a child and this exit runs no destructors: stop it BEFORE the
+    // lock is released, so no replacement adopts it.
     crate::telegram_bot_api::stop_for_exit().await;
 
-    // The same for every local MCP server: this exit runs no destructors, so they are stopped
-    // here and their records cleared before the lock is released.
+    // Same for every local MCP server: this exit runs no destructors, so stop them before the lock.
     crate::mcp::supervisor::stop_for_update().await;
 
     release_instance_lock().await;
 
     // Under the installer's system unit the replacement has to be this very process: a detached
-    // child would leave the unit inactive and run outside it (see [`exec_in_place`]). The unit is
-    // the installer's registration, not merely "systemd started us" — a host where systemd started
-    // this process from something else still updates the way every other host does.
+    // child would leave the unit inactive.
     #[cfg(unix)]
     {
         if crate::autostart::system_unit_installed() {
-            // `exec` runs no destructors either, so the draft is written first, as on the exit
-            // path below.
             crate::channels::chat_draft::flush_global();
             let e = exec_in_place(spawn_path);
-            // `exec` returns only on failure: the image is unchanged, the new file is already
-            // in place, so the process keeps running and the next restart picks it up.
             error!(error = %e, "The new binary could not be executed in place — keeping the current image");
             UPDATE_FINALIZING.store(false, Ordering::SeqCst);
             if let Err(lock_err) = reacquire_instance_lock().await {
@@ -1860,9 +1515,8 @@ async fn finalize_update_and_restart(spawn_path: &Path, cleanup_paths: Vec<PathB
     }
 
     if let Err(e) = spawn_new_instance_from(spawn_path) {
-        // The process stays alive unless an exit request arrived during the finalizing
-        // window (the GUI then honors it with its own checkpoint and exit via
-        // UpdateResult), so the flag is cleared and the lock re-acquired.
+        // The process stays alive unless an exit request arrived during the finalizing window, so
+        // the flag is cleared and the lock re-acquired.
         UPDATE_FINALIZING.store(false, Ordering::SeqCst);
         if let Err(lock_err) = reacquire_instance_lock().await {
             error!(%lock_err, "Failed to re-acquire instance lock after spawn failure");
@@ -1870,16 +1524,14 @@ async fn finalize_update_and_restart(spawn_path: &Path, cleanup_paths: Vec<PathB
         return Err(e);
     }
 
-    // `exit(0)` runs no destructors, and a Windows notification-area icon its owner never
-    // removed stays behind as a stale one. The removal is bounded, so a platform that
-    // cannot answer delays this exit by seconds rather than holding it.
+    // `exit(0)` runs no destructors, and a notification-area icon its owner never removed stays
+    // behind as a stale one; the removal is bounded.
     crate::channels::chat_draft::flush_global();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     crate::tray::remove();
     std::process::exit(0);
 }
 
-/// The two heads a cargo step's failure is reported under; see [`CargoStepFailure`].
 struct CargoStep {
     toast_head: &'static str,
     admin_head: &'static str,
@@ -1896,15 +1548,12 @@ impl CargoStep {
     }
 }
 
-/// A failed cargo step of an update: one `body`, rendered under two heads.
-/// [`Display`](std::fmt::Display) is the desktop toast's text;
-/// [`update_failure_notification`] composes the chat line, whose head names the step that
-/// failed.
+/// A failed cargo step: one `body` under two heads — `Display` for the desktop toast,
+/// [`update_failure_notification`] for the chat.
 #[derive(Debug)]
 struct CargoStepFailure {
     toast_head: &'static str,
     admin_head: &'static str,
-    /// The captured output of a failed run (`:\n```…````), or why there is none.
     body: String,
 }
 
@@ -1916,18 +1565,12 @@ impl std::fmt::Display for CargoStepFailure {
 
 impl std::error::Error for CargoStepFailure {}
 
-/// Run a long-running cargo subcommand with a timeout — the build-from-sources path's
-/// only cargo runner. `args` exclude the `cargo` binary itself and are `&OsStr` so paths
-/// and flags pass through without a Unicode assumption; `label` names the step in logs
-/// and error messages, `step` the heads a failure is reported under.
-///
-/// The caller passes `--target-dir` explicitly, and inherited `CARGO_TARGET_DIR` is
-/// stripped anyway, so no stray value can redirect the build out of the tree the update
-/// cleans up after itself. `CARGO_HOME` is NOT stripped — the child needs it for the
-/// toolchain and registry cache.
-///
-/// On failure the error is returned with no admin notification: the caller owns failure
-/// reporting via the single [`handle_update_command`]/GUI path.
+/// Run a long-running cargo subcommand with a timeout — the build-from-sources path's only cargo
+/// runner. `args` are `&OsStr` so paths and flags pass without a Unicode assumption; `label` names
+/// the step in logs and error messages, `step` the heads a failure is reported under. The caller
+/// passes `--target-dir` explicitly and inherited `CARGO_TARGET_DIR` is stripped anyway, so no
+/// stray value can redirect the build; `CARGO_HOME` is NOT stripped — the child needs it for the
+/// toolchain. On failure the error returns with no admin notification.
 async fn run_cargo_with_timeout(
     args: &[&OsStr],
     cwd: &Path,
@@ -1944,12 +1587,11 @@ async fn run_cargo_with_timeout(
         timeout,
         cmd.args(args)
             .current_dir(cwd)
-            // Strip any inherited CARGO_TARGET_DIR so a stray value can never redirect
-            // the build out of the tree this update cleans up.
+            // Strip any inherited CARGO_TARGET_DIR so a stray value can never redirect the build.
             .env_remove("CARGO_TARGET_DIR")
-            // kill_on_drop: a timed-out cargo child must die rather than keep compiling,
-            // and an orphaned `cargo install` could even complete and swap the binary
-            // after the instance reported "timed out", racing a user retry.
+            // kill_on_drop: a timed-out cargo child must die rather than keep compiling, and an
+            // orphaned `cargo install` could even swap the binary after the instance reported
+            // "timed out".
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1978,23 +1620,17 @@ async fn run_cargo_with_timeout(
     }
 }
 
-/// Send a notification to the admin, on every channel the account is bound to. A failed send is
-/// logged and left alone, and this never waits — the one notice that must arrive waits for the
-/// owner's channels itself (see [`announce_startup`]).
-///
-/// A notice with nowhere to go is not a fault: an admin with no channel binding is a dashboard-only
-/// install, so [`crate::channels::Delivery::Unbound`] produces no line at all.
+/// Send a notification to the admin on every bound channel. A failed send is logged and left alone,
+/// and this never waits.
 pub async fn notify_admin(message: &str) {
     if let Err(e) = crate::channels::notify_user(crate::users::ADMIN_USER_NAME, message).await {
         error!(error = %e, "Failed to send update notification to admin");
     }
 }
 
-/// Compose the update-failure text: the marker plus one plain statement of what failed.
-/// A failed cargo step names itself (see [`CargoStepFailure`]); every other failure
-/// reports its own error text. Shared by the three user-facing entry points, so the
-/// `/update` command, the window's button and the unattended trigger report the same
-/// line; the desktop toast composes its own.
+/// Compose the update-failure text: the marker plus one plain statement of what failed. A failed
+/// cargo step names itself. Shared by the three user-facing entry points, so the `/update` command,
+/// the button and the unattended trigger report the same line.
 pub(crate) fn update_failure_notification(err: &anyhow::Error) -> String {
     let statement = match err.downcast_ref::<CargoStepFailure>() {
         Some(failure) => format!("{}{}", failure.admin_head, failure.body),
@@ -2003,18 +1639,14 @@ pub(crate) fn update_failure_notification(err: &anyhow::Error) -> String {
     format!("❌ {statement}")
 }
 
-/// Report a failed update to the admin exactly as the manual callers do: the shared
-/// failure line, to every channel the admin's account is bound to. For the callers with no surface
-/// of their own — the unattended trigger and the window's error toast — so a failure is
-/// never silent, and a caller that reports here composes no second sentence about it.
+/// Report a failed update to the admin as the manual callers do: the shared failure line, to every
+/// bound channel.
 pub(crate) async fn report_update_failure(err: &anyhow::Error) {
     notify_admin(&update_failure_notification(err)).await;
 }
 
-/// The ordinary "back online" start-up line, naming the running version's build — what
-/// says the version that came up is the new one, with no additional surface.
-/// `started_paused` (`mahbot paused`) adds that mode's state, so the owner is told the
-/// workspaces standing still are the mode's doing and not a fault.
+/// The ordinary "back online" start-up line, naming the running version's build — what says the
+/// version that came up is the new one.
 #[must_use]
 pub fn back_online_message(started_paused: bool) -> String {
     let message = format!("✅ MahBot is back online — running v{VERSION}");
@@ -2025,48 +1657,33 @@ pub fn back_online_message(started_paused: bool) -> String {
     }
 }
 
-/// Tell the owner this process is up, with the start-up line above. The notice waits for
-/// the owner's channels first: a listener prepares what it needs — the self-hosted server installs
-/// and starts, and only then does the channel register — so such a start always opens a window in
-/// which nothing can be sent. That wait is this notice's own — [`notify_admin`] serves the whole
-/// update flow and must not wait — and it ends only with the process, or with a channel that is
-/// registered but reports itself not ready, which is sent to anyway: a slow server delays the
-/// notice rather than losing it.
-///
-/// An admin with no channel to take it (a dashboard-only install) produces nothing: there was
-/// nothing to wait for and nothing to send.
+/// Tell the owner this process is up. The notice waits for the owner's channels first: a listener
+/// prepares what it needs — the self-hosted server installs and starts before the channel registers
+/// — so such a start opens a window in which nothing can be sent. That wait is this notice's own
+/// ([`notify_admin`] must not wait), and it ends with the process or with a channel reporting
+/// itself not ready, which is sent to anyway.
 pub async fn announce_startup(started_paused: bool) {
-    // A wait that ends with the process is a notice nobody is left to read.
     if !crate::channels::wait_for_user_delivery(crate::users::ADMIN_USER_NAME).await {
         return;
     }
     notify_admin(&back_online_message(started_paused)).await;
 }
 
-/// Reply used when a command requires the admin, shared by the bin's dispatch and the
-/// `/update` handler so the denial wording stays consistent.
+/// Reply when a command needs the admin, shared by the bin's dispatch and `/update` to agree.
 pub const ADMIN_ONLY_CMD_MSG: &str = "This command is only available to the admin.";
 
-/// Reply for concurrent `/update` attempts — the fast pre-check, the atomic claim, and
-/// the `execute_update` contention error.
 const UPDATE_IN_PROGRESS_MSG: &str =
     "An update is already in progress. Please wait for it to complete.";
 
-/// Handle a chat `/update` command.
-///
-/// Gated on the shared availability cache (admin + update available), with a synchronous
-/// reply for the early failures — not an admin, already in progress, no update, cargo not
-/// on PATH (the last only for a copy that has to build). The update itself runs as a
-/// spawned task so it does not block the dispatch loop; progress goes to the admin's
-/// bindings and a failure is also reported straight to the invoker. There is NO
-/// confirmation modal — invoking `/update` from the chat is itself sufficient.
+/// Handle a chat `/update` command, gated on the shared availability cache (admin + update
+/// available). The update runs as a spawned task so it does not block the dispatch loop; a failure
+/// is reported to the invoker. NO confirmation modal — invoking `/update` is itself sufficient.
 pub async fn handle_update_command(msg: &ChannelMessage) {
     if !crate::users::is_admin(&msg.user_name).await {
         let _ = crate::channels::reply_to(msg, ADMIN_ONLY_CMD_MSG).await;
         return;
     }
 
-    // Fast path for an already-running update, then the atomic claim below.
     let availability = update_availability();
     if availability.in_progress {
         let _ = crate::channels::reply_to(msg, UPDATE_IN_PROGRESS_MSG).await;
@@ -2078,11 +1695,9 @@ pub async fn handle_update_command(msg: &ChannelMessage) {
         return;
     }
 
-    // Synchronous pre-check so the early-failure reply is guaranteed before the
-    // update is spawned. `cargo --version` is cheap, but this briefly awaits a
-    // subprocess inline in the dispatch loop — accepted so the invoker gets an
-    // immediate answer instead of a silent no-op. Only a copy built from sources
-    // needs cargo at all; a downloaded copy is never built here.
+    // Synchronous pre-check so the early-failure reply is guaranteed before the update is spawned.
+    // `cargo --version` briefly awaits a subprocess inline in the dispatch loop — accepted so the
+    // invoker gets an immediate answer. Only a source copy needs cargo.
     if update_mode() == UpdateMode::SourceTree
         && let Err(e) = verify_cargo_on_path("perform the update").await
     {
@@ -2090,9 +1705,8 @@ pub async fn handle_update_command(msg: &ChannelMessage) {
         return;
     }
 
-    // Claimed before spawning, closing the TOCTOU where a concurrent trigger could pass
-    // the pre-check above and then lose `UPDATE_MUTEX.try_lock` inside `execute_update`,
-    // reported as "An update is already in progress."
+    // Claimed before spawning, closing the TOCTOU with `UPDATE_MUTEX.try_lock` inside
+    // `execute_update`.
     if !claim_update_start() {
         let _ = crate::channels::reply_to(msg, UPDATE_IN_PROGRESS_MSG).await;
         return;
@@ -2104,16 +1718,12 @@ pub async fn handle_update_command(msg: &ChannelMessage) {
     )
     .await;
 
-    // Fire-and-forget: the update must not block the dispatch loop. Progress
-    // notifications route via the normal update notification path (every channel the
-    // admin is bound to); on failure the chat that invoked the update is also told
-    // directly so a non-primary invoker isn't left guessing.
+    // Fire-and-forget: the update must not block the dispatch loop. On failure the invoking chat is
+    // also told directly.
     let invoker_channel = msg.channel.clone();
     let invoker_target = msg.reply_target.clone();
     tokio::spawn(async move {
         if let Err(e) = execute_update(None).await {
-            // Single failure report: the admin's channels (the normal update notification
-            // path), plus the invoking chat when the notice above did not already reach it.
             let failure = update_failure_notification(&e);
             notify_admin(&failure).await;
             let reached = crate::users::store()
@@ -2133,15 +1743,13 @@ pub async fn handle_update_command(msg: &ChannelMessage) {
     });
 }
 
-/// Canonicalize a path, falling back to the lexical path when the file does not exist yet
-/// or canonicalization fails (a broken symlink, permission denied).
+/// Canonicalize a path, falling back to the lexical path when it does not exist yet.
 fn canonicalize_safe(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The argv a replacement is started with: the launcher's mode — `paused` when the old process
-/// was started paused — and never the old process's argv, since a word this binary has no entry
-/// point for would be refused and the service would not come back.
+/// The argv a replacement is started with: the launcher's mode, never the old argv — a word with no
+/// entry point would be refused.
 fn handoff_args() -> Vec<std::ffi::OsString> {
     let launch = std::env::args_os().nth(1);
     match crate::cli::entry_point(launch.as_deref().and_then(std::ffi::OsStr::to_str)) {
@@ -2150,21 +1758,11 @@ fn handoff_args() -> Vec<std::ffi::OsString> {
     }
 }
 
-/// Hand this process over to the new binary, keeping the PID — how an update restarts a
-/// service that runs under a systemd unit.
-///
-/// A unit tracks its main process by PID and calls the service gone when that process exits,
-/// so the update cannot hand over to a detached child: `Type=simple` would see the unit go
-/// inactive, the replacement would run outside the unit's cgroup, and a later
-/// `systemctl start` would be refused by the lock this process just released. `exec` swaps the
-/// image under the same PID, so the unit stays up and the cgroup stays the same — hence no
-/// `setsid` and no redirection here, unlike [`spawn_new_instance_from`]. The launch's own streams
-/// are put back before the `exec`, so the replacement starts with them and installs its own capture;
-/// the instant of the hand-off itself is captured by neither image and is the one gap this path
-/// accepts.
-///
-/// Returns only on failure, as the error the platform reported; the process then still runs the
-/// old image with its capture put back, and the new file is already in place for the next restart.
+/// Hand this process over to the new binary, keeping the PID — how an update restarts a service
+/// under a systemd unit: a unit tracks its main process by PID, so handing over to a detached child
+/// would see the unit go inactive and a later `systemctl start` refused by the lock just released.
+/// `exec` swaps the image under the same PID — hence no `setsid` and no redirection, unlike
+/// [`spawn_new_instance_from`]. Returns only on failure.
 #[cfg(unix)]
 fn exec_in_place(binary_path: &Path) -> std::io::Error {
     use std::os::unix::process::CommandExt as _;
@@ -2179,8 +1777,6 @@ fn exec_in_place(binary_path: &Path) -> std::io::Error {
     let mut cmd = std::process::Command::new(binary_path);
     cmd.args(&args);
     cmd.env(HANDOFF_ENV, "1");
-    // Written rather than inherited, for the same reason the spawn path writes it: the marker
-    // must describe this instance's own window, not one an earlier hand-off left in place.
     cmd.env(
         START_HIDDEN_ENV,
         if crate::gui::app_window::hidden() {
@@ -2189,15 +1785,13 @@ fn exec_in_place(binary_path: &Path) -> std::io::Error {
             "0"
         },
     );
-    // `exec` closes nothing it was not told to, so the new image would inherit the store
-    // connections, the CDC writer and the IPC listener — and reopen those same files under the
-    // same PID, whose inherited descriptors still hold their record locks.
+    // `exec` closes nothing it was not told to: the new image inherits the store connections, the
+    // CDC writer and the IPC listener.
     #[cfg(target_os = "linux")]
     close_inherited_descriptors_on_exec();
     // The standard streams are the capture pipe, whose reading end belongs to this image: the
-    // replacement must start with the streams this launch had, not a pipe nobody drains. The capture
-    // is only suspended — an `exec` that fails puts it back, so the image that keeps running still
-    // writes to its record.
+    // replacement must start with the streams this launch had. The capture is only suspended — an
+    // `exec` that fails puts it back.
     let held = crate::trace::suspend_capture();
     let error = cmd.exec();
     if let Some(held) = held {
@@ -2206,9 +1800,9 @@ fn exec_in_place(binary_path: &Path) -> std::io::Error {
     error
 }
 
-/// Mark every descriptor above stderr close-on-exec, so the replacement image starts with the
-/// descriptor table a fresh process has. A flag rather than a close: an `exec` that fails leaves
-/// the old image running with every descriptor it still needs.
+/// Mark every descriptor above stderr close-on-exec, so the replacement starts with a fresh
+/// process's descriptor table. A flag rather than a close: a failed `exec` leaves the old image
+/// running with everything it needs.
 #[cfg(target_os = "linux")]
 fn close_inherited_descriptors_on_exec() {
     let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
@@ -2225,45 +1819,27 @@ fn close_inherited_descriptors_on_exec() {
         if fd <= 2 {
             continue;
         }
-        // SAFETY: `fcntl` on this process's own descriptor table; the flag changes nothing until
-        // an `exec` runs.
+        // SAFETY: `fcntl` on this process's own descriptor table; nothing changes until an `exec`
+        // runs.
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
 }
 
-/// Spawn the new mahbot instance as an independent child from `binary_path` — always the
-/// working file the update left in place, never a temp root (see
-/// [`finalize_update_and_restart`]).
+/// Spawn the new mahbot instance as an independent child from `binary_path` — always the working
+/// file the update left in place, never a temp root. The child is marked as the update hand-off
+/// ([`HANDOFF_ENV`]) and as the replacement of a hidden window when the one it replaces was hidden
+/// ([`START_HIDDEN_ENV`]). It inherits the launcher's mode — `paused` when the old process was
+/// started paused — and never the old argv: a word this binary has no entry point for would be
+/// refused and the service would not come back.
 ///
-/// The child is marked as the update hand-off ([`HANDOFF_ENV`] — see [`acquire_lock`]) and
-/// as the replacement of a hidden window when the one it replaces was hidden
-/// ([`START_HIDDEN_ENV`]). It inherits the launcher's mode — `paused` when the old process
-/// was started paused — and never the old process's argv: a word this binary has no entry
-/// point for would be refused and the service would not come back.
+/// Both platforms get null stdin/stdout/stderr — the replacement installs its own capture into
+/// `<root>/trace.log`; Unix adds `setsid`, so a hangup aimed at the replaced instance's session
+/// cannot reach the replacement, and Windows adds `CREATE_NO_WINDOW`.
 ///
-/// Both platforms get null stdin/stdout/stderr — the replacement installs its own capture and
-/// writes into `<root>/trace.log`; Unix adds `setsid`, so a hangup aimed at the replaced
-/// instance's session cannot reach the replacement, and Windows adds `CREATE_NO_WINDOW`.
-///
-/// `CREATE_NO_WINDOW` is inert here: the binary is built windowed (its crate root declares
-/// `windows_subsystem = "windows"`), so the instance owns no console and the platform
-/// documents the flag as ignored for a non-console application. It stays because it is
-/// right for a console-subsystem build and because the shell module's spawn tripwire
-/// requires it at every production spawn site.
-///
-/// `DETACHED_PROCESS` is deliberately *not* set: there is no console for this windowed
-/// image to inherit and none would be created, so the flag would change nothing. (A
-/// console-subsystem child from a console-less parent does get one; the shell module's
-/// spawn sites carry `CREATE_NO_WINDOW` for those.)
-///
-/// A spawn failure is returned without an admin notification — the caller owns failure
-/// reporting — and the process keeps running: the replacement installs the trace capture itself
-/// once it takes the lock, so its own printing works with no console and no inherited stream in
-/// sight.
-///
-/// The caller guarantees `binary_path` is never deleted before or during the child's
-/// startup window (see [`finalize_update_and_restart`]): deleting the spawn target while
-/// Gatekeeper validates its signature makes `syspolicyd` SIGKILL the child.
+/// `CREATE_NO_WINDOW` is inert here (the binary is built windowed), but stays because the shell
+/// module's spawn tripwire requires it at every production spawn site. `DETACHED_PROCESS` is
+/// deliberately *not* set: a windowed image has no console to inherit and none would be created,
+/// so the flag would change nothing.
 fn spawn_new_instance_from(binary_path: &Path) -> Result<()> {
     let args = handoff_args();
 
@@ -2276,8 +1852,6 @@ fn spawn_new_instance_from(binary_path: &Path) -> Result<()> {
     let mut cmd = std::process::Command::new(binary_path);
     cmd.args(&args);
     cmd.env(HANDOFF_ENV, "1");
-    // Written on every spawn, never left to inheritance: the parent may itself have come
-    // back hidden, and the marker must describe THIS window.
     cmd.env(
         START_HIDDEN_ENV,
         if crate::gui::app_window::hidden() {
@@ -2300,11 +1874,11 @@ fn spawn_new_instance_from(binary_path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // A session of its own, so a hangup aimed at the replaced instance's session
-        // cannot reach the replacement — the same reason the Bot API server child has one.
+        // A session of its own, so a hangup aimed at the replaced instance's session cannot reach
+        // the replacement (the Bot API server child has one for the same reason).
         //
-        // SAFETY: `setsid` is async-signal-safe and is the only thing run between the fork
-        // and the exec; the child is freshly forked, so it is not a group leader.
+        // SAFETY: `setsid` is async-signal-safe and the only call between fork and exec; the child
+        // is freshly forked, so not a group leader.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -2366,8 +1940,8 @@ mod tests {
             "Should return None when lock is held"
         );
 
-        // The explicit release the update hand-off relies on frees the lock while the
-        // holder's handle is still open.
+        // The explicit release the update hand-off relies on frees the lock while the holder's
+        // handle is still open.
         holder.unlock().expect("unlock the held lock file");
         assert!(
             try_flock(&contender).unwrap(),
@@ -2382,16 +1956,9 @@ mod tests {
         );
     }
 
-    /// Tripwire: the window comes up on a user's gesture or on a second launch of the product, and
-    /// on nothing else. The tray icon's click and a launch's request are the producers of a show
-    /// request ([`crate::window_requests::show`] / [`crate::window_requests::raise`]), and the
-    /// dashboard is the only thing that performs one ([`crate::gui::app_window::raise`]) — a
-    /// launch raises the window through the instance's own dashboard, never itself, so neither a
-    /// message on the product's own channel bus nor a reopen of the application may reach either,
-    /// nor the iced calls they are built on.
-    ///
-    /// It is a source scan, not a proof: line comments are skipped, block comments are not, and
-    /// the patterns are spelled split so this table does not match itself.
+    /// Tripwire: the window comes up on a user's gesture or a second launch, and nothing else. It
+    /// is a source scan, not a proof: line comments are skipped and block comments are not, and the
+    /// patterns are spelled split so the table cannot match itself.
     #[test]
     fn only_a_gesture_or_a_launch_raises_the_window() {
         const WINDOW: &[&str] = &["src/gui/app_window.rs"];
@@ -2432,8 +1999,8 @@ mod tests {
         );
     }
 
-    /// The hand-off wait takes the location on the explicit `unlock` with the handle still
-    /// open — what [`FlockGuard::release`] does, and why it does not rely on the close.
+    /// The hand-off wait takes the location on the explicit `unlock` with the handle still open —
+    /// what [`FlockGuard::release`] does, and why it does not rely on the close.
     #[test]
     fn wait_for_handoff_takes_the_released_location() {
         let dir = tempfile::tempdir().unwrap();
@@ -2457,8 +2024,7 @@ mod tests {
             "the wait must leave the location held"
         );
 
-        // The outgoing handle is closed only now: the wait's own handle holds the lock
-        // and must survive that close.
+        // The outgoing handle is closed only now: the wait's own handle holds the lock.
         drop(releaser.join().unwrap());
         assert!(
             location_is_held(&path),
@@ -2471,10 +2037,8 @@ mod tests {
         !try_flock(&open_lock_file(path).unwrap()).unwrap()
     }
 
-    /// Poll for `path` to become lockable again, for up to ~2s: every `Command::spawn` in
-    /// the suite forks and carries this process's open file description until the child
-    /// execs, so a release can look held for a moment. A lock never released (the
-    /// regression this test exists for) comes back `Ok(false)`; an OS error as it is.
+    /// Poll for `path` to become lockable again, for up to ~2s: every `Command::spawn` in the suite
+    /// forks and carries this process's open file description until the child execs.
     fn lock_becomes_free(path: &Path) -> Result<bool> {
         for _ in 0..100 {
             match try_acquire_lock(path) {
@@ -2486,8 +2050,6 @@ mod tests {
         Ok(false)
     }
 
-    /// A list already captured for a version is never replaced by an attempt whose fetch
-    /// came back empty, and a record captured without one is filled in by a later attempt.
     #[tokio::test]
     async fn test_a_captured_list_is_never_replaced_by_an_empty_one() {
         let (store, _dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
@@ -2512,8 +2074,6 @@ mod tests {
         assert_eq!(pending.changes.as_deref(), Some("* filled in"));
     }
 
-    /// A captured list outlives a start that does not announce: an unfinished setup
-    /// records nothing and drops nothing, and the next start of the same version announces it.
     #[tokio::test]
     async fn test_a_start_that_does_not_announce_keeps_the_captured_list() {
         let (store, _dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
@@ -2583,8 +2143,6 @@ mod tests {
         );
     }
 
-    /// An ordinary copy is never offered a test release, and a version file holding none is
-    /// an error rather than an absence.
     #[test]
     fn test_a_test_release_is_never_discovered() {
         let stable = semver::Version::new(1, 2, 3);
@@ -2595,22 +2153,17 @@ mod tests {
         assert!(discoverable_version("version 1.2.3").is_err());
     }
 
-    /// The install scripts download what this file publishes and the release workflow
-    /// builds it, so one contract is spelled in four files that nothing else in the tree
-    /// reads — drift would otherwise be invisible. Pinned: the repository, the two URL
-    /// shapes, the asset name [`asset_name`] builds against the workflow's own list of six
-    /// files, the install location all three share, the version file's location, and the
-    /// compiler both release jobs install against the version `rust-toolchain.toml` names,
-    /// which the manifest declares as the package's own minimum.
+    /// The install scripts download what this file publishes and the release workflow builds it, so
+    /// one contract is spelled in four files that nothing else reads — drift would be invisible.
+    /// Pinned: the repository, the two URL shapes, the asset name [`asset_name`] builds against the
+    /// workflow's list of six files, the shared install location, the version file's location, and
+    /// the compiler both release jobs install against `rust-toolchain.toml`.
     #[test]
     fn test_the_release_contract_is_spelled_the_same_everywhere() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let read = |name: &str| std::fs::read_to_string(root.join(name)).expect("part of the tree");
         let (sh, ps1) = (read("install.sh"), read("install.ps1"));
 
-        // Each URL as this file builds it, with the base and version left as the variables
-        // the script sets them from — and the base the constant, not the test hook that can
-        // override it.
         for (name, script, base_var, version_var) in [
             ("install.sh", &sh, "$RELEASE_BASE", "$VERSION"),
             ("install.ps1", &ps1, "$ReleaseBase", "$Version"),
@@ -2635,15 +2188,12 @@ mod tests {
                 "{name} must download a version from {version_dir}"
             );
         }
-        // An asset's name is built from the scripts' own variables, so what is pinned is the shape.
         assert!(sh.contains(r#"ASSET="mahbot-$VERSION-$OS-$ARCH.tar.gz""#));
         assert!(ps1.contains(r#"$Asset = "mahbot-$Version-windows-$Arch.zip""#));
 
-        // One install location for all three — the scripts put the ready-made file there,
-        // the product moves itself there when its working file is elsewhere, and its
-        // search-path edit points at it — since a drift would leave exactly the second copy
-        // the arrangement prevents. Each script's literal is checked wherever this runs; the
-        // comparison against the location this product computes only where it can be asked.
+        // One install location for all three — the scripts put the file there, the product moves
+        // itself there when its working file is elsewhere, and its search-path edit points at it —
+        // since a drift would leave exactly the second copy the arrangement prevents.
         assert!(sh.contains(r#"INSTALL_DIR="$HOME/.local/bin""#));
         assert!(ps1.contains(r"'Programs\MahBot'"));
         let install = crate::util::managed_bin::mahbot_install_dir().expect("a home directory");
@@ -2660,8 +2210,6 @@ mod tests {
             install.display()
         );
 
-        // The workflow builds one file per system and publishes only once all six are
-        // attached, so its own list of them is the release's definition.
         let workflow = read(".github/workflows/release.yml");
         floors_are_spelled_the_same(&sh, &ps1, &workflow);
         assert!(
@@ -2669,8 +2217,8 @@ mod tests {
             "release.yml must attach the change list the updater takes down"
         );
 
-        // The refusal words are one fact too: both scripts begin with this file's own
-        // opening, and name the same requirement for a Linux host with no glibc.
+        // The refusal words are one fact too: both scripts begin with this file's own opening and
+        // name the same glibc requirement.
         assert!(sh.contains(&format!("NO_FILE_PREFIX='{NO_RELEASE_FILE}'")));
         assert!(ps1.contains(&format!("$NoFilePrefix = '{NO_RELEASE_FILE}'")));
         assert!(sh.contains(NO_GLIBC_FOUND));
@@ -2691,11 +2239,9 @@ mod tests {
             );
         }
 
-        // The compiler is one fact in four places: the workflow's installation points, the
-        // toolchain file every local build and diagnostic run resolves, and the manifest's
-        // declared minimum, which is the same version rather than a lower one. The toolchain
-        // file is not part of the published package, so only a run from a packaged crate —
-        // what `Cargo.toml.orig` alone marks — may lack it.
+        // The compiler is one fact in four places: the workflow's two installation points, the
+        // toolchain file every local build resolves, and the manifest's declared minimum. The
+        // toolchain file is not published, so only a run from a packaged crate may lack it.
         match std::fs::read_to_string(root.join("rust-toolchain.toml")) {
             Ok(toolchain) => {
                 let channel = toml_string_value(&toolchain, "channel");
@@ -2726,17 +2272,13 @@ mod tests {
         }
     }
 
-    /// The installer's acceptance harness is a release step, not an optional script: it is the only
-    /// place the shipped registration is exercised against a real systemd, so a workflow that stopped
-    /// naming it would drop the gate silently — and a harness that lost a leg or its executable bit
-    /// would stop being the gate the workflow names. The workflow's header is the repository's only
-    /// release procedure, so the name it must keep is read there.
+    /// The installer's acceptance harness is a release step, not an optional script: the only place
+    /// the shipped registration meets a real systemd, so a workflow that stopped naming it would
+    /// drop the gate silently. The name is read in the workflow's header.
     #[test]
     fn the_installer_acceptance_harness_is_a_named_release_step() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let harness = root.join("scripts/install-acceptance.sh");
-        // `scripts` is not part of the published package, so only a run from a packaged crate — what
-        // `Cargo.toml.orig` alone marks — may lack it.
         let Ok(script) = std::fs::read_to_string(&harness) else {
             assert!(
                 root.join("Cargo.toml.orig").exists(),
@@ -2791,8 +2333,8 @@ mod tests {
         );
     }
 
-    /// The quoted value a line-oriented TOML file gives `key` — the shape both `Cargo.toml`
-    /// and `rust-toolchain.toml` spell — read by hand so the check adds no dependency.
+    /// The quoted value a line-oriented TOML file gives `key` — the shape both `Cargo.toml` and
+    /// `rust-toolchain.toml` spell — read by hand so the check adds no dependency.
     fn toml_string_value<'a>(file: &'a str, key: &str) -> &'a str {
         file.lines()
             .filter_map(|line| line.split_once('='))
@@ -2801,10 +2343,8 @@ mod tests {
             .unwrap_or_else(|| panic!("the file names no {key}"))
     }
 
-    /// The floors are one fact told by machinery that must agree: the install command, the
-    /// update path and the workflow all refuse or build below them, and a drift offers a
-    /// file to a system it cannot load on. The README's prose is not pinned — a rewording
-    /// is not a drift in any of these.
+    /// The floors are one fact told by machinery that must agree: the install command, the update
+    /// path and the workflow.
     fn floors_are_spelled_the_same(sh: &str, ps1: &str, workflow: &str) {
         assert!(sh.contains(&format!("MACOS_FLOOR_MAJOR={}", MACOS_FLOOR.0)));
         assert!(sh.contains(&format!("MACOS_FLOOR_MINOR={}", MACOS_FLOOR.1)));
@@ -2823,10 +2363,8 @@ mod tests {
             workflow.contains(&format!("glibc {}.{}", GLIBC_FLOOR.0, GLIBC_FLOOR.1)),
             "the Linux files must be built on a base whose glibc is the floor"
         );
-        // The Windows floors are the systems the files exist for, by their own build
-        // numbers: Windows 10 1809 on x86_64, and Windows 11 on ARM because every
-        // Windows 10 on ARM (below the ARM64 floor) is below the file that exists.
-        // Both what is compared and the sentence it is refused with are the constants'.
+        // The Windows floors are the systems the files exist for, by build number: 10 1809 on
+        // x86_64, 11 on ARM (all 10-on-ARM is below it).
         assert!(ps1.contains(&format!("$Build -lt {WINDOWS_X86_64_FLOOR}")));
         assert!(ps1.contains(&format!("$Build -lt {WINDOWS_ARM64_FLOOR}")));
         assert!(ps1.contains(&format!("Windows 11 (build {WINDOWS_ARM64_FLOOR})")));
@@ -2838,7 +2376,6 @@ mod tests {
     #[test]
     fn a_linux_host_is_refused_by_its_own_evidence() {
         use LinuxRefusal::{GlibcBelowFloor, NoGlibc};
-        // A glibc below the floor is refused whether or not musl's loader is there.
         assert_eq!(
             linux_refusal(Some("glibc 2.31"), false),
             Some(GlibcBelowFloor)
@@ -2847,17 +2384,15 @@ mod tests {
             linux_refusal(Some("glibc 2.31"), true),
             Some(GlibcBelowFloor)
         );
-        // At or above the floor there is a file to load: musl's loader being there as well
-        // — under a symlinked `/lib` on Debian, musl installs beside glibc — is no refusal.
+        // At or above the floor there is a file to load: musl's loader being there as well — under
+        // a symlinked `/lib` on Debian, musl installs beside glibc — is no refusal.
         assert_eq!(linux_refusal(Some("glibc 2.35"), true), None);
         assert_eq!(linux_refusal(Some("glibc 2.39"), true), None);
-        // A host that names no glibc is judged by the loader it has.
         assert_eq!(linux_refusal(None, true), Some(NoGlibc));
         assert_eq!(
             linux_refusal(Some("musl libc (x86_64)"), true),
             Some(NoGlibc)
         );
-        // A host with neither is not refused on evidence it does not have.
         assert_eq!(linux_refusal(None, false), None);
         assert_eq!(linux_refusal(Some("musl libc (x86_64)"), false), None);
     }
@@ -2869,8 +2404,8 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let copy = bin.join(crate::util::managed_bin::product_file_name());
         std::fs::write(&copy, b"a copy").unwrap();
-        // A `CARGO_HOME` whose binary directory is the install directory itself, so the
-        // toolchain's convention names the file the update just placed.
+        // A `CARGO_HOME` whose binary directory is the install directory itself, so the convention
+        // names the file just placed.
         let _cargo_home = crate::util::test::set_env_var(
             "CARGO_HOME",
             Some(dir.path().to_str().expect("a UTF-8 temp path")),

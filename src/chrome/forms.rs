@@ -1,13 +1,11 @@
-//! Safe chrome-use argv forms shared by the interactive `chrome` tool and the
-//! `mahbot chrome` CLI: the numeric `wait <ms>` sleep form has no [`WaitTarget`]
-//! variant, and expect conditions are a validated allowlist.
+//! Safe chrome-use argv forms for the `chrome` tool and CLI: no numeric `wait <ms>`, and an expect
+//! allowlist.
 
 use crate::chrome::escape_js_single_quoted;
 use serde_json::Value;
 
-/// A leading-dash `fill`/`type` text is shielded with the `--` end-of-options
-/// marker, which chrome-use's arg preprocessor drops and forwards verbatim
-/// (otherwise a known flag of the same name could swallow it).
+/// A leading-dash `fill`/`type` text is shielded with `--`, which chrome-use drops and forwards
+/// verbatim, or a same-named flag swallows it.
 pub(crate) fn text_value_argv(text: &str) -> Vec<String> {
     if text.starts_with('-') {
         vec!["--".to_string(), text.to_string()]
@@ -16,8 +14,7 @@ pub(crate) fn text_value_argv(text: &str) -> Vec<String> {
     }
 }
 
-/// What a `wait` waits for. The numeric sleep form (`wait 5000`) has no variant — [`wait_target`]
-/// rejects it before one can be built.
+/// What a `wait` waits for; the numeric sleep (`wait 5000`) has no variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WaitTarget {
     Selector(String),
@@ -35,8 +32,8 @@ impl WaitTarget {
     }
 }
 
-/// Build `wait` argv for a safe target. `--timeout <ms>` IS forwarded — chrome-use's wait forms
-/// honor it (verified against 1.5.101); callers additionally bound the spawned step mahbot-side.
+/// `--timeout <ms>` IS forwarded — chrome-use's wait forms honor it (1.5.101); callers also bound
+/// the step.
 pub(crate) fn wait_args(target: &WaitTarget, timeout_ms: u128) -> Vec<String> {
     let mut args = match target {
         WaitTarget::Selector(s) => vec!["wait".to_string(), s.clone()],
@@ -48,8 +45,6 @@ pub(crate) fn wait_args(target: &WaitTarget, timeout_ms: u128) -> Vec<String> {
     args
 }
 
-/// An `expect` condition — the safe allowlist subset of chrome-use's grammar
-/// (gone/request/no-errors and the --not/--regex/--no-wait flags are not exposed).
 pub(crate) enum ExpectCond {
     State {
         selector: String,
@@ -100,7 +95,6 @@ pub(crate) fn parse_predicate(s: &str) -> Option<&'static str> {
     }
 }
 
-/// Accepts symbols or word forms; the word is forwarded verbatim to chrome-use.
 pub(crate) fn parse_count_op(s: &str) -> Option<String> {
     let valid = [
         "==", "!=", ">", "<", ">=", "<=", "eq", "ne", "gt", "lt", "ge", "le",
@@ -108,8 +102,7 @@ pub(crate) fn parse_count_op(s: &str) -> Option<String> {
     valid.contains(&s).then(|| s.to_string())
 }
 
-/// Build `expect` argv (selector-first, chrome-use 1.5.101 grammar) plus the forwarded `--timeout
-/// <ms>`.
+/// `expect` argv (chrome-use 1.5.101 grammar, selector first) plus the `--timeout <ms>`.
 pub(crate) fn expect_args(cond: &ExpectCond, timeout_ms: u128) -> Vec<String> {
     let mut args = match cond {
         ExpectCond::State { selector, state } => {
@@ -193,9 +186,8 @@ pub(crate) fn describe(cond: &ExpectCond) -> String {
     }
 }
 
-/// Resolve the wait target from the caller-supplied parts — exactly one of selector/url/text, with
-/// one policy and one error text for both frontends. A numeric selector is chrome-use's
-/// silent-sleep form (rc 0 without waiting): rejected here, never forwarded.
+/// Exactly one of selector/url/text, one policy for both frontends. A numeric selector is the
+/// silent-sleep form (rc 0, no wait): refused.
 pub(crate) fn wait_target(
     selector: Option<&str>,
     url: Option<&str>,
@@ -217,10 +209,8 @@ pub(crate) fn wait_target(
     }
 }
 
-/// Eval JS counting elements matching `selector` — chrome-use has no standalone
-/// count verb in the grammar we use. Top-document scope, which diverges from
-/// chrome-use's frame-aware extract on iframed rows: an accepted heuristic, since
-/// the gate exists to keep phantom rows out.
+/// Eval JS counting matches for `selector`: chrome-use has no count verb. Top-document scope,
+/// unlike its frame-aware extract, is accepted — the gate keeps phantom rows out.
 pub(crate) fn count_eval_js(selector: &str) -> String {
     format!(
         "document.querySelectorAll('{}').length",
@@ -229,19 +219,15 @@ pub(crate) fn count_eval_js(selector: &str) -> String {
 }
 
 pub(crate) enum ExtractGate<E> {
-    /// 0 matches — report the empty region WITHOUT invoking extract: chrome-use's
-    /// rows-mode extract returns phantom rows on a 0-match, and its invalid-CSS
-    /// auto-detect fallback manufactures rows too.
+    /// 0 matches — report the empty region WITHOUT invoking extract: chrome-use's rows-mode extract
+    /// returns phantom rows.
     Empty,
     Proceed,
-    /// The count eval failed (e.g. an invalid CSS rows selector threw) — an explicit
-    /// error, never a fallback to extract. Carries the caller's own classified
-    /// failure so each frontend renders it in its native channel.
+    /// The count eval failed (an invalid CSS selector threw): an explicit error, never a fallback
+    /// to extract.
     Fail(E),
 }
 
-/// The extract gate, shared by both frontends: count the rows selector ([`count_eval_js`]) and let
-/// [`ExtractGate`] decide.
 pub(crate) fn extract_gate<E>(count: Result<u64, E>) -> ExtractGate<E> {
     match count {
         Ok(0) => ExtractGate::Empty,
@@ -250,16 +236,13 @@ pub(crate) fn extract_gate<E>(count: Result<u64, E>) -> ExtractGate<E> {
     }
 }
 
-/// The corrective suffix shared by every getter-validation error.
 const GETTER_GRAMMAR: &str = "valid getters are \"text\" (default), \"html\", \"value\", or \
      \"@<attribute>\" (e.g. \"@href\"); attributes require the \"@\" prefix — a bare \
      attribute name is not a getter";
 
-/// `get` must be "text" (default) | "@<attribute>" | "html" | "value", "@" alone is
-/// invalid. chrome-use silently falls back to textContent for unknown getters, which
-/// produced plausible-but-wrong `ok:true` extractions (rc 0, no signal) — mahbot
-/// rejects them loudly instead. The allowlist is pinned to the documented grammar
-/// (stable across 1.5.10x); extend it if a release documents new getters.
+/// `get` must be "text" (default) | "@<attribute>" | "html" | "value"; "@" alone is invalid.
+/// chrome-use silently falls back to textContent for unknown getters — plausible-but-wrong
+/// `ok:true` extractions (rc 0, no signal) — so mahbot rejects them loudly.
 pub(crate) fn validate_extract_getters(schema: &Value) -> Result<(), String> {
     let Some(fields) = schema.get("fields").and_then(Value::as_object) else {
         // Missing or non-object "fields" is shape-checked elsewhere.
@@ -415,7 +398,6 @@ mod tests {
             wait_target(None, None, Some("hi")),
             Ok(WaitTarget::Text("hi".into()))
         );
-        // The numeric silent-sleep form is rejected, never forwarded.
         let err = wait_target(Some("5000"), None, None).unwrap_err();
         assert!(err.contains("silent sleep"), "err: {err}");
         assert!(wait_target(Some("#x"), Some("dash"), None).is_err());

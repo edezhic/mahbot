@@ -1,20 +1,14 @@
-//! The one `ffprobe` document the product reads.
-//!
-//! Kept free of process handling and of the module's error type, so every rule here is a pure
-//! function of the JSON `ffprobe` prints — which is what the tests feed it, verbatim.
+//! The one `ffprobe` document the product reads: a pure function of the JSON `ffprobe` prints,
+//! which is what the tests feed it.
 
 use std::time::Duration;
 
 use super::ClipInfo;
 
-/// The facts [`ClipInfo`] needs from one `-print_format json` document, or `None` when it
-/// describes no duration at all. A document with a duration and no stream is a container the
-/// product can read that holds neither a picture nor a sound track — a fact about the file, not a
-/// failure to read it. The file's own size is not in the document, so `bytes` is left zero for the
-/// probe to fill from the file.
-///
-/// A corrupt or foreign file makes `ffprobe` print an empty object — sometimes with a zero exit
-/// status — so an empty answer is what "cannot be decoded" looks like here.
+/// The facts [`ClipInfo`] needs from one `-print_format json` document, or `None` when it names no
+/// duration. A duration with no stream is a readable container holding neither track, not a read
+/// failure; a corrupt or foreign file prints an empty object, sometimes with status 0. The file's
+/// own size is not in the document, so `bytes` is left zero for the caller to fill.
 pub(super) fn parse(json: &[u8]) -> Option<ClipInfo> {
     let document: serde_json::Value = serde_json::from_slice(json).ok()?;
     let no_streams = Vec::new();
@@ -33,7 +27,7 @@ pub(super) fn parse(json: &[u8]) -> Option<ClipInfo> {
                     sounded = Some(sounded.map_or(seconds, |longest| longest.max(seconds)));
                 }
             }
-            // Cover art rides in a video stream of its own; it is not the file's video.
+            // Cover art has its own video stream, not the file's video.
             Some("video") if stream["disposition"]["attached_pic"].as_u64() != Some(1) => {
                 if let Some(seconds) = seconds(stream["duration"].as_str()) {
                     pictured = Some(pictured.map_or(seconds, |longest| longest.max(seconds)));
@@ -54,7 +48,7 @@ pub(super) fn parse(json: &[u8]) -> Option<ClipInfo> {
 
     let duration = seconds(document["format"]["duration"].as_str()).or(streamed)?;
     let duration = Duration::try_from_secs_f64(duration).ok()?;
-    // Either track can stop before its container does; the stream's own length is what says so.
+    // A track can stop before its container; its own length says so.
     let stream_length = |seconds: Option<f64>| {
         seconds
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
@@ -66,24 +60,21 @@ pub(super) fn parse(json: &[u8]) -> Option<ClipInfo> {
         has_audio,
         picture: stream_length(pictured),
         sound: stream_length(sounded),
-        // The file's own size is not in the JSON: the probe reads it from the file itself.
         bytes: 0,
     })
 }
 
-/// A JSON number as a pixel extent.
 fn side(value: &serde_json::Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok().filter(|side| *side > 0)
 }
 
-/// A JSON duration in seconds. `ffprobe` prints it as a string, and as the literal `N/A`.
+/// A duration in seconds; `ffprobe` prints it as a string or `N/A`.
 fn seconds(value: Option<&str>) -> Option<f64> {
     let seconds: f64 = value?.parse().ok()?;
     (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
 }
 
-/// The rotation a container asks of its video stream, in degrees. The display matrix wins over
-/// the older `rotate` tag.
+/// The rotation in degrees; the display matrix beats the `rotate` tag.
 fn rotation(stream: &serde_json::Value) -> i64 {
     let from_matrix = stream["side_data_list"]
         .as_array()
@@ -103,7 +94,7 @@ fn rotation(stream: &serde_json::Value) -> i64 {
         .unwrap_or(0)
 }
 
-/// The dimensions as a viewer sees them: a quarter turn swaps them.
+/// A viewer's dimensions: a quarter turn swaps them.
 fn upright(width: u32, height: u32, rotation: i64) -> (u32, u32) {
     if rotation.rem_euclid(180) == 90 {
         (height, width)
@@ -127,7 +118,6 @@ mod tests {
             let info = parse(document.as_bytes()).expect("a rotated clip is readable");
             assert_eq!(info.dimensions, Some(expected), "rotation {rotation}");
         }
-        // Half a turn changes nothing, and the older `rotate` tag is honoured.
         let upside_down = br#"{"streams": [{"codec_type": "video", "width": 1280, "height": 720,
                                "side_data_list": [{"rotation": 180}]}],
                                "format": {"duration": "2.0"}}"#;
@@ -145,18 +135,15 @@ mod tests {
 
     #[test]
     fn what_ffprobe_cannot_name_is_undecodable() {
-        // A corrupt or foreign file: `ffprobe` prints an empty object, sometimes with a zero
-        // status.
         assert_eq!(parse(b"{\n\n}"), None);
         assert_eq!(parse(b""), None);
         assert_eq!(parse(b"not json at all"), None);
-        // A container it can time but that holds neither stream: a fact about the file, kept
-        // apart from a file it cannot read at all.
+        // Timed but streamless: a fact about the file, not a read failure.
         let empty = parse(br#"{"format": {"duration": "2.0"}}"#).expect("a timed container");
         assert_eq!(empty.duration, Duration::from_secs(2));
         assert_eq!(empty.dimensions, None);
         assert!(!empty.has_audio);
-        // A duration a `Duration` cannot hold: crafted media must not take the parse down.
+        // Crafted media must not take the parse down.
         let absurd = br#"{"streams": [{"codec_type": "video", "width": 2, "height": 2}],
                           "format": {"duration": "1e30"}}"#;
         assert_eq!(parse(absurd), None, "a duration no Duration holds");

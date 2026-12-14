@@ -1,8 +1,6 @@
-//! The MCP connection records: one row per named server, in the consolidated domain store.
-//!
-//! The row holds no secret. A connection's environment values, static token, OAuth client and
-//! tokens live in the configuration table under `mcp:<server>:…` keys (see [`super::credentials`]);
-//! the row holds only the environment's KEY NAMES, so a listing can print it whole.
+//! The MCP connection records: one row per named server, in the consolidated domain store. The row
+//! holds no secret — environment values, tokens and OAuth live in the configuration table under
+//! `mcp:<server>:…` keys ([`super::credentials`]) — only the environment's KEY NAMES.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -34,7 +32,6 @@ crate::columns! {
     }
 }
 
-/// Whether a connection is remote (a URL) or local (a command on this machine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerKind {
@@ -60,21 +57,14 @@ impl ServerKind {
     }
 }
 
-/// A connection's state. `expired` is not one of these: a sign-in the server no longer accepts is a
-/// failure whose reason says it expired.
+/// A connection's state. A sign-in the server no longer accepts is a failure, not a state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerState {
-    /// The last start succeeded and its catalogue is current.
     Connected,
-    /// OAuth is needed before the server can be reached.
     AwaitingSignIn,
-    /// Never started, or left to start again: after a boot, a sign-out, or a sign-in that replaced
-    /// its credential.
     NotStarted,
-    /// The last start or call failed; [`ServerRow::last_error`] carries the reason.
     Failed,
-    /// The owner turned it off; it is neither started nor reachable.
     Disabled,
 }
 
@@ -90,7 +80,6 @@ impl ServerState {
         }
     }
 
-    /// The words every surface prints.
     #[must_use]
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -114,7 +103,6 @@ impl ServerState {
     }
 }
 
-/// One tool a server offers, as the last successful start reported it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ToolInfo {
     pub name: String,
@@ -124,7 +112,6 @@ pub(crate) struct ToolInfo {
     pub input_schema: serde_json::Value,
 }
 
-/// One resource a server offers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ResourceInfo {
     pub uri: String,
@@ -135,7 +122,6 @@ pub(crate) struct ResourceInfo {
     pub mime_type: Option<String>,
 }
 
-/// One prompt template a server offers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PromptInfo {
     pub name: String,
@@ -145,7 +131,6 @@ pub(crate) struct PromptInfo {
     pub arguments: Vec<PromptArgumentInfo>,
 }
 
-/// One argument a prompt template accepts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PromptArgumentInfo {
     pub name: String,
@@ -155,9 +140,9 @@ pub(crate) struct PromptArgumentInfo {
     pub required: bool,
 }
 
-/// What a start reports about a connection, written to the record in one statement: the catalogue it
-/// read, the era it negotiated, and the state that catalogue leaves — `connected` when it was read,
-/// `failed` or `awaiting sign-in` when it was not, with the reason.
+/// What a start reports about a connection, written in one statement: the catalogue, the era and
+/// the state it leaves — `connected` when the catalogue was read, `failed` or `awaiting sign-in`
+/// when it was not, with the reason.
 pub(crate) struct Catalogue {
     pub era: String,
     pub tools: Vec<ToolInfo>,
@@ -168,7 +153,6 @@ pub(crate) struct Catalogue {
 }
 
 impl Catalogue {
-    /// A connection whose catalogue was read and held nothing.
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self {
@@ -182,16 +166,13 @@ impl Catalogue {
     }
 }
 
-/// One connection record.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ServerRow {
     pub name: String,
     pub kind: ServerKind,
-    /// A URL for a remote connection; the command for a local one.
     pub target: String,
-    /// The local command's arguments.
     pub args: Vec<String>,
-    /// The environment variable NAMES a local command is given. Values are credentials.
+    /// The environment variable NAMES a local command is given; values are credentials.
     pub env_keys: Vec<String>,
     pub state: ServerState,
     pub last_error: Option<String>,
@@ -205,7 +186,6 @@ pub(crate) struct ServerRow {
 }
 
 impl ServerRow {
-    /// The tools the model may call: everything the server reported except the switched-off ones.
     #[must_use]
     pub(crate) fn enabled_tools(&self) -> Vec<&ToolInfo> {
         self.tools
@@ -214,7 +194,6 @@ impl ServerRow {
             .collect()
     }
 
-    /// The count the status list and the catalogue show.
     #[must_use]
     pub(crate) fn enabled_tool_count(&self) -> usize {
         self.enabled_tools().len()
@@ -222,30 +201,24 @@ impl ServerRow {
 }
 
 /// The standing a write has. An owner action — a command, a disable, a removal, a sign-out — writes
-/// unconditionally; a background writer — a start, a call, a token refresh, a sign-in — writes only
-/// while the record and the credential it began with are still the ones in force, so its late result
-/// can never undo what the owner did.
+/// unconditionally; a background writer — a start, a call, a refresh, a sign-in — writes only while
+/// the record and credential it began with are still in force, so its late result can never undo
+/// what the owner did.
 ///
-/// Every state, catalogue and token writer takes one, so no path can write without stating which it
-/// is: the guard is a parameter, not a step each writer has to remember. The record's structural
-/// writes — an `add`, an `update`, a `remove`, an enable, a tool switch — are the owner's commands
-/// and are only reachable from them, so they need no claim.
+/// Every state, catalogue and token writer takes one; the guard is a parameter, not a step each
+/// writer must remember. Structural writes are the owner's commands and need no claim.
 #[derive(Debug, Clone)]
 pub(crate) struct WriteClaim {
     name: String,
-    /// `None` is the owner's own action.
     background: Option<Claim>,
 }
 
 #[derive(Debug, Clone)]
 struct Claim {
-    /// The credential generation the writer began with ([`super::credentials::epoch`]).
     epoch: u64,
-    /// The record the writer began with.
     record: Fingerprint,
 }
 
-/// What a claim compares: everything that makes a record describe one particular server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fingerprint {
     kind: ServerKind,
@@ -266,7 +239,6 @@ impl Fingerprint {
 }
 
 impl WriteClaim {
-    /// The owner's own action.
     pub(crate) fn action(name: &str) -> Self {
         Self {
             name: name.to_string(),
@@ -274,7 +246,6 @@ impl WriteClaim {
         }
     }
 
-    /// A background writer's claim, captured from the record it began with.
     pub(crate) fn background(row: &ServerRow) -> Self {
         Self {
             name: row.name.clone(),
@@ -285,23 +256,20 @@ impl WriteClaim {
         }
     }
 
-    /// The connection this write is about.
     #[must_use]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
 }
 
-/// A counter bumped after every write. [`super::watch_store`] is its one subscriber: it rebuilds the
-/// Settings snapshot and repaints, so no caller has to ask and the store never reaches into the
-/// presentation layer to do it.
+/// A counter bumped after every write; [`super::watch_store`] rebuilds the Settings snapshot and
+/// repaints, so no caller asks.
 static REVISION: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
 
 fn revision() -> &'static tokio::sync::watch::Sender<u64> {
     REVISION.get_or_init(|| tokio::sync::watch::channel(0).0)
 }
 
-/// A receiver that yields once per store write.
 pub(crate) fn subscribe() -> tokio::sync::watch::Receiver<u64> {
     revision().subscribe()
 }
@@ -310,8 +278,8 @@ fn bump() {
     revision().send_modify(|revision| *revision += 1);
 }
 
-/// Whether a write with this standing may land now: an owner action always may; a background claim
-/// only while the record still describes the same server and the credential has not moved.
+/// Whether a write with this standing may land: an owner action always; a background claim only
+/// while the record still describes the same server.
 pub(crate) async fn claim_holds(claim: &WriteClaim) -> bool {
     let Some(background) = &claim.background else {
         return true;
@@ -338,38 +306,32 @@ fn parse_vec<T: for<'de> Deserialize<'de>>(raw: &str) -> Vec<T> {
 }
 
 impl McpServerStore {
-    /// Every connection, ordered by name.
     pub(crate) async fn list(&self) -> Result<Vec<ServerRow>> {
         let sql = format!("SELECT {MCP_SERVER_COLUMNS} FROM mcp_servers ORDER BY name ASC");
         let rows = self.conn.query(&sql, db::params![]).await?;
         rows.iter().map(row_from).collect()
     }
 
-    /// One connection by name.
     pub(crate) async fn get(&self, name: &str) -> Result<Option<ServerRow>> {
         let sql = format!("SELECT {MCP_SERVER_COLUMNS} FROM mcp_servers WHERE name = ?1");
         let rows = self.conn.query(&sql, db::params![name]).await?;
         rows.first().map(row_from).transpose()
     }
 
-    /// One connection by name, refused when there is none.
     pub(crate) async fn require(&self, name: &str) -> Result<ServerRow> {
         self.get(name)
             .await?
             .ok_or_else(|| anyhow::anyhow!("no MCP server named '{name}'"))
     }
 
-    /// Whether a connection of that name exists.
     pub(crate) async fn exists(&self, name: &str) -> Result<bool> {
         Ok(self.get(name).await?.is_some())
     }
 
-    /// Insert a new connection, or replace the target, arguments and environment of an existing
-    /// one while keeping its identity, per-tool switches and grants. The catalogue starts fresh:
-    /// the one the record held described the old target. `created_at` is kept on update.
-    ///
-    /// The engine's own `INSERT ... ON CONFLICT ... DO UPDATE` aborts under change capture (see
-    /// [`db::Connection::upsert_row`]), so the update runs first and the insert only creates.
+    /// Insert a new connection, or replace the target, arguments and environment of an existing one
+    /// while keeping its identity, per-tool switches and grants; the catalogue starts fresh and
+    /// `created_at` is kept on update. The engine's `ON CONFLICT ... DO UPDATE` aborts under change
+    /// capture, so the update runs first and the insert only creates.
     pub(crate) async fn upsert(
         &self,
         name: &str,
@@ -379,9 +341,9 @@ impl McpServerStore {
         env_keys: &[String],
     ) -> Result<()> {
         let now = db::now();
-        // A reconfiguration starts fresh — the catalogue the record held described the old target —
-        // while a disabled connection stays disabled. The state is decided in the statement, so a
-        // `disable` racing this command is not overwritten by it.
+        // A reconfiguration starts fresh — the catalogue described the old target — while a
+        // disabled connection stays disabled, decided in the statement so a racing `disable` is not
+        // overwritten.
         self.conn
             .upsert_row(
                 "UPDATE mcp_servers SET kind = ?2, target = ?3, args = ?4, env_keys = ?5, \
@@ -420,7 +382,6 @@ impl McpServerStore {
         Ok(())
     }
 
-    /// Delete a connection. The caller drops its credentials and grants.
     pub(crate) async fn remove(&self, name: &str) -> Result<bool> {
         let changed = self
             .conn
@@ -433,8 +394,7 @@ impl McpServerStore {
     }
 
     /// Set a connection's state and last error, if `owner` still holds it. A disabled connection
-    /// stays disabled — the statement names that state, so the rule is where it applies — and a
-    /// start or a sign-in that was in flight when the owner switched it off cannot turn it back on.
+    /// stays disabled: the statement names that state, so a start in flight cannot turn it back on.
     /// Returns whether the write landed.
     pub(crate) async fn set_state(
         &self,
@@ -462,13 +422,10 @@ impl McpServerStore {
         Ok(changed > 0)
     }
 
-    /// A connection whose live handle was dropped is "not started" again: the record must not keep
-    /// saying `connected` when nothing holds a connection, or `tools` would print the catalogue of a
-    /// server that is not running. The catalogue stays — it is what the last start reported — and
-    /// any other state (a sign-in, a failure, a disable) is left alone.
-    ///
-    /// This is the one write that needs no [`WriteClaim`]: it can only demote `connected`, and every
-    /// owner action either leaves that state already or deletes the row.
+    /// A connection whose live handle was dropped is "not started" again, or `tools` would print
+    /// the catalogue of a server that is not running; the catalogue stays. The one write needing no
+    /// [`WriteClaim`]: it can only demote `connected`, and every owner action either leaves that
+    /// state already or deletes the row.
     pub(crate) async fn mark_not_started_if_connected(&self, name: &str) -> Result<bool> {
         let connected = ServerState::Connected.as_str();
         let changed = self
@@ -487,8 +444,7 @@ impl McpServerStore {
         Ok(changed > 0)
     }
 
-    /// Turn a disabled connection back on. This is the one write that may leave the disabled
-    /// state — everything else leaves a disabled connection alone.
+    /// Turn a disabled connection back on — the one write that may leave the disabled state.
     pub(crate) async fn enable(&self, name: &str) -> Result<()> {
         self.conn
             .execute(
@@ -501,11 +457,9 @@ impl McpServerStore {
         Ok(())
     }
 
-    /// Record what a start reported — the catalogue and the era, and in the same statement the state
-    /// that catalogue leaves — if `owner` still holds the connection. A start whose tool list failed
-    /// records that as the state, so the record is never briefly "connected" with a catalogue nobody
-    /// could read; a connection the owner disabled or reconfigured while it was starting keeps the
-    /// owner's state. Returns whether the write landed.
+    /// Record what a start reported — the catalogue, the era and the state it leaves — if `owner`
+    /// still holds the connection. A failed tool list is recorded as that state, so the record is
+    /// never briefly "connected" with an unreadable catalogue.
     pub(crate) async fn set_catalogue(
         &self,
         owner: &WriteClaim,
@@ -541,7 +495,6 @@ impl McpServerStore {
         Ok(changed > 0)
     }
 
-    /// Turn one tool off or on, keeping the rest of the record.
     pub(crate) async fn set_tool_enabled(
         &self,
         name: &str,
@@ -563,10 +516,9 @@ impl McpServerStore {
         Ok(())
     }
 
-    /// Reset the states a restart invalidates. A connection that was live is "not started" — it has
-    /// to be started again on first use. A remote connection left `awaiting sign-in` keeps waiting:
-    /// no flow is running, and the record already carries the command that starts one. A local
-    /// connection has no sign-in, so it only loses the state that never applied to it.
+    /// Reset the states a restart invalidates: a live connection is "not started" again, a remote
+    /// one left `awaiting sign-in` keeps waiting (no flow is running), and a local one only loses
+    /// the state that never applied to it.
     pub(crate) async fn reset_after_restart(&self) -> Result<()> {
         self.conn
             .execute(
@@ -614,14 +566,12 @@ mod tests {
     use super::*;
     use crate::util::test::STORE_LOCK;
 
-    /// The owner's own write, as every test in this module makes.
     fn owner(name: &str) -> WriteClaim {
         WriteClaim::action(name)
     }
 
-    /// A background write whose claim has moved on is refused by the store itself: an owner action
-    /// that landed while a start, a call or a refresh was in flight keeps its state, because the
-    /// guard is a parameter of every writer rather than a step each one remembers.
+    /// A background write whose claim has moved on is refused by the store itself: the guard is a
+    /// parameter of every writer, not a step each one remembers.
     #[tokio::test]
     async fn a_stale_background_write_is_refused() {
         crate::util::test::init_test_stores().await;
@@ -647,7 +597,6 @@ mod tests {
             "a claim nothing has disturbed writes"
         );
 
-        // The owner disables the connection: the claim taken before that owns nothing any more.
         store()
             .set_state(&owner(name), ServerState::Disabled, None)
             .await
@@ -669,7 +618,6 @@ mod tests {
         let row = store().require(name).await.expect("read");
         assert_eq!(row.state, ServerState::Disabled, "the owner's state stands");
 
-        // A credential an owner action replaced invalidates the claim just as a disable does.
         store().enable(name).await.expect("enable");
         store()
             .set_state(&owner(name), ServerState::Connected, None)
@@ -691,8 +639,7 @@ mod tests {
         let _ = store().remove(name).await;
     }
 
-    /// One test, not two, and under the store lock: `reset_after_restart` rewrites every row, so a
-    /// sibling could reset the row this one is asserting on.
+    /// One test, not two, and under the store lock: `reset_after_restart` rewrites every row.
     #[tokio::test]
     async fn a_connection_round_trips_keeps_its_switches_and_resets_on_restart() {
         crate::util::test::init_test_stores().await;
@@ -748,7 +695,6 @@ mod tests {
             0
         );
 
-        // Reconfiguring keeps the per-tool switch but starts the catalogue fresh.
         store()
             .upsert(
                 name,
@@ -763,7 +709,6 @@ mod tests {
         assert_eq!(row.state, ServerState::NotStarted);
         assert!(row.disabled_tools.contains(&"t".to_string()));
 
-        // A sign-in state never applies to a local connection: it returns to not started.
         store()
             .set_state(&owner(name), ServerState::AwaitingSignIn, None)
             .await
@@ -785,8 +730,6 @@ mod tests {
             )
             .await
             .expect("insert remote");
-        // A remote connection awaiting a sign-in keeps waiting: a restart runs no flow, and the
-        // record already carries the command that starts one.
         store()
             .set_state(
                 &owner(remote),
@@ -808,10 +751,8 @@ mod tests {
         );
     }
 
-    /// A reconfiguration replaces the target and clears the catalogue that described the old one,
-    /// while the per-tool switches and a disabled state survive it. This is the path
-    /// `mahbot mcp update` takes, and it runs under change capture like every write on the domain
-    /// store.
+    /// A reconfiguration replaces the target and clears the old catalogue, while the per-tool
+    /// switches and a disabled state survive — the path `mahbot mcp update` takes.
     #[tokio::test]
     async fn a_reconfiguration_replaces_the_target_and_keeps_the_switches() {
         let (store, _tmp) = crate::open_test_store!(McpServerStore, "mcp");
@@ -867,8 +808,8 @@ mod tests {
         );
     }
 
-    /// A disable that lands while a start is in flight is not undone by it: the state write and the
-    /// catalogue write both leave a disabled row alone.
+    /// A disable that lands while a start is in flight is not undone by it: both writes leave a
+    /// disabled row alone.
     #[tokio::test]
     async fn a_disabled_connection_is_not_switched_back_on_by_a_start() {
         let (store, _tmp) = crate::open_test_store!(McpServerStore, "mcp");

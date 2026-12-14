@@ -1,24 +1,12 @@
-//! The product's own configuration surface — the admin's Assistant's one way to change it
-//! without a window. It dispatches `mahbot_config`'s actions: the settings themselves
-//! (`get` / `list` / `set`, implemented in [`crate::settings`]), the provider/Telegram/owner
-//! setup, accounts, tool grants and custom roles, a managed workspace's profile, plus the two
-//! texts it serves whole — the `reference` and, through `about`, the product's own README. Adding
-//! a managed workspace is not one of its actions — that lives in the `workspace` tool.
+//! The product's own configuration surface — the admin's Assistant's one way to change it without a
+//! window: the settings (`get` / `list` / `set`), the provider/Telegram/owner setup, accounts, tool
+//! grants, custom roles and a workspace profile, plus the two texts it serves whole. Adding a
+//! managed workspace is not one of its actions — that lives in the `workspace` tool.
 //!
 //! The four profile actions (`profile`, `confirm_profile`, `set_profile`, `reset_profile`) are the
-//! `workspace` tool's own, delegated to ([`crate::tools::workspace::show_profile`] and its three
-//! siblings): the profile has one implementation, and the owner reaches it through whichever of the
-//! two tools they have.
-//!
-//! The standing description is deliberately short and each schema field carries its name and a
-//! short description: the whole text — every action, every field, and what is inert where — is the
-//! `reference` action, one embedded asset ([`crate::settings::reference`]) that the terminal's
-//! `mahbot config reference` prints too, so the two cannot drift.
-//!
-//! `bind_telegram` and `unbind_telegram` are named after the channel they configure, because that is
-//! how the owner asks for them; the policy behind them — what a Telegram identifier may be, which
-//! identities can never belong to a person, that an account holds at most one — lives in the account
-//! module's Telegram policy ([`crate::users::telegram`]), never here.
+//! `workspace` tool's own, delegated to. The whole text is the `reference` asset, which
+//! `mahbot config reference` prints too, so the two cannot drift; the Telegram policy lives in
+//! [`crate::users::telegram`].
 use crate::config::{
     CONFIG_KEY_DEEPSEEK_KEY, CONFIG_KEY_EXA_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN,
     CONFIG_KEY_WEB_SEARCH_PROVIDER,
@@ -36,8 +24,7 @@ fn err(msg: impl Into<String>) -> anyhow::Error {
     anyhow!(msg.into())
 }
 
-/// The `telegram` field of `add_user`: absent (or null) yields `None` — an account created with
-/// no way in yet — while a number passed as a bare JSON number is that person's id.
+/// The `telegram` field of `add_user`: absent yields `None`, a bare number is the id.
 fn optional_binding_value(args: &serde_json::Value, key: &str) -> anyhow::Result<Option<String>> {
     match args.get(key) {
         None | Some(serde_json::Value::Null) => Ok(None),
@@ -46,8 +33,7 @@ fn optional_binding_value(args: &serde_json::Value, key: &str) -> anyhow::Result
     }
 }
 
-/// The `tools` name list: absent (or null) yields `None`, a present value must be an array of
-/// strings.
+/// The `tools` name list: absent yields `None`; else an array of strings.
 fn optional_tools(args: &serde_json::Value) -> anyhow::Result<Option<Vec<String>>> {
     match args.get("tools") {
         None | Some(serde_json::Value::Null) => Ok(None),
@@ -55,8 +41,7 @@ fn optional_tools(args: &serde_json::Value) -> anyhow::Result<Option<Vec<String>
     }
 }
 
-/// The `behavior` field: absent (or null) yields `None`, a present value must be `continuous`
-/// or `one_off`.
+/// The `behavior` field: absent yields `None`; else `continuous` or `one_off`.
 fn read_behavior(args: &serde_json::Value) -> anyhow::Result<Option<CustomRoleBehavior>> {
     match super::get_opt_str_strict(args, "behavior")? {
         None => Ok(None),
@@ -64,9 +49,7 @@ fn read_behavior(args: &serde_json::Value) -> anyhow::Result<Option<CustomRoleBe
     }
 }
 
-/// Render a custom role's chosen tool subset for a human: the entries joined, or "none" for the
-/// empty subset. Each entry is spelled with the kinds it holds
-/// ([`crate::tools::grants::describe_all`]), so a bare entry shows the narrowest kind it implies.
+/// Render a role's tool subset for a human.
 fn format_tools(tools: &[String]) -> String {
     let described = crate::tools::grants::describe_all(tools);
     if described.is_empty() {
@@ -76,9 +59,9 @@ fn format_tools(tools: &[String]) -> String {
     }
 }
 
-/// The arguments of this tool that carry a credential: each is a value the tool only writes, never
-/// reads back as data. `value` is not among them: [`MahbotConfigTool::recorded_arguments`] drops
-/// every `set`'s value whatever setting it names, so no credential can ride along.
+/// The arguments that carry a credential: each is a value the tool only writes, never reads back as
+/// data. `value` is not among them — every `set`'s value is dropped whatever setting it names,
+/// so no credential can ride along.
 const SECRET_ARGUMENTS: &[&str] = &[
     "token",
     "key",
@@ -87,8 +70,7 @@ const SECRET_ARGUMENTS: &[&str] = &[
     "telegram_token",
 ];
 
-/// This tool's schema, built once: [`Tool::parameters_schema`] hands out a copy, and the
-/// unknown-field guard reads the same list without rebuilding it on every call.
+/// This tool's schema, built once: handed out by copy and read by the guard.
 fn schema() -> &'static serde_json::Value {
     static SCHEMA: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(build_schema);
     &SCHEMA
@@ -246,10 +228,7 @@ impl Tool for MahbotConfigTool {
         schema().clone()
     }
 
-    /// Every `set` is recorded as the setting's name alone, never with its `value`: a `set` writes
-    /// whatever setting it names, so the value may be a credential and the name may be a misspelling
-    /// of one — the rule recognises nothing and has nothing to misspell. Any other call is the
-    /// action word alone, and not copied at all when it carries no credential.
+    /// Every `set` is recorded as the setting's name alone: the value may be a credential.
     fn recorded_arguments(&self, args: &serde_json::Value) -> Option<serde_json::Value> {
         let action = args.get("action").and_then(serde_json::Value::as_str);
         if action == Some("set") {
@@ -284,10 +263,8 @@ impl Tool for MahbotConfigTool {
         self.answer(args).await
     }
 
-    /// The `reference`, `about` and `profile` answers must reach the model whole — a cut reference
-    /// or README is worse than none, and a profile read-back says where an omitted criteria text can
-    /// be read in full — while every other answer keeps the framework's ~5 KB budget, so a role's
-    /// whole prompt cannot dump into the context. The flag rides the call, not the tool.
+    /// The `reference`, `about` and `profile` answers reach the model whole; every other answer
+    /// keeps the ~5 KB budget.
     async fn execute_with_payloads(
         &self,
         ws: &Workspace,
@@ -308,9 +285,9 @@ impl MahbotConfigTool {
     /// The one dispatch both faces of the tool go through: `execute` renders it to its text and
     /// [`Tool::execute_answer`] hands it over with the partiality flag a command-line caller reads.
     ///
-    /// `add_user` alone can half-succeed — the account is created whatever happens, and its
-    /// personal workspace folder separately — so it builds its own answer; every other action
-    /// happens in full or fails.
+    /// `add_user` alone can half-succeed — the account is created whatever happens, its personal
+    /// workspace folder separately — so it builds its own answer; every other action happens in
+    /// full or fails.
     async fn answer(&self, args: serde_json::Value) -> anyhow::Result<ToolAnswer> {
         super::refuse_unknown_fields(schema(), &args, super::REFERENCE_ACTION_HINT)?;
         match super::get_str(&args, "action")? {
@@ -362,8 +339,7 @@ impl MahbotConfigTool {
         }
     }
 
-    /// Remove an account's Telegram binding. Idempotent: an account holding none is the state
-    /// asked for.
+    /// Remove an account's Telegram binding; idempotent.
     async fn exec_unbind_telegram(&self, args: serde_json::Value) -> anyhow::Result<String> {
         let user = super::get_str(&args, "user")?;
         let store = crate::users::store();
@@ -382,8 +358,7 @@ impl MahbotConfigTool {
     /// Delete an account and its channel bindings, naming what stays on disk.
     async fn exec_delete_user(&self, args: serde_json::Value) -> anyhow::Result<String> {
         let user = super::get_str(&args, "user")?;
-        // The admin is the owner: deleting that account would take away the only way in, and the
-        // window suppresses the control for the same reason.
+        // The admin is the owner: deleting it would take away the only way in.
         if user == ADMIN_USER_NAME {
             return Err(err(format!(
                 "'{user}' is the owner's own account and cannot be deleted — bind or unbind it, \
@@ -439,10 +414,8 @@ impl MahbotConfigTool {
         )
     }
 
-    /// Bind an account's Telegram identity. The owner's own account is the default target; a
-    /// guest is named with `user`, which is also how an account created without a binding gets one.
-    /// The target is checked first, so a mistyped or guessed name is a plain not-found rather than
-    /// the channel row's foreign-key error.
+    /// Bind an account's Telegram identity; the owner's account is the default target. The target
+    /// is checked first, so a guessed name is a plain not-found.
     async fn exec_bind_telegram(&self, args: serde_json::Value) -> anyhow::Result<String> {
         let value = optional_binding_value(&args, "handle")?.ok_or_else(|| {
             err("usage: missing required argument \"handle\" — the Telegram @username or numeric id")
@@ -467,24 +440,18 @@ impl MahbotConfigTool {
         ))
     }
 
-    /// Create guest account `name` and, when `telegram` is given, bind it — reporting both halves
-    /// truthfully: the folder can be refused while the account is still created, and the answer is
-    /// then partial rather than a whole success. With no `telegram` the account exists with no way
-    /// in yet, and the answer says so.
+    /// Create guest account `name` and bind it when `telegram` is given; the answer is partial when
+    /// only the account was made.
     async fn answer_add_user(&self, args: serde_json::Value) -> anyhow::Result<ToolAnswer> {
         let name = super::get_str(&args, "name")?;
         let value = optional_binding_value(&args, "telegram")?;
 
-        // The name IS the admin marker, so the reserved admin name is refused before any store
-        // access. A name that would become a new account's folder is checked by `add_user`, which
-        // refuses it before its row exists — the folder rule and the case/composition collision
-        // alike; a name that already identifies one is never re-judged there.
+        // The name IS the admin marker, so the reserved name is refused before any store access.
         crate::users::refuse_admin_name(name)?;
 
         let store = crate::users::store();
         let exists = store.user_exists(name).await?;
-        // A name that already exists and already holds a Telegram binding is a duplicate account
-        // the retry cannot complete: say what is there, and how to free it.
+        // A name that exists and already holds a binding cannot be completed by a retry.
         if exists && let Some(existing) = telegram::binding(name).await? {
             return Err(err(format!(
                 "A user named '{name}' already exists, with the Telegram binding {} — remove \
@@ -494,7 +461,7 @@ impl MahbotConfigTool {
         }
 
         let Some(value) = value else {
-            // No binding: the account is created and left with no way in until one is attached.
+            // No binding: the account has no way in until one is attached.
             let outcome = store.add_user(name).await?;
             let answer = if exists {
                 format!("The account '{name}' already exists and holds no Telegram binding.")
@@ -514,9 +481,8 @@ impl MahbotConfigTool {
             });
         };
 
-        // Guard the reserved sentinel, the service identities, an existing binding of this
-        // account, and a value owned by another account. `exists` then only decides what is
-        // reported, since a row holding no binding is a half-finished earlier run.
+        // Guard the reserved sentinel, the service identities, an existing binding and a value
+        // owned by another account.
         let identifier = telegram::validate(name, &value).await?;
 
         let outcome = store.add_user(name).await?;
@@ -530,8 +496,7 @@ impl MahbotConfigTool {
         };
         let answer =
             format!("{account} They are a guest — they chat with the Assistant agent only.");
-        // The account half is always true — the row exists either way; the folder half is
-        // stated only when it did not happen, and then the answer is partial.
+        // The account half is always true; the folder half only when it did not happen.
         match outcome {
             AddUserOutcome::Complete => Ok(ToolAnswer::done(answer)),
             AddUserOutcome::WithoutPersonalWorkspace => Ok(ToolAnswer::partial(format!(
@@ -575,9 +540,8 @@ impl MahbotConfigTool {
     async fn exec_grant_tool(&self, args: serde_json::Value) -> anyhow::Result<String> {
         let user = super::get_str(&args, "user")?;
         let tool = super::get_str(&args, "tool")?;
-        // A grant names one of the grantable built-ins or a script in the shared folder; a name
-        // that could never resolve — a path, a dot-file, empty, or a built-in the list does not act
-        // on — is a typo worth reporting now rather than storing a permission that grants nothing.
+        // A grant names a grantable built-in or a script in the shared folder; a name that could
+        // never resolve is a typo.
         if let Some(refusal) = crate::tools::custom::grant_refusal(tool) {
             return Err(err(format!("usage: {refusal}")));
         }
@@ -590,8 +554,7 @@ impl MahbotConfigTool {
                      them first"
                 )));
             }
-            // An idempotent re-grant changes nothing to announce; only a real change wakes the
-            // account's Assistant.
+            // An idempotent re-grant changes nothing to announce.
             GrantChange::Unchanged => {}
             GrantChange::Changed => {
                 crate::tools::custom::notify_grant_change(user, tool, true).await;
@@ -610,13 +573,12 @@ impl MahbotConfigTool {
 
         let store = crate::users::store();
         match store.remove_grant(user, tool).await? {
-            // A missing user is not an error, but reporting a revoke that touched nothing would
-            // be a false confirmation.
+            // A missing user is not an error, but a revoke that touched nothing is a false
+            // confirmation.
             GrantChange::NoUser => {
                 return Ok(format!("No user '{user}' — nothing was revoked."));
             }
-            // Likewise a name that was not granted — including one the list can never hold, which
-            // is why this is answered rather than refused: a legacy entry still needs a way out.
+            // Likewise a name that was not granted: a legacy entry still needs a way out.
             GrantChange::Unchanged => {
                 return Ok(format!(
                     "'{tool}' is not granted to '{user}' — nothing was revoked."
@@ -634,7 +596,7 @@ impl MahbotConfigTool {
     }
 
     async fn exec_list_grants(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        // Refuse a wrong-typed user before the store is touched, like the other argument checks.
+        // Refuse a wrong-typed user before the store is touched.
         let user = super::get_opt_str_strict(&args, "user")?;
         let store = crate::users::store();
         let Some(user) = user else {
@@ -650,8 +612,7 @@ impl MahbotConfigTool {
         };
         let grants = store.get_grants(user).await?;
         if grants.is_empty() {
-            // "No grants" and "no such user" read the same out of the store, and the first would
-            // be a false confirmation — as `revoke_tool` avoids too.
+            // "No grants" and "no such user" read the same, and the first would be false.
             if !store.user_exists(user).await? {
                 return Ok(format!("No user '{user}' — nothing to list."));
             }
@@ -724,9 +685,7 @@ mod tests {
     use crate::workspace::test_ws;
     use serde_json::json;
 
-    /// The reference and the README arrive whole while every other answer keeps the framework's
-    /// budget: the flag rides the call, so the text arrives whole without un-truncating a listing.
-    /// The `profile` read-back sets the same flag, and is asserted with the store it needs.
+    /// The reference and README arrive whole; every other answer keeps the budget.
     #[tokio::test]
     async fn the_static_texts_arrive_whole_and_other_answers_do_not() {
         let tool = MahbotConfigTool;
@@ -741,8 +700,7 @@ mod tests {
             "a cut reference is worse than none"
         );
 
-        // The README is the other text served whole, and it is the file this product ships: read
-        // back from the tree, so a hand-copied replacement fails here.
+        // The README is read back from the tree, so a hand-copied replacement fails here.
         let about = tool
             .execute_with_payloads(&ws, json!({ "action": "about" }))
             .await
@@ -758,8 +716,7 @@ mod tests {
             about.text.len() > crate::util::TOOL_OUTPUT_BUDGET_BYTES,
             "the README is longer than an ordinary answer, so the flag is what delivers it"
         );
-        // Embedded as the repository holds it: a checkout that rewrote line endings would ship
-        // bytes the file does not have (`.gitattributes` pins this one to LF).
+        // Embedded as the repository holds it: `.gitattributes` pins this one to LF.
         assert!(
             !about.text.contains('\r'),
             "the embedded README carries no carriage return"
@@ -775,8 +732,7 @@ mod tests {
         );
     }
 
-    /// Every credential this tool can be handed is kept out of the record, on both surfaces that
-    /// record one — the row is a log kept for hours, and what it keeps is the action that ran.
+    /// Every credential is kept out of the record: the row is a log kept for hours.
     #[test]
     fn a_call_is_recorded_without_its_credentials() {
         let tool = MahbotConfigTool;
@@ -794,8 +750,7 @@ mod tests {
             .expect("this call takes credentials");
         assert_eq!(recorded, json!({ "action": "setup" }));
 
-        // A call that carries no credential is not copied at all: the recorder keeps what it was
-        // handed, and a tool that declares no credentials is never touched.
+        // A call that carries no credential is not copied at all.
         assert_eq!(
             tool.recorded_arguments(&json!({ "action": "list_grants" })),
             None
@@ -806,8 +761,7 @@ mod tests {
             None
         );
 
-        // A credential can arrive without a usable action — a call that never reached the dispatch
-        // has no action to keep, and is still never recorded with its secret.
+        // A credential can arrive without a usable action and is still not recorded.
         for args in [
             json!({ "provider_key": "sk-or-v1-secret" }),
             json!({ "action": 7, "token": "456:DEF" }),
@@ -819,8 +773,7 @@ mod tests {
             );
         }
 
-        // The rule is the credential, not the action: every action that takes one is covered, and a
-        // value that is no credential is not a reason to drop the call — `owner` included.
+        // The rule is the credential, not the action.
         for (action, secret) in [("setup_telegram_bot", "token"), ("setup_web_search", "key")] {
             let args = json!({ "action": action, secret: "secret-value", "other": "kept" });
             assert_eq!(
@@ -834,12 +787,11 @@ mod tests {
             None
         );
 
-        // Every `set` is recorded as the setting's name alone: the value may be a credential, and
-        // the rule must not depend on recognising the name it sits beside.
+        // Every `set` is recorded as the setting's name alone.
         for args in [
             json!({ "action": "set", "setting": "provider_key", "value": "sk-or-v1-0123456789" }),
             json!({ "action": "set", "setting": "manager_model", "value": "acme/model" }),
-            // A misspelt name, a missing one and a non-string one are all the same call.
+            // A misspelt, missing and non-string name are the same call.
             json!({ "action": "set", "setting": "provider_ky", "value": "sk-or-v1-0123456789" }),
             json!({ "action": "set", "value": "sk-or-v1-0123456789" }),
             json!({ "action": "set", "setting": 7, "value": "sk-or-v1-0123456789" }),
@@ -860,8 +812,7 @@ mod tests {
         }
     }
 
-    /// A gated built-in granted through the config tool reaches the guest's own turn — the grant
-    /// list is what its Assistant's tool set is built from — and a revocation takes it back out.
+    /// A gated built-in granted here reaches the guest's own turn, and a revoke takes it out.
     #[tokio::test]
     async fn a_granted_builtin_reaches_the_guest_turn_and_revoking_takes_it_back() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -915,9 +866,7 @@ mod tests {
         );
     }
 
-    /// A revoke of a name the list does not hold answers honestly instead of confirming a change,
-    /// and a stored entry the list does not act on is shown with the way out rather than as a
-    /// permission.
+    /// A revoke of a name the list does not hold answers honestly.
     #[tokio::test]
     async fn an_unstorable_grant_entry_is_never_reported_as_a_permission() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -930,7 +879,7 @@ mod tests {
             .await
             .expect("create the guest account");
 
-        // A name the list can never hold, and one that was never granted: neither is a revocation.
+        // A name the list can never hold and one never granted: neither is a revocation.
         for name in ["web_search", "analyze:quick", "never_granted"] {
             let answer = tool
                 .execute(
@@ -945,8 +894,7 @@ mod tests {
             );
         }
 
-        // A stored entry the list does not act on — a legacy write, or one made before the surface
-        // refused it — still shows, flagged.
+        // A stored entry the list does not act on still shows, flagged.
         crate::users::store()
             .add_grant(guest, "analyze:quick")
             .await
@@ -961,9 +909,7 @@ mod tests {
         );
     }
 
-    /// The account lifecycle, in the order an owner meets it: an account created with no way in,
-    /// bound afterwards, listed, unbound and deleted — each answer naming what it did, and the
-    /// deletion what it leaves on disk.
+    /// The account lifecycle as an owner meets it: created, bound, listed, unbound, deleted.
     #[tokio::test]
     async fn an_account_lives_through_creation_binding_and_deletion() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -1008,7 +954,7 @@ mod tests {
             Some(handle)
         );
 
-        // A guessed account is a plain not-found, never the channel row's foreign-key error.
+        // A guessed account is a plain not-found.
         let missing = tool
             .execute(
                 &ws,
@@ -1050,14 +996,13 @@ mod tests {
         assert!(owner.contains("cannot be deleted"), "{owner}");
     }
 
-    /// The account is still created and the answer says so, partial rather than a whole success.
+    /// The account is still created and the answer says so, partial.
     #[tokio::test]
     async fn add_user_answers_a_partial_result_when_the_folder_cannot_be_created() {
         crate::util::test::init_test_stores().await;
         let tool = MahbotConfigTool;
         let ws = test_ws("/tmp/test_ws");
-        // A file where the folder must go makes `create_dir_all` fail deterministically on
-        // every platform.
+        // A file where the folder must go makes `create_dir_all` fail.
         let name = "FolderRefusedGuest";
         let marker = crate::users::personal_workspace_path(name);
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();

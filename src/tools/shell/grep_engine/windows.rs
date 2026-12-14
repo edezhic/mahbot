@@ -1,40 +1,25 @@
 //! Windows (`cmd.exe`) command model of the transparent grep interception.
 //!
 //! Compiled on every platform and driven by the runtime platform value
-//! ([`crate::tools::shell::SHELL_PLATFORM`], one `if cfg!(windows)` constant every
-//! consumer takes as data), the way the read-only guard's `windows` layer is: the parent
-//! reads a command string exactly as `cmd.exe /C` would split, quote and dispatch it.
+//! ([`crate::tools::shell::SHELL_PLATFORM`]): the parent reads a command string exactly as `cmd.exe
+//! /C` would split, quote and dispatch it.
 //!
-//! `sh -c` and `cmd.exe /C` disagree on nearly every token: `&` separates commands for
-//! cmd and backgrounds for sh; `;` separates for sh and is ordinary text for cmd; `^`
-//! escapes and `(...)` groups for cmd; only `"` quotes, `""` being a literal quote
-//! inside a span, while `'` and `\` are ordinary. No unix reading ever runs on a
-//! Windows string, and everything the model cannot read is refused fail-closed.
+//! `sh -c` and `cmd.exe /C` disagree on nearly every token: `&` separates commands for cmd and
+//! backgrounds for sh; `;` separates for sh and is ordinary text for cmd; `^` escapes and `(...)`
+//! groups for cmd; only `"` quotes, `""` being a literal quote inside a span, while `'` and `\` are
+//! ordinary. No unix reading ever runs on a Windows string.
 //!
-//! The hand-off: cmd.exe caps its command line at 8191 UTF-16 code units and re-parses
-//! it before the program sees argv, so no quoting carries a 64 KiB JSON payload
-//! intact — a served member passes its spec through a scratch file under the private
-//! temp root ([`scratch_dir`]) named via [`SPEC_FILE_FLAG`], which the parent deletes
-//! when the call finishes (the temp cleaner is the backstop). The rewrite reaches
-//! cmd.exe as the `/C` argument in the extra quote pair it strips — `raw_arg`, not
-//! `arg`, since std's escaping is not cmd.exe's reading. [`cmd_quote`] refuses a `%`,
-//! `!` or `"` in a path this process did not choose (install path, scratch root), which
-//! cmd.exe rewrites even inside quotes: every search on such a machine then fails
-//! loudly. The narrower two-`%`-or-more reading ([`has_percent_expansion`]) covers the
-//! agent's own search text, which rides the spec file, never the command line.
+//! The hand-off: cmd.exe caps its command line at 8191 UTF-16 code units and re-parses it, so a
+//! served member passes its spec through a scratch file under the private temp root
+//! ([`scratch_dir`]) named via [`SPEC_FILE_FLAG`], which the parent deletes when the call finishes.
+//! The rewrite reaches cmd.exe as the `/C` argument in the extra quote pair it strips — `raw_arg`,
+//! not `arg`. [`cmd_quote`] refuses a `%`, `!` or `"` in a path this process did not choose, which
+//! cmd.exe rewrites even inside quotes. The narrower two-`%`-or-more reading
+//! ([`has_percent_expansion`]) covers the agent's own search text, which rides the spec file.
 //!
-//! Tracked and engine cwds both go through [`super::canonical_or_lexical`], so the cwd
-//! gate only needs [`same_spelling`]'s case/separator/verbatim-insensitive comparison.
-//! `readonly/windows.rs` reads cmd.exe with its own reader and fail-closed policy, so a
-//! rule change belongs in both places.
-//!
-//! The reading: a line ENDS at a bare break (hence the shell's `&` respelling —
-//! [`crate::tools::shell::windows_line`]); splits on `&`/`|`; keeps a `>`-family
-//! redirect's own `&` (`2>&1`); treats `;`/`'`/`\` as ordinary; reads `""` inside a
-//! span as a literal quote; dispatches verbs case- and extension-insensitively; changes
-//! nothing on a bare `cd` (`/d` is its only switch); keeps the `pushd`/`popd` stack.
-//! Every refusal rests on it. [`fnmatch`] is pinned differentially by
-//! `windows_fnmatch_parity`.
+//! Everything the model cannot read is refused fail-closed, and `readonly/windows.rs` reads cmd.exe
+//! with its own reader, so a rule change belongs in both places. [`fnmatch`] is pinned
+//! differentially by `windows_fnmatch_parity`.
 
 use std::fs;
 use std::io::Write;
@@ -47,20 +32,16 @@ use super::GrepWord;
 
 pub(super) const SPEC_FILE_FLAG: &str = "--spec-file";
 
-/// Scratch directory (below the daemon's private temp root) holding served members' specs.
 const SPEC_DIR: &str = "grep-engine";
 
-/// True when the `&` at the cursor belongs to the redirect token before it (`2>&1`,
-/// `>& file`): a `&` directly after `>` merges descriptors, so it never ends the member.
-/// A word-glued redirect meeting the next command (`grep a>&echo done`) is one member
-/// here and is then refused as unreadable ([`has_glued_redirect`]).
+/// True when the `&` at the cursor belongs to the redirect token before it (`2>&1`): a `&` directly
+/// after `>` merges descriptors, so it never ends the member.
 fn redirect_keeps_amp(before: &str) -> bool {
     before.ends_with('>')
 }
 
-/// Push the trimmed member of `current` onto `out` with its connector. `required` marks a
-/// member that must not be empty (one before a `&`/`|`/`&&`/`||`), since dropping it
-/// silently would turn the line into a valid single command.
+/// Push the trimmed member of `current` onto `out`; `required` marks a member that must not be
+/// empty.
 fn flush(
     current: &mut String,
     out: &mut Vec<(String, String)>,
@@ -76,13 +57,9 @@ fn flush(
     true
 }
 
-/// Split a command line the way `cmd.exe /C` does: on `&`, `&&`, `|`, `||`, returning
-/// `(segment, following-connector)` pairs with `""` last. `None` for a reading this model
-/// does not have: a `^`, a `(`/`)` or a line break outside double quotes (the caret
-/// escapes, the parentheses group, and a break is the same kind of unknown — one that
-/// arrives here is a shape the platform itself continues across), an unbalanced `"`, or
-/// an empty member before a connector / a trailing connector with no member after it.
-/// `;` is ordinary text and never a connector; the caller reads it via [`unquoted_semicolon`].
+/// Split a command line the way `cmd.exe /C` does: on `&`, `&&`, `|`, `||`, returning `(segment,
+/// following-connector)` pairs. `None` for a reading this model does not have: a `^`, a `(`/`)` or
+/// a line break outside double quotes, an unbalanced `"`, or an empty member before a connector.
 #[must_use]
 pub(in crate::tools::shell) fn segment_command(command: &str) -> Option<Vec<(String, String)>> {
     let chars: Vec<char> = command.chars().collect();
@@ -110,8 +87,7 @@ pub(in crate::tools::shell) fn segment_command(command: &str) -> Option<Vec<(Str
             continue;
         }
         match c {
-            // Unmodellable outside quotes (see the doc comment); a break reaching here is a
-            // text this model cannot read.
+            // Unmodellable outside quotes (see the doc comment).
             '^' | '(' | ')' | '\n' => return None,
             '&' | '|' => {
                 if c == '&' && redirect_keeps_amp(&current) {
@@ -152,8 +128,7 @@ pub(in crate::tools::shell) fn segment_command(command: &str) -> Option<Vec<(Str
     Some(out)
 }
 
-/// True when a `;` appears outside double quotes: cmd.exe never splits a command on it, so
-/// the fragments around one are not separate commands.
+/// True when a `;` appears outside double quotes: cmd.exe never splits a command on it.
 #[must_use]
 pub(super) fn unquoted_semicolon(command: &str) -> bool {
     let mut in_double = false;
@@ -174,9 +149,8 @@ pub(super) fn unquoted_semicolon(command: &str) -> bool {
     false
 }
 
-/// The delivered text of a word: the inner text of a balanced pair of surrounding double
-/// quotes, or the word itself without a quote character. `None` for an interior or
-/// unbalanced `"`, which cmd reads differently, so callers fail closed instead.
+/// The delivered text of a word: the inner text of a balanced quote pair, `None` for an unbalanced
+/// `"`.
 fn strip_double_quotes(word: &str) -> Option<&str> {
     if let Some(inner) = word.strip_circumfix('"', '"') {
         return (!inner.contains('"')).then_some(inner);
@@ -184,11 +158,8 @@ fn strip_double_quotes(word: &str) -> Option<&str> {
     (!word.contains('"')).then_some(word)
 }
 
-/// The key cmd.exe's own dispatch matches a verb word on: its delivered text, lower-cased,
-/// with a trailing `.exe` folded away, so `GREP`, `Grep.EXE` and `grep` are one verb.
-/// Every verb list in the engine is written in that spelling and read through this key.
-/// `None` for a spelling whose delivered text is not the word as written (an interior or
-/// unbalanced `"`): the shell would re-read it, so no list may be matched against it.
+/// The key cmd.exe's own dispatch matches a verb word on: its delivered text, lower-cased, with a
+/// trailing `.exe` folded away, so `GREP`, `Grep.EXE` and `grep` are one verb.
 #[must_use]
 pub(in crate::tools::shell) fn verb_key(word: &str) -> Option<String> {
     let word = strip_double_quotes(word)?;
@@ -202,11 +173,8 @@ pub(in crate::tools::shell) fn verb_key(word: &str) -> Option<String> {
     Some(stem.to_ascii_lowercase())
 }
 
-/// The grep family a command word names, or `None`. cmd.exe dispatches case-insensitively
-/// through `PATHEXT`, so `GREP`, `Grep.EXE` and `grep` run the same program; only `.exe` is
-/// folded, since `.com`/`.bat`/`.cmd` name programs of their own. A path-qualified word
-/// names a file rather than a dispatch, so it is left to the platform as written — as unix
-/// reads `./grep`.
+/// The grep family a command word names, or `None`. cmd.exe dispatches case-insensitively through
+/// `PATHEXT`, so only `.exe` is folded; a path-qualified word names a file, not a dispatch.
 #[must_use]
 pub(super) fn grep_verb(word: &str) -> Option<&'static str> {
     let key = verb_key(word)?;
@@ -221,7 +189,6 @@ pub(super) fn grep_verb(word: &str) -> Option<&'static str> {
     }
 }
 
-/// Push the accumulated token onto `out` through the shared redirect classifier.
 fn flush_token(raw: &mut String, value: &mut String, out: &mut Vec<GrepWord>) {
     if raw.is_empty() {
         return;
@@ -238,11 +205,9 @@ fn flush_token(raw: &mut String, value: &mut String, out: &mut Vec<GrepWord>) {
     });
 }
 
-/// cmd.exe's word splitting for one member: whitespace-separated, `"`-quoting with `""` as
-/// a literal quote, and — unlike `sh` — no escape character, so `\` is ordinary text and
-/// `'` does not quote. `None` on an unbalanced quote. The value keeps `$` and backticks
-/// literal (cmd expands neither, and `$` is a common ERE anchor); `%…%` is the caller's to
-/// fail closed on ([`has_percent_expansion`]).
+/// cmd.exe's word splitting for one member: whitespace-separated, `"`-quoting with `""` as a
+/// literal quote, and — unlike `sh` — no escape character, so `\` is ordinary and `'` does not
+/// quote. The value keeps `$` and backticks literal; `%…%` is the caller's to fail closed on.
 #[must_use]
 pub(in crate::tools::shell) fn tokenize(segment: &str) -> Option<Vec<GrepWord>> {
     let mut out = Vec::new();
@@ -276,9 +241,7 @@ pub(in crate::tools::shell) fn tokenize(segment: &str) -> Option<Vec<GrepWord>> 
     Some(out)
 }
 
-/// True when `raw` carries an unquoted redirect operator after its first character — the
-/// glued spelling cmd.exe splits into an argument plus a redirect (`x>out.txt`). Words that
-/// *open* with an operator are [`scan::classify_shell_token`]'s redirects already.
+/// True when `raw` carries an unquoted redirect operator after its first character (`x>out.txt`).
 #[must_use]
 pub(super) fn has_glued_redirect(raw: &str) -> bool {
     let mut in_quotes = false;
@@ -292,8 +255,7 @@ pub(super) fn has_glued_redirect(raw: &str) -> bool {
     false
 }
 
-/// Unquote one raw word the way cmd.exe delivers it: balanced double quotes removed, `""`
-/// inside the span a literal quote, every other character literal; idempotent on [`tokenize`].
+/// Unquote one raw word the way cmd.exe delivers it; idempotent on [`tokenize`].
 #[must_use]
 pub(in crate::tools::shell) fn unquote_word(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -314,13 +276,10 @@ pub(in crate::tools::shell) fn unquote_word(raw: &str) -> String {
     out
 }
 
-/// Quote one argument for a cmd.exe command line. cmd.exe re-reads the whole line, but
-/// stops treating `&`, `|`, `<`, `>`, `^`, `(`, `)`, `;` and `=` as syntax inside a quoted
-/// argument — which is what makes `C:\Program Files (x86)\…` servable. What it rewrites
-/// even inside quotes is `%` (always) and `!` (where delayed expansion is on), plus the
-/// quote itself and a line terminator: those are refused fail-closed. Both callers pass a
-/// path this process did not choose, so such a path is the per-machine condition the
-/// module header states.
+/// Quote one argument for a cmd.exe command line. Inside a quoted argument cmd.exe stops treating
+/// `&`, `|`, `<`, `>`, `^`, `(`, `)`, `;` and `=` as syntax, which is what makes `C:\Program Files
+/// (x86)\…` servable. What it rewrites even inside quotes — `%`, `!`, the quote itself and a line
+/// terminator — is refused fail-closed.
 pub(super) fn cmd_quote(text: &str) -> Result<String, String> {
     let forbidden = ['%', '!', '"', '\n', '\r'];
     if let Some(bad) = text.chars().find(|c| forbidden.contains(c)) {
@@ -329,11 +288,8 @@ pub(super) fn cmd_quote(text: &str) -> Result<String, String> {
     Ok(format!("\"{text}\""))
 }
 
-/// Allocate the scratch path one served member's spec is written to:
-/// `<scratch dir>/<pid>-<n>.json`, the counter keeping it unique in the process. Pure path
-/// arithmetic: the directory is [`write_spec_file`]'s to create and the file the caller's
-/// to remove. The path is quoted and listed for removal before the write, so neither a
-/// refused argument nor a failed write leaves a file behind.
+/// Allocate the scratch path one served member's spec is written to: `<scratch
+/// dir>/<pid>-<n>.json`.
 pub(super) fn spec_file_path() -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     scratch_dir().join(format!(
@@ -343,10 +299,8 @@ pub(super) fn spec_file_path() -> PathBuf {
     ))
 }
 
-/// The directory [`spec_file_path`] allocates in: [`crate::temp::shell_tmpdir`] — the
-/// daemon's pinned private root — and under `cfg(test)` the process test root instead (a
-/// test run must never touch a root the daemon owns). The lane's fake storage root is that
-/// same root, so the scratch files sit in their own `grep-engine` subdirectory.
+/// The directory [`spec_file_path`] allocates in: [`crate::temp::shell_tmpdir`], or the process
+/// test root under `cfg(test)`.
 fn scratch_dir() -> PathBuf {
     #[cfg(test)]
     {
@@ -359,10 +313,9 @@ fn scratch_dir() -> PathBuf {
 }
 
 /// Write one engine spec to its scratch path, creating the scratch directory if needed.
-/// `create_new` refuses to follow a planted symlink; a leftover file from an earlier run
-/// is removed first so it cannot turn the write into a refusal, though an entry that cannot
-/// be removed at all (a directory, an ACL-locked file) does refuse the member. The error is
-/// a rendered location, never an errno the caller matches on.
+/// `create_new` refuses to follow a planted symlink. A leftover file is removed first, though one
+/// that cannot be removed at all does refuse the member; the error is a rendered location, never an
+/// errno the caller matches on.
 pub(super) fn write_spec_file(path: &Path, json: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -377,16 +330,14 @@ pub(super) fn write_spec_file(path: &Path, json: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// True when `word` is an absolute Windows spelling: a drive root (`C:\`, `C:/`), a UNC
-/// server/share (`\\srv\share`, `//srv/share`), or a separator-rooted path. A
-/// drive-RELATIVE spelling (`C:x`) is not absolute.
+/// True when `word` is an absolute Windows spelling: a drive root, a UNC server/share or a
+/// separator-rooted path. A drive-RELATIVE spelling (`C:x`) is not absolute.
 #[must_use]
 pub(super) fn is_absolute_word(word: &str) -> bool {
     word.starts_with(['\\', '/']) || drive_anchor(word).is_some()
 }
 
-/// Join a display path: with `\` when the prefix carries no trailing separator, directly
-/// when it does (as [`split_components`]' prefix always does).
+/// Join a display path with `\` unless the prefix already ends with a separator.
 #[must_use]
 pub(super) fn join_display(prefix: &str, name: &str) -> String {
     if prefix.is_empty() || prefix.ends_with(['\\', '/']) {
@@ -396,8 +347,7 @@ pub(super) fn join_display(prefix: &str, name: &str) -> String {
     }
 }
 
-/// The display path of a walked entry: the operand's own spelling with the entry's relative
-/// suffix [`join_display`]ed on. A root that is one separator keeps one; an empty root, none.
+/// The display path of a walked entry: the operand's own spelling with the entry's relative suffix.
 #[must_use]
 pub(super) fn traversal_display(root_display: &str, rel: &str) -> String {
     let root = root_display.trim_end_matches(['\\', '/']);
@@ -409,8 +359,7 @@ pub(super) fn traversal_display(root_display: &str, rel: &str) -> String {
     join_display(root, rel)
 }
 
-/// The `\\server\share\` anchor of a UNC pattern. `None` when the pattern is not UNC or
-/// names no server/share (a degenerate anchor has no root to walk).
+/// The `\\server\share\` anchor of a UNC pattern, or `None` when it names no server/share.
 fn unc_anchor(pattern: &str) -> Option<&str> {
     let rest = pattern
         .strip_prefix("\\\\")
@@ -424,15 +373,13 @@ fn unc_anchor(pattern: &str) -> Option<&str> {
     Some(&pattern[..len])
 }
 
-/// The `:` of a leading drive spelling (`C:`, `C:\`, `C:foo`) — the one place the
-/// drive-letter test lives. `None` for a word that names no drive.
+/// The `:` of a leading drive spelling — the one place the drive-letter test lives.
 fn drive_colon(word: &str) -> Option<usize> {
     let bytes = word.as_bytes();
     (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':').then_some(1)
 }
 
-/// The `C:\`/`C:/` anchor of a drive-rooted pattern. `None` for a drive-RELATIVE spelling
-/// (`C:foo`), which has no root to walk.
+/// The `C:\`/`C:/` anchor of a drive-rooted pattern; `None` for a drive-RELATIVE spelling.
 fn drive_anchor(pattern: &str) -> Option<&str> {
     let colon = drive_colon(pattern)?;
     if !matches!(pattern.as_bytes().get(colon + 1), Some(b'\\' | b'/')) {
@@ -441,17 +388,14 @@ fn drive_anchor(pattern: &str) -> Option<&str> {
     Some(&pattern[..colon + 2])
 }
 
-/// True for a drive-relative spelling (`C:foo`): it names the cwd of ANOTHER drive, which
-/// nothing here keeps, so a caller must refuse it rather than resolve it against this cwd.
+/// True for a drive-relative spelling (`C:foo`), which names the cwd of ANOTHER drive.
 #[must_use]
 pub(in crate::tools::shell) fn is_drive_relative(word: &str) -> bool {
     drive_colon(word).is_some() && drive_anchor(word).is_none()
 }
 
-/// Split a glob pattern into its walk-root prefix and the components below it, at `\` and
-/// `/`. The prefix keeps the anchor Windows resolves first — a drive (`C:\`), a UNC
-/// server/share (`\\srv\share\`) or a rooted separator — and ends with the separator it was
-/// typed with. `None` for a spelling with no root to walk or no component left to match.
+/// Split a glob pattern into its walk-root prefix and the components below it. The prefix keeps the
+/// anchor Windows resolves first — a drive, a UNC server/share or a rooted separator.
 #[must_use]
 pub(super) fn split_components(pattern: &str) -> Option<(String, Vec<String>)> {
     // A drive-relative spelling names the cwd of ANOTHER drive: no root to walk.
@@ -459,8 +403,8 @@ pub(super) fn split_components(pattern: &str) -> Option<(String, Vec<String>)> {
         return None;
     }
     let (prefix, rest) = if pattern.starts_with("\\\\") || pattern.starts_with("//") {
-        // A `\\`/`//`-leading spelling is UNC (or a device path): without a readable
-        // server/share anchor, reading it as a rooted separator resolves a different directory.
+        // A `\\`/`//`-leading spelling is UNC: without a readable anchor, a rooted separator
+        // resolves elsewhere.
         let anchor = unc_anchor(pattern)?;
         (anchor.to_string(), &pattern[anchor.len()..])
     } else if pattern.starts_with(['\\', '/']) {
@@ -481,8 +425,7 @@ pub(super) fn split_components(pattern: &str) -> Option<(String, Vec<String>)> {
     Some((prefix, comps))
 }
 
-/// True when the token carries a glob metacharacter (`*`, `?`, `[`) outside double quotes:
-/// cmd.exe expands nothing, so the program reading the operand expands it.
+/// True when the token carries a glob metacharacter (`*`, `?`, `[`) outside double quotes.
 #[must_use]
 pub(super) fn has_unquoted_glob(tok: &str) -> bool {
     let mut in_double = false;
@@ -503,29 +446,25 @@ pub(super) fn has_unquoted_glob(tok: &str) -> bool {
     false
 }
 
-/// True when the word holds two or more `%` characters — the per-word approximation of
-/// cmd.exe's line-wide `%…%` pairing, so `100%%` is refused too. Enough here because a
-/// served member's words ride the spec file, never the command line; a `cd` target does
-/// stay verbatim in the rewrite and is refused on the same (over-refusing) approximation.
-/// An undefined name expands to nothing. A lone `%` and every `!` are ordinary: `cmd /C`
-/// runs with `/V:OFF`, so delayed expansion is off whatever the machine's settings say.
+/// True when the word holds two or more `%` characters — the per-word approximation of cmd.exe's
+/// `%…%` pairing, so `100%%` is refused too. A `cd` target stays verbatim in the rewrite and is
+/// refused on the same over-refusing approximation. A lone `%` and every `!` are ordinary:
+/// `cmd /C` runs with `/V:OFF`.
 #[must_use]
 pub(in crate::tools::shell) fn has_percent_expansion(word: &str) -> bool {
     word.matches('%').count() >= 2
 }
 
-/// Windows identity of two paths — the engine's cwd gate reads directories with it and the
-/// runner whole file paths ([`plan`]'s `is_own_image_word`), because the key is the entire
-/// spelling: case, separator spelling, verbatim prefix and a trailing separator are all
-/// insignificant. `cmd.exe` never spells a path the way `fs::canonicalize` does, so byte
-/// equality is deliberately not the test.
+/// Windows identity of two paths: case, separator spelling, verbatim prefix and a trailing
+/// separator are insignificant, so byte equality is deliberately not the test — `cmd.exe` never
+/// spells a path the way `fs::canonicalize` does.
 #[must_use]
 pub(in crate::tools::shell) fn same_spelling(a: &Path, b: &Path) -> bool {
     spelling_key(a) == spelling_key(b)
 }
 
-/// [`same_spelling`]'s comparison form: verbatim prefix stripped, `/` folded to `\`,
-/// trailing separators trimmed, lowercased. A root (`C:\`, `\`) keeps its separator.
+/// [`same_spelling`]'s comparison form: verbatim prefix stripped, `/` folded to `\`, separators
+/// trimmed.
 fn spelling_key(p: &Path) -> String {
     let stripped = crate::util::strip_verbatim_prefix(p);
     let folded = stripped.to_string_lossy().replace('/', "\\");
@@ -537,12 +476,9 @@ fn spelling_key(p: &Path) -> String {
     }
 }
 
-/// Scan a `cd` member's words under cmd.exe's grammar: `/d` (its only switch, changing the
-/// drive too) is recognised case-insensitively only right after the verb; a bare `cd` is
-/// [`CdScan::Bare`]. cmd expands no `~` and has no `-` convention, so `-`, `~` and `~/x` are
-/// ordinary names. Any other switch-shaped word (`/x`) is [`CdScan::BadOption`], as is one
-/// whose quote characters cmd.exe would read differently. `words` are [`tokenize`]'s raw
-/// spellings, so a quoted target keeps its inner spaces and its quotes are judged here.
+/// Scan a `cd` member's words under cmd.exe's grammar: `/d` only right after the verb; a bare `cd`
+/// is [`CdScan::Bare`]; `-`, `~` and `~/x` are ordinary names; any other switch-shaped word is
+/// [`CdScan::BadOption`].
 #[must_use]
 pub(super) fn cd_scan<'a>(words: &[&'a str]) -> CdScan<'a> {
     let mut i = usize::from(words.first().is_some_and(|w| w.eq_ignore_ascii_case("/d")));
@@ -563,9 +499,8 @@ pub(super) fn cd_scan<'a>(words: &[&'a str]) -> CdScan<'a> {
     CdScan::Target(target, i)
 }
 
-/// POSIX `fnmatch` without pathname semantics, for the Windows lane with no libc: `*` (any
-/// run, `/` included), `?`, bracket expressions (`[abc]`, `[!abc]`, `[^abc]`, ranges) and `\`
-/// escaping. `period` implements `FNM_PERIOD`. A malformed bracket matches nothing.
+/// POSIX `fnmatch` without pathname semantics: `*` (any run), `?`, bracket expressions and `\`
+/// escaping.
 #[must_use]
 pub(super) fn fnmatch(pattern: &str, name: &str, period: bool) -> bool {
     let p: Vec<char> = pattern.chars().collect();
@@ -573,8 +508,7 @@ pub(super) fn fnmatch(pattern: &str, name: &str, period: bool) -> bool {
     matches_from(&p, 0, &n, 0, period)
 }
 
-/// The bracket expression at `p[i] == '['`: whether `c` is in the class and the index past
-/// the closing `]`. `None` for a malformed expression (fail-closed, as the hosts do).
+/// The bracket expression at `p[i] == '['`: whether `c` is in the class and the index past the `]`.
 fn bracket_match(p: &[char], i: usize, c: char) -> Option<(bool, usize)> {
     let mut j = i + 1;
     let negated = matches!(p.get(j), Some('!' | '^'));
@@ -617,7 +551,6 @@ fn bracket_match(p: &[char], i: usize, c: char) -> Option<(bool, usize)> {
     }
 }
 
-/// One step of [`fnmatch`]: compare `p` from `pi` against `n` from `ni`.
 fn matches_from(p: &[char], mut pi: usize, n: &[char], mut ni: usize, period: bool) -> bool {
     // FNM_PERIOD: a leading dot is matched only by a literal dot, never by a wildcard or class.
     if period && ni == 0 && n.first() == Some(&'.') {
@@ -694,13 +627,10 @@ fn matches_from(p: &[char], mut pi: usize, n: &[char], mut ni: usize, period: bo
     }
 }
 
-// The whole model is pure string/path work driven by a runtime platform value.
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Assert the segmenter's `(segment, following-connector)` pairs for a line it reads.
     fn assert_segments(command: &str, expected: &[(&str, &str)]) {
         let got = segment_command(command)
             .unwrap_or_else(|| panic!("{command:?}: expected a readable line"));
@@ -719,8 +649,6 @@ mod tests {
         assert_segments("a || b", &[("a", "||"), ("b", "")]);
         assert_segments("echo a & grep x f", &[("echo a", "&"), ("grep x f", "")]);
         assert_segments("  a  &&  b  ", &[("a", "&&"), ("b", "")]);
-        // A bare `&` at the end of a `&&`/`||` run is already consumed; a lone
-        // trailing connector leaves cmd an empty command.
         assert!(segment_command("a &").is_none());
         assert!(segment_command("a &&").is_none());
         assert!(segment_command("a |").is_none());
@@ -731,27 +659,20 @@ mod tests {
 
     #[test]
     fn quoting_and_unreadable_shapes() {
-        // Inside a double-quoted span every connector and metacharacter is
-        // literal; `""` inside the span is a literal quote.
         assert_segments("\"a & b\"", &[("\"a & b\"", "")]);
         assert_segments("echo \"x | y\"", &[("echo \"x | y\"", "")]);
         assert_segments("grep \"a\"\"&b\" f", &[("grep \"a\"\"&b\" f", "")]);
-        // A redirect keeps its own `&`: the descriptor merge is part of the
-        // member, not a separator.
         assert_segments("a 2>&1 b", &[("a 2>&1 b", "")]);
         assert_segments("a >&2 b", &[("a >&2 b", "")]);
         assert_segments("a >& out b", &[("a >& out b", "")]);
-        // `;` is ordinary text: one member, never a connector.
         assert_segments("a;b", &[("a;b", "")]);
         assert_segments(
             "grep -n x a.txt; echo done",
             &[("grep -n x a.txt; echo done", "")],
         );
-        // `^` and `(...)` are unmodellable outside quotes; inside they are not.
         assert!(segment_command("echo ^& grep x f").is_none());
         assert!(segment_command("(a) & b").is_none());
         assert_segments("echo \"a^b(c)\"", &[("echo \"a^b(c)\"", "")]);
-        // Unbalanced quotes.
         assert!(segment_command("\"a & b").is_none());
     }
 
@@ -772,27 +693,21 @@ mod tests {
             .collect();
         assert_eq!(got, [("grep", "grep"), ("a b", "\"a b\""), ("c", "c")]);
 
-        // `""` inside a span is a literal quote; `a""b` is outside any span, so cmd delivers
-        // the two letters.
         let words = tokenize("grep \"a\"\"b\" \"\"").expect("balanced quotes");
         let got: Vec<&str> = words.iter().map(|w| w.value.as_str()).collect();
         assert_eq!(got, ["grep", "a\"b", ""]);
         let words = tokenize("grep a\"\"b").expect("balanced quotes");
         assert_eq!(words[1].value, "ab");
 
-        // `'` and `\` are ordinary, and `$` stays literal (cmd expands neither; `$` is an anchor).
         let words = tokenize("grep 'a\\b' ^$ f").expect("balanced quotes");
         let got: Vec<&str> = words.iter().map(|w| w.value.as_str()).collect();
         assert_eq!(got, ["grep", "'a\\b'", "^$", "f"]);
 
-        // Whitespace inside quotes does not split the word.
         let words = tokenize("grep \"a|b\" f").expect("balanced quotes");
         assert_eq!(words.len(), 3);
         assert_eq!(words[1].value, "a|b");
         assert!(!words[1].redirect);
 
-        // A redirect word is classified through the shared classifier: a descriptor merge is
-        // self-contained, a `>` or `<` is not. (command, redirect word index, needs a target)
         let redirects = [
             ("grep x f 2>&1", 3, false),
             ("grep x f > out.txt", 3, true),
@@ -814,22 +729,17 @@ mod tests {
     fn cmd_quote_refuses_only_what_cmd_rewrites_inside_quotes() {
         assert_eq!(cmd_quote(r"C:\ws\a b.txt").unwrap(), "\"C:\\ws\\a b.txt\"");
         assert_eq!(cmd_quote("x").unwrap(), "\"x\"");
-        // Metacharacters cmd stops treating as syntax inside a quoted argument (this makes an
-        // install under `C:\Program Files (x86)` servable).
         for safe in ["a&b", "a|b", "a<b", "a>b", "a(b", "a;b", "a^b", "a=b"] {
             assert_eq!(cmd_quote(safe).unwrap(), format!("\"{safe}\""));
         }
-        // What cmd rewrites even inside quotes.
         for bad in ["%TEMP%", "a!b", "a\"b", "a\nb", "a\rb"] {
             assert!(cmd_quote(bad).is_err(), "{bad:?} must be refused");
         }
     }
 
-    /// Which spellings this platform reads as which: an absolute path, an operand carrying a
-    /// glob outside quotes, and two spellings of one directory.
+    /// Which spellings this platform reads as which.
     #[test]
     fn path_and_word_spellings_are_read_as_windows_writes_them() {
-        // (word, is the word an absolute path)
         let absolute = [
             (r"C:\ws", true),
             ("C:/ws", true),
@@ -847,7 +757,6 @@ mod tests {
             assert_eq!(is_absolute_word(word), expected, "absolute? {word:?}");
         }
 
-        // (operand, does it carry a glob the operand itself does not quote)
         let globs = [
             ("*.txt", true),
             ("a?c", true),
@@ -861,14 +770,12 @@ mod tests {
             assert_eq!(has_unquoted_glob(operand), expected, "glob? {operand:?}");
         }
 
-        // (one spelling, another spelling of the same directory or not)
         let spellings = [
             (r"C:\ws", r"C:\WS\", true),
             (r"C:\ws", r"\\?\C:\ws", true),
             ("C:/ws/", r"C:\ws", true),
             (r"\\?\UNC\srv\share", r"\\SRV\Share", true),
             (r"C:\ws\a", r"C:\ws", false),
-            // A drive root is not its drive-relative spelling.
             (r"C:\", "C:", false),
             (r"C:\", "C:/", true),
         ];
@@ -904,7 +811,6 @@ mod tests {
             assert!(split_components(bad).is_none(), "{bad} has no walk root");
         }
 
-        // Separator runs collapse: a component is never empty.
         let (prefix, comps) = split_components(r"a\\b\*").expect("relative pattern");
         assert!(
             prefix.is_empty(),
@@ -916,7 +822,6 @@ mod tests {
         assert_eq!(join_display(r"C:\", "ws"), r"C:\ws");
         assert_eq!(join_display("", "ws"), "ws");
         assert_eq!(join_display("/", "ws"), "/ws");
-        // Round trip: every component joined back onto its prefix spells the operand as typed.
         for (pattern, prefix, comps) in rows {
             let mut built = (*prefix).to_string();
             for c in *comps {

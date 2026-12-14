@@ -1,29 +1,23 @@
 //! Ephemeral anonymous media upload bridge (a video tool's local clip and image inputs).
 //!
-//! Uploads a local media file to the first available host in a fallback chain and returns a
-//! GET-verified public HTTPS URL for OpenRouter `input_references`. All uploads are ephemeral;
-//! the caller owns cleanup of the local temp file. Video uploads must be served back as `video/*`
-//! and images as `image/*` — verification stays per-kind.
+//! Uploads a local media file to the first working host and returns a GET-verified HTTPS URL for
+//! OpenRouter `input_references`; the caller owns cleanup of the local temp file. Video uploads
+//! must be served back as `video/*` and images as `image/*` — verification stays per-kind.
 //!
-//! Chain: tmpfile.link (7-day) → uguu.se (3-h) → 0807.st (PoW + one 302) → catbox.moe
-//! (hash-deduped, GET-validate) → x0.at (HEAD-404 trap — GET only).
+//! Chain: tmpfile.link (7-day) → uguu.se (3-h) → 0807.st (PoW) → catbox.moe → x0.at (GET only).
 
 use anyhow::Context;
 use futures_util::StreamExt;
 use reqwest::multipart::{Form, Part};
 use sha2::{Digest, Sha256};
 
-/// Maximum attempts for the 0807.st hashcash solve (expected 2^bits).
 const POW_MAX_ATTEMPTS: u64 = 1 << 26;
 
-/// Hard cap on the server-controlled PoW difficulty: solving past 2^24 hashes (~seconds) is
-/// never worth it, so an over-cap challenge fails fast and the fallback chain engages instead of
-/// pinning a blocking thread. 0807.st's live challenge is 13 bits.
+/// Hard cap on the server-controlled PoW difficulty: past 2^24 hashes is never worth it, so an
+/// over-cap challenge fails fast. 0807.st's live challenge is 13 bits.
 const POW_MAX_BITS: u32 = 24;
 
-/// Parameters for one ephemeral upload: the bytes, the file name presented to the host, the MIME
-/// declared in the multipart form, and the content-type prefix the verified URL must be served with
-/// ("video/" or "image/").
+/// One ephemeral upload: bytes, host-facing file name, multipart MIME, required URL prefix.
 struct UploadRequest<'a> {
     bytes: &'a [u8],
     file_name: &'a str,
@@ -31,32 +25,26 @@ struct UploadRequest<'a> {
     expected_prefix: &'a str,
 }
 
-/// An ephemeral-host uploader: takes the upload parameters and returns a verified public HTTPS URL.
 type Uploader<'a> =
     fn(&'a UploadRequest<'a>) -> futures_util::future::BoxFuture<'a, anyhow::Result<String>>;
 
-/// The multipart form always declares `video/mp4` — every clip uploaded on this path is mp4 —
-/// and the verified URL must be served back as `video/*` regardless of container.
+/// Every clip on this path is mp4, and the verified URL must be served back as `video/*`.
 pub(crate) async fn upload_video_ephemeral(path: &std::path::Path) -> anyhow::Result<String> {
     upload_ephemeral(path, "video/mp4", "video/").await
 }
 
-/// Upload an image to the first working ephemeral host.
 pub(crate) async fn upload_image_ephemeral(path: &std::path::Path) -> anyhow::Result<String> {
     let mime = crate::util::mime_for_extension(path);
     upload_ephemeral(path, mime, "image/").await
 }
 
-/// Upload `path` to the first working ephemeral host and return the verified public HTTPS URL. Each
-/// host's URL is GET-validated (status, expected content-type prefix, non-empty body) before being
-/// accepted.
+/// Upload `path` to the first working ephemeral host and return the verified public HTTPS URL; each
+/// host's URL is GET-validated before it is accepted.
 async fn upload_ephemeral(
     path: &std::path::Path,
     mime: &str,
     expected_prefix: &str,
 ) -> anyhow::Result<String> {
-    // Unreachable in practice (canonicalized files always have a name), but keep the fallback
-    // extension-bearing so hosts see a sane name.
     let fallback_name = if mime.starts_with("image/") {
         format!("image.{}", mime.trim_start_matches("image/"))
     } else {
@@ -104,10 +92,8 @@ async fn upload_ephemeral(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No ephemeral upload host available")))
 }
 
-/// GET-validate a media URL: 2xx status, expected content-type prefix, non-empty body. Verifies
-/// ephemeral-host uploads and user-supplied public image URLs before they reach a billed request.
-/// Only the first chunk is inspected and discarded. A served-type check only, not magic-byte
-/// validation — a mislabeled container still reaches OpenRouter, which rejects it at job time.
+/// GET-validate a media URL: 2xx, expected content-type prefix, non-empty body; served-type only,
+/// not magic bytes — OpenRouter rejects a mislabeled container.
 pub(crate) async fn verify_media_url(url: &str, expected_prefix: &str) -> anyhow::Result<()> {
     let resp = crate::util::http::media_http_client()
         .get(url)
@@ -134,7 +120,6 @@ pub(crate) async fn verify_media_url(url: &str, expected_prefix: &str) -> anyhow
     }
 }
 
-/// Multipart helper: one file part with the given field name and the request's declared MIME.
 fn file_part(field: &str, req: &UploadRequest<'_>) -> anyhow::Result<Form> {
     let part = Part::bytes(req.bytes.to_vec())
         .file_name(req.file_name.to_string())
@@ -142,8 +127,7 @@ fn file_part(field: &str, req: &UploadRequest<'_>) -> anyhow::Result<Form> {
     Ok(Form::new().part(field.to_string(), part))
 }
 
-/// Bail with the raw body on non-2xx or a parse failure (hosts return both JSON and plain-text
-/// error bodies).
+/// Bail with the raw body on non-2xx or a parse failure.
 async fn expect_json(resp: reqwest::Response, host: &str) -> anyhow::Result<serde_json::Value> {
     let status = resp.status();
     let body = resp
@@ -157,7 +141,7 @@ async fn expect_json(resp: reqwest::Response, host: &str) -> anyhow::Result<serd
         .with_context(|| format!("{host} returned non-JSON response: {body}"))
 }
 
-/// Bail with the raw body on non-2xx or a non-HTTPS response.
+/// Bail with the raw body on non-2xx or a non-HTTPS answer.
 async fn expect_url(resp: reqwest::Response, host: &str) -> anyhow::Result<String> {
     let status = resp.status();
     let body = resp
@@ -174,9 +158,7 @@ async fn expect_url(resp: reqwest::Response, host: &str) -> anyhow::Result<Strin
     Ok(url.to_string())
 }
 
-/// tmpfile.link — global Cloudflare/R2 CDN, 7-day lifetime, no redirects. The MIME declaration
-/// is required; without a correct `mime` the served type degrades to
-/// `application/octet-stream`.
+/// tmpfile.link — Cloudflare/R2 CDN, 7-day lifetime; a correct `mime` is required.
 async fn upload_tmpfile_link(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     let form = file_part("file", req)?;
     let resp = crate::util::http::media_http_client()
@@ -195,8 +177,7 @@ async fn upload_tmpfile_link(req: &UploadRequest<'_>) -> anyhow::Result<String> 
     Ok(url.to_string())
 }
 
-/// uguu.se — EU direct, 3-hour lifetime, no redirects. Field is exactly `files[]`; the server
-/// sniffs the MIME itself.
+/// uguu.se — EU, 3-hour lifetime; the field is exactly `files[]`.
 async fn upload_uguu(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     let form = file_part("files[]", req)?;
     let resp = crate::util::http::media_http_client()
@@ -220,9 +201,7 @@ async fn upload_uguu(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     Ok(url.to_string())
 }
 
-/// 0807.st — global CDN, requires a hashcash proof-of-work and follows exactly one 302 to a
-/// signed download URL, which must be verified at upload time (OpenRouter follows the same
-/// redirect at job time).
+/// 0807.st — hashcash proof-of-work, then one 302 to a signed URL, verified here.
 async fn upload_0807_st(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     let client = crate::util::http::media_http_client();
 
@@ -244,8 +223,7 @@ async fn upload_0807_st(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     )
     .context("0807.st PoW bits out of range")?;
     let bits = declared_bits.min(POW_MAX_BITS);
-    // ts arrives as a number today but may be string-typed; serializing a JSON Value directly
-    // would quote a string field and break the submit.
+    // `ts` may be string-typed; quoting it would break the submit.
     let ts = pow
         .get("ts")
         .and_then(|v| {
@@ -293,8 +271,7 @@ async fn upload_0807_st(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     Ok(url.to_string())
 }
 
-/// catbox.moe — US origin, hash-deduped: always GET-validate the returned URL, since a dedup hit
-/// may point at an existing upload.
+/// catbox.moe — hash-deduped: always GET-validate.
 async fn upload_catbox(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     let part = Part::bytes(req.bytes.to_vec()).file_name(req.file_name.to_string());
     let form = Form::new()
@@ -311,8 +288,7 @@ async fn upload_catbox(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     Ok(url)
 }
 
-/// x0.at — EU last resort. HEAD requests 404 even though GET works, so post-upload verification
-/// must use GET.
+/// x0.at — last resort; HEAD 404s even though GET works.
 async fn upload_x0_at(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     let form = file_part("file", req)?;
     let resp = crate::util::http::media_http_client()
@@ -326,8 +302,7 @@ async fn upload_x0_at(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     Ok(url)
 }
 
-/// Find a nonce such that `SHA-256(id + "." + nonce)` has at least `bits` leading zero bits
-/// (bytewise leading-zero counting).
+/// Find a nonce such that `SHA-256(id + "." + nonce)` has `bits` leading zero bits.
 fn solve_pow(id: &str, bits: u32) -> anyhow::Result<u64> {
     for nonce in 0..POW_MAX_ATTEMPTS {
         let mut hasher = Sha256::new();
@@ -342,8 +317,7 @@ fn solve_pow(id: &str, bits: u32) -> anyhow::Result<u64> {
     anyhow::bail!("0807.st proof-of-work unsolved after {POW_MAX_ATTEMPTS} attempts (bits={bits})")
 }
 
-/// Count leading zero bits of a digest: each 0x00 byte contributes 8, then the leading zeros of the
-/// first non-zero byte.
+/// Count leading zero bits of a digest.
 fn leading_zero_bits(digest: &[u8]) -> u32 {
     let mut count = 0;
     for &byte in digest {
@@ -363,9 +337,8 @@ mod tests {
 
     #[test]
     fn solve_pow_matches_example_nonce() {
-        // Live-observed: id "cf25698ba143dc6051399132c33359fc", bits 13, nonce 12582 yields
-        // 000538c9... (13 leading zero bits). The solver may find an earlier nonce, so only the
-        // bound is asserted.
+        // Live-observed: id "cf25698ba143dc6051399132c33359fc", bits 13, nonce 12582; the solver
+        // may find an earlier one, so only the bound is asserted.
         let nonce = solve_pow("cf25698ba143dc6051399132c33359fc", 13).unwrap();
         let mut hasher = Sha256::new();
         hasher.update(b"cf25698ba143dc6051399132c33359fc.");

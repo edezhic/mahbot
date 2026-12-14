@@ -1,16 +1,13 @@
 //! `mahbot jobs` — a dispatched job's state and answer, read from its record.
 //!
-//! A command line only front end: no tool of any agent's stands behind it, so it is an entry point
-//! beside `mahbot trace` and `mahbot debug` rather than a [`crate::cli::FAMILIES`] family. What it
-//! reads is the record a dispatch's acknowledgement printed an id for — one row of the `jobs` table
-//! in the core store, kept [`crate::jobs::RECORD_RETENTION_HOURS`] and then purged — and it reads it
-//! the way `mahbot debug` does ([`crate::db::debug::query_core`]): through the running instance's
-//! diagnostic channel while it holds the store, and by a direct read-only open when the product is
-//! stopped. So a state is answered either way, and nothing here is a second writer or a second copy
-//! of any rule.
+//! A command line only front end, an entry point beside `mahbot trace` and `mahbot debug` rather
+//! than a [`crate::cli::FAMILIES`] family. It reads the `jobs` row a dispatch's acknowledgement
+//! printed an id for (kept [`crate::jobs::RECORD_RETENTION_HOURS`], then purged) the way `mahbot
+//! debug` does ([`crate::db::debug::query_core`]): over the instance's diagnostic channel while it
+//! holds the store, by a direct read-only open when the product is stopped.
 //!
 //! The record carries the state, the answer and the reason, and nothing about whom the work was
-//! addressed to — a deliberate decision, so neither this command nor its help claims one.
+//! addressed to, so neither this command nor its help claims one.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -23,22 +20,16 @@ use crate::outcome::Outcome;
 use crate::util::lock::InstanceLockState;
 use crate::util::{print_stderr, print_stdout};
 
-/// How long a wait pauses between polls while an instance holds the store: a running product
-/// settles a record within the turn that answers it, so a second is the finest grain worth asking
-/// at — and a poll is a query against the product's single writing connection, which a quarter
-/// second of polling would ask a third of a million times a day.
+/// A poll is a query against the product's single writing connection, so a second is the finest
+/// grain.
 const POLL_HELD: Duration = Duration::from_secs(1);
 
-/// How long a wait pauses between polls while nothing holds the store: a stopped product cannot
-/// settle a record at all, so polling it faster would only read the same row again.
+/// A stopped product cannot settle a record, so polling faster only reads the same row again.
 const POLL_FREE: Duration = Duration::from_secs(2);
 
-/// The longest id either kind of record carries — a 10-character NanoID and a chain's 16 hex
-/// characters both sit well inside it.
+/// A 10-character NanoID and a chain's 16 hex characters both sit well inside it.
 const MAX_ID_BYTES: usize = 64;
 
-/// This command's exit-code convention — its own, not the shared family convention every other
-/// `mahbot <family>` uses — stated once, so the family's help and the operation's cannot drift.
 const EXIT_CODES: &str = "\
 Exit codes (this command's own, not the shared family convention):
   0  the state was read — running and unknown included; under --wait, the job finished with an
@@ -49,8 +40,7 @@ Exit codes (this command's own, not the shared family convention):
      read that fails while an instance holds the store, and ends here when nothing does
   3  this command rejected the call";
 
-/// What `mahbot jobs -h` prints: the family's whole surface. The retention the help names is the
-/// constant the purge runs on, so the two cannot drift.
+/// The retention the help names is the constant the purge runs on, so the two cannot drift.
 fn usage() -> String {
     let hours = crate::jobs::RECORD_RETENTION_HOURS;
     format!(
@@ -77,7 +67,6 @@ stopped. 'status' answers either way.
     )
 }
 
-/// What `mahbot jobs status -h` prints.
 fn status_usage() -> String {
     let hours = crate::jobs::RECORD_RETENTION_HOURS;
     format!(
@@ -117,30 +106,21 @@ code.
     )
 }
 
-/// What the caller asked for, once the words are read.
 enum Asked {
-    /// `mahbot jobs -h`.
     Help,
-    /// `mahbot jobs status -h`.
     StatusHelp,
-    /// `mahbot jobs status …`.
     Status(StatusAsk),
-    /// `mahbot jobs reference`.
     Reference,
 }
 
-/// One `mahbot jobs status` call.
 struct StatusAsk {
-    /// The record's id, already checked against the shape a record's key has.
     id: String,
-    /// Whether to poll until the job settles.
     wait: bool,
-    /// The whole wait's bound in seconds; `None` waits as long as the record exists.
     timeout: Option<u64>,
 }
 
-/// `mahbot jobs` — the process exit code. The words are judged before the storage root is resolved,
-/// so a mistyped flag never opens anything.
+/// The words are judged before the storage root is resolved, so a mistyped flag never opens
+/// anything.
 #[must_use]
 pub async fn run(args: &[String]) -> i32 {
     let asked = match parse(args) {
@@ -160,8 +140,6 @@ pub async fn run(args: &[String]) -> i32 {
             print_stdout(&status_usage());
             Exit::Ok.code()
         }
-        // The shipped text verbatim: stdout carries its bytes without the one trailing line break
-        // `print_stdout` puts back.
         Asked::Reference => {
             let text = crate::prompt::load_prompt("jobs_reference.md");
             print_stdout(crate::cli::printed_line(&text));
@@ -171,9 +149,9 @@ pub async fn run(args: &[String]) -> i32 {
     }
 }
 
-/// Read this command's words — the tokens after `jobs`. The grammar is [`crate::cli::grammar`]'s
-/// and a value is read VERBATIM: the very next token, whatever it looks like. Only what is this
-/// command's own is refused here, and a refusal names the flag, never the value.
+/// Read this command's words — the tokens after `jobs` — by [`crate::cli::grammar`]. A value is
+/// read VERBATIM: the very next token, whatever it looks like. Only what is this command's own is
+/// refused here, and a refusal names the flag, never the value.
 fn parse(args: &[String]) -> Result<Asked, String> {
     let Some(word) = args.first() else {
         return Err("no operation was given: name 'status' or 'reference'".to_string());
@@ -188,13 +166,11 @@ fn parse(args: &[String]) -> Result<Asked, String> {
             None => Ok(Asked::Reference),
             Some(_) => Err("'reference' takes no arguments".to_string()),
         },
-        // An operation word is a command word, not a value: naming it back is what lets the caller
-        // see the mistyping.
+        // An operation word is a command word, not a value.
         other => Err(format!("unknown operation '{other}'")),
     }
 }
 
-/// [`parse`] for the `status` operation.
 fn parse_status(tail: &[String]) -> Result<Asked, String> {
     let mut id: Option<String> = None;
     let mut wait = false;
@@ -205,8 +181,7 @@ fn parse_status(tail: &[String]) -> Result<Asked, String> {
             grammar::Token::Help => return Ok(Asked::StatusHelp),
             grammar::Token::Flag { name, inline } => (name, inline),
         };
-        // `--wait` is a switch: it carries no value, so `--wait=x` is refused rather than reading
-        // the next token as one.
+        // `--wait` carries no value, so `--wait=x` is refused rather than reading the next token.
         if name == "wait" {
             if inline.is_some() {
                 return Err("flag '--wait' takes no value".to_string());
@@ -220,8 +195,7 @@ fn parse_status(tail: &[String]) -> Result<Asked, String> {
         let given = match name {
             "id" => id.is_some(),
             "timeout" => timeout.is_some(),
-            // A mistyped flag is refused as unknown before its value is even looked at, so
-            // `--bogus` and `--bogus=x` say the same thing.
+            // A mistyped flag is refused as unknown before its value is looked at.
             _ => return Err(grammar::unknown_flag(name, "jobs status")),
         };
         let value = match inline {
@@ -256,14 +230,10 @@ fn parse_status(tail: &[String]) -> Result<Asked, String> {
     Ok(Asked::Status(StatusAsk { id, wait, timeout }))
 }
 
-/// The id as the record's key, checked before it reaches a statement: 1 to [`MAX_ID_BYTES`] bytes,
-/// every one of them `[A-Za-z0-9_-]` — the alphabet of [`crate::generate_id`]'s 10-character NanoID
-/// and of a chain's 16-hex id.
-///
-/// The id is INLINED into the statement rather than bound because both read routes (the instance's
-/// diagnostic channel and the direct read-only open) then run the identical statement, which is
-/// what keeps them one read path; this check is what makes that safe. A refusal names the flag,
-/// never the value.
+/// The id: 1 to [`MAX_ID_BYTES`] bytes of `[A-Za-z0-9_-]` — the alphabet of
+/// [`crate::generate_id`]'s 10-character NanoID and of a chain's 16-hex id — checked before it
+/// reaches a statement. It is INLINED rather than bound because both read routes then run the
+/// identical statement, which keeps them one read path; this check is what makes that safe.
 fn checked_id(value: &str) -> Result<String, String> {
     let shaped = (1..=MAX_ID_BYTES).contains(&value.len())
         && value
@@ -279,15 +249,14 @@ fn checked_id(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
-/// `mahbot jobs status`, one read or a wait.
 async fn status(ask: &StatusAsk) -> i32 {
     let Some(root) = crate::config::storage_root() else {
         print_stderr("mahbot jobs: the storage root cannot be resolved");
         return Exit::Environment.code();
     };
     if !ask.wait {
-        // One read, so the read limit's process-ending half stays armed: a wedged statement is cut
-        // and reported the way `mahbot debug` cuts one, instead of hanging the command.
+        // One read, so the process-ending half stays armed: a wedged statement is cut as `mahbot
+        // debug` cuts one instead of hanging the command.
         return match read_state(&root, &ask.id, Ending::Watchdog).await {
             Ok(report) => {
                 print_stdout(&report.one_shot(&ask.id));
@@ -299,30 +268,23 @@ async fn status(ask: &StatusAsk) -> i32 {
     wait(&root, ask).await
 }
 
-/// The store could not be read: this command's exit 2, with the reason on stderr — never the raw
-/// low-level error on its own, so a machine with no store reads as a store that could not be read.
 fn unreadable(e: &anyhow::Error) -> i32 {
     print_stderr(&format!("mahbot jobs: the store could not be read: {e:#}"));
     Exit::Environment.code()
 }
 
-/// Poll the record until it settles, the bound expires, or nothing can be read at all.
-///
-/// Each attempt is its own read with its own [`Budget`]: the read limit bounds ONE read, and a wait
-/// is a sequence of independent reads whose whole purpose is the wait, so the command-wide budget
-/// rule ([`crate::db::read_limit`]'s module docs) is deliberately not applied across polls — and
-/// neither route arms the process-ending half ([`Ending::Cooperative`]), because a caller that
-/// polls for as long as the record exists must not be killed by the budget of one of its polls.
-/// Nothing is held between them either — no lock, no flight guard — so a waiting caller never
-/// stands in the way of a graceful restart or a self-update.
+/// Each attempt is its own read with its own [`Budget`]: the read limit bounds ONE read, so the
+/// command-wide budget rule is deliberately not applied across polls. Neither route arms the
+/// process-ending half ([`Ending::Cooperative`]): a caller polling as long as the record exists
+/// must not be killed by one poll's budget, nor block a graceful restart or a self-update.
 async fn wait(root: &Path, ask: &StatusAsk) -> i32 {
-    // `checked_add`: a bound beyond what an instant can hold is no bound at all, rather than the
-    // panic an unchecked addition would raise on the caller's own input.
+    // `checked_add`: a bound beyond what an instant can hold is no bound at all, not a panic on the
+    // caller's own input.
     let deadline = ask
         .timeout
         .and_then(|secs| Instant::now().checked_add(Duration::from_secs(secs)));
-    // Whether a failed read has been reported already: a wait that outlives a self-update must not
-    // repeat it every poll, and a wait that never recovers must not be silent.
+    // Reported once: a wait outliving a self-update must not repeat it, and one that never recovers
+    // must not be silent.
     let mut warned = false;
     loop {
         let attempt = read_state(root, &ask.id, Ending::Cooperative).await;
@@ -345,10 +307,8 @@ async fn wait(root: &Path, ask: &StatusAsk) -> i32 {
                 Err(e) => unreadable(&e),
             };
         }
-        // One probe per round decides both what a failed read means and how long to wait next: an
-        // instance may be restarting (a graceful drain or a self-update), and a read that failed
-        // under it is retried; a read that failed with nothing holding the store has no restart
-        // coming, so the store itself is unreadable and the wait ends as exit 2.
+        // One probe per round: an instance may be restarting, and a read that failed under it is
+        // retried; with nothing holding the store no restart is coming, so it is unreadable.
         let held = matches!(
             crate::util::lock::instance_lock_state_settled(root),
             InstanceLockState::Held
@@ -369,7 +329,6 @@ async fn wait(root: &Path, ask: &StatusAsk) -> i32 {
     }
 }
 
-/// One attempt: the record as the store holds it right now.
 struct Report {
     state: State,
     reason: Option<String>,
@@ -379,11 +338,9 @@ struct Report {
 }
 
 impl Report {
-    /// The record one attempt read, or the absent record when the id names no row.
     fn from_row(row: Option<&[String]>) -> Self {
         let cell = |idx: usize| row.and_then(|cells| cells.get(idx)).map(String::as_str);
-        // NULL arrives as an empty cell — [`crate::db::format_cell`] prints it that way — so an
-        // empty cell is "no value" here too, and an empty answer is exactly a record with none.
+        // NULL arrives as an empty cell, so an empty answer is a record with none.
         let filled = |idx: usize| {
             cell(idx)
                 .filter(|text| !text.is_empty())
@@ -398,7 +355,6 @@ impl Report {
         }
     }
 
-    /// What one read reports: the state as it stands, with the answer a settled record kept.
     fn one_shot(&self, id: &str) -> String {
         let line = match self.state {
             State::Unknown => format!("Job {id}: unknown — no record is kept under that id."),
@@ -425,7 +381,6 @@ impl Report {
         self.with_reason(line)
     }
 
-    /// What a wait that ended reports: the settling word, the absent record, or the bound.
     fn waited(&self, id: &str) -> String {
         let line = match self.state {
             State::Unknown => {
@@ -443,7 +398,6 @@ impl Report {
         self.with_reason(line)
     }
 
-    /// The reason a stop or a failure left, on its own line under the one it explains.
     fn with_reason(&self, line: String) -> String {
         match (self.state, self.reason.as_deref()) {
             (State::Stopped | State::Failed, Some(reason)) => format!("{line}\nReason: {reason}"),
@@ -452,7 +406,6 @@ impl Report {
     }
 }
 
-/// What a record says the job is doing — the five states this command reports, plus the absent row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     Running,
@@ -463,12 +416,9 @@ enum State {
     Unknown,
 }
 
-/// The state a record holds, from its `status` and whether it kept an `answer` — the status
-/// vocabulary is [`Outcome`]'s, never re-spelled here. `Done` and `Empty` both mean "finished"; the
-/// answer is what separates one that has something to report from one that has not, because a round
-/// can settle as `done` after it died before producing an answer. A token this build does not know
-/// reads as `failed`: the record moved in a way this command cannot describe, which is never a
-/// success.
+/// The status vocabulary is [`Outcome`]'s. `Done` and `Empty` both mean finished; the answer
+/// separates one with something to report, because a round can settle as `done` after it died
+/// before producing an answer. An unknown token reads as `failed`, never a success.
 fn state(status: Option<&str>, answer: Option<&str>) -> State {
     let Some(status) = status else {
         return State::Unknown;
@@ -485,8 +435,7 @@ fn state(status: Option<&str>, answer: Option<&str>) -> State {
     }
 }
 
-/// Read the record `id` names, over the same read path `mahbot debug` uses. `ending` is the
-/// caller's: a single read is ended by the watchdog, a poll is not.
+/// `ending` is the caller's: a single read is ended by the watchdog, a poll is not.
 async fn read_state(root: &Path, id: &str, ending: Ending) -> anyhow::Result<Report> {
     let sql = format!(
         "SELECT status, reason, answer, created_at, updated_at FROM jobs WHERE id = '{id}' LIMIT 1"
@@ -500,7 +449,6 @@ async fn read_state(root: &Path, id: &str, ending: Ending) -> anyhow::Result<Rep
 mod tests {
     use super::*;
 
-    /// A flag tail as the caller would have typed it, one word per argument.
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()
     }
@@ -563,7 +511,6 @@ mod tests {
         );
     }
 
-    /// One row's `status` and `answer` as the store holds them, and the state they mean.
     struct Case {
         name: &'static str,
         status: Option<&'static str>,

@@ -2,56 +2,46 @@
 //! canonicalised ([`normalize`]), which identities can never belong to a person (the reserved
 //! [`SENDER_HANDLE_UNKNOWN`], [`is_service_id`]), that an account holds at most one binding, and
 //! the store operations that apply those rules ([`bind`], [`rebind_for_admin`], [`unbind`],
-//! [`resolve_sender`]). The account store ([`crate::users`]) itself knows only
-//! `(channel, identifier, reply_target)`.
+//! [`resolve_sender`]). The account store ([`crate::users`]) knows only `(channel, identifier,
+//! reply_target)`.
 
 use crate::channels::contract::SENDER_HANDLE_UNKNOWN;
 use crate::db::{self, TxGuard};
 use crate::users::{ADMIN_USER_NAME, ChannelBinding, UserStore};
 use anyhow::Result;
 
-/// The channel this policy is for: the name the transport registers under. Spelled here rather than
-/// imported so the account policy carries no dependency on the transport's module — the one that
-/// moves into a package — and the composition root pins the two spellings together.
+/// The channel this policy is for, spelled here rather than imported so the account policy carries
+/// no dependency on the transport's module; the composition root pins the two spellings together.
 pub(crate) const CHANNEL: &str = "telegram";
 
-/// The account store, or a refusal while boot has not brought it up. These helpers are reached from
-/// a GUI task and from the `mahbot_config` tool, so an uninitialised store is an error the surface
-/// shows rather than a panic inside the task.
+/// The account store, or a refusal while boot has not brought it up: these helpers are reached from
+/// a GUI task and the `mahbot_config` tool, so this is an error the surface shows, not a panic.
 fn store() -> Result<&'static UserStore> {
     crate::users::store_if_ready()
         .ok_or_else(|| anyhow::anyhow!("the account store is not running yet"))
 }
 
-/// Telegram's own non-person identities, refused as bindings and as senders: the anonymous
-/// group administrator (1087968824), a message attributed to a channel (136817688), and a
-/// channel post auto-forwarded into a linked discussion group (777000) — the same number as
-/// Telegram's own service account.
+/// Telegram's own non-person identities, refused as bindings and as senders: the anonymous group
+/// administrator (1087968824), a message attributed to a channel (136817688), and a channel post
+/// auto-forwarded into a linked discussion group (777000).
 const SERVICE_IDS: [&str; 3] = ["1087968824", "136817688", "777000"];
 
-/// The nicknames those identities carry (777000 has none), compared case-insensitively.
 const SERVICE_NICKNAMES: [&str; 2] = ["groupanonymousbot", "channel_bot"];
 
-/// How a Telegram binding identifier is written.
 enum Key {
-    /// Canonical form: digits, no leading `+`, no leading zeros.
     Number(String),
-    /// Byte-for-byte as entered or stored.
     Nickname(String),
 }
 
-/// The digits of a number-shaped value: after trimming, a single optional leading `+`, nothing but
-/// digits.
 fn digits(value: &str) -> Option<&str> {
     let digits = value.trim();
     let digits = digits.strip_prefix('+').unwrap_or(digits);
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
 }
 
-/// A nickname is never a bare number, so the shape decides: a number-shaped value is a
-/// numeric id, canonicalised here so the same number written differently is one value.
-/// Anything else keeps its nickname meaning. `None` only for a value that is number-shaped
-/// yet nothing but zeros: no person's number.
+/// A nickname is never a bare number, so the shape decides: a number-shaped value is a numeric id,
+/// canonicalised so the same number written differently is one value. `None` only for a value that
+/// is number-shaped yet nothing but zeros.
 fn key(value: &str) -> Option<Key> {
     let Some(digits) = digits(value) else {
         return Some(Key::Nickname(value.to_string()));
@@ -60,8 +50,6 @@ fn key(value: &str) -> Option<Key> {
     (!canonical.is_empty()).then(|| Key::Number(canonical.to_string()))
 }
 
-/// The canonical form of a numeric id — digits with the leading zeros removed. `None` when the
-/// value is not number-shaped or is nothing but zeros.
 fn canonical_number(value: &str) -> Option<String> {
     match key(value) {
         Some(Key::Number(number)) => Some(number),
@@ -69,9 +57,8 @@ fn canonical_number(value: &str) -> Option<String> {
     }
 }
 
-/// Refuses what can never belong to a person: the reserved `unknown` sentinel, Telegram's
-/// own service identities under either spelling, and a value of nothing but zeros. A single
-/// leading `@` is stripped as it always has been; what remains decides the kind.
+/// Refuses what can never belong to a person: the `unknown` sentinel, Telegram's service identities
+/// under either spelling, and a value of nothing but zeros. A single leading `@` is stripped.
 pub(crate) fn normalize(value: &str) -> anyhow::Result<String> {
     let trimmed = value.trim();
     let trimmed = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
@@ -112,7 +99,6 @@ pub(crate) fn normalize(value: &str) -> anyhow::Result<String> {
     }
 }
 
-/// Whether `id` is one of Telegram's own non-person identities.
 fn is_service_id(id: &str) -> bool {
     SERVICE_IDS.contains(&id)
 }
@@ -122,8 +108,6 @@ fn is_service_nickname(nickname: &str) -> bool {
     SERVICE_NICKNAMES.contains(&lowercase.as_str())
 }
 
-/// Digits alone, however spelled. A stored value that is number-shaped but nothing but
-/// zeros binds nobody; it is still written as a number, so it shows as an id, never `@0`.
 pub(crate) fn is_number(identifier: &str) -> bool {
     digits(identifier).is_some()
 }
@@ -148,17 +132,14 @@ pub(crate) fn label(identifier: &str) -> String {
     }
 }
 
-/// Which of `bindings` is the account's Telegram binding, if it holds one — the first, since a
-/// legacy account may hold several.
 #[must_use]
 pub(crate) fn of(bindings: &[ChannelBinding]) -> Option<&ChannelBinding> {
     bindings.iter().find(|c| c.channel == CHANNEL)
 }
 
-/// The refusal for a Telegram value another account already holds: `bind_channel` would silently
-/// take that account's routing away. What happened, and a remedy any surface can act on — unbind
-/// the binding already in place — because the same text reaches a tool caller, a terminal caller
-/// and the desktop's Users page.
+/// The refusal for a Telegram value another account already holds, which `bind_channel` would
+/// silently take over. It names a remedy any surface can act on — unbind the binding in place —
+/// because the same text reaches a tool caller, a terminal caller and the Users page.
 fn taken_refusal(identifier: &str, owner: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "{} is already bound to user '{owner}' — a Telegram account reaches one user; unbind it \
@@ -170,17 +151,11 @@ fn taken_refusal(identifier: &str, owner: &str) -> anyhow::Error {
 #[derive(Debug, Clone)]
 pub struct TelegramMatch {
     pub user_name: String,
-    /// The stored identifier of the binding that matched — whose delivery address follows this
-    /// sender's conversation.
     pub identifier: String,
-    /// The address the binding has earned so far (`None` until that account has written): read
-    /// with the match, since the caller's next question is always whether there is one.
+    /// The address the binding has earned so far: `None` until that account has written.
     pub reply_target: Option<String>,
 }
 
-/// What [`rebind_for_admin`] left behind: the normalized identifier, and whether the store was
-/// written at all. A re-run of the value already in place writes nothing; the legacy repair clears
-/// a nickname stored as its own address, and says so.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TelegramRebind {
     pub identifier: String,
@@ -189,13 +164,13 @@ pub(crate) struct TelegramRebind {
 
 /// Ready for [`crate::users::UserStore::bind_channel`]. Refuses, in order: a value that can never
 /// belong to a person ([`normalize`]); an account that already holds a Telegram binding (at most
-/// one — switching ways is remove-then-attach, so re-attaching even the same value is refused);
-/// and a value bound to another account (anti-steal: `bind_channel` would silently reassign it).
-/// The at-most-one rule is Telegram-only.
+/// one — switching ways is remove-then-attach, so re-attaching even the same value is refused); and
+/// a value bound to another account (anti-steal: `bind_channel` would silently reassign it). The
+/// at-most-one rule is Telegram-only.
 ///
-/// Both refusals say what happened and name a remedy any surface can act on — unbind the
-/// binding already in place — because the same text reaches the tool, the command line and the
-/// desktop's Users page, and none of them can be named without being wrong on the others.
+/// Both refusals say what happened and name a remedy any surface can act on — unbind the binding
+/// already in place — because the same text reaches the tool, the command line and the Users page,
+/// and none of them can be named without being wrong on the others.
 pub(crate) async fn validate(user_name: &str, value: &str) -> Result<String> {
     let identifier = normalize(value)?;
     if let Some(existing) = binding(user_name).await? {
@@ -205,32 +180,24 @@ pub(crate) async fn validate(user_name: &str, value: &str) -> Result<String> {
             describe(&existing)
         );
     }
-    // The at-most-one check above proved this account holds no Telegram row, so an owner
-    // found here is always someone else.
     if let Some(owner) = binding_owner(&identifier).await? {
         return Err(taken_refusal(&identifier, &owner));
     }
     Ok(identifier)
 }
 
-/// Validate, then record. Returns the normalized identifier (the number itself for a numeric id).
 pub(crate) async fn bind(user_name: &str, value: &str) -> Result<String> {
     let identifier = validate(user_name, value).await?;
     attach(user_name, &identifier).await?;
     Ok(identifier)
 }
 
-/// The admin's Telegram binding replaced in one step: the same account keeps at most one
-/// binding, so this is remove-then-attach rather than the refusal [`validate`] makes for a second
-/// attach — in one transaction, so a failed attach cannot leave the admin with no binding at all.
-///
-/// Idempotent — rebinding the value the admin already holds changes nothing, so a re-run of
-/// `mahbot config setup --owner` leaves the binding, and the delivery address it has earned,
-/// exactly as they were. The one exception is the legacy repair below, which writes to clear an
-/// address an older bind stored as the nickname itself; the returned [`TelegramRebind`] says
-/// which of the two happened, so a report of the run stays truthful. A value bound to ANOTHER
-/// account is still refused (anti-steal: reattaching would silently take that account's routing
-/// away).
+/// The admin's Telegram binding replaced in one step: remove-then-attach in ONE transaction rather
+/// than the refusal [`validate`] makes for a second attach, so a failed attach cannot leave the
+/// admin with no binding. Idempotent — rebinding the value already held keeps the binding and its
+/// earned address, except for the legacy repair that clears an address an older bind stored as the
+/// nickname itself; [`TelegramRebind`] says which happened. A value bound to ANOTHER account is
+/// refused.
 pub(crate) async fn rebind_for_admin(value: &str) -> Result<TelegramRebind> {
     let identifier = normalize(value)?;
     if let Some(owner) = binding_owner(&identifier).await?
@@ -245,12 +212,9 @@ pub(crate) async fn rebind_for_admin(value: &str) -> Result<TelegramRebind> {
             changed: true,
         });
     };
-    // Re-attaching a NUMBER would replace the row and drop the address it has earned, so the
-    // value the admin already holds is left exactly as it is. A nickname's own earned address
-    // (the chat id its first message recorded) is kept for the same reason; the one write worth
-    // making is the legacy repair — an address an older Settings bind stored as the nickname
-    // itself — which is cleared so the owner's first message records the real one and confirms
-    // the binding the report promised.
+    // Re-attaching a NUMBER would drop the address it earned, so the value the admin already holds
+    // is left as it is; a nickname's earned address is kept likewise. The one write worth making is
+    // the legacy repair, cleared so the owner's first message records the real address.
     let replaced = existing.identifier != identifier;
     let repaired = !replaced
         && !is_number(&identifier)
@@ -276,8 +240,6 @@ pub(crate) async fn rebind_for_admin(value: &str) -> Result<TelegramRebind> {
     })
 }
 
-/// Remove an account's Telegram binding, reporting whether one existed. Idempotent: an account
-/// with no binding is the state asked for, not a failure.
 pub(crate) async fn unbind(user_name: &str) -> Result<bool> {
     let Some(existing) = binding(user_name).await? else {
         return Ok(false);
@@ -288,10 +250,9 @@ pub(crate) async fn unbind(user_name: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// When `identifier` is a number, that number is also the binding's delivery address: a
-/// valid private-chat address from the start (Telegram still forbids a bot to open the
-/// conversation until that person writes). A nickname has no address yet, so nothing is
-/// recorded for it.
+/// A numeric `identifier` is also the binding's delivery address — valid from the start, though
+/// Telegram still forbids a bot to open the conversation until that person writes. A nickname has
+/// no address yet, so nothing is recorded for it.
 pub(crate) async fn attach(user_name: &str, identifier: &str) -> Result<()> {
     let tx = store()?.conn.begin_tx().await?;
     attach_in(&tx, user_name, identifier).await?;
@@ -299,23 +260,17 @@ pub(crate) async fn attach(user_name: &str, identifier: &str) -> Result<()> {
     Ok(())
 }
 
-/// The account's Telegram binding identifier, if it holds one. An account holds at most one; a
-/// legacy account with several reports the first.
 pub(crate) async fn binding(user_name: &str) -> Result<Option<String>> {
     Ok(binding_row(user_name)
         .await?
         .map(|binding| binding.identifier))
 }
 
-/// The account's whole Telegram binding row, address included: what a rebind needs to tell a
-/// binding already in place from one whose stored address is a legacy artifact.
 async fn binding_row(user_name: &str) -> Result<Option<ChannelBinding>> {
     let bindings = store()?.get_user_channels(user_name).await?;
     Ok(of(&bindings).cloned())
 }
 
-/// The account that holds `identifier`, under any spelling of the same number, matched as on
-/// the sender path.
 async fn binding_owner(identifier: &str) -> Result<Option<String>> {
     let matched = match key(identifier) {
         Some(Key::Number(number)) => resolve_user(Some(&number), None).await?,
@@ -324,23 +279,19 @@ async fn binding_owner(identifier: &str) -> Result<Option<String>> {
     Ok(matched.map(|matched| matched.user_name))
 }
 
-/// By the sender's OWN identity, never by the conversation the event arrived in: the
-/// numeric id first (it belongs to that one person and survives a rename or a dropped
-/// nickname), then the nickname, which decides only when no number matches. `nickname` is
-/// `None` for a sender Telegram reports without one. The matched binding's stored
-/// identifier comes back alongside the account, so the caller refreshes the address that
-/// actually matched.
+/// By the sender's OWN identity, never by the conversation: the numeric id first (it survives a
+/// rename), then the nickname, which decides only when no number matches. The matched binding's
+/// stored identifier comes back alongside the account.
 ///
-/// A stored value is matched by the shape it was meant to have (`00123` is the number
-/// 123); one equal to a service identity authorizes nobody.
+/// A stored value is matched by the shape it was meant to have (`00123` is the number 123); one
+/// equal to a service identity authorizes nobody.
 async fn resolve_user(
     numeric_id: Option<&str>,
     nickname: Option<&str>,
 ) -> Result<Option<TelegramMatch>> {
     let numeric_id = numeric_id.and_then(canonical_number);
     // A sender that *is* one of Telegram's own non-person identities authorizes nobody, whatever
-    // handle it carries: the anonymous group administrator and a channel-attributed post both
-    // present a `from` naming a real person.
+    // handle it carries: the anonymous administrator and a channel post both present a real person.
     if let Some(id) = &numeric_id
         && is_service_id(id)
     {
@@ -360,7 +311,6 @@ async fn resolve_user(
         let identifier: String = row.get(1)?;
         let reply_target: Option<String> = row.get(2)?;
         match key(&identifier) {
-            // A stored service identity authorizes nobody.
             Some(Key::Number(number)) if !is_service_id(&number) => {
                 if numeric_id.as_deref() == Some(number.as_str()) {
                     return Ok(Some(TelegramMatch {
@@ -370,8 +320,6 @@ async fn resolve_user(
                     }));
                 }
             }
-            // The reserved sentinel is never a match: a binding with it
-            // authorizes nobody.
             Some(Key::Nickname(nick))
                 if nick != SENDER_HANDLE_UNKNOWN
                     && nickname_match.is_none()
@@ -393,9 +341,8 @@ async fn resolve_user(
 /// confirm a nickname binding the moment its account first proves it owns it.
 ///
 /// The channel reports only what Telegram told it — the numeric id and the handle; everything that
-/// decides which account that is, and what the owner is told, is here. `channel` is where the
-/// message arrived, and every record and reply this makes is on that channel — the product resolves
-/// a sender on the channel that carried them, never on a name this module assumed.
+/// decides which account that is, and what the owner is told, lives here. Every record and reply
+/// this makes is on the channel that carried the message, never on a name this module assumed.
 pub(crate) async fn resolve_sender(
     channel: &str,
     sender: &crate::channels::SenderIdentity,
@@ -411,23 +358,19 @@ pub(crate) async fn resolve_sender(
     };
     // A nickname binding starts with no delivery address, so its first message is the moment that
     // account proves it owns the binding — the one moment worth a confirmation, and only to the
-    // owner: a guest's first message confirms nothing. Read before the update below writes the
-    // address, and read per message: a binding that already had an address (every numeric id, and
-    // every account that has written before) never confirms. The address came with the match, so
-    // this asks the table nothing.
+    // owner. Read before the update below writes the address: a binding that already had one never
+    // confirms, and the address came with the match, so this asks the table nothing.
     let first_contact =
         crate::users::is_admin_name(&matched.user_name) && matched.reply_target.is_none();
-    // Update reply_target for future message delivery. The write is what makes the confirmation
-    // final: a failed one is logged and the confirmation withheld, so the owner is told the binding
-    // is confirmed only once the address that carries the reply is actually stored.
+    // The write is what makes the confirmation final: a failed one is logged and the confirmation
+    // withheld, so the owner hears "confirmed" only once the reply's address is stored.
     let recorded =
         crate::users::update_channel_contact(channel, &matched.identifier, address).await;
     if let Err(e) = &recorded {
         tracing::warn!(error = %e, "a Telegram address could not be recorded for delivery");
     }
     if first_contact && recorded.is_ok() {
-        // Best-effort: the owner's message is processed whatever the confirmation's own delivery
-        // does, so a failed send is only a log line here.
+        // Best effort: a failed confirmation is logged and the stored address still stands.
         if let Err(e) = crate::channels::send_text(
             channel,
             address,
@@ -441,7 +384,6 @@ pub(crate) async fn resolve_sender(
     Ok(Some(matched.user_name))
 }
 
-/// [`attach`] inside a transaction: the same two writes, on the guard that holds them.
 async fn attach_in(tx: &TxGuard<'_>, user_name: &str, identifier: &str) -> Result<()> {
     tx.execute(
         "INSERT OR REPLACE INTO user_channels (user_name, channel, identifier) \
@@ -465,13 +407,11 @@ mod tests {
     use super::*;
     use crate::users::UserStore;
 
-    /// Start from no admin binding: the admin row is shared with every other test in this process,
-    /// and a rebind's "one row" is only meaningful from a known state.
+    /// Start from no admin binding: the admin row is shared with every other test in this process.
     async fn clear_admin_bindings() {
         while unbind(ADMIN_USER_NAME).await.unwrap() {}
     }
 
-    /// The owner's Telegram delivery addresses, as the store holds them.
     async fn owner_targets(store: &UserStore) -> Vec<String> {
         store
             .get_user_channels(ADMIN_USER_NAME)
@@ -485,27 +425,21 @@ mod tests {
 
     #[test]
     fn normalize_rules() {
-        // Nicknames: trim, one leading '@' stripped, then trimmed again.
         assert_eq!(normalize("alice").unwrap(), "alice");
         assert_eq!(normalize("  alice  ").unwrap(), "alice");
         assert_eq!(normalize("@alice").unwrap(), "alice");
         assert_eq!(normalize(" @ alice ").unwrap(), "alice");
-        // Reserved sentinel is rejected (case-sensitively — "Unknown" stays bindable).
         assert!(normalize("unknown").is_err());
         assert!(normalize("   ").is_err());
         assert!(normalize("@").is_err());
         assert_eq!(normalize("Unknown").unwrap(), "Unknown");
-        // A nickname can never be a bare number, so digits are the number
-        // itself — however they are spelled.
         assert_eq!(normalize("123456789").unwrap(), "123456789");
         assert_eq!(normalize("  +00123 ").unwrap(), "123");
         assert_eq!(normalize("@123").unwrap(), "123");
         assert_eq!(normalize("alice123").unwrap(), "alice123");
-        // Nothing but zeros is no person's number.
         assert!(normalize("0").is_err());
         assert!(normalize("000").is_err());
         assert!(normalize("+000").is_err());
-        // Telegram's own service identities, under either spelling.
         assert!(normalize("777000").is_err());
         assert!(normalize("1087968824").is_err());
         assert!(normalize("136817688").is_err());
@@ -523,7 +457,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Anti-steal: a different user cannot take over the handle.
         let err = validate("bind_guard_other", "guard_handle")
             .await
             .unwrap_err();
@@ -532,8 +465,6 @@ mod tests {
             "error must name the current owner: {err}"
         );
 
-        // At-most-one: even re-attaching the identical value is refused, and the refusal names the
-        // binding in the way — how to free it belongs to the surface, not to this message.
         let err = validate("bind_guard_owner", "@guard_handle")
             .await
             .unwrap_err();
@@ -542,7 +473,6 @@ mod tests {
             "error must name the existing binding and the rule it breaks: {err}"
         );
 
-        // Reserved sentinel is rejected, fail-closed.
         let err = validate("bind_guard_owner", "unknown").await.unwrap_err();
         assert!(
             err.to_string().contains("reserved"),
@@ -551,9 +481,7 @@ mod tests {
     }
 
     /// The two writers of the admin's binding agree on what "no address yet" means: a nickname has
-    /// none. An address an older Settings bind stored as the nickname itself is cleared by the
-    /// idempotent re-run, so the owner's first message records the real one and confirms the
-    /// binding the report promised.
+    /// none. An address an older Settings bind stored as the nickname is cleared by the re-run.
     #[tokio::test]
     async fn a_rebind_clears_an_address_stored_as_the_nickname() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -562,7 +490,6 @@ mod tests {
         store.ensure_admin_user().await.unwrap();
         clear_admin_bindings().await;
         bind(ADMIN_USER_NAME, "legacy_owner").await.unwrap();
-        // What the old Settings bind wrote: the nickname as its own starting address.
         store
             .update_channel_contact(CHANNEL, "legacy_owner", "legacy_owner")
             .await
@@ -594,12 +521,9 @@ mod tests {
         assert!(!kept.changed, "an earned address is not a repair");
         assert_eq!(owner_targets(store).await, vec!["424242".to_string()]);
 
-        // The admin row is shared with every other test in this process: leave it as found.
         unbind(ADMIN_USER_NAME).await.unwrap();
     }
 
-    /// The sender's own number decides over a nickname bound to another account, whichever row
-    /// the scan visits first: a rename must never hand a message to the wrong account.
     #[tokio::test]
     async fn a_number_outranks_a_nickname_bound_to_another_account() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -629,8 +553,6 @@ mod tests {
         }
     }
 
-    /// A sender that is one of Telegram's own service identities authorizes nobody, whatever
-    /// nickname it carries — even one bound to an account.
     #[tokio::test]
     async fn a_service_identity_sender_authorizes_nobody() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;

@@ -1,20 +1,11 @@
-//! The built-in low-disk notice.
+//! The built-in low-disk notice: free space below 5% of the temp root's volume capacity tells the
+//! admin assistant to start cleaning there, reminded on a widening ladder (`15 min → 1 h → 12 h →
+//! 24 h → 24 h …`) until the space comes back; nothing is cleaned here — the decision belongs to
+//! the assistant it addresses.
 //!
-//! When free space on the volume holding the daemon's temp root falls below 5% of that volume's
-//! capacity, the admin assistant is told to start cleaning there, and reminded on a widening
-//! ladder (`15 min → 1 h → 12 h → 24 h → 24 h …`) until the space comes back. Nothing is cleaned
-//! here: the notice, and the decision that follows it, belong to the assistant it addresses. The
-//! periodic temp cleaner ([`crate::temp`]) keeps its own cadence.
-//!
-//! The check reads the same volume the temp root is pinned on
-//! ([`crate::util::disk::free_and_capacity`]), so a tick is one filesystem read plus one config
-//! read and never a model turn.
-//!
-//! The ladder is persisted in `config_kv` ([`LADDER_KV_KEY`]) so a restart or an automatic update
-//! neither resets the cadence nor causes an early repeat, and mirrored in memory so a failed
-//! config write cannot turn the cadence into a repeat on every tick. The record is settled only
-//! AFTER the notice has been handed over, so a crash in between repeats a notice — the lesser
-//! fault than silence.
+//! The ladder is persisted in `config_kv` ([`LADDER_KV_KEY`]) so a restart neither resets the
+//! cadence nor repeats early, and settled only AFTER the notice is handed over: a crash in between
+//! repeats a notice, the lesser fault than silence.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -25,27 +16,25 @@ use tracing::{debug, info, warn};
 
 use crate::util::UnwrapPoison;
 
-/// How often the cadence loop wakes: frequent enough for the first rung to land within a minute
-/// of its 15 minutes.
+/// How often the cadence loop wakes — frequent enough for the first rung to land on time.
 const WAKE: Duration = Duration::from_mins(1);
 
-/// Free space below this percentage of the volume's capacity is low.
+/// Free space below this percentage of capacity is low.
 const LOW_FREE_PCT: u64 = 5;
 
 /// Prompt asset carrying the fixed notice text.
 const NOTICE_PROMPT_KEY: &str = "disk_space_notice.md";
 
-/// `config_kv` key holding the escalation ladder, preserved by the config orphan purge.
+/// `config_kv` key holding the ladder, preserved by the config orphan purge.
 pub(crate) const LADDER_KV_KEY: &str = "disk_notice_ladder";
 
-/// One escalation's progress: how many notices this crossing has delivered and when the last one
-/// left. An absent record means no crossing is in progress.
+/// One escalation's progress; absent means no crossing is in progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ladder {
-    /// Deliveries made since free space last came back above the threshold.
-    /// `0` is the disarmed record a recovery leaves behind.
+    /// Deliveries since free space last came back above the threshold; `0` is the record a
+    /// recovery leaves behind.
     deliveries: u32,
-    /// Wall clock of the last delivery — the origin every interval counts from.
+    /// Wall clock the interval counts from — a recovery also stamps it, without a delivery.
     delivered_at: DateTime<Utc>,
 }
 
@@ -62,8 +51,7 @@ impl Ladder {
         })
     }
 
-    /// The wait after the `deliveries`-th notice: 15 minutes, then one hour, then 12 hours, then 24
-    /// hours from the fourth on. A disarmed record is due at once.
+    /// The wait after each notice: 15 minutes, one hour, 12 hours, then 24 hours.
     fn next_due_in(self) -> ChronoDuration {
         match self.deliveries {
             0 => ChronoDuration::zero(),
@@ -74,13 +62,12 @@ impl Ladder {
         }
     }
 
-    /// Wall-clock: a record ahead of the clock waits for it rather than repeating a delivery.
+    /// Wall-clock: a record ahead of the clock waits for it.
     fn is_due(self, now: DateTime<Utc>) -> bool {
         now.signed_duration_since(self.delivered_at) >= self.next_due_in()
     }
 
-    /// One rung further, measured from `now`: a machine down across several rungs delivers one
-    /// notice and advances one step.
+    /// One rung further from `now`: a machine down across several rungs delivers one notice.
     fn advanced(self, now: DateTime<Utc>) -> Self {
         Self {
             deliveries: self.deliveries.saturating_add(1),
@@ -88,7 +75,7 @@ impl Ladder {
         }
     }
 
-    /// Free space is back at or above the threshold: the next crossing starts at the first rung.
+    /// Space is back: the next crossing starts over at the first rung.
     fn recovered(now: DateTime<Utc>) -> Self {
         Self {
             deliveries: 0,
@@ -104,16 +91,12 @@ impl Ladder {
     }
 }
 
-/// The last state this process settled. The persisted record is authoritative across restarts;
-/// this mirror keeps a failed config write from re-delivering on every tick. Merged by recency.
+/// The last state this process settled; the persisted record wins across restarts.
 static MIRROR: Mutex<Option<Ladder>> = Mutex::new(None);
 
-/// The low-disk notice's cadence loop, spawned once from the background-task set. The task-level
-/// guard in `spawn_cancellable` logs and ends it, and the next boot resumes from the record.
+/// The low-disk notice's cadence loop, spawned once; the next boot resumes from the record.
 pub async fn run_low_disk_notice_loop() {
-    // The owner is told through the channels the assistant replies on, so a boot waits for them:
-    // a self-hosted start opens before its server is published, and a notice handed over then
-    // could only reach the GUI.
+    // Boot waits for the reply channels: a self-hosted start opens before its server is published.
     if !crate::channels::wait_for_user_delivery(crate::users::ADMIN_USER_NAME).await {
         return;
     }
@@ -125,18 +108,14 @@ pub async fn run_low_disk_notice_loop() {
     }
 }
 
-/// One tick's decision: deliver the notice, settle a recovery, or leave everything as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     Idle,
-    /// Free space is back at or above the threshold: re-arm the ladder.
     Rearm,
-    /// Deliver one notice and settle this ladder.
     Notice(Ladder),
 }
 
-/// What a tick does with one reading: an unreadable one (a zero capacity) freezes the escalation,
-/// a healthy one re-arms it, and a low one delivers at most one notice.
+/// What a tick does with one reading: unreadable freezes, healthy re-arms, low delivers one notice.
 fn step(
     free: u64,
     capacity: u64,
@@ -164,8 +143,7 @@ async fn tick() {
     let Some(store) = crate::config_db::CONFIG_STORE.get() else {
         return;
     };
-    // The daemon pins its temp environment to the private root at startup, so this is the
-    // product's own temp directory on every platform.
+    // The daemon pins its temp environment to the private root.
     let temp_root = std::env::temp_dir();
     let Some((free, capacity)) =
         crate::util::with_block_in_place(|| crate::util::disk::free_and_capacity(&temp_root))
@@ -176,8 +154,7 @@ async fn tick() {
         Ok(Some(raw)) => {
             let ladder = Ladder::parse(&raw);
             if ladder.is_none() {
-                // A row this build cannot read is no escalation: drop it, so it is not re-read and
-                // re-logged on every tick.
+                // A row this build cannot read is no escalation: drop it rather than re-read it.
                 debug!(value = %raw, "Unparseable low-disk notice state — dropped");
                 if let Err(e) = store.delete_kv(LADDER_KV_KEY).await {
                     debug!(error = %e, "Failed to drop the unparseable low-disk notice state");
@@ -218,7 +195,7 @@ async fn tick() {
     }
 }
 
-/// Whether free space is below the notice's share of the volume's capacity.
+/// Whether free space is below the notice's share.
 fn below_threshold(free: u64, capacity: u64) -> bool {
     free < capacity.saturating_mul(LOW_FREE_PCT) / 100
 }
@@ -236,7 +213,7 @@ fn deliver(free: u64, capacity: u64, temp_root: &Path) {
     );
 }
 
-/// Make `ladder` the current state: the in-memory mirror first, then the durable record.
+/// Make `ladder` current: the mirror first, then the durable record.
 async fn settle(store: &crate::config_db::ConfigStore, ladder: Ladder) {
     *MIRROR.lock().unwrap_poison() = Some(ladder);
     if let Err(e) = store.set_kv(LADDER_KV_KEY, &ladder.encode()).await {
@@ -244,7 +221,6 @@ async fn settle(store: &crate::config_db::ConfigStore, ladder: Ladder) {
     }
 }
 
-/// The fixed notice, with the volume's figures and the measured temp root substituted.
 fn render_notice(free: u64, capacity: u64, temp_root: &Path) -> String {
     let free_text = crate::tools::listing::human_readable_size(free);
     let capacity_text = crate::tools::listing::human_readable_size(capacity);
@@ -279,7 +255,6 @@ mod tests {
         let (free, capacity) = (40, 1000);
         let mut ladder = None;
         let mut delivered_at = 0;
-        // The first rung has no wait: a low reading with no state delivers at once.
         for (made, wait_minutes) in [
             (1, 0),
             (2, 15),

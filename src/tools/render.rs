@@ -1,44 +1,13 @@
-//! The product's renderer: a file or a page in, an ordinary picture out.
-//!
-//! An SVG is markup, a PDF is a container, and an HTML file or a web address is a page: the product
-//! could only read them as text or as extracted pages. This draws them into a PNG, the product's
-//! usual picture format, so the file is a picture like any other. Two callers share it — the `read`
-//! tool's pictures and the `document` tool's `render` action — so it is a module rather than a tool
-//! of its own, and neither the way pictures are shown nor the document pipeline changes.
-//!
-//! SVG, one page of a PDF, one page of a Word document, a workbook or a deck, a local HTML file and
-//! an http(s) address are the inputs accepted today; a further format is a further input rather
-//! than a new entry point.
-//!
-//! Four rules the implementation exists to hold:
-//!
-//! * **The caller's boundary.** The drawing, and every resource it refers to, are
-//!   resolved through the same gate an ordinary read goes through — on both the
-//!   spelling and the canonical target, at the caller's own size limit — so a
-//!   conversion never reaches a file the caller could not have read itself, and a
-//!   reference is never an unbounded read. A drawing also reaches only the files in
-//!   its own folder and below, and a reference outside that is not a refusal: it is
-//!   simply not drawn. An HTML page is held to the same two rules — its folder is the
-//!   page server's root (see [`super::render_html`]).
-//! * **The machine's fonts, the product's font as the answer for a drawing.** A
-//!   drawing's families are resolved against the machine's own collection, and one
-//!   it cannot find — or text that names none — is answered with the font the product
-//!   ships, so text is drawn rather than lost (see [`fonts`]). A document page is
-//!   drawn by the engine with the machine's own faces instead, which is why the same
-//!   page can look different on two machines.
-//! * **A bounded, contained render.** A PDF page's, a drawing's or an HTML capture's long side is
-//!   capped (a drawn Office page keeps the size the engine gave it); an in-process render runs on a
-//!   blocking thread with a panic that becomes an ordinary refusal, a compressed input is unwrapped
-//!   here (bounded by the limit any input obeys), and a browser capture is bounded by one budget.
-//! * **One page at a time.** A PDF, a Word document, a workbook or a deck of several pages is
-//!   rendered one named page at a time: a PDF's visible area (a crop honoured), a refusal that says
-//!   how many pages there are when `page` is missing or past the end, and nothing interactive — form
-//!   values, comments, links — in the picture. A PDF's page is drawn by the reading half's raster; a
-//!   Word document, workbook or deck is drawn by the engine's renderer, which answers every page with
-//!   the picture it drew.
-//!
-//! A browser capture never shares the in-process renders' permit pool, so it cannot delay one; the
-//! capture's own rules live with it.
+//! The product's renderer: a file or a page in, an ordinary picture out. An SVG, a PDF page, a Word
+//! document, a workbook or a deck, an HTML file or an http(s) address becomes a PNG, shared by the
+//! `read` tool's pictures and the `document` tool's `render` action. The drawing and every resource
+//! it refers to pass the same read gate as an ordinary read, and a drawing reaches only its own
+//! folder and below — a reference outside it is simply not drawn. Families come from the machine,
+//! the shipped font answering what it cannot supply (see [`fonts`]); a document page uses the
+//! engine's faces, so it can differ between machines. One page at a time: a PDF, a Word document, a
+//! workbook or a deck is rendered one named page at a time, and a `page` that is missing or past
+//! the end is refused with the count. Nothing interactive — form values, comments, links — reaches
+//! the picture.
 
 use std::borrow::Cow;
 use std::io::Cursor;
@@ -59,48 +28,37 @@ use document_engine::vocabulary::Family;
 use super::path::PathAccess;
 use crate::Workspace;
 
-/// The Cyrillic-covering general-text font the product ships (see
-/// `assets/render/NotoSans-LICENSE.txt`): a drawing that names no family — or one the machine cannot
-/// supply — is answered with it, so its text is drawn rather than lost.
+/// The general-text font the product ships (see `assets/render/NotoSans-LICENSE.txt`), answering a
+/// drawing that names no family or one the machine cannot supply.
 const TEXT_FONT: &[u8] = include_bytes!("../../assets/render/NotoSans-Regular.ttf");
 
-/// The longest side of a picture this action fits, in pixels: an SVG drawing, a PDF page or an
-/// HTML capture larger than it is scaled down to it with its aspect ratio kept, and one already
-/// smaller is left at its own size (an HTML page is captured at the fixed viewport and then fitted
-/// down to it). A drawn Office page is not fitted: the engine draws it at its own size, 1600 px on
-/// the long side with a small page enlarged up to three times. 2048 is the same order as the page
-/// rasters the document readers produce, and bounds one render at 16 MB of pixels.
+/// The longest side this action fits a picture to, in pixels: a larger SVG, PDF page or HTML
+/// capture is scaled down with its aspect ratio kept, a smaller one left alone (an Office page
+/// keeps the engine's own size). 2048 bounds one render at 16 MB of pixels.
 pub(super) const MAX_LONG_SIDE_PX: u32 = 2048;
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
-/// How many in-process SVG renders may run at once, process-wide. The engine is synchronous and one
-/// render holds a whole picture's worth of pixels for as long as it runs, so this bounds the work
-/// the action can put on the machine at once. A page of a PDF or of an Office document is a
-/// whole-document draw and takes [`crate::document::DOCUMENT_CONVERSIONS`] instead, with the
-/// reading and producing halves; an HTML render takes [`HTML_RENDERS`].
+/// In-process SVG render permits: one render holds a whole picture's pixels. A PDF or Office page
+/// takes [`crate::document::DOCUMENT_CONVERSIONS`] instead.
 static RENDERS: Semaphore = Semaphore::const_new(2);
 
-/// How many browser captures may run at once, process-wide — one browser session each, so this
-/// bounds the tabs the action can open on the owner's Chrome. A separate permit pool from
-/// [`RENDERS`], so an HTML render never delays an in-process one.
+/// Browser-capture permits — one browser session each, so this bounds the tabs opened on the
+/// owner's Chrome. Separate from [`RENDERS`], so a capture never delays a render.
 static HTML_RENDERS: Semaphore = Semaphore::const_new(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RenderKind {
     Pdf,
-    /// A Word document, a workbook or a deck — the engine renders it — or an old binary document or
-    /// an encrypted package, which the engine refuses with its own reason.
+    /// A Word document, workbook or deck the engine renders, or an old binary or encrypted package
+    /// it refuses.
     Office,
     Svg,
     Html,
 }
 
-/// Draw what `requested` names — an SVG, one page of a PDF, one page of a Word document, a workbook
-/// or a deck, an HTML file, or an http(s) address — into a PNG at this action's own quality (long
-/// side capped at [`MAX_LONG_SIDE_PX`], never upscaled — except a drawn Office page, which keeps
-/// the size the engine drew it at). `page` names one page of a PDF or of an Office document, and
-/// nothing else.
+/// Draw `requested` into a PNG, long side capped at [`MAX_LONG_SIDE_PX`] and never upscaled. `page`
+/// names a page of a PDF or Office document only.
 pub(crate) async fn picture(
     ws: &Workspace,
     access: PathAccess,
@@ -108,9 +66,8 @@ pub(crate) async fn picture(
     page: Option<u64>,
     chrome: Option<&std::sync::Arc<super::chrome::ChromeRunSessions>>,
 ) -> anyhow::Result<Vec<u8>> {
-    // An address is never resolved as a file: the page it names is fetched by the product's own
-    // browser, under the URL policy a navigation obeys. Any other address scheme is refused as
-    // one — `file://` included — rather than looked up as a file path it cannot be.
+    // An address is never resolved as a file: the browser fetches it under the URL policy a
+    // navigation obeys, and any other scheme — `file://` included — is refused.
     if let Some(url) = as_render_url(requested) {
         if page.is_some() {
             return Err(page_is_for_page_document(requested));
@@ -119,17 +76,13 @@ pub(crate) async fn picture(
             .map_err(|error| anyhow::anyhow!("cannot render {requested}: {error:#}"))?;
         let workspace = ws.as_path().to_string_lossy();
         let _permit = capture_permit().await;
-        // A read's address picture opens in the run's own tab, so its captures accumulate and
-        // are released with the run; the render action, with no run behind it, takes a session
-        // of its own and stops it. The tab lock is held for the whole capture, so two reads
-        // naming one page never interleave in that tab.
+        // A read's address picture opens in the run's own tab and is released with the run; the
+        // render action takes a session of its own and stops it.
         return match chrome {
             Some(chrome) => {
                 let _tab = chrome.lock(super::chrome::DEFAULT_TAB).await;
                 let session = super::chrome::ChromeTool::new(std::sync::Arc::clone(chrome))
                     .resolve_session(super::chrome::DEFAULT_TAB);
-                // The capture's tabs are the run's: register the session so the run-end release
-                // sweeps it with everything else the run opened.
                 chrome.track(&session);
                 super::render_html::render_url_in_session(&session, url, requested, &workspace)
                     .await
@@ -143,17 +96,15 @@ pub(crate) async fn picture(
              this one uses {scheme}"
         );
     }
-    // An http(s) spelling that names no host is still an address, not a file path: name the
-    // missing host, as the reader does, rather than looking it up.
+    // An http(s) spelling with no host is still an address, not a path: name the host.
     if starts_with_http_scheme(requested) {
         anyhow::bail!(
             "cannot render {requested}: it is an http(s) address with no host, and only an \
              address that names a host is rendered as a page"
         );
     }
-    // The input is resolved through the read gate before anything else, so a path the caller
-    // may not read is never even stat'ed — and the boundary every resource a drawing refers to
-    // is held to is this same one.
+    // The input goes through the read gate first, so a path the caller may not read is never
+    // stat'ed — and that boundary holds every resource a drawing refers to.
     let drawing = super::path::resolve_read_target(ws.as_path(), requested, access).await?;
     let unreadable = |error: std::io::Error| {
         anyhow::anyhow!("cannot render {requested}: the file could not be read ({error})")
@@ -179,8 +130,7 @@ pub(crate) async fn picture(
     }
 
     let kind = classify(&data, &drawing);
-    // A page names one page of a document that has pages; anything else is a single picture with no
-    // pages to choose from, so naming one there is refused rather than silently ignored.
+    // Only a PDF or an Office document has pages; naming one elsewhere is refused, not ignored.
     if page.is_some() && !matches!(kind, RenderKind::Pdf | RenderKind::Office) {
         return Err(page_is_for_page_document(requested));
     }
@@ -214,9 +164,8 @@ pub(crate) async fn picture(
     }
 }
 
-/// Draw a local HTML page through the product's browser: the page server's root is the file's
-/// OWN folder, so the page reaches only the files inside it and below — a stylesheet or an image
-/// in a parent folder is not read and simply does not render.
+/// Draw a local HTML page: the page server's root is the file's OWN folder, so a reference in a
+/// parent folder is not read and simply does not render.
 async fn html_picture(
     ws: &Workspace,
     drawing: &Path,
@@ -228,8 +177,7 @@ async fn html_picture(
             "cannot render {requested}: the page has no folder of its own to be served from"
         );
     };
-    // Both canonical and already reduced to the read gate's spelling, which is the spelling
-    // `resolve_read_target` answered the document in.
+    // Canonical and in the read gate's spelling, as `resolve_read_target` answered it.
     let root = tokio::fs::canonicalize(folder)
         .await
         .map(|root| crate::util::strip_verbatim_prefix(&root))
@@ -243,8 +191,6 @@ async fn html_picture(
     super::render_html::render_file(&root, drawing, access, requested, &workspace).await
 }
 
-/// One browser-capture permit, process-wide: a capture never takes one of the in-process renders'
-/// permits and so never delays one.
 async fn capture_permit() -> tokio::sync::SemaphorePermit<'static> {
     HTML_RENDERS
         .acquire()
@@ -252,8 +198,7 @@ async fn capture_permit() -> tokio::sync::SemaphorePermit<'static> {
         .expect("the browser-capture semaphore is never closed")
 }
 
-/// The one refusal for naming a page where there are none to choose from: only a PDF or an Office
-/// document has pages, and neither an address nor a single picture has any.
+/// The refusal for naming a page where there is none to choose from.
 fn page_is_for_page_document(name: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "cannot render {name}: naming a page is for a PDF or an Office document — only those have \
@@ -267,15 +212,14 @@ fn as_render_url(requested: &str) -> Option<&str> {
     (matches!(url.scheme(), "http" | "https") && url.host().is_some()).then_some(trimmed)
 }
 
-/// Whether `requested` is spelled as an http(s) address, whatever its case — the test a hostless
-/// spelling is caught by before the path branch.
+/// Whether `requested` is spelled as an http(s) address, in any case.
 fn starts_with_http_scheme(requested: &str) -> bool {
     let lower = requested.trim().to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-/// The scheme of an address that is not http(s) — a `file://` a caller may try, or any other scheme
-/// that carries a host (a single-letter drive prefix does not, so a Windows path stays a path).
+/// The scheme of an address that is not http(s) — a `file://` included; a Windows drive prefix
+/// carries no host, so a path stays a path.
 fn non_http_address(requested: &str) -> Option<String> {
     let trimmed = requested.trim();
     if trimmed.to_ascii_lowercase().starts_with("file://") {
@@ -292,8 +236,8 @@ fn classify(data: &[u8], path: &Path) -> RenderKind {
     } else if crate::document::is_zip_container(data)
         || data.starts_with(crate::document::CFB_MAGIC)
     {
-        // A container: an OOXML package, an old binary document or an encrypted package. What it
-        // holds is the engine's to say, and it refuses the two it cannot draw.
+        // A container: OOXML, an old binary document or an encrypted package — the engine says what
+        // it holds and refuses the two it cannot draw.
         RenderKind::Office
     } else if data.starts_with(&GZIP_MAGIC) {
         RenderKind::Svg
@@ -318,9 +262,8 @@ pub(crate) fn is_html_document(data: &[u8], path: &Path) -> bool {
     )
 }
 
-/// Whether the markup opens as an HTML document, past the comments, processing instructions and
-/// declarations a page may put before its doctype or root element: an HTML doctype, or the first
-/// element being `<html`.
+/// Whether the markup opens as an HTML document, past comments, processing instructions and
+/// declarations: an HTML doctype, or a first element of `<html`.
 fn opens_as_html(markup: &[u8]) -> bool {
     let mut rest = markup;
     loop {
@@ -363,10 +306,8 @@ fn opens_as_html(markup: &[u8]) -> bool {
             .is_some_and(|next| next.is_ascii_whitespace() || *next == b'>' || *next == b'/')
 }
 
-/// Run one in-process render under `pool`'s permit, on a blocking thread, turning a panic in the
-/// engine into an ordinary refusal rather than the process's end. An SVG drawing takes [`RENDERS`];
-/// a page of a PDF or an Office document takes the document bound it shares with every other
-/// whole-document parse and draw.
+/// Run one in-process render under `pool`'s permit on a blocking thread, turning a panic into an
+/// ordinary refusal.
 async fn in_process_render(
     pool: &'static Semaphore,
     name: &str,
@@ -384,10 +325,8 @@ async fn in_process_render(
     }
 }
 
-/// Render one page of a PDF into a PNG picture: count its pages, choose the page, rasterize it,
-/// encode it. Synchronous, and run on a blocking thread (see [`picture`]). `name` is the caller's own
-/// spelling of the input, which every refusal quotes back, and `page_arg` is the page the call named,
-/// if any.
+/// Render one page of a PDF into a PNG. Synchronous, on a blocking thread (see [`picture`]); `name`
+/// is the caller's spelling, quoted back in every refusal.
 fn render_pdf_page_png(path: &Path, name: &str, page_arg: Option<u64>) -> anyhow::Result<Vec<u8>> {
     let count = match crate::document::page_count(path) {
         Ok(count) => count,
@@ -402,8 +341,7 @@ fn render_pdf_page_png(path: &Path, name: &str, page_arg: Option<u64>) -> anyhow
         anyhow::bail!("cannot render {name}: this PDF has no pages");
     }
     let page = match page_arg {
-        // A page argument the platform cannot index is past any document's end, and is refused the
-        // same way.
+        // A page the platform cannot index is past any document's end, and is refused.
         Some(page) => usize::try_from(page).unwrap_or(usize::MAX),
         None => match count {
             1 => 1,
@@ -437,10 +375,8 @@ fn render_pdf_page_png(path: &Path, name: &str, page_arg: Option<u64>) -> anyhow
     Ok(png)
 }
 
-/// Render one page of a Word document, a workbook or a deck into a PNG picture: the engine draws the
-/// document's pages, the named one is chosen and its own RGBA picture encoded exactly as a PDF page's
-/// is. Synchronous, and run on a blocking thread (see [`picture`]). `name` is the caller's own
-/// spelling of the input, which every refusal quotes back, and `page_arg` is the page the call named.
+/// Render one page of a Word document, workbook or deck into a PNG: the engine draws the pages and
+/// the named one's RGBA picture is encoded. Synchronous, on a blocking thread (see [`picture`]).
 fn render_office_page_png(
     path: &Path,
     name: &str,
@@ -462,8 +398,6 @@ fn render_office_page_png(
         anyhow::bail!("cannot render {name}: this document has no pages");
     }
     let page_number = match page_arg {
-        // A page argument the platform cannot index is past any document's end, and is refused the
-        // same way.
         Some(page) => usize::try_from(page).unwrap_or(usize::MAX),
         None => anyhow::bail!(
             "cannot render {name}: this document has {} page(s) — name the page to render with \
@@ -499,9 +433,8 @@ fn render_office_page_png(
     Ok(png)
 }
 
-/// The page a caller's `page` names: a deck's pages are its slides, so the number names the slide —
-/// a hidden slide keeps its own number, and the page after it is the slide it is — while every other
-/// family's pages are numbered in the document.
+/// The page a caller's `page` names: a deck's pages are its slides, so a hidden slide keeps its
+/// number; every other family is numbered in the document.
 fn page_index(family: Family, pages: &[RenderedPage], page: usize) -> Option<usize> {
     if family == Family::Pptx {
         // A deck's pages are its slides, and a page's source names its own: the template is parsed
@@ -517,10 +450,8 @@ fn page_index(family: Family, pages: &[RenderedPage], page: usize) -> Option<usi
     pages.iter().position(|rendered| rendered.number == page)
 }
 
-/// Render one drawing into a PNG picture: parse it, size it, rasterize it, encode it. Synchronous,
-/// and run on a blocking thread (see [`picture`]). `dir` is the drawing's own directory, so a
-/// relative reference resolves beside it, and `name` is the caller's own spelling of the input,
-/// which every refusal quotes back.
+/// Render one drawing into a PNG. Synchronous, on a blocking thread (see [`picture`]); `dir` is the
+/// drawing's own directory, so a relative reference resolves beside it.
 fn render_png(
     data: &[u8],
     dir: &Path,
@@ -530,28 +461,25 @@ fn render_png(
 ) -> anyhow::Result<Vec<u8>> {
     let markup = markup(data, name)?;
     let fonts = fonts();
-    // A referenced file is loaded by the engine's own resolver — its format handling (raster
-    // magics, nested SVG) is not restated here — once `resolve_reference_target` has put the
-    // caller's own gate in front of it.
+    // A referenced file is loaded by the engine's own resolver, once `resolve_reference_target` has
+    // put the caller's gate in front of it.
     let load_reference = usvg::ImageHrefResolver::default_string_resolver();
-    // The drawing's own folder is the second fence, beside the caller's gate: a stylesheet or an
-    // image in a parent folder is out of reach here exactly as it is for a page, so it is skipped
-    // rather than drawn.
+    // The drawing's own folder is the second fence: a reference in a parent folder is skipped,
+    // exactly as for a page.
     let own_dir = dir.to_path_buf();
 
     let render_options = usvg::Options {
         resources_dir: Some(dir.to_path_buf()),
-        // The engine's own font selection, on the database `fonts` built: the machine's faces, with
-        // the shipped font answering what they cannot (and answering the text that names no family,
-        // through the family below).
+        // The engine's own font selection over the database `fonts` built: the machine's faces,
+        // with the shipped font answering what they cannot.
         font_family: fonts.family.clone(),
         fontdb: Arc::clone(&fonts.db),
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
             resolve_string: Box::new(move |href, options| {
                 let candidate = super::path::normalize_path(&options.get_abs_path(Path::new(href)));
-                // Both rules at once: the caller may read it, and it sits inside the drawing's own
-                // folder. A reference outside either is not a refusal — it is simply not drawn.
+                // Both rules at once: the caller may read it, and it sits inside the drawing's
+                // folder. Outside either it is simply not drawn, not a refusal.
                 let approved =
                     super::path::resolve_reference_target(&candidate, workspace_root, access)
                         .filter(|resolved| crate::util::is_within(resolved, &own_dir));
@@ -588,14 +516,13 @@ fn render_png(
     })
 }
 
-/// The scale factor one drawing is rendered at: its own size, or the cap when it is larger — and
-/// never more than one, so a small drawing stays crisp.
+/// The scale factor one drawing is rendered at: its own size, or the cap when larger, never more
+/// than one.
 #[expect(clippy::cast_precision_loss)] // the cap is 2048, exactly an f32
 fn render_scale(size: usvg::Size) -> f32 {
     (MAX_LONG_SIDE_PX as f32 / size.width().max(size.height())).min(1.0)
 }
 
-/// One axis of the produced picture, in pixels: rounded, at least one, and never past the cap.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -605,10 +532,8 @@ fn pixels(value: f32) -> u32 {
     value.round().clamp(1.0, MAX_LONG_SIDE_PX as f32) as u32
 }
 
-/// The drawing's own markup: the bytes as they are, or the gzip stream they are wrapped in,
-/// unwrapped. The unwrapping is this module's own rather than the engine's, whose `svgz` feature is
-/// deliberately not enabled: the engine's path reads a whole stream into memory with no bound,
-/// while the file it was handed is already bounded — and stays bounded here, by that same limit.
+/// The drawing's own markup, or the gzip stream it is wrapped in, unwrapped here rather than by the
+/// engine, whose `svgz` path reads a stream into memory unbounded.
 fn markup<'a>(data: &'a [u8], name: &str) -> anyhow::Result<Cow<'a, [u8]>> {
     if !data.starts_with(&GZIP_MAGIC) {
         return Ok(Cow::Borrowed(data));
@@ -632,7 +557,6 @@ fn markup<'a>(data: &'a [u8], name: &str) -> anyhow::Result<Cow<'a, [u8]>> {
     Ok(Cow::Owned(decoded))
 }
 
-/// Why the engine would not read a file, said the way the caller can act on it.
 fn refusal(name: &str, error: &usvg::Error) -> anyhow::Error {
     let reason = match error {
         usvg::Error::NotAnUtf8Str => "it is not SVG text (its bytes are not UTF-8)",
@@ -656,8 +580,8 @@ struct Fonts {
     family: String,
 }
 
-/// The process's font set, built once: finding the machine's fonts walks its font directories and
-/// maps every face, which a conversion must not repeat.
+/// The process's font set, built once: walking the machine's font directories must not be repeated
+/// per conversion.
 fn fonts() -> &'static Fonts {
     static FONTS: OnceLock<Fonts> = OnceLock::new();
     FONTS.get_or_init(|| {
@@ -672,10 +596,8 @@ fn fonts() -> &'static Fonts {
             .face(bundled)
             .and_then(|face| face.families.first().map(|(name, _)| name.clone()))
             .unwrap_or_default();
-        // What answers a family the machine cannot supply: the engine's selector ends every family
-        // list with its generic `serif`, and answers with what that names — the machine's own
-        // serif, where the machine has one — so this environment's generic is pointed at the font
-        // the product ships.
+        // The engine ends every family list with its generic `serif`, so that generic is pointed at
+        // the font the product ships.
         db.set_serif_family(family.clone());
         Fonts {
             db: Arc::new(db),
@@ -755,9 +677,8 @@ mod tests {
         let (dir, ws) = workspace(&[("drawing.svg", drawing.as_bytes())]);
         red_png(&dir.path().join("sibling.png"));
 
-        // The second reference is out of reach twice over: the caller's gate refuses it under
-        // `Workspace`, and the drawing's own folder refuses it even where the caller could read
-        // everything.
+        // Out of reach twice over: the caller's gate refuses it under `Workspace`, and the
+        // drawing's folder refuses it even where the caller could read everything.
         for access in [PathAccess::Workspace, PathAccess::Unrestricted] {
             let picture = rendered(access, &ws, "drawing.svg").await;
             assert_eq!(
@@ -877,8 +798,8 @@ mod tests {
             );
             Ok(expected.clone())
         });
-        // The page sits in a folder of its own, so its address being `page.html` rather than
-        // `site/page.html` is what proves the root.
+        // The page sits in a folder of its own, so `page.html` rather than `site/page.html` proves
+        // the root.
         let (dir, ws) = workspace(&[]);
         let site = dir.path().join("site");
         std::fs::create_dir_all(&site).unwrap();

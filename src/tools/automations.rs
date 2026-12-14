@@ -1,15 +1,11 @@
-//! Automation tools — add, list, and remove the Assistant's own automations: create one that
-//! fires a notification back into its conversation when due, list the active ones, remove one.
+//! Automation tools: add, list and remove the Assistant's own automations — one that fires a
+//! notification back into its conversation when due, the active ones, and removal.
 //!
-//! Also the argument contract a trigger's check has to meet: [`refuse_unusable_arguments`] settles
-//! from the tool's own schema whether a stored call can ever run. The arming path applies it before
-//! storing one and the fire path applies it again, so a built-in and a shared-folder script answer
-//! an argument that no longer fits the same way.
+//! Also the argument contract a trigger's check must meet: [`refuse_unusable_arguments`] settles
+//! from the tool's own schema whether a stored call can ever run, at arming and again at fire time.
 //!
-//! A result is a tool result like any other.
-//!
-//! All three act on the calling session's own automations, so none of them can be an automation's
-//! own check: there is no session behind one ([`Tool::runs_as_a_check`]).
+//! All three act on the calling session's own automations, so none can be an automation's own
+//! check: there is no session behind one ([`Tool::runs_as_a_check`]).
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -26,18 +22,14 @@ use crate::automations::{
 use crate::tools::Tool;
 use crate::tools::one_action;
 
-/// The hint an arming refusal gives: a check's arguments are the tool's own, so only the ones it
-/// declares are accepted.
 const TRIGGER_ARGUMENTS_HINT: &str =
     "a trigger passes only the arguments the tool declares, with its own types and required fields";
 
-/// The agent id plus the raw user name (for storing the owner and routing the firing).
 struct AssistantIdentity {
     agent_id: String,
     user_name: String,
 }
 
-/// From the tool task-locals; bails when there is no user/agent context.
 fn identity() -> Result<AssistantIdentity> {
     let (agent_id, user_name) = crate::agent::tool_identity()?;
     Ok(AssistantIdentity {
@@ -46,9 +38,8 @@ fn identity() -> Result<AssistantIdentity> {
     })
 }
 
-/// The `add_automation` tool. An automation may carry a `trigger`: one tool the armer can call —
-/// a shared-folder script its record names, or one of the tools its own set holds — plus that
-/// tool's arguments, run at fire time so the Assistant is woken only when the check reports
+/// One tool the armer can call — a shared-folder script its record names, or one its own set holds
+/// — plus its arguments, run at fire time so the Assistant wakes only when the check reports
 /// something.
 pub struct AddAutomationTool;
 
@@ -123,8 +114,7 @@ impl Tool for AddAutomationTool {
 
     async fn execute(&self, _ws: &Workspace, args: serde_json::Value) -> Result<String> {
         // The shell-command arm was removed: refuse the parameter rather than quietly arming a
-        // plain automation. An explicit null counts as not passing it, as elsewhere; any other
-        // value is refused.
+        // plain automation; an explicit null counts as not passing it.
         if args.get("command").is_some_and(|v| !v.is_null()) {
             anyhow::bail!(
                 "forbidden: the `command` parameter was removed — hint: a trigger names a \
@@ -138,8 +128,6 @@ impl Tool for AddAutomationTool {
         let interval_seconds = super::get_opt_u64(&args, "interval_seconds")?;
         let trigger = read_trigger(&ident, &args).await?;
         let target = read_target(&args)?;
-        // A custom-role caller's session is resolved inside `add_automation`; the raw agent id is
-        // passed through.
         let automation = add_automation(
             &ident.agent_id,
             &ident.user_name,
@@ -168,9 +156,7 @@ impl Tool for AddAutomationTool {
     }
 }
 
-/// An empty/whitespace value counts as absent; `identifier`/`workspace` without a `role` are a
-/// caller error. The authority check (only the admin may address a role) lives in
-/// [`add_automation`].
+/// An empty value counts as absent; `identifier`/`workspace` without a `role` are a caller error.
 fn read_target(args: &serde_json::Value) -> Result<Option<AutomationTarget>> {
     let normalized = |key: &str| {
         super::get_opt_str(args, key)
@@ -193,11 +179,10 @@ fn read_target(args: &serde_json::Value) -> Result<Option<AutomationTarget>> {
     }))
 }
 
-/// The `trigger` argument as a stored check. The tool it names must be one the caller can call, and
-/// the arguments must fit that tool's declared interface exactly — an argument the tool does not
-/// declare is refused here rather than stored, because an automation passing arguments that do
-/// nothing is the dead state this exists to avoid. Which of the two namespaces the name belongs to
-/// is [`resolve_check`]'s answer, recorded with the check so the fire path dispatches on it.
+/// The tool must be one the caller can call and the arguments must fit its declared interface
+/// exactly: an undeclared argument is refused rather than stored, since an automation passing
+/// arguments that do nothing is the dead state this exists to avoid. Which namespace the name
+/// belongs to is [`resolve_check`]'s answer, recorded with the check for the fire path.
 async fn read_trigger(
     ident: &AssistantIdentity,
     args: &serde_json::Value,
@@ -223,15 +208,14 @@ async fn read_trigger(
     }))
 }
 
-/// Which namespace a check's name belongs to, and the arguments it stores: `true` for a built-in.
+/// Which namespace a check's name belongs to — `true` for a built-in — and the arguments it
+/// stores.
 ///
-/// The shared folder decides. A usable script of that name is resolved under the armer's own script
-/// grants, a broken one is refused as unusable rather than quietly arming the built-in of the same
-/// name, and any other name is a built-in the caller's own set holds — checked by building that set,
-/// so the tool that fires is the very variant the check entitled. A name the armer's own grant does
-/// not reach never reads the folder: it is answered as a built-in exactly as if no script of that
-/// name existed, so arming cannot be used to learn what the folder holds. The grant is read for a
-/// built-in too, because a script of that name the armer reaches would take precedence.
+/// The shared folder decides: a usable script of that name resolves under the armer's script
+/// grants, a broken one is refused rather than quietly arming the built-in of the same name, and
+/// any other name is a built-in the caller's set holds. A name the grant does not reach never
+/// reads the folder. The grant is read for a built-in too, since a script of that name the armer
+/// reaches would take precedence.
 async fn resolve_check(
     entitlement: &Entitlement,
     tool: &str,
@@ -245,16 +229,14 @@ async fn resolve_check(
         .await
         .map_err(|e| anyhow::anyhow!("the shared folder could not be read: {e}"))?;
     match listings.iter().find(|listing| listing.name() == tool) {
-        // A script is resolved under the entitlement's own rule: a custom role reaches exactly the
-        // scripts its record names, never the account's wider grants.
         Some(crate::tools::custom::ToolListing::Usable(_)) => {
             let resolved = grant
                 .resolve_in(&listings, tool, supplied, true)
                 .map_err(crate::tools::custom::CallRefusal::into_error)?;
             Ok((false, resolved.args))
         }
-        // A script of that name exists and its header is unusable: refusing it is what keeps
-        // the built-in of the same name from quietly taking its place at fire time.
+        // Refusing it keeps the built-in of the same name from quietly taking its place at fire
+        // time.
         Some(crate::tools::custom::ToolListing::Broken(_)) => {
             Err(crate::tools::custom::CallRefusal::NotUsable {
                 name: tool.to_string(),
@@ -265,9 +247,8 @@ async fn resolve_check(
     }
 }
 
-/// A built-in check's stored arguments. Its schema is the only list of arguments it accepts: a
-/// guessed name, a required field left out or a value of the wrong shape is refused before it is
-/// stored, so a stored check always has a chance to run.
+/// A guessed name, a missing required field or a wrongly-shaped value is refused before it is
+/// stored.
 fn builtin_arguments(
     entitlement: &Entitlement,
     tool: &str,
@@ -283,9 +264,7 @@ fn builtin_arguments(
     Ok(supplied.clone())
 }
 
-/// The built-in a check may name, out of the armer's own set: a refusal when the set does not hold
-/// it, and its own refusal when the set holds one this machine cannot serve right now — arming is
-/// the one moment the caller can still pick another tool, and a check stored now would only wait.
+/// A refusal when the armer's set does not hold it, or holds one this machine cannot serve.
 fn builtin_of(tool: &str, held: Vec<Box<dyn Tool>>) -> anyhow::Result<Box<dyn Tool>> {
     let Some(builtin) = held.into_iter().find(|held| held.name() == tool) else {
         return Err(cannot_be_a_trigger(tool));
@@ -296,11 +275,7 @@ fn builtin_of(tool: &str, held: Vec<Box<dyn Tool>>) -> anyhow::Result<Box<dyn To
     Ok(builtin)
 }
 
-/// The refusal for a name the caller cannot arm as a check: a tool its own role does not hold, or
-/// one that does its work through the conversation rather than on its own — one message, because the
-/// caller's remedy is the same. A script the caller does not reach never reads the folder, so this
-/// is also the answer for a script it does not hold: it reveals nothing about what the folder
-/// carries.
+/// One message, because the caller's remedy is the same, and it reveals nothing about the folder.
 fn cannot_be_a_trigger(tool: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "forbidden: \"{tool}\" cannot be a trigger — hint: a trigger names a usable shared-folder \
@@ -310,8 +285,7 @@ fn cannot_be_a_trigger(tool: &str) -> anyhow::Error {
     )
 }
 
-/// The refusal for a tool the caller does hold but this machine cannot serve at the moment: its
-/// remedy is to install what the tool needs, not to pick another tool.
+/// Its remedy is to install what the tool needs, not to pick another tool.
 fn not_served_now(tool: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "forbidden: \"{tool}\" is not available on this machine right now — hint: what it needs \
@@ -319,10 +293,8 @@ fn not_served_now(tool: &str) -> anyhow::Error {
     )
 }
 
-/// The custom role the calling agent belongs to, or `None` when the caller is an Assistant. A
-/// custom role's own set — not the account Assistant's — is what its trigger is entitled against,
-/// so a role that may not call `computer` cannot arm one that fires with the owner's identity; the
-/// name is recorded with the trigger so the fire-time check rebuilds that same set.
+/// `None` when the caller is an Assistant. A custom role's own set, not the account Assistant's, is
+/// what its trigger is entitled against, so a role that may not call `computer` cannot arm one.
 fn armer_role(agent_id: &str) -> Option<String> {
     crate::address::AgentAddress::parse(agent_id)
         .and_then(|address| address.custom_role_name().map(str::to_string))
@@ -349,8 +321,7 @@ impl Tool for ListAutomationsTool {
     }
 
     fn preserve_full_output(&self) -> bool {
-        // The Assistant asks to see its automations, so the whole listing must reach it:
-        // sandwich-truncating would drop every automation between head and tail, invisibly.
+        // Sandwich-truncating would drop every automation between head and tail, invisibly.
         true
     }
 
@@ -421,10 +392,8 @@ impl Tool for RemoveAutomationTool {
     }
 }
 
-/// The action a call spelled as an `action` object names, when it names exactly one: the one
-/// spelling that can only mean an action, so a name the envelope does not declare is refused rather
-/// than left to the tool. A string action is the tool's own — `chrome` reads a bare URL there — so
-/// only this spelling is read for the refusal.
+/// A name the envelope does not declare is refused rather than left to the tool; a string action is
+/// the tool's own.
 fn object_action_name(args: &serde_json::Value) -> Option<&str> {
     match args.get("action") {
         Some(serde_json::Value::Object(inner)) => one_action(inner).map(|(action, _)| action),
@@ -432,7 +401,6 @@ fn object_action_name(args: &serde_json::Value) -> Option<&str> {
     }
 }
 
-/// One action's entry in the tool's `properties.action.oneOf` envelope, when it declares one.
 fn action_entry<'a>(schema: &'a serde_json::Value, action: &str) -> Option<&'a serde_json::Value> {
     schema
         .get("properties")?
@@ -443,9 +411,7 @@ fn action_entry<'a>(schema: &'a serde_json::Value, action: &str) -> Option<&'a s
         .find_map(|branch| branch.get("properties")?.get(action))
 }
 
-/// The schema that governs a flat call: the tool's own properties plus the named action's, the
-/// tool's own winning where both declare one — an action opts into a tool-level argument by naming
-/// it bare — with both `required` lists.
+/// The tool's own properties plus the named action's, the tool's winning where both declare one.
 fn resolved_schema<'a>(
     schema: &'a serde_json::Value,
     args: &serde_json::Value,
@@ -488,23 +454,18 @@ fn resolved_schema<'a>(
     Cow::Owned(resolved)
 }
 
-/// Refuse arguments the tool's own schema could not accept: a field it does not declare, a
-/// `required` field that is missing, and a value whose declared `type` it does not match. A call
-/// that fails any of them can never run, which for a stored call is an automation that deletes
-/// itself on its first firing — so all three are settled in one pass over one resolution of the
-/// call's shape.
-///
-/// The call's shape is the tool's own statement of it ([`crate::Tool::normalized_arguments`]), so
-/// the check reads the very call the tool would dispatch; a multi-action tool's envelope is then
-/// resolved by the action that call names ([`resolved_schema`]), a `oneOf` of bare `required` lists
-/// is the tool's own "exactly one of these sets per call" (`web_search` takes `query` or `expand`,
-/// never both), and a declared object's own `required`/`type` entries are checked recursively.
+/// A field it does not declare, a `required` field that is missing, and a value of the wrong
+/// declared `type`: a call failing any of them can never run, which for a stored call is an
+/// automation that deletes itself on its first firing. The shape checked is the tool's own
+/// ([`crate::Tool::normalized_arguments`]), so it reads the very call the tool would dispatch; a
+/// multi-action envelope is resolved by the action the call names ([`resolved_schema`]). A `oneOf`
+/// of bare `required` lists means "exactly one of these sets per call" (`web_search` takes `query`
+/// or `expand`, never both).
 ///
 /// # Errors
 ///
-/// A field the schema does not declare, a required field that is absent or null, none or more than
-/// one of a `oneOf`'s alternatives holding, a declared value of another JSON type, an action the
-/// envelope does not declare, or a call the tool cannot read in any shape it accepts.
+/// An undeclared field, a required field absent or null, none or more than one of a `oneOf`'s
+/// alternatives holding, a value of another JSON type, an undeclared action, or an unreadable call.
 pub(crate) fn refuse_unusable_arguments(
     tool: &dyn crate::Tool,
     args: &serde_json::Value,
@@ -522,8 +483,7 @@ pub(crate) fn refuse_unusable_arguments(
     check_arguments(&schema, &args, hint, true)
 }
 
-/// The whole check over one resolved call. `exhaustive` is a tool's own top level, which declares
-/// everything it takes; a nested object says so itself, with `additionalProperties: false`.
+/// `exhaustive` is a tool's own top level, which declares everything it takes.
 fn check_arguments(
     schema: &serde_json::Value,
     args: &serde_json::Value,
@@ -535,8 +495,7 @@ fn check_arguments(
     };
     let resolved = resolved_schema(schema, args);
     let schema = resolved.as_ref();
-    // A property declared as a bare `object` — `document`'s name-keyed `values`, `photocraft`'s
-    // `canvas` — is a map the tool reads itself and accepts any keys; refusing them would refuse a
+    // A bare `object` property is a map the tool reads itself; refusing its keys would refuse a
     // call the tool runs.
     if exhaustive || schema.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
         super::refuse_unknown_fields(schema, args, hint)?;
@@ -635,13 +594,10 @@ mod tests {
     use super::*;
     use crate::util::test::ProbeFile;
 
-    /// Arm an automation as `user`, under the agent identity a live call carries.
     async fn arm(user: &str, args: serde_json::Value) -> Result<String> {
         arm_as(&format!("assistant:{user}"), user, args).await
     }
 
-    /// Arm under a chosen agent identity: a custom role's own session is what its entitlement is
-    /// read from.
     async fn arm_as(agent_id: &str, user: &str, args: serde_json::Value) -> Result<String> {
         let ws = crate::workspace::test_ws("arming-probe");
         crate::agent::CURRENT_TOOL_AGENT_ID
@@ -653,8 +609,6 @@ mod tests {
             .await
     }
 
-    /// Whether the trigger stored on `user`'s automation naming `tool` is a built-in — the one bit
-    /// the firing path dispatches on.
     async fn stored_builtin(user: &str, tool: &str) -> bool {
         let session_id =
             crate::automations::owner_automation_session(&format!("assistant:{user}"), user);
@@ -671,9 +625,9 @@ mod tests {
             .unwrap_or_else(|| panic!("no stored trigger naming {tool} for {user}"))
     }
 
-    /// The arming gate: the removed `command` parameter is refused for any value (an explicit null
-    /// counts as not passing it), a tool the caller cannot call is refused before anything is
-    /// looked up, and an argument the named tool does not declare is refused rather than stored.
+    /// The removed `command` parameter is refused for any value, a tool the caller cannot call is
+    /// refused before anything is looked up, and an undeclared argument is refused rather than
+    /// stored.
     #[tokio::test]
     async fn arming_refuses_the_removed_command_an_unavailable_tool_and_undeclared_arguments() {
         crate::util::test::init_management_test_stores().await;
@@ -697,8 +651,7 @@ mod tests {
         .await
         .expect("a null command is not a command");
 
-        // A guest with no grants cannot name a script that exists — and is told exactly what it is
-        // told for a name nothing carries, so arming cannot be used to probe the shared folder.
+        // Told exactly what a name nothing carries is told, so arming cannot probe the folder.
         let dir = crate::tools::custom::shared_dir();
         std::fs::create_dir_all(&dir).expect("create the shared folder");
         let probe = ProbeFile(dir.join("arming_probe.ts"));
@@ -764,9 +717,8 @@ mod tests {
     }
 
     /// A check runs with no conversation behind it, so a tool that acts on the calling session's
-    /// own automations, or that answers through the turn's channel, can never be one: it is
-    /// refused when the automation is armed, rather than deleting the automation on its first
-    /// firing.
+    /// own automations, or answers through the turn's channel, is refused when the automation is
+    /// armed.
     #[tokio::test]
     async fn arming_refuses_a_tool_that_only_works_inside_a_conversation() {
         crate::util::test::init_management_test_stores().await;
@@ -791,8 +743,8 @@ mod tests {
         }
     }
 
-    /// A script whose header is unusable is refused as unusable: it must never be quietly replaced
-    /// by the built-in of the same name, which would fire a check the user did not name.
+    /// Refused as unusable: never quietly replaced by the built-in of the same name, which would
+    /// fire a check the user did not name.
     #[tokio::test]
     async fn arming_refuses_a_broken_script_instead_of_the_builtin_of_the_same_name() {
         crate::util::test::init_management_test_stores().await;
@@ -817,9 +769,7 @@ mod tests {
         assert!(err.contains("is not usable"), "got: {err}");
     }
 
-    /// A custom role is entitled against its own record, not the account's Assistant set: a tool
-    /// its record does not name is refused even though the owner's Assistant holds it, because the
-    /// check fires with the owner's identity.
+    /// A custom role is entitled against its own record, not the account's Assistant set.
     #[tokio::test]
     async fn arming_a_custom_role_is_entitled_by_its_own_record() {
         crate::util::test::init_management_test_stores().await;
@@ -860,9 +810,7 @@ mod tests {
         assert!(out.contains("Trigger: read"), "got: {out}");
     }
 
-    /// A script is entitled like a built-in: a custom role reaches exactly the scripts its own
-    /// record names, never the account's grants — the check fires with the owner's identity, so the
-    /// account's reach would be a privilege the role never had.
+    /// A custom role reaches exactly the scripts its own record names, never the account's grants.
     #[tokio::test]
     async fn arming_a_script_is_entitled_by_the_arming_roles_own_record() {
         crate::util::test::init_management_test_stores().await;

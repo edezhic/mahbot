@@ -1,11 +1,9 @@
-//! Reply-reference plumbing: the marker formatting and author labelling the GUI and a transport
-//! share. The snippet normalization itself is the shared vocabulary of
-//! [`crate::channels::contract`].
+//! Reply-marker formatting and author labels for the GUI and transports.
 
 use crate::Role;
 use crate::channels::ReplyReference;
 
-/// Render the reply marker prefix prepended to a routed message; the trailing colon is intentional.
+/// The marker prefix; the trailing colon is intentional.
 #[must_use]
 fn format_reply_marker(reply: &ReplyReference) -> String {
     format!(
@@ -14,16 +12,13 @@ fn format_reply_marker(reply: &ReplyReference) -> String {
     )
 }
 
-/// Prepend the reply marker to routed content — at the very front, before any
-/// `[Forwarded from …]` prefix a transport embeds in `content`.
+/// Prepended at the very front, ahead of any `[Forwarded from …]` prefix.
 #[must_use]
 pub fn apply_reply_marker(content: &str, reply: &ReplyReference) -> String {
     format!("{}{content}", format_reply_marker(reply))
 }
 
-/// Strip a trailing `_<digits>` role suffix (`"analyst_3"` → `"analyst"`): `rsplit_once('_')` where
-/// the suffix is all ASCII digits, else unchanged. The one rule the GUI and [`agent_author_label`]
-/// share.
+/// Strip a trailing `_<digits>` suffix (`"analyst_3"` → `"analyst"`), the rule the GUI shares.
 #[must_use]
 pub fn strip_agent_role_suffix(agent_role: &str) -> &str {
     agent_role
@@ -38,7 +33,7 @@ pub fn strip_agent_role_suffix(agent_role: &str) -> &str {
         .unwrap_or(agent_role)
 }
 
-/// The display label for an agent-role string, `"Agent"` when the role is absent or unparseable.
+/// `"Agent"` when the role is absent or unparseable.
 #[must_use]
 pub fn agent_author_label(agent_role: Option<&str>) -> String {
     agent_role

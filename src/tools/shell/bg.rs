@@ -1,38 +1,27 @@
 //! Background shell sessions (Full shell roles only).
 //!
-//! An agent can launch a long-running non-interactive command that keeps running after the
-//! initiating tool call returns. Output is written RAW (no profile transforms) to
-//! a file in the temp area's `.agent` directory; the agent reads progress with the read tool and
-//! stops the session via the shell tool's `stop` argument. The file holds a program's own bytes,
-//! so the read tool reads it the way the shell reads a program's output ([`is_output_file`]).
-//! Sessions are strictly agent-scoped: the registry lives inside the [`crate::Agent`] and is
-//! force-killed on agent teardown ([`BackgroundSessions::terminate_all`]).
+//! A long-running non-interactive command keeps running after the tool call returns; output is
+//! written RAW to a file in the temp area's `.agent` directory, read with the read tool and stopped
+//! via the shell tool's `stop`. Sessions are agent-scoped and force-killed on agent teardown.
 //!
 //! # Watchdog (Unix)
 //!
-//! A child-side watcher process keeps the process group alive only while the daemon is. A pipe
-//! is created with both ends `O_CLOEXEC`; the read end becomes the watcher's stdin and the write
-//! end is held by the daemon. The watcher blocks reading stdin; when the write end closes —
-//! daemon crash, or the session finishing — it SIGKILLs the whole process group. The watcher is
-//! the group leader (`process_group(0)`) and the command joins its group, so one `kill(-pgid)`
-//! reaches every descendant. That guarantees no orphaned processes even on a hard daemon crash,
-//! with no shutdown hook (destructors do not run on SIGKILL/SIGSEGV/OOM/`process::exit`, and the
-//! platform lacks parent-death signals). The same watchdog covers the launch window: a launch
-//! future aborted between spawn and registration drops the write end, the watcher fires, and the
-//! group dies — no kill-on-drop guard is needed.
+//! A child-side watcher keeps the group alive only while the daemon is: a pipe with both ends
+//! `O_CLOEXEC` gives it stdin, the daemon holds the write end, and EOF (crash or session end) makes
+//! it SIGKILL its own process group. The watcher is the group leader and the command joins it, so
+//! one `kill(-pgid)` reaches every descendant — destructors never run on SIGKILL/SIGSEGV/OOM, so
+//! no shutdown hook could. It covers the launch window too: a launch aborted between spawn and
+//! registration drops the write end, the watcher fires, and no kill-on-drop guard is needed.
 //!
 //! # Windows
 //!
-//! There is no watchdog and no process group: a session's whole process tree is held in a job
-//! object ([`super::tree::Tree`]) — created at launch, inherited by every descendant, ended on
-//! stop, on teardown, by the OS when the daemon dies (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and
-//! when the command exits on its own, which is the unix watcher's counterpart. A job that could
-//! not be created or assigned leaves the session with exactly the treatment it had before jobs
-//! existed — the direct child alone; `tree` records that fail-open policy and its limits.
+//! No watchdog and no process group: the whole tree is held in a job object
+//! ([`super::tree::Tree`]), ended on stop, on teardown, by the OS when the daemon dies and when the
+//! command exits on its own. A job that could not be created leaves the direct child alone — the
+//! fail-open policy `tree` records.
 //!
 //! The launch-failure probe is Unix-shell-specific: cmd.exe exits 1 (not 126/127) for a missing
-//! or non-executable command, so a failed launch there surfaces as a successful session whose
-//! output file holds the cmd.exe error and `[exit status: 1]` (accepted deviation).
+//! command, so a failed launch there surfaces as a successful session holding the error.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -50,66 +39,49 @@ use super::tree::{RunOwner, Tree};
 use super::windows_line::{Executed, Written};
 use crate::util::UnwrapPoison;
 
-/// Watcher script: ignore SIGTERM (the daemon owns the graceful two-stage stop), block on
-/// stdin until EOF, then SIGKILL the caller's process group.
 #[cfg(unix)]
 const WATCHER_SCRIPT: &str = "trap '' TERM; cat >/dev/null; kill -s KILL 0";
 
-/// Bounded early-exit launch probe: 126/127 exits within this window are synchronous launch
-/// failures. Every other early exit — a legitimate non-zero one included — is a successful
-/// launch surfaced via the exit-status annotation.
+/// Bounded early-exit launch probe: a 126/127 exit within this window is a synchronous launch
+/// failure. Every other early exit — a legitimate non-zero one included — is a successful launch
+/// surfaced through the exit-status annotation.
 const LAUNCH_PROBE: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WAITER_POLL: Duration = Duration::from_millis(50);
-/// Grace between SIGTERM and SIGKILL in the two-stage stop.
 const STOP_GRACE: Duration = Duration::from_secs(5);
-/// The knob [`Timings::production`] reads — an operator's override of the stop grace, in whole
-/// seconds ([`crate::util::env_duration_secs`]'s rule). Named once so a rename cannot leave the
-/// override silently unread.
+/// An operator's override of the stop grace, in whole seconds; named once so a rename cannot leave
+/// it silently unread.
 const STOP_GRACE_ENV: &str = "MAHBOT_BG_STOP_GRACE_SECS";
 /// How long `stop()` waits for the waiter to append the exit annotation after the SIGKILL.
 const STOP_ANNOTATION_WAIT: Duration = Duration::from_secs(2);
-/// Output-file name attempts before giving up (create_new never overwrites).
 const MAX_OUTPUT_NAME_ATTEMPTS: usize = 16;
-/// How many leading bytes of the output file the launch-failure tool error quotes.
 const FAILURE_OUTPUT_PREFIX_BYTES: usize = 400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StopResult {
-    /// The stop ran (or the process was already dead).
     Stopped,
-    /// The session had already finished before the stop arrived — no-op.
     AlreadyFinished,
 }
 
-/// Agent-scoped registry of background shell sessions. State is owned by the agent (dropped
-/// with it) and reachable from the synchronous teardown path for the teardown kill; the
-/// tool-batch context carries only an `Arc` handle.
+/// Agent-scoped registry of background shell sessions: owned by the agent, dropped with it, and
+/// reachable from the synchronous teardown path.
 pub(crate) struct BackgroundSessions {
     inner: std::sync::Mutex<HashMap<PathBuf, SessionEntry>>,
-    /// The windows this registry spends.
     timings: Timings,
 }
 
-/// The two windows a launch and a stop spend: how long a launch waits for a synchronous failure,
-/// and the grace between SIGTERM and SIGKILL. A test shortens them, so the same launch failure and
-/// the same escalation are staged without waiting out the production windows. The exit-annotation
-/// wait is not one of these: [`stop_annotation_wait`] reads it directly.
+/// The two windows a launch and a stop spend; a test shortens them to stage the same failure and
+/// the same escalation without waiting out production.
 #[derive(Clone, Copy)]
 pub(super) struct Timings {
-    /// How long [`probe_command`] waits for the command to exit with a launch-failure status.
     pub(super) launch_probe: Duration,
-    /// Grace between SIGTERM and SIGKILL in the two-stage stop.
     #[cfg_attr(not(unix), expect(dead_code))] // only the Unix two-stage stop reads it
     pub(super) stop_grace: Duration,
 }
 
 impl Timings {
-    /// What production spends: [`LAUNCH_PROBE`] and [`STOP_GRACE`], the latter still honouring the
-    /// [`STOP_GRACE_ENV`] override every build has read since the two-stage stop existed.
-    ///
-    /// Read here, once per registry, rather than per stop: the process environment does not change
-    /// under a running product, so the two are the same number.
+    /// What production spends: [`LAUNCH_PROBE`] and [`STOP_GRACE`], the latter honouring the
+    /// [`STOP_GRACE_ENV`] override. Read once per registry: the environment does not change.
     pub(super) fn production() -> Timings {
         Timings {
             launch_probe: LAUNCH_PROBE,
@@ -129,8 +101,7 @@ impl Default for BackgroundSessions {
 
 #[cfg(test)]
 impl BackgroundSessions {
-    /// A registry spending `timings` instead of the production windows — for a test that stages a
-    /// launch failure or a two-stage stop.
+    /// A registry spending `timings` instead of the production windows.
     pub(super) fn with_timings(timings: Timings) -> Self {
         Self {
             inner: std::sync::Mutex::new(HashMap::new()),
@@ -138,8 +109,7 @@ impl BackgroundSessions {
         }
     }
 
-    /// A registry whose launch probe is short — what these cases do not assert. The pair that
-    /// stages the probe window itself keeps [`Timings::production`].
+    /// A registry whose launch probe is short.
     pub(super) fn with_short_probe() -> Arc<Self> {
         Arc::new(Self::with_timings(Timings {
             launch_probe: Duration::from_millis(50),
@@ -148,44 +118,31 @@ impl BackgroundSessions {
     }
 }
 
-/// One live (or finished) background session, keyed by its output-file path.
 struct SessionEntry {
-    /// The launched command child, shared with the waiter task (which reaps it) and the
-    /// stop/teardown paths. Never taken out after launch — the waiter polls `try_wait` in place.
-    /// A `std::sync::Mutex` suffices: every critical section is a short synchronous call, never
-    /// held across an await, which also makes the synchronous teardown kill reliable.
+    /// The launched command child, shared with the waiter and the stop/teardown paths. Never taken
+    /// out after launch — the waiter polls `try_wait` in place.
     command: Arc<std::sync::Mutex<tokio::process::Child>>,
-    /// Windows: the job the session's whole process tree is in — ended on stop, on teardown, by
-    /// the OS if the daemon dies, and by the waiter when the command exits.
+    /// Windows: the job holding the session's whole process tree.
     #[cfg(not(unix))]
     tree: Tree,
-    /// Watcher child (Unix), reaped by the waiter after the command exits.
     #[cfg(unix)]
     watcher: Option<tokio::process::Child>,
-    /// Write end of the daemon→watcher lifeline pipe. EOF on the watcher's stdin is what makes
-    /// it fire.
     #[cfg(unix)]
     write_end: Option<std::os::fd::OwnedFd>,
-    /// Process-group id == the watcher's PID (Unix), used for group kills.
     #[cfg(unix)]
     pgid: u32,
-    /// The command exited during the launch probe with a non-launch-failure status.
     early_status: Option<std::process::ExitStatus>,
     /// Set by the waiter after the exit annotation is appended — the only completion signal.
     finished: Arc<AtomicBool>,
 }
 
 /// The command a background session runs: the shell, or this service's own image when the command
-/// is one call of it ([`super::plan::plan_for_command`]). The image is spawned directly rather than
-/// through a shell, so the session waits for it and reports the child's own status and output.
-/// `Err` is the launch error for a command that names the image in a shape the runner cannot wire
-/// as one command: a background command must fail at launch, never report a false completion. Only
-/// the shell's arm measures anything: the text handed to the interpreter is this platform's one
-/// line, so a reading past the platform's command line is refused here
-/// ([`super::windows_line::check_command_line`]). A call of this service's own image is spawned
-/// from its own argv, so nothing is measured for it. The returned streams are the ones the
-/// command's own redirect tokens took over; the caller wires the session's own stdio for the rest,
-/// which is where a `2>&1` whose stdout the session still owns belongs.
+/// is one call of it, spawned directly so the session reports the child's own status. `Err` is the
+/// launch error for a shape the runner cannot wire as one command — a background command must fail
+/// at launch, never report a false completion. Only the shell's arm measures anything, because the
+/// text handed to the interpreter is this platform's one line
+/// ([`super::windows_line::check_command_line`]). The returned streams are the ones the command's
+/// own redirect tokens took over; the caller wires the session's own stdio for the rest.
 fn own_image_command(
     executed: Executed<'_>,
     written: Written<'_>,
@@ -202,8 +159,7 @@ fn own_image_command(
         }
         super::plan::OwnImage::Direct(plan) => {
             let Some((args, redirects, cwd)) = plan.direct_own() else {
-                // A line the runner's decomposition read as a chain: a background session launches
-                // one command, so this fails the launch rather than report a false completion.
+                // A line the runner read as a chain: a background session launches one command.
                 return Err(super::plan::refusal_message(
                     "the command could not be read as a single call of `mahbot`",
                 ));
@@ -222,16 +178,14 @@ fn own_image_command(
 }
 
 impl BackgroundSessions {
-    /// Launch `executed` in the background. Returns the output-file path.
+    /// Launch `executed` in the background; returns the output-file path.
     ///
-    /// `executed` is the text the platform will run and `written` the line the agent wrote, which
-    /// is what a launch failure quotes — the two differ on Windows alone ([`super::windows_line`]).
-    /// `mode` decides the words of the remedy a refusal ends with.
+    /// `written` is the line the agent wrote, which a launch failure quotes — the two differ on
+    /// Windows alone. `mode` decides the words of the remedy a refusal ends with.
     ///
-    /// The command is spawned detached from the tool call: stdout and stderr are redirected (RAW)
-    /// into the output file, stdin is null, and the whole process tree is contained — in its own
-    /// process group on Unix, in a job object on Windows. Launch failures are returned as `Err`
-    /// synchronously, never a silent empty file.
+    /// The command is spawned detached: stdout and stderr redirected (RAW) into the output file,
+    /// stdin null, and the tree contained in its own process group (Unix) or a job object
+    /// (Windows). Launch failures are `Err`, never a silent empty file.
     pub(super) async fn launch(
         self: &Arc<Self>,
         executed: Executed<'_>,
@@ -241,13 +195,12 @@ impl BackgroundSessions {
     ) -> Result<PathBuf, String> {
         let (output_path, out_file) = create_bg_output_file()
             .map_err(|e| format!("Failed to create background output file: {e}"))?;
-        // Owner-deletes-at-end: attribute the output file to the calling agent so `run_agent`'s
-        // end-of-run cleanup removes it — `terminate_all` kills the tree but leaves the file.
+        // Owner-deletes-at-end: attribute the file to the calling agent so the end-of-run cleanup
+        // removes it — `terminate_all` kills the tree but leaves the file.
         super::record_spill_owner(output_path.clone());
 
-        // A command that names this service's own image cannot be left to the shell: a session
-        // must report the image's own status, so a lone own-image call is spawned directly and any
-        // other shape that names the image fails at launch.
+        // A lone own-image call is spawned directly, so the session reports the image's own status;
+        // any other shape naming the image fails at launch.
         let (mut cmd, taken) = match own_image_command(executed, written, workspace_root, mode) {
             Ok(command) => command,
             Err(reason) => {
@@ -263,7 +216,6 @@ impl BackgroundSessions {
             let _ = std::fs::remove_file(&output_path);
             format!("Failed to set up background output: {e}")
         })?;
-        // The session's own wiring, for the streams the command's redirect tokens did not take.
         if !taken.contains(&super::Stream::Stdin) {
             cmd.stdin(Stdio::null());
         }
@@ -274,8 +226,7 @@ impl BackgroundSessions {
             cmd.stderr(Stdio::from(stderr_file));
         }
 
-        // Windows: the session's whole-tree containment, created before the spawn and dropped on
-        // every launch path that never registers the session.
+        // Windows: whole-tree containment, created before the spawn.
         #[cfg(not(unix))]
         let mut tree = Tree::new(RunOwner::Agent);
 
@@ -301,8 +252,7 @@ impl BackgroundSessions {
         #[cfg(not(unix))]
         tree.attach(&cmd_child);
 
-        // The 126/127 detection is Unix-shell-specific — cmd.exe exits 1 for a missing command,
-        // so a failed launch there surfaces as a session whose file holds the cmd.exe error.
+        // The 126/127 detection is Unix-shell-specific: cmd.exe exits 1 for a missing command.
         let early_status = match probe_command(&mut cmd_child, self.timings.launch_probe).await {
             Ok(Some(status)) if matches!(status.code(), Some(126 | 127)) => {
                 let prefix = read_output_prefix(&output_path, FAILURE_OUTPUT_PREFIX_BYTES);
@@ -352,9 +302,9 @@ impl BackgroundSessions {
         Ok(output_path)
     }
 
-    /// Stop the session whose output file is `output_path`. On Unix a two-stage stop: SIGTERM →
-    /// grace → SIGKILL to the process group; on Windows the whole tree ends at once. Stopping a
-    /// finished session is a no-op guarded by the finished flag (PID-reuse safety).
+    /// Stop the session whose output file is `output_path`: on Unix SIGTERM → grace → SIGKILL to
+    /// the group, on Windows the whole tree at once. Stopping a finished session is a no-op
+    /// (PID-reuse safety).
     pub(crate) async fn stop(self: &Arc<Self>, output_path: &Path) -> Result<StopResult, String> {
         #[cfg(unix)]
         {
@@ -373,9 +323,8 @@ impl BackgroundSessions {
             }
             super::kill_process_group(pgid, libc::SIGTERM);
             tokio::time::sleep(self.timings.stop_grace).await;
-            // Re-check `finished` before the second stage: a command that died during the grace has
-            // already set it, and the watcher (whose PID is the PGID) is about to exit — its PID
-            // could be recycled before the SIGKILL lands.
+            // Re-check `finished`: a command that died during the grace has set it, and the watcher
+            // (whose PID is the PGID) could be recycled before the SIGKILL lands.
             if !finished.load(Ordering::SeqCst) {
                 super::kill_process_group(pgid, libc::SIGKILL);
             }
@@ -401,8 +350,7 @@ impl BackgroundSessions {
             if finished.load(Ordering::SeqCst) {
                 return Ok(StopResult::AlreadyFinished);
             }
-            // Windows has no SIGTERM equivalent: a stop ends the whole tree at once. The direct
-            // child is the fallback for a session whose job did not end its tree.
+            // Windows has no SIGTERM equivalent: a stop ends the whole tree at once.
             if !tree.terminate() {
                 let mut g = command.lock().unwrap_poison();
                 let _ = g.start_kill();
@@ -412,8 +360,7 @@ impl BackgroundSessions {
         }
     }
 
-    /// Force-kill every live session (no grace), called synchronously from the agent teardown
-    /// path ([`crate::Agent::drop`]). Finished sessions are skipped; their waiters reaped them.
+    /// Force-kill every live session (no grace), called synchronously from [`crate::Agent::drop`].
     pub(crate) fn terminate_all(&self) {
         let targets: Vec<_> = {
             let mut guard = self.inner.lock().unwrap_poison();
@@ -436,13 +383,12 @@ impl BackgroundSessions {
             #[cfg(unix)]
             {
                 super::kill_process_group(target.0, libc::SIGKILL);
-                // Closing the lifeline makes the watcher exit.
                 drop(target.1);
             }
             #[cfg(not(unix))]
             {
-                // Blocking lock: every critical section on this mutex is a short synchronous call,
-                // so it cannot deadlock — and a failing try_lock would leak the direct child.
+                // Blocking lock: every critical section is a short synchronous call, and a failing
+                // try_lock would leak the direct child.
                 if !target.1.terminate() {
                     let mut g = target.0.lock().unwrap_poison();
                     let _ = g.start_kill();
@@ -465,19 +411,16 @@ impl BackgroundSessions {
             .is_some_and(|e| e.finished.load(Ordering::SeqCst))
     }
 
-    /// Spawn the per-session waiter task: poll the command child until it exits, append the
-    /// unconditional exit-status annotation, set the finished flag, end whatever the session left
-    /// behind (the Unix watcher, whose lifeline close kills the leftover group members; Windows
-    /// ends the tree), and reap the watcher child. Detached — it outlives the agent by a few
-    /// instants on teardown to reap the children the teardown kill signalled.
+    /// Spawn the per-session waiter task: poll the child until it exits, append the exit-status
+    /// annotation, set the finished flag, end whatever the session left behind and reap the
+    /// watcher. Detached — it outlives the agent by a few instants on teardown to reap the
+    /// signalled children.
     fn spawn_waiter(self: &Arc<Self>, output_path: &Path) {
-        // The waiter outlives the agent on teardown, so it holds its own handle on the registry.
         #[cfg(unix)]
         let sessions = self.clone();
         let output_path = output_path.to_path_buf();
         // Everything the waiter needs up front: the shared command and finished handles, and —
-        // Windows — the job, which the waiter owns, since terminating it is what ends whatever the
-        // session left behind. The unix arm takes the watcher and its lifeline later.
+        // Windows — the job, whose termination is what ends whatever the session left behind.
         let guard = self.inner.lock().unwrap_poison();
         let entry = guard.get(&output_path).expect("session just registered");
         let command = entry.command.clone();
@@ -504,7 +447,6 @@ impl BackgroundSessions {
             }
             let status = status.expect("background command status determined");
 
-            // The exit-status annotation is the only completion signal — appended unconditionally.
             append_exit_annotation(&output_path, status);
             finished.store(true, Ordering::SeqCst);
 
@@ -523,7 +465,6 @@ impl BackgroundSessions {
                 }
             }
 
-            // Windows: the command exited on its own, so nothing the session left behind runs on.
             #[cfg(not(unix))]
             tree.terminate();
         });
@@ -539,7 +480,8 @@ impl BackgroundSessions {
 ///  │     └─ stdin = pipe read end (CLOEXEC); blocks until EOF, then SIGKILLs
 ///  │        the group via `kill -s KILL 0`
 ///  └── [command child] sh -c "command"        ← joins the watcher's group
-/// └─ stdout/stderr → output file; stdin → /dev/null ```
+/// └─ stdout/stderr → output file; stdin → /dev/null
+/// ```
 #[cfg(unix)]
 struct WatchdogSetup {
     watcher_child: tokio::process::Child,
@@ -549,8 +491,8 @@ struct WatchdogSetup {
 
 #[cfg(unix)]
 impl WatchdogSetup {
-    /// Create the lifeline pipe and spawn the watcher as group leader, then point `cmd` at the
-    /// watcher's process group.
+    /// Create the lifeline pipe and spawn the watcher as group leader, then point `cmd` at its
+    /// group.
     fn spawn(cmd: &mut tokio::process::Command, output_path: &Path) -> Result<Self, String> {
         let (read_end, write_end) = make_lifeline_pipe().map_err(|e| {
             let _ = std::fs::remove_file(output_path);
@@ -583,7 +525,6 @@ impl WatchdogSetup {
         })
     }
 
-    /// Kill the watcher's group, close the lifeline, and reap the watcher — launch-failure paths.
     async fn abort(self) {
         super::kill_process_group(self.pgid, libc::SIGKILL);
         drop(self.write_end);
@@ -592,8 +533,7 @@ impl WatchdogSetup {
     }
 }
 
-/// Create a pipe with both ends `O_CLOEXEC`: it must never leak into the command or the
-/// watcher's children, or EOF would never arrive.
+/// Create a pipe with both ends `O_CLOEXEC`: a leaked end would keep EOF from ever arriving.
 #[cfg(unix)]
 fn make_lifeline_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     let mut fds = [0i32; 2];
@@ -622,7 +562,6 @@ fn make_lifeline_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::O
     })
 }
 
-/// How long `stop()` waits for the exit annotation after the kill, env-overridable.
 fn stop_annotation_wait() -> Duration {
     crate::util::env_duration_secs(
         "MAHBOT_BG_ANNOTATION_WAIT_SECS",
@@ -630,9 +569,9 @@ fn stop_annotation_wait() -> Duration {
     )
 }
 
-/// Create the output file with create_new semantics in the shared `.agent` temp directory. The
-/// `bg_*` name shape is flat and outside the `spill_*` namespace, so spill detection never
-/// mistakes it for a spill file and the temp cleaners reclaim it like any other leftover.
+/// Create the output file with create_new semantics in the shared `.agent` temp directory. The flat
+/// `bg_*` name stays outside the `spill_*` namespace, so spill detection never mistakes it for a
+/// spill file.
 fn create_bg_output_file() -> std::io::Result<(PathBuf, File)> {
     let dir = super::agent_temp_dir().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "agent temp dir unavailable")
@@ -655,17 +594,12 @@ fn create_bg_output_file() -> std::io::Result<(PathBuf, File)> {
     ))
 }
 
-// The name shape [`create_bg_output_file`] puts a session's output in: `bg_XXXX.out` (4 hex
-// digits) directly inside the shared `.agent` temp directory.
 const OUTPUT_FILE_PREFIX: &str = "bg_";
 const OUTPUT_FILE_SUFFIX: &str = ".out";
 const OUTPUT_DIR_NAME: &str = ".agent";
 
 /// Whether `path` is named like one of this module's own output files — the reason the read tool
-/// may read a session's output as a program's output ([`super::decode_session_output`]).
-///
-/// The names are the whole test, and the directory is deliberately not compared against the temp
-/// root, which would mean canonicalising both sides.
+/// may read a session's output as a program's output. The names are the whole test.
 pub(super) fn is_output_file(path: &Path) -> bool {
     let shaped = path
         .file_name()
@@ -680,8 +614,7 @@ pub(super) fn is_output_file(path: &Path) -> bool {
             .is_some_and(|dir| dir == OUTPUT_DIR_NAME)
 }
 
-/// Bounded early-exit probe: `Ok(Some(status))` = the command exited within `probe` (already
-/// reaped); `Ok(None)` = still running after it.
+/// Bounded early-exit probe: `Ok(Some(status))` = exited within `probe` (already reaped).
 async fn probe_command(
     cmd_child: &mut tokio::process::Child,
     probe: Duration,
@@ -703,8 +636,7 @@ async fn probe_command(
     }
 }
 
-/// Append the unconditional exit-status annotation — the only completion signal for background
-/// sessions — in the shared foreground format ([`format_exit_status_note`]).
+/// Append the unconditional exit-status annotation — the only completion signal.
 fn append_exit_annotation(output_path: &Path, status: std::process::ExitStatus) {
     let note = super::format_exit_status_note(status.code());
     match OpenOptions::new().append(true).open(output_path) {
@@ -722,8 +654,7 @@ fn append_exit_annotation(output_path: &Path, status: std::process::ExitStatus) 
     }
 }
 
-/// Read up to `max_bytes` from the START of the output file, decoded as a program's output
-/// ([`super::windows_text::decode`]), for the launch-failure tool error.
+/// Read up to `max_bytes` from the START of the output file, decoded as a program's output.
 fn read_output_prefix(path: &Path, max_bytes: usize) -> Option<String> {
     use std::io::Read;
     let mut f = File::open(path).ok()?;
@@ -753,14 +684,12 @@ mod tests {
     use crate::workspace::test_ws;
     use tempfile::TempDir;
 
-    /// A command that runs until something stops it — the only launch these tests can end.
     #[cfg(unix)]
     const LONG_RUNNING: &str = "sleep 30";
     #[cfg(not(unix))]
     const LONG_RUNNING: &str = "ping -n 30 127.0.0.1";
 
-    /// What a stopped session's output file ends with: unix kills the group with a signal,
-    /// Windows ends the tree and reports a plain non-zero code.
+    /// unix kills the group with a signal, Windows ends the tree and reports a plain non-zero code.
     #[cfg(unix)]
     const STOPPED_ANNOTATION: &str = "[exit status: terminated by signal]";
     #[cfg(not(unix))]
@@ -786,13 +715,10 @@ mod tests {
         std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
     }
 
-    /// The product's own output path is recognised wherever the read tool looks at it, and the
-    /// near misses are not — the read tool's reading of a session's output rests on this
-    /// predicate alone.
+    /// The read tool's reading of a session's output rests on this predicate alone.
     #[test]
     fn only_the_products_own_output_path_is_recognised() {
         let temp = std::env::temp_dir();
-        // A real session hands out one of these shapes.
         for name in ["bg_1a2b.out", "bg_ffff.out", "bg_0000.out"] {
             assert!(is_output_file(&temp.join(".agent").join(name)), "{name}");
         }
@@ -809,12 +735,9 @@ mod tests {
         }
     }
 
-    /// Launch `command` in the mode every background session runs in, its own text standing as the
-    /// reading the platform runs.
-    ///
-    /// The launch runs under an owner of its own: with no agent identity every output file is
-    /// recorded under the diagnostics role, which a concurrently running verification round's
-    /// cleanup drains — deleting the file the test is about to read.
+    /// Launch `command` in the mode every background session runs in, under an owner of its own:
+    /// with no agent identity every output file is recorded under the diagnostics role, which a
+    /// concurrent verification round's cleanup drains.
     async fn launch_command(
         sessions: &Arc<BackgroundSessions>,
         ws: &Path,
@@ -836,7 +759,6 @@ mod tests {
         annotation: &'static str,
     }
 
-    /// A launch that exits quickly is a successful launch, a legitimate non-zero exit included.
     #[tokio::test]
     async fn launch_finishes_with_its_own_status_annotation() {
         let cases = [
@@ -861,9 +783,8 @@ mod tests {
             let path = launch_command(&sessions, ws.as_path(), case.command)
                 .await
                 .expect("launch succeeds");
-            // The name this session hands out is the product's own output shape, which
-            // is what makes the read tool read it as a program's output
-            // ([`is_output_file`]).
+            // The product's own output shape, which is what makes the read tool read it as a
+            // program's output.
             assert!(
                 is_output_file(&path),
                 "[{}] bg output must be the product's own output name: {}",
@@ -895,9 +816,8 @@ mod tests {
             .await
             .expect("launch succeeds");
 
-        // Still running shortly after launch: no annotation, not finished.
-        // The short launch probe elapses first, so the 50 ms check must land
-        // before the 700 ms command exits (550 ms margin).
+        // Still running shortly after launch: no annotation, not finished. The 50 ms check must
+        // land before the 700 ms command exits (550 ms margin).
         tokio::time::sleep(Duration::from_millis(50)).await;
         let out = read_file(&path);
         assert!(!out.contains("[exit status:"), "output before exit: {out}");
@@ -921,11 +841,7 @@ mod tests {
         assert!(out.contains("[exit status: 0]"), "output: {out}");
     }
 
-    // The 126/127 launch-failure probe is Unix-shell-specific (cmd.exe exits 1
-    // for these cases); both tests are Unix-gated. Each is a synchronous launch
-    // error naming the shell's own exit code, and no session or output file is
-    // left behind. These two are the pair that stages the production probe
-    // window itself ([`Timings::production`]).
+    // The 126/127 probe is Unix-shell-specific (cmd.exe exits 1), so both tests are Unix-gated.
     #[cfg(unix)]
     #[tokio::test]
     async fn launch_failure_command_not_found_errors() {
@@ -949,8 +865,6 @@ mod tests {
 
     #[tokio::test]
     async fn stop_kills_running_session() {
-        // Grace 0: SIGTERM and SIGKILL land back-to-back — the test does not
-        // need to wait out the production grace.
         let dir = TempDir::new().expect("tempdir");
         let ws = test_ws(dir.path());
         let sessions = Arc::new(BackgroundSessions::with_timings(Timings {
@@ -982,20 +896,13 @@ mod tests {
         assert!(out.contains(STOPPED_ANNOTATION), "output: {out}");
     }
 
-    /// Two-stage stop must not SIGKILL after the command exited during the
-    /// grace: a TERM-trapping command that exits on its own within the window
-    /// is a clean stop — the post-grace SIGKILL is skipped (via the re-checked
-    /// `finished` flag), so there is no recycled-PGID risk and no misleading
-    /// kill(-pgid) failure warning.
+    /// Two-stage stop must not SIGKILL after the command exited during the grace: a TERM-trapping
+    /// command that exits on its own is a clean stop, so there is no recycled-PGID risk.
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_grace_skips_sigkill_after_early_exit() {
-        // A 50 ms launch probe, so the stop begins well before the command
-        // exits, and a 700 ms grace, so the command that exits on its own
-        // ~200 ms into it is a clean stop — the post-grace SIGKILL is skipped
-        // (via the re-checked `finished` flag), so there is no recycled-PGID
-        // risk and no misleading kill(-pgid) failure warning. The margin past
-        // the exit is the waiter's own 50 ms poll several times over.
+        // A 50 ms launch probe and a 700 ms grace, so the command exits on its own ~200 ms in: the
+        // post-grace SIGKILL is skipped, so there is no recycled-PGID risk.
         let dir = TempDir::new().expect("tempdir");
         let ws = test_ws(dir.path());
         let sessions = Arc::new(BackgroundSessions::with_timings(Timings {
@@ -1003,7 +910,6 @@ mod tests {
             stop_grace: Duration::from_millis(700),
         }));
 
-        // Traps SIGTERM (ignores it), exits 0 on its own after ~0.2s.
         let path = launch_command(&sessions, ws.as_path(), "trap '' TERM; sleep 0.2; exit 0")
             .await
             .expect("launch succeeds");
@@ -1053,9 +959,8 @@ mod tests {
         assert!(o1.contains(STOPPED_ANNOTATION), "output 1: {o1}");
     }
 
-    /// The watchdog: closing the daemon-side write end (simulating a hard
-    /// daemon crash — SIGKILL/SIGSEGV leave no chance to run destructors)
-    /// must make the watcher kill the whole process group.
+    /// The watchdog: closing the daemon-side write end (a hard crash) must make the watcher kill
+    /// the group.
     #[cfg(unix)]
     #[tokio::test]
     async fn watchdog_kills_group_when_write_end_closes() {
@@ -1067,8 +972,8 @@ mod tests {
             .await
             .expect("launch succeeds");
 
-        // Take the write end out of the session entry and drop it — the
-        // daemon "died". The watcher gets EOF and must SIGKILL the group.
+        // Take the write end out and drop it — the daemon "died"; the watcher gets EOF and SIGKILLs
+        // the group.
         let write_end = sessions
             .inner
             .lock()
@@ -1091,11 +996,8 @@ mod tests {
         );
     }
 
-    /// A command that exits while leaving a stray grandchild in the group
-    /// (`sh -c 'sleep 5 &'` — the shape of the foreground path's leftover-holding
-    /// run, which a background session must NOT leave behind)
-    /// must not leak the stray: the waiter closes the lifeline, the watcher
-    /// SIGKILLs the group, and the stray dies with the session.
+    /// A command that exits leaving a stray grandchild in the group (`sh -c 'sleep 5 &'`) must not
+    /// leak it: the waiter closes the lifeline and the watcher SIGKILLs the group.
     #[cfg(unix)]
     #[tokio::test]
     async fn stray_grandchild_killed_when_command_exits() {
@@ -1116,7 +1018,6 @@ mod tests {
         let out = read_file(&path);
         assert!(out.contains("[exit status: 0]"), "output: {out}");
 
-        // The stray must be dead (watcher SIGKILLed the group on lifeline EOF).
         let pid: i32 = std::fs::read_to_string(&pid_file)
             .expect("stray pid file")
             .trim()

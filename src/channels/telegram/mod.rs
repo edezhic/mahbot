@@ -1,37 +1,18 @@
-//! Telegram, in one place: the Bot API transport (long polling, update decoding, send and edit
-//! with Telegram's HTML subset, media up/down), the burst collector and the rich-message
-//! flattening.
+//! Telegram: the Bot API transport (long polling, update decoding, send and edit in Telegram's HTML
+//! subset, media up/down), the burst collector and the rich-message flattening.
 //!
-//! Everything the transport needs from the product while it runs is handed over in one
-//! [`ChannelServices`] when the channel is built, so it reaches no product behaviour directly: the
-//! intake record that stops an update being handled twice, the local relay's runtime state, staging,
-//! outbound http, the channel's own configuration, who a sender is, the product's control-plane
-//! answers, delivery on the product's channels and the product's wind-down. What this module keeps
-//! is what is Telegram's own — the wire facts, the command spellings, the HTML subset, splitting a
-//! long message, the media-marker grammar — plus the copyable interface's pure text and path
-//! primitives and its shared marker-target semantics ([`crate::channels::contract`]), which carry no
-//! product decision.
+//! Everything the transport needs from the product is handed over in one [`ChannelServices`], so it
+//! reaches no product behaviour directly. What stays here is Telegram's own — wire facts, command
+//! spellings, the HTML subset, chunking, the media-marker grammar. [`serve`] is the boot that
+//! decides whether this channel can run at all; the control plane is [`commands`].
 //!
-//! What it reaches beyond that is its own product-side half: [`serve`] is the boot that decides
-//! whether this channel can run at all — its own configuration key, and the local Bot API server it
-//! may be served from, prepared before any listener exists — and [`credential_claim`] is what a
-//! saved credential is checked against before one does. Building, registering and retiring a
-//! listener, and waiting out the one it replaces, are the product's channel lifecycle's, which knows
-//! this channel by name only.
-//!
-//! The control plane — the bot commands, the action callbacks and the model pickers the bot answers
-//! to — is [`commands`].
-//!
-//! Two reading rules live here. An article-formatted message (Bot API 10.1's `rich_message`, which
-//! carries no plain text at all) is flattened to text by [`rich`] and delivered as ordinary text.
-//! And no update is closed silently: one that ends without a delivered message leaves a warning
-//! naming the update, its chat, its sender when the product knows them and why it ended — never the
-//! sender's own text, since warnings are never pruned.
+//! An article-formatted message (Bot API 10.1's `rich_message`) is flattened by [`rich`] and
+//! delivered as text. No update is closed silently: one that ends without a delivered message
+//! leaves a warning naming the update, chat, sender and why it ended — never the sender's text,
+//! since warnings are never pruned.
 
 pub(crate) mod commands;
 pub(crate) mod group;
-/// Its own file, beside `tests.rs`: it drives a real listener over the fake Bot API and shares only
-/// that suite's scaffolding.
 #[cfg(test)]
 mod handover_tests;
 mod rich;
@@ -58,21 +39,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use strum::IntoEnumIterator;
 
-/// The name this channel is registered under and records its intake ledger under: one spelling for
-/// the ledger's channel argument, so the purge and the listener cannot disagree about it.
+/// Registration name and intake-ledger channel argument: one spelling, so purge and listener agree.
 pub const NAME: &str = "telegram";
 
 const TELEGRAM_MAX_MESSAGE_LENGTH: usize = 4096;
-/// Room for the continuation markers `send_text_chunks` adds: 29 chars worst case (a middle chunk),
-/// so 30 keeps 4066+29 = 4095 within the 4096 limit.
+/// Continuation-marker room: 29 chars worst case (a middle chunk), so 4066+29 = 4095 fits 4096.
 const TELEGRAM_CONTINUATION_OVERHEAD: usize = 30;
 
-/// Byte budget for a sanitized attachment filename, extension included: bytes rather than
-/// characters, because `NAME_MAX` counts bytes.
+/// Sanitized filename budget in bytes, extension included: `NAME_MAX` counts bytes.
 const MAX_ATTACHMENT_FILENAME_BYTES: usize = 180;
 
-/// Per-media-request timeout, overriding the channel client's one minute: a 50 MB cloud upload can
-/// outlast it. Bounded, so a stall still ends.
+/// Per-media-request timeout: a 50 MB upload outlasts the client's minute, yet a stall still ends.
 const MEDIA_TRANSFER_TIMEOUT: Duration = Duration::from_mins(5);
 
 const CLEAR_COMMAND_DESC: &str = "Reset your session";
@@ -90,7 +67,6 @@ struct IncomingAttachment {
     caption: Option<String>,
     kind: IncomingAttachmentKind,
     mime_type: Option<String>,
-    /// The caption opened with the urgent mark, which was consumed from it.
     urgent: bool,
 }
 
@@ -99,13 +75,11 @@ enum IncomingAttachmentKind {
     Document,
     Photo,
     Video,
-    /// A sound file (the `audio` key): saved into the workspace and transcribed, like a voice note.
     Audio,
-    /// A recorded voice message (the `voice` key): OGG/Opus bytes, no file name.
+    /// The `voice` key: OGG/Opus bytes, no file name.
     Voice,
 }
-/// Split a message into chunks within Telegram's 4096 limit, preferring a word break and reserving
-/// room for the continuation markers.
+/// Split within Telegram's 4096 limit, preferring a word break and reserving marker room.
 fn split_message_for_telegram(message: &str) -> Vec<String> {
     if message.chars().count() <= TELEGRAM_MAX_MESSAGE_LENGTH {
         return vec![message.to_string()];
@@ -127,9 +101,8 @@ fn split_message_for_telegram(message: &str) -> Vec<String> {
             find_split_boundary(remaining, hard_split)
         };
 
-        // Extend past the tag's `>`, clamped to `hard_split` (a byte offset, always a char
-        // boundary): a chunk past the sendable limit is rejected outright, while a mid-tag split
-        // only degrades formatting.
+        // Extend past the tag's `>`, clamped to `hard_split`: an over-long chunk is rejected
+        // outright, a mid-tag split only degrades formatting.
         if let Some(adjusted) = extend_past_open_tag(remaining, chunk_end) {
             chunk_end = adjusted.min(hard_split);
         }
@@ -141,8 +114,6 @@ fn split_message_for_telegram(message: &str) -> Vec<String> {
     chunks
 }
 
-/// Add the continuation markers (`(continued)`, `(continues...)`) a multi-part message needs; a
-/// single chunk passes through unchanged.
 fn wrap_chunk(chunk: &str, index: usize, total: usize) -> String {
     if total > 1 {
         if index == 0 {
@@ -157,7 +128,6 @@ fn wrap_chunk(chunk: &str, index: usize, total: usize) -> String {
     }
 }
 
-/// Best split offset within `hard_split`: a newline, else a space, else a char boundary.
 fn find_split_boundary(text: &str, hard_split: usize) -> usize {
     let search_area = &text[..hard_split];
     search_area
@@ -166,8 +136,7 @@ fn find_split_boundary(text: &str, hard_split: usize) -> usize {
         .map_or(hard_split, |p| p + 1)
 }
 
-/// Byte offset of the first unquoted `>` at or after `from`; `None` when the tag never closes. Both
-/// HTML readers in this module share this scan.
+/// Byte offset of the first unquoted `>` at or after `from`; `None` when the tag never closes.
 fn tag_end(s: &str, from: usize) -> Option<usize> {
     let mut in_quote = false;
     let mut quote_char = '"';
@@ -185,7 +154,6 @@ fn tag_end(s: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// Byte offset just past the `>` closing the tag `pos` sits in, when it is in one.
 fn extend_past_open_tag(text: &str, pos: usize) -> Option<usize> {
     let open = text[..pos].rfind('<')?;
     let gt = tag_end(text, open)?;
@@ -206,9 +174,8 @@ struct TelegramSender {
     nickname: Option<String>,
 }
 
-/// The person a Telegram event came from, or `None` when the sender is not one: a `sender_chat`
-/// post or a bot — decided by the sender's identity, never by the spelling of a nickname. Which
-/// numeric ids and handles the product serves is its own decision, made when it resolves them.
+/// The person an event came from, or `None` for a `sender_chat` post or a bot — decided by
+/// identity, never by a nickname. Which ids the product serves is its own decision.
 fn telegram_sender_person(source: &serde_json::Value) -> Option<TelegramSender> {
     if source.get("sender_chat").is_some() {
         return None;
@@ -232,7 +199,6 @@ fn telegram_sender_person(source: &serde_json::Value) -> Option<TelegramSender> 
     })
 }
 
-/// Extracted metadata common to both text and attachment message parsing.
 #[derive(Clone)]
 struct MessageContext {
     user_name: String,
@@ -240,13 +206,11 @@ struct MessageContext {
     message_id: i64,
     reply_target: String,
     reply_reference: Option<ReplyReference>,
-    /// The `[Forwarded from …]` prefix this message's content opens with, rendered once here so any
-    /// path that hands the message on keeps it.
+    /// The `[Forwarded from …]` prefix, rendered once so every path keeps it.
     forward_prefix: Option<String>,
-    /// Whether the message is forwarded — the fact the burst collector's longer window rests on,
-    /// kept apart from the rendered `forward_prefix`.
+    /// The forwarded fact — the collector's longer window rests on it — apart from
+    /// `forward_prefix`.
     forwarded: bool,
-    /// Telegram's own time for the message (see [`ChannelMessage::sent_at`]).
     update_date: Option<i64>,
 }
 
@@ -261,8 +225,7 @@ impl MessageContext {
         message.reply_reference = self.reply_reference;
         message.sent_at = self.update_date;
         message.forwarded = self.forwarded;
-        // What this transport delivers intact: a file above the cloud's download limit can only
-        // have come through the local Bot API server, and receiving it means keeping it.
+        // A file above the cloud's download limit came through the local server, so keep it.
         message.attachment_limit = Some(TELEGRAM_MAX_FILE_DOWNLOAD_BYTES);
         message.origin = (!self.chat_id.is_empty()).then(|| {
             let mut origin = MessageOrigin::conversation(self.chat_id);
@@ -277,8 +240,8 @@ impl MessageContext {
         message
     }
 
-    /// Build the channel message for a downloaded attachment, recording its staging directory as
-    /// the only path enrichment may read and delete.
+    /// The message for a downloaded attachment, recording the staging directory enrichment may
+    /// touch.
     fn into_attachment_message(self, content: String, staging_dir: String) -> ChannelMessage {
         let mut message = self.into_channel_message(content, None);
         message.attachment_dirs = vec![staging_dir];
@@ -286,33 +249,23 @@ impl MessageContext {
     }
 }
 
-/// What one update turned out to be.
 #[expect(clippy::large_enum_variant)] // the message is the payload; the enum is transient
 enum Event {
-    /// A message to hand to the pipeline.
     Message(ChannelMessage),
-    /// Nothing the product can read, with what the record must say about it.
+    /// Nothing readable, with what the record must say.
     Unreadable(Unreadable),
 }
 
-/// The readable part of a message: its plain text, its article, or both.
 struct Reading {
     content: String,
-    /// The text opened with the urgent mark, which was consumed from it.
     urgent: bool,
-    /// The content carries an article (see [`ChannelMessage::rich`]).
     article: bool,
 }
 
-/// The message's readable content: its plain text and/or its article, the text first and the
-/// article after it, a blank line apart. `None` when it carries neither — an article that flattens
-/// to nothing but whitespace yields nothing.
-///
+/// The message's readable content: text first, article after it; `None` when it carries neither.
 /// Control input is read from plain text alone, so a message carrying an article is content
-/// whatever its first line looks like: no `@BotUsername` suffix is stripped, no urgent mark
-/// consumed, no leading command or action payload recognised.
+/// whatever its first line looks like.
 fn readable_content(message: &serde_json::Value) -> Option<Reading> {
-    // An empty `text` is no text: a message that says nothing is not read as one that does.
     let text = message
         .get("text")
         .and_then(serde_json::Value::as_str)
@@ -320,7 +273,7 @@ fn readable_content(message: &serde_json::Value) -> Option<Reading> {
     let article = crate::channels::telegram::rich::article_text(message);
     match (text, article) {
         (Some(text), None) => {
-            // Strip the `@BotUsername` suffix Telegram appends in group chats (`/new@MyBot`).
+            // Strip the `@BotUsername` suffix Telegram appends in groups (`/new@MyBot`).
             let text = if text.starts_with('/') {
                 text.split('@').next().unwrap_or(text)
             } else {
@@ -328,8 +281,8 @@ fn readable_content(message: &serde_json::Value) -> Option<Reading> {
             };
             // Read on the typed text, before the forward attribution is composed onto content.
             let (text, urgent) = take_urgent(text);
-            // A lone urgent mark is control input — it cuts the running turn and says nothing —
-            // so it is delivered as one, never reported as unreadable content.
+            // A lone urgent mark is control input, so it is delivered as one, never reported
+            // unreadable.
             if text.trim().is_empty() && !urgent {
                 return None;
             }
@@ -353,9 +306,8 @@ fn readable_content(message: &serde_json::Value) -> Option<Reading> {
     }
 }
 
-/// The one message a message's readings make: the file first when it carried one, the text after
-/// it, so both are delivered and the file keeps the forward attribution it was built with. `None`
-/// when neither reading produced anything.
+/// The one message the readings make: the file first, the text after it. `None` when neither
+/// produced anything.
 fn compose_message(
     ctx: MessageContext,
     reading: Option<Reading>,
@@ -380,31 +332,22 @@ fn compose_message(
     }
 }
 
-/// Why an update ended without a delivered message, and what closing it owes the person who sent
-/// it. Only a message the product does not recognise is a person trying to say something that was
-/// lost; a kind it deliberately leaves alone is recorded and nothing else.
 enum Unreadable {
-    /// The sender is not an account the product serves: a stranger, a bot, or a post attributed
-    /// to a chat.
     UnknownSender {
-        /// The chat it came from, when the update names one: `"123456"` or `"123456:789"`.
         reply_target: Option<String>,
-        /// The Telegram handle, when the sender has one — the only thing that makes a stranger's
-        /// record actionable.
+        /// The handle, when the sender has one: the only thing that makes a stranger's record
+        /// actionable.
         sender: Option<String>,
     },
-    /// The update carries no message at all — a kind this product never asks the platform for.
+    /// No message at all — a kind this product never asks the platform for.
     NoMessage,
-    /// A served account sent nothing the product can read.
     NothingReadable {
         reply_target: String,
         user_name: String,
-        /// The message's own content and service fields, sorted — never the envelope's, which
-        /// every message carries. This is what it held instead of readable content.
+        /// Its own content and service fields, sorted, never the envelope's — what it held instead.
         fields: Vec<String>,
-        /// The kind to name in the line the sender is owed, or `None` for a kind the product
-        /// deliberately leaves alone (a sticker, a poll, a location) or a service event: nobody
-        /// expects those to be read, so the record is all they get.
+        /// The kind to name in the line the sender is owed, or `None` for one the product
+        /// deliberately leaves alone (a sticker, a poll) or a service event — a record, no reply.
         kind: Option<&'static str>,
     },
 }
@@ -414,7 +357,6 @@ impl Unreadable {
         let sender = extract_sender_user_name(message);
         Self::UnknownSender {
             reply_target: extract_chat_context(message).map(|(_, reply_target)| reply_target),
-            // The reserved sentinel means Telegram gave no handle.
             sender: (sender != SENDER_HANDLE_UNKNOWN).then_some(sender),
         }
     }
@@ -434,9 +376,8 @@ impl Unreadable {
         }
     }
 
-    /// The warning-level record every update that closed without a message leaves: the update
-    /// number, the chat it came from, the sender when the product knows them, and why it ended.
-    /// Never the sender's own text — warnings are never pruned.
+    /// The warning every update that closed without a message leaves: update number, chat, sender
+    /// when known, and why it ended — never the sender's text, since warnings are never pruned.
     fn warn(&self, update_id: i64) {
         match self {
             Self::UnknownSender {
@@ -468,10 +409,9 @@ impl Unreadable {
     }
 }
 
-/// The fields a message carries whatever it holds: its identity, its author, its chat and its
-/// provenance. The record names only what is not here, because these say nothing about what the
-/// message was. Kept level with the Bot API's `Message` envelope fields — one added there belongs
-/// here unless it says what the message *was*.
+/// Envelope fields every message carries: identity, author, chat, provenance. They say nothing
+/// about what the message was, so the record names only what is not here. Kept level with the Bot
+/// API's `Message` envelope: a field added there belongs here unless it says what the message was.
 const MESSAGE_ENVELOPE_FIELDS: &[&str] = &[
     "author_signature",
     "business_connection_id",
@@ -521,13 +461,10 @@ const MESSAGE_ENVELOPE_FIELDS: &[&str] = &[
     "via_bot",
 ];
 
-/// The fields the product knowingly leaves unread: content kinds nobody expects a bot to read
-/// (a sticker, a poll, a location) and service events (someone joined, a message was pinned, the
-/// topic changed). Their sender is told nothing — the record is all they get. Kept level with the
-/// Bot API's `Message` fields: every service field it adds belongs here, or its event would be
-/// reported to its sender as a message the product failed to read. A field in neither list falls
-/// to the last line of [`unreadable_kind`], which is the safe direction — a new content kind is
-/// exactly what its sender is owed a line about.
+/// The fields the product knowingly leaves unread: content kinds nobody expects a bot to read and
+/// service events. Their sender is told nothing. Kept level with the Bot API's `Message` fields:
+/// every service field it adds belongs here, or its event is reported as a message the product
+/// failed to read.
 const LEFT_UNREAD_FIELDS: &[&str] = &[
     "boost_added",
     "channel_chat_created",
@@ -603,7 +540,6 @@ const LEFT_UNREAD_FIELDS: &[&str] = &[
     "write_access_allowed",
 ];
 
-/// The message's own fields, sorted: what it held instead of readable content.
 fn message_fields(message: &serde_json::Value) -> Vec<String> {
     let mut fields: Vec<String> = message
         .as_object()
@@ -619,17 +555,12 @@ fn message_fields(message: &serde_json::Value) -> Vec<String> {
     fields
 }
 
-/// The kind to name in the line a sender is owed, or `None` when the message held only kinds the
-/// product deliberately leaves alone.
 fn unreadable_kind(fields: &[String]) -> Option<&'static str> {
-    // A caption rides the media field beside it, so it never names a kind of its own.
     let kinds: Vec<&str> = fields
         .iter()
         .map(String::as_str)
         .filter(|field| *field != "caption")
         .collect();
-    // An empty set is not "deliberately unread": a message that named nothing at all is reported
-    // like an unknown kind, which is the safe direction.
     if !kinds.is_empty() && kinds.iter().all(|field| LEFT_UNREAD_FIELDS.contains(field)) {
         return None;
     }
@@ -642,10 +573,7 @@ fn unreadable_kind(fields: &[String]) -> Option<&'static str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TelegramAttachmentKind {
     Image,
-    /// The `[FILE:...]` outbound kind — `sendDocument`; see [`Self::file_meta`].
     Document,
-    /// The `[VIDEO:...]` kind: delivered like [`Self::Document`], but from any file or address, and
-    /// named in the chat.
     Video,
     Audio,
 }
@@ -671,8 +599,8 @@ struct TelegramAttachment {
 struct AttachmentMeta {
     api_method: &'static str,
     form_field: &'static str,
-    /// Send `disable_content_type_detection=true` so Telegram does not re-classify the upload: an
-    /// image sent as a file must not come back as a photo.
+    /// `disable_content_type_detection=true`, so an image sent as a file is not re-classified as a
+    /// photo.
     disable_content_type_detection: bool,
 }
 
@@ -706,7 +634,6 @@ impl TelegramAttachmentKind {
         }
     }
 
-    /// `sendDocument` for a local image: `sendPhoto` re-encodes server-side.
     const fn file_meta(self) -> AttachmentMeta {
         match self {
             Self::Image => Self::Document.meta(),
@@ -715,11 +642,9 @@ impl TelegramAttachmentKind {
     }
 }
 
-/// Whether a declared media type names one of the delivery picture formats. Derived from
-/// [`DELIVERABLE_IMAGE_EXTENSIONS`] rather than restated: `image/jpg` is the legacy
-/// spelling of `image/jpeg`, and both extensions are in the set. The subtype is matched as a
-/// prefix, as the removed list did, so a declared `image/jpeg2000` still routes here and is then
-/// refused by the decode gate rather than by a list.
+/// Whether a declared media type names a delivery picture format, derived from
+/// [`DELIVERABLE_IMAGE_EXTENSIONS`]: the subtype is a prefix match, so `image/jpeg2000` routes
+/// here.
 fn is_deliverable_picture_mime(mime: &str) -> bool {
     mime.strip_prefix("image/").is_some_and(|subtype| {
         DELIVERABLE_IMAGE_EXTENSIONS
@@ -728,8 +653,7 @@ fn is_deliverable_picture_mime(mime: &str) -> bool {
     })
 }
 
-/// Shared `@username` → `first_name` → `fallback` label chain; the two callers differ only in the
-/// sentinel they pass.
+/// Shared `@username` → `first_name` → `fallback` chain; callers differ only in the sentinel.
 fn sender_label_with_fallback(from: &serde_json::Value, fallback: &str) -> String {
     from.get("username")
         .and_then(serde_json::Value::as_str)
@@ -744,15 +668,13 @@ fn sender_label_with_fallback(from: &serde_json::Value, fallback: &str) -> Strin
         )
 }
 
-/// `@username`, else `first_name`, else `"unknown"`.
 #[must_use]
 fn format_sender_label(from: &serde_json::Value) -> String {
     sender_label_with_fallback(from, SENDER_HANDLE_UNKNOWN)
 }
 
-/// The label for a replied-to message's author: a `sender_chat` title, else the
-/// `@username`/`first_name` of `from`, with `"user"`/`"channel"` as the terminal fallbacks — never
-/// `"unknown"`, which a reply header must not surface.
+/// The label for a replied-to author: a `sender_chat` title, else `@username`/`first_name`, falling
+/// back to `"user"`/`"channel"` — never `"unknown"`.
 #[must_use]
 fn replied_to_sender_label(message: &serde_json::Value) -> String {
     let label = if let Some(sender_chat) = message.get("sender_chat") {
@@ -779,8 +701,6 @@ fn replied_to_sender_label(message: &serde_json::Value) -> String {
     label.replace(['<', '>'], "")
 }
 
-/// Placeholder text for a media reply with no caption: one label per media kind, `[Message]` for
-/// everything else.
 #[must_use]
 fn media_kind_placeholder(reply_to: &serde_json::Value) -> String {
     if reply_to.get("voice").is_some() || reply_to.get("audio").is_some() {
@@ -798,7 +718,6 @@ fn media_kind_placeholder(reply_to: &serde_json::Value) -> String {
     }
 }
 
-/// A reply snippet: the text or caption, normalized; a media placeholder otherwise.
 #[must_use]
 fn reply_to_snippet(reply_to: &serde_json::Value) -> String {
     if let Some(text) = reply_to.get("text").and_then(serde_json::Value::as_str)
@@ -814,8 +733,6 @@ fn reply_to_snippet(reply_to: &serde_json::Value) -> String {
     }
 }
 
-/// The reply reference for a message's `reply_to_message`: its author label plus a normalized
-/// snippet or a media-kind placeholder.
 #[must_use]
 fn build_reply_reference(message: &serde_json::Value) -> Option<ReplyReference> {
     let reply_to = message.get("reply_to_message")?;
@@ -828,15 +745,13 @@ fn build_reply_reference(message: &serde_json::Value) -> Option<ReplyReference> 
     ))
 }
 
-/// The user-facing content for an inbound attachment: `[IMAGE:]` for a PNG/JPEG/ WebP, `[VIDEO:]`
-/// for video, `[AUDIO:]` for sound, `[FILE:]` otherwise — the bytes deciding when name and MIME do
-/// not.
+/// The user-facing content for an inbound attachment: `[IMAGE:]`, `[VIDEO:]`, `[AUDIO:]` or
+/// `[FILE:]`, the bytes deciding when name and MIME do not.
 fn format_attachment_content(
     kind: IncomingAttachmentKind,
     local_path: &Path,
     mime_type: Option<&str>,
 ) -> String {
-    // MIME fallback: the same delivery picture set, so a name and a declared type cannot disagree.
     let is_image = has_extension(local_path, DELIVERABLE_IMAGE_EXTENSIONS)
         || mime_type.is_some_and(is_deliverable_picture_mime);
     let is_video =
@@ -849,13 +764,11 @@ fn format_attachment_content(
             format!("[VIDEO:{}]", local_path.display())
         }
         IncomingAttachmentKind::Audio | IncomingAttachmentKind::Voice => {
-            // A recording and a sound file both arrive as an AUDIO marker, which enrichment saves
-            // into the workspace and transcribes.
             format!("[AUDIO:{}]", local_path.display())
         }
         _ => {
-            // Neither name nor MIME classified it, so the bytes decide — the same decodable- raster
-            // gate enrichment uses. It reads and decodes, so it runs off this task.
+            // Neither name nor MIME classified it, so the bytes decide — the decodable-raster gate,
+            // which decodes and so runs off this task.
             let target = local_path.to_string_lossy().to_string();
             if with_block_in_place(|| media_target::classify_media_image_target(&target))
                 == MediaTarget::LocalImage
@@ -868,8 +781,8 @@ fn format_attachment_content(
     }
 }
 
-/// Give a Video-kind or `video/*` attachment a recognized video extension: the GIF picker sends MP4
-/// bytes named ".gif", which would bounce at the video tool's clip extension guard.
+/// Give a Video-kind or `video/*` attachment a video extension: the GIF picker sends MP4 bytes
+/// named ".gif", which the video tool's clip guard would bounce.
 fn normalize_video_filename(
     kind: IncomingAttachmentKind,
     filename: &str,
@@ -878,7 +791,6 @@ fn normalize_video_filename(
     let is_video =
         kind == IncomingAttachmentKind::Video || mime_type.is_some_and(|m| m.starts_with("video/"));
     if is_video && !is_video_extension(std::path::Path::new(filename)) {
-        // No stem (`.`, `..`, `""`): nothing to swap, and the sanitizer falls back.
         let Some(stem) = std::path::Path::new(filename)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -898,10 +810,7 @@ fn normalize_video_filename(
 }
 
 /// Make a sender-supplied name safe as one path component under the Telegram temp root: only the
-/// final component survives (`../../etc/passwd` → `passwd`), the characters that would break a
-/// component or the `[FILE:<path>]` marker are neutralized, and the result fits
-/// [`MAX_ATTACHMENT_FILENAME_BYTES`] on a char boundary; `fallback` (cleaned the same way) when the
-/// name yields nothing usable.
+/// final component survives, and the result fits [`MAX_ATTACHMENT_FILENAME_BYTES`].
 fn sanitize_attachment_filename(name: &str, fallback: &str) -> String {
     let mut cleaned = [name, fallback]
         .into_iter()
@@ -911,7 +820,7 @@ fn sanitize_attachment_filename(name: &str, fallback: &str) -> String {
             Some(neutralized_name(component))
         })
         .unwrap_or_else(|| "file".to_string());
-    // Prefix before truncating so the `_` counts toward the budget too.
+    // Prefix before truncating, so the `_` counts toward the budget.
     if cleaned.starts_with('.') {
         cleaned.insert(0, '_');
     }
@@ -919,8 +828,6 @@ fn sanitize_attachment_filename(name: &str, fallback: &str) -> String {
         // Split off the extension so truncating the stem never eats it.
         let stem = name_stem(&cleaned);
         let ext = &cleaned[stem.len()..];
-        // A bare extension left by a truncated stem would be a dotfile: the whole name truncates
-        // instead.
         let truncated = truncate_bytes(
             stem,
             MAX_ATTACHMENT_FILENAME_BYTES.saturating_sub(ext.len()),
@@ -934,8 +841,8 @@ fn sanitize_attachment_filename(name: &str, fallback: &str) -> String {
     cleaned
 }
 
-/// Reduce a `getFile` extension to an ASCII-alphanumeric token: it reaches the user's filename, so
-/// separators, control characters and `]` must not survive.
+/// Reduce a `getFile` extension to ASCII alphanumerics: it reaches the filename, where separators
+/// and `]` must not survive.
 fn sanitize_remote_extension(remote_ext: &str) -> Option<String> {
     let cleaned: String = remote_ext
         .chars()
@@ -944,11 +851,8 @@ fn sanitize_remote_extension(remote_ext: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// The extension a declared audio type names — the container a sound file really is.
-///
-/// It is what makes a recording saved from a generated name playable, and readable by the
-/// recogniser: every name here is one of the product's audio extensions, and the bytes then decide
-/// the codec.
+/// The extension a declared audio type names — the container the file really is. Every name here is
+/// a product audio extension, so a recording saved from a generated name plays.
 fn audio_extension(mime_type: Option<&str>) -> Option<&'static str> {
     match mime_type? {
         "audio/mpeg" | "audio/mp3" => Some("mp3"),
@@ -961,8 +865,8 @@ fn audio_extension(mime_type: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// The local save name for an inbound attachment: the sender's `file_name`, else a generated
-/// `<kind>_<chat>_<message>.<ext>`, either way through [`sanitize_attachment_filename`].
+/// The local save name: the sender's `file_name`, else a generated `<kind>_<chat>_<message>.<ext>`,
+/// through [`sanitize_attachment_filename`].
 fn local_attachment_name(
     attachment: &IncomingAttachment,
     chat_id: &str,
@@ -973,12 +877,8 @@ fn local_attachment_name(
     let ext = remote_ext.as_deref().unwrap_or(match attachment.kind {
         // video_note has no file_name or mime_type; a ".jpg" default would misroute it.
         IncomingAttachmentKind::Video => "mp4",
-        // A voice note is OGG/Opus whatever it is called.
         IncomingAttachmentKind::Voice => "ogg",
         IncomingAttachmentKind::Photo => "jpg",
-        // A sound file's container is whatever its declared type names. One that names none keeps a
-        // neutral extension: the saved recording is meant to be played later, so it is never
-        // labelled a format it is not.
         IncomingAttachmentKind::Audio => {
             audio_extension(attachment.mime_type.as_deref()).unwrap_or("bin")
         }
@@ -987,7 +887,6 @@ fn local_attachment_name(
     let prefix = match attachment.kind {
         IncomingAttachmentKind::Photo => "photo",
         IncomingAttachmentKind::Video => "video",
-        // A recorded voice message has no `file_name`, so it takes the generated audio name.
         IncomingAttachmentKind::Audio | IncomingAttachmentKind::Voice => "audio",
         IncomingAttachmentKind::Document => "file",
     };
@@ -999,9 +898,6 @@ fn local_attachment_name(
         attachment.file_name.as_deref().unwrap_or(&fallback),
         attachment.mime_type.as_deref(),
     );
-    // A recording the sender named without any extension takes the one its kind or declared type
-    // names (neutral when neither does) — before sanitizing, so the byte budget covers it. An
-    // extension the sender wrote is left as it is: it is the name the user knows.
     let chosen = match attachment.kind {
         IncomingAttachmentKind::Audio | IncomingAttachmentKind::Voice
             if Path::new(&chosen).extension().is_none() =>
@@ -1013,9 +909,8 @@ fn local_attachment_name(
     sanitize_attachment_filename(&chosen, &fallback)
 }
 
-/// Agent-facing content for a rejected attachment: the caption, then the `[File <name>: <outcome> —
-/// <reason>]` note (`display_name` `None` renders it name-less). The kind word never precedes a
-/// colon, so it is no media marker.
+/// Agent-facing content for a rejected attachment: the caption, then a `[File <name>: <outcome> —
+/// <reason>]` note. The kind word never precedes a colon, so it is no media marker.
 #[must_use]
 fn attachment_rejection_content(
     display_name: Option<&str>,
@@ -1036,7 +931,6 @@ fn attachment_rejection_content(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttachmentRoute {
     LocalFile,
-    /// Telegram fetches the address itself: the image and audio methods.
     ByAddress,
     /// The product fetches the bytes and uploads them: a video by URL, which Telegram's by-address
     /// document form cannot deliver as a video.
@@ -1081,16 +975,14 @@ fn video_upload_name(url: &str, content_type: Option<&str>) -> String {
 const OUTSIDE_WORKSPACE_REASON: &str = "it is outside your workspace.";
 
 /// The path a refusal quotes and records, bounded: the target as written, minus what only an
-/// address carries. `None` for an inline payload, which names no path. A refusal computes it once,
-/// so the note to the conversation and the Issues-view row name the same path.
+/// address carries; `None` for an inline payload. Computed once, so the note and the Issues row
+/// agree.
 fn recorded_path(target: &str) -> Option<String> {
     media_target::recordable_target(target).map(|path| truncate(&path, RECORDED_PATH_MAX_CHARS))
 }
 
-/// Record one local marker's refusal in the Issues view — the durable trace of a delivery that
-/// failed — with the path as written and the reason. `written` is the path the refusal quotes,
-/// computed once by the caller; `path` is the local target that failed, and `file_roots` the
-/// workspaces it may belong to.
+/// Record one local marker's refusal in the Issues view — the durable trace of a failed delivery —
+/// with the path as written and the reason.
 fn record_marker_refusal(
     operations: &dyn Operations,
     written: Option<&str>,
@@ -1105,7 +997,7 @@ fn record_marker_refusal(
 }
 
 /// Record one repair in the Issues view: a delivery from a path the marker did not name is
-/// otherwise invisible, so this row is how a repair is counted and explained.
+/// otherwise invisible.
 fn record_marker_repair(
     operations: &dyn Operations,
     target: &str,
@@ -1118,10 +1010,9 @@ fn record_marker_repair(
     operations.record_repaired_marker(&written, repaired, file_roots);
 }
 
-/// Resolve an outbound `[FILE:...]` target within the roots that authorize it. The target is
-/// canonicalized (a symlink cannot smuggle a file out) and must be inside a root BEFORE the
-/// existence, directory and size checks, so a refusal discloses none of them. `Err` is why the
-/// target was refused.
+/// Resolve an outbound `[FILE:...]` target within its authorizing roots: canonicalized, and
+/// contained in a root BEFORE the existence, directory and size checks, so a refusal discloses none
+/// of them. `Err` is why.
 fn resolve_file_target(
     staging: &dyn Staging,
     path: &Path,
@@ -1135,8 +1026,6 @@ fn resolve_file_target(
         return refuse(media_target::NO_WORKSPACE_REASON);
     }
 
-    // Roots are canonicalized too, so a workspace under a symlinked path (macOS `/tmp`, `/var`)
-    // still contains the canonical target.
     let roots: Vec<PathBuf> = file_roots
         .iter()
         .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
@@ -1172,26 +1061,18 @@ fn resolve_file_target(
 enum MarkerOutcome {
     /// A bare word naming no file — prose explaining the syntax. Kept as written.
     Literal,
-    /// Delivered from this target: an address, or a resolved absolute path. `repair` is set when
-    /// the target was placed through a corrected directory.
     Attach {
         target: String,
         repair: Option<MarkerRepair>,
     },
-    /// Undeliverable: the marker the conversation is told about.
     Refuse(RefusedMarker),
 }
 
-/// A marker delivered from a path it did not name: the target as written, and the file the
-/// corrected directory names.
 struct MarkerRepair {
     written: String,
     repaired: PathBuf,
 }
 
-/// The refusal one undeliverable marker produces: the marker as written (bounded, credential-free)
-/// and the reason. `written` is the path the refusal record keeps, already bounded, so the note can
-/// never name something other than what was recorded.
 fn refused_marker(kind: MediaMarkerKind, written: Option<&str>, reason: &str) -> RefusedMarker {
     let marker = match written {
         Some(written) => format!("[{}:{written}]", kind.token()),
@@ -1200,9 +1081,7 @@ fn refused_marker(kind: MediaMarkerKind, written: Option<&str>, reason: &str) ->
     RefusedMarker::new(marker, reason)
 }
 
-/// The refusal for an undeliverable local target: recorded in the Issues view and returned for the
-/// conversation that wrote it. Only a local target reaches here — an address or a payload is
-/// refused without a record.
+/// Only a local target reaches here — an address or a payload is refused without a record.
 fn refused(
     operations: &dyn Operations,
     target: &str,
@@ -1211,15 +1090,13 @@ fn refused(
     path: &Path,
     file_roots: &[PathBuf],
 ) -> MarkerOutcome {
-    // One bounded, credential-free path is shared by the record and the note, so the note names
-    // exactly what was recorded.
+    // One bounded, credential-free path is shared by the record and the note, so they name the same
+    // path.
     let written = recorded_path(target);
     record_marker_refusal(operations, written.as_deref(), reason, path, file_roots);
     MarkerOutcome::Refuse(refused_marker(kind, written.as_deref(), reason))
 }
 
-/// Decide one marker: the target is placed, then the kind's own gate decides whether it can be
-/// delivered as what the marker claims.
 fn marker_outcome(
     operations: &dyn Operations,
     staging: &dyn Staging,
@@ -1231,7 +1108,6 @@ fn marker_outcome(
     let path = match media_target::resolve_marker_target(target, file_roots) {
         MarkerTarget::NotAReference => return MarkerOutcome::Literal,
         MarkerTarget::Inline => {
-            // A data URI has no name worth quoting: name the kind instead.
             return MarkerOutcome::Refuse(refused_marker(
                 marker_kind,
                 None,
@@ -1254,10 +1130,8 @@ fn marker_outcome(
     };
 
     // A marker whose only defect is a mistyped directory names a file that exists: the repair is
-    // the same one the desktop's display layer applies, and it happens before the kind's gate so
-    // that gate judges the file actually meant (and, for `[FILE:]`, the path actually delivered).
-    // The repair travels with a delivered attachment; a refusal records the marker as written and
-    // discloses nothing about what the repair found.
+    // the desktop display layer's, applied before the kind's gate so the gate judges the file
+    // actually meant.
     let repaired = media_target::repaired_local_target(&path);
     let delivered = repaired.as_deref().unwrap_or(&path);
     let attach = |delivered_target: String| MarkerOutcome::Attach {
@@ -1282,9 +1156,8 @@ fn marker_outcome(
         };
     }
 
-    // Only `[FILE:...]` is workspace-confined; the kind's own gate still applies (an image marker
-    // needs a raster signature). Nothing is decoded here — a local image goes out as a document, so
-    // a large valid raster is delivered, not refused.
+    // Only `[FILE:...]` is workspace-confined; the kind's gate still applies. Nothing is decoded
+    // here — a local image goes out as a document, so a large valid raster is delivered.
     if let Some(reason) = media_target::local_refusal(marker_kind, delivered) {
         return refused(
             operations,
@@ -1298,11 +1171,8 @@ fn marker_outcome(
     attach(delivered.to_string_lossy().into_owned())
 }
 
-/// Parse `[KIND:path]` markers, returning the text with them removed, the attachments, and the
-/// markers that were refused. Targets resolve against `file_roots`; markers are independent, so one
-/// refusal costs the user neither the others nor the surrounding text. A bare word naming no file
-/// stays as prose. A file the message would deliver more than once — written twice, or once
-/// mistyped and once correctly — is delivered once, and leaves one repair record.
+/// Parse `[KIND:path]` markers: the text with them removed, the attachments, the refusals. Markers
+/// are independent, so one refusal costs neither the others nor the text.
 fn parse_attachment_markers(
     operations: &dyn Operations,
     staging: &dyn Staging,
@@ -1344,9 +1214,6 @@ fn parse_attachment_markers(
         })
         .to_string();
 
-    // One repair record per delivered file: the same file named under two kinds, or misspelled
-    // twice, is one delivery. A repaired marker the gate refused never reaches this list, so that
-    // marker is not what records a repair.
     let mut recorded: HashSet<PathBuf> = HashSet::new();
     for repair in repairs {
         let key = canonical_or_self(&repair.repaired);
@@ -1361,9 +1228,9 @@ fn parse_attachment_markers(
     (cleaned.trim().to_string(), attachments, refusals)
 }
 
-/// Whether this message already delivers `target`. The comparison is on the file itself, not on
-/// the text: `[FILE:...]` carries a canonical path while the media kinds carry the resolved one, so
-/// a correct marker and its repaired twin would otherwise read as two files.
+/// Whether this message already delivers `target`, compared on the file: `[FILE:…]` carries a
+/// canonical path while the media kinds carry the resolved one, so their texts would look like two
+/// files.
 fn already_attached(attachments: &[TelegramAttachment], target: &str) -> bool {
     let key = canonical_or_self(Path::new(target));
     attachments
@@ -1373,9 +1240,8 @@ fn already_attached(attachments: &[TelegramAttachment], target: &str) -> bool {
 
 pub(crate) const CLOUD_API_BASE: &str = "https://api.telegram.org";
 
-/// The base in force and whether it is the local relay's — its limits, hand-over and unbounded
-/// transfers differ. `None` while the local mode has no endpoint: no listener may run, the only
-/// other base being the cloud.
+/// The base in force and whether it is the local relay's — limits, hand-over and unbounded
+/// transfers differ. `None` while the local mode has no endpoint: no listener may run.
 fn serving(services: &ChannelServices) -> Option<(String, bool)> {
     match services.relay.mode() {
         RelayMode::Platform => Some((CLOUD_API_BASE.to_string(), false)),
@@ -1383,15 +1249,12 @@ fn serving(services: &ChannelServices) -> Option<(String, bool)> {
     }
 }
 
-/// What one transfer may be in the mode in force: the cloud caps a bot at 20 MB down and 50 MB up,
-/// the local server removes the download cap and accepts 2000 MB up. Every refusal quotes the limit
-/// that actually applies.
+/// What one transfer may be in the mode in force: the cloud caps 20 MB down and 50 MB up, the local
+/// server uncaps downloads and accepts 2000 MB up. Every refusal quotes the limit that applies.
 #[derive(Clone, Copy, Debug)]
 struct TransferLimits {
-    /// The largest file the bot may take in, `None` when uncapped.
     download: Option<u64>,
     upload: u64,
-    /// The bound on one transfer request, `None` when the transport sets none.
     request: Option<Duration>,
 }
 
@@ -1412,7 +1275,6 @@ impl TransferLimits {
         request: None,
     };
 
-    /// The transfer bound: the transport's own, else the day-long client bound.
     fn request_bound(self) -> Duration {
         self.request.unwrap_or(LOCAL_TRANSFER_BOUND)
     }
@@ -1422,13 +1284,12 @@ fn bot_api_url(api_base: &str, token: &str, method: &str) -> String {
     format!("{api_base}/bot{token}/{method}")
 }
 
-/// What a refused `getMe` starts with when the platform rejected the token, as opposed to failing
-/// to answer — one spelling, so the two are tellable.
+/// What a refused `getMe` starts with when the platform rejected the token rather than failing to
+/// answer.
 pub(crate) const REJECTED_TOKEN_PREFIX: &str = "Telegram rejected the bot token — ";
 
-/// The `getMe` answer for `token`, once the platform has confirmed it: validating a token and
-/// naming its account are one call, and the intake keys its record on the account, so a rotated
-/// token for the same account still recovers.
+/// The `getMe` answer for `token`: validating a token and naming its account are one call, and the
+/// intake keys on the account, so a rotated token still recovers.
 async fn get_me(
     client: &reqwest::Client,
     api_base: &str,
@@ -1444,8 +1305,7 @@ async fn get_me(
     let status = response.status();
     let data: serde_json::Value = match response.json().await {
         Ok(data) => data,
-        // Same rule as the transport failure above: a decode error carries the request's URL,
-        // which is the token's own path.
+        // Same rule: a decode error carries the request's URL, which is the token's own path.
         Err(err) => anyhow::bail!(
             "Failed to parse Telegram API response: {}",
             err.without_url()
@@ -1458,16 +1318,13 @@ async fn get_me(
     Ok(data)
 }
 
-/// The bot a token belongs to: the platform's own answer to `getMe`, read once and passed on as
-/// itself — validating a token and naming its account are one call.
+/// The bot a token belongs to: the platform's `getMe` answer, read once and passed on as itself.
 #[derive(Debug)]
 pub(crate) struct BotIdentity {
     pub id: i64,
     pub username: Option<String>,
 }
 
-/// That identity, named for a person: `@username (id N)`, or `id N` when the account carries no
-/// username.
 #[must_use]
 pub(crate) fn describe_identity(bot: &BotIdentity) -> String {
     match &bot.username {
@@ -1476,13 +1333,11 @@ pub(crate) fn describe_identity(bot: &BotIdentity) -> String {
     }
 }
 
-/// The config keys this channel owns: the bot token, the one credential a save checks and a change
-/// restarts the listener for. Spelled here, as the channel's own, rather than read from the
-/// product's configuration module.
+/// The config keys this channel owns: the bot token.
 const CREDENTIAL_KEYS: &[&str] = &["telegram_bot_token"];
 
-/// Check a bot token and name the bot it belongs to, an empty description when the mode serves no
-/// endpoint yet — a save stays possible, the token field may be what fixes the bot.
+/// Check a bot token and name its bot, empty when the mode serves no endpoint yet — a save stays
+/// possible, the token field may be what fixes the bot.
 async fn describe_token(services: &ChannelServices, token: &str) -> anyhow::Result<String> {
     Ok(TelegramChannel::validate_token(services, token)
         .await?
@@ -1490,10 +1345,8 @@ async fn describe_token(services: &ChannelServices, token: &str) -> anyhow::Resu
         .unwrap_or_default())
 }
 
-/// This channel's claim on the bot token: the key it owns and the check a saved value has to pass.
-///
-/// Handed to the product at boot, not where the listener starts: a token has to be checkable before
-/// any listener exists, which is exactly when the first one is being saved.
+/// This channel's claim on the bot token: the key it owns and the check a saved value passes.
+/// Handed over at boot, before any listener exists.
 #[must_use]
 pub(crate) fn credential_claim(services: ChannelServices) -> CredentialOwner {
     CredentialOwner::new(NAME, CREDENTIAL_KEYS, move |value| {
@@ -1502,10 +1355,8 @@ pub(crate) fn credential_claim(services: ChannelServices) -> CredentialOwner {
     })
 }
 
-/// How the product builds this channel from the services it hands it: the one entry the composition
-/// root registers, so the lifecycle builds a listener without naming it. `Err` while the local mode
-/// has no endpoint yet — then no listener may run at all — and with no credential, since there is
-/// nothing to serve.
+/// How the product builds this channel: the one entry the composition root registers. `Err` while
+/// the local mode has no endpoint yet — then no listener may run — and with no credential.
 pub(crate) fn build(services: ChannelServices) -> anyhow::Result<std::sync::Arc<dyn Channel>> {
     let channel = TelegramChannel::from_services(services).ok_or_else(|| {
         anyhow::anyhow!(
@@ -1515,11 +1366,8 @@ pub(crate) fn build(services: ChannelServices) -> anyhow::Result<std::sync::Arc<
     Ok(std::sync::Arc::new(channel))
 }
 
-/// Serve this channel for the life of the process: the relay it may be served from is prepared
-/// first, because the base a local-mode listener talks to is only known once the relay runs — and a
-/// switch the last shutdown interrupted has to finish before any listener starts. Building,
-/// registering and listening are the product's channel lifecycle's, which knows this channel by name
-/// only.
+/// Serve this channel for the process's life: the relay is prepared first, because a local-mode
+/// listener's base is known only once the relay runs.
 pub(crate) async fn serve(tx: tokio::sync::mpsc::Sender<ChannelMessage>) {
     use crate::telegram_bot_api::Boot;
 
@@ -1549,8 +1397,7 @@ pub(crate) async fn serve(tx: tokio::sync::mpsc::Sender<ChannelMessage>) {
     crate::channels::lifecycle::run(NAME, tx).await;
 }
 
-/// The bot a token belongs to at `api_base`: its id and the username the platform shows, if it has
-/// one. One `getMe`, the one place its shape is read.
+/// The bot a token belongs to at `api_base`: its id and username.
 async fn bot_account(
     http: &dyn OutboundHttp,
     api_base: &str,
@@ -1567,8 +1414,8 @@ async fn bot_account(
     })
 }
 
-/// Cloud download cap; this transport records it on each inbound message as the
-/// [`ChannelMessage::attachment_limit`] the enrichment gate reads.
+/// Cloud download cap, recorded on each inbound message as the [`ChannelMessage::attachment_limit`]
+/// the enrichment gate reads.
 pub(crate) const TELEGRAM_MAX_FILE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
 const TELEGRAM_CLOUD_MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
@@ -1595,8 +1442,7 @@ fn telegram_download_limit_reason(download: u64) -> String {
     )
 }
 
-/// Reason when Telegram declared no size but the download still failed; naming no figure keeps it
-/// independent of [`TELEGRAM_MAX_FILE_DOWNLOAD_BYTES`].
+/// Names no figure, so it cannot drift from [`TELEGRAM_MAX_FILE_DOWNLOAD_BYTES`].
 fn transfer_refused_reason(limits: TransferLimits) -> &'static str {
     if limits.download.is_some() {
         "Telegram refused the transfer (it may exceed what the bot can download)"
@@ -1611,41 +1457,33 @@ const ATTACHMENT_DOWNLOAD_TIMEOUT_REASON: &str = "the download took too long and
 /// Reason when the connection failed before any answer — this side's failure too.
 const ATTACHMENT_DOWNLOAD_FAILED_REASON: &str = "the connection to Telegram failed";
 
-/// The local server did not hand over a file it said it had (it serves no route).
 const LOCAL_FILE_MISSING_REASON: &str =
     "the local Bot API server did not hand the file over — it is not on this machine";
 
-/// The local server named a file outside the directory it was given.
 const LOCAL_FILE_OUTSIDE_REASON: &str =
     "the local Bot API server handed over a file that is not its own";
 
-/// How long a hand-over may take in total: a bound on the whole wait, not on a pause, and only a
-/// hand-over that never reaches the declared size is refused.
+/// How long a hand-over may take in total — the whole wait, not a pause; only one that never
+/// reaches the declared size is refused.
 const LOCAL_HANDOVER_WAIT: Duration = Duration::from_mins(30);
 
-/// How long the file may take to appear: a broken answer, not a slow transfer, and waiting
-/// [`LOCAL_HANDOVER_WAIT`] for it would hold the batch half an hour.
+/// A file that takes longer to appear is a broken answer, not a slow transfer.
 const LOCAL_HANDOVER_APPEAR: Duration = Duration::from_mins(1);
 
-/// Reason when Telegram returned no download path — an API or network failure.
 const TELEGRAM_LOOKUP_REFUSED_REASON: &str = "Telegram could not provide the file";
 
 /// The agent-facing outcome when the transport never handed the file over.
 const NOT_RECEIVED: &str = "not received";
 
-/// The agent-facing outcome when the file arrived but could not be kept.
 const NOT_STORED: &str = "could not be stored";
 
-/// Reason when the staging directory could not be created — a local failure, not a transfer
-/// refusal.
 const ATTACHMENT_DIR_REFUSED_REASON: &str =
     "the local temp directory for the file could not be created";
 
-/// Reason when a downloaded attachment could not be written — a local failure.
 const ATTACHMENT_SAVE_REFUSED_REASON: &str = "the file could not be saved locally";
 
-/// An outbound file over the upload limit in force. Its text names the limit and nothing else, so
-/// it is safe to render into the chat.
+/// An outbound file over the upload limit. Its text names the limit and nothing else, so it is safe
+/// to render.
 #[derive(Debug)]
 struct UploadTooLarge {
     size: u64,
@@ -1670,22 +1508,18 @@ impl std::fmt::Display for UploadTooLarge {
 
 impl std::error::Error for UploadTooLarge {}
 
-/// Reason when the transport failed to deliver a local file that passed the size check.
-/// Deliberately static: the transport error embeds the request URL, which carries the token, so it
-/// is logged but never rendered into the chat.
+/// Reason when the transport failed to deliver a local file. Static: the error embeds the URL,
+/// which carries the token.
 const ATTACHMENT_UPLOAD_FAILED_REASON: &str = "the upload failed.";
 
-/// Reason when an addressed attachment never arrived. Static for the same reason as
-/// [`ATTACHMENT_UPLOAD_FAILED_REASON`]: the error may carry the URL.
+/// Reason when an addressed attachment never arrived. Static for the same reason.
 const ATTACHMENT_FETCH_FAILED_REASON: &str = "it could not be fetched or sent.";
 
-/// The local server's hand-over produced no usable file: one variant per fault, so the refusal
-/// reaches the owner as what happened — missing, outside, short — rather than one sentence for all
-/// of them.
+/// The local server's hand-over produced no usable file: one variant per fault.
 #[derive(Debug)]
 enum LocalHandOver {
     /// It named no path on this machine, or one that is not there — an unresolvable hand-over root
-    /// lands here too.
+    /// too.
     Missing,
     Outside,
     Incomplete {
@@ -1712,19 +1546,15 @@ impl std::fmt::Display for LocalHandOver {
 
 impl std::error::Error for LocalHandOver {}
 
-/// Reason when the hand-over stored fewer bytes than declared: both counts are in the sentence,
-/// which is why the text is built.
+/// Reason when the hand-over stored fewer bytes than declared; both counts are in the sentence.
 fn local_file_incomplete_reason(got: u64, expected: u64) -> String {
     format!(
         "the local Bot API server handed over {got} of {expected} bytes — the transfer did not finish"
     )
 }
 
-/// Wait for a handed-over path to reach the size Telegram declared. Completeness is decided by
-/// size, never by a pause: a size that stops short is a write stall and the wait goes on until
-/// [`LOCAL_HANDOVER_WAIT`] runs out. With no declared size, a size that stops changing is all the
-/// evidence there is; a file that never appears at all is given up on after
-/// [`LOCAL_HANDOVER_APPEAR`].
+/// Wait for a handed-over path to reach the declared size: completeness is decided by size, never
+/// by a pause. With no declared size, a size that stops changing is all the evidence.
 async fn wait_for_hand_over(path: &Path, expected: Option<u64>) -> anyhow::Result<()> {
     let started = tokio::time::Instant::now();
     let mut previous: Option<u64> = None;
@@ -1735,7 +1565,6 @@ async fn wait_for_hand_over(path: &Path, expected: Option<u64>) -> anyhow::Resul
             .filter(std::fs::Metadata::is_file)
             .map(|meta| meta.len());
         match (size, expected) {
-            // A declared size reached (or exceeded) means the copy is whole.
             (Some(size), Some(expected)) if size >= expected => return Ok(()),
             // Nothing to compare against: a size that no longer changes is all the evidence.
             (Some(size), None) if previous == Some(size) => return Ok(()),
@@ -1762,10 +1591,8 @@ async fn wait_for_hand_over(path: &Path, expected: Option<u64>) -> anyhow::Resul
     }
 }
 
-/// The user-facing reason for a failed inbound download: a write that failed here is storage, only
-/// what Telegram answered — an error status, a body over the limit — is a refusal, and a transfer
-/// that got no answer at all is this side's failure. The local hand-over's own failures come after
-/// those ([`LocalHandOver`]); anything unrecognised is still the transport's.
+/// The user-facing reason for a failed inbound download: a local write failure is storage, only
+/// what Telegram answered is a refusal, and no answer at all is this side's failure.
 fn download_failure_reason(error: &anyhow::Error, limits: TransferLimits) -> String {
     // The transport first: a `reqwest` error wraps the socket's own io error, so testing io first
     // would report a broken connection as a local write failure.
@@ -1795,7 +1622,6 @@ fn download_failure_reason(error: &anyhow::Error, limits: TransferLimits) -> Str
         )
 }
 
-/// Change-detection state for a chat's per-user command menu refresh.
 enum ChatMenuState {
     /// Last successfully registered command payload (`None` = never registered).
     Registered(Option<String>),
@@ -1805,59 +1631,42 @@ enum ChatMenuState {
 
 pub struct TelegramChannel {
     bot_token: String,
-    /// Shared HTTP client, reusing connections across API calls.
     http_client: reqwest::Client,
-    /// The client a local server's transfers run on: the day-long bound, so no real file fails on
-    /// it while a hung socket still ends.
     local_transfer_client: reqwest::Client,
-    /// The client a fetched address runs on: no redirect of its own (the shared SSRF guard screens
-    /// each hop) and the same day-long bound.
+    /// The client a fetched address runs on: no redirects of its own (the SSRF guard screens each
+    /// hop) and the same day-long bound.
     fetch_client: reqwest::Client,
 
     /// Cancelling this stops only this channel's listener, not the whole application.
     cancel: std::sync::Arc<tokio_util::sync::CancellationToken>,
 
-    /// The Bot API base this listener calls: the cloud, or the local relay's endpoint. Captured
-    /// when the listener is built, because that is what [`Channel::endpoint`] answers with — a relay
-    /// that comes back on a fresh address is followed by the supervisor rebuilding the listener, not
-    /// by this field moving under a running poll loop.
     api_base: String,
-    /// Whether that base is the local server's — its limits, hand-over and unbounded transfers
-    /// differ. Not `api_base != CLOUD_API_BASE`, so a channel pointed at an endpoint of its own in
-    /// a check is still a cloud channel.
+    /// Fixed at build — a moved relay is followed by rebuilding the listener, not by this field.
+    /// Whether that base is the local server's — its limits, hand-over and transfers differ. Not
+    /// `api_base != CLOUD_API_BASE`, so a channel pointed at its own endpoint in a check is still a
+    /// cloud channel.
     local: bool,
-    /// Everything this channel needs from the product, handed over when it was built: the intake
-    /// record, the local relay's state, staging, outbound http, its own configuration, who a sender
-    /// is, the control-plane answers, delivery and the wind-down.
     services: ChannelServices,
-    /// The claim this listener's rows are recorded under: minted per listener, so the one that
-    /// replaces this takes over what it left held.
+    /// The claim this listener's rows are recorded under; the listener that replaces it takes over.
     intake_claim: std::sync::Arc<str>,
-    /// Whether a listener frame is running, and the signal for when it stops, which a replacement
-    /// waits on. Several waiters can be parked on one stop.
     listener_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     listener_stopped: std::sync::Arc<tokio::sync::Notify>,
 
-    /// The messages this listener is preparing now, held until the burst collector takes them
-    /// (`telegram_group::Preparations`).
+    /// The messages this listener is preparing now, held until the collector takes them.
     preparations: std::sync::Arc<crate::channels::telegram::group::Preparations>,
 
-    /// Per-chat command-menu state: change detection plus in-flight coalescing, so a message flood
-    /// does not trip Telegram's rate limiting. Fail-open.
+    /// Per-chat command-menu state: change detection plus in-flight coalescing, so a flood does not
+    /// trip Telegram's rate limiting. Fail-open.
     menu_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ChatMenuState>>>,
 
-    /// The burst windows this listener's collector runs with — the module's production values,
-    /// shortened by a check that drives a listener. Absent from a production build.
     #[cfg(test)]
     windows: crate::channels::telegram::group::Windows,
-    /// How long this listener pauses after a poll whose record could not be written for —
-    /// [`RECORD_FAILURE_BACKOFF`], shortened by a check that drives a listener. Absent from a
-    /// production build.
+    /// How long this listener pauses after an unrecorded poll — [`RECORD_FAILURE_BACKOFF`],
+    /// shortened by a check. Absent from a production build.
     #[cfg(test)]
     record_failure_backoff: Duration,
 }
 
-/// `(chat_id, reply_target)` from a message sub-object.
 fn extract_chat_context(message: &serde_json::Value) -> Option<(String, String)> {
     let chat_id = message.get("chat")?.get("id")?.as_i64()?.to_string();
     let thread_id = message
@@ -1877,7 +1686,6 @@ fn set_thread_id_on_json(body: &mut serde_json::Value, thread_id: Option<&str>) 
     }
 }
 
-/// Split a recipient into `(chat_id, thread_id)`: `"chat"` or `"chat:thread"`.
 fn parse_recipient(recipient: &str) -> (&str, Option<&str>) {
     match recipient.split_once(':') {
         Some((chat, thread)) => (chat, Some(thread)),
@@ -1889,14 +1697,8 @@ fn parse_recipient(recipient: &str) -> (&str, Option<&str>) {
 /// arrived in.
 ///
 /// `sender_source` is where Telegram presents the sender — the message, or the `callback_query` for
-/// a press, so a keyboard on a chat-attributed message still authorizes the presser; `chat_source`
-/// supplies only the delivery address. `Ok(None)` for a sender that is not a person or that the
-/// product does not serve, else `(canonical_user, chat_id, reply_target)` — `"123456"` or
-/// `"123456:789"` for threads. `Err` is the account lookup failing, which is no decision and must
-/// not become a refusal: that would drop the event for good.
-///
-/// Which account a sender is, and what that account is told, is [`Accounts`]'s;
-/// this only reports what Telegram gave it.
+/// a press, so a keyboard on a chat-attributed message still authorizes the presser. `Err` is the
+/// account lookup failing, which must not become a refusal.
 async fn resolve_authorized_sender(
     accounts: &dyn Accounts,
     sender_source: &serde_json::Value,
@@ -1910,8 +1712,6 @@ async fn resolve_authorized_sender(
     let Some((chat_id, reply_target)) = extract_chat_context(chat_source) else {
         return Ok(None);
     };
-    // Which account that is, whether the address is recorded and what the owner is told are the
-    // product's decisions; the channel only reports what Telegram gave it.
     let identity = SenderIdentity::new(sender.numeric_id, sender.nickname);
     let Some(user_name) = accounts
         .resolve_sender(NAME, &identity, &reply_target)
@@ -1922,8 +1722,6 @@ async fn resolve_authorized_sender(
     Ok(Some((user_name, chat_id, reply_target)))
 }
 
-/// Parse a Markdown link `[label](url)` at `i`, returning the label, the URL and the offset past
-/// `)`; `None` for a non-http(s) link or a label naming a media marker.
 fn parse_markdown_link(text: &str, i: usize) -> Option<(&str, &str, usize)> {
     let after_open = text.get(i..)?.strip_prefix('[')?;
     let bracket_end = after_open.find(']')?;
@@ -1950,17 +1748,13 @@ fn is_marker_label(label: &str) -> bool {
 /// Prefix of the anchor `render_inline` emits, shared with [`render_if_link`].
 const ANCHOR_PREFIX: &str = "<a href=\"";
 
-/// The rendering of `text` when it carries a link, else `None`: the `Some` arm makes an enclosing
-/// span give way to the top-level anchor.
 fn render_if_link(text: &str) -> Option<String> {
     let rendered = render_inline(text);
     rendered.contains(ANCHOR_PREFIX).then_some(rendered)
 }
 
-/// If `text[i..]` starts with `delim`, find the closing one, render the content and wrap it in
-/// `<tag>`; advances `i` and returns `true`. `false` when `delim` is missing or the content is
-/// empty, so `****` is no span. With `linkify` a span whose content renders a link yields to it.
-/// Callers guard a single-character delimiter that repeats.
+/// If `text[i..]` starts with `delim`, render the content inside `<tag>`, advance `i` and return
+/// `true`; `false` when `delim` is missing or the content empty, so `****` is no span.
 fn try_format_inline(
     text: &str,
     i: &mut usize,
@@ -1987,7 +1781,6 @@ fn try_format_inline(
     false
 }
 
-/// Render one line of Markdown as Telegram HTML.
 fn render_inline(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
@@ -2000,7 +1793,6 @@ fn render_inline(text: &str) -> String {
         if try_format_inline(text, &mut i, &mut out, "__", "b", true) {
             continue;
         }
-        // Italic: *text* — guard against matching the second `*` of `**`
         if (i == 0 || bytes[i - 1] != b'*')
             && try_format_inline(text, &mut i, &mut out, "*", "i", true)
         {
@@ -2034,10 +1826,8 @@ fn render_inline(text: &str) -> String {
     out
 }
 
-/// Convert the Markdown subset the model emits to Telegram's HTML parse_mode: headings, bold,
-/// italic, code, strikethrough, links and fenced blocks, plus `<blockquote>` pass-through. Fences
-/// are read first, so their content is never interpreted; a span whose content renders a link
-/// yields to the top-level anchor.
+/// Convert the model's Markdown subset to Telegram's HTML parse_mode. Fences are read first, so
+/// their content is never interpreted.
 fn markdown_to_telegram_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_code_block = false;
@@ -2074,7 +1864,6 @@ fn markdown_to_telegram_html(text: &str) -> String {
         let header_level = line.len() - stripped.len();
         if header_level > 0 && stripped.starts_with(' ') {
             let title = stripped.trim();
-            // A heading yields to a link in its content like any other formatting span.
             match render_if_link(title) {
                 Some(rendered) => {
                     let _ = writeln!(out, "{rendered}");
@@ -2090,7 +1879,6 @@ fn markdown_to_telegram_html(text: &str) -> String {
         out.push('\n');
     }
 
-    // Unclosed code block at EOF — emit what we have.
     if in_code_block && !code_buf.is_empty() {
         let _ = writeln!(
             out,
@@ -2102,8 +1890,6 @@ fn markdown_to_telegram_html(text: &str) -> String {
     out.trim_end_matches('\n').to_string()
 }
 
-/// Strip all HTML tags, leaving the text: the plain-text fallback. Text from an unterminated `<` to
-/// the end is dropped.
 fn strip_html_tags(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -2127,7 +1913,6 @@ fn to_telegram_html(text: &str) -> String {
 /// flag — never this text.
 const FORWARD_ATTRIBUTION_PREFIX: &str = "[Forwarded from ";
 
-/// What `TelegramChannel::forward` makes of a message's forward fields.
 struct Forward {
     /// Whether any forward field is set: an origin the product cannot name is still forwarded.
     forwarded: bool,
@@ -2136,10 +1921,9 @@ struct Forward {
 
 type ForwardLabel = fn(&serde_json::Value) -> Option<String>;
 
-/// The older forward fields, in the order the attribution reads them. The flag and the label both
-/// come from this list: a field can be present without a nameable target.
+/// The older forward fields in reading order: flag and label both come from this list, since a
+/// field can be present without a nameable target.
 const LEGACY_FORWARD_FIELDS: [(&str, ForwardLabel); 3] = [
-    // A channel or a group: its title, with the historical "channel: " shape.
     ("forward_from_chat", |chat| {
         Some(format!(
             "channel: {}",
@@ -2148,17 +1932,13 @@ const LEGACY_FORWARD_FIELDS: [(&str, ForwardLabel); 3] = [
                 .unwrap_or("unknown channel")
         ))
     }),
-    // A user whose identity the privacy settings allow.
     ("forward_from", |user| Some(format_sender_label(user))),
-    // A user who hides their identity.
     ("forward_sender_name", |name| {
         name.as_str().map(String::from)
     }),
 ];
 
 impl TelegramChannel {
-    /// Internal constructor every other constructor builds on: the mode's base, the token, and the
-    /// services the channel works through.
     #[must_use]
     fn new_with(
         bot_token: String,
@@ -2189,17 +1969,12 @@ impl TelegramChannel {
         }
     }
 
-    /// A channel pointed at an endpoint of its own and recording through `services`' own intake
-    /// record instead of the process's database, so the intake's checks drive a listener without
-    /// the running service. Its claim is minted as for a product listener.
     #[cfg(test)]
     #[must_use]
     fn for_test(bot_token: String, api_base: String, services: ChannelServices) -> Self {
         Self::new_with(bot_token, api_base, false, services)
     }
 
-    /// Shorten this listener's burst windows: a check is about what a window holds together, not
-    /// about how long it is.
     #[cfg(test)]
     #[must_use]
     fn with_windows(mut self, windows: crate::channels::telegram::group::Windows) -> Self {
@@ -2207,8 +1982,6 @@ impl TelegramChannel {
         self
     }
 
-    /// Shorten this listener's record-failure pause: a check is about what the pause holds back,
-    /// not about how long it is (that has its own check).
     #[cfg(test)]
     #[must_use]
     fn with_record_failure_backoff(mut self, pause: Duration) -> Self {
@@ -2216,8 +1989,8 @@ impl TelegramChannel {
         self
     }
 
-    /// The channel the configured mode serves, or `None` while the local mode has no endpoint —
-    /// then no listener may run at all. `None` too with no credential: there is nothing to serve.
+    /// The channel the configured mode serves, or `None` while the local mode has no endpoint or
+    /// has no credential.
     #[must_use]
     pub(crate) fn from_services(services: ChannelServices) -> Option<Self> {
         let token = services.credential.value()?;
@@ -2225,7 +1998,6 @@ impl TelegramChannel {
         Some(Self::new_with(token, base, local, services))
     }
 
-    /// The client one transfer runs on: the shared one, or the local mode's.
     fn transfer_client(&self) -> &reqwest::Client {
         if self.local {
             &self.local_transfer_client
@@ -2256,10 +2028,8 @@ impl TelegramChannel {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Wait, briefly, for this channel's listener frame to end — what a replacement asks before it
-    /// takes over what the frame left behind (the product stops and retires listeners).
-    /// Bounded, so a frame that will not end cannot hold it up for good: past the bound the
-    /// replacement may take over events the open frame is about to hand on, and see them twice.
+    /// Wait, briefly, for this channel's listener frame to end — what a replacement asks before
+    /// taking over what the frame left behind. Past the bound it may see events twice.
     async fn wait_stopped(&self) {
         // Enrolled before the check: `notify_waiters` wakes only registered waiters, so a stop
         // landing in between would be missed and the wait would sit out the whole bound.
@@ -2276,8 +2046,7 @@ impl TelegramChannel {
         }
     }
 
-    /// Wait out a pause in the intake's work, ending it early when this listener is being stopped,
-    /// so a failing or contended store cannot hold a token change up for it.
+    /// A pause that a stop ends early, so a contended store cannot hold a token change up.
     async fn intake_pause(&self, duration: Duration) {
         tokio::select! {
             () = self.cancel.cancelled() => {}
@@ -2307,7 +2076,6 @@ impl TelegramChannel {
         }
     }
 
-    /// Parse a `callback_query` into a `ChannelMessage`; its data is the content.
     async fn parse_callback_query(
         &self,
         cq: &serde_json::Value,
@@ -2363,10 +2131,8 @@ impl TelegramChannel {
         Some((chat_id, message_id))
     }
 
-    /// Sender info, the allow check, chat/message/thread ids and the reply target. `Ok(None)` when
-    /// the sender is not an account this product serves; `Err` is the binding read failing, which
-    /// is no decision and must not become a refusal by the caller. The refusal itself is recorded
-    /// by the caller, which is the one place that knows the update it came from.
+    /// Sender info, the allow check, chat/message/thread ids and the reply target. `Ok(None)` for a
+    /// sender this product does not serve.
     async fn extract_message_context(
         &self,
         message: &serde_json::Value,
@@ -2438,12 +2204,9 @@ impl TelegramChannel {
         self.cancel.cancel();
     }
 
-    /// Spawn a per-user command-menu refresh for a chat, after every outbound message.
-    /// Fire-and-forget and fail-open. Everything but a cheap in-flight check runs in the task: the
-    /// chat's bound user (first match wins in a group), their command payload, and the scoped
-    /// registration when it differs from the last successful one.
+    /// Spawn a per-user command-menu refresh after every outbound message. Fire-and-forget and
+    /// fail-open.
     fn spawn_menu_refresh(&self, chat_id: &str) {
-        // Cheap inline coalescing: skip spawning when a refresh for this chat is in flight.
         {
             let cache = self.menu_cache.lock().unwrap_poison();
             if matches!(cache.get(chat_id), Some(ChatMenuState::InFlight)) {
@@ -2507,18 +2270,16 @@ impl TelegramChannel {
                 if ok {
                     ChatMenuState::Registered(Some(payload_str))
                 } else {
-                    // Reset so the next message retries.
                     ChatMenuState::Registered(None)
                 },
             );
         });
     }
 
-    /// Validate a bot token by asking the Bot API the current mode serves for it, and name the bot
-    /// it belongs to. There is no fallback to the cloud: a token-bearing cloud request logs the bot
-    /// back in there and splits its updates. With no published endpoint nothing is checked — a save
-    /// must stay possible, the token field may be what fixes the bot — so `None` means "asked
-    /// nothing", never "refused".
+    /// Validate a bot token against the API the current mode serves, and name its bot. No fallback
+    /// to the cloud: a token-bearing cloud request logs the bot back in there and splits its
+    /// updates. With no published endpoint nothing is checked — a save must stay possible — so
+    /// `None` means "asked nothing", never "refused".
     pub(crate) async fn validate_token(
         services: &ChannelServices,
         token: &str,
@@ -2535,7 +2296,6 @@ impl TelegramChannel {
         bot_account(&*services.http, &base, token).await.map(Some)
     }
 
-    /// The bot's own account id at `api_base` — the same call as validation, read for its answer.
     pub(crate) async fn probe_bot(
         http: &dyn OutboundHttp,
         api_base: &str,
@@ -2544,9 +2304,6 @@ impl TelegramChannel {
         bot_account(http, api_base, token).await.map(|bot| bot.id)
     }
 
-    /// Take the bot out of a Bot API server (`logOut`), which lets another serve it. A server that
-    /// already considers it logged out is the state asked for, not a failure: the switch is
-    /// resumable.
     pub(crate) async fn log_out(
         http: &dyn OutboundHttp,
         api_base: &str,
@@ -2571,7 +2328,6 @@ impl TelegramChannel {
         anyhow::bail!("{description}")
     }
 
-    /// The file path for a file ID, with the size the server reports when it does.
     async fn get_file_path(&self, file_id: &str) -> anyhow::Result<(String, Option<u64>)> {
         let url = self.api_url("getFile");
         // A local server answers only once it has the file, so the request carries the mode's own
@@ -2595,17 +2351,13 @@ impl TelegramChannel {
             .and_then(serde_json::Value::as_str)
             .map(String::from)
             .context("Telegram getFile: missing file_path in response")?;
-        // The size is what makes a hand-over with no declared size checkable.
         let size = result.get("file_size").and_then(serde_json::Value::as_u64);
         Ok((path, size))
     }
 
     /// Fetch one file into `dest`, streaming on both paths so a multi-gigabyte file is never held
-    /// in memory. A local server hands over an absolute path instead of serving bytes: the copy is
-    /// confined to the directory the product gave it BEFORE anything else is done, so a bad answer
-    /// can copy and delete nothing else and a file outside that tree is refused at once rather than
-    /// waited for and called truncated. `expected` is the size Telegram declared, checked twice on
-    /// the local path — while waiting and on what was stored.
+    /// in memory. A local server hands over an absolute path: the copy is confined to the directory
+    /// the product gave it.
     async fn download_file(
         &self,
         file_path: &str,
@@ -2623,8 +2375,8 @@ impl TelegramChannel {
                 return Err(LocalHandOver::Missing.into());
             }
             // Containment first, on the path as named, before any wait: both the configured root
-            // and its canonical form count (the directory may sit under a symlinked path), and the
-            // check is lexical because the path may not exist yet.
+            // and its canonical form count, and the check is lexical because the path may not exist
+            // yet.
             let mut roots = vec![root.clone()];
             if let Ok(canonical) = tokio::fs::canonicalize(&root).await {
                 roots.push(canonical);
@@ -2633,7 +2385,6 @@ impl TelegramChannel {
                 return Err(LocalHandOver::Outside.into());
             }
             wait_for_hand_over(source, expected).await?;
-            // And again on the file that actually appeared: a link inside the tree points anywhere.
             let source = tokio::fs::canonicalize(source)
                 .await
                 .map_err(|_| anyhow::Error::from(LocalHandOver::Missing))?;
@@ -2654,8 +2405,7 @@ impl TelegramChannel {
                 .into());
             }
             // The server's copy stays: its record still names it as downloaded, so dropping it
-            // would make a second `getFile` wait for a file that never appears. The age sweep
-            // bounds the disk.
+            // would make a second `getFile` wait for a file that never appears.
             return Ok(());
         }
 
@@ -2670,7 +2420,6 @@ impl TelegramChannel {
             anyhow::bail!("Telegram file download failed: {}", resp.status());
         }
 
-        // The cloud reports no size for a large file, so the bound is enforced on the stream too.
         stream_capped(resp, dest, self.limits().download, |_, max| {
             anyhow::anyhow!("{}", telegram_download_limit_reason(max))
         })
@@ -2701,8 +2450,6 @@ impl TelegramChannel {
         None
     }
 
-    /// Build an [`IncomingAttachment`] from a pre-resolved sub-object of `message`, which supplies
-    /// the caption.
     fn build_attachment(
         sub_obj: &serde_json::Value,
         message: &serde_json::Value,
@@ -2714,7 +2461,6 @@ impl TelegramChannel {
             .and_then(serde_json::Value::as_str)
             .map(String::from);
         let file_size = sub_obj.get("file_size").and_then(serde_json::Value::as_u64);
-        // The caption is the text the user typed, so the urgent mark is read and consumed here.
         let (caption, urgent) = match message.get("caption").and_then(serde_json::Value::as_str) {
             Some(caption) => {
                 let (caption, urgent) = take_urgent(caption);
@@ -2737,16 +2483,12 @@ impl TelegramChannel {
         })
     }
 
-    /// Parse a message as an attachment message: download it into this message's own staging
-    /// directory (recorded in the returned message's `attachment_dirs`) and return it. `Ok(None)`
-    /// when it is no attachment — the sender is already resolved, so this costs nothing for a
-    /// message that carried none. `Err` is a read failing, which the caller keeps the event held
-    /// for. An attachment the bot cannot retrieve still yields a message, so the caption reaches
-    /// the agent with the failure in it.
-    ///
-    /// A recorded voice message and an `audio` sound file both take the ordinary path. The whole
-    /// preparation, fetch included, is marked in [`TelegramChannel::preparations`], so the
-    /// collector holds that sender's group in that chat until the part is handed over.
+    /// Parse a message as an attachment: download it into this message's staging directory
+    /// (recorded in `attachment_dirs`) and return it. `Ok(None)` when it is no attachment; `Err` is
+    /// a read failing, which the caller keeps the event held for. An attachment the bot cannot
+    /// retrieve still yields a message, so the caption reaches the agent with the failure in it.
+    /// The preparation is marked in [`TelegramChannel::preparations`], so the collector holds that
+    /// sender's group.
     async fn try_parse_attachment_message(
         &self,
         ctx: &MessageContext,
@@ -2757,12 +2499,10 @@ impl TelegramChannel {
         };
         let ctx = ctx.clone();
 
-        // Held for the whole preparation, the fetch included, so the group this sender has open in
-        // this chat waits for the part this call produces.
         let _preparing = self.preparations.begin(&ctx.user_name, &ctx.reply_target);
 
-        // Declared-size gate: a file the mode in force cannot carry is refused before a transfer is
-        // spent on it, in the words of the limit that applies here.
+        // Declared-size gate: a file the mode cannot carry is refused before a transfer is spent on
+        // it.
         if let Some(size) = attachment.file_size
             && let Some(reason) = declared_size_refusal(self.limits(), size)
         {
@@ -2773,9 +2513,8 @@ impl TelegramChannel {
             ));
         }
 
-        // The message does not always carry a size; the server's answer does, and that is what the
-        // local hand-over is checked against. A transfer failure is the other way a limit shows up
-        // — surface it instead of dropping the update.
+        // The message does not always carry a size; the server's answer does, and the hand-over is
+        // checked against it. A transfer failure is the other way a limit shows up — surface it.
         let (tg_file_path, server_size) = match self.get_file_path(&attachment.file_id).await {
             Ok(answer) => answer,
             Err(e) => {
@@ -2852,9 +2591,7 @@ impl TelegramChannel {
         Ok(Some(msg))
     }
 
-    /// Tell the user an attachment could not be taken and return the caption-preserving message, so
-    /// the file still produces a reply and an agent turn. `outcome` is [`NOT_RECEIVED`] or
-    /// [`NOT_STORED`] and decides whether the note says it arrived.
+    /// `outcome` is [`NOT_RECEIVED`] or [`NOT_STORED`], deciding if the note says the file arrived.
     async fn reject_attachment(
         &self,
         ctx: MessageContext,
@@ -2877,7 +2614,6 @@ impl TelegramChannel {
         msg
     }
 
-    /// Send the user-visible refusal (best-effort) and return the message carrying `content`.
     async fn refuse_with_notice(
         &self,
         ctx: MessageContext,
@@ -2894,9 +2630,8 @@ impl TelegramChannel {
         ctx.into_channel_message(content, None)
     }
 
-    /// What Telegram says about a message being forwarded content: the modern `forward_origin`
-    /// first, the older fields only where it names nothing, so an update carrying both yields ONE
-    /// attribution. A kind this product cannot label falls back rather than dropping it.
+    /// What Telegram says about a forwarded message: `forward_origin` first, the older fields only
+    /// where it names nothing, so an update carrying both yields ONE attribution.
     fn forward(message: &serde_json::Value) -> Forward {
         let mut forwarded = false;
         let mut label = None;
@@ -2919,22 +2654,16 @@ impl TelegramChannel {
         }
     }
 
-    /// The label a `forward_origin` names, when this product knows the kind — `None` lets the older
-    /// fields attribute the message instead.
     fn forward_origin_label(origin: &serde_json::Value) -> Option<String> {
         origin
             .get("type")
             .and_then(serde_json::Value::as_str)
             .and_then(|kind| match kind {
-                // MessageOriginUser
                 "user" => origin.get("sender_user").map(format_sender_label),
-                // MessageOriginHiddenUser
                 "hidden_user" => origin
                     .get("sender_user_name")
                     .and_then(serde_json::Value::as_str)
                     .map(String::from),
-                // MessageOriginChat / Channel: the title, named as a channel when the origin says
-                // so.
                 "chat" | "channel" => origin
                     .get("sender_chat")
                     .and_then(|chat| chat.get("title").and_then(serde_json::Value::as_str))
@@ -2960,7 +2689,6 @@ impl TelegramChannel {
             .json(&body)
             .send()
             .await
-            // No HTTP response exists for a transport error, so BAD_GATEWAY is the sentinel.
             .map_err(|e| (reqwest::StatusCode::BAD_GATEWAY, e.to_string()))?;
 
         let status = resp.status();
@@ -2972,8 +2700,6 @@ impl TelegramChannel {
         }
     }
 
-    /// Send one text message, returning the message id (the 2xx body may omit it — the message was
-    /// still delivered), or the status and body on failure.
     async fn send_message_get_id(
         &self,
         chat_id: &str,
@@ -3018,7 +2744,6 @@ impl TelegramChannel {
         Ok(id)
     }
 
-    /// Send one text message; status and body on failure, `Ok(())` on success.
     async fn send_single_message(
         &self,
         chat_id: &str,
@@ -3066,7 +2791,6 @@ impl TelegramChannel {
                     status = ?html_status,
                     "Telegram sendMessage with HTML parse_mode failed; retrying without parse_mode"
                 );
-                // Strip HTML tags so users don't see raw `<b>`, `<code>` etc.
                 let clean_text = strip_html_tags(&text);
                 self.send_single_message(chat_id, thread_id, &clean_text, None, chunk_reply_markup)
                     .await
@@ -3085,8 +2809,6 @@ impl TelegramChannel {
         Ok(())
     }
 
-    /// Replace a sent message's inline keyboard in place. `reply_markup` is a full
-    /// `{"inline_keyboard": [...]}` value or `Value::Null`. An identical keyboard errors.
     pub async fn edit_reply_markup(
         &self,
         chat_id: &str,
@@ -3110,9 +2832,7 @@ impl TelegramChannel {
     }
 
     /// Replace a sent message's text in place, keeping its keyboard unless `reply_markup` replaces
-    /// it. The text is rendered the same way a send is — the model's Markdown as Telegram's HTML
-    /// subset, falling back to the tags stripped when Telegram refuses the markup — so an edit of a
-    /// formatted message does not show its markup raw. An identical text errors.
+    /// it. The text is rendered as a send is, so an edit never shows markup raw.
     pub async fn edit_message_text(
         &self,
         chat_id: &str,
@@ -3143,7 +2863,6 @@ impl TelegramChannel {
         }
     }
 
-    /// One `editMessageText` request; status and body on failure, `Ok(())` on success.
     async fn edit_message_text_once(
         &self,
         chat_id: &str,
@@ -3210,7 +2929,6 @@ impl TelegramChannel {
         Ok(())
     }
 
-    /// Post a built media request and check its status; success is the caller's to judge.
     async fn send_media(
         &self,
         api_method: &'static str,
@@ -3225,9 +2943,8 @@ impl TelegramChannel {
         Ok(())
     }
 
-    /// Send a media file (image-as-file, document, video, audio), returning the bytes uploaded. The
-    /// body streams from disk with its own length; an oversized file quotes the mode's upload
-    /// limit, and the local mode sets no total request bound.
+    /// Send a media file, returning the bytes uploaded. The body streams from disk with its own
+    /// length; an oversized file quotes the mode's upload limit.
     async fn send_media_file(
         &self,
         chat_id: &str,
@@ -3269,7 +2986,6 @@ impl TelegramChannel {
         Ok(size)
     }
 
-    /// Send a file by address (Telegram will download it).
     async fn send_media_by_url(
         &self,
         chat_id: &str,
@@ -3292,10 +3008,8 @@ impl TelegramChannel {
         self.send_media(meta.api_method, request).await
     }
 
-    /// Fetch a remote attachment into the daemon's private temp root so it can be uploaded as a
-    /// file. The address is model-supplied, so every hop is screened by the shared SSRF guard; the
-    /// bytes stream to disk under the mode's upload ceiling, and the whole transfer lives under the
-    /// bound this mode applies to any other.
+    /// Fetch a remote attachment into the daemon's private temp root for upload. The address is
+    /// model-supplied, so every hop is screened by the SSRF guard.
     async fn fetch_remote_upload(&self, url: &str) -> anyhow::Result<FetchedUpload> {
         let bound = self.limits().request_bound();
         tokio::time::timeout(bound, async {
@@ -3308,8 +3022,7 @@ impl TelegramChannel {
             if !response.status().is_success() {
                 anyhow::bail!("the address answered {}", response.status());
             }
-            // The address last fetched: a redirect chain may end elsewhere, and that one names the
-            // file.
+            // The address last fetched: a redirect chain may end elsewhere.
             let fetched_url = response.url().as_str().to_string();
             let content_type = response
                 .headers()
@@ -3339,16 +3052,12 @@ impl TelegramChannel {
     }
 }
 
-/// A fetched upload, removed with this value whatever the upload did; a process that dies
-/// mid-transfer leaves a directory the temp cleaner reclaims.
 struct FetchedUpload {
     path: PathBuf,
     name: String,
     _dir: tempfile::TempDir,
 }
 
-/// Stream a body into `dest`, refusing one over `ceiling` on the declared length and again on the
-/// stream; `too_large` renders the refusal for the caller's own transport.
 async fn stream_capped(
     response: reqwest::Response,
     dest: &Path,
@@ -3384,12 +3093,10 @@ async fn stream_capped(
     Ok(())
 }
 
-/// One debug line per delivered attachment: what went out, on which route, from where. A successful
-/// delivery is routine, so ordinary operation keeps no record of it — every failure still is.
-/// `file` is the name the delivery carries (path, generated name, or the address's last segment)
-/// and `source_url` that address for both remote routes; the debug line carries both as they are.
-/// `bytes` is what the product uploaded — `None` by address, where Telegram fetched and
-/// may have re-encoded the file.
+/// One debug line per delivered attachment: what went out, on which route, from where. Success is
+/// routine, so ordinary operation keeps no record — every failure still is. `file` is the name the
+/// delivery carries and `source_url` the address for a remote route; `bytes` is what the product
+/// uploaded, `None` by address, where Telegram fetched and may have re-encoded.
 fn record_attachment_delivery(
     chat_id: &str,
     kind: TelegramAttachmentKind,
@@ -3416,22 +3123,17 @@ fn record_attachment_delivery(
     );
 }
 
-/// Outcome of a single `getUpdates` poll.
 enum PollOutcome {
-    /// Fetched updates, still unconfirmed: the next poll's offset is what confirms them.
     Updates(Vec<serde_json::Value>),
-    /// 409 Conflict — caller decides backoff.
     Conflict,
-    /// A non-409 API error, with the description it answered.
     Error(String),
-    /// Network or parse error (sleep already applied by helper).
     Transport,
 }
 
 impl TelegramChannel {
-    /// Call `getUpdates` for everything at or past `offset` and classify the outcome; what the next
-    /// poll resumes from comes from the intake's record, not from here. `ok_default` decides
-    /// whether a missing `ok` field is an error (handshake) or assumed success (main loop).
+    /// Call `getUpdates` at `offset` and classify the outcome; the next offset comes from the
+    /// intake's record, not here. `ok_default` decides whether a missing `ok` is an error
+    /// (handshake) or assumed success.
     async fn poll_get_updates(&self, offset: i64, timeout: u64, ok_default: bool) -> PollOutcome {
         let url = self.api_url("getUpdates");
         let body = serde_json::json!({
@@ -3467,7 +3169,6 @@ impl TelegramChannel {
             if let Some(results) = data.get("result").and_then(serde_json::Value::as_array) {
                 return PollOutcome::Updates(results.clone());
             }
-            // ok=true with no result array — rare, treat as empty.
             return PollOutcome::Updates(Vec::new());
         }
 
@@ -3486,10 +3187,9 @@ impl TelegramChannel {
         }
     }
 
-    /// The intake's opening handshake: the account the token belongs to and a claimed `getUpdates`
-    /// slot (a previous daemon's 30-second poll may still be active). Retries until the listener is
-    /// cancelled or the daemon drains (`None` then); the claim's batch is returned rather than
-    /// discarded, being unconfirmed on the platform's side.
+    /// The intake's opening handshake: the token's account and a claimed `getUpdates` slot (a
+    /// previous daemon's 30-second poll may still be active). The claim's batch is returned, being
+    /// unconfirmed.
     async fn open_intake(&self) -> Option<IntakeSlot> {
         loop {
             if self.cancel.is_cancelled() || self.services.wind_down.is_draining() {
@@ -3525,7 +3225,7 @@ impl TelegramChannel {
     }
 
     /// The account the token belongs to. The record is keyed on it rather than on the token text,
-    /// so a rotated token for the same account still recovers what that account is holding.
+    /// so a rotated token still recovers what that account is holding.
     async fn bot_account_id(&self) -> anyhow::Result<String> {
         let data = get_me(self.http_client(), &self.api_base, &self.bot_token).await?;
         let id = data["result"]["id"]
@@ -3534,20 +3234,18 @@ impl TelegramChannel {
         Ok(id.to_string())
     }
 
-    /// Parse one polled or recovered update into a message, or into the record of why it closed
-    /// without one. A parsed update gets its acknowledgement reaction. `Err` is the
-    /// sender-resolution read failing, which the caller keeps the event held for.
+    /// `Err` is a sender-resolution read failing, which the caller keeps the event held for.
     async fn parse_incoming_update(&self, update: &serde_json::Value) -> anyhow::Result<Event> {
         let Some(message) = update.get("message") else {
             return Ok(Event::Unreadable(Unreadable::NoMessage));
         };
-        // Authorization first: an unbound sender is ignored before any work, and the record says
-        // so rather than reading as an unsupported content kind.
+        // Authorization first: an unbound sender is ignored before any work, and the record says so
+        // rather than reading as an unsupported content kind.
         let Some(ctx) = self.extract_message_context(message).await? else {
             return Ok(Event::Unreadable(Unreadable::unknown_sender(message)));
         };
         // Kept before the context is consumed: an unreadable message still has a sender and a chat
-        // to name, and nothing left of it to build a message from.
+        // to name.
         let (user_name, reply_target) = (ctx.user_name.clone(), ctx.reply_target.clone());
 
         let reading = readable_content(message);
@@ -3560,7 +3258,6 @@ impl TelegramChannel {
             )));
         };
 
-        // Send ACK reaction for every individual update (fire-and-forget)
         if let Some((reaction_chat_id, reaction_message_id)) =
             Self::extract_update_message_target(update)
         {
@@ -3570,13 +3267,9 @@ impl TelegramChannel {
     }
 
     /// Take one polled batch on: record every event, then hand the processor the ones this call was
-    /// the first to record. The record is written here, on the poll loop, because writing it is
-    /// what lets the offset advance; the parse, which may download for minutes, is not. Polling
-    /// continues only while the processor has room ([`BATCH_QUEUE`]), the real responsiveness bound
-    /// during a large transfer, and nothing is lost at it: a batch left unconfirmed is offered
-    /// again and deduped against the record. A unit the record could not be written for holds the
-    /// position where it starts, so the platform offers it again instead of the intake handing on
-    /// the parts of it that could be recorded.
+    /// the first to record. The record is written on the poll loop, because writing it is what lets
+    /// the offset advance; the parse, which may download for minutes, is not. An unconfirmed batch
+    /// is offered again and deduped.
     async fn hold_up(
         &self,
         intake: &std::sync::Arc<dyn IntakeJournal>,
@@ -3584,8 +3277,6 @@ impl TelegramChannel {
         updates: Vec<serde_json::Value>,
         origin: BatchOrigin,
     ) -> (Polled, Option<HeldBatch>) {
-        // A long poll that timed out with nothing to offer leaves the position where it is: there
-        // is nothing behind it the platform has not given up on already.
         if updates.is_empty() {
             return (
                 Polled {
@@ -3645,7 +3336,7 @@ impl TelegramChannel {
         });
 
         // The batch is handed to the processor rather than parsed here: parsing may spend minutes
-        // on a download and the poll loop must keep acknowledging (see [`HeldBatch`]).
+        // on a download and the poll loop must keep acknowledging.
         if unrecorded.is_some() {
             #[cfg(test)]
             let pause = self.record_failure_backoff;
@@ -3669,11 +3360,8 @@ impl TelegramChannel {
     }
 
     /// Parse a recorded batch and hand it to the collector. `fresh` are the events this call was
-    /// the first to record; the rest are skipped, and one nothing can be made of is closed by its
-    /// own taker — [`Self::take_event`] for a message, which also records why it closed, or
-    /// [`Self::handle_callback_press`] for a button press. An album is parsed whole at its first
-    /// member's position, so it is delivered where the user sent it. `false` when the collector is
-    /// gone.
+    /// the first to record; the rest are skipped. An album is parsed whole at its first member's
+    /// position.
     async fn process_updates(
         &self,
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
@@ -3685,7 +3373,6 @@ impl TelegramChannel {
     ) -> bool {
         for (update, placement) in updates.iter().zip(plan) {
             match placement {
-                // A button press is not a message: its `message` is the one the button sits on.
                 PollPlacement::Callback => {
                     let Some(update_id) = Self::fresh_update(update, fresh) else {
                         continue;
@@ -3735,16 +3422,14 @@ impl TelegramChannel {
     }
 
     /// The record entry of a batch update when this call is the first to take it up — taken out of
-    /// `fresh`, so a batch that repeats an `update_id` walks the event once. `fresh` holds the ids
-    /// the record accepted: an album is recorded whole or not at all.
+    /// `fresh`, so a repeated `update_id` walks once. An album is recorded whole or not at all.
     fn fresh_update(update: &serde_json::Value, fresh: &mut HashSet<i64>) -> Option<i64> {
         let id = update["update_id"].as_i64()?;
         fresh.remove(&id).then_some(id)
     }
 
-    /// Take one parsed event on: `Ok(Some(msg))` gets its update id, `Ok(None)` has already been
-    /// closed by its taker, and `Err` is no decision, so the unit stays held — payload and all —
-    /// exactly as one a crash left behind, for a later run to try again.
+    /// Take one parsed event on: `Ok(Some(msg))` gets its update id, `Ok(None)` was already closed
+    /// by its taker, and `Err` is no decision, so the unit stays held for a later run.
     fn take_parsed(
         update_id: i64,
         parsed: anyhow::Result<Option<ChannelMessage>>,
@@ -3776,7 +3461,6 @@ impl TelegramChannel {
         update_id: i64,
         update: &serde_json::Value,
     ) -> Option<ChannelMessage> {
-        // An unreadable event is closed here, while the reason it closed is still in hand.
         let parsed = match self.parse_incoming_update(update).await {
             Ok(Event::Message(msg)) => Ok(Some(msg)),
             Ok(Event::Unreadable(unreadable)) => {
@@ -3793,11 +3477,10 @@ impl TelegramChannel {
         Some(msg)
     }
 
-    /// Close an event nothing was delivered for: settle it in the record, then record why, and
-    /// tell a served sender their message could not be read — unless it held only kinds the product
-    /// deliberately leaves alone. The record comes first: a settle that did not land leaves the
-    /// event held for a later run, and a line sent now would be sent a second time then. Everything
-    /// after the settle is best-effort, so a failed send never holds the update for another try.
+    /// Close an event nothing was delivered for: settle it in the record, then record why, and tell
+    /// a served sender their message could not be read — unless it held only kinds left alone. The
+    /// record comes first: a line sent now would be sent again. Everything after the settle is
+    /// best-effort.
     async fn close_unreadable(
         &self,
         intake: &std::sync::Arc<dyn IntakeJournal>,
@@ -3825,10 +3508,9 @@ impl TelegramChannel {
         }
     }
 
-    /// Tell a served sender their message could not be read, and queue what the owner and the
-    /// conversation's next turn are owed: the fixed line in the chat now, and — for that turn to
-    /// write — the same line in the transcript and the fact alone for its message. The wording and
-    /// the session the fact belongs to are the product's; the channel only delivers the line.
+    /// Tell a served sender their message could not be read, and queue what the owner and the next
+    /// turn are owed: the fixed line in the chat now, the same line in the transcript, and the fact
+    /// alone for its message.
     async fn tell_sender_unreadable(
         &self,
         reply_target: &str,
@@ -3853,9 +3535,8 @@ impl TelegramChannel {
             .await;
     }
 
-    /// Tell the user a control input was not acted on, and settle it: input in a batch of unknown
-    /// age is not executed out of context, and its press-time answer expired just as long ago. An
-    /// event whose notice could not be sent stays held, so a later run tries again.
+    /// Tell the user a control input was not acted on, and settle it: input of unknown age is not
+    /// executed out of context. An event whose notice could not be sent stays held.
     async fn refuse_unacted_control(
         &self,
         intake: &std::sync::Arc<dyn IntakeJournal>,
@@ -3874,7 +3555,7 @@ impl TelegramChannel {
 
     /// Handle one button press, reporting whether the pipeline is still alive. The press is parsed
     /// on its own, never as the message it sits on. The spinner is dismissed only for a press this
-    /// run polled: a stale press's answer expired long ago, so that would be a doomed API call.
+    /// run polled.
     async fn handle_callback_press(
         &self,
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
@@ -3887,8 +3568,6 @@ impl TelegramChannel {
         let cq_id = cq["id"].as_str().map(ToString::to_string);
         let cq_data = cq["data"].as_str().unwrap_or("");
 
-        // For __act__ callbacks, answer nothing here — the action handler answers with its own
-        // toast. Dismiss the spinner now for all other callbacks.
         if origin == BatchOrigin::Fresh
             && !cq_data.starts_with(ACTION_PREFIX)
             && let Some(ref id) = cq_id
@@ -3907,7 +3586,6 @@ impl TelegramChannel {
         let Some(msg) = Self::take_parsed(update_id, parsed) else {
             return true;
         };
-        // A press is control input by construction, refused by the same rule `take_event` uses.
         if origin == BatchOrigin::Stale {
             self.refuse_unacted_control(intake, &msg).await;
             return true;
@@ -3917,14 +3595,14 @@ impl TelegramChannel {
 
     /// Take up the events this account's record holds and no run handed on: what a crash, a
     /// self-update or a kill in the wrong instant left behind. A recovered event joins the same
-    /// collector as a fresh one. `false` when the pipeline is gone.
+    /// collector as a fresh one.
     async fn recover(
         &self,
         intake: &std::sync::Arc<dyn IntakeJournal>,
         parts_tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
     ) -> bool {
         // A failed take-over leaves every row it would have claimed held until a whole listener
-        // rebuild, so a transient failure is worth another try before the event waits that long.
+        // rebuild, so a transient failure is worth another try.
         let mut attempt = 0;
         let updates = loop {
             match intake.take_over().await {
@@ -3956,8 +3634,6 @@ impl TelegramChannel {
             .iter()
             .filter_map(|update| update["update_id"].as_i64())
             .collect();
-        // The album regrouping the stored updates came back in is the same planning the poll path
-        // uses.
         let plan = poll_plan(&updates);
         self.process_updates(
             parts_tx,
@@ -3970,19 +3646,15 @@ impl TelegramChannel {
         .await
     }
 
-    /// Age the ledger out: the intake's own retention job.
     async fn age_out_record(&self) {
         if let Err(err) = self.services.intake.age_out(NAME).await {
             tracing::warn!(%err, "Telegram intake: could not age the record");
         }
     }
 
-    /// The intake proper, once the handshake has resolved the account and fetched the opening
-    /// batch: the sweep, the long-poll loop, and the queue of held batches the processor takes its
-    /// work from. This half never parses or downloads anything — a batch is recorded and queued,
-    /// the offset advances, the next poll is issued — so a multi-gigabyte attachment cannot stop
-    /// the platform being polled. Returns when the listener stops, however it stops; the frame
-    /// stays the collector's until the burst it held has been handed on ([`ListenerFrame`]).
+    /// The intake proper, once the handshake resolved the account and fetched the opening batch:
+    /// the sweep, the long-poll loop, and the queue of held batches. This half never parses or
+    /// downloads anything, so a multi-gigabyte attachment cannot stop the platform being polled.
     async fn intake_loop(
         &self,
         batch_tx: &tokio::sync::mpsc::Sender<HeldBatch>,
@@ -3996,7 +3668,6 @@ impl TelegramChannel {
 
         // The handshake's batch was fetched at offset 0, before any position existed, so it is
         // input of unknown age — as is every batch behind it until a fetch comes back short.
-        // Control input in any of them must not be executed out of context.
         let page_full = handshake.len() >= UPDATES_PAGE;
         let (taken, batch) = self.hold_up(intake, 0, handshake, BatchOrigin::Stale).await;
         let mut offset = taken.position;
@@ -4022,7 +3693,6 @@ impl TelegramChannel {
                 }
                 // The intake stops fetching before it stops handling: an event arriving during the
                 // wind-down is either left unconfirmed for the next start or already held durably.
-                // Outbound sending keeps working and the channel stays registered.
                 () = wind_down.draining() => {
                     tracing::info!("Telegram channel stopping the intake (daemon draining)");
                     break;
@@ -4045,8 +3715,8 @@ impl TelegramChannel {
                             continue;
                         }
                         PollOutcome::Error(desc) => {
-                            // Informational: the poll is retried every 5s, so an unhealthy API
-                            // would flood the issues view.
+                            // Informational: the poll retries every 5s, so an unhealthy API would
+                            // flood the issues view.
                             tracing::info!("Telegram getUpdates API error: {desc}");
                             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                             continue;
@@ -4072,12 +3742,11 @@ impl TelegramChannel {
     }
 }
 
-/// One polled batch the poll loop recorded and the processor has yet to parse, so the record is
-/// written (and the offset advanced) on one task while the parse happens on the other. Every event
-/// in it is held durably, so a stop between the two loses nothing.
+/// One polled batch the poll loop recorded and the processor has yet to parse: the record is
+/// written and the offset advanced on one task while the parse happens on the other. Every event is
+/// held durably.
 struct HeldBatch {
     updates: Vec<serde_json::Value>,
-    /// The album grouping the record wrote the batch by, and the parse walks it by.
     plan: Vec<PollPlacement>,
     origin: BatchOrigin,
     fresh: HashSet<i64>,
@@ -4093,11 +3762,9 @@ struct IntakeSlot {
     updates: Vec<serde_json::Value>,
 }
 
-/// Fold a parsed album member into the album built so far: content joined with a newline (the album
-/// reads as one message) and the member's staging directories kept, since each member downloads
-/// into its own. A forwarded member makes the album forwarded, so the group it lands in is owed the
-/// same longer window; the record time stays the first member's. The merged message settles every
-/// member's entry.
+/// Fold a parsed album member into the album so far: content joined with a newline, staging
+/// directories kept. A forwarded member makes the album forwarded, so its group is owed the longer
+/// window.
 fn merge_album_member(album: Option<ChannelMessage>, member: ChannelMessage) -> ChannelMessage {
     match album {
         Some(mut album) => {
@@ -4106,8 +3773,8 @@ fn merge_album_member(album: Option<ChannelMessage>, member: ChannelMessage) -> 
             album.attachment_dirs.extend(member.attachment_dirs);
             album.intake.extend(member.intake);
             album.forwarded |= member.forwarded;
-            // An album is one message: it is urgent when any of its members is, and carries an
-            // article when any of them does — so its body is never read as control input.
+            // An album is one message: urgent when any of its members is, an article when any of
+            // them does — so its body is never read as control input.
             album.urgent |= member.urgent;
             album.rich |= member.rich;
             album
@@ -4116,28 +3783,24 @@ fn merge_album_member(album: Option<ChannelMessage>, member: ChannelMessage) -> 
     }
 }
 
-/// Whether a batch is one this run's own poll is seeing for the first time. Control input is acted
-/// on only for a fresh batch: the handshake's, a re-offered one and a recovered one may all be
-/// older than this run. A message is handed over regardless.
+/// Whether a batch is one this run's poll sees for the first time. Control input is acted on only
+/// for a fresh batch: the handshake's, a re-offered and a recovered one may predate this run.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BatchOrigin {
-    /// A batch this run's poll fetched with nothing of the platform's backlog behind it.
     Fresh,
-    /// A batch that may repeat what this run fetched, or predate it.
     Stale,
 }
 struct Polled {
     /// The position the next `getUpdates` resumes from: past the batch once every event is held, or
-    /// at the unit that could not be recorded — which the platform then offers again.
+    /// at the unit that could not be recorded.
     position: i64,
     /// True when part of the batch could not be recorded, so the platform re-offers it — one of the
     /// two reasons the next batch is of unknown age ([`batch_origin`]).
     reoffered: bool,
 }
 
-/// The origin of the next batch, from what this one left unknown: it filled the platform's own
-/// page, so the backlog may still be open, or part of it could not be recorded and is offered
-/// again. Either way control input in the next answer must not run out of context.
+/// The origin of the next batch, from what this one left unknown: it filled the platform's page, or
+/// part could not be recorded and is offered again.
 fn batch_origin(unknown_age: bool) -> BatchOrigin {
     if unknown_age {
         BatchOrigin::Stale
@@ -4147,9 +3810,8 @@ fn batch_origin(unknown_age: bool) -> BatchOrigin {
 }
 
 /// Marks a listener frame as running for the whole of `listen`, so a replacement can wait for what
-/// this frame held to be handed on ([`TelegramChannel::wait_stopped`]). The frame is a value the
-/// collector owns, not the `listen` future, so a dropped or panicking listener still reads as
-/// running until its collector has finished. Only a crash is uncovered, and that is the record's.
+/// this frame held to be handed on. The frame is a value the collector owns, not the `listen`
+/// future.
 pub(crate) struct ListenerFrame {
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stopped: std::sync::Arc<tokio::sync::Notify>,
@@ -4172,33 +3834,27 @@ impl Drop for ListenerFrame {
     fn drop(&mut self) {
         self.running
             .store(false, std::sync::atomic::Ordering::Release);
-        // A running→stopped transition is every waiter's business: a waiter left unnotified would
-        // sit out the whole bound.
         self.stopped.notify_waiters();
     }
 }
 
-/// How long the intake pauses after a poll whose record could not be written for, so a failing
-/// store cannot become a tight loop. Only the unrecorded unit holds the position back — the rest of
-/// the batch is recorded and handed on — and the platform's own window retires the event.
+/// How long the intake pauses after a poll whose record could not be written, so a failing store
+/// cannot become a tight loop. Only the unrecorded unit holds the position back.
 const RECORD_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 
 const AGE_OUT_INTERVAL: Duration = Duration::from_hours(1);
 
-/// The platform's `getUpdates` page size: a batch this size means the platform may still be holding
-/// more.
 const UPDATES_PAGE: usize = 100;
 
 const LISTENER_STOP_WAIT: Duration = Duration::from_secs(30);
 
 /// How many times the intake tries to take up what the record holds before leaving those rows to
-/// the next run, and the pause between tries: contention is worth a retry, a really unusable store
-/// must not delay the listener.
+/// the next run: contention is worth a retry, an unusable store must not delay the listener.
 const TAKE_OVER_ATTEMPTS: u32 = 3;
 const TAKE_OVER_RETRY: Duration = Duration::from_secs(1);
 
 /// What a user whose control input was never acted on is told: it arrived in a batch of unknown
-/// age, so it is not executed out of context and must be repeated.
+/// age, so it must be repeated.
 const UNACTED_CONTROL_NOTICE: &str = "MahBot did not act on that. Please repeat it.";
 
 /// How one update of a poll is parsed: an album is parsed whole at its first member's position, its
@@ -4211,12 +3867,12 @@ enum PollPlacement {
     Skip,
     /// A button press, handled as control input. It carries the message its button sits on, which
     /// is why it is placed apart: reading that message here would put an album photo into its album
-    /// twice, or — when the press is the album's first member — lose the album's other members.
+    /// twice.
     Callback,
 }
 
-/// Read each album's (media group's) member positions from the raw updates, so the poll can be
-/// walked once: album membership is a field of the raw update, nothing has to be parsed.
+/// Read each album's member positions from the raw updates, so the poll can be walked once: album
+/// membership is a field of the raw update, nothing has to be parsed.
 fn poll_plan(updates: &[serde_json::Value]) -> Vec<PollPlacement> {
     let mut plan: Vec<PollPlacement> = updates
         .iter()
@@ -4267,8 +3923,6 @@ impl Channel for TelegramChannel {
         // Per-user command menu refresh — fire-and-forget, fail-open, never blocks delivery.
         self.spawn_menu_refresh(chat_id);
 
-        // The marker gates stat and head-read local files, so this runs off the async worker. A
-        // relative target resolves against `message.file_roots`.
         let (text_without_markers, attachments, refusals) = with_block_in_place(|| {
             parse_attachment_markers(
                 self.services.operations.as_ref(),
@@ -4292,9 +3946,8 @@ impl Channel for TelegramChannel {
                 .map_err(SendFailure::new);
         }
 
-        // A refused marker leaves nothing in the delivered body — the conversation that wrote it
-        // is told instead — so the owner gets no broken attachment. An attachment that fails after
-        // acceptance is reported in the chat by the loop below.
+        // A refused marker leaves nothing in the delivered body — the conversation that wrote it is
+        // told instead — so the owner gets no broken attachment.
         let mut delivered = false;
         if !text_without_markers.is_empty() {
             if let Err(error) = self
@@ -4312,8 +3965,7 @@ impl Channel for TelegramChannel {
         }
 
         // One failed attachment must not cost the user the others: every failure is surfaced
-        // in-chat, and the first error is returned after the loop so delivery-failure logging still
-        // fires.
+        // in-chat.
         let mut first_error: Option<anyhow::Error> = None;
         for attachment in &attachments {
             if let Err(e) = self.send_attachment(chat_id, thread_id, attachment).await {
@@ -4322,9 +3974,8 @@ impl Channel for TelegramChannel {
                     file = %attachment.target,
                     "Telegram: attachment delivery failed"
                 );
-                // The notice names a bounded last path component: an address's query, fragment and
-                // userinfo are dropped, so a signed URL's credentials never come back into the
-                // chat.
+                // The notice names a bounded last path component, so a signed URL's credentials
+                // never come back into the chat.
                 let name = media_target::marker_name(&attachment.target);
                 let notice = match upload_too_large(&e) {
                     Some(too_large) => media_target::marker_refusal(&name, &too_large.to_string()),
@@ -4376,7 +4027,7 @@ impl Channel for TelegramChannel {
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         // The bot's global command menu, published in a task of its own so a menu that cannot be
-        // published never holds the poll loop. Per-user menus go per chat (`Self::spawn_menu_refresh`).
+        // published never holds the poll loop.
         let (client, url) = (self.http_client().clone(), self.api_url("setMyCommands"));
         tokio::spawn(async move {
             let body = serde_json::json!({
@@ -4397,8 +4048,7 @@ impl Channel for TelegramChannel {
 
         tracing::info!("Telegram channel listening for messages...");
 
-        // Opening handshake: the token's account and the getUpdates slot, before the long-poll
-        // loop.
+        // Opening handshake: the token's account and the getUpdates slot.
         let Some(slot) = self.open_intake().await else {
             return Ok(());
         };
@@ -4411,10 +4061,7 @@ impl Channel for TelegramChannel {
             .claim(NAME, self.intake_claim.clone(), &slot.account_id);
 
         // Collected bursts are assembled off the poll loop, so getUpdates keeps being issued while
-        // a group waits; the queue's bound and drop behaviour are `telegram_group`'s. The collector
-        // also settles the record — a message it handed to the pipeline has its events resolved,
-        // one the pipeline never took leaves them held — and takes the frame, so its life is the
-        // collector's.
+        // a group waits. The collector also settles the record and takes the frame.
         let (parts_tx, parts_rx) =
             tokio::sync::mpsc::channel(crate::channels::telegram::group::QUEUE_CAPACITY);
         #[cfg(test)]
@@ -4431,11 +4078,8 @@ impl Channel for TelegramChannel {
         );
 
         // Two halves, one future: the poll loop records a batch and queues it, the processor parses
-        // it and hands the parts to the collector. A large attachment therefore keeps the platform
-        // polled while the processor has queue room, and the offset advances only on what was
-        // recorded, so nothing is lost or acknowledged early.
+        // it and hands the parts to the collector. The offset advances only on what was recorded.
         let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<HeldBatch>(BATCH_QUEUE);
-        // Each half owns what it needs: the sender dies with the poll loop, ending the receiver.
         let fetch_intake = intake.clone();
         let fetch = async move {
             self.intake_loop(&batch_tx, &fetch_intake, slot.updates)
@@ -4481,8 +4125,7 @@ impl Channel for TelegramChannel {
                 tracing::warn!("Telegram listener stopping: the message pipeline is closed");
             }
             // Dropping the last sender releases an open burst: the collector hands it to the
-            // pipeline and settles it, so this frame ends only once that collector has finished
-            // ([`ListenerFrame`]).
+            // pipeline and settles it.
             drop(parts_tx);
         };
         tokio::pin!(fetch, process);
@@ -4490,8 +4133,7 @@ impl Channel for TelegramChannel {
             // The poll loop closing the queue ends the processor once it has drained what it holds.
             () = &mut fetch => { process.await; }
             // The pipeline is gone: nothing fetched could be handed on, so the poll loop is
-            // cancelled rather than left polling a bot no one reads — two pollers on one token the
-            // moment a replacement starts.
+            // cancelled rather than left polling a bot no one reads.
             () = &mut process => {
                 self.cancel.cancel();
                 fetch.await;
@@ -4519,10 +4161,8 @@ impl Channel for TelegramChannel {
         Some(reply_target.to_string())
     }
 
-    /// Not ready while the local relay this mode is served from is not serving: a notice handed
-    /// over then could only reach the GUI, so it waits instead of being lost. A relay that failed
-    /// its start is retried by its supervisor, so a relay that is down is not ready either — the
-    /// wait is bounded, and the send that follows reports what it could not reach.
+    /// Not ready while the local relay is not serving: a notice handed over then could only reach
+    /// the GUI, so it waits.
     fn is_ready(&self) -> bool {
         self.services.relay.ready()
     }
@@ -4533,8 +4173,7 @@ impl Channel for TelegramChannel {
         Ok(!self.running())
     }
 
-    /// Replace a delivered message: its keyboard, its text, or both. A message with nothing to
-    /// change is left alone, and an origin naming no message has nothing to address.
+    /// Replace a delivered message: its keyboard, its text, or both.
     async fn edit(&self, origin: &MessageOrigin, message: &SendMessage) -> anyhow::Result<()> {
         let Some(message_id) = origin.message else {
             return Ok(());
@@ -4581,7 +4220,7 @@ impl Channel for TelegramChannel {
 }
 
 /// POST a `setMyCommands` request: `true` on success, a logged warning and `false` on failure, so
-/// callers reset their change detection and retry on the next message.
+/// callers reset their change detection and retry.
 async fn post_set_my_commands(
     client: &reqwest::Client,
     url: &str,
@@ -4610,7 +4249,7 @@ async fn post_set_my_commands(
 }
 
 /// `(command, description)` pairs for a user's menu, from the product's decision about what that
-/// account is offered: shared by the per-chat refresh and the `/start` welcome.
+/// account is offered.
 #[must_use]
 pub async fn user_command_entries(
     services: &ChannelServices,
@@ -4638,8 +4277,6 @@ pub async fn user_command_entries(
         .collect()
 }
 
-/// The image or video model picker's keyboard: one button per row, each model on its own, the
-/// account's active model marked with ✓.
 #[must_use]
 pub async fn build_models_keyboard(
     services: &ChannelServices,
@@ -4673,7 +4310,6 @@ pub async fn build_models_keyboard(
     Keyboard::new(rows)
 }
 
-/// Telegram's inline-keyboard JSON for a neutral keyboard, or `None` when there is none.
 fn reply_markup_of(keyboard: Option<&Keyboard>) -> Option<serde_json::Value> {
     let keyboard = keyboard?;
     let rows: Vec<Vec<serde_json::Value>> = keyboard

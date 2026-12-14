@@ -1,15 +1,8 @@
-//! Durable jobs layer: jobs/agents/pending_jobs lifecycle, boot recovery scan and
-//! the phase-only stale purge orchestrator.
-//!
-//! All rows live in the consolidated domain database (`core.db`) behind the one
-//! writing connection, so jobs/session/board ordering and crash-safety are expressed
-//! in a single transaction. This module owns the row model, the lifecycle helpers and
-//! the boot scan; the DDL lives in the append-only catalog
-//! ([`crate::db::migrations`]). Purge scope is phase-only: ticket-phase jobs are
-//! time-deleted (the puller re-creates them from `tickets.phase`); non-phase launched
-//! jobs and pending envelopes are never purged by time — explicit abandon only. The one
-//! exception is a record row ([`RECORD_KINDS_SQL`]), kept [`RECORD_RETENTION_HOURS`]
-//! and then purged by [`purge_expired_records`].
+//! Durable jobs layer: jobs/agents/pending_jobs lifecycle, boot recovery and the phase-only stale
+//! purge. Phase jobs are re-creatable from `tickets.phase`, so they are time-deleted; non-phase
+//! jobs and pending envelopes go by explicit abandon only — except a record row
+//! ([`RECORD_KINDS_SQL`]), kept [`RECORD_RETENTION_HOURS`] and then purged by
+//! [`purge_expired_records`].
 
 use crate::Role;
 use crate::agent::message_router::{AgentJob, MessageKind};
@@ -21,17 +14,10 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
-// Values of `jobs.kind` are fully determined by the child row (one kind per
-// child — `SpawnChild::kind_str`); the [`MessageKind`] enum travels inside the
-// serialized pending_jobs envelope and is unrelated to that vocabulary.
+// `jobs.kind` comes from the child row; [`MessageKind`] rides in the pending envelope.
 
-/// Explicit dispatch mode of a job — replaces the NULL-sentinel overload of `caller_agent_id`.
-/// `Sync` jobs are owned by the caller session pin; `Async` jobs (research/analyze,
-/// research_cleanup, ticket phases, pin-less implement dispatches) resume at boot, while
-/// `temp_cleanup` rows are terminalized instead.
-///
-/// The string values are intrinsic Rust/SQL coupling: `as_str()`, the SQL literals in
-/// [`find_owned_launched_jobs`] / [`abandon_session_jobs`] must stay in sync on a rename.
+/// Explicit dispatch mode — replaces the NULL-sentinel overload of `caller_agent_id`; `Sync` jobs
+/// belong to the caller session pin, `Async` ones resume at boot. `as_str()` is SQL-coupled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobMode {
     Sync,
@@ -52,7 +38,6 @@ impl std::str::FromStr for JobMode {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Case-sensitive to mirror the schema dictionary exactly.
         match s {
             "sync" => Ok(Self::Sync),
             "async" => Ok(Self::Async),
@@ -63,25 +48,18 @@ impl std::str::FromStr for JobMode {
     }
 }
 
-/// Values of `agents.kind` — dispatch-slot kinds.
-///
-/// A round whose slots form more than one cohort carries a label per cohort
-/// (`Reviewer`/`Tester`, `Analyst`/`BlockerVerifier`) because the resume path reads
-/// the cohorts back from the stored roster: the label is the cohort identity.
+/// Values of `agents.kind` — dispatch-slot kinds; the label is the cohort identity resume reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AgentKind {
     Analyst,
-    /// The analysis escalation cohort's blocker-verification slots.
     BlockerVerifier,
     Reviewer,
     Tester,
     Engineer,
-    /// Single worker sub-agent for the durable async worker round (`send`'s
-    /// `worker` addressee).
+    /// Single worker sub-agent for `send`'s async worker round.
     Worker,
     Sanitation,
-    /// A command-line handover's single answering turn: the roster row that names the conversation
-    /// which holds the handover's answer. It is never resumed as a slot.
+    /// A handover's answering turn: the roster row naming the conversation holding its answer.
     Turn,
 }
 
@@ -101,19 +79,15 @@ impl AgentKind {
     }
 }
 
-/// Graceful-shutdown drain cap: in-flight work completes within this window, then
-/// stragglers are force-cancelled. Read from outside too: a quit-armed exit bound
-/// has to outlast it (`shutdown::macos_quit`).
+/// Drain cap before stragglers are force-cancelled; a quit-armed exit bound must outlast it
+/// (`shutdown::macos_quit`).
 pub(crate) const DRAIN_CAP_SECS: u64 = 10 * 60;
 
-/// Stale-purge cutoff (hours): only ticket-phase `jobs` rows older than this are
-/// purged (they are recoverable from `tickets.phase`). Non-phase launched jobs are
-/// never time-deleted (explicit abandon only), and `pending_jobs` envelopes are never
-/// time-purged — at-least-once keeps unconfirmed rows alive.
+/// Stale-purge cutoff (hours), ticket-phase rows only — recoverable from `tickets.phase`. Non-phase
+/// jobs and pending envelopes are never time-purged (at-least-once).
 pub const PURGE_CUTOFF_HOURS: i64 = 8;
 
-// Only the columns actually read by the scan paths are copied into memory; caller
-// identity is re-queried on demand by `job_caller`. The DB schema columns stay as-is.
+// Only the columns the scan paths read are copied; caller identity is re-queried.
 
 #[derive(Debug, Clone)]
 pub(crate) struct JobRow {
@@ -122,32 +96,25 @@ pub(crate) struct JobRow {
     pub workspace_name: String,
     pub retry_count: i64,
     pub ticket_id: Option<String>,
-    /// The caller agent's stable session pin for a sync implement job; NULL for every
-    /// async/boot-resumed job.
+    /// The caller's session pin for a sync implement job; NULL when async.
     pub caller_agent_id: Option<String>,
-    /// Explicit dispatch mode (see [`JobMode`]) — the `caller_agent_id` discriminator.
     mode: JobMode,
     /// The absolute folder a delegated round runs in; `None` = the caller's workspace.
     pub exec_dir: Option<String>,
-    /// The row's `created_at` — the anchor the caller's resume-completion step
-    /// compares against its own frame row to tell a round THIS frame dispatched
-    /// from the leftover of an earlier one.
+    /// `created_at` — compared with the caller's frame row to tell its round from a leftover.
     pub created_at: String,
 }
 
-/// A row of the `agents` table. Carries the slot `idx` (in addition to the
-/// status/outcome/task) so the slot-resume skeleton can reconstruct a round in
-/// place without re-deriving it from live ticket state.
+/// A row of the `agents` table, with the slot `idx` so resume can rebuild a round in place.
 #[derive(Debug, Clone)]
 pub(crate) struct AgentRow {
     pub idx: Option<i64>,
     pub agent_id: String,
-    /// The row's `agents.kind` label — the roster's cohort identity.
     pub kind: String,
     pub status: String,
     pub outcome: Option<String>,
     pub task: String,
-    /// The custom role that ran the slot, snapshotted at work time; `None` is the shipped role.
+    /// Custom role that ran the slot; `None` = shipped role.
     pub role_name: Option<String>,
 }
 
@@ -183,9 +150,7 @@ fn job_row_from(row: &Row) -> anyhow::Result<JobRow> {
         caller_agent_id: row.get(COL_JOB_CALLER_AGENT_ID)?,
         exec_dir: row.get(COL_JOB_EXEC_DIR)?,
         created_at: row.get(COL_JOB_CREATED_AT)?,
-        // Defensive fallback: the catalog entry that backfilled `jobs.mode` is retired, so
-        // nothing repairs a NULL or bogus value any more — treat it as async rather than
-        // dropping the job at boot.
+        // A NULL or bogus `jobs.mode` (nothing backfills it any more) reads as async, never a drop.
         mode: match row.get::<Option<String>>(COL_JOB_MODE)? {
             Some(s) => s.parse().unwrap_or_else(|e| {
                 warn!(mode = %s, error = %e, "Invalid jobs.mode — falling back to async");
@@ -229,19 +194,16 @@ fn pending_row_from(row: &Row) -> anyhow::Result<PendingJobRow> {
     })
 }
 
-// Each durable INSERT form has two producers — one lock-acquiring (conn), one
-// lock-held (TxGuard). The SQL const + params builder is the single source of truth
-// for the column set; call sites keep their own executor (never delegate a TxGuard
-// call to conn.execute — the guard already holds the mutex).
+// Two producers per INSERT — conn (lock-acquiring) and TxGuard (lock-held): never delegate a
+// TxGuard call to `conn.execute`.
 
-/// pending_jobs envelope INSERT — producers: `message_router::persist_pending`
-/// and `complete_job_with_envelope`.
+/// pending_jobs INSERT — producers: `message_router::persist_pending`,
+/// `complete_job_with_envelope`.
 pub(crate) const PENDING_JOB_INSERT_SQL: &str = "INSERT INTO pending_jobs \
      (id, target_agent_id, envelope, created_at) \
      VALUES (?1, ?2, ?3, ?4)";
 
-/// Build the pending_jobs INSERT params from a durable envelope, addressed by [`delivery_target`] —
-/// the one derivation, so a row's envelope and its address can never disagree.
+/// INSERT params from an envelope addressed by [`delivery_target`] — one derivation.
 pub(crate) fn pending_job_params(
     id: &str,
     envelope: &AgentJob,
@@ -253,15 +215,11 @@ pub(crate) fn pending_job_params(
     Ok([id.into(), target.into(), envelope_json.into(), now.into()])
 }
 
-/// agents roster INSERT — producers: `spawn_job`'s roster loop, the pipeline's
-/// `insert_round_slots`, `open_handover_record`, `attach_conversation` and `upsert_job_agent`.
-/// Status is the literal 'launched'.
+/// agents roster INSERT; the SQL fixes status = 'launched'.
 pub(crate) const AGENT_INSERT_SQL: &str = "INSERT INTO agents \
      (job_id, agent_id, kind, idx, status, task, role_name) \
      VALUES (?1, ?2, ?3, ?4, 'launched', ?5, ?6)";
 
-/// Build the agents roster INSERT params (status is fixed by the SQL). `role_name` names the
-/// custom role that runs the slot and is `None` for the shipped role.
 pub(crate) fn agent_params(
     job_id: &str,
     agent_id: &str,
@@ -280,30 +238,23 @@ pub(crate) fn agent_params(
     ]
 }
 
-/// Optional kind-specific child row inserted in the SAME tx as the job row
-/// (jobs + agents + child are one atomic unit — a crash between a jobs+agents commit
-/// and a later child insert would otherwise leave a resumable job without its child).
-/// The shared helper takes the child explicitly (never branching on `kind`).
+/// Kind-specific child row in the SAME tx as the job row — a crash between would leave a resumable
+/// job without its child.
 #[derive(Debug, Clone)]
 pub(crate) enum SpawnChild {
-    /// Pure kind marker — no child row (resume reads the jobs row alone).
+    /// Pure kind marker — no child row.
     Analyze,
-    /// Pure kind marker — no child row. The single worker's roster row holds the
-    /// dispatched task; the job row holds the caller identity for resume delivery.
+    /// Pure kind marker — no child row; the roster row holds the dispatched task.
     Implement,
     /// research_jobs (id, state).
     Research,
-    /// A research-run cleanup Sanitation agent. No child row: the jobs row's `task` holds
-    /// the cleanup prompt, and the row id == the run id (folder name) so the row holds the
-    /// run folder until the cleanup completes (folder first, row last).
+    /// Cleanup agent: no child row, and the row id == the run id holds the folder until done —
+    /// folder first, row last, so the row's presence proves the folder is there.
     ResearchCleanup,
-    /// A periodic temp cleaner Sanitation agent (see `crate::temp`). No child row: the jobs row's
-    /// `task` holds the prompt. Leftover rows are terminalized at boot (never resumed) — the
-    /// cleaner's ephemeral workspace is never a managed workspace.
+    /// A periodic temp cleaner (see `crate::temp`); leftovers are terminalized at boot, never
+    /// resumed.
     TempCleanup,
-    /// A per-phase ticket job: `jobs.kind` = `phase.as_ref()` (the single state-machine
-    /// authority), `jobs.ticket_id` = the ticket. One short-lived job per phase; roster
-    /// grows during the phase, and the job is deleted when the phase completes or resets.
+    /// A per-phase ticket job, deleted when the phase completes or resets.
     Phase {
         phase: TicketPhase,
         ticket_id: String,
@@ -311,8 +262,7 @@ pub(crate) enum SpawnChild {
 }
 
 impl SpawnChild {
-    /// The `jobs.kind` value — one kind per child row (Analyze is the pure-marker
-    /// exception). Deriving kind here closes the drift window of a mismatched pair.
+    /// The `jobs.kind` value — one per child row (Analyze is the pure-marker exception).
     #[must_use]
     pub fn kind_str(&self) -> &'static str {
         match self {
@@ -321,9 +271,7 @@ impl SpawnChild {
             Self::Research => "research",
             Self::ResearchCleanup => "research_cleanup",
             Self::TempCleanup => "temp_cleanup",
-            // A phase job is named after its phase (`jobs.kind` mirrors
-            // `tickets.phase`, the sole running truth); only the working phases
-            // are spawnable, so anything else is a caller bug worth a refusal.
+            // Only working phases are spawnable, so anything else is a caller bug.
             Self::Phase { phase, .. } => {
                 assert!(
                     crate::pipeline::board::WORKING_PHASES.contains(phase),
@@ -336,28 +284,24 @@ impl SpawnChild {
     }
 }
 
-/// The dispatch metadata a job row carries beyond its identity and roster.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Dispatch<'a> {
-    /// The session that runs a sync dispatch inline; its presence is what makes `mode = 'sync'`.
+    /// Makes `mode = 'sync'`.
     pub caller: Option<&'a str>,
-    /// The dispatching session a waiting stage records for its round's result (see
-    /// [`is_awaited_session`]); `None` for every round nobody waits for.
+    /// The session a waiting stage records for its round's result (see [`is_awaited_session`]).
     pub target: Option<&'a str>,
     /// The round's execution directory, so a restart resumes there.
     pub exec_dir: Option<&'a str>,
     /// The custom role's launch, so a resume rebuilds its branch envelope.
     pub custom: Option<&'a crate::Launch>,
-    /// A chain step's chain, so a restart resumes the same chain.
     pub chain: Option<&'a crate::launch::Chain>,
     /// The schema the answer must come back as, re-run by a resume.
     pub extract: Option<&'a crate::extract::Extract>,
-    /// The caller asked that its result be delivered nowhere. Durable on the row so no restart
-    /// path can deliver what the caller refused (see [`AgentJob::suppressed`]).
+    /// The caller asked for no delivery — durable, so no restart can deliver it.
     pub suppressed: bool,
 }
 
-/// `jobs.ticket_id` for a spawn child — `Some` only for ticket phase jobs.
+/// `jobs.ticket_id` — `Some` only for ticket phase jobs.
 #[must_use]
 fn child_ticket_id(child: &SpawnChild) -> Option<&str> {
     match child {
@@ -366,15 +310,8 @@ fn child_ticket_id(child: &SpawnChild) -> Option<&str> {
     }
 }
 
-/// Spawn a job with its pre-generated agent roster in ONE transaction. MUST commit
-/// before the agent's first session write. The kind is derived from the child via
-/// [`SpawnChild::kind_str`]; a row for a cancelled analyze round is never committed.
-///
-/// `dispatch` carries what the row records beyond its identity and roster: a chain step's chain —
-/// or the schema its answer must come back as — so a restart resumes the same chain, or knows what
-/// the answer was asked to look like and runs the transformation again (fail-open: a replay can
-/// still forward the answer unchanged); and the dispatching session an awaited round's result is
-/// delivered into (see [`is_awaited_session`]).
+/// Spawn a job with its pre-generated roster in ONE transaction, committed before the agent's first
+/// session write. A cancelled analyze round commits no row.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn spawn_job(
     conn: &Connection,
@@ -402,16 +339,13 @@ pub(crate) async fn spawn_job(
         dispatch,
     )
     .await?;
-    // Manual-cancel gate INSIDE the tx (after the INSERT, before the commit), scoped to the
-    // child a cancel action can name: the tx holds the single-writer lock, so a dispatch
-    // whose row write races the cancel either observes the fired signal here — the row is
-    // never committed — or commits first and the cancel sweep's DELETE serializes behind
-    // this tx. A cancellation and the analyze row can therefore never both stand. Every
-    // other child keeps its dispatch unbounded by cancel signals — a research run's id, for
-    // one, is reused by the cleanup row its cancelled-run handoff still has to write.
+    // Manual-cancel gate INSIDE the tx, scoped to the child a cancel can name: the tx holds the
+    // single-writer lock, so a racing cancel either fires here (nothing committed) or its sweep
+    // DELETE serializes behind this tx — both can never stand. Every other child is unbounded by
+    // cancel signals: a research run's id, for one, is reused by the cleanup row its cancelled-run
+    // handoff still has to write.
     if matches!(child, SpawnChild::Analyze) && crate::stop::cancelled(id) {
-        // Rolled back HERE rather than left to the guard's drop: a cancellation that abandons
-        // its own write leaves no deferred-cleanup WARN behind and no dangling transaction.
+        // Rolled back HERE, not left to the guard's drop: no deferred-cleanup WARN, no dangling tx.
         tracing::info!(job = %id, "Job dispatch rolled back — round cancelled");
         tx.rollback().await?;
         return Ok(());
@@ -420,9 +354,7 @@ pub(crate) async fn spawn_job(
     Ok(())
 }
 
-/// The jobs-row INSERT + agent-roster loop + child-row match, run inside a live
-/// transaction (`tx`). Extracted from [`spawn_job`] so callers that already hold a
-/// handoff transaction reuse the exact row model. Does NOT commit.
+/// The jobs INSERT + roster loop + child match inside a live tx; does NOT commit.
 #[expect(clippy::too_many_arguments)]
 async fn insert_job_tx(
     tx: &TxGuard<'_>,
@@ -438,30 +370,25 @@ async fn insert_job_tx(
 ) -> Result<()> {
     let kind = child.kind_str();
     let ticket_id = child_ticket_id(child);
-    // The mode is derived from the caller pin (sync ⇔ pin present). A sync dispatch
-    // without a pin resolves to mode=async, preserving the replaced NULL-sentinel behavior.
+    // Mode derives from the caller pin (sync ⇔ pin present).
     let mode = if dispatch.caller.is_some() {
         JobMode::Sync
     } else {
         JobMode::Async
     };
-    // JSON for the custom-role launch the round was dispatched by (`NULL` for built-in
-    // callers) — read back by `job_caller` on boot resume.
+    // JSON of the custom-role launch (`NULL` for built-in callers), read back by `job_caller`.
     let custom_launch_json = dispatch
         .custom
         .map(serde_json::to_string)
         .transpose()
         .context("serialize jobs.custom_launch")?;
-    // The chain this round is a step of, read back on resume so the answer is handed on instead
-    // of delivered to the caller.
+    // The chain this round is a step of, so a resume hands the answer on instead of delivering.
     let chain_json = dispatch
         .chain
         .map(serde_json::to_string)
         .transpose()
         .context("serialize jobs.chain")?;
-    // The schema this round's answer must come back as, read back on resume so the round still
-    // knows what was asked of it and runs the transformation again — fail-open, so a replay can
-    // still forward the answer unchanged.
+    // The answer's schema, so a resume runs the transformation again (fail-open).
     let extract_json = dispatch
         .extract
         .map(serde_json::to_string)
@@ -529,36 +456,27 @@ pub(crate) struct NewAgent {
     pub task: String,
 }
 
-/// The `jobs.kind` of a command-line handover's record row: the one turn that answers it.
+/// The `jobs.kind` of a handover's record row: the one turn that answers it.
 pub(crate) const TURN_KIND: &str = "turn";
 
-/// The `jobs.kind` of a chain's own record row.
 pub(crate) const CHAIN_KIND: &str = "chain";
 
-/// The `jobs.kind` of a durable worker round's row: the work row a boot resume re-drives, and — once
-/// settled — the record the id `send` printed answers.
+/// A worker round's row: work a boot resume re-drives, and once settled the record.
 pub(crate) const IMPLEMENT_KIND: &str = "implement";
 
-/// The kinds whose row is the durable record of one handover handed to an agent, as the SQL list
-/// every record read and write carries. Every other kind shares the `jobs` table as scheduling state
-/// only, is converted to its envelope or deleted when it ends, and has no record.
+/// Kinds whose row is the durable record of one handover; the SQL list every read and write
+/// carries.
 const RECORD_KINDS_SQL: &str = "'turn', 'chain', 'implement'";
 
-/// The record kinds that are receipts only: no work hangs off their row, so the interrupted-record
-/// sweep and the purge own them outright. An [`IMPLEMENT_KIND`] row is work while it is `launched`.
+/// Receipt-only kinds: no work hangs off the row, so the sweep and the purge own it.
 const RECEIPT_KINDS_SQL: &str = "'turn', 'chain'";
 
-/// The `WHERE` fragment that keeps only work still able to move: a settled record is a record, not
-/// work, and every work row is deleted or converted when it ends.
+/// The `WHERE` fragment keeping only work still able to move — a settled record is not work.
 const ACTIVE_STATUSES_SQL: &str = "status NOT IN ('done', 'done_no_answer', 'stopped', 'failed')";
 
-/// Open the record row a command-line handover's id answers: the `jobs` row itself, kind `turn`,
-/// plus the one roster row naming the conversation that will hold its answer. Written after the
-/// handover is durable and before its work leaves, so a completion that arrives first cannot be
-/// missed, and a re-issued handover finds the row it already has.
-///
-/// The message's text is deliberately absent: the envelope and the conversation already hold it, and
-/// a record of what happened has no business keeping a third copy.
+/// Open the record row a handover's id answers: the `jobs` row (kind `turn`) plus the roster row
+/// naming the conversation that will hold its answer, written after the handover is durable and
+/// before its work leaves, so a completion that arrives first cannot be missed.
 pub(crate) async fn open_handover_record(
     id: &str,
     job: &AgentJob,
@@ -566,8 +484,7 @@ pub(crate) async fn open_handover_record(
 ) -> Result<()> {
     let conn = &crate::session::store().conn;
     let now = db::now();
-    // The schema the handover asked its answer to match rides on the row, so the answer's shape is
-    // derived from what was actually asked for.
+    // The schema the handover asked for, so the answer's shape derives from the ask.
     let extract_json = job
         .answer_extract()
         .map(serde_json::to_string)
@@ -604,10 +521,8 @@ pub(crate) async fn open_handover_record(
     Ok(())
 }
 
-/// Open a chain's own record row: kind `chain`, keyed by the chain's id (its content), with the
-/// chain's length on it. A re-issued identical chain is a new run of the same chain, so it re-arms
-/// the row it already has — `launched` again, with no reason and a fresh answer window. Only a chain
-/// re-arms its creation time: every other handover has a fresh id and a fresh row.
+/// Open a chain's record row: kind `chain`, keyed by the chain's id, with its length. A re-issued
+/// identical chain re-arms the row it has. Only a chain re-arms its creation time.
 pub(crate) async fn open_chain_record(chain: &crate::launch::Chain) -> Result<()> {
     let chain_steps = i64::try_from(chain.total()).ok();
     let now = db::now();
@@ -632,11 +547,9 @@ pub(crate) async fn open_chain_record(chain: &crate::launch::Chain) -> Result<()
     )
     .await
     .with_context(|| format!("failed to open the chain record {}", chain.id))?;
-    // The re-arm, in the same tx: the row may be the previous run's, settled with a reason, an
-    // older answer window and the previous run's answer. A run in flight must never show the last
-    // one's answer, and its answering conversation's roster row must claim the work is running
-    // again — the run's own `attach_conversation` is `ON CONFLICT DO NOTHING` and would leave the
-    // finished row alone.
+    // The re-arm, in the same tx: a run in flight must never show the previous run's answer, and
+    // its roster row must claim the work is running again — `attach_conversation` is `ON CONFLICT
+    // DO NOTHING`.
     tx.execute(
         "UPDATE jobs SET status = ?2, reason = NULL, answer = NULL, chain_steps = ?3, \
          suppressed = ?4, created_at = ?5, updated_at = ?5 WHERE id = ?1",
@@ -660,9 +573,8 @@ pub(crate) async fn open_chain_record(chain: &crate::launch::Chain) -> Result<()
     Ok(())
 }
 
-/// Name the conversation that holds a record row's answer: the chain's final step, whose assistant
-/// message IS the chain's answer, and the schema that step asked its answer to match. One roster row
-/// per conversation, so a replayed finish is a no-op.
+/// Name the conversation holding a record's answer — the chain's final step — and its schema. One
+/// roster row per conversation, so a replayed finish is a no-op.
 pub(crate) async fn attach_conversation(
     job_id: &str,
     agent_id: &str,
@@ -690,27 +602,23 @@ pub(crate) async fn attach_conversation(
     Ok(())
 }
 
-/// How long a settled record row is kept after it settles — or after it was opened, when it never
-/// settled.
+/// How long a settled record is kept after it settles, or after it was opened.
 pub const RECORD_RETENTION_HOURS: i64 = 24;
 
-/// What a record left `launched` by a stopped process is told: the handover never got its answer.
+/// What a record left `launched` by a stopped process is told.
 const STOPPED_MID_FLIGHT: &str = "the product stopped before this handover's answer was delivered";
 
-/// How many expired records one delete removes: the core store is one shared writer, so the sweep
-/// bounds itself rather than holding the connection through a long pass.
+/// Records one delete removes: the store is one shared writer, so the sweep bounds itself.
 const RECORD_PURGE_BATCH: i64 = 500;
 
-/// The pause between two purge batches, so a backlog cannot monopolise the connection.
+/// The pause between batches, so a backlog cannot monopolise the connection.
 const RECORD_PURGE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// How long one sweep may keep deleting before it yields to the next one, checked between batches.
-/// A backlog too large for one sweep is drained over several of them.
+/// How long one sweep may keep deleting before yielding, checked between batches.
 const RECORD_PURGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A command-line handover's acknowledgement: its own words, plus the id it printed — the shape an
-/// analysis dispatch already uses, so a script has one thing to hold and one thing to ask about. An
-/// agent's own `send` and the one-way `guest` address open no record, so they print no id.
+/// A handover's acknowledgement: its own words plus the id it printed. An agent's own `send` and
+/// the `guest` address open no record, so they print no id.
 #[must_use]
 pub(crate) fn acknowledged(answer: String, id: Option<&str>) -> String {
     match id {
@@ -719,11 +627,8 @@ pub(crate) fn acknowledged(answer: String, id: Option<&str>) -> String {
     }
 }
 
-/// The clause a handover's acknowledgement closes with: what becomes of its answer. `delivering` is
-/// the promise a delivering handover makes (`None` when the dispatch is its own arrival), and
-/// `answer` names it in the sentence — "its answer", or "its final answer" for a chain. A suppressed
-/// handover promises nothing and points at the record's id instead. One definition, so no
-/// acknowledgement can promise a delivery the caller refused.
+/// The clause an acknowledgement closes with: what becomes of the answer. A suppressed handover
+/// promises nothing and points at the record's id instead.
 #[must_use]
 pub(crate) fn arrival(suppressed: bool, answer: &str, delivering: Option<&str>) -> String {
     match (suppressed, delivering) {
@@ -735,18 +640,13 @@ pub(crate) fn arrival(suppressed: bool, answer: &str, delivering: Option<&str>) 
 
 /// Settle a `launched` record: what became of the handover, the reason when there is one, and the
 /// answer it produced. Only a `launched` row moves, so a later turn under the same id cannot
-/// overwrite a report already made. `selector` names the row — its id, or the conversation whose
-/// roster names it.
+/// overwrite a report already made.
 ///
-/// The answer IS stored here, on purpose: a script that started a job has no other addressable
-/// place to read its outcome, and reading the board store directly is what the product must never
-/// ask of one (the reversal is recorded in entry `94` of the migration catalog, where the column
-/// arrived). What is stored is the bare text the recipient would have received — after extraction,
-/// before any envelope — never the conversation's own payload, which carries the model's private
-/// reasoning and a replay frame.
-///
-/// The roster row that names the answering conversation is settled in the same transaction, so a
-/// finished turn can never be left claiming the work is still running.
+/// The answer IS stored here because a script has no other addressable place to read its outcome;
+/// it is the bare text the recipient would have received, never the conversation's payload with its
+/// reasoning and replay frame. `selector` names the row — its id, or the conversation whose
+/// roster names it — and the roster row naming the answering conversation is settled in the same
+/// transaction, so a finished turn never claims the work is still running.
 async fn settle_where(
     selector: &str,
     key: &str,
@@ -798,21 +698,14 @@ pub(crate) async fn settle_record(id: &str, state: Outcome, reason: Option<&str>
     settle_where("id = ?1", id, state, reason, None).await;
 }
 
-/// Settle a record with the answer it produced — the bare text the recipient would have received,
-/// after extraction and before any envelope wrapped around it. `None` is a record that finished
-/// with nothing to report.
+/// Settle a record with the answer it produced; `None` means it finished with nothing to say.
 pub(crate) async fn settle_record_answered(id: &str, state: Outcome, answer: Option<&str>) {
     settle_where("id = ?1", id, state, None, answer).await;
 }
 
-/// Settle the record whose conversation is `agent_id` — keyed by the conversation instead of the id.
-/// A recovered session knows only its own agent id, so this is how an answer that arrives through a
-/// recovery settles the handover it answers. Only a recovery retry turn calls this: every ordinary
-/// turn knows the ids of the records it answers ([`turn_record_ids`](crate::agent::message_router)),
-/// and the conversation-keyed write scans `agents` with no index to help it. Only a record whose
-/// envelope is already gone can be settled this way: that is the handover whose message landed and
-/// whose answer is still coming. Every other turn shares its conversation with the handovers queued
-/// behind it, and settling by the conversation would end theirs before their message was answered.
+/// Settle the record whose conversation is `agent_id` — how a recovery settles its handover. Only a
+/// recovery retry turn calls this, and only for a record whose envelope is already gone: settling
+/// by conversation would end the handovers queued behind it.
 pub(crate) async fn settle_conversation(
     agent_id: &str,
     state: Outcome,
@@ -830,25 +723,16 @@ pub(crate) async fn settle_conversation(
     .await;
 }
 
-/// A handover the router refused to run has no answer coming, so its record must not read as
-/// launched for a day. `None` — a job that was never a command-line handover — records nothing.
+/// A refused handover has no answer coming, so its record must not read as launched.
 pub(crate) async fn settle_dropped(pending_job_id: Option<&str>, reason: &str) {
     if let Some(id) = pending_job_id {
         settle_record(id, Outcome::Failed, Some(reason)).await;
     }
 }
 
-/// Whether the handover whose answering conversation is `agent_id` asked that its result be
-/// delivered nowhere. Dead-session recovery re-runs a turn it knows only by its agent id, so this is
-/// how the caller's choice survives into the retry: no restart path may deliver what the caller
-/// refused.
-///
-/// The record is the newest one naming this conversation whose message has already landed (its
-/// durable envelope is gone) and which is still running — the same rule
-/// [`settle_conversation`] settles by, because a continuous role's conversation answers one handover
-/// after another and the handovers queued behind the dead turn are still waiting, not answering.
-/// `false` when no such record stands — an ordinary agent's turn is nobody's handover, and a turn
-/// that died outside one has nothing to attribute.
+/// Whether the handover whose answering conversation is `agent_id` asked for no delivery — how the
+/// caller's choice survives into a recovery retry. The record is the newest one naming this
+/// conversation whose message has landed and which is still running.
 pub(crate) async fn suppressed_for_conversation(agent_id: &str) -> Result<bool> {
     let suppressed = crate::session::store()
         .conn
@@ -864,13 +748,8 @@ pub(crate) async fn suppressed_for_conversation(agent_id: &str) -> Result<bool> 
     Ok(suppressed.is_some_and(|suppressed| suppressed != 0))
 }
 
-/// The last assistant message of the conversations this record dispatched, created after the record
-/// was opened: the answer, as the conversation holds it. `None` when no conversation has answered
-/// yet, or when the answer is blank — a finished turn with nothing to report.
-///
-/// This is the boot recovery's COMPLETION PROBE only, never what a record stores: a session row
-/// holds the provider's own payload (private reasoning and a replay frame included), while a
-/// record keeps the bare text its recipient would have received ([`settle_where`]).
+/// The last assistant message of the conversations this record dispatched, created after it was
+/// opened. COMPLETION PROBE only: a record keeps the bare text, not the payload.
 async fn record_answer(id: &str, created_at: &str) -> Result<Option<String>> {
     let answer = crate::session::store()
         .conn
@@ -885,10 +764,8 @@ async fn record_answer(id: &str, created_at: &str) -> Result<Option<String>> {
     Ok(answer.filter(|answer| !answer.trim().is_empty()))
 }
 
-/// The one existence probe: does the row answering `question` still exist? `question` is what the
-/// row would prove, phrased as a question ("does a handover's work still stand"), and it is also
-/// what the one warning a failed read produces names. `None` is that failure: a read that failed
-/// proves nothing, so the caller decides which side to take.
+/// The one existence probe: does the row answering `question` still exist? `None` is a read that
+/// failed, which proves nothing — the caller decides which side to take.
 async fn row_answers(
     question: &str,
     sql: &str,
@@ -907,19 +784,16 @@ async fn row_answers(
     }
 }
 
-/// The question [`row_answers`] is asked about a queued envelope, and the statement that answers it.
+/// The question [`row_answers`] asks about a queued envelope, and the statement answering it.
 const QUEUED_ENVELOPE_QUESTION: &str = "does a queued envelope still stand";
 const QUEUED_ENVELOPE_SQL: &str = "SELECT 1 FROM pending_jobs WHERE id = ?1 LIMIT 1";
 
-/// Settle every record a previous process left `launched`, so nothing reads as running forever: done
-/// when the conversation holds the answer, failed when the handover never got one, and left alone
-/// while its work still stands — an envelope still queued, or a message that landed unanswered and
-/// so is dead-session recovery's to answer. Runs BEFORE the boot replay, so a drained handover keeps
-/// its record and is completed by the replay. A chain's record is left alone while any step still
-/// has its record, because the step that is still running is what the replay resumes.
+/// Settle every record a previous process left `launched`: done when the conversation holds the
+/// answer, failed when it never got one, left alone while its work still stands. Runs BEFORE the
+/// boot replay, so a drained handover is completed by it.
 pub async fn settle_interrupted_records() {
-    // Only the receipt kinds: an `implement` row is work, and the boot scan that runs after this
-    // sweep is what resumes it. Settling it here would fail a round the replay is about to run.
+    // Only the receipt kinds: an `implement` row is work, and the boot scan after this sweep
+    // resumes it.
     let rows = match crate::session::store()
         .conn
         .query(
@@ -953,16 +827,13 @@ pub async fn settle_interrupted_records() {
                 continue;
             }
             Ok(None) => {}
-            // A read that failed proves nothing, so the record is left as it is.
             Err(_) => continue,
         }
-        // A read failure proves nothing, so the record is left `launched`.
         let in_flight = match chain_steps {
             Some(steps) => chain_has_records(&id, 1..=steps).await != Some(false),
-            // A message that landed unanswered is what dead-session recovery answers, and that
-            // answer settles this record; otherwise the handover's own envelope is what the replay
-            // runs. Failing a record either of them will answer would be the record contradicting
-            // the conversation.
+            // A message that landed unanswered is dead-session recovery's to answer, and its answer
+            // settles this record; failing a record either will answer would contradict the
+            // conversation.
             None => {
                 match row_answers(
                     "does a handover's conversation still stand",
@@ -972,8 +843,8 @@ pub async fn settle_interrupted_records() {
                 )
                 .await
                 {
-                    // The message never landed: only its queued envelope can still answer it, and
-                    // a failed read proves nothing — both leave the record alone.
+                    // The message never landed: only its queued envelope can still answer it, and a
+                    // failed read proves nothing — both leave the record alone.
                     Some(false) => row_answers(
                         QUEUED_ENVELOPE_QUESTION,
                         QUEUED_ENVELOPE_SQL,
@@ -991,17 +862,16 @@ pub async fn settle_interrupted_records() {
     }
 }
 
-/// Delete the record rows past their retention: settled before `cutoff`, or a receipt opened before
-/// it and never settled — `updated_at` moves on both, so one bound covers each. A launched
-/// [`IMPLEMENT_KIND`] row is work the unpause or the boot resume still re-drives, so it stays.
-/// `cutoff` is an RFC 3339 timestamp, the shape `db::now()` writes.
+/// Delete records past their retention: settled before `cutoff`, or opened before it and never
+/// settled — `updated_at` moves on both, so one bound covers each. A launched [`IMPLEMENT_KIND`]
+/// row is work, so it stays. `cutoff` is an RFC 3339 timestamp, the shape `db::now()` writes.
 pub async fn purge_expired_records(cutoff: String) -> Result<u64> {
     let conn = &crate::session::store().conn;
     let deadline = std::time::Instant::now() + RECORD_PURGE_BUDGET;
     let mut total = 0u64;
     loop {
-        // Turso 0.8.3 cannot parse `DELETE … LIMIT`, so the bound is an id subquery. The `agents`
-        // rows go with the job's own (the schema's cascade).
+        // Turso 0.8.3 cannot parse `DELETE … LIMIT`, so the bound is an id subquery. `agents` rows
+        // go with the job's own (the schema's cascade).
         let deleted = conn
             .execute(
                 &format!(
@@ -1017,8 +887,8 @@ pub async fn purge_expired_records(cutoff: String) -> Result<u64> {
         if deleted == 0 || std::time::Instant::now() >= deadline {
             break;
         }
-        // A drain or a stop ends the sweep between batches rather than through the task's
-        // cancellation: the next one starts where this left off.
+        // A drain or a stop ends the sweep between batches rather than through cancellation: the
+        // next one starts where this left off.
         if !crate::shutdown::sleep_or_shutdown_or_drain(RECORD_PURGE_PAUSE).await {
             break;
         }
@@ -1026,11 +896,8 @@ pub async fn purge_expired_records(cutoff: String) -> Result<u64> {
     Ok(total)
 }
 
-/// Checkpoint a job row: bump retry_count and touch `updated_at` (a recency marker —
-/// the phase-only purge keys off it).
+/// Checkpoint a job row: bump retry_count and touch `updated_at`, the purge's recency key.
 async fn checkpoint_job(conn: &Connection, id: &str, retry_count: i64) -> Result<()> {
-    // Boot resume re-arms the row unconditionally — status is reset to Launched
-    // regardless of its prior value.
     let status = Outcome::Running;
     let now = db::now();
     conn.execute(
@@ -1042,8 +909,7 @@ async fn checkpoint_job(conn: &Connection, id: &str, retry_count: i64) -> Result
     Ok(())
 }
 
-/// Write one agent's terminal outcome (agents.outcome per-agent at round collection —
-/// no read-modify-write race).
+/// Write one agent's terminal outcome per-agent at round collection — no read-modify-write.
 pub(crate) async fn write_agent_outcome(
     conn: &Connection,
     job_id: &str,
@@ -1063,23 +929,20 @@ pub(crate) async fn write_agent_outcome(
 /// What a round's completion decided about its result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueueOutcome {
-    /// The envelope is queued (a record kind keeps its row as the record of the handover).
+    /// The envelope is queued (a record kind keeps its row as the record).
     Queued,
-    /// The round's own row was already gone when its result was written — its stage ended, or the
-    /// cancel sweep had already removed it — so nothing was queued and the result is dropped.
+    /// The round's own row was already gone, so nothing was queued and the result is dropped.
     RoundGone,
-    /// The round's cancel fired while its result was being written: the row is kept for the cancel
-    /// sweep, and the result is dropped.
+    /// The round's cancel fired while its result was written: the row stays for the sweep, the
+    /// result is dropped.
     Cancelled,
 }
 
-/// Complete a job whose result is a durable envelope: ONE tx — INSERT pending_jobs (id = source
-/// jobs.id), settle a record kind with the round's own verdict, and DELETE every other kind's row.
-/// Exactly-once persistence boundary; [`QueueOutcome`] says what became of the result.
-///
-/// A failed INSERT rolls the tx back and keeps the round's row, so a boot resume delivers the
-/// envelope again. A caller that waits for the result releases that row instead — it is the wait's
-/// proof of work — and logs the failure; every other caller routes the envelope best-effort.
+/// Complete a job whose result is a durable envelope in ONE tx: INSERT pending_jobs (id = source
+/// jobs.id), settle a record kind with the round's verdict, DELETE other kinds' rows. A failed
+/// INSERT rolls back and keeps the round's row, so a boot resume delivers again — a caller that
+/// waits for the result releases that row instead (it is the wait's proof of work), and
+/// [`QueueOutcome`] says what became of the result.
 pub(crate) async fn complete_job_with_envelope(
     conn: &Connection,
     job_id: &str,
@@ -1089,10 +952,9 @@ pub(crate) async fn complete_job_with_envelope(
 ) -> Result<QueueOutcome> {
     let now = db::now();
     let tx = conn.begin_tx().await?;
-    // The round's row is what keeps its result wanted: a stage that ended (or a cancel) removed
-    // it, and an envelope that outlived its round would be delivered into whatever run holds the
-    // address next. Both writers serialize on the one writing connection, so a row missing here is
-    // a decision already taken, never a race still in flight.
+    // The round's row is what keeps its result wanted: an envelope that outlived it would reach
+    // whatever run holds the address next. Both writers serialize on the one connection, so a
+    // missing row is a decision already taken.
     if tx
         .query("SELECT 1 FROM jobs WHERE id = ?1", params![job_id])
         .await
@@ -1102,9 +964,8 @@ pub(crate) async fn complete_job_with_envelope(
         tx.rollback().await?;
         return Ok(QueueOutcome::RoundGone);
     }
-    // A caller that asked for no delivery gets none: the result is never queued, so no restart can
-    // deliver it either. The record still settles with its answer below — suppressing delivery is
-    // not a failure, and never leaves the job running.
+    // A caller that asked for no delivery gets none: nothing is queued, so no restart can deliver
+    // it. The record still settles — suppressing delivery is not a failure.
     if !envelope.suppressed {
         tx.execute(
             PENDING_JOB_INSERT_SQL,
@@ -1113,15 +974,8 @@ pub(crate) async fn complete_job_with_envelope(
         .await
         .with_context(|| format!("failed to persist envelope for job {job_id}"))?;
     }
-    // The pending row is the durable record for an envelope kind, so the job row goes with it. A
-    // record kind stays as the record of the handover: settled with the round's own verdict from
-    // its roster row, so the id it printed and the roster never disagree — and removed later by
-    // [`purge_expired_records`]. The answer is stored beside the verdict, because the id the
-    // dispatch printed is the only address a script has to read it by ([`settle_where`]). Only a
-    // round that failed or was stopped keeps its reason, which is what a record of a handover that
-    // produced no answer is for. A roster row still `launched` carries no verdict yet (a round that
-    // panicked before it could checkpoint one), so the fallback stands for it and the reason stays
-    // NULL.
+    // The pending row is the durable record for an envelope kind, so the job row goes with it; a
+    // record kind stays, settled with the round's verdict and its answer, and is purged later.
     tx.execute(
         &format!(
             "UPDATE jobs SET status = COALESCE((SELECT status FROM agents WHERE job_id = ?1 \
@@ -1133,8 +987,7 @@ pub(crate) async fn complete_job_with_envelope(
     )
     .await
     .with_context(|| format!("failed to settle job {job_id}"))?;
-    // The roster row naming the answering conversation stops claiming the work is running: this
-    // path settles the record from the roster, so it owns that row too.
+    // This path settles the record from the roster, so it also settles the roster row.
     tx.execute(
         "UPDATE agents SET status = (SELECT status FROM jobs WHERE id = ?1) \
          WHERE job_id = ?1 AND kind = 'turn' AND status = 'launched'",
@@ -1148,12 +1001,9 @@ pub(crate) async fn complete_job_with_envelope(
     )
     .await
     .with_context(|| format!("failed to terminalize job {job_id}"))?;
-    // Manual-cancel gate INSIDE the tx (after the INSERT, before the commit): the tx
-    // holds the single-writer lock, so a cancel that fired after the caller's
-    // pre-completion check is still observed here and rolls the tx back — the pending row
-    // is never committed and the job row survives for the cancel sweep, whose DELETE then
-    // serializes behind this tx. Job kinds that never register a cancel signal (a worker
-    // round) keep their unbounded completion.
+    // Manual-cancel gate INSIDE the tx: the tx holds the single-writer lock, so a cancel that fired
+    // after the caller's pre-completion check is still seen here and rolls back. Kinds with no
+    // cancel signal (a worker round) complete unbounded.
     if crate::stop::cancelled(job_id) {
         tracing::info!(job = %job_id, "Job completion rolled back — run manually cancelled");
         tx.rollback().await?;
@@ -1164,15 +1014,10 @@ pub(crate) async fn complete_job_with_envelope(
 }
 
 /// COMPLETE a durable analyze/research job in one tx: INSERT the pending_jobs envelope (id = job
-/// id) and DELETE the jobs row (see [`complete_job_with_envelope`]). Returns the envelope with
-/// `pending_job_id` set when the row persisted and cleared when nothing was queued — the round
-/// ended first, its cancel fired, or the write failed — so the caller routes it or not at all.
-///
-/// `custom` is the calling custom role's launch, written into the envelope so
-/// [`envelope_target`] resolves the custom branch; `target` is the dispatching session the round
-/// recorded, which decides the address the envelope is delivered to ([`delivery_target`]); and
-/// `answer` is the round's bare answer, after extraction and before the envelope wraps it, stored on
-/// a record kind so the id the dispatch printed can be read back.
+/// id) and DELETE the jobs row. `custom` is the calling role's launch, `target` the dispatching
+/// session, `answer` the bare answer stored on a record kind. The returned envelope carries
+/// `pending_job_id` when the row persisted and none when nothing was queued, so the caller routes
+/// it or not at all.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn complete_durable_job(
     job_id: &str,
@@ -1204,10 +1049,8 @@ pub(crate) async fn complete_durable_job(
         extract: None,
         suppressed,
     };
-    // A round that ended first (its stage dropped it, or a cancel removed it) queues nothing, and
-    // the result is dropped with it. A failed INSERT keeps the round's row, so the boot resume
-    // delivers the envelope again — except for a session that waits for it: that row is the wait's
-    // proof of work, so it is released here rather than left to hold the stage open forever.
+    // A round that ended first queues nothing. A failed INSERT keeps the round's row so the boot
+    // resume delivers again — except for a waiting session, whose row is released here.
     let address = delivery_target(&envelope, target);
     match complete_job_with_envelope(
         &crate::session::store().conn,
@@ -1246,11 +1089,8 @@ pub(crate) async fn complete_durable_job(
     envelope
 }
 
-/// Terminalize a job: DELETE the row entirely — CASCADE removes the agent roster and child rows; a
-/// no-op when the row is already absent. Safe for any jobs.kind. Ticket-phase call sites use it both
-/// on success (the phase body transitions the ticket and deletes its own short-lived job; the puller
-/// re-creates a fresh attempt on the next tick) and on hard-failure cleanup. Envelope kinds
-/// (analyze/research) are terminal only when the row is gone — the pending row IS the durable record.
+/// Terminalize a job: DELETE the row — CASCADE removes the roster and child rows. Envelope kinds
+/// are terminal only when the row is gone; the pending row IS the durable record.
 pub(crate) async fn terminalize_job(conn: &Connection, job_id: &str) -> Result<()> {
     conn.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])
         .await
@@ -1258,8 +1098,7 @@ pub(crate) async fn terminalize_job(conn: &Connection, job_id: &str) -> Result<(
     Ok(())
 }
 
-/// The envelope queued for `id`, with the address it is delivered to — no feature module
-/// hand-writes this table's shape. An unparsable envelope answers `None`: it addresses nothing.
+/// The envelope queued for `id` with its address. An unparsable envelope answers `None`.
 pub(crate) async fn pending_envelope(
     conn: &Connection,
     id: &str,
@@ -1288,8 +1127,7 @@ pub(crate) async fn pending_envelope(
     }
 }
 
-/// The analysis results queued for a waiting session, oldest first, as `(row id, content)`. A
-/// queued row of any other kind is not the wait's: it keeps its routed delivery.
+/// The analysis results queued for a waiting session, oldest first, as `(row id, content)`.
 pub(crate) async fn pending_analysis_results(
     target_agent_id: &str,
 ) -> Result<Vec<(String, String)>> {
@@ -1328,9 +1166,7 @@ pub(crate) async fn outstanding_rounds(target_agent_id: &str) -> Result<usize> {
         .unwrap_or(0))
 }
 
-/// End every round a session dispatched: fire its cancel signal, stop its agents and remove its
-/// rows. A round past its completion keeps nothing to remove, and one whose row the store will not
-/// delete is logged and left rather than aborting the rest. Returns how many rounds ended.
+/// End every round a session dispatched: fire its cancel, stop its agents, remove its rows.
 async fn cancel_rounds_for_session(target_agent_id: &str) -> Result<usize> {
     let conn = &crate::session::store().conn;
     let rows: Vec<(String, String)> = conn
@@ -1344,8 +1180,7 @@ async fn cancel_rounds_for_session(target_agent_id: &str) -> Result<usize> {
         .filter_map(|row| Some((row.get::<String>(0).ok()?, row.get::<String>(1).ok()?)))
         .collect();
     for (id, kind) in &rows {
-        // A deep run owns its folder until its own cancelled-exit handoff: its cancel keeps that
-        // handoff in charge instead of deleting the rows under it.
+        // A deep run owns its folder until its own cancelled-exit handoff.
         if kind == "research" {
             crate::research_cancel::cancel_research_run(id).await;
             continue;
@@ -1363,9 +1198,7 @@ async fn cancel_rounds_for_session(target_agent_id: &str) -> Result<usize> {
 }
 
 /// The one delete of a durable record, by exact id, in the caller's transaction: its queued
-/// envelope first (the boot replay would otherwise deliver it), then its `jobs` row (a surviving
-/// row would be resumed, and its deletion cascades the roster). Idempotent; a failure rolls the
-/// caller's transaction back.
+/// envelope first (the boot replay would otherwise deliver it), then its `jobs` row.
 pub(crate) async fn delete_records_tx(tx: &crate::db::TxGuard<'_>, ids: &[Value]) -> Result<()> {
     let placeholders = db::sql_in_placeholders(ids.len());
     for table in ["pending_jobs", "jobs"] {
@@ -1379,7 +1212,6 @@ pub(crate) async fn delete_records_tx(tx: &crate::db::TxGuard<'_>, ids: &[Value]
     Ok(())
 }
 
-/// [`delete_records_tx`] in a transaction of its own.
 pub(crate) async fn delete_records(conn: &Connection, ids: &[Value]) -> Result<()> {
     let tx = conn.begin_tx().await?;
     delete_records_tx(&tx, ids).await?;
@@ -1387,17 +1219,13 @@ pub(crate) async fn delete_records(conn: &Connection, ids: &[Value]) -> Result<(
     Ok(())
 }
 
-/// Remove a gone round's own durable state: its queued result and its `jobs` row.
 pub(crate) async fn delete_round_rows(conn: &Connection, job_id: &str) -> Result<()> {
     delete_records(conn, &[Value::from(job_id)]).await
 }
 
-// Sync caller-owned jobs are never purged by time — only the caller's /clear or the
-// deletion of the owning workspace abandons them. This is that path.
+// Sync caller-owned jobs are never purged by time — only /clear or workspace deletion.
 
-/// User-initiated /clear or session-row delete abandons the session's unfinished sync
-/// jobs before the session is deleted — no silent orphaning. CASCADE removes the roster
-/// rows; a sync implement job carries no run folders or pending envelopes.
+/// /clear or a session-row delete abandons the session's unfinished sync jobs first.
 #[expect(clippy::cast_possible_truncation)] // u64 row count fits usize on all supported targets
 pub(crate) async fn abandon_session_jobs(caller_agent_id: &str) -> Result<usize> {
     let conn = &crate::session::store().conn;
@@ -1416,10 +1244,8 @@ pub(crate) async fn abandon_session_jobs(caller_agent_id: &str) -> Result<usize>
     Ok(deleted as usize)
 }
 
-/// Atomic cancel-handoff row transition for a research run being cancelled: DELETE the research
-/// job row (and its pending envelope) and INSERT the `research_cleanup` row reusing id == run_id —
-/// in ONE tx, so the folder can never be orphaned and boot resume picks cleanup up. The reverse
-/// order is impossible (`jobs.id` is a PK).
+/// Atomic cancel handoff: DELETE the research job row and its pending envelope, INSERT the
+/// `research_cleanup` row reusing id == run_id, in ONE tx — the folder cannot be orphaned.
 pub(crate) async fn transition_research_to_cleanup(
     conn: &Connection,
     run_id: &str,
@@ -1450,13 +1276,9 @@ pub(crate) async fn transition_research_to_cleanup(
     Ok(())
 }
 
-/// Cancel the workspace's research/research_cleanup runs before its workspace-row deletion: fires
-/// each run's cancel signal, cancels its agents, then performs the cancelled-run cleanup handoff
-/// (a live orchestrator does its own). Returns the cancelled-run count; the remaining job rows are
-/// deleted by the CALLER's workspace-row transaction.
-///
-/// Known race: the handoff runs asynchronously for a live orchestrator, but the cleanup agent then
-/// uses the orchestrator's in-memory [`Workspace`] handle, so the folder is still released.
+/// Cancel the workspace's research runs before its workspace row goes: fire each cancel signal,
+/// cancel its agents, hand off the cleanup; remaining rows go with the CALLER's tx. Known race: the
+/// async handoff still uses the in-memory [`Workspace`], so the folder is freed.
 pub(crate) async fn abandon_workspace_research_runs(workspace_name: &str) -> Result<usize> {
     let conn = &crate::session::store().conn;
     let research_rows = conn
@@ -1475,17 +1297,12 @@ pub(crate) async fn abandon_workspace_research_runs(workspace_name: &str) -> Res
     Ok(cancelled)
 }
 
-// A sync implement job is owned by the caller session that launched it
-// (`jobs.caller_agent_id` = the caller's stable session pin). The JOBS ROW is
-// the source of truth for ownership. The caller's universal resume-completion
-// step locates every launched caller-owned job by this pin and slot-resumes it.
+// A sync implement job is owned by the caller session that launched it (`caller_agent_id` = its
+// session pin); the JOBS ROW is the truth.
 
-/// Launched sync implement jobs owned by `caller_agent_id` (the caller's stable session pin),
-/// newest first, awaiting the caller's resume-completion step. There is no freshness gate: a job is
-/// dropped only by explicit abandon. The caller scopes its BINDING to its own dangling frame
-/// ([`JobRow::created_at`]), so a pool entry that frame did not dispatch is abandoned. Only `send`'s
-/// worker round is a sync job — `analyze` is always asynchronous, and a row a previous build left
-/// is settled once by [`resumable_of`].
+/// Launched sync implement jobs owned by `caller_agent_id`, newest first, awaiting the caller's
+/// resume step. No freshness gate: only explicit abandon drops one, and the caller scopes its
+/// BINDING to its own dangling frame ([`JobRow::created_at`]).
 pub(crate) async fn find_owned_launched_jobs(
     conn: &Connection,
     caller_agent_id: &str,
@@ -1505,10 +1322,7 @@ pub(crate) async fn find_owned_launched_jobs(
     rows.iter().map(job_row_from).collect()
 }
 
-// A ticket phase job is a short-lived `jobs` row whose `kind` equals the ticket's
-// current phase and whose `ticket_id` links it to the ticket. `tickets.phase` is the
-// sole durable running truth; the job is created by the single puller when a ticket in
-// a working phase has no job, and deleted when the phase completes or is reset.
+// A phase job's `kind` is the ticket's current phase; `tickets.phase` is the sole running truth.
 
 /// A phase job id (kind = phase, ticket_id set).
 #[derive(Debug, Clone)]
@@ -1535,11 +1349,10 @@ pub(crate) async fn find_phase_job(
     .context("find ticket phase job")
 }
 
-/// Terminalize every launched phase job for a ticket (idempotent) so no launched row
-/// lingers until the stale purge, and end the ticket's stages with them.
+/// Terminalize every launched phase job for a ticket (idempotent), ending its stages too.
 pub(crate) async fn complete_ticket_phase_jobs(conn: &Connection, ticket_id: &str) -> Result<()> {
-    // Read the stage sessions before the rows go (a roster cascades with its job). A failed read
-    // costs the cleanup, never the terminalization: an orphaned session is swept by the next move.
+    // Read the stage sessions before the rows go (a roster cascades with its job); a failed read
+    // costs the cleanup only.
     let stages = match stage_sessions(conn, ticket_id).await {
         Ok(stages) => stages,
         Err(e) => {
@@ -1561,9 +1374,8 @@ pub(crate) async fn complete_ticket_phase_jobs(conn: &Connection, ticket_id: &st
     Ok(())
 }
 
-/// Every session of `ticket_id`'s stages: the members of its phase jobs' rosters — a verification
-/// cohort's ids carry the attempt's index and suffix and do not spell the ticket — and the sessions
-/// that dispatched a round or hold a result for it, which outlive the phase job they belonged to.
+/// Every session of `ticket_id`'s stages: its phase jobs' roster members plus rounds and results
+/// addressed to it.
 async fn stage_sessions(conn: &Connection, ticket_id: &str) -> Result<Vec<String>> {
     let mut sessions: Vec<String> = conn
         .query(
@@ -1576,8 +1388,8 @@ async fn stage_sessions(conn: &Connection, ticket_id: &str) -> Result<Vec<String
         .iter()
         .filter_map(|row| row.get::<String>(0).ok())
         .collect();
-    // A round or a queued result outlives its phase job, and only the parsed address proves which
-    // ticket it belongs to (a ticket id may itself carry `_`).
+    // A round or a queued result outlives its phase job, and only the parsed address proves the
+    // ticket (an id may carry `_`).
     let rows = conn
         .query(
             "SELECT target_agent_id FROM jobs WHERE target_agent_id IS NOT NULL \
@@ -1603,8 +1415,7 @@ async fn stage_sessions(conn: &Connection, ticket_id: &str) -> Result<Vec<String
     Ok(sessions)
 }
 
-/// End one stage session: its outstanding rounds are cancelled and its queued results removed, so a
-/// result arriving afterwards is dropped by the delivery rule.
+/// End one stage session: cancel its rounds and remove its queued results.
 pub(crate) async fn end_stage_session(agent_id: &str) {
     match cancel_rounds_for_session(agent_id).await {
         Ok(0) => {}
@@ -1628,23 +1439,20 @@ pub(crate) async fn end_stage_session(agent_id: &str) {
     }
 }
 
-/// End every stage of `ticket_id` (see [`stage_sessions`]). A stage that ended with no live
-/// observer — suspended by a pause, then moved or cancelled — leaves its rounds and results behind,
-/// and a later run of the same session would consume them as fresh findings.
+/// End every stage of `ticket_id`: a stage that ended with no live observer leaves rounds and
+/// results a later run would consume as fresh findings.
 pub(crate) async fn end_ticket_stages(conn: &Connection, ticket_id: &str) -> Result<()> {
     end_sessions(stage_sessions(conn, ticket_id).await?).await;
     Ok(())
 }
 
-/// End each of `sessions` in turn (see [`end_stage_session`]).
 async fn end_sessions(sessions: Vec<String>) {
     for session in sessions {
         end_stage_session(&session).await;
     }
 }
 
-/// Update the phase job's stored `task`; phase dispatch re-derives its prompt from
-/// live state, so the stored value is not read for re-dispatch.
+/// Update the phase job's stored `task`; dispatch re-derives its prompt from live state.
 pub(crate) async fn update_phase_job_task(
     conn: &Connection,
     job_id: &str,
@@ -1659,8 +1467,7 @@ pub(crate) async fn update_phase_job_task(
     Ok(())
 }
 
-/// Record the profile a verification round started on, so a resumed round finishes on the
-/// settings it began with instead of the ones in force when it happens to resume.
+/// Record the profile a verification round started on, so a resumed round keeps its settings.
 pub(crate) async fn set_round_profile(job_id: &str, profile: &str) -> Result<()> {
     let conn = &crate::session::store().conn;
     conn.execute(
@@ -1672,8 +1479,7 @@ pub(crate) async fn set_round_profile(job_id: &str, profile: &str) -> Result<()>
     Ok(())
 }
 
-/// The profile a verification round started on. `None` for a job that recorded none — one created
-/// before the column existed, or a stage that takes no profile — so the caller reads the live one.
+/// The profile a verification round started on; `None` means the caller reads the live one.
 pub(crate) async fn round_profile(job_id: &str) -> Result<Option<String>> {
     let conn = &crate::session::store().conn;
     let stored = conn
@@ -1687,16 +1493,9 @@ pub(crate) async fn round_profile(job_id: &str) -> Result<Option<String>> {
     Ok(stored.flatten())
 }
 
-/// Upsert a job-bound roster row for a currently-running stage agent — the
-/// active-agent marker that replaces `tickets.assigned_to`. The roster is keyed on
-/// (job_id, agent_id) so the NULL-seat engineer anchor remains a distinct row.
-///
-/// The update half is the re-registration of an existing `(job_id, agent_id)`: the
-/// agent id is derived from the ticket and role, so the puller re-driving a job it left
-/// in place registers the same pair again and updates the row. The insert half is the one roster
-/// INSERT ([`AGENT_INSERT_SQL`]), so a row that does not exist yet is created `launched` — the
-/// status this call carries applies to the update half. `role_name` names the custom role that
-/// runs the slot, `None` for the shipped role.
+/// Upsert a job-bound roster row for a running stage agent — the active-agent marker that replaces
+/// `tickets.assigned_to`. Keyed on (job_id, agent_id), so the NULL-seat engineer anchor stays
+/// distinct. The insert half is [`AGENT_INSERT_SQL`], which creates `launched`.
 pub(crate) async fn upsert_job_agent(
     conn: &Connection,
     job_id: &str,
@@ -1717,8 +1516,7 @@ pub(crate) async fn upsert_job_agent(
     Ok(())
 }
 
-/// List the currently-running agent ids for a ticket (`status='launched'` roster rows
-/// across its phase jobs) — drives comment routing to running agents.
+/// List the running agent ids for a ticket — drives comment routing.
 pub(crate) async fn list_running_agents_for_ticket(
     conn: &Connection,
     ticket_id: &str,
@@ -1751,14 +1549,12 @@ pub(crate) async fn job_has_launched_agents(conn: &Connection, job_id: &str) -> 
         .is_some())
 }
 
-// An interrupted parallel round is resumable from its roster: not-Done slots are
-// re-run with their stored per-slot `task`, while the phase body reconstructs the Done
-// half from each slot's stored `outcome`.
+// An interrupted parallel round is resumable from its roster: not-Done slots re-run with their
+// stored `task`.
 
-/// Mark a phase job's stale `launched` roster rows as `failed` so the re-dispatch
-/// guard sees no running agents while the rows — and their stored per-slot tasks —
-/// survive for a slot-resume. Unlike [`clear_launched_agents_for_job`] this preserves
-/// the not-Done slots. Used on pause-freeze and boot recovery.
+/// Mark a phase job's stale `launched` rows `failed` so the re-dispatch guard sees no running
+/// agents, keeping them and their tasks for a slot-resume (unlike
+/// [`clear_launched_agents_for_job`]).
 pub(crate) async fn interrupt_phase_job_roster(conn: &Connection, job_id: &str) -> Result<()> {
     conn.execute(
         "UPDATE agents SET status = 'failed' WHERE job_id = ?1 AND status = 'launched'",
@@ -1769,10 +1565,8 @@ pub(crate) async fn interrupt_phase_job_roster(conn: &Connection, job_id: &str) 
     Ok(())
 }
 
-/// Re-arm a resumed round's not-Done roster slots as `launched` so the running-signal
-/// blocks a concurrent re-drive and the Running Agents view lists them. Also touches the
-/// job's `updated_at` — phase jobs are purge-eligible on stale updated_at. The stored
-/// `idx`/`task` are preserved.
+/// Re-arm a resumed round's not-Done slots as `launched`: the running signal blocks a concurrent
+/// re-drive. Touches `updated_at`, which the purge keys off.
 pub(crate) async fn rearm_roster_launched(
     conn: &Connection,
     job_id: &str,
@@ -1801,9 +1595,8 @@ pub(crate) async fn rearm_roster_launched(
     Ok(())
 }
 
-/// Clear a job's stale 'launched' roster rows after a stage-completion handoff; the job
-/// row survives. For an interrupted PARALLEL round use [`interrupt_phase_job_roster`]
-/// instead so the not-Done slots' stored tasks survive for a slot-resume.
+/// Clear a job's stale 'launched' roster rows after a stage-completion handoff. For an interrupted
+/// PARALLEL round use [`interrupt_phase_job_roster`].
 pub(crate) async fn clear_launched_agents_for_job(conn: &Connection, job_id: &str) -> Result<()> {
     conn.execute(
         "DELETE FROM agents WHERE job_id = ?1 AND status = 'launched'",
@@ -1814,8 +1607,7 @@ pub(crate) async fn clear_launched_agents_for_job(conn: &Connection, job_id: &st
     Ok(())
 }
 
-/// Delete the jobs row (CASCADE destroys research_jobs child rows) inside an existing
-/// transaction. The agents roster is cascade-deleted with it.
+/// Delete the jobs row (CASCADE destroys children and the roster) in an existing tx.
 async fn delete_job_tx(tx: &TxGuard<'_>, job_id: &str) -> Result<()> {
     tx.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])
         .await
@@ -1823,11 +1615,8 @@ async fn delete_job_tx(tx: &TxGuard<'_>, job_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The delivery address a round's result is routed to, from the round's own
-/// identity parts — the ONE derivation shared by [`envelope_target`] (a
-/// completed envelope) and the analyze cancel action's ownership check (a live
-/// `jobs` row), so what a cancel treats as the caller's can never drift from
-/// where the result would be delivered.
+/// The delivery address a round's result is routed to, from its identity parts — the ONE derivation
+/// shared by [`envelope_target`] and the analyze cancel's ownership check.
 pub(crate) fn target_agent_id(
     custom: Option<&crate::Launch>,
     user_name: &str,
@@ -1840,13 +1629,8 @@ pub(crate) fn target_agent_id(
     crate::address::AgentAddress::routed(user_name, role, workspace_name).id()
 }
 
-/// Resolve the consumer-loop agent ID for an envelope (Manager role → the workspace Manager
-/// session; pinned Assistant in a personal workspace → that user's assistant session).
-/// [`crate::address::AgentAddress::routed`] already branches on the manager role, so this is the
-/// single canonical form.
-///
-/// A custom-role launch's address is carried in the envelope's `custom_role` and returned
-/// directly; boot replay uses the STORED `target_agent_id`, so both agree.
+/// Resolve the consumer-loop agent id for an envelope. A custom-role launch's address rides in the
+/// envelope's `custom_role`, and boot replay uses the STORED `target_agent_id`.
 pub(crate) fn envelope_target(job: &AgentJob) -> String {
     target_agent_id(
         job.custom_role.as_ref(),
@@ -1856,9 +1640,7 @@ pub(crate) fn envelope_target(job: &AgentJob) -> String {
     )
 }
 
-/// Whether `agent_id` is a session that waits for the rounds it dispatches: a ticket stage or the
-/// maintainer. Their rounds record that session as the delivery target, and their result is
-/// consumed by the session itself instead of being routed into a new turn.
+/// Whether `agent_id` waits for the rounds it dispatches (a ticket stage, the maintainer).
 #[must_use]
 pub(crate) fn is_awaited_session(agent_id: &str) -> bool {
     matches!(
@@ -1870,9 +1652,7 @@ pub(crate) fn is_awaited_session(agent_id: &str) -> bool {
     )
 }
 
-/// Whether a completed round's result is consumed by the session that dispatched it: an analysis
-/// result addressed to a waiting stage or the maintainer. Every other result — a worker report, a
-/// notice — keeps its routed delivery, whatever address it names.
+/// Whether a completed round's result is consumed by the session that dispatched it.
 #[must_use]
 pub(crate) fn is_awaited_result(envelope: &AgentJob, target: &str) -> bool {
     is_awaited_session(target)
@@ -1882,27 +1662,22 @@ pub(crate) fn is_awaited_result(envelope: &AgentJob, target: &str) -> bool {
         )
 }
 
-/// The address a completed round's result is delivered to: the dispatching session the round
-/// recorded, or the round's own identity parts when nobody waits for it.
+/// The address a completed round's result is delivered to.
 #[must_use]
 pub(crate) fn delivery_target(envelope: &AgentJob, recorded: Option<&str>) -> String {
     recorded.map_or_else(|| envelope_target(envelope), str::to_string)
 }
 
-/// Hand a completed round's result over: a session that waits for it keeps the queued envelope
-/// and consumes it as a new turn; every other result is routed to its caller's agent channel.
-/// A waiting session that no longer exists — its stage ended and the session was swept — is
-/// dropped here, so the row never reaches a later run holding the same address.
+/// Hand a completed round's result over: a session that waits keeps the queued envelope, every
+/// other result is routed. A waiting session that is gone is dropped here.
 pub(crate) async fn deliver_result(envelope: AgentJob, recorded: Option<&str>) {
-    // The caller asked that its result be delivered nowhere: the record keeps the answer, and no
-    // notice, turn or failure is produced — and no queued row was written for one to ride on.
+    // The caller asked for no delivery: the record keeps the answer, and no notice is produced.
     if envelope.suppressed {
         return;
     }
     let target = delivery_target(&envelope, recorded);
     if is_awaited_result(&envelope, &target) {
-        // Nothing was queued (the round ended first, its cancel fired, or the write failed): the
-        // completion that decided so logged it, and there is no address to fall back to.
+        // Nothing was queued: the completion that decided so logged it, and there is no address.
         if let Some(id) = &envelope.pending_job_id {
             drop_result_if_session_gone(&crate::session::store().conn, id, &target).await;
         }
@@ -1912,8 +1687,7 @@ pub(crate) async fn deliver_result(envelope: AgentJob, recorded: Option<&str>) {
 }
 
 /// Drop a queued result whose session is gone: nothing will consume it, and a later run of the same
-/// deterministic address must not. A read fault proves nothing about the session, so the row is
-/// kept for the next pass. Returns whether the row was dropped.
+/// address must not. A read fault keeps the row.
 async fn drop_result_if_session_gone(conn: &Connection, id: &str, target: &str) -> bool {
     match crate::session::store().session_exists(target).await {
         Ok(true) => false,
@@ -1940,71 +1714,51 @@ async fn drop_result_if_session_gone(conn: &Connection, id: &str, target: &str) 
     }
 }
 
-/// Caller identity + task of a job, read from the `jobs` row ALONE — a job whose child
-/// row is missing (a crash between the spawn tx and a child insert) still resumes and
-/// delivers to the original caller instead of being stranded.
+/// Caller identity + task of a job, read from the `jobs` row ALONE — a job whose child row is
+/// missing still resumes.
 pub(crate) struct JobCaller {
     pub task: String,
     pub role: String,
     pub user_name: String,
     pub channel: String,
-    /// The custom-role launch the job was dispatched by, `None` for every built-in caller
-    /// and for a NULL/unreadable value — a resume addresses the custom branch instead of a
-    /// fabricated built-in address. Boxed to keep the resume-outcome enums small.
+    /// The custom-role launch; `None` for built-in callers and for an unreadable value, so a resume
+    /// never addresses a fabricated built-in address.
     pub custom_launch: Option<Box<crate::Launch>>,
-    /// The chain this round is a step of, `None` for an ordinary round — a resume hands the
-    /// answer on instead of delivering it to the caller. An unreadable value is its own state,
-    /// never "no chain": such a round is abandoned rather than delivered as an ordinary one.
+    /// The chain this round is a step of, `None` for an ordinary round. An unreadable value is its
+    /// own state, never "no chain".
     pub chain: crate::launch::Stored,
-    /// The schema this round's answer must come back as, when its caller asked for one — a resume
-    /// still knows what was asked of it and runs the transformation again, which is fail-open: a
-    /// replay can still forward the answer unchanged. An unreadable value is logged and treated as
-    /// absent: the answer is still delivered, whole.
+    /// The answer's schema, re-run by a resume — fail-open, so a replay can forward it unchanged.
+    /// An unreadable value is logged and treated as absent.
     pub extract: Option<crate::extract::Extract>,
-    /// The dispatching session a waiting stage (or the maintainer) records on the round, so its
-    /// result is delivered into that session instead of a role-derived address. `None` for a round
-    /// nobody waits for.
+    /// The dispatching session a waiting stage (or the maintainer) records.
     pub target_agent_id: Option<String>,
-    /// The caller asked that its result be delivered nowhere — read back so a resume delivers
-    /// nothing either.
     pub suppressed: bool,
 }
 
-/// Discriminated resume preamble: a sync caller never mistakes a gone job for a
-/// drain-cut, or a transient DB read error for an abandon.
+/// Discriminated resume preamble: a gone job is never mistaken for a drain-cut, nor a DB error for
+/// an abandon.
 pub(crate) enum ResumePreamble {
-    /// Caller identity + parsed role — the resume may proceed. Boxed because the caller record
-    /// carries a [`serde_json::Value`], whose own size is a dependency's to decide.
+    /// Caller identity + parsed role. Boxed: the caller record carries a [`serde_json::Value`].
     Proceed(Box<JobCaller>, Role),
     /// Drain/shutdown active — quiet abort, the job row is untouched.
     DrainCut,
-    /// The jobs row is absent — only via an explicit abandon (session /clear or workspace
-    /// deletion) or a cancel whose own row deletion raced this resume; no terminalization
-    /// happens. The old terminalize-on-missing compensation existed only for purges.
+    /// The jobs row is absent — an explicit abandon or a racing cancel; nothing to terminalize.
     Gone,
-    /// The job row could not be READ (transient DB error) — NOT an abandon.
-    /// The row is untouched; the error is carried for infra-failure reporting.
+    /// The job row could not be READ (transient DB error) — NOT an abandon; the error is carried.
     Unreadable(anyhow::Error),
 }
 
-/// Terminal outcome of a resumed sync (analyze/implement) round.
 pub(crate) enum SyncResumeOutcome {
-    /// The round reached a terminal result (Ok text or Err) — the caller owns delivery and
-    /// terminalization. The caller record is boxed to keep this enum small.
+    /// The round reached a terminal result; the caller owns delivery and terminalization.
     Terminal(Role, Box<JobCaller>, anyhow::Result<String>),
     /// Drain-cut mid-resume — outcomes checkpointed, the job stays launched.
     DrainCut,
-    /// The job row was gone between the ownership lookup and the resume — an explicit
-    /// abandon, or a cancel that removed the row while this resume ran.
+    /// The job row was gone between the ownership lookup and the resume.
     Gone,
 }
 
-/// Parse a `jobs.custom_launch` value — the ONE policy for every reader: NULL and a
-/// corrupted value both mean "no launch", the corruption warned and left to the
-/// reader's refusal of that shape. A resume passes it on and is refused downstream in
-/// the consumer loop's custom-role funnel; an ownership check derives the fabricated
-/// `…_{role}` address, which no live custom/worker session carries (`Launch::agent_id`
-/// is always a `role_…`/`rolerun_…`/`worker_…` address), so it refuses the row too.
+/// Parse a `jobs.custom_launch` value — the ONE policy: NULL and a corrupted value both mean "no
+/// launch", and downstream both readers refuse the fabricated address.
 pub(crate) fn parse_custom_launch(raw: Option<String>) -> Option<crate::Launch> {
     match raw {
         None => None,
@@ -2021,9 +1775,8 @@ pub(crate) fn parse_custom_launch(raw: Option<String>) -> Option<crate::Launch> 
     }
 }
 
-/// The steps among `steps` that still have a live record — a worker round's `jobs` row, a queued
-/// launch envelope, or the conversation a role or worker-branch step runs in (it has no round of
-/// its own) — and whether the conversations could be read too. `None` when the rows themselves
+/// The steps that still have a live record (a worker row, a queued envelope, or a branch step's
+/// conversation), and whether the conversations could be read too; `None` when the rows themselves
 /// could not be read.
 async fn live_chain_steps(
     chain_id: &str,
@@ -2038,7 +1791,7 @@ async fn live_chain_steps(
         .map(|step| Value::from(crate::launch::record_id(chain_id, *step)))
         .collect();
     let placeholders = db::sql_in_placeholders(ids.len());
-    // The same ids bind twice: a worker round's row and a queued envelope are both a step's record.
+    // The same ids bind twice: a worker row and a queued envelope are both a step's record.
     let mut bound = ids.clone();
     bound.extend(ids);
     let rows = crate::session::store()
@@ -2088,18 +1841,15 @@ async fn live_chain_steps(
     }
 }
 
-/// Whether any of `steps` still has its durable record. `Some(false)` only when a complete read
-/// proved them gone, `None` when it could not say. The step ids are deterministic, so one call is
-/// both the hand-off's idempotency check (the next step alone) and a chain's liveness check (every
-/// step).
+/// Whether any of `steps` still has its durable record: `Some(false)` only when a complete read
+/// proved them gone.
 pub(crate) async fn chain_has_records(
     chain_id: &str,
     steps: impl IntoIterator<Item = usize>,
 ) -> Option<bool> {
     let (live, conversations_read) = live_chain_steps(chain_id, steps).await?;
     if !live.is_empty() {
-        // A durable row is proof on its own: a conversation read that failed cannot take it back,
-        // and the hand-off's check must never re-dispatch over a step that exists.
+        // A durable row is proof on its own: a failed conversation read cannot take it back.
         return Some(true);
     }
     conversations_read.then_some(false)
@@ -2130,13 +1880,11 @@ pub(crate) async fn chain_sessions(chain_id: &str) -> Result<Vec<(String, usize)
         .collect())
 }
 
-/// Remove one step's durable record from whichever table holds it.
 pub(crate) async fn delete_chain_step(id: &str) -> Result<()> {
     delete_records(&crate::session::store().conn, &[Value::from(id)]).await
 }
 
-/// Remove every durable record of one chain, so no step replays. The ids are exact — one per
-/// step — never a pattern, so another chain's step in the same conversation is untouched.
+/// Remove every durable record of one chain, so no step replays; the ids are exact, one per step.
 pub(crate) async fn delete_chain_rows(chain_id: &str) -> Result<()> {
     let ids: Vec<Value> = (1..=crate::launch::MAX_STEPS)
         .map(|step| Value::from(crate::launch::record_id(chain_id, step)))
@@ -2144,8 +1892,7 @@ pub(crate) async fn delete_chain_rows(chain_id: &str) -> Result<()> {
     delete_records(&crate::session::store().conn, &ids).await
 }
 
-/// Drop the chain pointer from the conversation of one step: the step is over, so a later turn
-/// there is an ordinary turn again. The next step's conversation is untouched.
+/// Drop the chain pointer from one step's conversation: a later turn there is ordinary again.
 pub(crate) async fn clear_chain_step(chain_id: &str, step: usize) -> Result<()> {
     for (agent_id, _) in chain_sessions(chain_id)
         .await?
@@ -2160,10 +1907,8 @@ pub(crate) async fn clear_chain_step(chain_id: &str, step: usize) -> Result<()> 
     Ok(())
 }
 
-/// The boot replay's repair of the one window between a step's message landing and its
-/// conversation recording the chain: the dedup path is the last write before the dead-session
-/// poller takes over, and the pointer is what tells it the step is in flight. The step's group is
-/// re-asserted here too, so a resumed chain is visible and stoppable before any dispatch runs.
+/// Repair of the window between a step's message landing and its conversation recording the chain:
+/// the pointer tells the dead-session poller the step is in flight.
 async fn repair_chain_step(row: &PendingJobRow, job: &AgentJob) {
     let Some(chain) = job
         .custom_role
@@ -2182,9 +1927,7 @@ async fn repair_chain_step(row: &PendingJobRow, job: &AgentJob) {
     crate::tools::chain::keep_visible(chain);
 }
 
-/// Record on a conversation that it is a step of `chain`. The boot replay repairs the one window
-/// between a step's message landing and its conversation recording the chain, so a restart still
-/// knows the step is in flight instead of resuming it as an ordinary delegation.
+/// Record on a conversation that it is a step of `chain`, so a restart resumes it as a chain step.
 pub(crate) async fn record_chain_step(agent_id: &str, chain: &crate::launch::Chain) -> Result<()> {
     crate::session::store()
         .set_chain(agent_id, Some(chain))
@@ -2193,7 +1936,7 @@ pub(crate) async fn record_chain_step(agent_id: &str, chain: &crate::launch::Cha
 }
 
 /// Retire every conversation of a chain: its dangling turn must never resume as an ordinary
-/// delegation, and nothing may hand its answer on. Called when the chain ends — failed or stopped.
+/// delegation.
 pub(crate) async fn retire_chain_sessions(chain_id: &str) -> Result<()> {
     for (agent_id, _) in chain_sessions(chain_id).await? {
         retire_chain_session(&agent_id).await?;
@@ -2201,8 +1944,8 @@ pub(crate) async fn retire_chain_sessions(chain_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Retire ONE conversation from its chain step: the deliberate-stop mark keeps automatic recovery
-/// away from it, and the pointer goes so a later launch there is an ordinary branch again.
+/// Retire ONE conversation from its chain step: the deliberate-stop mark keeps recovery away and
+/// the pointer goes.
 pub(crate) async fn retire_chain_session(agent_id: &str) -> Result<()> {
     crate::session::store()
         .set_launch_stopped(agent_id, true)
@@ -2213,7 +1956,6 @@ pub(crate) async fn retire_chain_session(agent_id: &str) -> Result<()> {
         .context("clear a retired chain step's conversation mark")
 }
 
-/// Load the task + caller identity of a job from the `jobs` row alone.
 async fn job_caller(conn: &Connection, job_id: &str) -> Result<Option<JobCaller>> {
     conn.query_optional(
         "SELECT task, role, user_name, channel, custom_launch, chain, extract, target_agent_id, \
@@ -2237,21 +1979,16 @@ async fn job_caller(conn: &Connection, job_id: &str) -> Result<Option<JobCaller>
     .context("load job caller")
 }
 
-/// A live analyze round of the caller's: the cancel action needs the row's ownership
-/// AND the execution directory a cancelled round's synthetic search engine is named
-/// after ([`crate::tools::delegation::release_placed_engine`]) — both from one read,
-/// because neither may be looked up after the rows are gone.
+/// A live analyze round of the caller's: the cancel action needs its ownership AND the execution
+/// directory its synthetic search engine is named after — both from one read.
 pub(crate) struct CallerAnalyzeRound {
-    /// The round's `place`, when it was dispatched with one.
+    /// Its `place`, when dispatched with one.
     pub(crate) exec_dir: Option<String>,
 }
 
-/// The analyze round named by `job_id` when it is `caller`'s to stop: its `jobs` row
-/// must be an analyze round whose delivery address ([`target_agent_id`]) is the caller's
-/// session — the ONE derivation, so a cancel can never drift from where the result would
-/// be delivered. The `kind = 'analyze'` filter is load-bearing: it refuses the `deep`
-/// depth's `research` job and every worker round, however the id was named. An absent row
-/// answers `None`; a row whose `custom_launch` cannot be read is read as launch-less.
+/// The analyze round named by `job_id` when it is `caller`'s to stop: its delivery address
+/// ([`target_agent_id`]) must be the caller's session. The `kind = 'analyze'` filter is
+/// load-bearing: it refuses the `deep` depth's `research` job and every worker round.
 pub(crate) async fn analyze_round_owned_by(
     conn: &Connection,
     job_id: &str,
@@ -2284,12 +2021,9 @@ pub(crate) async fn analyze_round_owned_by(
     )
 }
 
-/// Boot-resume preamble shared by the analyze/research resume paths. Order is
-/// load-bearing: aborting-guard FIRST (quiet return — the job row stays for the
-/// next boot), then job_caller, then the gone-missing note. Returns the caller
-/// and parsed role, or None when the caller should quiet-return. The
-/// `abort_site`/`missing_site` params inject each call site's label into its
-/// log line so the two callers' texts stay distinguishable.
+/// Boot-resume preamble shared by the analyze/research paths. Order is load-bearing: aborting-guard
+/// FIRST (quiet return, the row stays for the next boot), then job_caller, then the gone-missing
+/// note.
 pub(crate) async fn resume_job_preamble(
     conn: &Connection,
     job_id: &str,
@@ -2298,15 +2032,14 @@ pub(crate) async fn resume_job_preamble(
 ) -> Option<(JobCaller, Role)> {
     match resume_job_preamble_discrete(conn, job_id, abort_site, missing_site).await {
         ResumePreamble::Proceed(caller, caller_role) => Some((*caller, caller_role)),
-        // Quiet abort for boot-resume paths: the row is untouched (drain),
-        // already gone (abandon), or unreadable (transient DB error — retried
-        // at the next boot).
+        // Quiet abort for boot-resume paths: the row is untouched (drain), gone (abandon), or
+        // unreadable.
         ResumePreamble::DrainCut | ResumePreamble::Gone | ResumePreamble::Unreadable(_) => None,
     }
 }
 
-/// Discriminating core of [`resume_job_preamble`]: same order and log texts, but the
-/// caller gets an explicit [`ResumePreamble`] so it can tell a gone job from a drain-cut.
+/// Discriminating core of [`resume_job_preamble`]: an explicit [`ResumePreamble`] tells a gone job
+/// from a drain-cut.
 pub(crate) async fn resume_job_preamble_discrete(
     conn: &Connection,
     job_id: &str,
@@ -2322,17 +2055,15 @@ pub(crate) async fn resume_job_preamble_discrete(
             let mut caller_role =
                 std::str::FromStr::from_str(&caller.role).unwrap_or(Role::Manager);
             // A row that carries a launch resumes as its custom branch: the persisted launch is the
-            // address authority, never the tool's own construction role.
+            // address authority.
             caller_role = caller_role.for_launch(caller.custom_launch.as_deref());
             ResumePreamble::Proceed(Box::new(caller), caller_role)
         }
-        // The row is gone: an explicit abandon, or a cancel, raced this resume.
         Ok(None) => {
             tracing::info!(job = %job_id, "{missing_site}: job row gone (abandoned or cancelled) — skipping resume");
             ResumePreamble::Gone
         }
-        // A transient DB read error is NOT an abandon — warn and surface it as an infra failure
-        // (fail-safe: no deletion, the row is untouched either way).
+        // A transient DB read error is NOT an abandon: warn it as an infra failure, delete nothing.
         Err(e) => {
             tracing::warn!(job = %job_id, error = %e, "{missing_site}: failed to read job row — skipping resume");
             ResumePreamble::Unreadable(e)
@@ -2340,8 +2071,7 @@ pub(crate) async fn resume_job_preamble_discrete(
     }
 }
 
-/// Read a job's boot-resume retry count (0 = never boot-resumed) — the real resume
-/// signal behind the research report's telemetry gate.
+/// Read a job's boot-resume retry count (0 = never boot-resumed) — the resume telemetry gate.
 pub(crate) async fn job_retry_count(conn: &Connection, job_id: &str) -> i64 {
     match conn
         .query_optional(
@@ -2360,12 +2090,10 @@ pub(crate) async fn job_retry_count(conn: &Connection, job_id: &str) -> i64 {
     }
 }
 
-/// `Outcome::Done` as this module's SQL spells it — `as_str` is a `const fn`, so the terminal
-/// status has one spelling here and cannot drift from the enum.
+/// `Outcome::Done` as this module's SQL spells it — one spelling, so it cannot drift.
 const DONE_STATUS: &str = Outcome::Done.as_str();
 
-/// Load every job that can still move — the boot scan's and the unpause re-drive's one set. A settled
-/// record is excluded: nothing will move it again, so it is neither resumed nor reported unknown.
+/// Load every job that can still move — the boot scan's and the unpause re-drive's one set.
 async fn list_active_jobs(conn: &Connection) -> Result<Vec<JobRow>> {
     let rows = conn
         .query(
@@ -2390,10 +2118,8 @@ pub(crate) async fn list_agents_for_job(conn: &Connection, job_id: &str) -> Resu
     rows.iter().map(agent_row_from).collect()
 }
 
-/// The roster agent ids of every job that can still move, minus the slots that already finished: the
-/// ids a cut round resumes IN PLACE from ([`Outcome::Done`] slots are reconstructed from their stored
-/// outcomes). A settled record drops out — the same set [`list_active_jobs`] takes — so a handover's
-/// conversation stops protecting its namespaces the moment the handover settles.
+/// The roster agent ids of every job that can still move, minus the finished slots: the ids a cut
+/// round resumes IN PLACE from.
 pub(crate) async fn resumable_roster_agent_ids(conn: &Connection) -> Result<Vec<String>> {
     let rows = conn
         .query(
@@ -2412,18 +2138,13 @@ pub(crate) async fn resumable_roster_agent_ids(conn: &Connection) -> Result<Vec<
         .collect())
 }
 
-/// Waits for the drain flag, then polls the agent registry AND the non-agent call registry. Clean
-/// exit: no agent registered AND no orchestrator-only LLM call in flight (the research orchestrator
-/// holds a whole-run guard so the token never fires into an inter-phase window) → fires the global
-/// token, which the GUI subscription turns into window exit. Cap expiry (10 min): force-cancel.
-///
-/// The jobs table is NOT polled: drain-cut rounds leave their jobs status='launched' for boot
-/// resume, so a count-based wait would hold the window open for the full cap.
+/// Waits for the drain flag, then polls the agent registry AND the non-agent call registry: both
+/// must be empty, since orchestrator-only LLM calls run with no registered agents. The jobs table
+/// is NOT polled: drain-cut rounds stay status='launched' for boot resume.
 pub async fn run_drain_watch() {
     use crate::shutdown::{force_cancel, shutdown, shutdown_token};
     use std::time::Instant;
 
-    // Wait for the drain to begin (or an already-fired token).
     let token = shutdown_token();
     tokio::select! {
         () = crate::shutdown::drain_wait() => {}
@@ -2435,13 +2156,9 @@ pub async fn run_drain_watch() {
 
     let start = Instant::now();
     loop {
-        // Clean-exit requires BOTH the agent registry AND the non-agent call
-        // registry to be empty: orchestrator-only LLM calls (analyze consolidation,
-        // research synthesis, joint-verdict grouping) run with no registered
-        // agents — firing the token the instant the registry empties would
-        // abort an in-flight call via the provider token race the design
-        // Drain-cut leftovers are covered: cut rounds leave their agents unregistered AND
-        // their jobs status='launched', so the registries drain without them.
+        // Clean-exit requires BOTH registries empty: orchestrator-only LLM calls run with no
+        // registered agents, and firing on the agent registry alone would abort an in-flight call
+        // via the provider token race.
         if crate::agent::registry::AGENT_REGISTRY.list().is_empty()
             && crate::agent::registry::NON_AGENT_CALLS.list().is_empty()
         {
@@ -2486,17 +2203,13 @@ pub(crate) async fn delete_pending_job(conn: &Connection, id: &str) -> Result<()
 /// What a handover dropped with its stopped launch is told.
 const DROPPED_BY_STOPPED_LAUNCH: &str = "the handover was dropped when its launch stopped";
 
-/// Delete every deferred envelope addressed to `target_agent_id`, returning how many
-/// rows were dropped. Two deliberate stops use it — a stopped launch, and a stage that ended with
-/// results still queued — and both waive the at-least-once guarantee (what is dropped must not be
-/// replayed at boot); every other deletion stays by row id. A dropped envelope is work nobody will
-/// answer, so its outcome record is settled once the rows are gone — a chain step's record is the
-/// chain's own, so dropping the step ends it.
+/// Delete every deferred envelope addressed to `target_agent_id`, returning the count. Two
+/// deliberate stops use it, and both waive at-least-once: what is dropped must not be replayed at
+/// boot. A dropped envelope is work nobody will answer, so its outcome record is settled.
 #[expect(clippy::cast_possible_truncation)] // u64 row count fits usize on all supported targets
 pub(crate) async fn delete_pending_jobs_for(target_agent_id: &str) -> Result<usize> {
     let conn = &crate::session::store().conn;
-    // One transaction: an envelope persisted into the gap between the read and the delete would
-    // vanish without its record being settled.
+    // One transaction: an envelope persisted into the gap would vanish without its record settled.
     let tx = conn.begin_tx().await?;
     let dropped: Vec<(String, String)> = tx
         .query(
@@ -2535,11 +2248,8 @@ pub(crate) async fn delete_pending_jobs_for(target_agent_id: &str) -> Result<usi
     Ok(deleted as usize)
 }
 
-/// Outcome of a boot recovery scan: jobs selected for resume.
-///
-/// Ticket phase jobs are NOT resumed at boot — the single puller re-drives a ticket in
-/// a working phase (its row is left in place with stale roster rows cleared). Only the
-/// non-ticket envelope kinds carry their own resume semantics.
+/// Outcome of a boot recovery scan: jobs selected for resume. Ticket phase jobs are NOT resumed —
+/// the puller re-drives them.
 pub(crate) enum ResumableJob {
     Research {
         job_id: String,
@@ -2548,36 +2258,29 @@ pub(crate) enum ResumableJob {
     Analyze {
         job_id: String,
         workspace_name: String,
-        /// The recorded target directory for the round; `None` = the caller's
-        /// own workspace.
+        /// The absolute folder a delegated round runs in; `None` = the caller's own workspace.
         exec_dir: Option<String>,
     },
     Implement {
         job_id: String,
         workspace_name: String,
-        /// The recorded target directory for the round; `None` = the caller's
-        /// own workspace.
+        /// The absolute folder a delegated round runs in; `None` = the caller's own workspace.
         exec_dir: Option<String>,
     },
-    /// A research-run cleanup Sanitation agent interrupted by a crash. The
-    /// jobs row id == the run id, so the row is the cleanup's resume marker
-    /// and holds the folder until the cleanup completes.
+    /// A cleanup agent interrupted by a crash; the row id == the run id holds the folder until
+    /// done.
     ResearchCleanup {
         job_id: String,
         workspace_name: String,
     },
 }
 
-/// Strip the `<timestamp>…</timestamp>` wrapper from a persisted user message,
-/// recognizing both the legacy prefix format and the current suffix format. Returns the
-/// input unchanged when neither is present. The timestamp body is validated against the
-/// [`crate::session::render_timestamp`] shape so content that merely mimics the wrapper
-/// is never mis-stripped. Residual: a suffix message whose content begins with a
-/// legacy-shaped block is byte-identical to the legacy format and strips from the front
-/// — unreachable in practice, failing toward duplicate delivery (never loss).
+/// Strip the `<timestamp>…</timestamp>` wrapper from a persisted user message, in both the legacy
+/// prefix and suffix formats. The body is validated against [`crate::session::render_timestamp`],
+/// so mimicking content is never mis-stripped.
 fn strip_timestamp_wrapper(content: &str) -> &str {
-    // Suffix format — only for non-legacy-prefixed messages: a legacy message whose content
-    // ends with a timestamp-shaped block must not be stripped from the tail.
+    // Suffix format — only for non-legacy-prefixed messages, so a legacy message ending in a
+    // timestamp block is never stripped from the tail.
     if !content.starts_with("<timestamp>")
         && let Some(body) = content.strip_suffix("</timestamp>")
         && let Some(start) = body.rfind("\n\n<timestamp>")
@@ -2585,8 +2288,8 @@ fn strip_timestamp_wrapper(content: &str) -> &str {
     {
         return &body[..start];
     }
-    // Legacy prefix format — requires the exact `\n\n` separator so a suffix-format message
-    // whose content merely STARTS with a timestamp block is never mis-stripped.
+    // Legacy prefix format — requires the exact `\n\n` separator so a suffix message merely
+    // STARTING with a timestamp block is never mis-stripped.
     if let Some(body) = content.strip_prefix("<timestamp>")
         && let Some(end) = body.find("</timestamp>")
         && is_timestamp_body(&body[..end])
@@ -2597,9 +2300,8 @@ fn strip_timestamp_wrapper(content: &str) -> &str {
     content
 }
 
-/// Whether `s` matches the `%Y-%m-%d %H:%M:%S (%Z)` shape of
-/// [`crate::session::render_timestamp`]. The tz must be non-empty — an empty one would
-/// fail validation and boot-replay dedup would degrade to duplicate delivery.
+/// Whether `s` matches the `%Y-%m-%d %H:%M:%S (%Z)` shape of [`crate::session::render_timestamp`];
+/// an empty tz would degrade dedup to duplicate delivery.
 fn is_timestamp_body(s: &str) -> bool {
     let Some((datetime, tz)) = s.strip_suffix(')').and_then(|rest| rest.rsplit_once(" (")) else {
         return false;
@@ -2607,12 +2309,9 @@ fn is_timestamp_body(s: &str) -> bool {
     !tz.is_empty() && chrono::NaiveDateTime::parse_from_str(datetime, "%Y-%m-%d %H:%M:%S").is_ok()
 }
 
-/// Dedup check: was the pending envelope already appended to the target session? Every
-/// user message persists with a `<timestamp>…</timestamp>` block, so exact equality
-/// would always be false — a SUFFIX match after stripping the wrapper is required. Plus
-/// a created_at tiebreaker: skip only if pending.created_at <= the last user message's
-/// created_at (closes the silent at-most-once hole for identical consecutive messages).
-/// Both are compared via chrono parsing rather than lexical strings.
+/// Dedup check: was the pending envelope already appended to the target session? Every user message
+/// persists with a `<timestamp>` block, so a SUFFIX match after stripping is required, plus a
+/// created_at tiebreaker that closes the at-most-once hole for identical messages.
 async fn pending_already_appended(conn: &Connection, row: &PendingJobRow) -> bool {
     let Ok(Some((last_content, last_created))) = conn
         .query_optional(
@@ -2628,10 +2327,8 @@ async fn pending_already_appended(conn: &Connection, row: &PendingJobRow) -> boo
     let Ok(envelope) = serde_json::from_str::<AgentJob>(&row.envelope) else {
         return false;
     };
-    // chrono parse beats raw lexical comparison (AutoSi trailing-zero
-    // trimming can theoretically misorder sub-microsecond-different
-    // timestamps); lexical order remains the fallback if either string is
-    // unparseable (unreachable in practice — both come from db::now()).
+    // chrono parse beats lexical comparison (AutoSi trailing-zero trimming can misorder
+    // sub-microsecond timestamps).
     let appended_before = match (
         crate::db::parse_utc_timestamp(&row.created_at).ok(),
         crate::db::parse_utc_timestamp(&last_created).ok(),
@@ -2642,11 +2339,9 @@ async fn pending_already_appended(conn: &Connection, row: &PendingJobRow) -> boo
     strip_timestamp_wrapper(&last_content).ends_with(&envelope.content) && appended_before
 }
 
-/// Whether the queued result `id` is already in `target`'s conversation. A result's envelope names
-/// its round (`Job: <id>`, a nanoid no other message carries), so this searches the whole
-/// conversation rather than comparing with its last message: a turn a pause cut short leaves the
-/// result behind with later messages after it, and a row the store would not delete must still
-/// never be injected twice.
+/// Whether the queued result `id` is already in `target`'s conversation. Its envelope names the
+/// round (`Job: <id>`, a nanoid no other message carries), so this searches the whole conversation,
+/// not just the last message: a pause-cut turn leaves later messages after the result.
 pub(crate) async fn queued_result_appended(target: &str, id: &str) -> bool {
     match crate::session::store()
         .conn
@@ -2670,42 +2365,29 @@ pub(crate) async fn queued_result_appended(target: &str, id: &str) -> bool {
     }
 }
 
-/// Deliver the envelopes one workspace kept across a freeze: the turns a pause cut short. Called on
-/// resume, so the owner's kept message is answered without restarting the product.
+/// Deliver the envelopes one workspace kept across a freeze: the turns a pause cut short.
 pub(crate) async fn replay_pending_for_workspace(name: &str) -> Result<usize> {
     replay_pending_jobs(&crate::session::store().conn, Some(name)).await
 }
 
 /// (0) Replay outstanding pending_jobs — the boot reclaim path for durable envelopes
-/// (at-least-once delivery). Runs before anything that could purge.
-/// Dedup semantics: the suffix + created_at tiebreaker closes the
-/// listener-interleaving race — the scan and channel listeners may run
-/// concurrently, the consumer serializes per agent.
+/// (at-least-once), before anything that could purge. Dedup uses the suffix + created_at
+/// tiebreaker, which closes the listener-interleaving race.
 ///
-/// A paused workspace's envelopes are kept, never delivered: the pause is what stopped them, and
-/// resuming the workspace is what answers them ([`replay_pending_for_workspace`]). That is what
-/// keeps a restart from re-routing a frozen workspace's kept messages and telling the owner a
-/// second time that they are kept.
-///
-/// `only_workspace` narrows the replay to one workspace's envelopes — the resume path. It differs
-/// in two ways that only matter there: a message the freeze cut mid-turn was already appended to
-/// its conversation, so it is delivered again rather than deduped away (a repeated answer is
-/// accepted, a lost message is not — the consumer survived the pause, so the dead-session poller
-/// will never look at it), and an envelope whose workspace cannot be read is left alone rather than
-/// settled, so resuming one workspace never touches another's work.
+/// A paused workspace's envelopes are kept, never delivered: resuming the workspace answers them,
+/// and `only_workspace` delivers a freeze-cut message again rather than deduping it.
 async fn replay_pending_jobs(conn: &Connection, only_workspace: Option<&str>) -> Result<usize> {
     let rows = list_pending_jobs(conn).await?;
     let mut replayed = 0usize;
     for row in &rows {
         let Ok(mut job) = serde_json::from_str::<AgentJob>(&row.envelope) else {
             // A scoped replay cannot tell whose row this is, and settling it would reach into
-            // another workspace's work: the boot replay settles it.
+            // another workspace's work.
             if only_workspace.is_some() {
                 continue;
             }
             warn!(pending_job = %row.id, "Pending job envelope unreadable — skipping");
-            // The row is never replayed, so nothing will answer it: a record under its id must
-            // not read as running.
+            // The row is never replayed, so a record under its id must not read as running.
             crate::jobs::settle_dropped(
                 Some(&row.id),
                 "the handover's stored envelope could not be read",
@@ -2717,15 +2399,11 @@ async fn replay_pending_jobs(conn: &Connection, only_workspace: Option<&str>) ->
         if only_workspace.is_some_and(|workspace| job.workspace_name != workspace) {
             continue;
         }
-        // Crash-window cleanup dispatch: a genuinely-undelivered research-completion envelope
-        // whose run has NO `research_cleanup` row means the daemon died between
-        // complete_durable_job and dispatch_research_cleanup. Create the durable row NOW (the
-        // dedup marker + folder-hold); the `research_cleanup` boot-scan arm is the SOLE
-        // dispatcher (spawning here would double-run the same `cleanup_{run_id}` id).
-        // RUN-FOLDER EXISTENCE is the crash-window classifier: a folder still present means the
-        // cleanup never ran; a folder gone means it COMPLETED in a previous lifetime while the
-        // envelope stayed undelivered — no re-dispatch, hence no duplicate LLM round. A result a
-        // waiting session consumes is still a finished run, so this runs before that branch.
+        // Crash-window cleanup dispatch: an undelivered research-completion envelope whose run has
+        // NO `research_cleanup` row means the daemon died before dispatching it. Create the durable
+        // row NOW (dedup marker + folder-hold); the boot-scan arm is the SOLE dispatcher.
+        // RUN-FOLDER EXISTENCE classifies the window: present → cleanup never ran, gone → it
+        // COMPLETED before.
         if job.kind == MessageKind::ResearchResult
             && !crate::research_cleanup::research_cleanup_row_exists(conn, &row.id)
                 .await
@@ -2737,8 +2415,8 @@ async fn replay_pending_jobs(conn: &Connection, only_workspace: Option<&str>) ->
             settle_awaited_result(conn, row).await;
             continue;
         }
-        // Kept unless the workspace is proven running: a frozen one waits for its resume, and a
-        // pause that cannot be read is no reason to deliver blind.
+        // Kept unless the workspace is proven running: a pause that cannot be read is no reason to
+        // deliver blind.
         if !crate::workspace::paused_now(&job.workspace_name)
             .await
             .is_ok_and(|paused| !paused)
@@ -2752,29 +2430,24 @@ async fn replay_pending_jobs(conn: &Connection, only_workspace: Option<&str>) ->
         }
         if pending_already_appended(conn, row).await {
             if only_workspace.is_some() {
-                // A freeze cut this turn mid-flight: the message landed, no answer came, and the
-                // consumer survived the pause. Deliver it again — the owner asked for the answer,
-                // and a second one is better than none.
+                // A freeze cut this turn mid-flight: the message landed, no answer came. Deliver it
+                // again — a second answer is better than none.
                 crate::agent::message_router::route(&row.target_agent_id, job);
                 replayed += 1;
                 continue;
             }
-            // The message already reached the session — dedup prevents a
-            // duplicate append. The row is reclaimed here (delivery complete;
-            // response recovery is the dead-session poller's domain).
+            // The message already reached the session; the row is reclaimed here.
             repair_chain_step(row, &job).await;
             debug!(pending_job = %row.id, "Pending job already appended — skipping");
             if let Err(e) = delete_pending_job(conn, &row.id).await {
                 warn!(pending_job = %row.id, error = %e, "Failed to delete deduped pending job");
             }
-            // The message landed, so the handover's answer is still coming: dead-session recovery
-            // re-runs the conversation, and the turn that answers it settles the record by the
-            // conversation it names — so nothing has to settle it here.
+            // The message landed, so the answer is still coming: the answering turn settles the
+            // record.
             continue;
         }
-        // Execution-time invariant: re-pin pinned roles (Assistant)
-        // to the user's personal workspace; a pinned role with an empty user is
-        // refused and the poisoned envelope deleted so it is not replayed forever.
+        // A pinned role with an empty user is refused and its envelope deleted, not replayed
+        // forever.
         let Some(workspace_name) =
             crate::users::enforce_personal_pinning(job.role, &job.workspace_name, &job.user_name)
         else {
@@ -2795,10 +2468,8 @@ async fn replay_pending_jobs(conn: &Connection, only_workspace: Option<&str>) ->
             continue;
         };
         job.workspace_name = workspace_name;
-        // The last look this path can take: a discarded round's queued row is its only trace
-        // (its invocation has long exited), and a removal committing between the read above and
-        // the route below is the one window this replay cannot close. A failed read proves nothing,
-        // so the safe side is to deliver.
+        // The last look this path can take: a removal committing between the read and the route is
+        // the one window this replay cannot close. A failed read proves nothing, so deliver.
         if row_answers(
             QUEUED_ENVELOPE_QUESTION,
             QUEUED_ENVELOPE_SQL,
@@ -2813,18 +2484,16 @@ async fn replay_pending_jobs(conn: &Connection, only_workspace: Option<&str>) ->
             );
             continue;
         }
-        // The dedup above is the authoritative "in session" check: a row whose content is NOT in
-        // the session was never appended — route the FULL content. Replaying empty here would
-        // silently lose the envelope forever (at-most-once violation).
+        // The dedup above is the authoritative "in session" check: a row whose content is NOT there
+        // was never appended, so route the FULL content.
         crate::agent::message_router::route(&row.target_agent_id, job);
         replayed += 1;
     }
     Ok(replayed)
 }
 
-/// The boot replay's rule for a waiting session's result: it is delivered by that session as its
-/// next turn, never as a routed one — so it is kept while its address holds a session, reclaimed
-/// when the session already has it, and dropped when the session is gone.
+/// The boot replay's rule for a waiting session's result: kept while its address holds a session,
+/// reclaimed when the session already has it, dropped when the session is gone.
 async fn settle_awaited_result(conn: &Connection, row: &PendingJobRow) {
     if pending_already_appended(conn, row).await {
         debug!(pending_job = %row.id, "Queued result already delivered — reclaimed");
@@ -2840,25 +2509,18 @@ async fn settle_awaited_result(conn: &Connection, row: &PendingJobRow) {
     }
 }
 
-/// Stale-job purge.
-///
-/// Cutoff = 8h. Deletes only stale TICKET-PHASE jobs whose updated_at predates the cutoff AND
-/// whose roster agents' sessions are all stale too (live sessions referenced by unfinished jobs
-/// are NEVER purged — the agents table IS the marker). The puller re-creates a purged job on the
-/// next tick; paused workspaces' phase jobs are purge-immune. Unfinished non-phase jobs are
-/// never time-deleted.
+/// Stale-job purge: cutoff = 8h, TICKET-PHASE jobs only, whose roster agents' sessions are all
+/// stale too (a live session is NEVER purged — the agents table IS the marker).
 pub async fn purge_stale_jobs(cutoff: &str) -> Result<u64> {
     let conn = &crate::session::store().conn;
 
     // A paused (frozen) phase job is purge-immune: it holds the workspace's running slot.
-    // The kind filter mirrors `is_ticket_phase_kind`.
     let phase_kinds = WORKING_PHASES
         .iter()
         .map(|phase| format!("'{}'", phase.as_ref()))
         .collect::<Vec<_>>()
         .join(", ");
-    // A job with a live agent is not stale, however quiet its session: a stage waiting for its
-    // analysis holds the job that keeps it from being dispatched a second time.
+    // A job with a live agent is not stale, however quiet its session.
     let (live_in, live_params) = crate::agent::registry::AgentRegistry::live_agent_in("a.agent_id");
     let live_predicate = live_in.map_or_else(String::new, |p| format!(" OR {p}"));
     let mut query_params: Vec<Value> = vec![Value::Text(cutoff.to_string())];
@@ -2882,8 +2544,8 @@ pub async fn purge_stale_jobs(cutoff: &str) -> Result<u64> {
     if rows.is_empty() {
         return Ok(0);
     }
-    // Paused workspace names: a frozen phase job must survive the stale purge. Best-effort
-    // — a `workspaces` read failure falls back to purging.
+    // Paused workspace names: a frozen phase job must survive. A `workspaces` read failure falls
+    // back to purging.
     let paused_ws: std::collections::HashSet<String> = match crate::workspace::store().list().await
     {
         Ok(list) => list
@@ -2897,7 +2559,6 @@ pub async fn purge_stale_jobs(cutoff: &str) -> Result<u64> {
     for row in &rows {
         let id: String = row.get(0)?;
         let workspace_name: String = row.get(1)?;
-        // A paused workspace's phase job is frozen — purge-immune.
         if paused_ws.contains(&workspace_name) {
             continue;
         }
@@ -2907,8 +2568,7 @@ pub async fn purge_stale_jobs(cutoff: &str) -> Result<u64> {
         return Ok(0);
     }
 
-    // DELETE FROM jobs (CASCADE removes roster rows; the engineer anchor
-    // survives — NULL FK child).
+    // DELETE FROM jobs (CASCADE removes roster rows; the engineer anchor survives — NULL FK).
     let tx = conn.begin_tx().await?;
     let mut deleted = 0usize;
     for id in &purge_ids {
@@ -2922,17 +2582,15 @@ pub async fn purge_stale_jobs(cutoff: &str) -> Result<u64> {
     Ok(deleted as u64)
 }
 
-/// Is this `jobs.kind` one of the ticket working-phase kinds? A phase job is
-/// named after its phase ([`SpawnChild::kind_str`]), so this is a check against
-/// the working phase set itself rather than a second vocabulary list.
+/// Is this `jobs.kind` one of the ticket working-phase kinds? A phase job is named after its phase,
+/// so this checks the phase set.
 #[must_use]
 fn is_ticket_phase_kind(kind: &str) -> bool {
     WORKING_PHASES.iter().any(|phase| phase.as_ref() == kind)
 }
 
-/// Sync jobs (mode='sync') are settled by the owner's live resume-completion step
-/// ([`find_owned_launched_jobs`]) — boot resume must never race it. Research jobs always
-/// spawn with mode='async', so only the analyze half can fire.
+/// Sync jobs are settled by the owner's live resume step ([`find_owned_launched_jobs`]) — boot
+/// resume must never race it.
 fn skip_sync_job(job: &JobRow) -> bool {
     if job.mode == JobMode::Sync {
         info!(
@@ -2946,11 +2604,8 @@ fn skip_sync_job(job: &JobRow) -> bool {
     }
 }
 
-/// Binding 3: a resume-eligible job whose workspace can no longer be resolved is left in place,
-/// not terminalized — the boot loop skips it without bumping retry_count or touching the roster.
-///
-/// Not reported as a failure: the row is parked, not lost, and a merely unmounted workspace resumes
-/// on a later boot (a custom role's launch reaches the consumer loop instead).
+/// Binding 3: a resume-eligible job whose workspace cannot be resolved is left in place, not
+/// terminalized; a merely unmounted workspace resumes on a later boot.
 async fn workspace_unresolvable(job: &JobRow) -> bool {
     if crate::users::resolve_workspace(&job.workspace_name)
         .await
@@ -2966,25 +2621,18 @@ async fn workspace_unresolvable(job: &JobRow) -> bool {
     true
 }
 
-/// What the boot scan decided about one active job row.
 enum ResumeDecision {
-    /// The row is a resume target, checkpointed as it was classified.
     Resume(ResumableJob),
-    /// The row is not this pass's to resume, and why has been reported or is known: work a pause
-    /// deferred, a sync job its caller owns, a workspace that cannot be resolved, or a pause that
-    /// cannot be read — the row is left alone and the next boot or resume asks again.
+    /// The row is not this pass's to resume, and why is reported: work a pause deferred, a sync job
+    /// its caller owns, an unresolvable workspace, an unreadable pause.
     Skip,
-    /// A kind this build has no resume path for — reported as unknown, because it is.
     Unknown,
 }
 
 /// Whether one active job row is a resume target, checkpointed as it is classified — the one
-/// classification the boot scan and a workspace's unpause share, so resuming after a freeze and
-/// resuming after a restart can never disagree about what is resumable. Each skip is reported as
-/// what it is, so a job the scan cannot act on is never mistaken for an unknown kind.
+/// classification the boot scan and a workspace's unpause share.
 async fn resumable_of(conn: &Connection, job: &JobRow) -> ResumeDecision {
-    // The freeze reaches the boot resume: a paused workspace's work waits for the unpause, which
-    // re-drives exactly it ([`resumable_for_workspace`]) instead of writing the frozen tree now.
+    // The freeze reaches the boot resume: a paused workspace's work waits for the unpause.
     match crate::workspace::paused_now(&job.workspace_name).await {
         Ok(false) => {}
         Ok(true) => {
@@ -2995,17 +2643,14 @@ async fn resumable_of(conn: &Connection, job: &JobRow) -> ResumeDecision {
             );
             return ResumeDecision::Skip;
         }
-        // A pause that cannot be read is not one: the row is left alone, and the next boot or
-        // resume asks again.
+        // A pause that cannot be read is not one: the row is left alone.
         Err(_) => return ResumeDecision::Skip,
     }
     match job.kind.as_str() {
-        // Resume at the roster/state level (dispatch re-enters the orchestrator with the stored
-        // task). Always bump retry_count.
+        // Resume at the roster/state level; always bump retry_count.
         "research" | "analyze" => {
-            // A round the previous build dispatched synchronously can never be resumed by this
-            // one, whose analyze rounds are all asynchronous: it is settled once, here, and never
-            // run again.
+            // A round the previous build dispatched synchronously is settled once, here, never
+            // resumed.
             if job.kind == "analyze" && job.mode == JobMode::Sync {
                 info!(
                     job = %job.id,
@@ -3033,9 +2678,8 @@ async fn resumable_of(conn: &Connection, job: &JobRow) -> ResumeDecision {
                 }
             })
         }
-        // A single-worker implement round: resume it like any other durable envelope kind. Its row is
-        // both the work row this resume re-drives and, once settled, the record the id `send` printed
-        // answers — a `launched` one is work, so the receipt sweep leaves it alone.
+        // A single-worker implement round: resume it like any other envelope kind; its row is both
+        // the work row and, once settled, the record.
         IMPLEMENT_KIND => {
             if skip_sync_job(job) || workspace_unresolvable(job).await {
                 return ResumeDecision::Skip;
@@ -3047,9 +2691,7 @@ async fn resumable_of(conn: &Connection, job: &JobRow) -> ResumeDecision {
                 exec_dir: job.exec_dir.clone(),
             })
         }
-        // A research-run cleanup Sanitation agent: the folder stays held until the resumed tail
-        // releases it; a row removed by the dump-guarded cancel sweep deliberately leaves a
-        // dump-holding folder.
+        // A cleanup agent: the folder stays held until the resumed tail releases it.
         "research_cleanup" => {
             if workspace_unresolvable(job).await {
                 return ResumeDecision::Skip;
@@ -3060,17 +2702,13 @@ async fn resumable_of(conn: &Connection, job: &JobRow) -> ResumeDecision {
                 workspace_name: job.workspace_name.clone(),
             })
         }
-        // Nothing else has a resume path: every other kind is terminalized, deleted or settled when
-        // it ends (record kinds are handled by the caller before they reach here).
+        // Nothing else has a resume path: every other kind ends terminalized or deleted.
         _ => ResumeDecision::Unknown,
     }
 }
 
-/// The resume targets of one workspace — what a freeze stopped mid-round, so resuming the
-/// workspace re-drives exactly the work it stopped instead of waiting for the next restart. A run
-/// that registers itself as live (an analysis or a research round) is not one of them: a pause
-/// never stops a reading round, so resuming during one would otherwise start a second copy under
-/// the same job id and share its single run registration.
+/// The resume targets of one workspace — what a freeze stopped mid-round. A run that registers
+/// itself as live is not one: resuming would start a second copy under the same job id.
 pub(crate) async fn resumable_for_workspace(name: &str) -> Result<Vec<ResumableJob>> {
     let conn = &crate::session::store().conn;
     let mut resumable = Vec::new();
@@ -3090,31 +2728,24 @@ pub(crate) async fn resumable_for_workspace(name: &str) -> Result<Vec<ResumableJ
     Ok(resumable)
 }
 
-/// Boot recovery scan: first statement of run_management. Order: (0) replay pending_jobs; (1) one
-/// scan over the active jobs — ticket phase jobs only get their stale launched roster cleared (the
-/// puller re-drives them), the research/analyze/implement/research_cleanup kinds resume, and
-/// temp_cleanup rows are terminalized. An unresolvable workspace skips in place (binding 3).
-///
-/// Every resumed job gets updated_at = now (the ONLY protection for the pre-first-commit window)
-/// and retry_count + 1.
+/// Boot recovery scan, first statement of run_management: (0) replay pending_jobs, then (1) one
+/// scan over the active jobs — phase jobs only get their stale roster cleared. Every resumed job
+/// gets updated_at = now (the ONLY pre-first-commit protection) and retry_count + 1.
 pub(crate) async fn recover_from_restart() -> Result<Vec<ResumableJob>> {
     let start = std::time::Instant::now();
     let conn = &crate::session::store().conn;
 
-    // (0) Deliverable replay — before anything that could purge.
     let replayed = replay_pending_jobs(conn, None).await?;
 
-    // (1) Scan over the active jobs. Ticket phase jobs are NOT kind-discriminated resume
-    // targets — the single puller re-drives them; we only clear their stale launched roster
-    // rows so the puller re-dispatches. The remaining kinds resume or terminalize in line.
+    // (1) Scan over the active jobs: phase jobs are NOT resume targets — the puller re-drives them,
+    // we only clear their stale launched rows.
     let jobs = list_active_jobs(conn).await?;
     let mut resumable: Vec<ResumableJob> = Vec::new();
     let mut resumed_other = 0usize;
     for job in &jobs {
         if is_ticket_phase_kind(&job.kind) {
-            // A ticket phase job interrupted by a crash: 'launched' roster rows from the previous
-            // process are marked 'failed' (NOT deleted) so the puller re-dispatches a slot-resume
-            // that reuses the stored per-slot tasks and already-Done outcomes.
+            // A phase job interrupted by a crash: previous 'launched' rows are marked 'failed' (NOT
+            // deleted) so the puller re-dispatches a slot-resume.
             if let Err(e) = interrupt_phase_job_roster(conn, &job.id).await {
                 warn!(
                     job = %job.id,
@@ -3124,19 +2755,16 @@ pub(crate) async fn recover_from_restart() -> Result<Vec<ResumableJob>> {
                 );
             }
         } else if job.kind == "temp_cleanup" {
-            // A periodic temp cleaner interrupted by a crash: the cleanup is best-effort and the
-            // next due pass re-runs it, so a leftover row is terminalized (never resumed). The
-            // cleaner's synthetic workspace has no `workspaces` row, so resuming would hit
-            // run_management's unresolvable-workspace path.
+            // A temp cleaner interrupted by a crash: the next due pass re-runs it, so a leftover
+            // row is terminalized — its synthetic workspace has no `workspaces` row.
             info!(
                 job = %job.id,
                 "Temp cleaner row left over from a previous lifetime — terminalizing (no resume)",
             );
             let _ = terminalize_job(conn, &job.id).await;
         } else if matches!(job.kind.as_str(), TURN_KIND | CHAIN_KIND) {
-            // A record is not work: still `launched` means the handover's answer is still coming,
-            // which [`settle_interrupted_records`] left for its conversation to settle. Resuming it
-            // would re-dispatch an answer; reporting it unknown would be permanent noise.
+            // A record is not work: still `launched` means the answer is still coming, which the
+            // sweep left for its conversation.
         } else {
             match resumable_of(conn, job).await {
                 ResumeDecision::Resume(stage) => {
@@ -3159,31 +2787,22 @@ pub(crate) async fn recover_from_restart() -> Result<Vec<ResumableJob>> {
         "Boot recovery scan complete",
     );
 
-    // Boot sweep for session pins: a downtime must not leave a pin protecting a session nothing
-    // resumes (the 5-min archive loop re-runs it — boot just catches up).
+    // Boot sweep for session pins: downtime must not leave a pin protecting nothing.
     let _ = purge_terminal_session_pins().await;
 
     Ok(resumable)
 }
 
-/// Deterministic session-pin agent ID: the per-ticket accumulated session
-/// `ticket_{ticket_id}_{role}`, permanently job_id = NULL. `role` is the pin role token — the
-/// shipped role's name, or `engineer~myrole` for a custom role — so a changed assignment starts a
-/// fresh session instead of resuming one whose instructions belong to another role.
+/// Deterministic session-pin agent id: `ticket_{ticket_id}_{role}`, permanently job_id = NULL.
+/// `role` is the pin role token, so a changed assignment starts a fresh session.
 #[must_use]
 pub(crate) fn session_pin_id(ticket_id: &str, role: &str) -> String {
     crate::address::AgentAddress::ticket(ticket_id.to_owned(), role.to_owned()).id()
 }
 
 /// Upsert the session pin for a stage slot. NEVER sets job_id (that removes the row from the
-/// partial-index scope → later NULL insert no longer conflicts → duplicate anchor). The DDL and
-/// this write use the IDENTICAL `job_id IS NULL` form, so it can never touch the job-bound roster
-/// row with the same agent id.
-///
-/// `kind` is the stage's roster kind; `role_token` builds the pin id ([`session_pin_id`]) and is
-/// the shipped role's name or `engineer~myrole`; `role_name` is the custom role's name, `None` for
-/// the shipped role. The update half is the normal path: the claim-time write creates the pin and
-/// every later `run_stage_agent` re-upserts it, each bounce/reset round included.
+/// partial-index scope, so a later NULL insert no longer conflicts → duplicate anchor); the DDL and
+/// this write use the IDENTICAL `job_id IS NULL` form.
 pub(crate) async fn upsert_session_pin(
     conn: &Connection,
     ticket_id: &str,
@@ -3219,9 +2838,8 @@ pub(crate) async fn upsert_session_pin(
     Ok(())
 }
 
-/// The ticket a pin protects, read out of its agent id. A ticket id may carry `_`, so the address
-/// module's own split is the parse — only the trailing role is stripped, and the role is not needed:
-/// the pin's own id is what a stage resumes, never a stage name.
+/// The ticket a pin protects, read out of its agent id; a ticket id may carry `_`, so the address
+/// module's split is the parse.
 fn pin_ticket(agent_id: &str) -> Option<String> {
     let crate::address::AgentAddress::Ticket { ticket, .. } =
         crate::address::AgentAddress::parse(agent_id)?
@@ -3231,15 +2849,10 @@ fn pin_ticket(agent_id: &str) -> Option<String> {
     (!ticket.is_empty()).then_some(ticket)
 }
 
-/// Terminal deletion of session-pins (S5 — permanently-NULL seats): pins protect the
-/// accumulated engineer/sanitation session across bounce rounds and re-attempts. Once
-/// the ticket reaches a terminal phase (no future bounces/resets), the pin is
-/// removed so the TTL guard stops protecting the session. Centralized here (5-min
-/// archive loop + boot sweep). Idempotent: parse ticket_id from the pin agent_id,
-/// phase-check on the board side, delete.
+/// Terminal deletion of session pins: pins protect the accumulated session across bounce rounds,
+/// and once the ticket is terminal the pin goes so the TTL guard stops protecting it.
 pub(crate) async fn purge_terminal_session_pins() -> usize {
-    // Guarded access — the purge may run before BOARD is initialized (the archive loop
-    // checks later in the same tick; boot sweep runs after init).
+    // Guarded access — the purge may run before BOARD is initialized.
     if crate::pipeline::board::BOARD.get().is_none() {
         return 0;
     }
@@ -3293,9 +2906,8 @@ mod tests {
     use super::*;
     use crate::util::test::{job_row_exists, pending_row_exists};
 
-    /// The boot replay repairs the one window between a step's message landing and its
-    /// conversation recording the chain, so a restart still knows the step is in flight instead of
-    /// resuming it as an ordinary delegation whose answer would reach the owner.
+    /// The boot replay repairs a step whose conversation never recorded the chain, so a restart
+    /// does not resume it as an ordinary delegation.
     #[serial_test::serial(recover_from_restart)]
     #[tokio::test]
     async fn the_boot_replay_records_a_chain_step_on_its_conversation() {
@@ -3371,8 +2983,7 @@ mod tests {
             vec![(agent_id.clone(), 1)],
             "the replay recorded the chain on the step's conversation, once"
         );
-        // And the chain's Running Agents group is back before anything is dispatched again, so a
-        // chain resumed by the boot replay is visible and stoppable straight away.
+        // The chain's Running Agents group is back before anything is dispatched again.
         assert!(
             crate::agent::registry::NON_AGENT_CALLS
                 .list()
@@ -3390,9 +3001,7 @@ mod tests {
     }
 
     /// The crash window between the message being appended and the answer leaving: the replay
-    /// reclaims the row without re-running it, and dead-session recovery answers the message. The
-    /// record is not failed — failing it would contradict the answer that arrives — and the boot
-    /// sweep settles it the moment the conversation holds that answer.
+    /// reclaims the row without re-running it, and dead-session recovery answers the message.
     #[serial_test::serial(recover_from_restart, handover_records)]
     #[tokio::test]
     async fn the_boot_replay_leaves_a_record_whose_message_already_landed_running() {
@@ -3427,8 +3036,7 @@ mod tests {
         open_handover_record(id, &job, &agent_id)
             .await
             .expect("the handover's record row");
-        // The crash window: the message landed (a later timestamp, so the dedup sees it), the
-        // answer never left.
+        // The crash window: the message landed, the answer never left.
         crate::util::test::seed_session_row(conn, &agent_id, "user", "do it").await;
 
         replay_pending_jobs(conn, None)
@@ -3450,8 +3058,7 @@ mod tests {
                 .unwrap_or(true),
             "the deduped row is reclaimed"
         );
-        // The answer arrives afterwards, and the boot sweep settles the record from it — the one
-        // record, never left launched over an answer that is already there.
+        // The answer arrives afterwards, and the boot sweep settles the record from it.
         crate::util::test::seed_session_row(conn, &agent_id, "assistant", "done").await;
         settle_interrupted_records().await;
         let (status, _, _) = crate::util::test::record_row(id)
@@ -3460,8 +3067,7 @@ mod tests {
         assert_eq!(status, Outcome::Done.as_str());
     }
 
-    /// A stopped launch's waiting envelopes are dropped without an answer, so every handover among
-    /// them is failed — the custom role deleted while its envelope waited is the same discard.
+    /// A stopped launch's waiting envelopes are dropped unanswered, so every handover is failed.
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn a_stopped_launch_fails_the_handovers_it_drops() {
@@ -3522,9 +3128,7 @@ mod tests {
         );
     }
 
-    /// A paused workspace's envelopes are kept — no second delivery, and so no second notice
-    /// telling the owner a message is kept — and a resume delivers exactly its own workspace's:
-    /// the workspace-scoped path touches nothing else.
+    /// A paused workspace's envelopes are kept — no second delivery, no second notice.
     #[serial_test::serial(recover_from_restart, handover_records)]
     #[tokio::test]
     async fn a_resume_delivers_only_its_own_workspaces_kept_messages() {
@@ -3540,7 +3144,6 @@ mod tests {
                 .await
                 .expect("freeze the workspace");
             let job = handover_job(name);
-            // A local inbox keeps the delivery from spawning a real consumer.
             inboxes.push(crate::agent::message_router::register_agent(
                 &envelope_target(&job),
             ));
@@ -3554,7 +3157,6 @@ mod tests {
             names.push(name);
         }
 
-        // A frozen workspace's message is kept, not delivered.
         assert_eq!(
             replay_pending_for_workspace(names[0])
                 .await
@@ -3563,7 +3165,6 @@ mod tests {
             "a frozen workspace's envelope waits for its resume",
         );
 
-        // Resuming one workspace delivers only its own messages.
         conn.execute("UPDATE workspaces SET paused = 0", ())
             .await
             .expect("resume both workspaces");
@@ -3594,9 +3195,8 @@ mod tests {
         drop(inboxes);
     }
 
-    /// The round re-drive a resume performs is scoped to one workspace, so resuming one never
-    /// picks up another's work — and it re-drives only what a freeze actually stopped: a round
-    /// whose run is still live (a pause never stops a reading pass) is left to finish.
+    /// The re-drive is scoped to one workspace, and it re-drives only what a freeze stopped: a
+    /// round whose run is still live is left to finish.
     #[serial_test::serial(recover_from_restart)]
     #[tokio::test]
     async fn a_resume_re_drives_only_its_own_workspaces_stopped_rounds() {
@@ -3642,8 +3242,8 @@ mod tests {
         );
     }
 
-    /// A dispatch whose id is already cancelled commits no row: the cancel gate inside
-    /// `spawn_job`'s transaction refuses it, roster included.
+    /// A dispatch whose id is already cancelled commits no row: `spawn_job`'s cancel gate refuses
+    /// it, roster included.
     #[serial_test::serial(recover_from_restart)]
     #[tokio::test]
     async fn spawn_job_refuses_a_cancelled_rounds_row() {
@@ -3696,9 +3296,8 @@ mod tests {
             "the roster is written in the same transaction, so it goes with it"
         );
 
-        // The gate is scoped to the analyze child: a research run's id is reused
-        // by the cleanup row its cancelled-run handoff still has to write, so
-        // that write is not refused by the run's fired signal.
+        // The gate is scoped to the analyze child: a research run's id is reused by the cleanup row
+        // its handoff must still write.
         let cleanup_id = "spawn_gate_cleanup_round";
         let _cleanup_guard = crate::stop::register(cleanup_id);
         crate::stop::fire(cleanup_id);
@@ -3748,9 +3347,8 @@ mod tests {
         .unwrap();
     }
 
-    /// Workspace deletion abandons every job for the workspace uniformly: sync, phase,
-    /// research and research_cleanup rows all go, run folders are released via the run
-    /// cancel, and the rosters cascade away.
+    /// Workspace deletion abandons every job uniformly: run folders are released via the run cancel
+    /// and rosters cascade.
     #[tokio::test]
     async fn workspace_delete_abandons_all_jobs() {
         crate::util::test::init_management_test_stores().await;
@@ -3795,9 +3393,8 @@ mod tests {
             .unwrap();
         }
 
-        // Full integration: the WorkspaceStore built over the shared test conn runs the
-        // research-run sweep fail-closed, then deletes the remaining job rows atomically with the
-        // workspace row.
+        // Full integration: the WorkspaceStore over the shared test conn runs the research-run
+        // sweep fail-closed, then deletes the job rows with the workspace row.
         let ws_store = crate::workspace::WorkspaceStore { conn: conn.clone() };
         ws_store.delete(ws_name).await.unwrap();
 
@@ -3832,7 +3429,6 @@ mod tests {
         assert!(roster.is_empty(), "every seeded agent roster cascaded away");
     }
 
-    /// The `turn` envelope a command-line handover carries.
     fn handover_job(workspace: &str) -> crate::agent::message_router::AgentJob {
         crate::agent::message_router::AgentJob {
             content: "draft it".to_string(),
@@ -3853,7 +3449,6 @@ mod tests {
         }
     }
 
-    /// The status of the roster row naming a record's answering conversation, when it has one.
     async fn answering_roster_status(job_id: &str) -> Option<String> {
         crate::session::store()
             .conn
@@ -3866,10 +3461,8 @@ mod tests {
             .expect("read the roster row")
     }
 
-    /// A settled record stores the answer its id names — the bare text a script reads by the id the
-    /// dispatch printed — and settles the roster row naming the answering conversation with it, so
-    /// a finished turn stops claiming the work is still running. A later ending moves neither: only
-    /// a `launched` row ever moves.
+    /// A settled record stores the answer its id names — the bare text a script reads — and settles
+    /// the roster row naming the answering conversation with it.
     #[tokio::test]
     #[serial_test::serial(handover_records)]
     async fn a_settled_record_keeps_the_answer_its_id_names() {
@@ -3896,8 +3489,7 @@ mod tests {
             "the answering conversation's roster row stops claiming the work is running"
         );
 
-        // A second ending under the same id — a later turn — overwrites neither the answer nor the
-        // verdict the record already reports.
+        // A second ending under the same id overwrites neither the answer nor the verdict.
         settle_record_answered("answered_record", Outcome::Failed, None).await;
         let (status, _, answer) = crate::util::test::record_row("answered_record")
             .await
@@ -3906,9 +3498,8 @@ mod tests {
         assert_eq!(answer.as_deref(), Some("the answer"));
     }
 
-    /// A re-issued identical chain is a new run of the same chain: opening its record re-arms the
-    /// row it already has — launched again, with no reason, none of the previous run's answer and a
-    /// fresh answer window — and its answering conversation's roster row is re-armed with it.
+    /// A re-issued identical chain re-arms the row it has — launched again, with no reason and none
+    /// of the previous answer.
     #[tokio::test]
     #[serial_test::serial(handover_records)]
     async fn a_reissued_chain_re_arms_its_record() {
@@ -3926,7 +3517,6 @@ mod tests {
             suppressed: false,
         };
         open_chain_record(&chain).await.expect("the chain's row");
-        // The first run answered, and the conversation that answered is on its roster.
         attach_conversation(&chain.id, "re_armed_agent", None)
             .await
             .expect("the conversation that answered");
@@ -3980,10 +3570,8 @@ mod tests {
         assert_ne!(created, opened, "the answer window starts again");
     }
 
-    /// The boot sweep settles what a stopped process left: a record whose work is gone is failed
-    /// with the sentence a script reads, one whose envelope still stands is left for the replay,
-    /// one whose conversation answered is done, one whose message landed unanswered is left for
-    /// dead-session recovery, and a chain with a step still standing is left alone.
+    /// The boot sweep settles what a stopped process left: work gone → failed, envelope still
+    /// standing → left for the replay, conversation answered → done.
     #[tokio::test]
     #[serial_test::serial(handover_records)]
     async fn the_boot_sweep_settles_what_a_stopped_process_left() {
@@ -4003,7 +3591,6 @@ mod tests {
                 .await
                 .expect("the record row");
         }
-        // The drained handover's own work still waits for the replay.
         conn.execute(
             "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
              VALUES ('sweep_live', 'sweep_agent', '{}', ?1)",
@@ -4011,21 +3598,19 @@ mod tests {
         )
         .await
         .expect("the queued envelope");
-        // The answer the third record's conversation holds.
         attach_conversation("sweep_answered", "sweep_answered_agent", None)
             .await
             .expect("the conversation");
         crate::util::test::seed_session_row(conn, "sweep_answered_agent", "assistant", "done")
             .await;
         // The fourth record's message landed and nothing answered it: dead-session recovery will,
-        // and that answer settles the record — so the sweep must not call it a failure first.
+        // so the sweep must not call it a failure first.
         attach_conversation("sweep_unanswered", "sweep_unanswered_agent", None)
             .await
             .expect("the conversation");
         crate::util::test::seed_session_row(conn, "sweep_unanswered_agent", "user", "draft it")
             .await;
-        // A chain's row is the chain's, and its first step still stands; another chain's step is
-        // gone, so nothing will ever resume it.
+        // A chain's row is the chain's while its first step stands; another chain's step is gone.
         for id in ["sweep_chain", "sweep_chain_gone"] {
             conn.execute(
                 "UPDATE jobs SET kind = ?1, chain_steps = 1 WHERE id = ?2",
@@ -4070,8 +3655,6 @@ mod tests {
         }
     }
 
-    /// The purge removes a settled record past the cutoff and keeps a running one, so finished
-    /// handovers do not accumulate.
     #[tokio::test]
     #[serial_test::serial(handover_records)]
     async fn the_purge_removes_only_records_past_their_retention() {
@@ -4090,8 +3673,7 @@ mod tests {
             .expect("the record row");
         }
         settle_record("purge_done", Outcome::Done, None).await;
-        // Backdate only the settled record: the running one was created now, so a cutoff between
-        // the two removes the settled one and keeps the running one.
+        // Backdate only the settled record, so one cutoff removes it and keeps the running one.
         crate::session::store()
             .conn
             .execute(
@@ -4127,8 +3709,8 @@ mod tests {
         );
     }
 
-    /// A result for a waiting session is left in the outbox for that session to consume; every
-    /// other result keeps its routed delivery, and a waiting session that is gone drops its own.
+    /// A result for a waiting session is left in the outbox for it to consume; every other result
+    /// keeps its routed delivery.
     #[tokio::test]
     async fn deliver_result_queues_an_awaited_result_and_routes_the_rest() {
         crate::util::test::init_management_test_stores().await;
@@ -4164,8 +3746,7 @@ mod tests {
         );
         crate::agent::message_router::unregister_agent(&queued_target);
 
-        // The address holds no session: the result is dropped here, not left for a later run that
-        // reuses the id.
+        // The address holds no session: the result is dropped here, not left for a later run.
         let gone = "ticket_deliver_gone_engineer";
         seed_round("deliver_gone_result", Some(gone)).await;
         let orphaned = complete_durable_job(
@@ -4212,8 +3793,6 @@ mod tests {
         assert_eq!(received.kind, MessageKind::AnalyzeToolResult);
         crate::agent::message_router::unregister_agent(manager);
 
-        // The rows are this test's own: a later boot replay in the shared store must not route
-        // them.
         for id in [
             "deliver_awaited_result",
             "deliver_gone_result",
@@ -4226,15 +3805,13 @@ mod tests {
     }
 
     /// The boot replay keeps an awaited result for the session that will consume it, drops it when
-    /// that session is gone, and reclaims one already appended to the conversation instead of
-    /// delivering it a second time.
+    /// that session is gone, and reclaims one already appended.
     #[serial_test::serial(recover_from_restart)]
     #[tokio::test]
     async fn the_boot_replay_keeps_only_a_queued_result_its_session_can_consume() {
         crate::util::test::init_management_test_stores().await;
         let conn = &crate::session::store().conn;
 
-        // A session that exists and whose conversation does not hold the result yet: kept.
         let kept = "ticket_replay_kept_engineer";
         append_waiting_session(kept, "ask").await;
         seed_round("replay_kept_result", Some(kept)).await;
@@ -4257,7 +3834,6 @@ mod tests {
             Some("replay_kept_result")
         );
 
-        // No session row at all: the address holds nothing, so the result is dropped.
         let gone = "ticket_replay_gone_engineer";
         seed_round("replay_gone_result", Some(gone)).await;
         complete_durable_job(
@@ -4292,7 +3868,6 @@ mod tests {
             false,
         )
         .await;
-        // The conversation already holds the result: the row is reclaimed, never delivered twice.
         append_waiting_session(appended, "appended findings").await;
         replay_pending_jobs(conn, None)
             .await
@@ -4312,8 +3887,7 @@ mod tests {
         );
     }
 
-    /// Ending a stage ends exactly the rounds that stage dispatched: another session's rounds are
-    /// none of its business.
+    /// Ending a stage ends exactly the rounds that stage dispatched.
     #[tokio::test]
     async fn cancel_rounds_for_session_ends_only_that_sessions_rounds() {
         crate::util::test::init_management_test_stores().await;
@@ -4366,8 +3940,7 @@ mod tests {
             .expect("clean up this test's other round");
     }
 
-    /// A ticket's stages are ended with it: what a suspended one left behind — its rounds and its
-    /// queued results — goes, and another ticket's work is none of its business.
+    /// A ticket's stages are ended with it: a suspended one's rounds and queued results go.
     #[tokio::test]
     async fn ending_a_ticket_ends_the_work_its_stages_left_behind() {
         crate::util::test::init_management_test_stores().await;
@@ -4450,8 +4023,8 @@ mod tests {
         .expect("clean up this test's other result");
     }
 
-    /// A phase job's attempt-scoped roster sessions end with it: a verification member's id carries
-    /// the attempt's index and suffix, so only the roster names it as this ticket's stage.
+    /// A phase job's attempt-scoped roster sessions end with it: a verification member's id does
+    /// not spell the ticket, so only the roster names it.
     #[tokio::test]
     async fn a_finished_phase_job_ends_its_attempt_scoped_members() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -4523,8 +4096,7 @@ mod tests {
         );
     }
 
-    /// A session with its metadata row — the fail-closed existence check a queued result's
-    /// delivery rests on.
+    /// A session with its metadata row — the existence check a queued result's delivery rests on.
     async fn append_waiting_session(agent_id: &str, message: &str) {
         let conn = &crate::session::store().conn;
         crate::util::test::seed_session_row(conn, agent_id, "user", message).await;
@@ -4539,7 +4111,7 @@ mod tests {
         .expect("seed the session's metadata row");
     }
 
-    /// A launched round addressed to `target` — the row its result must have behind it.
+    /// A launched round addressed to `target`: the row its result must have behind it.
     async fn seed_round(job_id: &str, target: Option<&str>) {
         spawn_job(
             &crate::session::store().conn,

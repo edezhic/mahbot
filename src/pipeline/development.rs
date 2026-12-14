@@ -20,15 +20,12 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
     dispatch_engineer(ticket, ws, &job_id).await;
 }
 
-/// Build the engineer's work prompt: comments that arrived after the engineer's last comment
-/// are bounce feedback to address, otherwise the plain implement prompt.
+/// Build the engineer's work prompt: comments after the engineer's last comment are bounce feedback
+/// to address, otherwise the plain implement prompt. A first dispatch has no prior engineer
+/// comment, so the rest is baseline context in `<current-ticket>`.
 ///
-/// On a first dispatch there is no prior engineer comment, so pre-existing comments are
-/// baseline context already injected via the `<current-ticket>` block.
-///
-/// `custom_role` selects the prompt for a stage staffed by one of the owner's roles: the shipped
-/// `implement.md` names the `analyze` and `send` tools, which that role may not hold, and the stage
-/// never tells a role to use a tool it does not have.
+/// `custom_role` selects the prompt: `implement.md` names tools that role may not hold, and the
+/// stage never tells a role to use a tool it does not have.
 pub(super) fn engineer_work_message(ticket: &Ticket, custom_role: bool) -> String {
     let feedback: Vec<&str> = ticket
         .comments
@@ -59,8 +56,8 @@ pub(super) fn engineer_work_message(ticket: &Ticket, custom_role: bool) -> Strin
 }
 
 async fn dispatch_engineer(ticket: Arc<Ticket>, ws: Workspace, job_id: &str) {
-    // Who staffs development: the shipped engineer, or a custom role in its place. Resolved before
-    // the work message, because the shipped one names tools a custom role may not hold.
+    // Staffing is resolved before the work message: the shipped prompt names tools that a custom
+    // role may not hold.
     let profile = crate::workspace_profile::read(&ws).profile;
     let Some(staffed) = super::stage_staffing(&profile, &ws, Slot::InDevelopment, &ticket.id).await
     else {
@@ -137,9 +134,7 @@ async fn engineer_comment_text(agent: &mut Agent, raw: &str) -> String {
     crate::util::failure_detail(&out, "engineer summary comment")
 }
 
-/// Shared engineer post-run tail: phase/drain guards, failure handling, pause,
-/// transition, and job terminalization. `role_name` is the custom role that staffs the stage, which
-/// the engineer comment is written beside; `None` for the shipped engineer.
+/// Engineer post-run tail: guards, failure handling, pause, transition.
 pub(crate) async fn finalize_engineer_stage(
     ticket: &Ticket,
     agent: &mut Agent,
@@ -160,7 +155,7 @@ pub(crate) async fn finalize_engineer_stage(
         return;
     }
 
-    // Success: transition to Verification; the puller creates its phase job next tick.
+    // Success: transition to Verification; the puller creates the phase job.
     if let Some(text) = response {
         let comment_text = engineer_comment_text(agent, text).await;
         comment_and_transition_or_bail(
@@ -181,29 +176,22 @@ pub(crate) async fn finalize_engineer_stage(
         return;
     }
 
-    // Past the guards above, response None here is a real failure — classify,
-    // pause, and freeze/fail.
     handle_engineer_failure(ticket, agent, job_id, paused).await;
 }
 
 async fn handle_engineer_failure(ticket: &Ticket, agent: &Agent, job_id: &str, paused: bool) {
-    // A workspace-pause (strict freeze) is NOT a failure — leave the job for the unpause
-    // re-drive. Uses the immutable bail-time snapshot, so it survives an unpause race.
+    // A workspace-pause is NOT a failure — leave the job for the unpause re-drive.
     if paused {
         pause_freezing(ticket, job_id).await;
         return;
     }
 
-    // A code-driven cancellation — re-dispatch, replacement, supersede, or the GUI cancel —
-    // leaves the ticket for the replacement run.
     if agent.stop() == Some(crate::stop::StopReason::Cancelled) {
         info!(ticket = %ticket.id, "Engineer run interrupted by a code-driven cancellation — leaving the ticket for the replacement run");
         return;
     }
 
-    // Hard failure: the pause and its notice are one commit. The ticket itself gets no comment —
-    // ticket history carries stage conclusions only. This death has its own notice, so it gains
-    // no second one.
+    // Hard failure: the pause and its notice are one commit; no ticket comment.
     let terms = match agent.failure.clone() {
         Some(error) => notice::Terms::new(
             agent.failure_class,

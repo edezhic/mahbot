@@ -1,26 +1,13 @@
-//! Report artifacts for `mahbot bench-openrouter` full runs.
-//!
-//! The full-run executor writes four artifacts under `<output-dir>/bench-openrouter/<run-ts>/`:
-//!
-//! - `report.json` — the complete structured run report: run meta (including the usage mix the
-//!   static price is computed at, the privacy source, the ladder-completion flag and the
-//!   healthy/selected endpoint counts), one entry per discovered endpoint (`tag` / `selected` /
-//!   `static_price_usd_per_1b` / `cache_hold` / `privacy_opt_in_required`), and the artifact paths.
-//! - `summary.md` — the human-readable markdown summary (meta table, the counts and privacy notes
-//!   above the endpoint table, the four-column endpoint table, a methodology derived from the
-//!   constants, and an abort note when applicable).
-//! - `providers.json` — the verbatim discovery snapshot, with the key payload redacted, PLUS a
-//!   derived `privacy` section: the extracted per-endpoint policy entries, never the whole
-//!   upstream document, so the file stays trustworthy as an upstream record.
-//! - `manifest.json` — the run manifest: scrubbed argv + env entries + config + outcome. The API
-//!   key value is ALWAYS scrubbed (see [`build_manifest`]).
+//! Report artifacts for `mahbot bench-openrouter` full runs: four per run under
+//! `<output-dir>/bench-openrouter/<run-ts>/` — `report.json` (run meta, one entry per discovered
+//! endpoint, artifact paths), `summary.md` (meta table, counts and privacy notes, endpoint table,
+//! methodology, abort note), `providers.json` (the verbatim discovery snapshot with the key
+//! redacted, plus a derived `privacy` section) and `manifest.json` (scrubbed argv + env + config +
+//! outcome; the key is ALWAYS scrubbed).
 //!
 //! `<output-dir>` defaults to `~/.mahbot/benchmarks/<model-slug>/`, so parallel runs of different
-//! models write separate folders and take separate output locks. Every artifact is mirrored into
-//! `<output-dir>/bench-openrouter/latest/`, so a consumer can read the most recent run from a
-//! stable path.
-//!
-//! All `build_*` functions are pure and unit-tested against synthetic inputs; [`write_artifacts`]
+//! models take separate folders and locks; every artifact is mirrored into
+//! `<output-dir>/bench-openrouter/latest/`. The `build_*` functions are pure — [`write_artifacts`]
 //! and [`acquire_run_lock`] are the only I/O boundaries.
 
 use std::collections::HashMap;
@@ -40,13 +27,10 @@ use crate::bench_openrouter::{
     BenchOptions, WARMUP_ROUNDS, discovery::parse_price, rounds_per_provider,
 };
 
-/// Token volume the reported static price is quoted at: one billion.
 const PRICE_TOKENS: f64 = 1e9;
 
-/// Price rounding scale: micro-dollars per dollar (see [`static_price_usd_per_1b`]).
 const PRICE_SCALE: f64 = 1e6;
 
-/// All artifact paths of one run. `latest_dir` is the `latest/` mirror target.
 pub(crate) struct ArtifactPaths {
     pub run_dir: PathBuf,
     pub report: PathBuf,
@@ -62,14 +46,12 @@ pub(crate) fn run_dir_name(now: &chrono::DateTime<chrono::Utc>) -> String {
     now.format("%Y%m%d-%H%M%S").to_string()
 }
 
-/// Acquire the bench's own run lock: `<output_dir>/bench-openrouter.lock`. It never touches the
-/// instance's `mahbot.lock`. Creates `output_dir` first and returns the locked [`File`], which
-/// the caller keeps alive for the run (the kernel releases the lock when it closes).
+/// Acquire the bench's own run lock, `<output_dir>/bench-openrouter.lock` — never the instance's
+/// `mahbot.lock`; the caller keeps the [`File`] alive.
 ///
 /// # Errors
 ///
-/// Fails when the directory cannot be created, the file cannot be opened, or
-/// [`try_flock`](crate::util::lock::try_flock) itself errors.
+/// Fails when the directory or file cannot be created, or [`try_flock`] errors.
 pub(crate) fn acquire_run_lock(output_dir: &Path) -> anyhow::Result<std::fs::File> {
     std::fs::create_dir_all(output_dir)?;
     let path = output_dir.join("bench-openrouter.lock");
@@ -88,12 +70,12 @@ pub(crate) fn acquire_run_lock(output_dir: &Path) -> anyhow::Result<std::fs::Fil
     Ok(file)
 }
 
-/// Write all four artifacts into `run_dir` and mirror them into `latest_dir`: the three JSON ones
-/// pretty-printed, `summary_md` verbatim. The mirror is best-effort per file.
+/// Write the four artifacts into `run_dir` — JSON pretty-printed, `summary_md` verbatim — and
+/// mirror them into `latest_dir`.
 ///
 /// # Errors
 ///
-/// Fails on any directory creation or file write error.
+/// Any directory creation or file write error.
 pub(crate) fn write_artifacts(
     paths: &ArtifactPaths,
     report: &serde_json::Value,
@@ -112,7 +94,7 @@ pub(crate) fn write_artifacts(
     )?;
     std::fs::write(&paths.manifest, serde_json::to_string_pretty(manifest)?)?;
 
-    // Mirror all four into latest/ (best-effort per file: propagate errors).
+    // Mirror all four into latest/.
     std::fs::copy(&paths.report, paths.latest_dir.join("report.json"))?;
     std::fs::copy(&paths.summary, paths.latest_dir.join("summary.md"))?;
     std::fs::copy(&paths.providers, paths.latest_dir.join("providers.json"))?;
@@ -120,12 +102,10 @@ pub(crate) fn write_artifacts(
     Ok(())
 }
 
-/// Build the run manifest. `args` is the raw argv with any API-key material scrubbed: the
-/// `--api-key` value becomes `"***"`, and any arg containing `sk-or-` is replaced wholesale. The
-/// `env` object records only the three key entries, present-or-absent, values scrubbed.
+/// The run manifest: `args` scrubbed (`--api-key` becomes `"***"`, any `sk-or-` arg replaced),
+/// `env` recording the three key entries.
 #[must_use]
-// The 9-arg signature is the spec'd manifest surface (scrubbed argv + config +
-// outcome); bundling would obscure the manifest's fixed keys.
+// The 9-arg signature is the spec'd manifest surface; bundling would obscure its fixed keys.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn build_manifest(
     args: &[String],
@@ -145,7 +125,6 @@ pub(crate) fn build_manifest(
         if let Some((name, value)) = arg.split_once('=')
             && name == "--api-key"
         {
-            // --api-key=sk-or-xxx → --api-key=***
             scrubbed.push(format!("--api-key={}", scrub_value(value)));
             i += 1;
             continue;
@@ -156,7 +135,7 @@ pub(crate) fn build_manifest(
             continue;
         }
         scrubbed.push(arg.clone());
-        // --api-key VALUE → --api-key *** (scrub the following argument).
+        // --api-key VALUE: scrub the following argument.
         if arg == "--api-key"
             && let Some(next) = args.get(i + 1)
         {
@@ -203,8 +182,7 @@ pub(crate) fn build_manifest(
     })
 }
 
-/// The scrubbed stand-in for an API key value: `"***"` for anything non-empty, the original when
-/// empty (a `--api-key=` with an empty value carries no secret).
+/// `"***"` for a non-empty key value, the original when empty (no secret to hide).
 #[must_use]
 fn scrub_value(v: &str) -> String {
     if v.is_empty() {
@@ -214,10 +192,7 @@ fn scrub_value(v: &str) -> String {
     }
 }
 
-/// Run metadata shared by [`build_report`] and [`build_summary_md`]: what only the executor knows.
-/// Everything [`build_report`] can derive from its own inputs — the endpoint counts, the ladder
-/// flag, the privacy source — is derived there instead, so no figure can drift from the rows it
-/// summarizes.
+/// What only the executor knows; everything derivable is derived in [`build_report`].
 pub(crate) struct RunMeta {
     pub started_at: String,
     pub finished_at: String,
@@ -233,10 +208,8 @@ pub(crate) struct RunMeta {
     pub output_dir: PathBuf,
 }
 
-/// Build the complete structured report (pure — no I/O). Every discovered endpoint gets a
-/// providers-array entry; the cache-hold is the run's `cache_hold_bucket` when a run exists for
-/// that tag, else `"not measured"`. The run-level counts, the ladder flag and the privacy source
-/// are derived from the same inputs the rows are built from.
+/// The structured report (pure): one entry per endpoint, its cache-hold the run's bucket, else
+/// `"not measured"`.
 #[must_use]
 pub(crate) fn build_report(
     meta: &RunMeta,
@@ -258,8 +231,7 @@ pub(crate) fn build_report(
             let cache_hold = by_tag
                 .get(ep.tag.as_str())
                 .map_or("not measured", |run| run.cache_hold_bucket.as_str());
-            // Selection decisions are built one per discovered endpoint, so a missing one is a
-            // contract break, not a data condition to paper over.
+            // Decisions parallel the endpoints: a missing one is a contract break.
             let decision = decisions
                 .get(idx)
                 .expect("selection decisions parallel the discovered endpoints");
@@ -275,8 +247,7 @@ pub(crate) fn build_report(
 
     let endpoints_healthy = decisions.iter().filter(|d| d.is_healthy()).count();
     let endpoints_selected = decisions.iter().filter(|d| d.selected).count();
-    // False exactly when at least one row carries the truncation suffix: `run_provider` sets
-    // `truncated` and the suffix from the one predicate.
+    // False when any row is truncated.
     let ladder_completed = !providers.iter().any(|run| run.truncated);
     let privacy_source = if privacy.source.is_some() {
         "provider"
@@ -314,9 +285,8 @@ pub(crate) fn build_report(
     })
 }
 
-/// Build the human-readable markdown summary (pure — no I/O): header + meta table, the counts and
-/// privacy notes above the endpoint table, the four-column endpoint table, a methodology derived
-/// from the same constants the run uses, and an abort note when the run was aborted.
+/// The markdown summary (pure): meta table, counts, privacy notes, endpoint table, methodology,
+/// abort note.
 #[must_use]
 #[expect(
     clippy::too_many_lines,      // one sequential document, in reading order
@@ -332,8 +302,7 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
     let _ = writeln!(out, "| Duration | {:.1} s |", meta.duration_secs);
     let _ = writeln!(out, "| Key source | {} |", meta.key_source);
     let _ = writeln!(out, "| Spend cap | ${:.2} |", meta.cap_usd);
-    // The same formatter the bucket labels use, so a rung can never read `60m` here and `≥1h`
-    // there.
+    // The bucket labels' formatter, so a rung reads the same.
     let ladder: Vec<String> = meta
         .ladder_secs
         .iter()
@@ -351,9 +320,8 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
     let _ = writeln!(out);
 
     let _ = writeln!(out, "## Providers\n");
-    // The counts and the privacy source are read from the report, so the summary cannot state a
-    // figure the JSON does not carry. Every one of them is written by `build_report`: a missing key
-    // is a contract break here, not a data condition to paper over.
+    // Read from the report, so no figure the JSON lacks is stated; a missing key is a contract
+    // break.
     let run = &report["run"];
     let privacy_source = run["privacy_source"]
         .as_str()
@@ -364,14 +332,14 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
     let endpoints_selected = run["endpoints_selected"]
         .as_u64()
         .expect("build_report writes run.endpoints_selected");
-    // A dead privacy source must never look like a run where every endpoint happened to be fine.
+    // A dead privacy source must not look like a run where every endpoint was fine.
     if privacy_source == UNAVAILABLE {
         let _ = writeln!(
             out,
             "Privacy source unavailable: every row reads `unknown` for privacy opt-in.\n"
         );
     }
-    // A capped run must not be mistaken for one where every discovered endpoint was measured.
+    // A capped run must not look like one where every endpoint was measured.
     let _ = writeln!(
         out,
         "Healthy endpoints: {endpoints_healthy}; selected for measurement: {endpoints_selected}.\n"
@@ -381,8 +349,7 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
         "| Provider (tag) | Static price ($/1B) | Cache hold | Privacy opt-in |"
     );
     let _ = writeln!(out, "|---|---|---|---|");
-    // Same contract as the run keys above: `build_report` writes every row key, so a missing one is
-    // a contract break here, not a cell to paper over.
+    // Same contract as the run keys: a missing row key is a contract break.
     let providers = report["providers"]
         .as_array()
         .expect("build_report writes the providers array");
@@ -401,8 +368,7 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
     }
     let _ = writeln!(out);
 
-    // Every count is derived from the ladder, never restated by hand: `rounds_per_provider` owns
-    // the gaps→rounds relation and the warmup count.
+    // Derived from the ladder, never restated: `rounds_per_provider` owns gaps→rounds.
     let gaps = meta.ladder_secs.len();
     let requests = rounds_per_provider(&meta.ladder_secs);
     let ladder_rounds = requests - WARMUP_ROUNDS;
@@ -454,29 +420,22 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
     out
 }
 
-/// Static price per [`PRICE_TOKENS`] tokens at the usage mix: volume-independent, no per-request
-/// fee, and no discount factor (the listed prices are already net of any advertised discount).
-/// `None` when pricing is entirely absent.
+/// Static price per [`PRICE_TOKENS`] tokens at the usage mix, no per-request fee and no discount.
+/// `None` when pricing is absent.
 #[must_use]
 pub(crate) fn static_price_usd_per_1b(pricing: Option<&Pricing>) -> Option<f64> {
     let p = pricing?;
     let prompt = p.prompt.as_deref().and_then(parse_price)?;
-    // The advertised cache-read price, or the full prompt price where none is advertised — the
-    // same fallback `estimate_cost` applies, from the one helper that decides it.
+    // The advertised cache-read price, or the prompt price: the same fallback `estimate_cost` uses.
     let (cache_read, _) = cache_read_price(p, prompt);
     let completion = p.completion.as_deref().and_then(parse_price)?;
     let price = PRICE_TOKENS * blended_price_per_token(cache_read, prompt, completion);
-    // Round to micro-dollars: the blend's float noise (`15.399999999999999`) is an artifact of the
-    // arithmetic, not a price, and no consumer of $/1B needs more precision than that. A price
-    // below half a micro-dollar per 1B rounds to 0.0 — no real endpoint is that cheap.
+    // Round to micro-dollars: the blend's float noise (`15.399999999999999`) is not a price.
     Some((price * PRICE_SCALE).round() / PRICE_SCALE)
 }
 
-/// The discovery snapshot for `providers.json`, with the key payload redacted (the key itself is
-/// never present in the discovery payloads, but the file is flagged by construction) and a DERIVED
-/// `privacy` section appended: the extracted per-slug policy entries, one entry per slug with the
-/// strictest reading, or the explicit unavailable marker. The section is derived, so the rest of
-/// the file stays a verbatim upstream record.
+/// The discovery snapshot for `providers.json`: the key flagged redacted, plus a derived `privacy`
+/// section of per-slug entries, so the rest stays a verbatim upstream record.
 #[must_use]
 pub(crate) fn providers_snapshot_json(
     snapshot: &DiscoverySnapshot,
@@ -511,8 +470,8 @@ mod tests {
     use super::*;
     use crate::bench_openrouter::privacy::PolicyEntry as PrivacyEntry;
 
-    /// The manifest is the artifact that leaves the machine, so the key the run was invoked with
-    /// must never appear in it — neither bare nor inside an `--api-key=…` spelling.
+    /// The manifest leaves the machine, so the key must never appear in it, bare or in an
+    /// `--api-key=…` spelling.
     #[test]
     fn build_manifest_redacts_keys() {
         let args = vec![
@@ -537,7 +496,6 @@ mod tests {
             dry_run: false,
         };
         let _guard = crate::util::test::env_lock();
-        // Ensure the env vars are unset for the test's determinism.
         unsafe {
             std::env::remove_var("MAHBOT_BENCH_MODEL");
             std::env::remove_var("MAHBOT_BENCH_API_KEY");
@@ -584,8 +542,7 @@ mod tests {
         }
     }
 
-    /// `prompt 2e-6`, `completion 8e-6`, `cache_read 2e-7` per token → at 98/1/1 the blended
-    /// price is 2.96e-7 per token, i.e. $296 per 1B.
+    /// At 98/1/1 the blend is 2.96e-7 per token, i.e. $296 per 1B.
     fn pricing() -> serde_json::Value {
         serde_json::json!({
             "prompt": "0.000002",
@@ -609,7 +566,6 @@ mod tests {
             .collect()
     }
 
-    /// A privacy snapshot with one `yes` slug and one `no` slug.
     fn privacy() -> PrivacySnapshot {
         PrivacySnapshot {
             source: Some("acme/m1-20260101".to_string()),
@@ -628,10 +584,9 @@ mod tests {
         }
     }
 
-    /// The row contract: one object per discovered endpoint with `tag` / `selected` /
-    /// `static_price_usd_per_1b` / `cache_hold` / `privacy_opt_in_required`, plus the run keys the
-    /// artifacts promise. The three rows are the three production cases: measured, selected but
-    /// truncated, and never selected.
+    /// The row contract: one object per endpoint with `tag` / `selected` /
+    /// `static_price_usd_per_1b` / `cache_hold` / `privacy_opt_in_required`. The rows are the
+    /// production cases: measured, selected but truncated, never selected.
     #[test]
     fn report_carries_the_artifact_contract() {
         let endpoints = vec![
@@ -693,21 +648,19 @@ mod tests {
         assert_eq!(rows[0]["static_price_usd_per_1b"], 296.0);
         assert_eq!(rows[0]["cache_hold"], "≥1h");
         assert_eq!(rows[0]["privacy_opt_in_required"], "yes");
-        // Selected but cut short: the suffix says so, and `selected` is still true.
+        // Selected but cut short: the suffix says so.
         assert_eq!(rows[1]["selected"], true);
         assert_eq!(rows[1]["cache_hold"], "≥30m (ladder truncated)");
         assert_eq!(rows[1]["privacy_opt_in_required"], "no");
-        // No pricing advertised → null, which the summary renders `n/a`.
+        // No pricing → null, rendered `n/a`.
         assert!(rows[1]["static_price_usd_per_1b"].is_null());
-        // Never selected, so "not measured" — `selected` is what tells that apart, and a slug the
-        // privacy source never mentioned reads `unknown`, never `no`.
+        // Never selected: "not measured", and a slug privacy never mentioned reads `unknown`.
         assert_eq!(rows[2]["selected"], false);
         assert_eq!(rows[2]["cache_hold"], "not measured");
         assert_eq!(rows[2]["privacy_opt_in_required"], "unknown");
     }
 
-    /// The reported price is rounded to micro-dollars: the blend's float noise (`9.999999999999998`
-    /// for a $10 endpoint) is an artifact of the arithmetic, not a price.
+    /// The price is rounded to micro-dollars: the blend's float noise is not a price.
     #[test]
     fn static_price_is_rounded_to_micro_dollars() {
         let flat = endpoint(
@@ -729,7 +682,7 @@ mod tests {
         );
     }
 
-    /// An unavailable privacy source is one visible line above the table, never a silent run.
+    /// An unavailable privacy source is a visible line above the table.
     #[test]
     fn summary_names_an_unavailable_privacy_source() {
         let report = build_report(

@@ -1,22 +1,15 @@
 //! `stray_processes` — the processes belonging to one garbage artifact.
 //!
-//! The Sanitation role's task is to remove garbage, and a running process can outlive the files
-//! it came from: a prototype still serving out of an old tree, or a process that tree spawned and
-//! has been running for a day. This tool is the one sanctioned way to see those processes and end
-//! them. It is held by the Sanitation role alone — the read-only shell refuses process-ending
-//! commands, and every other role that runs one keeps that refusal.
+//! A process can outlive the files it came from, and this tool is the one sanctioned way to see it
+//! and end it: every other role's shell refuses process-ending commands.
 //!
-//! A process belongs to the artifact when it runs from it (its working directory, executable or
-//! command line names the path), holds one of the artifact's own files open, or was spawned by a
-//! process that does. The tool reports those and only those; it never walks the machine's process
-//! table as a thing to act on.
+//! A process belongs when it runs from the artifact (cwd, executable or command line naming the
+//! path), holds one of its files open, or was spawned by one that does.
 //!
-//! Two rules are the agent's, stated in the description rather than enforced here: nothing that
-//! has been running for less than 24 hours is garbage, and the running service, its agents, other
-//! agents' current work and the product's own helpers are never garbage. The tool reports each
-//! process's age and refuses only what it must: the service it runs in and that service's
-//! parents. `stop` takes the start time `list` reported as an identity witness, so a process
-//! number that has been reused is reported instead of ending a stranger.
+//! Two rules are the agent's, stated in the description rather than enforced here: nothing under 24
+//! hours old is garbage, and the service, its agents and the product's helpers never are. The tool
+//! refuses only the service it runs in and its parents; `stop` takes the start time `list` reported
+//! as an identity witness, so a reused pid is caught.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -40,96 +33,75 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
-/// How long a process is given to end after it is asked before the survivors are ended forcibly.
+/// How long the tree gets after the ask before survivors are forced.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// How long a forced end is given to be observed before the answer reports a survivor.
+/// How long a forced end is observed before a survivor is reported.
 const FORCE_GRACE: Duration = Duration::from_secs(2);
 
-/// The most the whole ask phase may take, whatever the size of the tree: a wedged ask must not make
-/// a large tree look hung, and whatever was not asked in time is ended forcibly.
+/// The most the ask phase may take; whatever it missed is forced.
 const ASK_BUDGET: Duration = Duration::from_secs(10);
 
-/// How long a stop gives each of its two phases. Production spends the two constants above
-/// unchanged ([`Graces::PRODUCTION`]); a test passes shorter ones, so the escalation it asserts is
-/// still the real one — a process that ignores the ask is still ended forcibly — without spending
-/// the production grace.
+/// The two phases' graces; a test passes shorter ones, so the real escalation still runs.
 #[derive(Clone, Copy)]
 struct Graces {
-    /// How long the tree is given after the ask ([`STOP_GRACE`]).
     ask: Duration,
-    /// How long the forced end is given to be observed ([`FORCE_GRACE`]).
     force: Duration,
 }
 
 impl Graces {
-    /// What production spends: [`STOP_GRACE`] and [`FORCE_GRACE`].
     const PRODUCTION: Graces = Graces {
         ask: STOP_GRACE,
         force: FORCE_GRACE,
     };
 }
 
-/// One live process as the platform layer reports it.
 #[derive(Clone)]
 struct Proc {
     pid: u32,
     ppid: u32,
-    /// Epoch milliseconds the process started, which is also its identity witness.
+    /// Epoch ms the process started: also its identity witness.
     start_ms: u64,
     /// The command line, or the executable when the platform cannot read one.
     command: String,
-    /// The working directory where the platform exposes another process's.
     cwd: Option<PathBuf>,
-    /// The executable path where the platform exposes it.
     exe: Option<PathBuf>,
-    /// Whether this process holds a file under the artifact being examined open.
     holds: bool,
 }
 
-/// Why the open-file probe saw only part of the artifact. Both variants are Windows-only: the unix
-/// probe reads each process's own descriptor table and so knows exactly what it could not read.
+/// Why the open-file probe saw only part of the artifact.
 #[cfg_attr(not(windows), expect(dead_code))]
 #[derive(Clone, Copy)]
 enum Partial {
-    /// The walk stopped at its file cap.
     Truncated,
-    /// The artifact is gone, so the files under it cannot be named.
     Gone,
 }
 
-/// A probe behind the table that did not complete, worded once where the answer is composed. Every
-/// variant means the table or the held-file set may be missing a belonging process, so an answer
-/// may claim that nothing belongs only when there is no probe at all.
+/// A probe behind the table that did not complete: a belonging process may be missing, so only with
+/// no probe at all may an answer claim nothing belongs.
 #[cfg_attr(not(windows), expect(dead_code))]
 enum Probe {
-    /// The command-line probe failed (Windows WMI).
+    /// The command-line probe (Windows WMI) failed.
     CommandLines(String),
-    /// The open-file probe itself failed.
     HoldersFailed(String),
-    /// The open-file probe saw only part of the artifact.
     HoldersPartial(Partial),
-    /// This many processes' open files could not be read.
     HoldersUnknown(usize),
 }
 
-/// The process table one call read, and the probe failures behind it.
 struct Table {
     procs: Vec<Proc>,
     probes: Vec<Probe>,
 }
 
-/// The pids the open-file probe found holding the artifact, the pids it could not check, and
-/// whether it saw every file.
+/// Holder pids, processes that could not be checked, and whether every file was seen.
 struct Held {
     pids: HashSet<u32>,
-    /// How many processes of our own would not give up their open files.
+    /// Our own processes that would not give up their open files.
     unknown: usize,
     partial: Option<Partial>,
 }
 
 impl Held {
-    /// Nothing found and nothing unreadable.
     fn none() -> Self {
         Held {
             pids: HashSet::new(),
@@ -139,16 +111,14 @@ impl Held {
     }
 }
 
-/// One artifact: the spelling the answer names and the spelling a process reports for it.
+/// One artifact: the answer's spelling and a process's.
 struct Target {
-    /// The spelling the answer names.
     name: PathBuf,
-    /// The spelling the kernel and the open-file probe use.
     probe: PathBuf,
 }
 
 impl Target {
-    /// Every spelling a process may report for the artifact.
+    /// Every spelling a process may report.
     fn spellings(&self) -> Vec<&Path> {
         let mut spellings = vec![self.name.as_path()];
         if self.probe != self.name {
@@ -158,12 +128,12 @@ impl Target {
     }
 }
 
-/// How a process belongs to the artifact.
+/// How a process belongs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Relation {
     RunsFrom,
     Holds,
-    /// The pid of the belonging process this one descends from.
+    /// The belonging process this one descends from.
     SpawnedBy(u32),
 }
 
@@ -205,8 +175,8 @@ impl Tool for StrayProcessesTool {
         )
     }
 
-    /// A listing carries the `started` witness `stop` requires; [`render_list`] bounds how much
-    /// of the table it prints, so preserving it cannot flood the context.
+    /// A listing carries the `started` witness `stop` needs; [`render_list`] bounds how much it
+    /// prints.
     fn preserve_full_output(&self) -> bool {
         true
     }
@@ -264,19 +234,17 @@ impl Tool for StrayProcessesTool {
     }
 }
 
-/// A number the model passed, as a JSON number or a numeric string.
+/// A model-passed number: JSON number or numeric string.
 fn as_u64(value: &serde_json::Value) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
 }
 
-/// The artifact as absolute path spellings: a relative one resolves from the workspace, as every
-/// other tool's does. The probe reads the spelling a process reports — the canonical path, or, for a
-/// tree that is already gone, the canonical spelling of its deepest surviving ancestor with the rest
-/// appended, because a process keeps reporting the resolved path after the tree under it is deleted.
-/// Windows reads the plain spelling: a canonical one is verbatim (`\\?\`), which the Restart
-/// Manager does not take.
+/// The artifact as absolute spellings, a relative one resolved from the workspace. The probe reads
+/// the spelling a process reports: the canonical path, or a vanished tree's deepest surviving
+/// ancestor plus the rest, since a process keeps reporting the resolved path after the tree under
+/// it is deleted. Windows reads the plain spelling — the Restart Manager rejects a verbatim one.
 fn target_for(workspace: &str, raw: &str) -> Target {
     let path = Path::new(raw);
     let joined = if path.is_absolute() {
@@ -297,8 +265,8 @@ fn target_for(workspace: &str, raw: &str) -> Target {
     Target { name, probe }
 }
 
-/// The canonical spelling of a path that may no longer exist: canonicalise the deepest ancestor
-/// that does and append the rest. `None` when that yields the path itself.
+/// The canonical spelling of a vanished path: its deepest surviving ancestor canonicalised, the
+/// rest appended. `None` when that is the path itself.
 #[cfg(not(windows))]
 fn canonical_ancestor(path: &Path) -> Option<PathBuf> {
     let mut ancestor = path;
@@ -401,21 +369,19 @@ async fn stop(target: &Target, pid: u32, started: u64, graces: Graces) -> Result
     ))
 }
 
-/// An answer with the probes behind it appended.
 fn with_notes(answer: String, probes: &[Probe]) -> String {
     let mut answer = answer;
     append_probes(&mut answer, probes);
     answer
 }
 
-/// Append each probe behind an answer, one note per line.
 fn append_probes(answer: &mut String, probes: &[Probe]) {
     for probe in probes {
         let _ = write!(answer, "\n{}\n", render_probe(probe));
     }
 }
 
-/// Fold the open-file probe into `procs`, recording what it could not see.
+/// Fold the open-file probe into `procs`, noting what it could not see.
 async fn mark_holders(procs: &mut [Proc], target: &Path, probes: &mut Vec<Probe>) {
     match platform::holders(procs, target).await {
         Ok(held) => {
@@ -433,7 +399,6 @@ async fn mark_holders(procs: &mut [Proc], target: &Path, probes: &mut Vec<Probe>
     }
 }
 
-/// A probe failure as the answer words it.
 fn render_probe(probe: &Probe) -> String {
     match probe {
         Probe::CommandLines(e) => format!(
@@ -459,7 +424,7 @@ fn render_probe(probe: &Probe) -> String {
     }
 }
 
-/// The artifact's processes, with descendants of a belonging process folded in.
+/// The artifact's processes, descendants included.
 fn belonging(procs: &[Proc], targets: &[&Path]) -> Vec<Belonging> {
     let target_texts: Vec<String> = targets
         .iter()
@@ -505,8 +470,7 @@ fn belonging(procs: &[Proc], targets: &[&Path]) -> Vec<Belonging> {
     out
 }
 
-/// The service this tool runs in and its parents: the one process tree the tool will not end.
-/// Ending the service would end the run making the call, and a parent is never the garbage.
+/// The service this tool runs in and its parents: the tree it never ends.
 fn excluded_pids(procs: &[Proc]) -> HashSet<u32> {
     let parents: HashMap<u32, u32> = procs.iter().map(|proc| (proc.pid, proc.ppid)).collect();
     let mut excluded = HashSet::new();
@@ -523,9 +487,8 @@ fn excluded_pids(procs: &[Proc]) -> HashSet<u32> {
     excluded
 }
 
-/// The descendants of `roots`, each paired with the root it descends from. A process that started
-/// before the parent whose pid it names is an orphan of an earlier process that held that number,
-/// not a descendant, so it is skipped. The roots themselves are not returned.
+/// The descendants of `roots`, each paired with its root. A process that started before the parent
+/// naming it is an orphan of an earlier holder of that number, so it is skipped.
 fn descendants(procs: &[Proc], roots: &[u32], excluded: &HashSet<u32>) -> Vec<(u32, u32)> {
     let by_pid: HashMap<u32, &Proc> = procs.iter().map(|proc| (proc.pid, proc)).collect();
     let children = children_map(procs);
@@ -549,9 +512,8 @@ fn descendants(procs: &[Proc], roots: &[u32], excluded: &HashSet<u32>) -> Vec<(u
     out
 }
 
-/// The named process and every descendant reachable by parent pid, root first. The service and its
-/// parents are excluded exactly as `belonging` excludes them, so a stale or reused parent pid that
-/// puts a guard process under the named one cannot get it ended.
+/// The named process and its descendants by parent pid, root first. The service and its parents are
+/// excluded as `belonging` excludes them, so a reused parent pid cannot slip a guard in.
 fn tree_of(procs: &[Proc], root: u32, excluded: &HashSet<u32>) -> Vec<Proc> {
     let by_pid: HashMap<u32, &Proc> = procs.iter().map(|proc| (proc.pid, proc)).collect();
     let Some(root_proc) = by_pid.get(&root) else {
@@ -574,13 +536,12 @@ fn children_map(procs: &[Proc]) -> HashMap<u32, Vec<u32>> {
     children
 }
 
-/// Whether the process at `pid` is still the one the tree recorded, not a later process that
-/// inherited the number.
+/// Whether the process is still the recorded one.
 fn still_ours(proc: &Proc) -> bool {
     platform::identity(proc.pid) == Some(proc.start_ms)
 }
 
-/// Wait out a grace period, returning the pids that are gone (or whose number was reused).
+/// Wait out a grace; the pids gone or reused.
 async fn wait_gone(tree: &[Proc], grace: Duration) -> HashSet<u32> {
     let deadline = Instant::now() + grace;
     loop {
@@ -596,16 +557,13 @@ async fn wait_gone(tree: &[Proc], grace: Duration) -> HashSet<u32> {
     }
 }
 
-/// The most processes one answer prints; a broader artifact is narrowed by the agent rather than
-/// flooding the context, and a larger stop tree is summarised while its survivor count still covers
-/// all of it.
+/// The most processes one answer prints; a larger tree is summarised, its survivor count still
+/// covering all of it.
 const MAX_PRINTED: usize = 20;
 
-/// The most of one command line an answer prints.
 const MAX_COMMAND_CHARS: usize = 240;
 
-/// With no probe behind the table the empty answer is definite; any probe at all could have hidden
-/// a belonging process, so then it says only that none was found.
+/// With no probe the empty answer is definite; otherwise it hedges.
 fn render_list(target: &Path, items: &[Belonging], probes: &[Probe]) -> String {
     let mut out = String::new();
     if items.is_empty() {
@@ -665,7 +623,6 @@ fn render_proc(item: &Belonging) -> String {
     out
 }
 
-/// What one `stop` observed, as the answer reports it.
 #[derive(Clone, Copy)]
 struct Stopped<'a> {
     belongs_now: bool,
@@ -745,7 +702,7 @@ fn render_stop(
     out
 }
 
-/// A command line as the answer prints it, bounded so one long argument cannot flood the context.
+/// A command line as printed, bounded against a long argument.
 fn short_command(command: &str) -> String {
     if command.is_empty() {
         return "(not readable)".to_string();
@@ -785,8 +742,8 @@ fn format_age(ms: u64) -> String {
     }
 }
 
-/// A path as the comparison spells it: the `(deleted)` suffix a unix link reports is not part of
-/// the path, and Windows compares case-insensitively with one separator.
+/// A path as the comparison spells it: no `(deleted)` suffix, and on Windows lowercase with one
+/// separator.
 fn normalize_text(text: &str) -> String {
     let text = text.strip_suffix(" (deleted)").unwrap_or(text);
     #[cfg(windows)]
@@ -811,14 +768,14 @@ fn under(child: &Path, parent: &Path) -> bool {
     under_text(&child.to_string_lossy(), &parent.to_string_lossy())
 }
 
-/// Whether `child` is `parent` or lives under it, as the platform's paths compare.
+/// Whether `child` is `parent` or under it.
 fn under_text(child: &str, parent: &str) -> bool {
     let child = normalize_text(child);
     let parent = normalize_text(parent);
     !parent.is_empty() && crate::util::is_within(Path::new(&child), Path::new(&parent))
 }
 
-/// Whether a command line names the artifact as a whole path, not as a prefix of another one.
+/// Whether a command line names the artifact whole.
 fn command_mentions(command: &str, target: &str) -> bool {
     let haystack = normalize_text(command);
     let needle = trim_separator(normalize_text(target));
@@ -873,8 +830,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_deleted_tree_probes_the_spelling_the_kernel_reports() {
-        // The agent names the tree through the temporary-directory alias; libproc reports the
-        // resolved path, so the probe has to read that one even though the tree is gone.
+        // The tree is named through the /tmp alias; libproc reports the resolved path.
         let target = target_for("/", "/tmp/mahbot/old");
         assert_eq!(target.probe, PathBuf::from("/private/tmp/mahbot/old"));
         let spellings = target.spellings();
@@ -969,8 +925,8 @@ mod tests {
 
     #[test]
     fn the_service_and_its_parents_are_never_in_a_stop_tree() {
-        // The guard process is a child of the named leftover in the table, which is how an
-        // unreadable intermediate process makes it reachable. The walk must still leave it out.
+        // The guard is a child of the named leftover, reachable through an unreadable intermediate;
+        // the walk must still leave it out.
         let leftover = proc(999_001, 1, Some("/tmp/mahbot/old"), "serve");
         let mut guard = proc(std::process::id(), 999_001, Some("/"), "mahbot");
         guard.start_ms = 2_000;
@@ -1079,8 +1035,7 @@ mod tests {
                 .expect("spawn sleep")
         }
 
-        /// The graces a stop in these cases spends: long enough for a real ask to land and a real
-        /// escalation to be observed, short enough that neither costs the production wait.
+        /// Long enough for a real ask and a real escalation, short enough to cost nothing.
         fn short_graces() -> Graces {
             Graces {
                 ask: Duration::from_millis(300),
@@ -1088,9 +1043,7 @@ mod tests {
             }
         }
 
-        /// Wait until the tool's own listing names `pid` with `expected` — the observable the case
-        /// below asserts — rather than sleeping a fixed time for the child to have exec'd. Bounded
-        /// well past any real start; the assertion that follows is what fails if it never appears.
+        /// Wait until the listing names `pid` with `expected`, bounded past any real start.
         async fn wait_listed(pid: u32, dir: &Path, expected: &str) {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -1109,8 +1062,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_process_that_only_holds_the_artifacts_file_is_listed() {
-            // The holder runs elsewhere and names nothing in the artifact: only the open file ties
-            // it to the garbage.
+            // The holder runs elsewhere: only the open file ties it here.
             let dir = tempfile::tempdir().expect("temp dir");
             let file = dir.path().join("held.txt");
             std::fs::write(&file, b"x").expect("a file to hold");
@@ -1150,8 +1102,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_quiet_artifact_answers_without_a_hedge() {
-            // Other users' and system processes are not this table's business: a directory nothing
-            // runs from and nothing holds open must answer plainly, not hedge.
+            // A directory nothing runs from or holds open must answer plainly.
             let dir = tempfile::tempdir().expect("temp dir");
             let answer = list(&target(dir.path())).await.expect("list");
             assert!(answer.contains("No process belongs to"), "{answer}");

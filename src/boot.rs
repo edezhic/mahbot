@@ -1,18 +1,9 @@
-//! Process start-up: the store bring-up sequence ([`open_stores`]), the retirement
-//! of the superseded per-user speech model tree and of the document kit an older
-//! build left under the storage root, and the diagnostics emitted before the
-//! tracing layer exists. A diagnostic goes to the standard-error funnel at once
-//! and is buffered for replay into the logs store (the GUI boot log) once tracing is
-//! live.
-//!
-//! That funnel is the service's own standard error, which [`crate::trace`] captures
-//! line by line into `<storage root>/trace.log`: a detached launch, a launch given no
-//! standard streams and the update hand-off all end up in the same file. An unusable
-//! store refuses the start before either store is opened, and every bring-up failure —
-//! the refusal, the locked-store case, any other error — is filed in that same trace
-//! file (`<root>/trace.log`), once per condition however often the launch repeats (see
-//! [`failure_record::record`]); [`record_startup_failure`] covers the start-up steps
-//! outside this module.
+//! Process start-up: the store bring-up sequence ([`open_stores`]), the retirement of superseded
+//! per-user data under the storage root, and the diagnostics emitted before tracing exists —
+//! buffered for replay into the logs store (the GUI boot log), and filed in
+//! `<storage root>/trace.log` too, once per condition: [`crate::trace`] captures the service's own
+//! standard error, so a detached launch, a launch with no streams and the update hand-off all land
+//! in that one file.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -26,9 +17,7 @@ static PRE_TRACING_DIAGNOSTICS: std::sync::Mutex<Vec<String>> = std::sync::Mutex
 static TRACING_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Remove the document kit directory a build before this one materialized under the storage root.
-/// Nothing reads it any more — the kit is gone — so leaving it is leaving megabytes of JavaScript
-/// and a copy of the font under the owner's root for ever.
+/// Remove the document kit directory an earlier build materialized.
 pub fn reclaim_retired_document_kit() {
     let Some(root) = crate::config::storage_root() else {
         return;
@@ -36,7 +25,7 @@ pub fn reclaim_retired_document_kit() {
     let _ = std::fs::remove_dir_all(root.join("mahbot-document-kit"));
 }
 
-/// Record a boot-time diagnostic: the standard-error funnel now, logs store after tracing init.
+/// Record a boot-time diagnostic: standard error now, logs store after tracing.
 pub(crate) fn boot_diagnostic(message: String) {
     crate::util::print_stderr(&message);
     if TRACING_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
@@ -50,23 +39,18 @@ pub(crate) fn mark_tracing_initialized() {
     TRACING_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
 }
 
-/// Whether records written through `tracing` reach the store. The logs store is opened a moment
-/// before the subscriber is installed, so this — not the store — is what a record's destination
-/// depends on.
+/// Whether `tracing` records reach the store: it is opened before the subscriber, so this decides.
 pub(crate) fn tracing_initialized() -> bool {
     TRACING_INITIALIZED.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Drop the pre-tracing buffer without replaying it, for when `init_tracing` fails:
-/// the messages already went to the standard-error funnel, so only the (failed)
-/// logs-store replay is skipped. The failure itself is filed in `trace.log` by the
-/// step that hit it.
+/// Drop the pre-tracing buffer without replaying it: the messages already went to standard error,
+/// and the failure itself is filed in `trace.log` by the step that hit it.
 pub(crate) fn clear_boot_diagnostics() {
     PRE_TRACING_DIAGNOSTICS.lock().unwrap_poison().clear();
 }
 
-/// Replay buffered pre-tracing diagnostics into the logs store, right after
-/// `init_tracing` succeeds.
+/// Replay buffered diagnostics into the logs store after `init_tracing`.
 pub(crate) fn replay_boot_diagnostics() {
     let messages = {
         let mut buf = PRE_TRACING_DIAGNOSTICS.lock().unwrap_poison();
@@ -77,25 +61,19 @@ pub(crate) fn replay_boot_diagnostics() {
     }
 }
 
-/// The one supported boot order, returning the logs store (kept for the boot log
-/// and the background tasks): the file-level shape check of BOTH stores (a stat and
-/// one 18-byte header read, no engine open, so a refusal leaves both untouched),
-/// then the logs store inside `init_tracing` (which publishes the GUI log
-/// broadcast) and the delivery of the trace records earlier runs left
-/// ([`crate::trace::delivery::deliver_after_boot`]), then the process-global inits
-/// and the consolidated domain store. The store-lock check drives this same
-/// function, so a boot-order change cannot silently weaken it.
+/// The one supported boot order, returning the logs store: the file-level shape check of BOTH
+/// stores (a stat and one 18-byte header read, no engine open, so a refusal leaves both untouched),
+/// then the logs store inside `init_tracing` (which publishes the GUI log broadcast) and the
+/// delivery of trace records earlier runs left, then the process-global inits and the consolidated
+/// domain store. The store-lock check drives this same function, so a boot-order change cannot
+/// silently weaken it.
 ///
-/// `config::load_or_init()` must have run first: the storage root comes from
-/// [`crate::config::CONFIG`], and an uninitialized root is a boot error here rather
-/// than a panic.
+/// `config::load_or_init()` must run first: an uninitialized root is a boot error here.
 pub async fn open_stores() -> anyhow::Result<Arc<crate::logs::LogStore>> {
     let root = crate::config::CONFIG
         .try_storage_root()
         .context("config::load_or_init() must run before the stores are opened")
         .map_err(|e| record_startup_failure("boot::open_stores", e))?;
-    // Both stores' data files are checked before either is opened, so the refusal
-    // leaves both untouched; every unusable store is named.
     let refusals: Vec<crate::db::StoreRefusal> = crate::db::wal_guard::scan_store_shapes(&root)
         .iter()
         .map(|store| {
@@ -107,7 +85,7 @@ pub async fn open_stores() -> anyhow::Result<Arc<crate::logs::LogStore>> {
         for refusal in &refusals {
             record_refusal(&root, refusal);
         }
-        // The boot screen must name every unusable store, not only the first.
+        // Every unusable store is named, not only the first.
         let named = refusals
             .iter()
             .map(ToString::to_string)
@@ -119,9 +97,8 @@ pub async fn open_stores() -> anyhow::Result<Arc<crate::logs::LogStore>> {
         .await
         .map_err(|e| record_bring_up_failure(&root, "logs", e))?;
     let _ = crate::gui::LOG_BROADCAST.set(log_broadcast);
-    // A write failure reported before the log store existed is said now: it is the error surface the
-    // owner has when the launch had no stream of its own to carry it. The same is true of the count
-    // of records the sink's bound dropped before the store could receive the warning.
+    // Owed write failures and dropped-record counts are said now: the launch may have had no
+    // stream.
     crate::trace::report_owed_failures();
     crate::trace::report_dropped_records();
     if let Err(e) = crate::trace::delivery::deliver_after_boot(&log_store, &root).await {
@@ -129,14 +106,12 @@ pub async fn open_stores() -> anyhow::Result<Arc<crate::logs::LogStore>> {
     }
     crate::workspace_index::init_global(); // sync — no I/O
     crate::pipeline::chronicle::init_global(); // sync — no I/O
-    // Not stores, so a failure names no store — but it is still a start-up failure
-    // and must be recorded, not lost.
+    // Not a store, so it names none — but it is still a start-up failure and is recorded.
     crate::agent::message_router::init_global()
         .map_err(|e| record_startup_failure("agent::message_router::init_global", e))?;
     crate::audio::voice::init_global()
         .map_err(|e| record_startup_failure("audio::voice::init_global", e))?;
-    // The retired per-user model tree is dead weight now: delete it once, off the boot path.
-    // Nothing reads it any more, and a failure only leaves it there.
+    // Dead weight: delete it off the boot path; a failure only leaves it there.
     drop(tokio::task::spawn_blocking(
         crate::audio::remove_retired_models,
     ));
@@ -146,17 +121,14 @@ pub async fn open_stores() -> anyhow::Result<Arc<crate::logs::LogStore>> {
     Ok(log_store)
 }
 
-/// Point the operator at the durable record when the block was filed. The stderr
-/// fallback already carries the full block, so a failed write adds nothing here.
+/// Point at the durable record; stderr already carries the block.
 fn note_recorded(what: &str, filed: Option<failure_record::Filed>) {
     if let Some(pointer) = failure_record::recorded_pointer(what, filed) {
         boot_diagnostic(pointer);
     }
 }
 
-/// The loud one-liner on the boot-diagnostic channel plus the structured block in
-/// the storage root's durable failure record (`<root>/trace.log`). Filed once per
-/// condition ([`failure_record::record`]).
+/// The boot-diagnostic one-liner plus the structured block in `<root>/trace.log`.
 fn record_refusal(root: &Path, refusal: &crate::db::StoreRefusal) {
     boot_diagnostic(refusal.to_string());
     note_recorded(
@@ -171,11 +143,8 @@ fn record_refusal(root: &Path, refusal: &crate::db::StoreRefusal) {
     );
 }
 
-/// Passes the error through unchanged. A refusal (possibly under `.context()`
-/// wrappers, so the whole chain is searched) goes through [`record_refusal`]; a
-/// store locked by another process is an environment-caused refusal; any other error
-/// is a start-up failure naming the store and its path, with the environment note
-/// when the cause is external rather than store damage. Filed once per condition.
+/// Passes the error through: a refusal (even under `.context()`) goes through [`record_refusal`], a
+/// locked store is an environment-caused refusal, anything else names the store and path.
 fn record_bring_up_failure(root: &Path, store: &'static str, e: anyhow::Error) -> anyhow::Error {
     if let Some(refusal) = e
         .chain()
@@ -210,15 +179,11 @@ fn record_bring_up_failure(root: &Path, store: &'static str, e: anyhow::Error) -
     e
 }
 
-/// For start-up failures that are not store bring-up errors (a config load, a
-/// provider, another global init). Returns `e` unchanged — the start-failure screen
-/// shows it, while the record names `context` as the failing step. Callers needing
-/// a prefix on the screen must put it in the error they pass.
-///
-/// The storage root is resolved deterministically by [`crate::config::storage_root`] — not through
-/// `CONFIG.try_storage_root()`, which is `None` until `load_or_init` succeeds, so a failed config
-/// load would otherwise leave no record at all. Unwritable, [`failure_record::record`] puts the
-/// full block on the stream the launch originally had.
+/// For start-up failures that are not store bring-up (a config load, a provider, another global
+/// init). Returns `e` unchanged, so the start-failure screen shows it as passed and a caller
+/// wanting a prefix there must put it in the error; the record names `context` as the failing step.
+/// The root comes from [`crate::config::storage_root`], not `CONFIG.try_storage_root()`, which is
+/// `None` until `load_or_init` succeeds.
 ///
 /// Public and hidden for the binary's pre-store boot steps.
 #[must_use]
@@ -233,13 +198,8 @@ pub fn record_startup_failure(context: &str, e: anyhow::Error) -> anyhow::Error 
     e
 }
 
-/// Like [`record_startup_failure`], under an explicitly given storage root: the
-/// binary's pre-boot steps run before `config::load_or_init()` sets the global one,
-/// and file under the root they already resolved. The error text is returned
-/// unchanged so the caller's own report is unaffected.
-///
-/// Filed once per condition (step plus cause class), so a double-launch refused
-/// again and again does not grow the file.
+/// Like [`record_startup_failure`], under an explicitly given root: the pre-boot steps run before
+/// `config::load_or_init()`. Filed once per condition, so a repeated launch does not grow the file.
 #[must_use]
 #[doc(hidden)]
 pub fn record_launch_failure(root: &Path, context: &str, e: anyhow::Error) -> anyhow::Error {
@@ -251,9 +211,7 @@ pub fn record_launch_failure(root: &Path, context: &str, e: anyhow::Error) -> an
     e
 }
 
-/// The failing step as its own line and the reason as the error chain alone — so
-/// the step is identity (see [`failure_record`]'s condition rule) rather than a
-/// prefix of a reason two occurrences may word differently.
+/// The failing step as its own line, the reason as the error chain alone: the step is identity.
 fn start_up_block(context: &str, e: &anyhow::Error) -> String {
     failure_record::start_up_report(
         FailureKind::StartUpFailure,
@@ -265,8 +223,7 @@ fn start_up_block(context: &str, e: &anyhow::Error) -> String {
     .render()
 }
 
-/// The start-failure screen renders the error [`record_startup_failure`] returns
-/// verbatim, so the qualifier lives in the error, not in the recorder's step context.
+/// The screen renders the returned error verbatim, so the qualifier lives in the error.
 #[must_use]
 #[doc(hidden)]
 pub fn startup_panic_error(message: &str) -> anyhow::Error {
@@ -277,9 +234,7 @@ pub fn startup_panic_error(message: &str) -> anyhow::Error {
 mod tests {
     use super::*;
 
-    /// A refusal lands in `trace.log` with its store, path and reason, and is still
-    /// found under `.context()` wrappers; an environment-caused refusal carries the
-    /// cause line.
+    /// A refusal lands in `trace.log` with store, path and reason, even under `.context()`.
     #[test]
     fn startup_refusal_is_recorded_durably() {
         let tmp = tempfile::TempDir::new().expect("temp dir for test");

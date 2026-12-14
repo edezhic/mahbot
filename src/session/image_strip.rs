@@ -1,24 +1,16 @@
 //! Provider input-image rejection: detection and durable strip.
 //!
-//! When a provider rejects an input image at its content-inspection stage (observed: OpenRouter
-//! HTTP 400 `data_inspection_failed` — "Input image data may contain inappropriate content."), the
-//! rejection happens pre-inference (no tokens billed) and is **sticky**: the rejected image stays
-//! in the session history and is re-sent every later turn, so every subsequent message in that
-//! session fails the same way until the session is reset.
-//! This module detects that rejection from the retry trail and rewrites the most recent User-role
-//! message — durably, via the session store — replacing all its image markers with one explanatory
-//! phrase (authored in `src/prompt/context/image_rejected.md`; all LLM-sent text lives under
-//! `src/prompt/`). The run then continues through its normal loop; there is **no dedicated retry
-//! step**.
+//! A provider rejecting an input image at its content-inspection stage (OpenRouter HTTP 400
+//! `data_inspection_failed`) does so pre-inference, and the rejection is **sticky**: the image
+//! stays in the session history and is re-sent every later turn. This module detects it from the
+//! retry trail and durably rewrites the most recent User-role message, replacing its image markers
+//! with one explanatory phrase (`src/prompt/context/image_rejected.md`); the run then continues its
+//! normal loop, with no dedicated retry step.
 //!
-//! Scope contract: only the most recent User-role message is touched; the strip fires only on
-//! genuine input-image content rejections (the failure trail must hold the provider code AND an
-//! image-specific message fragment — a text-content rejection with the same code never triggers);
-//! pre-existing sticky sessions are **not** healed retroactively; and when another User-role
-//! message was injected after the image-bearing one (e.g. a ticket comment) with no image markers,
-//! the strip does not fire and the normal failure path applies. Accepted: a LATER injected message
-//! that itself carries an `[IMAGE:` marker is stripped instead — a consequence of the "most recent"
-//! rule, and a ticket comment carrying an image marker is not a realistic Assistant-chat scenario.
+//! Scope: only the most recent User-role message, and only when the trail holds the provider code
+//! AND an image-specific fragment; sticky sessions are not healed retroactively, a later injected
+//! message with no image markers means the normal failure path applies, and one that carries an
+//! `[IMAGE:` marker is stripped instead.
 
 use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 use crate::prompt::{load_prompt, substitute};
@@ -26,35 +18,24 @@ use crate::retry::RetryExhausted;
 use crate::util::INJECTED_IMAGE_TAG;
 use crate::{ChatMessage, ChatRole};
 
-/// Provider content-inspection error code (case-insensitive substring match on the failure trail).
 const INPUT_INSPECTION_CODE: &str = "data_inspection_failed";
 
-/// Stable core of the observed image-specific fragment ("Input image data may contain inappropriate
-/// content."), matched case-insensitively together with the word "image" in the same failure record
-/// — a text-content rejection ("Input data …") lacks "image" and never matches. A provider
-/// rephrasing that drops either part silently disables detection (documented limit — the strip
-/// never false-positives on text rejections).
+/// Stable core of the image-specific fragment, matched case-insensitively with "image" in the same
+/// record — a text rejection lacks it. A provider rephrasing that drops either part silently
+/// disables detection.
 const INAPPROPRIATE_CONTENT_FRAGMENT: &str = "inappropriate content";
 
-/// Fallback reason embedded in the phrase when the trail yields no usable provider message.
 const REASON_FALLBACK: &str = "no specific reason was provided";
 
-/// Char cap for the provider reason embedded in the phrase.
 const REASON_CAP: usize = 500;
 
 const PHRASE_ASSET: &str = "context/image_rejected.md";
 
-/// Detect a provider input-image content-inspection rejection on the trail, returning the index of
-/// the most recent User-role message when the strip should fire (`None` = no strip).
+/// The index of the most recent User-role message when the strip should fire (`None` = no strip).
 ///
-/// The **full** trail (all recorded attempts) must contain the content-inspection code AND the
-/// image-specific fragment: the rejection is terminal
-/// ([`crate::retry::FailureClass::ContentRejection`] in practice), so there is usually one
-/// record, but scanning all of them keeps the rule correct if a retryable attempt ever precedes the
-/// rejection. The most recent User-role message must carry at least one IMAGE marker
-/// [`strip_image_markers`] will actually strip — the two share one predicate
-/// ([`has_image_marker`]), so a detected rejection is guaranteed to change the content, and
-/// malformed/empty `[IMAGE:` fragments never trigger.
+/// The **full** trail must hold the code AND the image fragment — usually one record, but scanning
+/// all keeps the rule right if a retryable attempt precedes the rejection — and that message must
+/// carry an IMAGE marker [`strip_image_markers`] would strip, since the two share one predicate.
 #[must_use]
 pub(crate) fn detect_input_image_rejection(
     exhausted: &RetryExhausted,
@@ -76,23 +57,20 @@ pub(crate) fn detect_input_image_rejection(
     has_image_marker(&history[idx].content).then_some(idx)
 }
 
-/// True when the content carries at least one IMAGE marker [`strip_image_markers`] would strip —
-/// the SAME predicate (`MEDIA_MARKER_RE`, IMAGE kind only). One predicate guarantees a detected
-/// rejection always changes the content: a no-change rewrite would report success while the
-/// caller's loop `continue` skips the iteration counter, risking an unbounded retry loop. Empty
-/// `[IMAGE:]` or unclosed `[IMAGE:...` fragments never match (the provider-layer parser ignores
-/// them the same way).
+/// True when the content carries an IMAGE marker [`strip_image_markers`] would strip — the SAME
+/// predicate, so a detected rejection always changes the content: a no-change rewrite would report
+/// success while the caller's `continue` skips the iteration counter, an unbounded retry loop.
+/// Empty `[IMAGE:]` or unclosed `[IMAGE:...` fragments never match, as the provider-layer parser
+/// ignores them too.
 fn has_image_marker(content: &str) -> bool {
     MEDIA_MARKER_RE
         .captures_iter(content)
         .any(|caps| parse_media_marker(&caps).0 == MediaMarkerKind::Image)
 }
 
-/// Extract the provider's reason from the failure trail, if any. The trail's `error_chain` carries
-/// the HttpError display (`"{context} API error ({status}): {body}"`) whose body is the provider's
-/// JSON envelope; extraction prefers the structured `error.message`, then the nested fields (see
-/// [`crate::util::extract_provider_error_detail`]). `None` means the caller substitutes
-/// [`REASON_FALLBACK`].
+/// The provider's reason from the trail: the HttpError display (`{context} API error ({status}):
+/// {body}`) whose body is the provider's JSON envelope; extraction prefers `error.message`, then
+/// the nested fields. `None` means [`REASON_FALLBACK`].
 #[must_use]
 pub(crate) fn extract_provider_reason(exhausted: &RetryExhausted) -> Option<String> {
     exhausted
@@ -102,28 +80,23 @@ pub(crate) fn extract_provider_reason(exhausted: &RetryExhausted) -> Option<Stri
 }
 
 fn reason_from_chain(chain: &str) -> Option<String> {
-    // HttpError displays as "{context} API error ({status}): {body}", so the body starts after
-    // the first "): " separator (provider names never contain it). Non-HttpError chains
-    // (timeouts, parse failures) lack it and yield None.
+    // HttpError displays as "{context} API error ({status}): {body}", so the body starts after the
+    // first "): " (provider names never contain it).
     let sep = chain.find("): ")?;
     let body = &chain[sep + 3..];
     let body_json = serde_json::from_str::<serde_json::Value>(body).ok()?;
     crate::util::extract_provider_error_detail(&body_json)
 }
 
-/// Build the corrected content of the rejected user message: every `[IMAGE:...]` marker goes,
-/// replaced by one explanatory phrase at the position of the first, with the user's text preserved
-/// around it. Non-image markers (`[AUDIO:` / `[VIDEO:`) are untouched, and empty `[IMAGE:]` markers
-/// do not match the marker regex (matching the provider-layer parser).
-///
-/// The first image marker becomes the phrase and later ones are deleted (the provider error does
-/// not say which image was rejected), so `see [IMAGE:a] and [IMAGE:b] here` becomes `see <phrase>
-/// and here` — the user's text verbatim, with no separator trimming.
+/// Build the corrected content: every `[IMAGE:...]` marker goes, replaced by one explanatory phrase
+/// at the position of the first, with the user's text preserved around it; non-image markers are
+/// untouched, and empty `[IMAGE:]` markers do not match. Later markers are deleted, the error not
+/// saying which image was rejected, so `see [IMAGE:a] and [IMAGE:b] here` becomes `see <phrase> and
+/// here` — the user's text verbatim, with no separator trimming.
 #[must_use]
 pub(crate) fn strip_image_markers(content: &str, reason: Option<&str>) -> String {
     let reason = reason.unwrap_or(REASON_FALLBACK);
-    // Trim trailing punctuation from the reason so a provider message ending in "." does not
-    // double up against the phrase's own period.
+    // Trim trailing punctuation, so a reason ending in "." does not double up against the phrase's.
     let sanitized = crate::util::truncate(reason, REASON_CAP);
     let sanitized = sanitized
         .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
@@ -144,8 +117,6 @@ pub(crate) fn strip_image_markers(content: &str, reason: Option<&str>) -> String
         let whole = caps.get_match();
         if first {
             let seg = &content[last_end..whole.start()];
-            // A synthetic tool-injected image message carries a provenance tag that
-            // must not dangle next to the replacement phrase.
             if seg.contains(INJECTED_IMAGE_TAG) {
                 let cleaned = seg.replace(INJECTED_IMAGE_TAG, "").trim().to_string();
                 out.push_str(&cleaned);
@@ -168,8 +139,6 @@ mod tests {
     use super::*;
     use crate::retry::{FailureClass, RetryFailureRecord};
 
-    /// Build a single-failure trail from a raw error-chain string (the shape
-    /// `FakeProvider::err_http` produces in end-to-end tests).
     fn trail(error_chain: &str) -> RetryExhausted {
         RetryExhausted::with_last_raw(
             vec![RetryFailureRecord::new_simple(
@@ -205,11 +174,9 @@ mod tests {
 
     #[test]
     fn malformed_or_empty_marker_does_not_trigger_strip() {
-        // Pins the detection/strip gate: both share ONE predicate (MEDIA_MARKER_RE, IMAGE
-        // kind). Fragments the regex leaves verbatim (empty `[IMAGE:]`, unclosed
-        // `[IMAGE:foo`, trailing `[IMAGE:`) or non-IMAGE markers (`[AUDIO:...]`) must NOT
-        // trigger — otherwise a no-op rewrite plus the caller's `continue` (which skips the
-        // iteration counter) forms an unbounded retry loop.
+        // Pins the gate: both share ONE predicate, so fragments the regex leaves verbatim and
+        // non-IMAGE markers must NOT trigger — a no-op rewrite plus the caller's `continue` would
+        // form an unbounded retry loop.
         for content in [
             "hello [IMAGE:] world",
             "unclosed [IMAGE:foo",
@@ -225,10 +192,8 @@ mod tests {
         }
     }
 
-    /// One rewrite rule over the marker's shapes: every `[IMAGE:…]` becomes the explanatory
-    /// phrase, the user's own text and non-image markers keep their place (inter-marker
-    /// separator included), and the provenance tag wrapping an injected tool result goes with
-    /// the marker it annotated.
+    /// Every `[IMAGE:…]` becomes the phrase; the user's text and non-image markers keep their
+    /// place.
     #[test]
     fn strip_rewrites_image_markers_and_keeps_the_rest() {
         type Case<'a> = (&'a str, Option<&'a str>, &'a [&'a str], &'a [&'a str]);

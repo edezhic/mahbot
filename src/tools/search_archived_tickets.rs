@@ -1,7 +1,5 @@
-//! Search archived tickets by text in their titles, across the whole installation (the
-//! `is_archived = 1` subset, every workspace), for the Manager only. Returns at most
-//! [`RESULT_LIMIT`] matches as `[workspace] [phase] id: title` lines, best-scoring first;
-//! [`crate::tools::ticket::GetTicketTool`] then takes those IDs for full details.
+//! Search archived tickets by title text across the installation (every workspace), Manager only.
+//! At most [`RESULT_LIMIT`] matches as `[workspace] [phase] id: title`, best-scoring first.
 
 use crate::Workspace;
 use crate::tools::Tool;
@@ -10,15 +8,11 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::fmt::Write;
 
-/// Matches returned for one query — the one number the search and its answer
-/// header both use, so the reported count can never overstate what came back.
+/// Used by both the search and its answer header, so the count cannot overstate the matches.
 const RESULT_LIMIT: usize = 10;
 
-/// Search archived tickets only, by words in their titles.
-///
-/// Uses the board's FTS index (`BoardStore::search_archived_by_fts`).
-/// Installation-wide — the search spans every workspace, and each result names
-/// its workspace so a hit can be read wherever it was filed.
+/// Archived tickets only, by title words, through the board's FTS index
+/// (`BoardStore::search_archived_by_fts`).
 pub struct SearchArchivedTicketsTool;
 
 #[async_trait]
@@ -57,9 +51,7 @@ impl Tool for SearchArchivedTicketsTool {
 }
 
 impl SearchArchivedTicketsTool {
-    /// Format the results in rank order, each line naming the workspace the hit was filed in.
-    /// At N ≤ 10 the id/title/phase/workspace lookup
-    /// ([`crate::pipeline::board::BoardStore::get_tickets_by_ids`]) is a linear scan.
+    /// Format the results in rank order; at N ≤ 10 the id lookup is a linear scan.
     async fn format_results(
         board: &crate::pipeline::board::BoardStore,
         top_ids: &[String],
@@ -92,11 +84,8 @@ mod tests {
     use crate::pipeline::board::{BoardStore, TicketPhase};
     use crate::util::test::make_ticket;
 
-    /// Archive search ranks by relevance and never lets live tickets consume the limit: the
-    /// archive predicate is applied outside the ranked scope, and that scope is unbounded. The
-    /// fixtures pin both halves — archived titles seeded weakest-first, so insertion order cannot
-    /// match, and live titles outranking every archived one, so a limit applied before the filter
-    /// would return nothing. The GUI's `search_by_fts` is the known-good reference ranking.
+    /// Archive search ranks by relevance, and live tickets never crowd the limit: the predicate
+    /// sits outside the ranked, unbounded scope.
     #[tokio::test]
     async fn archived_search_ranks_by_score_and_is_not_crowded_out_by_live_tickets() {
         let (store, _tmp) = open_test_store!(BoardStore, "board");

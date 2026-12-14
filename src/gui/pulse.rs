@@ -1,11 +1,7 @@
-//! The pulse dot: a filled dot whose opacity pulses, marking work in progress —
-//! an agent session that is working, a tool call whose result is still to come,
-//! a busy local Bot API switch, a voice recording.
+//! The pulse dot: a filled dot whose opacity pulses, marking work in progress.
 //!
-//! Phase is read from a monotonic clock at draw time, so the widget keeps no
-//! per-frame state: each frame self-arms a [`window::RedrawRequest::At`] redraw
-//! at its own step, mirroring the editor's cursor blink. Presence in the tree is
-//! the running signal — out of the tree, it stops re-arming redraws.
+//! Phase comes from a monotonic clock at draw time, so the widget keeps no per-frame state: each
+//! frame self-arms a redraw at its own step, and presence in the tree is the running signal.
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -21,25 +17,20 @@ use iced::{Border, Color, Element, Event, Length, Rectangle, Shadow, Size};
 
 use super::theme;
 
-/// Diameter of the activity dot in a text row. The ring it replaces was a
-/// hairline, and a solid fill of that full text-height box reads markedly
-/// heavier, so the dot is smaller than the text beside it.
+/// Diameter of the activity dot; a full text-height fill reads heavier.
 const ACTIVITY_DOT: f32 = 8.0;
 
-/// Full fade cycle: out over half of it, back in over the other half.
 const PERIOD_MS: u64 = 1000;
 
-/// Redraw step of the fade — smooth for an opacity ramp.
 const STEP_MS: u64 = 50;
 
-/// The faded end of the range: never fully off, so it reads as a pulse, not a blink.
+/// The faded end: never fully off, so it reads as a pulse, not a blink.
 const DIM: f32 = 0.15;
 
-/// Boot-anchored monotonic clock, so NTP or clock adjustments can't jitter the animation.
+/// Boot-anchored monotonic clock, immune to clock adjustments.
 static BOOT: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// A filled dot whose opacity fades out and back in at [`PERIOD_MS`]. Passive —
-/// it takes no press and shows no tooltip.
+/// A filled dot whose opacity fades out and back in at [`PERIOD_MS`]; passive.
 pub(crate) struct PulseDot {
     diameter: f32,
     color: Color,
@@ -50,20 +41,17 @@ pub(crate) fn pulse_dot(diameter: f32, color: Color) -> PulseDot {
     PulseDot { diameter, color }
 }
 
-/// The activity indicator: the pulse dot in the theme accent, sized to sit in a text row.
 #[must_use]
 pub(crate) fn activity_dot() -> PulseDot {
     pulse_dot(ACTIVITY_DOT, theme::ACCENT)
 }
 
-/// Monotonic milliseconds since boot. Drives both the fade phase and the next
-/// redraw, so the two stay aligned.
+/// Monotonic milliseconds since boot; drives both the fade phase and the next redraw.
 #[must_use]
 fn phase_ms() -> u64 {
     u64::try_from(BOOT.elapsed().as_millis()).unwrap_or(0)
 }
 
-/// Fully on at the cycle's start, dimmest at its midpoint, fully on at its end.
 #[must_use]
 #[expect(clippy::cast_precision_loss)]
 fn pulse_alpha(elapsed_ms: u64) -> f32 {
@@ -71,17 +59,15 @@ fn pulse_alpha(elapsed_ms: u64) -> f32 {
     DIM + (1.0 - DIM) * (phase.cos() * 0.5 + 0.5)
 }
 
-/// Milliseconds until the next [`STEP_MS`] boundary; exactly on a boundary it
-/// returns a full step, so the scheduled delay is never ~0.
+/// Milliseconds until the next [`STEP_MS`] boundary.
 #[must_use]
 fn next_step_in(elapsed_ms: u64) -> u64 {
     let rem = elapsed_ms % STEP_MS;
     if rem == 0 { STEP_MS } else { STEP_MS - rem }
 }
 
-/// Self-arm the next redraw at the next [`STEP_MS`] boundary — this is what keeps
-/// a clock-driven widget animating with no subscription and no messages. A hidden
-/// window draws nothing, so nothing is armed for one.
+/// Self-arm the next redraw at the next [`STEP_MS`] boundary: no subscription needed; a hidden
+/// window arms nothing.
 fn arm_redraw<Message>(event: &Event, shell: &mut Shell<'_, Message>) {
     if super::app_window::hidden() {
         return;

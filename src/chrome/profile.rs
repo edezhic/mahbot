@@ -1,39 +1,21 @@
 //! The session-scoped Chrome profile pin.
 //!
 //! A chrome-use session is bound to ONE Chrome profile, and the helper picks it by its own rule
-//! when the caller names none. With several profiles on a machine that rule silently moves a run
-//! between browsers, so this module lets the caller NAME a profile and keeps every later call of
-//! that session on it.
+//! when the caller names none — with several profiles that rule silently moves a run between
+//! browsers. So the caller may NAME one, and every later call of that session stays on it.
 //!
-//! ## The pin
+//! [`prepare`] records the resolved profile in `chrome-session-profiles.json` at the storage root,
+//! keyed by the PHYSICAL session name, and every call for that session carries the directory as its
+//! `--browser`, so a recycled daemon, a later `mahbot chrome` and a restart resolve the same pin.
+//! It is dropped when the session ends ([`forget`]) and is never a user setting; a pin that cannot
+//! be recorded is an environment refusal, since the call would land in the helper's own choice.
 //!
-//! [`prepare`] records the resolved profile (display name + directory) in a JSON record at the
-//! storage root (`chrome-session-profiles.json`), keyed by the PHYSICAL session name, and every
-//! chrome-use call for that session carries the directory as its `--browser`. A recycled daemon, a
-//! later `mahbot chrome` invocation and a product restart therefore resolve the same pin. It is
-//! dropped when the session ends ([`forget`]) and is never a user setting. A pin that cannot be
-//! recorded is an environment refusal: a call dispatched without it would land in the helper's own
-//! profile choice.
+//! Refusals: a name matching nothing or several is a usage error listing display name and directory
+//! only; a profile that cannot be brought up is an environment condition; a tab working in another
+//! profile is a conflict, decided before dispatch and re-checked after.
 //!
-//! ## The three refusals
-//!
-//! A name matching nothing or several is a bad argument ([`OutKind::Usage`]) listing the profiles
-//! as display name and directory only — never e-mail, id or connected state — which is also how
-//! names are discovered. A profile that cannot be brought up is an environment condition
-//! ([`OutKind::Environment`]). A tab already working in another profile is a conflict
-//! ([`OutKind::Conflict`]): decided before dispatch from the helper's own report and re-checked
-//! after the step, so a helper that quietly bound elsewhere can never pass as success.
-//!
-//! ## Resolution and bring-up
-//!
-//! Names resolve the way chrome-use resolves `--browser` — exact display name, directory, e-mail
-//! or id, then a unique prefix of the display name — and the resolved DIRECTORY is what is passed
-//! on. A named profile that is not running is brought up as a pre-step with its own bound
-//! ([`BRING_UP_BUDGET`]); only the caller's own call may let the extension open an unfocused window
-//! (`AGENT_BROWSER_OPEN_PROFILE_WINDOW`), never an internal one. A missing or disabled extension is
-//! refused before either path. Focus is taken only when the admin's Assistant deliberately raises a
-//! tab for the owner (the `show_tab` tool); chrome-use's own profile-window bring-up briefly
-//! foregrounding Chrome is the helper's behaviour, not the product's call.
+//! Resolution follows chrome-use's `--browser` — exact display name, directory, e-mail or id, then
+//! a unique prefix — and the DIRECTORY is what is passed on.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -46,31 +28,23 @@ use crate::chrome::contract::{OutKind, Reader};
 use crate::chrome::lock_json::LockedJson;
 use crate::chrome::spawn::CliRun;
 
-/// The oldest chrome-use that carries BOTH the `--browser` profile pin and the unfocused-window
-/// bring-up. `--open-profile-window` / `AGENT_BROWSER_OPEN_PROFILE_WINDOW` landed in v1.5.287: a
-/// profile that is connected but has no window otherwise fails `profile_not_open`, so a lower floor
-/// would let the bring-up silently not happen. Below it a profile call fails loudly instead of
-/// silently driving the helper's default profile.
+/// The oldest chrome-use carrying BOTH the `--browser` pin and the unfocused-window bring-up:
+/// without `--open-profile-window` a connected profile with no window fails `profile_not_open`.
 const MIN_HELPER_VERSION: (u64, u64, u64) = (1, 5, 287);
 
-/// Bound on the daemon-free `browsers --json` reads (listing, the session's live binding, the
-/// post-step serving report). It is a product probe, not agent work.
+/// Bound on the daemon-free `browsers --json` reads; a probe, not agent work.
 const LIST_BOUND: Duration = Duration::from_secs(10);
 
-/// The bring-up pre-step's own bound. It is NOT taken out of the action's declared budget: the
-/// action keeps its normal clock once the profile is up, and the whole call stays bounded by this
-/// plus that clock.
+/// The bring-up pre-step's own bound, NOT out of the action's budget.
 const BRING_UP_BUDGET: Duration = Duration::from_secs(45);
 
-/// The relay wait declared to `chrome-use connect`, inside [`BRING_UP_BUDGET`] so the helper gives
-/// up before the product's kill.
+/// The relay wait declared to `chrome-use connect`, inside [`BRING_UP_BUDGET`].
 const BRING_UP_WAIT_SECS: u64 = 40;
 
 const PINS_FILE_NAME: &str = "chrome-session-profiles.json";
 const LOCK_FILE_NAME: &str = "chrome-session-profiles.lock";
 
-/// One Chrome profile as the helper reports it, reduced to what this module needs. The e-mail and
-/// id are read only for NAME matching; they are never printed.
+/// One Chrome profile as the helper reports it; e-mail and id serve NAME matching only.
 #[expect(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
@@ -81,19 +55,17 @@ struct Row {
     has_extension: bool,
     extension_disabled: bool,
     connected: bool,
-    /// Whether this is the profile the session is bound to right now.
     session: bool,
 }
 
-/// A resolved Chrome profile: the name a person reads and the directory the helper selects by.
+/// A resolved profile: the display name and the directory the helper selects by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Profile {
     pub(crate) display: String,
     pub(crate) dir: String,
 }
 
-/// How a refusal names a profile: its display name and directory, never its e-mail or id. A
-/// profile whose display name is its directory is named once.
+/// A profile as a refusal names it: display name and directory only — never its e-mail or id.
 fn describe_pair(name: &str, dir: &str) -> String {
     if name == dir {
         format!("\"{dir}\"")
@@ -110,22 +82,17 @@ impl Profile {
         }
     }
 
-    /// This profile as a refusal names it.
     fn describe(&self) -> String {
         describe_pair(&self.display, &self.dir)
     }
 }
 
-/// A profile refusal: the distinct condition it is, plus the text the caller reads. The text is
-/// always written in this product's terms — chrome-use's own advice (`connect --browser …`, `start a
-/// new session with --session …`) is never relayed. The fields are private so every refusal is one
-/// of the three constructors below.
+/// A profile refusal: the condition and the text the caller reads, in this product's terms —
+/// chrome-use's own advice is never relayed.
 #[derive(Debug)]
 pub(crate) struct Refusal {
     kind: OutKind,
     message: String,
-    /// The profile a CONFLICT is actually in, for the envelope's structured fields. `None` for the
-    /// other two conditions.
     profile: Option<Profile>,
 }
 
@@ -167,35 +134,29 @@ impl Refusal {
     }
 }
 
-/// How long a pin whose session the CLI record does not know is still trusted. Every call that uses
-/// a session refreshes its pin, so a pin idle this long belongs to a session that died with its
-/// process; without the bound one abandoned pin pair would disable the session-less launch for the
-/// life of the product.
+/// How long a pin whose session the CLI record does not know is still trusted: every call refreshes
+/// its pin, so one idle this long died with its process.
 const PIN_MAX_IDLE_MS: u64 = 2 * 60 * 60 * 1000;
 
-/// What a session-less launch path may do with the pins that exist: nothing when there are none,
-/// the one profile when every pinned session wants the same one, and nothing at all when they
-/// disagree — a named session brings its own browser up, so a global launch must not guess.
+/// What a session-less launch may do: nothing when there are no pins, the one profile when every
+/// pinned session wants the same, nothing when they disagree.
 pub(crate) enum LaunchTarget {
     None,
     Single(Profile),
     Mixed,
 }
 
-/// The distinct profiles the live sessions are pinned to, for the session-less launch path.
-/// `owned` is the caller's liveness rule for a pin whose session the CLI record does not know (the
-/// watchdog's live agent runs); the launch path supplies it, so this module needs no knowledge of
-/// how a run names its sessions.
+/// The distinct profiles the live sessions are pinned to; `owned` is the caller's liveness rule for
+/// a pin the CLI record does not know.
 #[must_use]
 pub(crate) fn launch_target(owned: impl Fn(&str) -> bool) -> LaunchTarget {
-    // The CLI record supplies ownership for the pins it knows. Its lock is released before the pin
-    // lock is taken, so the two are never nested.
+    // The CLI record supplies ownership; its lock is released before the pin lock, so the two never
+    // nest.
     let recorded = crate::chrome::cli_sessions::recorded_names();
     let Some(mut store) = LockedJson::<Pins>::open_existing(PINS_FILE_NAME, LOCK_FILE_NAME) else {
         return LaunchTarget::None;
     };
-    // A record that cannot be read says nothing about which profiles the live sessions use, so the
-    // session-less path launches nothing rather than guessing.
+    // An unreadable record says nothing about which profiles are live: launch nothing.
     if store.broken {
         return LaunchTarget::None;
     }
@@ -208,10 +169,8 @@ pub(crate) fn launch_target(owned: impl Fn(&str) -> bool) -> LaunchTarget {
     target
 }
 
-/// The launch decision over the pins that exist, pruning only the ones `owned` does not claim and
-/// whose last use is older than [`PIN_MAX_IDLE_MS`]. Pure, so the Single/Mixed branch — the one a
-/// stale pin pair once broke — is testable without a store. `true` in the second slot means the
-/// pins changed and the store must be persisted.
+/// The launch decision over the existing pins, pruning only those `owned` does not claim and whose
+/// last use is older than [`PIN_MAX_IDLE_MS`].
 fn launch_target_of(pins: &mut Pins, owned: impl Fn(&str) -> bool) -> (LaunchTarget, bool) {
     let now = crate::util::unix_millis();
     let before = pins.len();
@@ -232,10 +191,7 @@ fn launch_target_of(pins: &mut Pins, owned: impl Fn(&str) -> bool) -> (LaunchTar
     (target, pruned)
 }
 
-/// One agent-run session per distinct pinned profile, plus `fallback` for the unpinned side: the
-/// sessions a profile-blind sweep must run one pass in so every profile's tabs are reached.
-/// `is_door` is the caller's rule for a session the sweep may borrow — a command-line session is not
-/// the sweep's to start.
+/// One agent-run session per distinct pinned profile, plus `fallback` for the unpinned side.
 #[must_use]
 pub(crate) fn sweep_sessions(fallback: &str, is_door: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out = Vec::new();
@@ -256,15 +212,11 @@ pub(crate) fn sweep_sessions(fallback: &str, is_door: impl Fn(&str) -> bool) -> 
 }
 
 /// Resolve and validate the profile this call must use, bringing it up when it is not running.
-/// `requested` is the name the caller gave THIS call; with none, the session's `stored` pin is used
-/// (a session that has never been given one stays profile-blind and returns `Ok(None)`). `subject`
-/// is the name the caller's frontend shows for the session/tab, and `reader` words a conflict for
-/// that reader (a tool `tab` or a command-line `session`).
+/// `requested` is the name given to THIS call; with none the session's `stored` pin is used, and a
+/// session never given one stays profile-blind (`Ok(None)`).
 ///
-/// Order matters: the name is resolved and refused, a conflict is decided, and the extension state
-/// is checked — all before the profile is brought up, so a refused call opens nothing and neither
-/// creates nor evicts a tab. The name is resolved before the helper's version floor and before a
-/// damaged pin record, so discovery by refusal works on every helper.
+/// Order matters: the name is resolved and refused, a conflict decided and the extension checked
+/// before the bring-up, so a refused call opens nothing.
 pub(crate) async fn prepare(
     cli: &Path,
     session: &str,
@@ -274,10 +226,8 @@ pub(crate) async fn prepare(
     reader: Reader,
 ) -> Result<Option<Profile>, Refusal> {
     let pinned = stored.profile().cloned();
-    // A session that was never given a profile — by this call or an earlier one — runs profile-blind,
-    // exactly as before profiles existed: no listing, no bring-up, nothing to refuse. A record that
-    // exists but cannot be read is not a profile the session was given, so it does not refuse this
-    // call either; only a call that named one has a binding to lose.
+    // A session never given a profile runs profile-blind: no listing, no bring-up, nothing to
+    // refuse.
     if requested.is_none() && pinned.is_none() {
         return Ok(None);
     }
@@ -288,16 +238,15 @@ pub(crate) async fn prepare(
     let target = match (requested, pinned.clone()) {
         (Some(name), _) => resolve(name, &rows)?,
         (None, Some(pinned)) => pinned,
-        // The blind case returned above.
         (None, None) => return Ok(None),
     };
-    // The name resolved, but the record that would show the session is not pinned elsewhere cannot
-    // be read: refused rather than left to the helper's own profile choice.
+    // The name resolved but the record cannot show whether the session is pinned elsewhere:
+    // refused.
     if matches!(stored, PinState::Unreadable) {
         return Err(unreadable_pins());
     }
 
-    // A helper too old to honour the parameter would silently drive its default profile.
+    // A helper too old to honour the parameter would drive its default profile.
     let min = semver::Version::new(
         MIN_HELPER_VERSION.0,
         MIN_HELPER_VERSION.1,
@@ -319,9 +268,8 @@ pub(crate) async fn prepare(
         }
     }
 
-    // The session's live binding is the helper's own report; with no live binding the recorded pin
-    // stands for it. Either way a different profile is a conflict, never a silent switch — decided
-    // before the target profile's own state is even considered.
+    // The live binding is the helper's report; with none the recorded pin stands. Either way a
+    // different profile is a conflict.
     let bound = rows
         .iter()
         .find(|row| row.session)
@@ -362,8 +310,7 @@ pub(crate) async fn prepare(
                 target.describe()
             ))
         })?;
-        // `connect` returns once the relay answered; the list is the helper's own confirmation
-        // that the profile is really reachable before the action is dispatched.
+        // `connect` returns once the relay answered; the list confirms the profile is reachable.
         let confirmed = list(cli, Some(session), LIST_BOUND)
             .await
             .map_err(Refusal::environment)?;
@@ -388,17 +335,13 @@ pub(crate) async fn prepare(
     Ok(Some(target))
 }
 
-/// The profile that actually served the session, from the helper's own report. `None` when the
-/// helper cannot answer or the session is not bound (yet) — the caller then claims nothing. `bound`
-/// is the caller's own: one sharing a deadline across a whole action must not let this read spend
-/// the helper's whole list bound.
+/// The profile that actually served the session, from the helper's report; `None` when it cannot
+/// answer. `bound` is the caller's own, so a shared deadline is not spent on the list bound.
 pub(crate) async fn of_session(cli: &Path, session: &str, bound: Duration) -> Option<Profile> {
     let rows = list(cli, Some(session), bound).await.ok()?;
     rows.iter().find(|row| row.session).map(Profile::from_row)
 }
 
-/// The refusal for a session or tab that is working in another profile than the one this call
-/// asked for.
 fn conflict(subject: &str, actual: &Profile, named: &Profile, reader: Reader) -> String {
     crate::chrome::contract::profile_conflict_message(
         reader,
@@ -409,9 +352,7 @@ fn conflict(subject: &str, actual: &Profile, named: &Profile, reader: Reader) ->
 }
 
 /// After a step: the profile the helper reports for `session`, checked against `named`. `Ok(Some)`
-/// is the profile that served the call (to surface), `Ok(None)` when the helper cannot report, and
-/// `Err` the conflict refusal when it served another profile. One check for both frontends, so a
-/// helper that quietly bound elsewhere can never pass as success.
+/// is the profile to surface, `Ok(None)` when it cannot report, `Err` the conflict refusal.
 pub(crate) async fn served(
     cli: &Path,
     session: &str,
@@ -429,12 +370,9 @@ pub(crate) async fn served(
     Err(Refusal::conflict(message, actual))
 }
 
-/// Whether a chrome-use verb works IN the session's browser, and so must carry its profile pin.
-/// The session-less diagnostics (`session`, `browsers`, `status`, `daemon`, `connect`, `doctor`,
-/// install/update verbs) are answered without resolving the session's browser; passing them a
-/// profile adds a resolution that could refuse a stop for no gain. `extension` calls DO carry it:
-/// they list, group and close the session's tabs, and without the pin they would read whichever
-/// profile the helper picked.
+/// Whether a chrome-use verb works IN the session's browser and must carry its pin. The
+/// session-less diagnostics are answered without resolving it; `extension` calls DO carry it, or
+/// they would read whichever profile the helper picked.
 fn verb_carries_profile(args: &[&str]) -> bool {
     !matches!(
         args.first().copied(),
@@ -451,11 +389,8 @@ fn verb_carries_profile(args: &[&str]) -> bool {
     )
 }
 
-/// The `--browser` directory a session-scoped spawn must carry, if any: the session's pin for a verb
-/// that works in its browser. One recipe for every spawn funnel, so a call can never re-bind the
-/// session to another profile behind the caller's back. A record that cannot be read yields none:
-/// the caller-facing call already refused in [`prepare`], and a maintenance call closing tabs in the
-/// helper's own profile is the pre-existing behaviour, not a new one.
+/// The `--browser` directory a session-scoped spawn must carry. One recipe for every spawn funnel,
+/// so a call cannot re-bind the session behind the caller's back.
 #[must_use]
 pub(crate) fn browser_arg(args: &[&str], session: Option<&str>) -> Option<String> {
     let session = session.filter(|_| verb_carries_profile(args))?;
@@ -463,8 +398,7 @@ pub(crate) fn browser_arg(args: &[&str], session: Option<&str>) -> Option<String
     pins.get(session).map(|pin| pin.profile.dir.clone())
 }
 
-/// One recorded pin: the profile a session was given and when it was last confirmed. The timestamp
-/// is what lets the session-less launch target drop a pin whose session died with its process.
+/// One recorded pin: the profile a session was given and when it was last confirmed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Pin {
     profile: Profile,
@@ -475,22 +409,18 @@ struct Pin {
 type Pins = BTreeMap<String, Pin>;
 
 /// The recorded pins as they are on disk, read without the lock. `Err(())` when a record exists but
-/// cannot be read: a caller whose correctness depends on it refuses, a maintenance caller reads it
-/// as none.
+/// cannot be read.
 fn read_pins() -> Result<Option<Pins>, ()> {
     LockedJson::<Pins>::read_existing(PINS_FILE_NAME)
 }
 
-/// What one read of the pin store says about a session. The record itself is a file that can be
-/// damaged, and the two frontends must agree on what that means, so the read says which of the three
-/// it was instead of collapsing "damaged" into "no pin".
+/// What one read of the pin store says about a session: the file can be damaged, and both frontends
+/// must agree on what that means, so "damaged" is not collapsed into "no pin".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PinState {
-    /// The session was never given a profile.
     None,
-    /// The session is pinned to this profile.
     Pinned(Profile),
-    /// A record exists but cannot be read, so the session's binding is unknown.
+    /// A record exists but cannot be read: the binding is unknown.
     Unreadable,
 }
 
@@ -503,9 +433,8 @@ impl PinState {
     }
 }
 
-/// The recorded pin of `session`, read once by the caller and handed to [`prepare`]. A damaged
-/// record says the session's binding is unknown rather than that there is none — [`prepare`] refuses
-/// it for a call that named a profile, and stays profile-blind for one that did not.
+/// The recorded pin of `session`, read once and handed to [`prepare`]: a damaged record says the
+/// binding is unknown, not that there is none.
 pub(crate) fn pinned(session: &str) -> PinState {
     match read_pins() {
         Ok(pins) => pins
@@ -515,8 +444,6 @@ pub(crate) fn pinned(session: &str) -> PinState {
     }
 }
 
-/// Every recorded pin, read in one store pass — the snapshot a caller that groups many names by
-/// profile needs, instead of one read per name.
 #[must_use]
 pub(crate) fn pins() -> BTreeMap<String, Profile> {
     read_pins()
@@ -529,9 +456,8 @@ pub(crate) fn pins() -> BTreeMap<String, Profile> {
         })
 }
 
-/// Record `profile` as the profile of `session`, refreshing the moment it was last confirmed.
-/// `false` when the record could not be written — the caller must refuse rather than dispatch a
-/// call that would carry no profile.
+/// Record `profile` as the profile of `session`. `false` when it could not be written — the caller
+/// must refuse rather than dispatch without a profile.
 fn pin(session: &str, profile: &Profile) -> bool {
     let Some(mut store) = LockedJson::<Pins>::open(PINS_FILE_NAME, LOCK_FILE_NAME) else {
         return false;
@@ -551,12 +477,10 @@ fn pin(session: &str, profile: &Profile) -> bool {
     store.persist()
 }
 
-/// Drop the pin of a session that ended.
 pub(crate) fn forget(session: &str) {
     forget_all(std::iter::once(session));
 }
 
-/// Drop the pins of several sessions that ended, in one store pass.
 pub(crate) fn forget_all<'a>(sessions: impl IntoIterator<Item = &'a str>) {
     let Some(mut store) = LockedJson::<Pins>::open_existing(PINS_FILE_NAME, LOCK_FILE_NAME) else {
         return;
@@ -574,8 +498,7 @@ pub(crate) fn forget_all<'a>(sessions: impl IntoIterator<Item = &'a str>) {
     }
 }
 
-/// The refusal for a pin record that exists but cannot be read: the session's profile is unknown,
-/// and a call dispatched without it would land in the helper's own profile choice.
+/// The refusal for a pin record that exists but cannot be read: the profile is unknown.
 fn unreadable_pins() -> Refusal {
     Refusal::environment(format!(
         "the record of which Chrome profile each session is pinned to ({PINS_FILE_NAME}) cannot be \
@@ -583,14 +506,11 @@ fn unreadable_pins() -> Refusal {
     ))
 }
 
-/// Read every Chrome profile the helper knows, optionally asking which one `session` is bound to,
-/// each helper call bounded by `bound`.
 async fn list(cli: &Path, session: Option<&str>, bound: Duration) -> Result<Vec<Row>, String> {
     let value = crate::tools::chrome_daemon::run_cli_json_at(cli, &["browsers"], session, bound)
         .await
         .map_err(|verdict| {
-            // The helper's own error text can name profile accounts; a product-terms reason is
-            // all a refusal needs, and the other legs' texts are factual.
+            // The helper's error text can name profile accounts: a product-terms reason is enough.
             match verdict {
                 crate::tools::chrome_daemon::NoVerdict::Reported(_) => {
                     "could not list Chrome profiles: the helper refused the read".to_string()
@@ -626,9 +546,8 @@ impl Row {
             dir,
             email: text("email"),
             id: text("id"),
-            // Only the helper's own word counts: a row that omits the key leaves the extension
-            // UNKNOWN, and unknown ends in the plain no-extension refusal rather than in a guess
-            // that could open the extension store.
+            // Only the helper's own word counts: a row omitting the key leaves the extension
+            // UNKNOWN, which ends in the plain no-extension refusal rather than a guess.
             has_extension: value.get("hasExtension").and_then(Value::as_bool) == Some(true),
             extension_disabled: value
                 .get("extensionDisabled")
@@ -647,8 +566,7 @@ impl Row {
 }
 
 /// Resolve `name` the way the helper resolves `--browser`: exact display name, directory, e-mail or
-/// id, then a unique prefix of the display name. A name matching nothing or several is a usage
-/// refusal that lists the profiles (display name and directory only).
+/// id, then a unique prefix. Nothing or several is a usage refusal listing the profiles.
 fn resolve(name: &str, rows: &[Row]) -> Result<Profile, Refusal> {
     let want = name.trim();
     if want.is_empty() {
@@ -699,8 +617,6 @@ fn ambiguous(name: &str, matches: &[&Row]) -> Refusal {
     ))
 }
 
-/// The profile list as a refusal prints it: display name and directory only, never an e-mail
-/// address, id or connected state.
 fn listing(rows: &[&Row]) -> String {
     if rows.is_empty() {
         return "none".to_string();
@@ -711,9 +627,8 @@ fn listing(rows: &[&Row]) -> String {
         .join(", ")
 }
 
-/// Bring an unconnected profile up: Chrome starts in it when it is not running, and a running Chrome
-/// opens an unfocused window in it. The extension's absence or disablement was refused before this,
-/// so the helper never opens the Web Store or the extensions page.
+/// Bring an unconnected profile up: Chrome starts in it when it is not running, and a running
+/// Chrome opens an unfocused window. The extension was checked before this.
 async fn bring_up(cli: &Path, profile: &Profile) -> Result<(), String> {
     let wait = BRING_UP_WAIT_SECS.to_string();
     let args = [

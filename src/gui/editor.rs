@@ -1,6 +1,6 @@
 //! Code editor dashboard page — tabbed editor with a file tree and workspace-backed tab
-//! persistence. Key bindings: Ctrl/Cmd+S save, Tab/Shift+Tab indent, Ctrl+B tree focus;
-//! with the tree focused, arrows navigate, Enter opens/expands, Escape leaves.
+//! persistence. Key bindings: Ctrl/Cmd+S save, Tab/Shift+Tab indent, Ctrl+B tree focus; with the
+//! tree focused, arrows navigate, Enter opens/expands, Escape leaves.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -36,19 +36,14 @@ use super::widgets::{self, FileTree, TreeNavDirection};
 
 mod editor_dialog;
 
-/// Advance width of one ASCII glyph in the tab label's 12px JetBrains Mono (0.6em).
 const TAB_CHAR_ADVANCE: f32 = 7.2;
 
-/// Non-text chrome per tab: button padding, 2px row spacing, 12px close button.
 const TAB_FIXED_CHROME: f32 = 16.0 + 2.0 + 12.0;
 
-/// Extra width for the dirty-indicator dot (8px) plus its 2px row spacing.
 const TAB_DIRTY_EXTRA: f32 = 8.0 + 2.0;
 
-/// Estimate a tab's rendered width in px: char count × [`TAB_CHAR_ADVANCE`], plus
-/// [`TAB_FIXED_CHROME`] and [`TAB_DIRTY_EXTRA`]. Monospace keeps the per-tab error at a few
-/// px, so the delta reveal in [`EditorState::scroll_to_active_tab`] never amplifies it into a
-/// right-edge clamp (the old flat 140px constant accumulated that error).
+/// Estimate a tab's rendered width in px from its char count; monospace keeps the error at a few
+/// px, so the delta reveal never clamps.
 #[expect(clippy::cast_precision_loss)]
 fn estimate_tab_width(tab: &Tab) -> f32 {
     let name_w = tab.file_name.chars().count() as f32 * TAB_CHAR_ADVANCE;
@@ -56,7 +51,6 @@ fn estimate_tab_width(tab: &Tab) -> f32 {
     name_w + TAB_FIXED_CHROME + dirty
 }
 
-/// Estimated content-space left edge of tab `idx` (the widths of all tabs before it).
 fn estimated_tab_left(tabs: &[Tab], idx: usize) -> f32 {
     tabs.iter().take(idx).map(estimate_tab_width).sum()
 }
@@ -65,7 +59,6 @@ fn estimated_content_width(tabs: &[Tab]) -> f32 {
     tabs.iter().map(estimate_tab_width).sum()
 }
 
-/// Widget IDs for find/replace text inputs (used for auto-focus).
 const FIND_SEARCH_ID: &str = "find_search_input";
 const FIND_REPLACE_ID: &str = "find_replace_input";
 
@@ -93,7 +86,6 @@ fn is_os_file(name: &str) -> bool {
         || name.eq_ignore_ascii_case("desktop.ini")
 }
 
-/// Wrap a bar row in the full-width container so the bar background spans the row.
 fn bar_harness<'a>(bar: impl Into<Element<'a, EditorMessage>>) -> Element<'a, EditorMessage> {
     container(bar)
         .style(theme::container_bar)
@@ -110,7 +102,6 @@ struct FsEntry {
     error: Option<String>,
 }
 
-/// A single editor tab (metadata, no content).
 #[derive(Debug, Clone)]
 struct Tab {
     path: String,
@@ -122,13 +113,11 @@ struct Tab {
 struct TabData {
     content: super::editor_widget::EditorBuffer,
     undo_stack: RefCell<UndoStack>,
-    /// Find/replace state (None when bar is hidden).
     find_replace_state: Option<FindReplaceState>,
-    /// Hash of the last saved (or loaded) text; undo/redo compares against it.
+    /// Hash of the last saved text; undo/redo compares against it.
     saved_text_hash: u64,
 }
 
-/// Fast non-crypto hash of a string for dirty-state comparison.
 fn hash_text(text: &str) -> u64 {
     use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -136,7 +125,6 @@ fn hash_text(text: &str) -> u64 {
     h.finish()
 }
 
-/// Build the `Tab` + `TabData` pair from file text and metadata, plus the file's mtime.
 fn make_tab_and_data(
     path: &str,
     text: &str,
@@ -187,18 +175,15 @@ enum GlobalSearchStatus {
     Error(String),
 }
 
-/// A grep match extracted from `fff_search::GrepResult` so it can cross async boundaries.
 #[derive(Debug, Clone)]
 struct OwnedGrepMatch {
     abs_path: String,
     rel_path: String,
     line_number: u64,
     line_content: String,
-    /// Byte offsets of the match within `line_content`, for highlighting.
     match_byte_offsets: Vec<(u32, u32)>,
 }
 
-/// State for the global search (Cmd+Shift+F) panel.
 struct GlobalSearchState {
     query: SingleLineEditorState,
     results: Vec<OwnedGrepMatch>,
@@ -208,9 +193,8 @@ struct GlobalSearchState {
 
 use std::ops::Range;
 
-/// Byte-range matches of `query` in `text`; empty when the query is under 2 chars.
-/// Case-insensitive matching folds ASCII only, which is length-preserving so the ranges
-/// stay valid for `text`; non-ASCII queries match literally.
+/// Byte-range matches of `query` in `text`; empty under 2 chars. ASCII-only folding is
+/// length-preserving, so the ranges stay valid; non-ASCII queries match literally.
 #[must_use]
 fn compute_text_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
     if query.len() < 2 {
@@ -263,15 +247,13 @@ enum CloseAction {
 #[derive(Debug, Clone)]
 enum PendingCloseAction {
     CloseTab(usize),
-    /// Close all tabs except `keep_idx`; these dirty tab indices
-    /// still need to be saved first.
+    /// Close all tabs except `keep_idx`; these dirty tab indices still need saving.
     CloseOthers {
         keep_idx: usize,
         remaining_dirty: Vec<usize>,
     },
 }
 
-/// Raw data loaded from a saved tab entry (string content, not Content).
 #[derive(Debug, Clone)]
 struct SavedTabData {
     file_path: String,
@@ -281,32 +263,26 @@ struct SavedTabData {
     is_active: bool,
 }
 
-// EditorMessage's public variants carry editor-internal payload types (FsEntry,
-// OwnedGrepMatch, FileLoadData, CloseAction, SavedTabData, ReadDirError); re-pub any of them
-// only together with dropping this expect.
+// EditorMessage's public variants carry editor-internal payload types; re-pub any of them only
+// together with dropping this expect.
 #[derive(Debug, Clone)]
 #[expect(private_interfaces)]
 pub enum EditorMessage {
-    /// The workspace resolved for the current selection (name + path), pushed only by the
-    /// dashboard's `sync_workspace_surfaces` — never a substitution for an unresolved one.
+    /// The workspace resolved for the current selection (name + path), pushed only by
+    /// `sync_workspace_surfaces`.
     WorkspaceSelected(String, String),
-    /// The editor page became visible or hidden. `true` triggers a refresh-on-entry batch;
-    /// `false` closes any open modal (modals do not survive a page switch).
+    /// Page visibility changed: `true` triggers a refresh-on-entry, `false` closes any open modal.
     PageVisibilityChanged(bool),
-    /// A directory's listing was loaded from the filesystem.
     DirExpanded {
         dir_path: String,
         r#gen: u64,
         entries: Result<Vec<FsEntry>, ReadDirError>,
-        /// `true` logs read errors instead of showing a toast (background refreshes); missing
-        /// directories are forgotten silently either way.
+        /// `true` logs read errors instead of a toast (background refreshes); missing directories
+        /// are forgotten either way.
         quiet: bool,
     },
-    /// A GUI-initiated directory deletion succeeded in `workspace_path`: prune the deleted path
-    /// and its descendants from the tree state, then re-read the parent.
-    ///
-    /// `workspace_path` is a staleness guard — the user can switch workspaces while the async
-    /// delete is in flight, and only the workspace it was started in may be pruned.
+    /// A GUI-initiated directory deletion succeeded: prune the path and its descendants, then
+    /// re-read the parent. `workspace_path` is a staleness guard.
     DirDeleted {
         dir_path: String,
         workspace_path: String,
@@ -319,9 +295,7 @@ pub enum EditorMessage {
     TreeNavEnter,
     TreeNavLeft,
     TreeNavRight,
-    /// Tree scroll: absolute vertical offset and visible viewport height.
     TreeScrolled(f32, f32),
-    /// Tab-bar scroll: absolute horizontal offset and visible viewport width.
     TabBarScrolled(f32, f32),
     /// Escape key — dismiss find bar, go-to-line, quick open, tree focus, or close dialog.
     Escape,
@@ -330,9 +304,8 @@ pub enum EditorMessage {
         r#gen: u64,
         result: Result<FileLoadData, String>,
     },
-    /// Saved tabs loaded from the database with their contents. `Err` carries a restore failure
-    /// (DB read or a non-`NotFound` per-file read); the persisted tabs stay untouched and saving
-    /// is blocked until a successful reload.
+    /// Saved tabs and their contents. `Err` carries a restore failure: the persisted tabs stay
+    /// untouched and saving stays blocked.
     SavedTabsLoaded {
         tabs_data: Result<Vec<SavedTabData>, String>,
         r#gen: u64,
@@ -341,11 +314,9 @@ pub enum EditorMessage {
     TabClosed(usize),
     EditorAction(super::editor_widget::EditorAction),
     SaveActiveTab,
-    /// Result of a save operation.
     SaveResult {
         path: String,
         result: Result<(), String>,
-        /// Hash of the written content, stored as `TabData::saved_text_hash`.
         saved_hash: u64,
     },
     CloseDialog {
@@ -356,15 +327,14 @@ pub enum EditorMessage {
         keep_idx: usize,
         action: CloseAction,
     },
-    /// The workspace gitignore matcher was rebuilt. `workspace` is the path it was built for; a
-    /// matcher built for a previously-selected workspace is dropped on arrival. `matcher` is
-    /// `None` for no dimming.
+    /// The workspace gitignore matcher was rebuilt for `workspace`; one built for a
+    /// previously-selected workspace is dropped. `None` means no dimming.
     IgnoreMatcherReady {
         workspace: String,
         matcher: Option<ignore::IncrementalIgnore>,
     },
-    /// Per-file git statuses forwarded from the Git state (single owner of
-    /// `git status --porcelain`); a forward from a workspace other than the selected is dropped.
+    /// Per-file git statuses forwarded from the Git state; a forward from another workspace is
+    /// dropped.
     GitStatusUpdated {
         workspace: Option<String>,
         statuses: HashMap<String, GitFileStatus>,
@@ -380,22 +350,17 @@ pub enum EditorMessage {
     FindReplace,
     FindReplaceAll,
     FindToggleCaseSensitivity,
-    /// Manual refresh (Cmd+R / Ctrl+R) of all expanded directory listings from disk.
     RefreshFileTree,
-    /// File-tree change event from the global FILE_CHANGE_TX broadcast (coalesced
-    /// to at most one per window). Gated on page visibility + a selected workspace.
+    /// A file-tree change event from FILE_CHANGE_TX, coalesced to one per window; gated on page
+    /// visibility.
     FileTreePinged,
-    /// Periodic git-dirty probe (1s): stats `.git/index` and `.git/logs/HEAD` and requests a
-    /// git-status refresh when they change.
     CheckGitDirty,
-    /// Ask the Git state to run its throttled file-change refresh; the Dashboard routes it to
-    /// `GitState::update(GitMessage::FileChanged)`.
+    /// Asks the Git state to run its throttled file-change refresh.
     RequestGitStatusRefresh,
     CloseOtherTabs(usize),
-    /// Periodic (300 ms) check for external changes on the active tab, only with a workspace.
     CheckFileChanges,
-    /// The file was reloaded after an on-disk change; the cursor captured *before* the async
-    /// read is restored, clamped to the new bounds.
+    /// The file was reloaded after an on-disk change; the cursor captured before the read is
+    /// restored, clamped.
     FileReloaded {
         path: String,
         result: Result<String, String>,
@@ -440,8 +405,7 @@ pub enum EditorMessage {
         is_dir: bool,
         result: Result<(), String>,
         dir_entries: Result<Vec<FsEntry>, ReadDirError>,
-        /// Generation slot in the parent's `dir_generations`, for stale-result prevention (see
-        /// `dir_expanded`).
+        /// Generation slot in the parent's `dir_generations`, for stale-result prevention.
         rename_gen: u64,
     },
 }
@@ -455,7 +419,6 @@ struct DeleteConfirmTarget {
 }
 
 struct NewItemTarget {
-    /// Parent directory path (relative to workspace root; empty = root).
     parent_dir: String,
     is_dir: bool,
     abs_parent: String,
@@ -472,9 +435,8 @@ struct RenameTarget {
     error: Option<String>,
 }
 
-/// The user-facing reason `name` is invalid, or `None` when it passes: empty/whitespace,
-/// path separators (`/`, `\`, NUL), `.`/`..`, and Windows OS-reserved names (CON, NUL, PRN,
-/// AUX, COM1–COM9, LPT1–LPT9). Shared by [`NewItemSubmit`] and [`RenameSubmit`].
+/// The user-facing reason `name` is invalid, or `None`: empty/whitespace, path separators,
+/// `.`/`..`, and Windows reserved names.
 fn validate_item_name(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return Some("Name cannot be empty");
@@ -499,12 +461,10 @@ fn validate_item_name(name: &str) -> Option<&'static str> {
     None
 }
 
-// One applier pair (`rekey_map`, `rekey_set`) serves both key families: the `/`-joined
-// relative tree keys (`rebase_tree_key`) and the absolute paths of tabs and caches
-// (`rebase_abs_path`). Only how a key is rebased differs.
+// One applier pair serves both key families: the `/`-joined relative tree keys and the absolute
+// paths of tabs and caches.
 
-/// The new key for a *relative* tree key under `old_prefix`, or `None`. `old_prefix` carries
-/// the trailing separator; a key equal to it maps to `new_prefix`.
+/// The new key for a *relative* tree key under `old_prefix`, or `None`.
 fn rebase_tree_key(key: &str, old_prefix: &str, new_prefix: &str) -> Option<String> {
     let rest = key.strip_prefix(old_prefix)?;
     Some(if rest.is_empty() {
@@ -514,8 +474,7 @@ fn rebase_tree_key(key: &str, old_prefix: &str, new_prefix: &str) -> Option<Stri
     })
 }
 
-/// Re-key every entry `rebase` accepts, running `modify` on the value. The keys are collected
-/// first because the map cannot be mutated while iterated.
+/// Re-key every entry `rebase` accepts, running `modify` on the value.
 fn rekey_map<V>(
     map: &mut HashMap<String, V>,
     rebase: impl Fn(&str) -> Option<String>,
@@ -542,9 +501,7 @@ fn rekey_set(set: &mut HashSet<String>, rebase: impl Fn(&str) -> Option<String>)
     }
 }
 
-/// Re-key the relative file-tree keys of `map` that live under `old_prefix` to
-/// live under `new_prefix` instead, running `modify` on each moved value (use
-/// `|_| {}` when no modification is needed).
+/// Re-key the relative file-tree keys of `map` under `old_prefix` to `new_prefix`.
 fn rekey_map_prefix<V>(
     map: &mut HashMap<String, V>,
     old_prefix: &str,
@@ -558,16 +515,14 @@ fn rekey_set_prefix(set: &mut HashSet<String>, old_prefix: &str, new_prefix: &st
     rekey_set(set, |k| rebase_tree_key(k, old_prefix, new_prefix));
 }
 
-/// Re-key one [`FsEntry`]'s `full_path`, the way [`rebase_tree_key`] re-keys its collections.
 fn update_entry_path(entry: &mut FsEntry, old_prefix: &str, new_prefix: &str) {
     if let Some(new_path) = rebase_tree_key(&entry.full_path, old_prefix, new_prefix) {
         entry.full_path = new_path;
     }
 }
 
-/// Rebase an absolute workspace path from `old_dir` into `new_dir`, or `None` when it does not
-/// live below `old_dir`. Compared through [`Path`], so the platform separator and a trailing
-/// separator on either side cannot make the match miss.
+/// Rebase an absolute workspace path from `old_dir` into `new_dir`, or `None` when it does not live
+/// below it.
 fn rebase_abs_path(path: &str, old_dir: &str, new_dir: &str) -> Option<String> {
     let rest = Path::new(path).strip_prefix(old_dir).ok()?;
     Some(if rest.as_os_str().is_empty() {
@@ -577,7 +532,6 @@ fn rebase_abs_path(path: &str, old_dir: &str, new_dir: &str) -> Option<String> {
     })
 }
 
-/// Re-key the absolute paths of `map` under `old_dir`; values carry over unchanged.
 fn rekey_abs_map<V>(map: &mut HashMap<String, V>, old_dir: &str, new_dir: &str) {
     rekey_map(map, |k| rebase_abs_path(k, old_dir, new_dir), |_| {});
 }
@@ -586,24 +540,19 @@ fn rekey_abs_set(set: &mut HashSet<String>, old_dir: &str, new_dir: &str) {
     rekey_set(set, |k| rebase_abs_path(k, old_dir, new_dir));
 }
 
-/// `path` is `dir` itself or lies within it: [`crate::util::is_within`], component-wise, so
-/// the trailing separator a stored workspace root carries is tolerated.
+/// `path` is `dir` itself or lies within it, component-wise (`crate::util::is_within`).
 fn is_within_abs(path: &str, dir: &str) -> bool {
     crate::util::is_within(Path::new(path), Path::new(dir))
 }
 
-/// Error classifying a failed directory read, so callers can tell the routine "directory is
-/// gone" case (forgotten silently) from real problems that must be surfaced.
+/// Error classifying a failed directory read: routine "gone" vs a real problem to surface.
 #[derive(Debug, Clone)]
 enum ReadDirError {
-    /// The directory does not exist, or is not a directory — callers silently forget the path.
     NotFound,
-    /// The directory exists but could not be read.
     Other(String),
 }
 
-/// ENOENT/ENOTDIR mean the directory is gone (a normal, forgettable case). Everything else
-/// means it exists but cannot be read — a real problem that must keep warning.
+/// ENOENT/ENOTDIR mean the directory is gone; everything else means it exists but cannot be read.
 fn classify_read_dir_error(e: &std::io::Error) -> ReadDirError {
     if matches!(
         e.kind(),
@@ -615,9 +564,8 @@ fn classify_read_dir_error(e: &std::io::Error) -> ReadDirError {
     }
 }
 
-/// Read the entries of `rel_path` under the workspace `root` (`root` is the workspace's
-/// filesystem path, `rel_path` the subdirectory, empty for root). A missing directory or a
-/// non-directory yields [`ReadDirError::NotFound`]; other failures yield [`ReadDirError::Other`].
+/// Read the entries of `rel_path` under `root`; a missing or non-directory path is
+/// [`ReadDirError::NotFound`], other failures [`ReadDirError::Other`].
 async fn read_directory_entries(root: &str, rel_path: &str) -> Result<Vec<FsEntry>, ReadDirError> {
     let dir_path = if rel_path.is_empty() {
         root.to_string()
@@ -643,7 +591,6 @@ async fn read_directory_entries(root: &str, rel_path: &str) -> Result<Vec<FsEntr
             Err(e) => return Err(classify_read_dir_error(&e)),
         };
         let name = entry.file_name().to_string_lossy().to_string();
-        // Filter out .git directory — it's not a user-editable file.
         if name == ".git" {
             continue;
         }
@@ -705,16 +652,13 @@ fn dir_expanded_task(
     Task::perform(dir_expanded_msg(ws_path, dir_path, r#gen, quiet), |msg| msg)
 }
 
-/// Resolve the `.git` entry covering `start` via the shared repo-root walk
-/// (`commands::resolve_git_top_level`), so a nested workspace still detects the enclosing
-/// repo's staging dir. For a `.git` file (worktree) the detector's stats do not exist, so
-/// detection no-ops (accepted edge; the watcher or Cmd+R recovers).
+/// Resolve the `.git` entry covering `start` through the shared repo-root walk, so a nested
+/// workspace sees the enclosing repo. A `.git` file (worktree) makes detection no-op.
 fn find_git_dir(start: &Path) -> Option<PathBuf> {
     crate::git::commands::resolve_git_top_level(start).map(|root| root.join(".git"))
 }
 
-/// Stat the detector's two targets as `(index mtime, logs/HEAD mtime)`; each is `None` when
-/// the file is absent (unborn repo has no logs/HEAD, a fresh init no index yet).
+/// Stat the detector's two targets as `(index mtime, logs/HEAD mtime)`; `None` when absent.
 fn stat_git_dirty_mtimes(git_dir: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
     let index = git_dir.join("index");
     let logs_head = git_dir.join("logs").join("HEAD");
@@ -728,8 +672,7 @@ fn stat_git_dirty_mtimes(git_dir: &Path) -> (Option<SystemTime>, Option<SystemTi
     )
 }
 
-/// Coalesced file-tree change pings from the global [`super::git::FILE_CHANGE_TX`] broadcast.
-/// A free fn because [`Subscription::run`] takes a `fn() -> Stream` builder.
+/// Coalesced file-tree pings; a free fn because [`Subscription::run`] takes a `fn()` builder.
 fn file_tree_change_stream() -> impl futures_util::Stream<Item = EditorMessage> {
     super::common::coalesced_broadcast_producer(
         64,
@@ -739,7 +682,6 @@ fn file_tree_change_stream() -> impl futures_util::Stream<Item = EditorMessage> 
     )
 }
 
-/// Reject oversized or binary content (null bytes, invalid UTF-8) with a user-facing message.
 fn validate_file_content(bytes: &[u8]) -> Result<(), String> {
     if (bytes.len() as u64) > MAX_FILE_SIZE {
         return Err(format!(
@@ -765,7 +707,6 @@ fn file_loaded_msg(
     }
 }
 
-/// Load a file from disk, detecting indent style, line ending and trailing newline.
 async fn load_file_data(full_path: String, r#gen: u64) -> EditorMessage {
     let bytes = match tokio::fs::read(&full_path).await {
         Ok(b) => b,
@@ -774,12 +715,11 @@ async fn load_file_data(full_path: String, r#gen: u64) -> EditorMessage {
         }
     };
 
-    // Validate size and detect binary content (null bytes).
     if let Err(e) = validate_file_content(&bytes) {
         return file_loaded_msg(full_path, r#gen, Err(e));
     }
-    // Binary data can be valid UTF-8 with no null bytes (encoded payloads, structured formats),
-    // so reject invalid UTF-8 on top of the null-byte check above.
+    // Binary data can be valid UTF-8 with no null bytes, so reject invalid UTF-8 on top of the null
+    // check.
     let Ok(text) = String::from_utf8(bytes) else {
         return file_loaded_msg(
             full_path,
@@ -796,8 +736,8 @@ async fn load_file_data(full_path: String, r#gen: u64) -> EditorMessage {
     file_loaded_msg(data.path.clone(), r#gen, Ok(data))
 }
 
-/// Spawn a file load that answers with [`EditorMessage::FileLoaded`]. A free fn because its
-/// callers (`open_file_in_editor`, `select_file`) bump generations differently but share the spawn.
+/// Spawn a file load that answers with [`EditorMessage::FileLoaded`]; callers bump generations
+/// differently.
 fn spawn_file_load(abs_path: String, file_gen: u64) -> Task<EditorMessage> {
     Task::perform(load_file_data(abs_path, file_gen), |msg| msg)
 }
@@ -824,9 +764,8 @@ fn build_tab_records(
         .collect()
 }
 
-/// Save the current tabs for a workspace. `gen_counter` is a pre-write guard: a newer save
-/// supersedes this one and the write is skipped. The write is fire-and-forget — that guard is
-/// the only staleness protection needed.
+/// Save the tabs for a workspace. `gen_counter` is a pre-write guard: a newer save supersedes this
+/// one and the write is skipped.
 fn save_tabs_to_db(
     workspace_name: String,
     records: Vec<crate::workspace::EditorTabRecord>,
@@ -850,7 +789,6 @@ async fn save_file_to_disk(
     content: String,
     line_ending: LineEnding,
 ) -> Result<(), String> {
-    // Normalize to LF first to handle mixed line endings safely.
     let lf = content.replace("\r\n", "\n");
     let normalized = if line_ending == LineEnding::Crlf {
         lf.replace('\n', "\r\n")
@@ -863,8 +801,7 @@ async fn save_file_to_disk(
         .map_err(|e| format!("Failed to write file: {e}"))
 }
 
-/// Build the async save task for tab `idx`. Panics in debug builds if `idx` is out of bounds;
-/// every current caller validates the index first.
+/// Build the async save task for tab `idx`. Panics in debug builds if `idx` is out of bounds.
 fn build_save_task(
     tabs: &[Tab],
     tab_contents: &HashMap<String, TabData>,
@@ -908,8 +845,8 @@ fn build_save_task(
     )
 }
 
-/// Set the dirty flag by comparing the current text hash with the saved hash. A free fn (not
-/// `&mut self`) so callers avoid borrowing `self.tabs` and `self.tab_contents` at the same time.
+/// Set the dirty flag by comparing the text hash with the saved one. A free fn so callers avoid
+/// borrowing two fields.
 fn update_dirty_flag(
     tabs: &mut [Tab],
     tab_contents: &HashMap<String, TabData>,
@@ -921,7 +858,6 @@ fn update_dirty_flag(
         tab.is_dirty = current_hash != tab_data.saved_text_hash;
     }
 }
-/// Transparent text button used by the find/replace and go-to-line bars.
 fn bar_text_button(
     label: &str,
     message: EditorMessage,
@@ -936,8 +872,6 @@ fn bar_text_button(
         .into()
 }
 
-/// Recursively build a hierarchical tree from flat directory entries.
-/// Only expanded directories have their children populated.
 fn build_hierarchical_tree(
     dir_entries: &HashMap<String, Vec<FsEntry>>,
     expanded_dirs: &HashSet<String>,
@@ -970,16 +904,10 @@ fn build_hierarchical_tree(
     nodes
 }
 
-/// Build the in-process gitignore matcher for `workspace_path`.
-///
-/// Crate defaults are kept for `require_git`/`parents` — they give the
-/// subdir-of-repo behavior (parent repo .gitignore applies) and the
-/// no-`.git`-no-dimming behavior for non-git workspaces. The ripgrep
-/// defaults are explicitly disabled: dotfiles are NOT treated as ignored
-/// (`hidden(false)`) and `.ignore` files are NOT read (`ignore(false)`).
-/// `current_dir` lets global git excludes resolve against the workspace.
-///
-/// `None` (no matcher could be built) means "no dimming" — never an error.
+/// Build the in-process gitignore matcher for `workspace_path`: crate defaults keep the
+/// subdir-of-repo rule and no-`.git`-no-dimming; dotfiles are not ignored and `.ignore` files are
+/// not read, and `current_dir` resolves global excludes against the workspace. `None` means "no
+/// dimming", never an error.
 #[must_use]
 fn build_ignore_matcher(workspace_path: &Path) -> Option<ignore::IncrementalIgnore> {
     let mut builder = ignore::WalkBuilder::new(workspace_path);
@@ -989,11 +917,8 @@ fn build_ignore_matcher(workspace_path: &Path) -> Option<ignore::IncrementalIgno
     builder.build_matchers().into_iter().next()
 }
 
-/// Stamp `ignored` on every node by querying the matcher with the node's
-/// workspace-relative path and `is_dir` flag. Only an IGNORE verdict dims —
-/// negated/whitelisted patterns stay undimmed. Runs as a post-build pass so
-/// BOTH the rebuild_tree path and the collapse_dir raw-rebuild path stamp,
-/// and so `build_hierarchical_tree`'s signature stays unchanged.
+/// Stamp `ignored` on every node from the matcher, as a post-build pass so both the rebuild and the
+/// raw-rebuild path stamp. Only an IGNORE verdict dims.
 fn stamp_ignored_nodes(
     nodes: &mut [widgets::TreeNode],
     matcher: &mut Option<ignore::IncrementalIgnore>,
@@ -1006,8 +931,8 @@ fn stamp_ignored_nodes(
     }
 }
 
-/// Run a global (find-in-files) grep search: a 300 ms debounce (cancelled when a newer generation
-/// supersedes), engine init, `picker.grep()` on the blocking pool, then owned extraction.
+/// Run a global (find-in-files) grep search: 300 ms debounce, engine init, `picker.grep()` on the
+/// blocking pool, owned extraction.
 async fn run_global_search(
     ws_path: String,
     ws_name: String,
@@ -1072,7 +997,6 @@ async fn run_global_search(
             return (Vec::new(), None);
         }
 
-        // Extract owned data while holding the picker lock.
         let base = Path::new(&base_path);
         let mut owned: Vec<OwnedGrepMatch> = Vec::with_capacity(grep_result.matches.len());
 
@@ -1109,19 +1033,16 @@ async fn run_global_search(
 pub struct EditorState {
     selected_workspace_name: Option<String>,
     selected_workspace_path: Option<String>,
-    /// Whether the editor page is visible — single source of truth for page-visible gating;
-    /// set before any refresh-on-entry task is dispatched.
+    /// Whether the editor page is visible — the one source of truth for page-visible gating.
     page_visible: bool,
     /// Monotonically increasing generation counter for stale-result prevention.
     generation: u64,
-    /// Generation for saved-tabs restoration, kept separate from `generation` so concurrent
-    /// file loads and directory expansions cannot collide with it.
+    /// Generation for saved-tabs restoration, separate from `generation` so loads and expansions
+    /// cannot collide with it.
     saved_tabs_gen: u64,
     dir_generations: HashMap<String, u64>,
-    /// Per-file generation counters (stale `FileLoaded` results).
     file_generations: HashMap<String, u64>,
     loading_dirs: HashSet<String>,
-    /// Directory entries loaded from the filesystem (keyed by full path).
     dir_entries: HashMap<String, Vec<FsEntry>>,
     file_tree: FileTree,
     selected_file: Option<String>,
@@ -1129,62 +1050,49 @@ pub struct EditorState {
     active_tab_index: usize,
     tab_contents: HashMap<String, TabData>,
     tab_scroll_id: Id,
-    /// Horizontal scroll offset of the tab bar (px), updated via `on_scroll` so scroll-into-view
-    /// needs no layout pass.
+    /// Horizontal scroll offset of the tab bar (px), so scroll-into-view needs no layout pass.
     tab_scroll_x: f32,
     /// Visible width of the tab-bar viewport (px). `None` until the first `on_scroll`, which only
-    /// fires while the content overflows; tab reveal then falls back to aligning the estimated
-    /// left edge, which iced ignores while the content fits.
+    /// fires while the content overflows.
     tab_viewport_w: Option<f32>,
-    /// Pending close action to execute after the next successful save.
+    /// Close action to execute after the next successful save.
     pending_close: Option<PendingCloseAction>,
-    /// Whether the workspace tabs were loaded at least once this session (a successful restore or
-    /// a direct open; a failed restore leaves it false). Independent of [`Self::tabs_error`].
+    /// Whether the workspace tabs were loaded at least once this session; a failed restore leaves
+    /// it false.
     session_initialized: bool,
-    /// Persistent failure of the last saved-tabs restore, as shown: the read error plus its
-    /// consequence. While set, tab persistence stays blocked so an incomplete in-memory set can
-    /// never overwrite the still-intact persisted tabs.
+    /// Persistent failure of the last saved-tabs restore: the read error plus its text; saving
+    /// stays blocked.
     tabs_error: Option<String>,
-    /// Directory whose async expansion should advance focus to the first child.
+    /// Directory whose async expansion should advance focus to its first child.
     pending_enter_dir: Option<String>,
-    /// Cached git status per file path (relative to workspace root).
     git_status_cache: HashMap<String, GitFileStatus>,
-    /// In-flight guard for a git-status refresh that resolves via a forwarded `GitStatusUpdated`:
-    /// set when one is awaited (`workspace_selected`), cleared only by that handler or a clear.
+    /// In-flight guard for a git-status refresh that resolves via a forwarded event.
     git_status_loading: bool,
-    /// The `.git` directory (or `.git` file for worktrees/submodules) covering the selected
-    /// workspace, resolved at `workspace_selected` by walking up from the workspace path; `None`
-    /// outside a repo. The mtime detector stats `.git/index` and `.git/logs/HEAD` under it.
+    /// The `.git` directory (or file for worktrees) covering the workspace; `None` means no repo.
     git_dir: Option<PathBuf>,
-    /// Latch of `(index mtime, logs/HEAD mtime)` from the last git-status resolution: `None`
-    /// before the first probe, an inner `None` when that file is absent (fresh/unborn repo). A
-    /// change between probes means staging changed and a refresh is owed; re-latched on every
-    /// `GitStatusUpdated` so a git-status write to `.git/index` does not re-trigger the detector.
+    /// Latch of `(index mtime, logs/HEAD mtime)` from the last resolved git-status: `None` before
+    /// the first probe, an inner `None` when that file is absent (fresh/unborn repo). A changed
+    /// mtime means staging moved on disk.
     git_dirty_mtimes: Option<(Option<SystemTime>, Option<SystemTime>)>,
-    /// The in-process gitignore matcher for the current workspace; `None` means no dimming (no
-    /// matcher could be built, or not a repo). Rebuilt on selection and tree refresh.
+    /// The in-process gitignore matcher for the current workspace; `None` means no dimming.
     ignore_matcher: Option<ignore::IncrementalIgnore>,
-    /// Shared atomic counter for save staleness: written on every save initiation, read by
-    /// in-flight tasks to see whether a newer save superseded them.
+    /// Save-staleness counter: written on every save initiation, read by in-flight tasks.
     tab_save_counter: Arc<AtomicU64>,
     /// Last-known mtime per open file, for the external-change poll.
     file_mtimes: HashMap<String, SystemTime>,
-    /// Paths already toasted as deleted (prevents a toast every 300 ms).
+    /// Paths already toasted as deleted, so the poll does not toast one every 300 ms.
     deleted_file_toasted: HashSet<String>,
-    /// The open modal overlay. [`ModalKind`] makes them mutually exclusive: at most one at a time.
+    /// The open modal overlay; [`ModalKind`] makes them mutually exclusive.
     active_modal: Option<ModalKind>,
-    /// Workspace files cached for quick-open, rebuilt on each toggle from the expanded dirs.
     all_workspace_files: Vec<String>,
     global_search_gen: u64,
-    /// Pending jump `(abs_path, 1-based line, expected_file_gen)`, consumed by the `FileLoaded`
-    /// handler only when both path and generation match.
+    /// Pending jump `(abs_path, 1-based line, expected_file_gen)`, consumed only when both match.
     pending_goto: Option<(String, usize, u64)>,
     /// Go-to-line input buffer, owned here so it survives the modal's open/close cycles.
     goto_line_input: SingleLineEditorState,
 }
 
-/// The open modal overlay, in Escape-dismissal priority order (GlobalSearch highest,
-/// CloseOthers lowest); each variant carries that overlay's state.
+/// The open modal overlay, in Escape-dismissal priority order (GlobalSearch highest).
 enum ModalKind {
     GlobalSearch(GlobalSearchState),
     GotoLine,
@@ -1243,8 +1151,7 @@ impl EditorState {
         }
     }
 
-    /// The filesystem root of the currently selected workspace, if any.
-    /// Always absolute — validated & canonicalized at creation time.
+    /// The filesystem root of the selected workspace, always absolute.
     #[inline]
     fn workspace_root(&self) -> Option<&str> {
         self.selected_workspace_path.as_deref()
@@ -1256,8 +1163,8 @@ impl EditorState {
             .map(|ws| Path::new(ws).join(rel_path).to_string_lossy().to_string())
     }
 
-    /// Rebuild the hierarchical tree and visible node list from `dir_entries` and `expanded_dirs`.
-    /// Callers that also need `tree_focused = true` set it separately after this call.
+    /// Rebuild the hierarchical tree and visible node list; callers that also need `tree_focused`
+    /// set it after.
     fn rebuild_tree(&mut self) {
         let mut nodes =
             build_hierarchical_tree(&self.dir_entries, &self.file_tree.expanded_dirs, "");
@@ -1266,12 +1173,10 @@ impl EditorState {
         self.file_tree.rebuild_visible();
     }
 
-    /// Forget `dir_path` and its descendants from the tree refresh/cache state — expanded dirs,
-    /// cached listings, in-flight loads, generations, mtimes, toast guards, quick-open cache and
-    /// selection — and drop the stale [`FsEntry`] from the parent's listing so the node goes at
-    /// once. Call it whenever a directory no longer exists, then call [`Self::rebuild_tree`]. Open
-    /// tabs stay deliberately untouched: externally deleted files keep unsaved work, while GUI
-    /// deletes close their own tabs first.
+    /// Forget `dir_path` and its descendants from every tree cache and drop the stale entry from
+    /// the parent's listing, then call [`Self::rebuild_tree`]. Open tabs stay untouched
+    /// deliberately: an externally deleted file keeps its unsaved work, while a GUI delete closes
+    /// its tab first.
     fn forget_directory(&mut self, dir_path: &str) {
         let is_root = dir_path.is_empty();
         let rel_prefix = format!("{dir_path}/");
@@ -1292,9 +1197,8 @@ impl EditorState {
         self.dir_generations.retain(|p, _| !within_rel(p));
         self.all_workspace_files.retain(|p| !within_rel(p));
 
-        // Absolute-path-keyed caches. For the root the directory is the workspace root itself, so
-        // every file is pruned ("all descendants"); membership is component-wise, so the root's
-        // spelling (Windows separators, any trailing slash) need not be guessed at.
+        // Absolute-path-keyed caches. For the root every file is pruned; membership is
+        // component-wise, so the root's spelling need not be guessed at.
         let abs_dir = if is_root {
             self.selected_workspace_path.clone()
         } else {
@@ -1321,10 +1225,8 @@ impl EditorState {
         g
     }
 
-    /// Start an async load of a directory's entries. `Some` only when a workspace is selected and
-    /// the caller already checked `!dir_entries.contains_key(dir_path)`; `None` means the caller
-    /// should early-return `Task::none()`. The caller MUST then rebuild the tree, setting
-    /// `pending_enter_dir` first if focus should advance when the load completes.
+    /// Start an async load of a directory's entries; `None` means return `Task::none()`. The caller
+    /// MUST then rebuild the tree, setting `pending_enter_dir` first if focus should advance.
     fn load_dir_async(&mut self, dir_path: &str, label: &str) -> Option<Task<EditorMessage>> {
         debug_assert!(
             !self.dir_entries.contains_key(dir_path),
@@ -1343,9 +1245,8 @@ impl EditorState {
         Some(dir_expanded_task(ws_path, d_path, dir_gen, false))
     }
 
-    /// Expand `path`, then either async-load it (setting [`Self::pending_enter_dir`] so
-    /// [`Self::dir_expanded`] advances focus on arrival) or, when its entries are cached, expand
-    /// and focus the first child now. `Task::none()` means no workspace is selected.
+    /// Expand `path`, then async-load it (setting [`Self::pending_enter_dir`]) or, when cached,
+    /// expand and focus the first child now.
     fn expand_dir_and_focus(&mut self, path: &str, label: &str) -> Task<EditorMessage> {
         self.selected_file = None;
         self.file_tree.expanded_dirs.insert(path.to_string());
@@ -1367,9 +1268,8 @@ impl EditorState {
     }
 
     /// Collapse `path`, keep focus on it, and let [`FileTree::collapse_dir_and_keep_focus`] manage
-    /// focus and scroll (the caller guarantees `expanded_dirs` holds `path`). Raw
-    /// [`build_hierarchical_tree`] rather than [`rebuild_tree`] because that helper calls
-    /// [`rebuild_visible`] itself; the fresh nodes are still stamped so dimming survives.
+    /// focus and scroll. Raw [`build_hierarchical_tree`] because [`rebuild_tree`] calls
+    /// [`rebuild_visible`] itself.
     fn collapse_dir(&mut self, path: &str) -> Task<EditorMessage> {
         self.file_tree.expanded_dirs.remove(path);
         let mut nodes =
@@ -1380,8 +1280,7 @@ impl EditorState {
             .collapse_dir_and_keep_focus::<EditorMessage>(path)
     }
 
-    /// The inline rename editor for this tree node, or `None` when the node is not the rename
-    /// target (callers then render their normal label).
+    /// The inline rename editor for this node, or `None` when it is not the rename target.
     fn build_rename_input<'a>(
         &'a self,
         node: &'a widgets::TreeNode,
@@ -1421,31 +1320,29 @@ impl EditorState {
         }
     }
 
-    /// The CheckFileChanges/CheckGitDirty timers run only while the page is visible; the
-    /// FILE_CHANGE_TX subscription is always on (cheap, and it drops pings while hidden).
+    /// The CheckFileChanges/CheckGitDirty timers run only while the page is visible; FILE_CHANGE_TX
+    /// is always on.
     pub fn subscription(&self, dashboard_modal_open: bool) -> Subscription<EditorMessage> {
         let mut subs: Vec<Subscription<EditorMessage>> = Vec::new();
-        // Always on: file-tree change pings, coalesced to one per 300 ms. The handler drops them
-        // while hidden; refresh-on-entry catches up.
+        // Always on: file-tree change pings, coalesced to one per 300 ms; the handler drops them
+        // while hidden.
         subs.push(Subscription::run(file_tree_change_stream));
         if self.page_visible && self.selected_workspace_name.is_some() {
             // Auto-refresh tick for external changes: only the active tab is polled, and a dirty
-            // tab is never auto-reloaded.
+            // tab is never reloaded.
             subs.push(
                 iced::time::every(Duration::from_millis(300))
                     .map(|_| EditorMessage::CheckFileChanges),
             );
         }
         if self.page_visible && self.git_dir.is_some() {
-            // Commit/staging mtime detector; a change requests a git-status refresh.
             subs.push(
                 iced::time::every(Duration::from_secs(1)).map(|_| EditorMessage::CheckGitDirty),
             );
         }
-        // Keyboard events are always listened for — tree navigation may be active. The modal flag
-        // is threaded through so global shortcuts (Cmd+S, Cmd+F, …) still work while
-        // tree-navigation keys are swallowed behind a dashboard modal. `filter_map` needs a
-        // non-capturing closure, so the flag rides along via `with`.
+        // Keyboard events are always listened for — tree navigation may be active.
+        // `dashboard_modal_open` swallows the tree keys while the global shortcuts keep working;
+        // `filter_map` needs a non-capturing closure, so the flag rides along via `with`.
         subs.push(
             keyboard::listen()
                 .with(dashboard_modal_open)
@@ -1476,16 +1373,14 @@ impl EditorState {
             .is_some()
     }
 
-    /// Save the tabs for the selected workspace, or `None` when tabs are not initialized yet, the
-    /// saved-tabs restore failed (saving would delete the persisted set), or no workspace is
-    /// selected. The pre-write guard inside the task skips a save a newer one has superseded.
+    /// Save the tabs for the selected workspace, or `None` when tabs are not loaded yet or saving
+    /// is paused.
     fn try_save_current_tabs(&self) -> Option<Task<EditorMessage>> {
         if !self.session_initialized || self.tabs_error.is_some() {
             return None;
         }
         let workspace_name = self.selected_workspace_name.as_ref()?;
 
-        // Increment shared counter to invalidate any in-flight stale saves.
         let save_gen = self
             .tab_save_counter
             .fetch_add(1, Ordering::AcqRel)
@@ -1500,24 +1395,19 @@ impl EditorState {
         ))
     }
 
-    /// [`Self::try_save_current_tabs`] with a `Task::none()` fallback. Call that one directly only
-    /// to inspect whether a save was dispatched.
+    /// [`Self::try_save_current_tabs`] with a `Task::none()` fallback.
     fn save_current_tabs(&mut self) -> Task<EditorMessage> {
         self.try_save_current_tabs().unwrap_or(Task::none())
     }
 
-    /// Scroll the tab bar so the active tab is visible — deliberately stricter than the file
-    /// tree's `widgets::ScrollMode::ScrollIntoView`, which tolerates partial visibility during
-    /// wheel scrolling: a tab is visible only when both estimated edges are inside the viewport,
-    /// so selecting an already-visible tab never scrolls. A clipped tab moves by exactly the
-    /// overflow — left-clipped flush to the left edge, right-clipped via `scroll_by` (clamped to
-    /// the max offset; the old absolute `index × width` target was only clamped at draw time and
-    /// could land at the far right). An unknown viewport width (no `on_scroll` yet, which only
-    /// fires while the content overflows) falls back to aligning the estimated left edge — a
-    /// visual no-op while the content fits, a genuine reveal when it does not.
+    /// Scroll the tab bar so the active tab is visible — stricter than the tree's scroll mode: a
+    /// tab is visible only when both estimated edges are inside the viewport. A clipped tab moves
+    /// by exactly the overflow (left flush to the left edge, right via clamped `scroll_by`); an
+    /// unknown viewport width (`on_scroll` only fires while the content overflows) aligns the
+    /// estimated left edge instead.
     ///
-    /// `tab_scroll_x` is updated synchronously so consecutive selections within one frame (held
-    /// Ctrl+Tab) judge against the offset this call produced, before `on_scroll` fires.
+    /// `tab_scroll_x` is updated synchronously so selections within one frame judge against the
+    /// offset this call produced, before `on_scroll` fires.
     fn scroll_to_active_tab(&mut self) -> Task<EditorMessage> {
         if self.tabs.is_empty() {
             return Task::none();
@@ -1541,7 +1431,6 @@ impl EditorState {
         let viewport_right = self.tab_scroll_x + viewport_w;
 
         if left < self.tab_scroll_x {
-            // Left-clipped: bring it flush with the viewport's left edge.
             let delta = self.tab_scroll_x - left;
             self.tab_scroll_x = left;
             iced::widget::operation::scroll_by(
@@ -1549,7 +1438,6 @@ impl EditorState {
                 iced::widget::operation::AbsoluteOffset { x: -delta, y: 0.0 },
             )
         } else if right > viewport_right {
-            // Right-clipped: advance by exactly the overflow; `scroll_by` clamps to the max offset.
             let delta = right - viewport_right;
             let max_scroll = (estimated_content_width(&self.tabs) - viewport_w).max(0.0);
             self.tab_scroll_x = (self.tab_scroll_x + delta).clamp(0.0, max_scroll);
@@ -1571,7 +1459,6 @@ impl EditorState {
         self.scroll_to_active_tab()
     }
 
-    /// Switch to `idx` and persist the tab list.
     fn switch_to_tab(&mut self, idx: usize) -> Task<EditorMessage> {
         if idx >= self.tabs.len() {
             return Task::none();
@@ -1580,8 +1467,7 @@ impl EditorState {
         Task::batch(vec![self.scroll_to_active_tab(), self.save_current_tabs()])
     }
 
-    /// Switch one tab in `direction`, wrapping. `Task::none()` when a modal overlay is open or
-    /// there is only one tab.
+    /// Switch one tab in `direction`, wrapping. `Task::none()` when a modal is open.
     fn switch_tab_relative(&mut self, direction: TabDirection) -> Task<EditorMessage> {
         if self.active_modal.is_some() || self.tabs.len() <= 1 {
             return Task::none();
@@ -1594,7 +1480,6 @@ impl EditorState {
         self.scroll_to_tab(new_idx)
     }
 
-    /// Collect the workspace files known from the cached directory entries, for quick-open.
     fn scan_all_workspace_files(&mut self) {
         self.all_workspace_files.clear();
         let mut paths: Vec<String> = Vec::new();
@@ -1609,7 +1494,6 @@ impl EditorState {
         self.all_workspace_files = paths;
     }
 
-    /// Case-insensitive substring filter over the cached workspace file list.
     fn filter_workspace_files(&self, filter: &str) -> Vec<String> {
         if filter.is_empty() {
             return self.all_workspace_files.iter().take(200).cloned().collect();
@@ -1620,7 +1504,6 @@ impl EditorState {
             .iter()
             .filter(|path| path.to_ascii_lowercase().contains(&lower_filter))
             .map(|path| {
-                // Score: prefer matches on file name (after last /).
                 let name = path.rsplit('/').next().unwrap_or(path);
                 let name_lower = name.to_ascii_lowercase();
                 let name_score = if name_lower.starts_with(&lower_filter) {
@@ -1641,16 +1524,13 @@ impl EditorState {
             .collect()
     }
 
-    /// Open a file by workspace-relative (or already absolute) path, reusing its tab when open.
     fn open_file_in_editor(&mut self, path: &str) -> Task<EditorMessage> {
         let Some(ws) = self.workspace_root() else {
             return Task::none();
         };
-        // `Path::is_absolute` is the platform's own predicate (Unix: leading `/`; Windows: a
-        // drive/UNC/verbatim prefix), so `C:\p` or `\\?\C:\p` is kept as-is rather than joined
-        // onto the workspace root. Both branches yield the same string for every path the editor
-        // can receive, but staying explicit avoids resting on `PathBuf::push` discarding the base
-        // for an absolute path.
+        // `Path::is_absolute` is the platform's predicate, so `C:\p` is kept as-is rather than
+        // joined onto the workspace root; both branches yield the same string, but this avoids
+        // resting on `PathBuf::push` discarding the base.
         let abs_path = if Path::new(path).is_absolute() {
             path.to_string()
         } else {
@@ -1672,8 +1552,6 @@ impl EditorState {
         spawn_file_load(file_path, file_gen)
     }
 
-    /// Remove the tab at `idx`, cleaning up `tab_contents` and adjusting
-    /// `active_tab_index`.
     fn remove_tab_at(&mut self, idx: usize) {
         let closed_path = self.tabs[idx].path.clone();
         self.tab_contents.remove(&closed_path);
@@ -1688,10 +1566,7 @@ impl EditorState {
         }
     }
 
-    /// Close all tabs except `keep_idx`, discarding changes.
-    ///
-    /// Does not update `active_tab_index` — callers that need scroll handling
-    /// should do so after the call.
+    /// Close all tabs except `keep_idx`, discarding changes; does not update `active_tab_index`.
     fn remove_all_tabs_except(&mut self, keep_idx: usize) {
         let mut to_remove: Vec<usize> = (0..self.tabs.len()).collect();
         to_remove.retain(|&i| i != keep_idx);
@@ -1701,7 +1576,6 @@ impl EditorState {
         }
     }
 
-    /// Close tab `idx`: a dirty tab opens the close dialog, a clean one is removed and persisted.
     fn close_tab_at(&mut self, idx: usize) -> Task<EditorMessage> {
         if idx >= self.tabs.len() {
             return Task::none();
@@ -1715,15 +1589,13 @@ impl EditorState {
         self.save_current_tabs()
     }
 
-    /// Apply an owned undo/redo snapshot to tab `idx`, doing a fresh O(1) lookup of
-    /// `tab_contents` (the caller resolved the path). Panics if `idx` is out of bounds for `tabs`.
+    /// Apply an owned undo/redo snapshot to tab `idx`, doing a fresh O(1) hash.
     fn apply_undo_snapshot(&mut self, idx: usize, snapshot: Option<UndoSnapshot>) {
         let Some(snapshot) = snapshot else {
             return;
         };
         let path = self.tabs[idx].path.clone();
         if let Some(tab_data) = self.tab_contents.get_mut(&path) {
-            // Clear find/replace state — match byte ranges are now stale.
             tab_data.find_replace_state = None;
             tab_data.content = EditorBuffer::from_file(&snapshot.text, &path);
             tab_data
@@ -1749,8 +1621,7 @@ impl EditorState {
         Task::none()
     }
 
-    /// Undo/redo, bailing out while the find bar or a modal overlay is open: that overlay's own
-    /// editor widget handles Cmd+Z/Cmd+Shift+Z per field, so the code editor must not undo.
+    /// Undo/redo, bailing out while the find bar or a modal overlay is open.
     fn handle_undo_or_redo(&mut self, is_redo: bool) -> Task<EditorMessage> {
         if self.is_find_bar_open() || self.active_modal.is_some() {
             Task::none()
@@ -1759,9 +1630,8 @@ impl EditorState {
         }
     }
 
-    /// Clear all workspace-scoped editor state. `selected_workspace_name`,
-    /// `selected_workspace_path`, `generation` and `saved_tabs_gen` are left alone — the call
-    /// site manages those.
+    /// Clear all workspace-scoped editor state; `selected_workspace_name`,
+    /// `selected_workspace_path`, `generation` and `saved_tabs_gen` are the call site's to manage.
     fn clear_workspace_editor_state(&mut self) {
         self.file_tree.nodes.clear();
         self.file_tree.expanded_dirs.clear();
@@ -1792,13 +1662,10 @@ impl EditorState {
         self.all_workspace_files.clear();
         self.global_search_gen = 0;
         self.pending_goto = None;
-        // Per-workspace scroll state: reset so the next selection re-learns the viewport.
         self.tab_scroll_x = 0.0;
         self.tab_viewport_w = None;
     }
 
-    /// Start creating a file/directory in `parent_dir`: resolve its absolute path and open the name
-    /// input (any active modal is replaced — `active_modal` enforces mutual exclusion).
     fn start_new_item_creation(&mut self, parent_dir: String, is_dir: bool) -> Task<EditorMessage> {
         let Some(ref ws) = self.selected_workspace_path else {
             return Task::none();
@@ -2051,7 +1918,6 @@ impl EditorState {
         }
     }
 
-    /// Adopt a resolved workspace: reset state, read the root, restore saved tabs, resolve git.
     fn workspace_selected(&mut self, name: &str, path: &str) -> Task<EditorMessage> {
         let mut tasks: Vec<Task<EditorMessage>> = Vec::new();
 
@@ -2065,9 +1931,8 @@ impl EditorState {
         // Resolve the covering `.git` and drop the mtime latch so the first probe re-latches.
         self.git_dir = find_git_dir(Path::new(path));
         self.git_dirty_mtimes = None;
-        // GitState eagerly refreshes on a workspace switch and forwards the statuses via
-        // GitStatusUpdated, so mark the in-flight guard: colors stay absent rather than stale until
-        // then. Set only when a forward can happen — a non-git workspace produces no snapshot.
+        // GitState eagerly refreshes on a workspace switch, so mark the in-flight guard: colours
+        // stay absent rather than stale until it lands. Set only when a forward can happen.
         self.git_status_loading = self.git_dir.is_some();
 
         self.dir_generations.insert(String::new(), r#gen);
@@ -2122,9 +1987,8 @@ impl EditorState {
                                     None
                                 }
                             }
-                            // A missing file is a legitimate absence — the tab
-                            // is dropped. Any other read failure leaves the
-                            // restore set incomplete, so it must surface.
+                            // A missing file is a legitimate absence — the tab is skipped rather
+                            // than the restore failing.
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                             Err(e) => {
                                 tracing::warn!(?e, path = %file_path, "Failed to read saved editor tab");
@@ -2163,10 +2027,8 @@ impl EditorState {
         Task::batch(tasks)
     }
 
-    /// Handle editor-page visibility change (single source of truth for whether the editor is the
-    /// active page). `false` closes any open modal (modals do not survive a page switch) and leaves
-    /// unsaved changes in place without warning; `true` refreshes on entry, replaying tree changes
-    /// that arrived while hidden (and rebuilding the ignore matcher with them).
+    /// Handle editor-page visibility change. `false` closes any open modal and leaves unsaved
+    /// changes without warning; `true` refreshes on entry.
     fn page_visibility_changed(&mut self, visible: bool) -> Task<EditorMessage> {
         self.page_visible = visible;
         if !visible {
@@ -2183,10 +2045,6 @@ impl EditorState {
     /// Handle a coalesced file-tree change ping. Dropped while the page is hidden or no workspace
     /// is selected — refresh-on-entry catches up; when visible, the expanded directories and the
     /// ignore matcher are re-read.
-    ///
-    /// Accepted consequences: a `.gitignore` edit normally pings the watcher, so dimming
-    /// refreshes; a rare ignored-`.gitignore` setup goes stale until the next event or Cmd+R, and
-    /// unwatched or watch-failed sessions refresh only on Cmd+R or a workspace switch.
     fn file_tree_pinged(&mut self) -> Task<EditorMessage> {
         if !self.page_visible || self.selected_workspace_path.is_none() {
             return Task::none();
@@ -2194,7 +2052,6 @@ impl EditorState {
         self.refresh_file_tree()
     }
 
-    /// Push a new tab, store its content and record the file mtime (if the file has one).
     fn insert_tab(&mut self, path: String, tab: Tab, tab_data: TabData, mtime: Option<SystemTime>) {
         self.tabs.push(tab);
         self.tab_contents.insert(path.clone(), tab_data);
@@ -2218,16 +2075,14 @@ impl EditorState {
                 tabs_data
             }
             Err(e) => {
-                // Leave `session_initialized` false and block writes: the persisted tabs are
-                // still intact and must not be overwritten by the incomplete in-memory set. The
-                // shown message carries that consequence and stays until a successful reload.
+                // Leave `session_initialized` false and block writes: the persisted tabs must not
+                // be overwritten by a failed restore.
                 tracing::warn!(error = %e, "Editor: failed to restore saved tabs");
                 self.tabs_error = Some(format!("{e} — {TABS_SAVE_PAUSED}"));
                 return Task::none();
             }
         };
 
-        // Track which tab was active when persisted.
         let mut active_idx = 0;
 
         for (i, saved) in tabs_data.into_iter().enumerate() {
@@ -2236,11 +2091,9 @@ impl EditorState {
             }
 
             let saved_hash = if saved.was_dirty {
-                // Tab was dirty when persisted — the text in DB
-                // differs from what's on disk.  Try to read the
-                // on-disk version for an accurate saved hash;
-                // fall back to the in-memory text if the file
-                // is gone or unreadable.
+                // Tab was dirty when persisted — the text in the DB differs from what is on disk.
+                // Read the on-disk version for an accurate saved hash; fall back to the in-memory
+                // text if the file is gone.
                 std::fs::read_to_string(&saved.file_path)
                     .as_ref()
                     .map_or_else(|_| hash_text(&saved.text), |disk| hash_text(disk))
@@ -2270,7 +2123,6 @@ impl EditorState {
         }
     }
 
-    /// Directory expansion: populate `dir_entries`, rebuild the tree, advance focus if asked.
     fn dir_expanded(
         &mut self,
         dir_path: &str,
@@ -2281,7 +2133,6 @@ impl EditorState {
         if self.dir_generations.get(dir_path) != Some(&r#gen) {
             return Task::none();
         }
-        // Consume the generation slot once the result is accepted (as `rename_completed` does).
         self.dir_generations.remove(dir_path);
 
         self.loading_dirs.remove(dir_path);
@@ -2298,8 +2149,7 @@ impl EditorState {
                 }
             }
             Err(ReadDirError::NotFound) => {
-                // Gone (deleted externally, by a script or the GUI): forget it silently — no
-                // toast, and at most one low-level log per path since the refresh state is pruned.
+                // Gone (deleted externally, by a script or the GUI): forget it silently.
                 self.forget_directory(dir_path);
                 self.rebuild_tree();
                 if !dir_path.is_empty() {
@@ -2321,12 +2171,10 @@ impl EditorState {
         Task::none()
     }
 
-    /// A GUI directory deletion succeeded: prune the deleted path and its descendants from the tree
-    /// state, then re-read the parent so the tree reflects it. Deferred to the success path so a
-    /// failed delete leaves a still-existing directory in the tree.
+    /// A GUI directory deletion succeeded: prune the path and its descendants, then re-read the
+    /// parent.
     fn dir_deleted(&mut self, dir_path: &str, workspace_path: &str) -> Task<EditorMessage> {
-        // Staleness guard: a completion from a workspace the user switched away from must not prune
-        // the current workspace's state at the same relative path.
+        // Staleness guard: a completion from a workspace the user switched away from is dropped.
         if self.selected_workspace_path.as_deref() != Some(workspace_path) {
             return Task::none();
         }
@@ -2345,7 +2193,6 @@ impl EditorState {
         dir_expanded_task(ws_path, parent_dir, r#gen, false)
     }
 
-    /// A file was loaded from disk: open its tab and honour a pending global-search goto.
     fn file_loaded(
         &mut self,
         path: &str,
@@ -2355,7 +2202,6 @@ impl EditorState {
         if self.file_generations.get(path).copied() != Some(r#gen) {
             return Task::none();
         }
-        // Consume the slot: bounds the map without removal code at every close/delete/rename path.
         self.file_generations.remove(path);
 
         match result {
@@ -2368,7 +2214,7 @@ impl EditorState {
                 self.session_initialized = true;
 
                 // A global-search result click: jump to the matched line, consuming the pending
-                // goto only when path and generation both match, so another load cannot steal it.
+                // generation.
                 if self
                     .pending_goto
                     .as_ref()
@@ -2398,7 +2244,6 @@ impl EditorState {
         }
     }
 
-    /// A save finished: update the dirty flag and run any pending close action.
     fn save_result(
         &mut self,
         path: &str,
@@ -2422,14 +2267,13 @@ impl EditorState {
                     tab_data.saved_text_hash = saved_hash;
                 }
                 // Store the new mtime so the auto-refresh tick does not mistake the save for an
-                // external edit and re-read the file, destroying the undo stack.
+                // external change.
                 if let Ok(meta) = std::fs::metadata(path) {
                     if let Ok(mtime) = meta.modified() {
                         self.file_mtimes.insert(path.to_string(), mtime);
                     }
                 }
 
-                // If this save is part of a pending close action, handle it now.
                 match self.pending_close.take() {
                     Some(PendingCloseAction::CloseTab(close_idx)) => {
                         if close_idx < self.tabs.len() {
@@ -2480,11 +2324,10 @@ impl EditorState {
         }
     }
 
-    /// Escape dismisses, in priority order: the active modal overlay (clearing the `CloseDialog`/
-    /// `CloseOthers` state), the find/replace bar, tree focus, residual [`pending_close`]. `true`
-    /// when one of them was dismissed.
+    /// Escape dismisses, in priority order: the active modal overlay (which clears the close
+    /// state), the find bar, tree focus, a residual `pending_close`; `true` when one of them was
+    /// dismissed.
     pub(crate) fn escape(&mut self) -> (bool, Task<EditorMessage>) {
-        // Close modal overlays first.
         if let Some(modal) = self.active_modal.take() {
             match modal {
                 ModalKind::CloseDialog(..) | ModalKind::CloseOthers(..) => {
@@ -2513,12 +2356,10 @@ impl EditorState {
         (residual, Task::none())
     }
 
-    /// Whether a modal of the editor page is open.
     pub(crate) fn dialog_open(&self) -> bool {
         self.active_modal.is_some()
     }
 
-    /// Open or close the global search overlay, initialising the search engine.
     fn global_search_toggle(&mut self) -> Task<EditorMessage> {
         if matches!(self.active_modal, Some(ModalKind::GlobalSearch(_))) {
             self.active_modal = None;
@@ -2576,7 +2417,6 @@ impl EditorState {
         Task::batch([engine_task, focus_task])
     }
 
-    /// Handle global search results: drop stale generations, record errors and empty results.
     fn global_search_results(
         &mut self,
         r#gen: u64,
@@ -2630,7 +2470,6 @@ impl EditorState {
                     let cursor_before = tab_data.content.cursor();
                     let text = tab_data.content.text();
                     let replace = state.replace.text();
-                    // Replace all in reverse order to preserve positions.
                     let mut new_text = text;
                     for range in state.matches.iter().rev() {
                         new_text.replace_range(range.start..range.end, replace.as_str());
@@ -2639,7 +2478,6 @@ impl EditorState {
                     tab_data
                         .content
                         .move_to(cursor_before.line, cursor_before.column);
-                    // Clear matches since they're all replaced.
                     if let Some(ref mut state) = tab_data.find_replace_state {
                         state.matches.clear();
                         state.current_match_idx = 0;
@@ -2650,7 +2488,6 @@ impl EditorState {
                 }
             }
         }
-        // Recompute the dirty flag only when the buffer actually changed.
         if toast.is_some() {
             update_dirty_flag(&mut self.tabs, &self.tab_contents, idx, &path);
         }
@@ -2664,9 +2501,6 @@ impl EditorState {
     fn toggle_dir(&mut self, dir_path: &str) -> Task<EditorMessage> {
         // Clicking a tree row while renaming means the user is dismissing the rename.
         self.dismiss_rename();
-        // Clear any previously-selected file highlight — navigating
-        // to a directory should visually show the directory as focused,
-        // not the previously-selected file.
         self.selected_file = None;
         if self.file_tree.expanded_dirs.contains(dir_path) {
             self.file_tree.tree_focused = true;
@@ -2690,18 +2524,12 @@ impl EditorState {
     }
 
     fn select_file(&mut self, path: &str) -> Task<EditorMessage> {
-        // Clicking a file tree row transfers keyboard focus to the tree
-        // so that arrow keys navigate the tree instead of the editor.
         self.file_tree.tree_focused = true;
         self.dismiss_rename();
         self.pending_enter_dir = None;
-        // Remember the clicked file's position for Ctrl+B re-focus.
         self.file_tree.focus_path(path);
         self.selected_file = Some(path.to_string());
 
-        // Resolve tree-relative path against workspace root so that
-        // file operations and tab paths are absolute (matching restored
-        // tabs) and work regardless of MahBot's CWD.
         let Some(abs_path) = self.abs_path(path) else {
             return Task::none();
         };
@@ -2710,7 +2538,6 @@ impl EditorState {
             return self.switch_to_tab(pos);
         }
 
-        // Per-file generation: keyed by absolute path.
         let file_gen = self
             .file_generations
             .get(&abs_path)
@@ -2721,10 +2548,7 @@ impl EditorState {
         spawn_file_load(abs_path, file_gen)
     }
 
-    /// Handle an editor action — performs the action, tracks undo state.
     fn editor_action(&mut self, action: super::editor_widget::EditorAction) -> Task<EditorMessage> {
-        // Clicking in the editor content transfers focus from the file
-        // tree to the editor, matching Escape handler behavior.
         self.file_tree.tree_focused = false;
         self.pending_enter_dir = None;
         self.dismiss_rename();
@@ -2762,7 +2586,6 @@ impl EditorState {
         match action {
             CloseAction::Save => {
                 if tab_index < self.tabs.len() {
-                    // Clear dialog immediately; close tab after save completes.
                     self.active_modal = None;
                     self.pending_close = Some(PendingCloseAction::CloseTab(tab_index));
 
@@ -2835,17 +2658,13 @@ impl EditorState {
         Task::none()
     }
 
-    /// Handle go-to-line toggle — opens/closes the go-to-line input bar.
-    ///
-    /// Only the page on screen may be armed: the chord reaches this listener
-    /// from every page, and a bar armed behind another page would render the
-    /// moment the editor is next shown.
+    /// Open or close the go-to-line bar; only the visible page may arm it — the chord is global.
     fn go_to_line_toggle(&mut self) -> Task<EditorMessage> {
         if !self.page_visible {
             return Task::none();
         }
-        // Allow toggle-to-close when GotoLine is already open, but
-        // block if any other modal is active.
+        // Allow toggle-to-close when GotoLine is already open, but block if any other modal is
+        // active.
         if let Some(modal) = &self.active_modal {
             if !matches!(modal, ModalKind::GotoLine) {
                 return Task::none();
@@ -2856,7 +2675,6 @@ impl EditorState {
                 self.active_modal = None;
                 return Task::none();
             }
-            // Close find bar when opening go-to-line.
             if let Some(tab_data) = self.tab_contents.get_mut(&path) {
                 tab_data.find_replace_state = None;
             }
@@ -2906,8 +2724,8 @@ impl EditorState {
         state.query.apply_action(action);
         let query = state.query.text();
 
-        // Only text changes re-trigger the search/debounce pipeline; cursor
-        // movement just repositions the caret.
+        // Only text changes re-trigger the search/debounce pipeline; cursor movement just
+        // repositions the caret.
         if !changes_text {
             return Task::none();
         }
@@ -2916,7 +2734,6 @@ impl EditorState {
             state.status = GlobalSearchStatus::Idle;
             state.results.clear();
             state.selected_index = 0;
-            // Increment generation to cancel any in-flight searches.
             self.global_search_gen = self.global_search_gen.wrapping_add(1);
             return Task::none();
         }
@@ -2965,10 +2782,6 @@ impl EditorState {
             return self.scroll_to_active_tab();
         }
 
-        // File not open — load it, then jump after loading.
-        // Set pending_goto so FileLoaded handler moves the cursor.
-        // Use self.generation.wrapping_add(1) to predict the generation
-        // that open_file_in_editor will produce (it calls bump_generation).
         let file_gen = self.generation.wrapping_add(1);
         self.pending_goto = Some((abs_path.clone(), line_number, file_gen));
         self.open_file_in_editor(&abs_path)
@@ -2988,7 +2801,6 @@ impl EditorState {
     }
 
     fn delete_directory_requested(&mut self, path: String) -> Task<EditorMessage> {
-        // Guard: don't allow deleting the root directory.
         if path.is_empty() {
             return Task::done(EditorMessage::Toast(super::ToastMessage::Warning(
                 "Cannot delete root directory".into(),
@@ -3054,7 +2866,6 @@ impl EditorState {
         let Some(ref ws) = self.selected_workspace_path else {
             return Task::none();
         };
-        // Guard: don't allow renaming root directory.
         if path.is_empty() {
             return Task::done(EditorMessage::Toast(super::ToastMessage::Warning(
                 "Cannot rename root directory".into(),
@@ -3083,7 +2894,6 @@ impl EditorState {
     fn rename_input(&mut self, action: super::editor_widget::EditorAction) -> Task<EditorMessage> {
         if let Some(ModalKind::Rename(ref mut target)) = self.active_modal {
             target.input_text.apply_action(action);
-            // Clear error when user starts typing again.
             if target.error.is_some() {
                 target.error = None;
             }
@@ -3095,7 +2905,6 @@ impl EditorState {
         let Some(ModalKind::Rename(target)) = self.active_modal.take() else {
             return Task::none();
         };
-        // All-space names fall through to the empty-name check below.
         let trimmed = target.input_text.text().trim().to_string();
 
         let error_msg = validate_item_name(&trimmed);
@@ -3132,19 +2941,14 @@ impl EditorState {
         let is_dir = target.is_dir;
         let parent_dir_clone = parent_dir;
         let ws_root = target.ws_root;
-        // Follow the same generation-based invalidation protocol as
-        // every other async directory operation (ToggleDir, TreeNavEnter,
-        // perform_create_item, etc.): bump self.generation and register
-        // it in dir_generations so that any in-flight DirExpanded for
-        // this directory is invalidated (its generation won't match).
+        // The standard generation-based invalidation protocol: bump `self.generation` and register
+        // it in `dir_generations`, so any in-flight DirExpanded here is invalidated.
         let dir_gen = self.bump_generation();
         self.dir_generations
             .insert(parent_dir_clone.clone(), dir_gen);
 
         Task::perform(
             async move {
-                // Handle case-only rename on case-insensitive filesystems
-                // via a two-step rename through a temporary name.
                 let old_lower = old_rel.to_lowercase();
                 let new_lower = new_rel_path.to_lowercase();
                 let result = if old_lower == new_lower && old_rel != new_rel_path {
@@ -3174,8 +2978,6 @@ impl EditorState {
                         .map_err(|e| format!("Rename failed: {e}"))
                 };
 
-                // Re-read parent directory regardless of success/failure
-                // so the tree reflects the current filesystem state.
                 let entries = read_directory_entries(&ws_root, &parent_dir_clone).await;
 
                 EditorMessage::RenameCompleted {
@@ -3191,8 +2993,6 @@ impl EditorState {
         )
     }
 
-    /// Cancel inline rename — clicking any other UI element while a rename
-    /// input is active dismisses the rename.
     fn dismiss_rename(&mut self) {
         if matches!(self.active_modal, Some(ModalKind::Rename(_))) {
             self.active_modal = None;
@@ -3214,13 +3014,11 @@ impl EditorState {
         dir_entries: Result<Vec<FsEntry>, ReadDirError>,
         rename_gen: u64,
     ) -> Task<EditorMessage> {
-        // Workspace could have been cleared mid-rename.  abs_path()
-        // returns None when workspace_root() returns None, so we
-        // handle both cases in the Ok arm below.
+        // Workspace could have been cleared mid-rename; `abs_path()` returns `None` then, and both
+        // cases are handled in the `Ok` arm below.
 
-        // Stale-result prevention via the standard dir_generations
-        // protocol (same as dir_expanded).  Compute the parent dir
-        // and check if we still own the generation slot.
+        // Stale-result prevention via the standard `dir_generations` protocol: compute the parent
+        // dir and check we still own the slot.
         let re_path = Path::new(old_path)
             .parent()
             .map(|p| p.to_string_lossy().to_string())
@@ -3228,8 +3026,7 @@ impl EditorState {
         if self.dir_generations.get(&re_path) != Some(&rename_gen) {
             return Task::none();
         }
-        // Own the generation — consume it so a future operation can
-        // take the slot.
+        // Own the generation — consume it so a future operation can take the slot.
         self.dir_generations.remove(&re_path);
 
         match result {
@@ -3245,7 +3042,6 @@ impl EditorState {
                     return Task::none();
                 };
 
-                // Rebase absolute paths under the renamed directory.
                 if is_dir {
                     for tab in &mut self.tabs {
                         if let Some(new_tab_path) = rebase_abs_path(&tab.path, &old_abs, &new_abs) {
@@ -3256,25 +3052,20 @@ impl EditorState {
                                 .unwrap_or_default();
                         }
                     }
-                    // Re-key tab_contents for affected files.
                     rekey_abs_map(&mut self.tab_contents, &old_abs, &new_abs);
 
-                    // Update expanded_dirs to replace old_path with new_path.
                     if self.file_tree.expanded_dirs.remove(old_path) {
                         self.file_tree.expanded_dirs.insert(new_path.to_string());
                     }
-                    // Also update any child expanded dirs (e.g., dir/subdir → newdir/subdir).
                     rekey_set_prefix(
                         &mut self.file_tree.expanded_dirs,
                         &format!("{old_path}/"),
                         new_path,
                     );
 
-                    // Migrate dir_entries for child paths so expanded children
-                    // don't vanish on rebuild.  build_hierarchical_tree looks up
-                    // each expanded directory in dir_entries by full_path, so we
-                    // must re-key those entries under the new prefix and update
-                    // each entry's full_path to reflect the new path.
+                    // Migrate `dir_entries` for child paths so expanded children do not vanish on
+                    // rebuild: `build_hierarchical_tree` looks each expanded directory up by
+                    // `full_path`.
                     let old_entries_prefix = format!("{old_path}/");
                     let new_path_clone = new_path.to_string();
                     rekey_map_prefix(
@@ -3288,10 +3079,8 @@ impl EditorState {
                         },
                     );
 
-                    // Also migrate the renamed directory's own dir_entries entry
-                    // so it doesn't vanish from the tree on rebuild.
-                    // Must update the child entries' full_path to reflect the
-                    // new path prefix (same as the child-entries loop above).
+                    // Also migrate the renamed directory's own `dir_entries` entry so it does not
+                    // vanish from the tree on rebuild.
                     if let Some(mut own_entries) = self.dir_entries.remove(old_path) {
                         for entry in &mut own_entries {
                             update_entry_path(entry, &old_entries_prefix, new_path);
@@ -3299,7 +3088,6 @@ impl EditorState {
                         self.dir_entries.insert(new_path.to_string(), own_entries);
                     }
                 } else {
-                    // File rename: update single tab.
                     for tab in &mut self.tabs {
                         if tab.path == old_abs {
                             tab.path.clone_from(&new_abs);
@@ -3316,13 +3104,12 @@ impl EditorState {
                 }
 
                 // Re-key from the old absolute path so auto-refresh does not stat it and in-flight
-                // FileLoaded results are still validated.
+                // FileLoaded results still validate.
                 if is_dir {
                     rekey_abs_map(&mut self.file_mtimes, &old_abs, &new_abs);
                     rekey_abs_set(&mut self.deleted_file_toasted, &old_abs, &new_abs);
                     rekey_abs_map(&mut self.file_generations, &old_abs, &new_abs);
                 } else {
-                    // File rename — migrate single entry.
                     if let Some(mtime) = self.file_mtimes.remove(&old_abs) {
                         self.file_mtimes.insert(new_abs.clone(), mtime);
                     }
@@ -3336,16 +3123,14 @@ impl EditorState {
 
                 match dir_entries {
                     Ok(entries) => {
-                        // re_path was computed at the top of the
-                        // handler for the staleness check; we own
-                        // the generation slot, so insert unconditionally.
+                        // `re_path` was computed at the top for the staleness check; we own the
+                        // generation slot, so insert unconditionally.
                         self.dir_entries.insert(re_path, entries);
                         self.rebuild_tree();
                         self.file_tree.focus_path(new_path);
                     }
                     Err(ReadDirError::NotFound) => {
-                        // Parent directory vanished mid-rename — forget it
-                        // silently like any other missing directory.
+                        // Parent directory vanished mid-rename — forget it silently.
                         self.forget_directory(&re_path);
                         self.rebuild_tree();
                     }
@@ -3367,15 +3152,13 @@ impl EditorState {
                 ])
             }
             Err(e) => {
-                // re_path is already computed at the top of the
-                // handler; we own the generation slot.
+                // `re_path` is already computed at the top; we own the generation slot.
                 match dir_entries {
                     Ok(entries) => {
                         self.dir_entries.insert(re_path, entries);
                         self.rebuild_tree();
                     }
                     Err(ReadDirError::NotFound) => {
-                        // Parent directory vanished — forget it silently.
                         self.forget_directory(&re_path);
                         self.rebuild_tree();
                     }
@@ -3418,8 +3201,8 @@ impl EditorState {
         } else {
             return Task::none();
         };
-        // The shared widget emits cursor movements too; only re-filter on
-        // text changes (edits and undo/redo).
+        // The shared widget emits cursor movements too; only re-filter on text changes (edits and
+        // undo/redo).
         if changes_text {
             let results = self.filter_workspace_files(&filter);
             if let Some(ModalKind::QuickOpen(ref mut qo)) = self.active_modal {
@@ -3454,9 +3237,8 @@ impl EditorState {
     }
 
     fn tree_focus_toggled(&mut self) -> Task<EditorMessage> {
-        // Suppress during any modal overlay (QuickOpen, GlobalSearch,
-        // GotoLine, Rename, etc.) — the overlay owns keyboard focus
-        // and the single-field `active_modal` covers all variants.
+        // Suppress during any modal overlay — the overlay owns keyboard focus, and the single-field
+        // `active_modal` covers all variants.
         if self.active_modal.is_some() {
             return Task::none();
         }
@@ -3484,9 +3266,8 @@ impl EditorState {
     }
 
     fn tree_nav_enter(&mut self) -> Task<EditorMessage> {
-        // When global search or quick-open is active, Enter selects the
-        // highlighted result / file.  Borrow to extract the index without
-        // cloning the entire state.
+        // With global search or quick-open active, Enter selects the highlighted result; borrow to
+        // extract the index without cloning.
         match &self.active_modal {
             Some(ModalKind::GlobalSearch(gs)) => {
                 let idx = gs.selected_index.min(gs.results.len().saturating_sub(1));
@@ -3498,11 +3279,8 @@ impl EditorState {
             }
             _ => {}
         }
-        // When any modal overlay (Rename, GotoLine, NewItem, DeleteConfirm,
-        // CloseDialog, etc.) is active, suppress tree navigation — the
-        // overlay handles its own Enter key handling.  Must be placed
-        // AFTER the search redirects above so Enter-to-select still works
-        // in GlobalSearch and QuickOpen.
+        // Any modal overlay suppresses tree navigation — the overlay handles its own Enter. Must
+        // come AFTER the search redirects above.
         if self.active_modal.is_some() {
             return Task::none();
         }
@@ -3519,8 +3297,6 @@ impl EditorState {
     }
 
     fn tree_nav_left(&mut self) -> Task<EditorMessage> {
-        // Suppress during active modal overlays — the overlay handles
-        // its own keyboard navigation (covers Rename, GotoLine, etc.).
         if self.active_modal.is_some() {
             return Task::none();
         }
@@ -3536,8 +3312,6 @@ impl EditorState {
     }
 
     fn tree_nav_right(&mut self) -> Task<EditorMessage> {
-        // Suppress during active modal overlays — the overlay handles
-        // its own keyboard navigation (covers Rename, GotoLine, etc.).
         if self.active_modal.is_some() {
             return Task::none();
         }
@@ -3580,7 +3354,6 @@ impl EditorState {
         iced::widget::operation::focus::<EditorMessage>(Id::new(FIND_SEARCH_ID))
     }
 
-    /// Run a mutation against the active tab's find state, if any.
     fn with_active_find_state(
         &mut self,
         f: impl FnOnce(&mut FindReplaceState, &EditorBuffer),
@@ -3603,8 +3376,7 @@ impl EditorState {
         let changes_text = action.changes_text();
         self.with_active_find_state(|state, content| {
             state.query.apply_action(action);
-            // The shared widget emits cursor movements too; only recompute
-            // matches on text changes (edits and undo/redo).
+            // The shared widget emits cursor movements too; only recompute matches on text changes.
             if changes_text {
                 state.recompute(content);
             }
@@ -3646,7 +3418,6 @@ impl EditorState {
 
         let replace_end = range.start + replace_text.len();
 
-        // Guard: no-op replacement (empty text on zero-width range).
         if replace_text.is_empty() && range.start >= range.end {
             return Task::none();
         }
@@ -3666,17 +3437,12 @@ impl EditorState {
             );
             tab_data.content = EditorBuffer::from_file(&new_text, &path);
 
-            // Recompute matches and auto-advance to next match.
             if let Some(ref mut state) = tab_data.find_replace_state {
                 state.matches = compute_text_matches(&new_text, &query, case_sensitive);
 
                 if !state.matches.is_empty() {
-                    // Advance to the next match starting at or after the
-                    // end of the replacement in the new text
-                    // (position = range.start + len(replace_text)).
-                    // Using a position in the old text (range.end) would
-                    // be wrong when replacement length differs from the
-                    // original match length.
+                    // Advance to the next match at `range.start + len(replace_text)`; a position in
+                    // the old text would be wrong when the replacement length differs.
                     let next_idx = state
                         .matches
                         .iter()
@@ -3684,15 +3450,14 @@ impl EditorState {
                         .unwrap_or(0)
                         .min(state.matches.len() - 1);
                     state.current_match_idx = next_idx;
-                    // Position cursor at the new match.
                     if let Some(r) = state.matches.get(next_idx) {
                         let (line, col) = byte_offset_to_line_col(&new_text, r.start);
                         tab_data.content.move_to(line, col);
                     }
                 } else {
                     state.current_match_idx = 0;
-                    // No remaining matches — place cursor at end of
-                    // the replacement, not at buffer start.
+                    // No remaining matches — place the cursor at the end of the replacement, not at
+                    // the buffer start.
                     let (line, col) = byte_offset_to_line_col(&new_text, replace_end);
                     tab_data.content.move_to(line, col);
                 }
@@ -3711,9 +3476,6 @@ impl EditorState {
     }
 
     fn refresh_file_tree(&mut self) -> Task<EditorMessage> {
-        // Suppress during active modal overlays — the file tree should
-        // not refresh behind an active overlay.  This covers both the
-        // Cmd+R / Ctrl+R keyboard shortcut.
         if self.active_modal.is_some() {
             return Task::none();
         }
@@ -3723,17 +3485,14 @@ impl EditorState {
 
         let mut dirs_to_refresh: Vec<String> = Vec::new();
 
-        // Root directory (empty string) is always included — it's
-        // implicitly expanded and not tracked in expanded_dirs.
+        // The root directory (empty string) is always included: implicitly expanded, not in
+        // `expanded_dirs`.
         dirs_to_refresh.push(String::new());
 
         dirs_to_refresh.extend(self.file_tree.expanded_dirs.iter().cloned());
 
-        // Filter out directories currently being loaded by the user
-        // (e.g., from a ToggleDir or TreeNavEnter action). This avoids
-        // racing user-initiated async loads. Generation counters also
-        // protect against races, but skipping in-flight dirs avoids
-        // wasted I/O.
+        // Skip directories the user is loading right now, avoiding a race with their async loads
+        // and the wasted I/O.
         dirs_to_refresh.retain(|d| !self.loading_dirs.contains(d));
 
         if dirs_to_refresh.is_empty() {
@@ -3746,10 +3505,8 @@ impl EditorState {
         for dir_path in dirs_to_refresh {
             let dir_gen = self.bump_generation();
             self.dir_generations.insert(dir_path.clone(), dir_gen);
-            // NOTE: deliberately NOT adding to `loading_dirs` — this
-            // avoids a "Loading…" flicker for every expanded directory
-            // on every background refresh. The tree silently updates
-            // when results arrive via DirExpanded.
+            // Deliberately NOT adding to `loading_dirs`: that avoids a "Loading…" flicker for every
+            // expanded directory on every background refresh.
 
             tasks.push(dir_expanded_task(
                 root_path.clone(),
@@ -3759,17 +3516,15 @@ impl EditorState {
             ));
         }
 
-        // Rebuild the gitignore matcher so dimming reflects any .gitignore
-        // changes picked up on disk.
+        // Rebuild the gitignore matcher so dimming reflects any .gitignore changes picked up on
+        // disk.
         tasks.push(Self::spawn_ignore_matcher(&root_path));
 
         Task::batch(tasks)
     }
 
-    /// Handle ignore-matcher-ready — store the rebuilt matcher (or `None` for
-    /// no dimming) and re-stamp the current tree so dimming follows a late
-    /// matcher arrival. Discards a matcher built for a workspace that is no
-    /// longer selected (tagged by path).
+    /// Handle ignore-matcher-ready — store the rebuilt matcher and re-stamp the tree; a matcher
+    /// built for a workspace no longer selected is discarded.
     fn ignore_matcher_ready(
         &mut self,
         workspace: &str,
@@ -3783,9 +3538,8 @@ impl EditorState {
         Task::none()
     }
 
-    /// Build a gitignore matcher for `workspace_path` and return a task that
-    /// delivers it as `IgnoreMatcherReady` tagged with the workspace path (so
-    /// a matcher built for a previously-selected workspace is discarded on arrival).
+    /// Build a gitignore matcher for `workspace_path` and return a task delivering it tagged with
+    /// that path.
     fn spawn_ignore_matcher(workspace_path: &str) -> Task<EditorMessage> {
         let path = workspace_path.to_string();
         let tag = path.clone();
@@ -3798,44 +3552,33 @@ impl EditorState {
         )
     }
 
-    /// Handle git-status-updated — per-file statuses forwarded from the Git
-    /// state. Stores them and clears the in-flight guard. A forward whose
-    /// workspace no longer matches the selected one is dropped (on a workspace
-    /// switch the editor clears its cache via its own WorkspaceSelected path).
+    /// Handle git-status-updated — store the per-file statuses and clear the in-flight guard; a
+    /// forward from another workspace is dropped.
     fn git_status_updated(
         &mut self,
         workspace: Option<&str>,
         statuses: HashMap<String, GitFileStatus>,
     ) -> Task<EditorMessage> {
-        // The forwarded workspace name matches the selected one exactly for a
-        // resolved workspace — compare directly and drop forwards from a
-        // superseded workspace.
+        // The forwarded workspace name matches the selected one exactly for a resolved workspace,
+        // so compare directly.
         if workspace != self.selected_workspace_name.as_deref() {
             return Task::none();
         }
         self.git_status_cache = statuses;
         self.git_status_loading = false;
-        // Re-latch the detector now that a refresh resolved. A git-status run
-        // rewrites `.git/index`, so without this the detector would see an
-        // index mtime change and re-trigger forever.
+        // Re-latch now that a refresh resolved: a git-status run rewrites `.git/index`, so without
+        // this it would re-trigger forever.
         self.relatch_git_dirty_mtimes();
         Task::none()
     }
 
-    /// Probe `.git/index` and `.git/logs/HEAD` for mtime changes. If the latch
-    /// is empty, record the fresh values (no trigger — the repo may be freshly
-    /// cloned/initialized and we have no baseline). If a file's mtime changed
-    /// since the last latch, staging grew or moved on disk without a watcher
-    /// event — request a git-status refresh (routed to GitState by the
-    /// Dashboard). Does NOT re-latch; the `GitStatusUpdated` handler re-latches
-    /// after the refresh resolves so the git-status own index write is absorbed.
+    /// Probe `.git/index` and `.git/logs/HEAD` for mtime changes. An empty latch records the fresh
+    /// values without triggering (a freshly cloned repo has no baseline). A changed mtime means
+    /// staging moved on disk without a watcher event, so a git-status refresh is requested. Does
+    /// NOT re-latch; the `GitStatusUpdated` handler does, absorbing the status run's own index
+    /// write.
     ///
-    /// Skips entirely while a git-status refresh is already in flight (the
-    /// in-flight guard is shared with the workspace-selected eager refresh).
-    ///
-    /// For a `.git` that is a file (worktree/submodule), `index`/`logs/HEAD`
-    /// under it don't exist, so the probe reads `(None, None)` and never
-    /// triggers — an accepted edge (those repos need the watcher or Cmd+R).
+    /// Skips while a refresh is in flight; a `.git` file (worktree) never triggers.
     fn check_git_dirty(&mut self) -> Task<EditorMessage> {
         if self.git_status_loading {
             return Task::none();
@@ -3858,8 +3601,7 @@ impl EditorState {
         }
     }
 
-    /// Re-stat the git dir and re-latch the mtimes. Called after every resolved
-    /// git-status update so the baseline tracks the post-refresh disk state.
+    /// Re-stat the git dir and re-latch the mtimes, after every resolved refresh.
     fn relatch_git_dirty_mtimes(&mut self) {
         self.git_dirty_mtimes = self.git_dir.as_ref().map(|g| stat_git_dirty_mtimes(g));
     }
@@ -3868,7 +3610,6 @@ impl EditorState {
         let Some((idx, path)) = self.active_tab() else {
             return Task::none();
         };
-        // Only auto-refresh tabs that are not dirty.
         if self.tabs[idx].is_dirty {
             return Task::none();
         }
@@ -3876,7 +3617,6 @@ impl EditorState {
         let current_mtime = if let Ok(meta) = std::fs::metadata(&path) {
             meta.modified().ok()
         } else {
-            // File doesn't exist (deleted or moved).
             if !self.deleted_file_toasted.contains(&path) {
                 self.deleted_file_toasted.insert(path);
                 return Task::done(EditorMessage::Toast(super::ToastMessage::Warning(format!(
@@ -3887,24 +3627,20 @@ impl EditorState {
             return Task::none();
         };
 
-        // File exists — if it was previously reported as deleted,
-        // clear that flag (file has been recreated).
+        // File exists — if it was previously reported as deleted, clear that flag.
         self.deleted_file_toasted.remove(&path);
 
         let Some(current_mtime) = current_mtime else {
-            // Cannot determine mtime on this platform — skip.
             return Task::none();
         };
 
         let stored_mtime = if let Some(m) = self.file_mtimes.get(&path) {
             *m
         } else {
-            // No stored mtime yet — record it now and skip.
             self.file_mtimes.insert(path, current_mtime);
             return Task::none();
         };
 
-        // Only re-read if mtime actually changed.
         if current_mtime == stored_mtime {
             return Task::none();
         }
@@ -3940,7 +3676,6 @@ impl EditorState {
         cursor_line: usize,
         cursor_col: usize,
     ) -> Task<EditorMessage> {
-        // Guard: the tab must still be the active one and not dirty.
         let Some(idx) = self.active_tab_idx() else {
             return Task::none();
         };
@@ -3958,11 +3693,9 @@ impl EditorState {
                 }
 
                 if let Some(tab_data) = self.tab_contents.get_mut(&path) {
-                    // Clear find/replace state — match byte ranges are now stale.
                     tab_data.find_replace_state = None;
                     tab_data.content = EditorBuffer::from_file(&text, &path);
                     tab_data.content.move_to(cursor_line, cursor_col);
-                    // Clear undo stack — new content didn't come from user edits.
                     *tab_data.undo_stack.borrow_mut() = UndoStack::new();
                     tab_data.saved_text_hash = hash_text(&text);
                 }
@@ -3972,9 +3705,8 @@ impl EditorState {
             Err(e) => Task::done(EditorMessage::Toast(super::ToastMessage::Warning(e))),
         };
 
-        // Update the stored mtime so the next tick matches
-        // and won't retry every 300 ms — even on failure,
-        // this prevents repeated read attempts.
+        // Update the stored mtime so the next tick matches and does not retry every 300 ms, even on
+        // failure.
         if let Ok(meta) = std::fs::metadata(&path) {
             if let Ok(mtime) = meta.modified() {
                 self.file_mtimes.insert(path, mtime);
@@ -3984,8 +3716,8 @@ impl EditorState {
         task
     }
 
-    /// Navigate to the next or previous find match in the active tab.
-    /// Returns silently if there is no active tab, no find state, or no matches.
+    /// Navigate to the next or previous find match; silent when there is no tab, find state or
+    /// match.
     fn navigate_find_match(&mut self, direction: FindDirection) -> Task<EditorMessage> {
         self.with_active_find_state(|state, content| {
             if !state.matches.is_empty() {
@@ -4020,11 +3752,6 @@ impl EditorState {
         }
     }
 
-    /// Navigate vertically in the active overlay or file tree.
-    ///
-    /// Handles global-search results, quick-open results, and file-tree focus
-    /// in priority order. Only the file-tree path returns a scroll-to-focus
-    /// task; the overlay paths return `Task::none()`.
     fn navigate_tree_vertical(&mut self, direction: TreeNavDirection) -> Task<EditorMessage> {
         if let Some(ModalKind::GlobalSearch(ref mut gs)) = self.active_modal {
             Self::navigate_search_results(&mut gs.selected_index, gs.results.len(), direction);
@@ -4034,18 +3761,15 @@ impl EditorState {
             Self::navigate_search_results(&mut qo.selected_index, qo.results.len(), direction);
             return Task::none();
         }
-        // When another modal overlay (GotoLine, NewItem, DeleteConfirm,
-        // CloseDialog, etc.) is active, suppress tree navigation.  The search
-        // overlay redirects above have already returned, so only non-search
-        // overlays reach this guard.
+        // Another modal overlay suppresses tree navigation; the search redirects above have already
+        // returned.
         if self.active_modal.is_some() {
             return Task::none();
         }
         self.file_tree.nav_and_scroll::<EditorMessage>(direction)
     }
 
-    /// Render the editor. The dashboard renders this page only for a resolved
-    /// workspace, so this is only ever reached for one.
+    /// Render the editor; only ever reached for a resolved workspace.
     #[must_use]
     pub fn view(&self, dashboard_modal_open: bool) -> Element<'_, EditorMessage> {
         let tree_panel = self.build_tree_panel();
@@ -4062,7 +3786,7 @@ impl EditorState {
             .height(Length::Fill);
 
         // The Stack widget type must stay stable: a Column→Stack change between frames destroys
-        // widget state (scroll positions, ContextMenu overlays) and leaves stale overlay links.
+        // widget state (scroll positions, overlay links).
         let placeholder: Element<'_, EditorMessage> = widgets::empty_stack_placeholder();
 
         let overlay: Element<'_, EditorMessage> = match &self.active_modal {
@@ -4115,7 +3839,6 @@ impl EditorState {
             Some(ModalKind::DeleteConfirm(target)) => {
                 editor_dialog::build_delete_confirm_dialog(target)
             }
-            // GotoLine and Rename are rendered inline (not as stack overlays).
             Some(ModalKind::GotoLine | ModalKind::Rename(_)) | None => placeholder,
         };
 
@@ -4130,13 +3853,9 @@ impl EditorState {
             .enumerate()
             .map(|(i, n)| self.render_tree_node(n, 0, 0, i == self.file_tree.nodes.len() - 1))
             .collect();
-        // Natural width of every rendered row, in render order, for the
-        // auto-sizing tree panel. Replicates the exact row composition:
-        // guide (depth*2 box-drawing chars at 14px) + lucide icon
-        // (TREE_ICON_SIZE for dirs and files) + 4px gap + name label at 14px,
-        // with the loading/error suffixes and `[⚠]` error marker. The closure
-        // always measures node.name so the panel width stays stable while the
-        // rename text-input replaces the rendered label.
+        // Natural width of every rendered row, in render order, for the auto-sizing tree panel:
+        // guide, icon, gap and label, with suffixes. The closure always measures `node.name` so the
+        // width stays stable while the rename input replaces the label.
         let row_widths = widgets::collect_tree_row_widths(
             &self.file_tree.nodes,
             &self.file_tree.expanded_dirs,
@@ -4176,16 +3895,13 @@ impl EditorState {
             &self.file_tree,
             elements,
             &row_widths,
-            // The tree meets the top of the content area; keep its first row
-            // off the window edge.
+            // The tree meets the top of the content area; keep its first row off the window edge.
             theme::PAD_6,
             |viewport| {
                 EditorMessage::TreeScrolled(viewport.absolute_offset().y, viewport.bounds().height)
             },
         );
 
-        // A context menu for empty space below the tree nodes: the node-level menus capture
-        // their own right-clicks, so only clicks past the last row reach this fallback.
         ContextMenu::new(
             panel,
             vec![
@@ -4202,8 +3918,8 @@ impl EditorState {
         .into()
     }
 
-    /// The most "interesting" child git status (Modified > Added); only meaningful for an
-    /// expanded directory, which is the only kind with populated children.
+    /// The most interesting child git status (Modified > Added); only meaningful for an expanded
+    /// dir.
     fn dir_git_status(&self, node: &widgets::TreeNode) -> Option<GitFileStatus> {
         let mut best: Option<GitFileStatus> = None;
         for child in &node.children {
@@ -4226,10 +3942,8 @@ impl EditorState {
         best
     }
 
-    /// Shared tree-node row: guide lines, icon and name wrapped in a `tree_node_button` inside a
-    /// `ContextMenu` whose caller items (`extra_context_items`) precede the shared Copy Relative
-    /// Path / Copy Absolute Path / Reveal in Finder. `full_path` (workspace-relative) builds the
-    /// paths those shared items copy.
+    /// Shared tree-node row: guide lines, icon and name in a `tree_node_button` inside a
+    /// `ContextMenu` whose caller items precede the shared Copy Path / Reveal items.
     #[expect(clippy::too_many_arguments)]
     fn render_tree_node_row<'a>(
         &'a self,
@@ -4483,7 +4197,6 @@ impl EditorState {
 
     fn build_editor_panel(&self, dashboard_modal_open: bool) -> Element<'_, EditorMessage> {
         if self.tabs.is_empty() {
-            // A failed restore stays visible where the legitimately empty state would render.
             if let Some(err) = &self.tabs_error {
                 return widgets::empty_state_placeholder(
                     lucide::triangle_alert(),
@@ -4512,8 +4225,8 @@ impl EditorState {
         col = col.push(editor_widget);
 
         match &self.tabs_error {
-            // The restore failure — and the paused tab persistence that goes with it — stays
-            // visible until a successful reload replaces it, even once tabs exist.
+            // The restore failure — and the paused tab persistence — stays visible until a
+            // successful reload replaces it.
             Some(err) => column![widgets::error_banner(err), col]
                 .spacing(0)
                 .width(Length::Fill)
@@ -4765,14 +4478,13 @@ impl EditorState {
         let content = &tab_data.content;
         let tree_focused = self.file_tree.tree_focused;
         let find_bar_open = tab_data.find_replace_state.is_some();
-        // Modal overlays own keyboard input entirely — editor-internal modals as well as
-        // dashboard-level ones (diff, git branch, update confirm).
+        // Modal overlays own keyboard input entirely — editor-internal and dashboard-level ones
+        // alike.
         let modal_overlay_open = self.active_modal.is_some() || dashboard_modal_open;
-        // The open find/replace bar's text inputs own focus the same way, so navigation must
-        // not move the code cursor while they are being edited.
+        // The find/replace bar's text inputs own focus the same way, so navigation must not move
+        // the code cursor.
         let ignore_keyboard = tree_focused || modal_overlay_open || find_bar_open;
 
-        // Match highlights as (line, byte_col_start, byte_col_end) for cosmic_text cursors.
         let (match_tuples, match_current_idx) = tab_data
             .find_replace_state
             .as_ref()
@@ -4830,12 +4542,10 @@ impl EditorState {
         widgets::page_bare(mapped)
     }
 
-    /// Perform file deletion: close tab, delete file, re-read parent directory.
     fn perform_file_delete(&mut self, target: &DeleteConfirmTarget) -> Task<EditorMessage> {
         if let Some(tab_idx) = self.tabs.iter().position(|t| t.path == target.abs_path) {
             self.remove_tab_at(tab_idx);
         }
-        // `selected_file` stores relative paths (set by the SelectFile handler).
         if self.selected_file.as_deref() == Some(&target.path) {
             self.selected_file = None;
         }
@@ -4856,10 +4566,8 @@ impl EditorState {
     }
 
     /// Delete a directory and close the affected tabs. The tree/cache prune waits for the success
-    /// path ([`EditorMessage::DirDeleted`]), so a failed delete (permission denied) leaves the
-    /// still-existing directory intact in the tree.
+    /// path ([`EditorMessage::DirDeleted`]), so a failed delete leaves everything as it was.
     fn perform_dir_delete(&mut self, target: &DeleteConfirmTarget) -> Task<EditorMessage> {
-        // Collect open tabs inside this directory (close in reverse order).
         let mut affected_indices: Vec<usize> = self
             .tabs
             .iter()
@@ -4890,9 +4598,7 @@ impl EditorState {
     }
 
     /// Shared preamble for a file or directory delete: bump a generation, run `delete_op` on the
-    /// absolute path, then on success either emit `success_msg` (a directory delete that must
-    /// prune tree state) or re-read the parent and emit a [`DirExpanded`]. `error_label` names the
-    /// thing in the failure toast.
+    /// absolute path, then either emit `success_msg` or re-read the parent with a [`DirExpanded`].
     fn perform_delete_with_refresh<D, F>(
         &mut self,
         abs_path: String,
@@ -4912,15 +4618,10 @@ impl EditorState {
                 .unwrap_or_default()
         };
         let ws_path = self.selected_workspace_path.clone().unwrap_or_default();
-        // Only the file-delete path re-reads the parent via a DirExpanded
-        // message and thus needs a registered generation slot. The
-        // directory-delete path emits DirDeleted, which prunes state and
-        // re-reads the parent with a fresh generation of its own —
-        // registering a slot here would leave an orphaned (never consumed)
-        // generation entry.
+        // Only the file-delete path re-reads the parent via a DirExpanded and so needs a generation
+        // slot; the directory path emits DirDeleted, which re-reads with a fresh generation.
         let r#gen = if success_msg.is_none() {
             let r#gen = self.bump_generation();
-            // Register the generation so DirExpanded handler accepts the result.
             self.dir_generations.insert(parent_dir.clone(), r#gen);
             Some(r#gen)
         } else {
@@ -4937,8 +4638,8 @@ impl EditorState {
                 if let Some(msg) = success_msg {
                     return msg;
                 }
-                // Re-read parent directory (the file-delete path registered
-                // the generation slot above).
+                // Re-read the parent directory (the file-delete path registered the generation slot
+                // above).
                 let r#gen = r#gen.expect("file-delete path always registers a generation");
                 dir_expanded_msg(ws_path, parent_dir, r#gen, false).await
             },
@@ -4946,7 +4647,6 @@ impl EditorState {
         )
     }
 
-    /// Perform new file/directory creation, then re-read parent directory.
     fn perform_create_item(&mut self, target: &NewItemTarget, name: &str) -> Task<EditorMessage> {
         let abs_parent = target.abs_parent.clone();
         let parent_dir = target.parent_dir.clone();
@@ -4958,7 +4658,6 @@ impl EditorState {
             .to_string_lossy()
             .to_string();
         let r#gen = self.bump_generation();
-        // Register the generation so DirExpanded handler accepts the result.
         self.dir_generations.insert(parent_dir.clone(), r#gen);
 
         Task::perform(
@@ -4980,7 +4679,6 @@ impl EditorState {
         )
     }
 
-    /// Fire-and-forget reveal in system file manager.
     fn perform_reveal_in_finder(path: String) -> Task<EditorMessage> {
         Task::perform(
             async move {
@@ -4994,10 +4692,9 @@ impl EditorState {
     }
 }
 
-/// Map a keyboard event to an [`EditorMessage`], or `None`. The `filter_map` predicate of
-/// `subscription()`, kept standalone so timer setup and shortcut precedence read separately.
-/// With `dashboard_modal_open` the arrow/Enter tree keys are swallowed (the tree sits behind the
-/// modal) while the global shortcuts above them (Cmd+S, Cmd+F, Ctrl+B, F3, …) keep working.
+/// Map a keyboard event to an [`EditorMessage`], or `None` — the `filter_map` predicate of
+/// `subscription()`. With `dashboard_modal_open` the tree keys are swallowed, the global shortcuts
+/// still work.
 fn map_editor_shortcut(
     event: keyboard::Event,
     dashboard_modal_open: bool,
@@ -5006,21 +4703,19 @@ fn map_editor_shortcut(
     let (key, modifiers, physical_key) = super::parse_key_press(event)?;
     let km = super::detect_keyboard_mods(modifiers);
 
-    // Helper: match a Character key by its Latin equivalent.
     let latin = |target: char| -> bool { key.to_latin(physical_key) == Some(target) };
 
     if km.is_shortcut_platform_mod() && latin('b') {
         return Some(EditorMessage::TreeFocusToggled);
     }
-    // Cmd+Shift+F / Ctrl+Shift+F → global search. Must come BEFORE the Cmd+F check below, and
-    // that check's shift guard keeps Cmd+Shift+F from also triggering FindToggle.
+    // Cmd+Shift+F / Ctrl+Shift+F → global search. Must come BEFORE the Cmd+F check, whose shift
+    // guard keeps it from also triggering FindToggle.
     if km.is_platform_mod && !km.altgr_active && modifiers.shift() && latin('f') {
         return Some(EditorMessage::GlobalSearchToggle);
     }
     if km.is_shortcut_platform_mod() && !modifiers.shift() && latin('f') {
         return Some(EditorMessage::FindToggle);
     }
-    // Cmd+Z / Ctrl+Z → undo.  Check shift first so Cmd+Shift+Z / Ctrl+Shift+Z → redo.
     if km.is_shortcut_platform_mod() && latin('z') {
         if modifiers.shift() {
             return Some(EditorMessage::Redo);
@@ -5030,9 +4725,8 @@ fn map_editor_shortcut(
     if km.is_shortcut_platform_mod() && latin('s') {
         return Some(EditorMessage::SaveActiveTab);
     }
-    // Ctrl+Tab / Ctrl+Shift+Tab → switch tabs.
-    // On macOS, modifiers.control() is used directly (not is_platform_mod)
-    // since Cmd+Tab is captured by the OS for app switching.
+    // Ctrl+Tab / Ctrl+Shift+Tab → switch tabs. `modifiers.control()` is used directly since Cmd+Tab
+    // is the OS's.
     if modifiers.control() && matches!(key, Key::Named(keyboard::key::Named::Tab)) {
         return if modifiers.shift() {
             Some(EditorMessage::TabSwitchPrev)
@@ -5040,12 +4734,11 @@ fn map_editor_shortcut(
             Some(EditorMessage::TabSwitchNext)
         };
     }
-    // Ctrl+W closes the tab on every platform: macOS gives Cmd+W to the window manager.
     if !km.altgr_active && modifiers.control() && latin('w') {
         return Some(EditorMessage::CloseActiveTab);
     }
-    // Go-to-line: Ctrl+G on every platform. Cmd+L is the dashboard's Logs
-    // shortcut now, and macOS keeps Cmd+G for find-next.
+    // Go-to-line: Ctrl+G everywhere. Cmd+L is the dashboard's Logs shortcut, and macOS keeps Cmd+G
+    // for find-next.
     let go_to_line_mod = if cfg!(target_os = "macos") {
         modifiers.control() && !modifiers.command()
     } else {
@@ -5060,8 +4753,8 @@ fn map_editor_shortcut(
     if km.is_shortcut_platform_mod() && latin('r') {
         return Some(EditorMessage::RefreshFileTree);
     }
-    // Cmd+G / F3 → next match, +Shift → previous. Cmd+G is macOS's (Ctrl+G is go-to-line
-    // everywhere), so F3 and Shift+F3 carry the other platform.
+    // Cmd+G / F3 → next match, +Shift → previous. Cmd+G is macOS's, so F3 carries the other
+    // platform.
     #[cfg(target_os = "macos")]
     if modifiers.command() && !modifiers.control() && latin('g') {
         return if modifiers.shift() {
@@ -5077,13 +4770,11 @@ fn map_editor_shortcut(
             Some(EditorMessage::FindNext)
         };
     }
-    // Shift+Enter → previous match for the find bar (a no-op while it is closed).
     if modifiers.shift() && matches!(key, Key::Named(keyboard::key::Named::Enter)) {
         return Some(EditorMessage::FindPrev);
     }
-    // Arrow/Enter tree navigation. With quick-open active the arrows drive its result list
-    // (`update` checks quick-open before tree focus); with a dashboard modal open the tree sits
-    // behind it, so these keys are swallowed entirely, guarding against a stale `tree_focused`.
+    // Arrow/Enter tree navigation. Quick-open drives the arrows; with a dashboard modal open the
+    // tree keys are swallowed, guarding against a stale `tree_focused`.
     if dashboard_modal_open {
         return None;
     }
@@ -5101,7 +4792,6 @@ fn map_editor_shortcut(
 }
 
 impl FindReplaceState {
-    /// Recompute matches against the current text and jump to the first match (or reset the index).
     fn recompute(&mut self, content: &EditorBuffer) {
         let text = content.text();
         self.matches = compute_text_matches(&text, &self.query.text(), self.case_sensitive);
@@ -5119,7 +4809,6 @@ fn byte_offset_to_line_byte_col(text: &str, offset: usize) -> Option<(usize, usi
     Some((line, offset - line_start, line_start))
 }
 
-/// Auto-jump the cursor to the first find match and reset the match index to 0.
 fn auto_jump_to_first_match(
     text: &str,
     content: &super::editor_widget::EditorBuffer,

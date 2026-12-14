@@ -1,14 +1,6 @@
-//! Frozen shell text-scanning helpers shared by out-of-scope consumers
-//! (grep engine, output segmentation, the plan runner's redirect application)
-//! and the read-only guard's keep-set predicates.
-//!
-//! These helpers are **frozen**: the AST-based read-only guard does not rely
-//! on them for command structure (heredoc stripping, quote handling, cd-option
-//! policy, token classification, and substitution-aware word splitting all
-//! serve consumers outside the guard), so they live here unchanged rather than
-//! in the guard module. The guard still uses the word-level helpers
-//! ([`split_words_keeping_substitutions`], [`strip_quoted_word`],
-//! [`classify_shell_token`], ...) on words reconstructed from the syntax tree.
+//! Frozen shell text-scanning helpers shared by out-of-scope consumers (grep engine, output
+//! segmentation, the plan runner's redirects) and the read-only guard's keep-set predicates. They
+//! are frozen: the AST-based guard uses them only on words rebuilt from the syntax tree.
 
 use super::track_char_context;
 
@@ -39,15 +31,11 @@ pub(super) fn strip_quoted_word(word: &str) -> &str {
     strip_outer_quotes(word).map_or(word, |(c, _)| c)
 }
 
-/// The platform's null device in the spellings cmd.exe accepts, matched
-/// case-insensitively: `nul`, `nul:` and the extension-qualified `nul.txt`
-/// (drop any `:…` stream suffix and any `.…` extension), double-quoted or bare.
-/// A separator or a quote character cmd does not interpret makes the spelling an
-/// ordinary path in the cwd, not the device.
+/// The null device in the spellings cmd.exe accepts, case-insensitively: `nul`, `nul:`, `nul.txt` —
+/// any `:…` suffix and `.…` extension dropped, quoted or bare. A separator cmd does not interpret
+/// makes it an ordinary path: cmd quotes only with `"`, so a single-quoted `nul` is not a spelling
+/// cmd delivers.
 pub(super) fn is_null_device(target: &str) -> bool {
-    // cmd.exe quotes only with `"`, so the single-quoted inner text
-    // [`strip_outer_quotes`] returns is not a spelling cmd delivers — it is an
-    // ordinary path, never the device.
     let Some((word, single)) = strip_outer_quotes(target) else {
         return false;
     };
@@ -66,11 +54,9 @@ pub(super) enum CdScan<'a> {
     BadOption,
 }
 
-/// Skip `cd` option flags (`-P`/`-L`/`--`, mirroring bash cd grammar) and
-/// return the quote-stripped target plus the index after it. Option detection
-/// uses the raw word (a quoted `"-P"` is a literal target); `-` alone is the
-/// `$OLDPWD` target, never an option. `Bare` when no target follows;
-/// `BadOption` when the option grammar is violated — call sites fail closed.
+/// Skip `cd` option flags (`-P`/`-L`/`--`) and return the quote-stripped target plus the index
+/// after it. Option detection uses the raw word; `-` alone is `$OLDPWD`. Call sites fail closed on
+/// `Bare` and `BadOption`.
 pub(super) fn cd_target_after_options<'a>(words: &[&'a str], start: usize) -> CdScan<'a> {
     let mut i = start;
     let mut options_ended = false;
@@ -100,13 +86,9 @@ fn skip_to_next_line(i: &mut usize, chars: &[(usize, char)]) {
     }
 }
 
-/// True when `<<` at byte index `i` (outside quotes) starts a heredoc whose
-/// body must be stripped. Recognizes bare (`<<EOF`, `<<-EOF`) and fd-prefixed
-/// (`3<<EOF`, `1<<-EOF`) heredocs.
-///
-/// `<<<` is a **herestring**, not a heredoc: it has no body to strip, and
-/// treating it as a heredoc would swallow everything after it — including a
-/// real workspace redirect on the same line (a live-reproduced guard bypass).
+/// True when `<<` at `i` (outside quotes) starts a heredoc whose body must be stripped, bare or
+/// fd-prefixed. `<<<` is a herestring: read as a heredoc it would swallow everything after it,
+/// including a real redirect (a live-reproduced bypass).
 fn is_heredoc_start(chars: &[(usize, char)], i: usize) -> bool {
     let bare = chars[i].1 == '<' && chars.get(i + 1).is_some_and(|(_, c)| *c == '<');
     let fd_prefixed = chars[i].1.is_ascii_digit()
@@ -119,10 +101,8 @@ fn is_heredoc_start(chars: &[(usize, char)], i: usize) -> bool {
     chars.get(herestring_start).is_none_or(|(_, c)| *c != '<')
 }
 
-/// True when `<<<` at byte index `i` (outside quotes) starts a herestring
-/// (which has no body to strip, but whose operator must be skipped so its
-/// second `<` isn't misread as a heredoc start). Recognizes bare (`<<<`)
-/// and fd-prefixed (`3<<<`) herestrings.
+/// True when `<<<` at `i` starts a herestring, bare or fd-prefixed: no body, but its operator must
+/// be skipped so its second `<` is not read as a heredoc.
 fn is_herestring_start(chars: &[(usize, char)], i: usize) -> bool {
     let bare = chars[i].1 == '<'
         && chars.get(i + 1).is_some_and(|(_, c)| *c == '<')
@@ -134,11 +114,9 @@ fn is_herestring_start(chars: &[(usize, char)], i: usize) -> bool {
     bare || fd_prefixed
 }
 
-/// True when the line starting at `line_start` is the heredoc terminator line
-/// for `delimiter`. For `<<-` heredocs, ALL leading TABs are stripped before
-/// matching (bash strips every leading tab, not just one); for regular
-/// heredocs no leading whitespace is allowed. The delimiter must be followed
-/// by end-of-input, CR, or LF.
+/// True when the line at `line_start` is the terminator for `delimiter`. `<<-` strips ALL leading
+/// tabs (bash strips every one); a regular heredoc allows none. The delimiter must end the line or
+/// be followed by CR.
 fn heredoc_terminator_matches(
     command: &str,
     line_start: usize,
@@ -161,36 +139,17 @@ fn heredoc_terminator_matches(
 ///
 /// # Security invariant
 ///
-/// This function MUST distinguish `<<` outside quotes (real heredoc) from `<<`
-/// inside quotes (literal text).  Failure to do so creates a false-negative
-/// security bypass: a quoted `<<` causes everything after it (including real
-/// redirect operators) to be removed from the scan string, making a later
-/// redirect scan miss the redirect.
+/// `<<` outside quotes must be told from `<<` inside them: a quoted `<<` read as a heredoc removes
+/// everything after it from the scan string, so a later redirect scan misses the redirect — a
+/// false-negative bypass. Two regions stay scanned, or a write command could hide: the tail of the
+/// delimiter line (`cat <<EOF > workspace_file`) and the lines after the terminator.
 ///
-/// Two regions must REMAIN scanned so a write command cannot hide:
-/// - the tail of the delimiter line (`cat <<EOF > workspace_file` writes to
-///   `workspace_file` on the delimiter line itself), and
-/// - the line(s) after the terminator (a write command on the line following
-///   `EOF` must not escape scanning).
+/// The marker becomes a space so the string stays well-formed. Command substitutions inside
+/// UNQUOTED bodies are emitted as spans, since bash runs `$(touch x)` in `cat <<EOF\n$(touch
+/// x)\nEOF`; a quoted delimiter (`<<'EOF'`) is literal, so nothing is emitted for it. Multiple
+/// heredocs on one line are tracked and consumed in declaration order.
 ///
-/// The heredoc marker itself is replaced with a space so the command string
-/// stays well-formed for redirect scanning and newline segmentation.
-///
-/// Command substitutions inside **unquoted** heredoc bodies are ALSO emitted
-/// (as `$(...)`/backtick spans) so they remain scanned: real bash executes
-/// `$(touch x)` inside `cat <<EOF\n$(touch x)\nEOF`, so stripping the body
-/// entirely would hide the mutation. Bodies of **quoted** delimiters
-/// (`<<'EOF'`, `<<"EOF"`) are literal in bash — nothing is emitted for them.
-///
-/// Multiple heredocs declared on the same delimiter line (`<<A <<B`) are
-/// tracked in declaration order; bodies are consumed in input order (bash
-/// reads heredoc bodies in the order the terminators appear).
-///
-/// # Known limitation (pre-existing, not addressed here)
-///
-/// - Heredoc bodies that contain the delimiter within quotes are not detected
-///   (a heredoc body containing a quoted delimiter line would end early).
-/// - Multi-line engineered inputs are unlikely in practice.
+/// Known limitation: a body containing the delimiter within quotes ends early.
 pub(super) fn strip_heredoc_bodies(command: &str) -> String {
     let chars: Vec<(usize, char)> = command.char_indices().collect();
     let mut out = String::with_capacity(command.len());
@@ -199,29 +158,18 @@ pub(super) fn strip_heredoc_bodies(command: &str) -> String {
     let mut escaped = false;
     let mut i = 0;
 
-    // Pending heredocs declared on the current delimiter line, in declaration
-    // order: (delimiter, strip-tabs flag, body-expands flag). The last field
-    // is true when the delimiter was unquoted — bash then performs command
-    // substitution inside the body, so substitution spans must be emitted.
+    // Pending heredocs declared on the current line, in order: (delimiter, strip-tabs,
+    // body-expands). The last is true for an unquoted delimiter, whose body bash expands.
     let mut queue: Vec<(String, bool, bool)> = Vec::new();
-    // When true, the delimiter line is fully emitted and body lines are being
-    // skipped until the front of `queue` matches.
     let mut skipping_body = false;
 
     while i < chars.len() {
-        // Skip whole lines until the line matches the front heredoc's
-        // terminator. The delimiter-line tail was already emitted.
         if !queue.is_empty() && skipping_body {
             let line_start = chars[i].0;
             if heredoc_terminator_matches(command, line_start, &queue[0].0, queue[0].1) {
-                // Advance to the terminator's line ending so the newline is
-                // emitted as a command separator and the line AFTER the
-                // terminator remains scanned (a write command on the next
-                // line must not escape scanning). The terminator may be
-                // preceded by any number of tabs under `<<-` and its
-                // delimiter may contain shell metacharacters (quoted
-                // delimiters), so skip to the line end rather than assuming
-                // the delimiter starts at `line_start`.
+                // Skip to the terminator's line ending so the newline is emitted and the line after
+                // it stays scanned. The terminator may be preceded by tabs under `<<-` and its
+                // delimiter may contain metacharacters, so it need not start at `line_start`.
                 let line_end = command[line_start..]
                     .find('\n')
                     .map_or(command.len(), |off| line_start + off);
@@ -235,8 +183,6 @@ pub(super) fn strip_heredoc_bodies(command: &str) -> String {
                 }
                 continue;
             }
-            // Emit command-substitution spans from unquoted bodies so they
-            // stay scanned (see the security invariant above).
             if queue[0].2 {
                 let line_end = command[line_start..]
                     .find('\n')
@@ -251,11 +197,8 @@ pub(super) fn strip_heredoc_bodies(command: &str) -> String {
             continue;
         }
 
-        // After a heredoc marker, the rest of the delimiter line stays scanned
-        // (a redirect there is a real write target) and may declare further
-        // heredocs; once the line ends, switch to body-skipping. The newline
-        // branch is queue-conditional because only a pending heredoc has a
-        // delimiter-line tail to end.
+        // After a marker the rest of the line stays scanned (a redirect there is a real write
+        // target) and may declare more heredocs; once the line ends, bodies are skipped.
         if !queue.is_empty() && chars[i].1 == '\n' {
             out.push('\n');
             i += 1;
@@ -286,14 +229,9 @@ pub(super) fn strip_heredoc_bodies(command: &str) -> String {
     out
 }
 
-/// Consume a heredoc marker at `i` (bare `<<` or fd-prefixed `{digit}<<`):
-/// parse its delimiter and push `(delimiter, strip_tabs, expands)` onto
-/// `queue`. The marker itself is replaced by a single space in `out` so the
-/// tail of the delimiter line remains scannable (a redirect there is a real
-/// write target). Returns `Some(next_index)` or `None` for a dangling `<<` at end of input.
-///
-/// Shared by the scanner's single dispatch chain so the marker grammar (fd
-/// prefix, `<<-` tabs, whitespace, quoted delimiter) lives in exactly one place.
+/// Consume a heredoc marker at `i` (bare `<<` or fd-prefixed), parse its delimiter and push it onto
+/// `queue`, replacing the marker with a space so the line's tail stays scannable. `None` for a
+/// dangling `<<`. The one place the marker grammar lives.
 fn consume_heredoc_marker(
     command: &str,
     chars: &[(usize, char)],
@@ -338,24 +276,16 @@ fn emit_herestring(chars: &[(usize, char)], i: usize, out: &mut String) -> usize
     i + skip
 }
 
-/// Emit command-substitution spans (`$(...)`, backticks) found in an
-/// unquoted heredoc body line, so they remain scanned as nested commands.
-///
-/// Real bash performs command substitution inside heredoc bodies whose
-/// delimiter is unquoted (`cat <<EOF\n$(touch x)\nEOF` runs `touch x`), so
-/// stripping the body entirely would hide the mutation from the guard.
-/// Quoted delimiters (`<<'EOF'`, `<<"EOF"`) make the body literal — no
-/// expansion occurs — so this is only called for unquoted bodies.
-/// Backslash escapes (`\$`, `` \` ``, `\\`) prevent expansion and are
-/// skipped. Returns `true` when at least one span was emitted.
+/// Emit command-substitution spans from an unquoted heredoc body line, so they stay scanned: bash
+/// runs `$(touch x)` in `cat <<EOF\n$(touch x)\nEOF`, so stripping the body would hide the
+/// mutation. A quoted delimiter makes it literal, and a backslash escape (`\$`, `` \` ``, `\\`)
+/// prevents expansion. `true` when a span was emitted.
 fn emit_body_substitutions(line: &str, out: &mut String) -> bool {
     let mut emitted = false;
     let mut j = 0;
     while j < line.len() {
         let c = line[j..].chars().next().expect("j < line.len()");
         if c == '\\' {
-            // Backslash escapes the next char in heredoc bodies — the
-            // escaped char is literal, so skip past both.
             j += c.len_utf8();
             if j < line.len() {
                 j += line[j..].chars().next().expect("j < line.len()").len_utf8();
@@ -373,10 +303,8 @@ fn emit_body_substitutions(line: &str, out: &mut String) -> bool {
     emitted
 }
 
-/// Parse a heredoc delimiter token starting at `start` (byte index).
-/// Returns `(delimiter, end_byte, was_quoted)`. `was_quoted` is true when
-/// the delimiter was quoted (`<<'EOF'`, `<<"EOF"`) — bash then treats the
-/// body as literal (no parameter/command/arithmetic expansion).
+/// Parse a heredoc delimiter at `start`: `(delimiter, end_byte, was_quoted)`. A quoted delimiter
+/// makes the body literal — no expansion.
 fn parse_heredoc_delimiter(command: &str, start: usize) -> (String, usize, bool) {
     let rest = &command[start..];
     if let Some(rest) = rest.strip_prefix('\'') {
@@ -396,11 +324,9 @@ fn parse_heredoc_delimiter(command: &str, start: usize) -> (String, usize, bool)
     (rest[..end].to_string(), start + end, false)
 }
 
-/// Scan from byte `from` for the close paren that brings `initial_depth` to 0.
-/// Quote- and escape-aware (via track_char_context); every unquoted paren
-/// nests — `$((` arithmetic spans, subshell parens, and nested `$(` alike —
-/// so `$(( (a) * (b) ))` and `$( (echo hi) )` close correctly. Returns the
-/// byte index AFTER the closing paren, or None when unterminated (fail-closed).
+/// The byte after the close paren bringing `initial_depth` to 0, quote- and escape-aware: every
+/// unquoted paren nests, so `$(( (a) * (b) ))` and `$( (echo hi) )` close correctly. `None` when
+/// unterminated (fail-closed).
 fn find_paren_close(s: &str, from: usize, initial_depth: usize) -> Option<usize> {
     let mut depth = initial_depth;
     let mut in_single = false;
@@ -433,10 +359,8 @@ fn find_substitution_end(s: &str, start: usize) -> (&str, usize) {
     }
 }
 
-/// Find the closing backtick for a command substitution starting at byte
-/// `start`. Handles `\`` escapes (POSIX backtick quoting). Returns
-/// `(content, index_after_close)`; unterminated backticks return the rest as
-/// content (validated anyway — fail-closed).
+/// The content and the index after the closing backtick, handling `\`` escapes. Unterminated
+/// backticks return the rest as content (validated anyway).
 fn find_backtick_end(s: &str, start: usize) -> (&str, usize) {
     let mut i = start;
     while i < s.len() {
@@ -456,16 +380,9 @@ fn find_backtick_end(s: &str, start: usize) -> (&str, usize) {
     (&s[start..], s.len())
 }
 
-/// Find the matching `}` for a `${...}` parameter expansion whose `{` is at
-/// byte `i + 1`. Bash closes at the first `}` not inside a nested
-/// substitution span (verified against bash: `${x:-{a} rm f}` ends after
-/// `{a`, so `rm f}` are separate words). Nested substitution spans are
-/// skipped whole, so a `}` inside `$(...)`/backtick/`<(cmd)`/inner `${...}`
-/// never closes the expansion early. The `}` check is quote-gated via
-/// `track_char_context`: a `}` inside quotes is expansion content, so
-/// `${x:-"a}b"}` closes at the final `}` — matching bash (quoted braces are
-/// literal). Returns `(content, index_after_close)`; unterminated
-/// expansions return the rest as content (validated anyway — fail-closed).
+/// The matching `}` for a `${...}` whose `{` is at `i + 1`. Bash closes at the first `}` outside a
+/// nested span (verified: `${x:-{a} rm f}` ends after `{a`), and the check is quote-gated:
+/// `${x:-"a}b"}` closes at the final `}`. Unterminated expansions return the rest.
 fn find_parameter_end(s: &str, i: usize) -> (&str, usize) {
     let mut in_single = false;
     let mut in_double = false;
@@ -492,10 +409,8 @@ fn find_parameter_end(s: &str, i: usize) -> (&str, usize) {
     (&s[i + 2..], s.len())
 }
 
-/// Span of a command substitution whose introducer is at byte `i` (`$(`,
-/// backtick, or `${`). Returns `(content, index_after_close)` — `content`
-/// starts AFTER the introducer (`i + 2` / `i + 1`), not at `i`; slice
-/// `s[i..next]` for the full span.
+/// The span of a substitution whose introducer is at `i` (`$(`, backtick, `${`): `(content,
+/// index_after_close)`, content starting after the introducer.
 pub(super) fn substitution_span(s: &str, i: usize) -> Option<(&str, usize)> {
     let b = s.as_bytes();
     if b.get(i) == Some(&b'$') && b.get(i + 1) == Some(&b'(') {
@@ -509,10 +424,8 @@ pub(super) fn substitution_span(s: &str, i: usize) -> Option<(&str, usize)> {
     }
 }
 
-/// `substitution_span` plus unquoted process substitution `<(cmd)`/`>(cmd)`.
-/// `in_double` gates process substitution (bash keeps quoted process
-/// substitution literal). Same `(content, index_after_close)` contract;
-/// unterminated spans return the rest as content (fail-closed).
+/// [`substitution_span`] plus unquoted `<(cmd)`/`>(cmd)`; `in_double` gates them, since bash keeps
+/// a quoted one literal. Unterminated spans return the rest.
 fn any_substitution_span(s: &str, i: usize, in_double: bool) -> Option<(&str, usize)> {
     if let Some(span) = substitution_span(s, i) {
         return Some(span);
@@ -533,23 +446,13 @@ fn any_substitution_span(s: &str, i: usize, in_double: bool) -> Option<(&str, us
     None
 }
 
-/// Walk `s` once with quote/escape context, invoking `visit(span, content,
-/// end, in_double)` for every active substitution: `$(...)`, `` `...` ``, and
-/// `${...}`, plus — only in unquoted words — process substitution
-/// `<(cmd)`/`>(cmd)` (bash keeps quoted process substitution literal).
-/// `span` is the full text incl. introducer and closing delimiter (or rest
-/// when unterminated); `content` is the body without them; `end` the byte
-/// index after the closing delimiter; `in_double` the double-quote state at
-/// the span start (double-quoted expansions concatenate, unquoted ones
-/// field-split — the fail-closed predicates need the distinction).
-/// Single-quoted and escaped introducers are literal. Returning `false` from
-/// `visit` stops the scan. This walk is the shared span-syntax scan: it backs
-/// the guard's substitution predicates/decomposition
-/// ([`crate::tools::shell::readonly::word_has_substitution`],
-/// [`crate::tools::shell::readonly::substitution_could_form_flag`],
-/// [`crate::tools::shell::readonly::word_parts`]), so span syntax cannot
-/// drift between them. The word tokenizer ([`split_words_keeping_substitutions`])
-/// and the bare-`$var` detector walk separately — they traverse for word
+/// Walk `s` once with quote/escape context, calling `visit(span, content, end, in_double)` for
+/// every `$(...)`, `` `...` ``, `${...}` and — unquoted only — `<(cmd)`/`>(cmd)`. `span` includes
+/// the introducer and closing delimiter (or the rest when unterminated), `content` excludes them,
+/// `in_double` is the state at the span start (quoted expansions concatenate, unquoted
+/// field-split). Escaped and single-quoted introducers are literal; `false` from `visit` stops.
+/// This is the shared span-syntax scan behind the guard's predicates, so the syntax cannot drift.
+/// The word tokenizer and the bare-`$var` detector walk separately: they traverse for word
 /// boundaries and unbraced `$` starts, not for spans.
 pub(super) fn for_each_substitution(
     s: &str,
@@ -561,9 +464,8 @@ pub(super) fn for_each_substitution(
     let mut i = 0;
     while i < s.len() {
         let c = s[i..].chars().next().expect("i < s.len()");
-        // Detect substitution starts before the quote-state skip: they run
-        // inside double quotes (`"$(...)"`, `` "`...`" ``) but are literal
-        // inside single quotes or after an escape backslash.
+        // Detect substitution starts before the quote-state skip: they run inside double quotes
+        // (`"$(...)"`) but are literal inside single quotes or after an escape backslash.
         if !escaped
             && !in_single
             && let Some((content, next)) = any_substitution_span(s, i, in_double)
@@ -582,11 +484,8 @@ pub(super) fn for_each_substitution(
     }
 }
 
-/// True when `w` is a standalone redirect token consisting of one or more
-/// digits followed by a single `>` or `<` operator character, with no other
-/// content (e.g. `2>`, `10>`, `3<`).  Combined forms like `2>/dev/null` or
-/// `2>&1` do not match because they have non-digit characters before the
-/// trailing operator byte (or the trailing byte isn't a bare operator).
+/// True when `w` is digits then one `>` or `<` and nothing else (`2>`, `10>`); `2>/dev/null` and
+/// `2>&1` do not match.
 fn is_digit_suffix_redirect(w: &str, op: u8) -> bool {
     let bytes = w.as_bytes();
     if bytes.len() < 2 || !bytes[0].is_ascii_digit() || bytes[bytes.len() - 1] != op {
@@ -601,22 +500,14 @@ pub(super) enum TokenKind {
     Redirect { needs_target: bool },
 }
 
-/// Classify a whitespace-split token as a shell redirect operator.
-///
-/// Returns [`TokenKind::Redirect`] with `needs_target` indicating whether
-/// the operator expects a following word (e.g. `>` → needs target, `2>&1` →
-/// self-contained), or [`TokenKind::Regular`] for anything else.
-///
-/// Heredoc markers (`<<EOF`, `<<-EOF`, `3<<EOF`) classify as self-contained
-/// redirects (the marker embeds its delimiter). The read-only guard only
-/// ever sees heredoc-stripped segments — [`strip_heredoc_bodies`] replaces
-/// markers with spaces — so this is defensive; there is no heredoc body to skip here.
+/// Classify a whitespace-split token as a redirect operator: [`TokenKind::Redirect`] with
+/// `needs_target`, or [`TokenKind::Regular`]. Heredoc markers classify as self-contained; the guard
+/// only sees stripped segments, so that is defensive.
 ///
 /// # Ordering invariants
 ///
-/// Exact-match checks for `>&` and `&>`/`&>>` MUST precede the pattern-based
-/// checks below (the `w.starts_with('>')` arm would misclassify `>&` as a
-/// self-contained combined token and `&>`/`&>>` as regular words).
+/// Exact-match checks for `>&` and `&>`/`&>>` MUST precede the pattern checks, or `>&` reads as a
+/// self-contained token and `&>` as a regular word.
 pub(super) fn classify_shell_token(w: &str) -> TokenKind {
     match w {
         ">" | ">&" | ">>" | ">|" | "<" | "<&" | "<>" | "&>" | "&>>" => {
@@ -630,10 +521,8 @@ pub(super) fn classify_shell_token(w: &str) -> TokenKind {
         _ => {}
     }
 
-    // A herestring has no body: it behaves like a redirect that consumes the
-    // next word as its content. Classifying it as a heredoc would make the
-    // caller skip everything after it — hiding a real redirect on the same
-    // line (a live-reproduced guard bypass).
+    // A herestring has no body: it consumes the next word. Read as a heredoc, the caller would skip
+    // everything after it and hide a real redirect.
     if w.starts_with("<<<")
         || (w.len() > 3 && w.as_bytes()[0].is_ascii_digit() && w.ends_with("<<<"))
     {
@@ -665,11 +554,8 @@ pub(super) fn classify_shell_token(w: &str) -> TokenKind {
     TokenKind::Regular
 }
 
-/// Split a shell command string into words, keeping command-substitution
-/// spans (`$(...)`, backticks, `${...}`, unquoted `<(cmd)`/`>(cmd)`) whole
-/// even when they contain whitespace or shell operators — bash treats each
-/// span as part of ONE word. Quote- and escape-aware: whitespace inside
-/// quotes is not a word boundary.
+/// Split a command into words, keeping substitution spans whole even when they contain whitespace
+/// or operators — bash treats each as part of ONE word. Quoted whitespace is not a boundary.
 pub(super) fn split_words_keeping_substitutions(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -679,8 +565,6 @@ pub(super) fn split_words_keeping_substitutions(s: &str) -> Vec<&str> {
     let mut escaped = false;
     while i < s.len() {
         let c = s[i..].chars().next().expect("i < len");
-        // Substitution starts are recognized inside double quotes too, but are
-        // literal inside single quotes or after an escape backslash.
         if !escaped
             && !in_single
             && let Some((_, next)) = any_substitution_span(s, i, in_double)

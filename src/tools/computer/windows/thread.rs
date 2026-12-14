@@ -1,21 +1,10 @@
-//! The dedicated multithreaded-apartment thread every accessibility and capture call runs on,
-//! and the deadline every caller awaits it under.
+//! The dedicated multithreaded-apartment thread every accessibility and capture call runs on, and
+//! the deadline every caller awaits it under.
 //!
-//! The thread is created lazily and rebuilt after a hang or a caught structured exception. A job
-//! carries a plain-data [`Call`] and a one-shot reply channel; the COM objects the thread
-//! initializes (`IUIAutomation`, the D3D device) never leave it, which is why the caller side
-//! needs no `unsafe` and no `Send` wrappers.
-//!
-//! An abandoned job that had already started is an accepted limit: the action lock cannot outlive
-//! the deadline that keeps the product responsive, so a job stuck in a provider may still finish
-//! on the leaked thread after its caller was told it timed out. A timed-out actuation is therefore
-//! answered as [`Impact::Unconfirmed`], never as a failure; a timed-out read has nothing in
-//! flight, so its deadline stays an error. A job whose deadline expired while it was still queued
-//! never runs at all: the same swap the thread uses to take it marks it abandoned, so nothing is
-//! in flight and no thread is retired — both entry points answer it as the plain `degraded`
-//! failure it is ([`JobFailure::NotStarted`]). Each thread a hang leaves behind is counted (see
-//! [`LEAKED_THREADS`]) and the count is reported in the deadline's answer, so a run that keeps
-//! hanging shows what it costs instead of leaking silently.
+//! A job carries a plain-data [`Call`] and a one-shot reply channel; the COM objects never leave
+//! the thread, so the caller side needs no `unsafe`. The thread is created lazily and rebuilt after
+//! a hang or a caught structured exception. A timed-out actuation answers [`Impact::Unconfirmed`],
+//! never a failure; leaked threads are counted ([`LEAKED_THREADS`]).
 
 use super::super::core::{
     self, Actuation, AppInfo, AppListing, Capture, CaptureBudget, ElementAct, FocusedElement,
@@ -34,13 +23,12 @@ use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutoma
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::core::Interface as _;
 
-/// Client-side bound on one provider connection (a UIA call into a busy application). The
-/// platform's default is 2 s; 3 s leaves room for a cold provider.
+/// Client-side bound on one provider call; 3 s leaves room for a cold provider over the 2 s
+/// default.
 const CONNECTION_TIMEOUT_MS: u32 = 3_000;
-/// Client-side bound on one transaction, which can span several provider calls.
 const TRANSACTION_TIMEOUT_MS: u32 = 10_000;
 
-/// One unit of work for the apartment thread. Plain data only: no COM handle crosses the boundary.
+/// One unit of work for the apartment thread: plain data.
 pub(super) enum Call {
     ListApps,
     FocusedElement {
@@ -73,15 +61,13 @@ pub(super) enum Call {
     },
     Capture {
         target: TargetSpec,
-        /// The call's one pixel allowance, carried across so the buffers the thread builds are
-        /// charged to the caller's call.
+        /// The call's one pixel allowance, charged to the caller.
         budget: CaptureBudget,
     },
 }
 
 impl Call {
-    /// What this call is addressed to, read before the call moves onto the thread: a deadline that
-    /// names nothing tells the model less than the failure it reports.
+    /// What this call is addressed to, read before it moves onto the thread.
     fn label(&self) -> String {
         match self {
             Call::ListApps => "the running applications".to_string(),
@@ -105,8 +91,7 @@ impl Call {
     }
 }
 
-/// The answer to one [`Call`]. Boxed payloads keep the enum small enough to move cheaply across
-/// the channel.
+/// The answer to one [`Call`]; boxed payloads keep it cheap to move.
 pub(super) enum Reply {
     Apps(AppListing),
     Focus(Option<FocusedElement>),
@@ -114,17 +99,15 @@ pub(super) enum Reply {
     Window(Box<WindowInfo>),
     Geometry(SurfaceGeometry),
     Observation(Box<Observation>),
-    /// What an actuating call delivered — and, when it put the pointer somewhere, where.
+    /// What an actuating call delivered — and where it put the pointer.
     Input(Box<Actuation>),
     Point(f64, f64),
     Capture(Box<Capture>),
-    /// Whether the target's window is on a desktop the person is not looking at, or `None` when
-    /// the shell cannot say.
+    /// Whether the target's window is on a desktop the person is not looking at.
     Desktop(Option<bool>),
 }
 
-/// The payload one [`Call`] shape answers with. A wrong shape is an internal bug, reported as
-/// such rather than panicking inside a tool call.
+/// The payload one [`Call`] shape answers with; a wrong shape is an internal bug, not a panic.
 pub(super) trait FromReply: Sized {
     fn from_reply(reply: Reply) -> anyhow::Result<Self>;
 }
@@ -156,8 +139,7 @@ from_reply! {
 }
 
 fn reply_mismatch() -> anyhow::Error {
-    // `unsupported` rather than `degraded`: the degraded failures name a retry, and
-    // retrying cannot fix a wrong pairing inside this backend.
+    // `unsupported`, not `degraded`: retrying cannot fix a wrong pairing.
     core::taxonomy_error(
         core::ERR_UNSUPPORTED,
         "internal computer-use reply mismatch — a bug in this backend, not a retryable condition; \
@@ -165,16 +147,14 @@ fn reply_mismatch() -> anyhow::Error {
     )
 }
 
-/// What a submitted job is doing, as one value both sides agree on: the caller that gave up and
-/// the thread about to run it settle it with one compare-and-swap each, so a job never runs after
-/// its caller was told nothing was delivered.
+/// What a submitted job is doing: one compare-and-swap settles it on each side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum JobState {
     Queued = 0,
-    /// Taken by the thread, which is running it now and may still complete.
+    /// Taken by the thread, which is running it now.
     Running = 1,
-    /// Its caller's deadline expired while it was still queued: it must not run at all.
+    /// Its caller's deadline expired while it was queued: it must not run.
     Abandoned = 2,
 }
 
@@ -189,20 +169,16 @@ impl JobState {
 struct Job {
     call: Call,
     reply: tokio::sync::oneshot::Sender<anyhow::Result<Reply>>,
-    /// The handshake above: a job the thread has begun may still complete, while one still queued
-    /// when its caller gave up never runs.
+    /// The handshake above: a begun job may complete, a queued one never runs.
     state: Arc<AtomicU8>,
-    /// Where an actuating job put its point, published as it maps it — before it posts anything —
-    /// so a call that never answers still reports the position it used.
+    /// Where an actuating job put its point, published as it maps it.
     placed: Option<Arc<PlacementMemo>>,
 }
 
-/// Where an actuating call placed its point, written by the thread as the call maps it.
+/// Where an actuating call placed its point, written as the call maps it.
 pub(super) type PlacementMemo = Mutex<Option<core::Placement>>;
 
-/// The live apartment thread. `alive` is cleared by a caller whose deadline expired (or whose
-/// reply channel died) and by the thread itself after a caught structured exception, so the next
-/// submission starts a fresh thread.
+/// The live apartment thread; `alive` is cleared by a caller that gave up or after a fault.
 struct Worker {
     tx: Sender<Job>,
     alive: Arc<AtomicBool>,
@@ -210,43 +186,33 @@ struct Worker {
 
 static WORKER: LazyLock<Mutex<Option<Worker>>> = LazyLock::new(|| Mutex::new(None));
 
-/// Threads a genuine hang left behind. Windows offers no safe way to interrupt a thread blocked
-/// inside a provider, so a deadline that expires while the thread is running a job leaks one MTA
-/// thread with its apartment and UIA client. The count is reported in that deadline's answer and
-/// logged with it; a job that never started retires nothing and is not counted.
+/// Threads a hang left behind: Windows offers no way to interrupt one, so the count is reported.
 static LEAKED_THREADS: AtomicU64 = AtomicU64::new(0);
 
-/// Why a call's reply never arrived: a read failed, an actuation may or may not have landed.
+/// Why a call's reply never arrived.
 enum JobFailure {
-    /// The call itself failed: its own error, with nothing else to say.
     Call(anyhow::Error),
-    /// The reply channel died: the thread caught a structured exception or exited mid-job.
+    /// The reply channel died: the thread caught a fault or exited mid-job.
     Stopped,
-    /// The deadline expired while the thread was running the job, abandoned on the leaked thread.
+    /// The deadline expired while the thread ran the job, abandoned on the leaked thread.
     Deadline {
         timeout: Duration,
-        /// What the abandoned call was addressed to, read before the call moved onto the thread.
         label: String,
     },
-    /// The deadline expired while the job was still queued: it never started, so nothing is in
-    /// flight and no thread was retired.
+    /// The deadline expired while the job was queued: nothing ran, no thread retired.
     NotStarted {
         timeout: Duration,
-        /// What the call that never started was addressed to.
         label: String,
     },
 }
 
-/// Submit one call and wait for its reply under `timeout` — the only way a call reaches the
-/// apartment thread. A job abandoned while the thread was running it marks the thread dead, so the
-/// next call starts a fresh apartment; a job abandoned while still queued retires nothing.
+/// Submit one call and wait under `timeout`: the only way a call reaches the thread.
 async fn job_reply(
     call: Call,
     timeout: Duration,
     placed: Option<Arc<PlacementMemo>>,
 ) -> Result<Reply, JobFailure> {
-    // Named before the call is moved onto the thread: the deadline error must say what it was
-    // addressed to.
+    // Named before the call moves onto the thread: the deadline error must say what it addressed.
     let label = call.label();
     let (tx, alive) = sender().map_err(JobFailure::Call)?;
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -271,13 +237,12 @@ async fn job_reply(
         Ok(Ok(Ok(reply))) => Ok(reply),
         Ok(Ok(Err(e))) => Err(JobFailure::Call(e)),
         Ok(Err(_)) => {
-            // The thread itself is gone: nothing is still running, so nothing is leaked here.
+            // The thread itself is gone: nothing is still running, so nothing is leaked.
             alive.store(false, Ordering::SeqCst);
             Err(JobFailure::Stopped)
         }
-        // Giving up races the thread picking the job up, and the swap settles it: winning means
-        // the job never runs, losing means it is running and may still complete — which retires
-        // the thread.
+        // Giving up races the thread picking the job up: winning means it never runs, losing means
+        // it retires the thread.
         Err(_) if JobState::settle(&state, JobState::Queued, JobState::Abandoned) => {
             Err(JobFailure::NotStarted { timeout, label })
         }
@@ -312,13 +277,11 @@ fn leaked_note() -> String {
     )
 }
 
-/// Submit one read-shaped call and await its payload: every abandoned reply has nothing in flight,
-/// so all of them are failures.
+/// Submit one read-shaped call: every abandoned reply is a failure.
 pub(super) async fn submit<T: FromReply>(call: Call, timeout: Duration) -> anyhow::Result<T> {
     match job_reply(call, timeout, None).await {
         Ok(reply) => T::from_reply(reply),
         Err(JobFailure::Call(e)) => Err(e),
-        // Nothing was left running here, so this answer never carries the leak count.
         Err(JobFailure::Stopped) => Err(core::taxonomy_error(
             core::ERR_DEGRADED,
             "the computer-use thread stopped while running the call — retry",
@@ -336,8 +299,7 @@ pub(super) async fn submit<T: FromReply>(call: Call, timeout: Duration) -> anyho
     }
 }
 
-/// The failure of a job that never reached the thread's call: it waited behind another job for its
-/// whole deadline, so nothing ran and nothing was delivered.
+/// The failure of a job that never reached the thread.
 fn not_started(timeout: Duration, label: &str) -> anyhow::Error {
     core::taxonomy_error(
         core::ERR_DEGRADED,
@@ -349,18 +311,14 @@ fn not_started(timeout: Duration, label: &str) -> anyhow::Error {
     )
 }
 
-/// Submit one actuating call — an element action or a batch of input. Only a job that never
-/// reached the thread, one the thread refused, or one that never started is a failure; a deadline
-/// that expires while the thread runs the job, a thread that stops mid-job and a framework
-/// exception all answer [`Impact::Unconfirmed`], because the input may still land. Such an answer
-/// keeps the placement the job had already published.
+/// Submit one actuating call; a deadline during it or a stopped thread answers
+/// [`Impact::Unconfirmed`].
 pub(super) async fn submit_act(call: Call, timeout: Duration) -> anyhow::Result<Actuation> {
     let placed: Arc<PlacementMemo> = Arc::new(Mutex::new(None));
     match job_reply(call, timeout, Some(Arc::clone(&placed))).await {
         Ok(reply) => Actuation::from_reply(reply),
         Err(failure) => {
             let impact = actuation_failure(failure)?;
-            // A job that had already mapped its point published it before posting.
             Ok(Actuation::placed(
                 impact,
                 placed.lock().unwrap_poison().take(),
@@ -387,12 +345,11 @@ fn actuation_failure(failure: JobFailure) -> anyhow::Result<Impact> {
             timeout.as_secs(),
             leaked_note()
         ))),
-        // Nothing of the job ran, so nothing of it can land.
         JobFailure::NotStarted { timeout, label } => Err(not_started(timeout, &label)),
     }
 }
 
-/// The live thread's sender, starting a fresh thread when none is alive.
+/// The live thread's sender, starting one when none is alive.
 fn sender() -> anyhow::Result<(Sender<Job>, Arc<AtomicBool>)> {
     let mut guard = WORKER.lock().unwrap_poison();
     if let Some(worker) = guard.as_ref()
@@ -419,14 +376,13 @@ fn sender() -> anyhow::Result<(Sender<Job>, Arc<AtomicBool>)> {
     Ok((tx, alive))
 }
 
-/// The thread body: initialize the apartment once, then serve jobs until the channel closes.
+/// The thread body: initialize the apartment once, then serve jobs.
 fn run(rx: &Receiver<Job>, alive: &AtomicBool) {
     let mut ctx = match seh::guard(Ctx::open) {
         Ok(Ok(ctx)) => ctx,
         Ok(Err(e)) => return retire(rx, alive, &format!("{e:#}")),
         Err(code) => {
-            // The apartment's own setup faulted: nothing it built is trustworthy, and the
-            // half-initialized COM state is abandoned with the thread.
+            // The apartment's setup faulted: nothing it built is trustworthy.
             let error = framework_failed("open the computer-use apartment", code);
             let message = format!("{error:#}");
             tracing::warn!("computer use: {message}");
@@ -435,17 +391,15 @@ fn run(rx: &Receiver<Job>, alive: &AtomicBool) {
     };
     while let Ok(job) = rx.recv() {
         if !alive.load(Ordering::SeqCst) {
-            // This job was abandoned before the thread picked it up. It never ran, so it is
-            // answered as the failure it is — dropping it would reach an actuating caller as a
-            // call that may still land. Break rather than return: the apartment must still close.
+            // Abandoned before it was picked up: answer the failure, since dropping it would look
+            // like a call that may still land.
             let error = unstarted();
             let message = error.to_string();
             let _ = job.reply.send(Err(error));
             retire(rx, alive, &message);
             break;
         }
-        // The one swap that decides whether this job runs at all: a caller that gave up while
-        // it was queued has already marked it abandoned.
+        // The swap that decides whether this job runs: a caller that gave up marked it abandoned.
         if !JobState::settle(&job.state, JobState::Queued, JobState::Running) {
             continue;
         }
@@ -459,24 +413,21 @@ fn run(rx: &Receiver<Job>, alive: &AtomicBool) {
                 let message = format!("{error:#}");
                 tracing::warn!("computer use: {message}; retiring the thread");
                 let _ = job.reply.send(Err(error));
-                // Released, this device would run `Release` on a state nobody can vouch for,
-                // outside any exception frame — one leaked device per caught fault is cheaper.
+                // Released, this device would run `Release` outside any exception frame: leak it.
                 std::mem::forget(ctx);
-                // Nothing here can be resumed, so the thread serves no other job: the next call
-                // starts a fresh apartment.
+                // Nothing can be resumed, so the next call starts a fresh apartment.
                 return retire(rx, alive, &message);
             }
         }
     }
-    // Closing the apartment runs `Release` on native objects, which is foreign code: the drop is
-    // guarded too, and a fault there only ends this thread, which is ending anyway.
+    // Closing the apartment runs `Release` on native objects, so the drop is guarded too.
     if let Err(code) = seh::guard(move || drop(ctx)) {
         let error = framework_failed("close the computer-use apartment", code);
         tracing::warn!("computer use: {error:#}");
     }
 }
 
-/// The answer for a job this thread will never run: it delivered nothing.
+/// The answer for a job this thread will never run.
 fn unstarted() -> anyhow::Error {
     core::taxonomy_error(
         core::ERR_DEGRADED,
@@ -485,7 +436,7 @@ fn unstarted() -> anyhow::Error {
     )
 }
 
-/// Leave this thread dead and fail everything already queued with `message`.
+/// Leave this thread dead and fail everything queued with `message`.
 fn retire(rx: &Receiver<Job>, alive: &AtomicBool, message: &str) {
     alive.store(false, Ordering::SeqCst);
     for job in rx {
@@ -493,7 +444,7 @@ fn retire(rx: &Receiver<Job>, alive: &AtomicBool, message: &str) {
     }
 }
 
-/// The fault a caught structured exception becomes, named by what was running.
+/// The fault a caught exception becomes, named by what was running.
 fn framework_failed(what: &str, code: u32) -> anyhow::Error {
     core::framework_failed(
         what,
@@ -504,18 +455,15 @@ fn framework_failed(what: &str, code: u32) -> anyhow::Error {
 struct Ctx {
     uia: IUIAutomation,
     capture: CaptureContext,
-    /// The shell object that answers which virtual desktop a window is on, created on the first
-    /// question and retried after a failure: an activation that failed once must not leave the
-    /// question unanswerable for the life of the daemon.
+    /// The shell object answering which virtual desktop a window is on, retried after a failure.
     desktop: Option<IVirtualDesktopManager>,
 }
 
 impl Ctx {
     fn open() -> anyhow::Result<Self> {
-        // A fresh thread has no apartment yet, so this cannot conflict. WinRT activation (the
-        // capture facility) needs the same initialization.
-        // SAFETY: `sender` spawns a thread that runs this once, so the apartment is
-        // uninitialized here; every COM object built below stays on this thread.
+        // A fresh thread has no apartment yet; WinRT activation needs the same initialization.
+        // SAFETY: `sender` spawns a thread that runs this once, so the apartment is uninitialized
+        // here; every COM object built below stays on this thread.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| {
             core::taxonomy_error(
                 core::ERR_DEGRADED,
@@ -523,8 +471,7 @@ impl Ctx {
             )
         })?;
         window::ensure_dpi_aware();
-        // SAFETY: the apartment was initialized on the line above, the class is
-        // in-process, and the client is owned by `Self`, which never leaves this thread.
+        // SAFETY: the apartment was initialized above, and the client never leaves this thread.
         let uia: IUIAutomation = unsafe {
             CoCreateInstance(
                 &CUIAutomation8,
@@ -538,12 +485,11 @@ impl Ctx {
                 format!("UI Automation is unavailable: {e}"),
             )
         })?;
-        // Bound every provider call at the client. `CUIAutomation8` always
-        // implements `IUIAutomation2` on the product's Windows floor; a failure
-        // here only means the platform defaults (2 s/20 s) stay in force.
+        // Bound every provider call at the client. `CUIAutomation8` always implements
+        // `IUIAutomation2` on the product's Windows floor; a failure here only leaves the platform
+        // defaults (2 s/20 s) in force.
         if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
-            // SAFETY: `uia2` is a live interface cast from the client above, and the
-            // setters only store two timeouts on it, on the thread that owns it.
+            // SAFETY: `uia2` is a live cast of the client above; the setters store two timeouts.
             unsafe {
                 let _ = uia2.SetConnectionTimeout(CONNECTION_TIMEOUT_MS);
                 let _ = uia2.SetTransactionTimeout(TRANSACTION_TIMEOUT_MS);
@@ -556,13 +502,11 @@ impl Ctx {
         })
     }
 
-    /// The shell object that answers the virtual-desktop question, created once on this thread,
-    /// where every COM object here lives. A failure only leaves that question unanswerable for
-    /// this call, which the tool reads as "no refusal".
+    /// The shell object answering the virtual-desktop question, created once here.
     fn desktop(&mut self) -> Option<&IVirtualDesktopManager> {
         if self.desktop.is_none() {
-            // SAFETY: the apartment was initialized on this thread by `open`, the shell registers
-            // the class reachable from it, and the interface never leaves this thread.
+            // SAFETY: the apartment was initialized on this thread by `open`, and the interface
+            // never leaves it.
             self.desktop = unsafe {
                 CoCreateInstance(
                     &VirtualDesktopManager,

@@ -1,31 +1,26 @@
-//! What a failed git step can honestly tell the owner: the step that failed, git's own reason,
-//! and which outcome the text proves.
+//! What a failed git step can honestly tell the owner: the step, git's own reason, and the outcome
+//! the text proves.
 //!
-//! The classification is deliberately conservative. A remote that answered and refused is not a
-//! remote that could not be reached, and a cause the product cannot tell apart (a 403 that is
-//! either a missing token scope or no write access, a 404 that is either a wrong path or a
-//! private repository) is never picked: the message repeats git's own words and claims nothing
-//! beyond them. Credential material is scrubbed here, once, so every surface that shows or
-//! stores the text — toast, tooltip, modal, logs — is covered.
+//! A cause the product cannot tell apart (a 403 that is either a scope or no write access, a 404 a
+//! wrong path or a private repository) is never picked: the message repeats git's words.
+//! Credentials are scrubbed here, once, so every surface that shows the text is covered.
 
 use std::fmt;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// The step a sync-path failure came from, so every message names what did not happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitStep {
     /// Asking the destination which commits it carries.
     Probe,
     Pull,
     Push,
-    /// Resolving what a press would do, before any network step ran.
+    /// Resolving what a press would do, before any network step.
     Sync,
 }
 
 impl GitStep {
-    /// The log field's spelling.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -37,25 +32,22 @@ impl GitStep {
     }
 }
 
-/// What a failure proves about the remote. Only these claims are made; everything the text does
-/// not settle stays [`Self::Unknown`].
+/// What a failure proves; anything else stays [`Self::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitFailureKind {
-    /// No answer came back at all: DNS, connect, a dropped connection, the deadline.
+    /// No answer came back: DNS, connect, a dropped connection, the deadline.
     Unreachable,
-    /// The remote answered and refused the credentials or the access.
+    /// The remote answered and refused the credentials or access.
     AccessRefused,
-    /// The remote answered and rejected the update for a reason that is not access.
+    /// The remote answered and rejected the update, not for access.
     UpdateRejected,
-    /// The failure happened locally: git could not start, had no credential to offer, the
-    /// repository is unusable, or an update that arrived could not be applied on disk.
+    /// Local: git could not start, had no credential, or the repository is unusable.
     Local,
     /// The text settles nothing.
     Unknown,
 }
 
 impl GitFailureKind {
-    /// The log field's spelling.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -67,8 +59,7 @@ impl GitFailureKind {
         }
     }
 
-    /// The claim the message makes; `None` for [`Self::Unknown`], where the message is git's own
-    /// words alone.
+    /// The claim the message makes; `None` when unknown.
     const fn clause(self) -> Option<&'static str> {
         match self {
             Self::Unreachable => Some("the remote could not be reached"),
@@ -80,21 +71,16 @@ impl GitFailureKind {
     }
 }
 
-/// How much of git's text is kept. Its cause can sit at either end of the report (`fatal: …`
-/// opens a transport failure, `! [remote rejected] …` closes a refused push), so the cut keeps
-/// both ends (see [`crate::util::truncate_sandwich`]) and a pathological report cannot grow the
-/// log row or the modal without bound.
+/// How much of git's text is kept: the cause can sit at either end, so the cut keeps both.
 const MAX_REASON_BYTES: usize = 600;
 
-/// How much of the reason the tooltip's single line keeps.
 const MAX_SHORT_REASON_BYTES: usize = 160;
 
-/// The line prefixes that are never the cause: git's own hints, its continuation lines, and the
-/// `To …`/`From …` header a transport report opens with.
+/// Prefixes that are never the cause: hints, continuation lines, `To …`.
 const CAUSE_SKIP_PREFIXES: &[&str] = &["hint:", "note:", "...", "to ", "from "];
 
-/// A single line cut to [`MAX_SHORT_REASON_BYTES`] keeping both ends: git's cause can sit at
-/// either end of a long line (`fatal: unable to access '<url>': … error: 403`).
+/// One line cut to [`MAX_SHORT_REASON_BYTES`], keeping both ends: git's cause can sit at either end
+/// of a long line.
 fn cut_line(line: &str) -> String {
     if line.len() <= MAX_SHORT_REASON_BYTES {
         return line.to_string();
@@ -108,19 +94,18 @@ fn cut_line(line: &str) -> String {
     )
 }
 
-/// One failed git step: what was attempted, what git said, and what that proves.
+/// One failed git step: what was attempted, what git said, what it proves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitFailure {
     step: GitStep,
     remote: Option<String>,
     kind: GitFailureKind,
-    /// git's own words — or the product's, where git said nothing usable — scrubbed and capped;
-    /// empty when nothing was said.
+    /// git's words, or the product's, scrubbed and capped.
     reason: String,
 }
 
 impl GitFailure {
-    /// Build the failure from git's text, scrubbed and capped once so every surface is covered.
+    /// Build from git's text, scrubbed and capped.
     #[must_use]
     pub(crate) fn new(
         step: GitStep,
@@ -142,13 +127,13 @@ impl GitFailure {
         }
     }
 
-    /// A failure with no remote involved — the step could not even run.
+    /// A failure with no remote involved.
     #[must_use]
     pub(crate) fn local(step: GitStep, remote: Option<&str>, reason: &str) -> Self {
         Self::new(step, remote, GitFailureKind::Local, reason)
     }
 
-    /// A failure from git's own text, letting the text decide what it proves.
+    /// A failure from git's text, letting it decide what it proves.
     #[must_use]
     pub(crate) fn classified(step: GitStep, remote: Option<&str>, report: &str) -> Self {
         Self::new(step, remote, classify(report), report)
@@ -169,28 +154,24 @@ impl GitFailure {
         self.remote.as_deref()
     }
 
-    /// The sentence the modal and the log row show: the step, the claim the text proves, and
-    /// git's own reason in full.
+    /// The modal and log row.
     #[must_use]
     pub fn message(&self) -> String {
         self.sentence(&self.compose((!self.reason.is_empty()).then_some(self.reason.as_str())))
     }
 
-    /// One line for the toast: the step, the claim, and the line of git's text that names the
-    /// cause — the toast is gone in four seconds, while the modal and the log keep the full text.
+    /// One line for the toast.
     #[must_use]
     pub fn toast(&self) -> String {
         self.sentence(&self.short())
     }
 
-    /// One line for the sync control's tooltip: the claim and the line of git's text that names
-    /// the cause, capped at both ends. The modal and the log keep the full text.
+    /// One line for the sync tooltip, capped.
     #[must_use]
     pub fn short(&self) -> String {
         self.compose(self.cause_line().map(cut_line).as_deref())
     }
 
-    /// The step that failed, then `text`.
     fn sentence(&self, text: &str) -> String {
         format!(
             "Sync could not {}: {text}",
@@ -198,8 +179,7 @@ impl GitFailure {
         )
     }
 
-    /// The claim the text proves followed by `text`; a missing claim or a missing text is left
-    /// out rather than filled in, and both missing is stated as such.
+    /// The claim followed by `text`; a missing part is left out.
     fn compose(&self, text: Option<&str>) -> String {
         match (self.kind.clause(), text) {
             (Some(claim), Some(text)) => format!("{claim} \u{2014} {text}"),
@@ -209,10 +189,7 @@ impl GitFailure {
         }
     }
 
-    /// The line of git's text that names the cause: the first one that is not a header, a hint or
-    /// git's trailing advice. git puts its most specific message first and its `hint:`/advice
-    /// lines after the generic summary, so the first real line is the one that says why. The last
-    /// non-empty line is the fallback when every line is one of those.
+    /// The first line that is not a header, a hint or trailing advice; the last is the fallback.
     fn cause_line(&self) -> Option<&str> {
         let mut first = None;
         let mut last = None;
@@ -233,10 +210,8 @@ impl GitFailure {
         first.or(last)
     }
 
-    /// The reason as a log dedupe key: the step and the cause, with git's own measurements
-    /// (`after 75002 ms`) folded out because they differ between attempts at the same failure.
-    /// The step is part of the key, so a probe that fails the same way does not swallow the pull
-    /// or push that failed for the same reason afterwards.
+    /// Dedupe key: the step and the cause, measurements folded out. The step is in the key, so a
+    /// probe's failure does not swallow a pull or push that failed the same way afterwards.
     #[must_use]
     pub fn dedupe_key(&self) -> String {
         static ELAPSED: LazyLock<Regex> = LazyLock::new(|| {
@@ -250,7 +225,7 @@ impl GitFailure {
         )
     }
 
-    /// What the message says the product could not do; `None` for the whole-sync step.
+    /// What could not be done; `None` for the whole sync.
     fn action(&self) -> Option<String> {
         match self.step {
             GitStep::Probe => Some(format!(
@@ -264,13 +239,13 @@ impl GitFailure {
     }
 }
 
-/// Whether `line` opens with `prefix`, ignoring ASCII case and without allocating.
+/// Whether `line` opens with `prefix`, ASCII-case-insensitively.
 fn starts_with_ignore_case(line: &str, prefix: &str) -> bool {
     line.get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-/// git's report is both streams: its own refusal is on stderr, a local hook's reason on stdout.
+/// git's report is both streams: refusal on stderr, a hook's reason on stdout.
 pub(crate) fn report(stderr: &str, stdout: &str) -> String {
     [stderr.trim(), stdout.trim()]
         .into_iter()
@@ -279,19 +254,16 @@ pub(crate) fn report(stderr: &str, stdout: &str) -> String {
         .join("\n")
 }
 
-/// Why a network git command did not answer — the raw material [`GitFailure`] is built from.
-/// Kept apart from the classified failure so a caller can tell "git never started", "the deadline
-/// passed" and "git exited" without reading git's text.
+/// Why a network git command did not answer.
 #[derive(Debug)]
 pub(crate) enum GitNetworkFailure {
     /// git could not be started at all.
     Spawn { command: String, error: String },
-    /// Waiting for git failed, so its exit state is unknown — nothing was heard from a remote.
+    /// Waiting for git failed, so its exit state is unknown.
     WaitFailed { command: String, error: String },
     /// No answer came back before the deadline.
     TimedOut { command: String, secs: u64 },
-    /// git ran and exited non-zero; `stderr` and `stdout` are its own report — a local pre-push
-    /// hook's reason lands on stdout, git's own refusal on stderr.
+    /// git ran and exited non-zero; `stderr` and `stdout` are its report.
     Exited {
         command: String,
         status: Option<i32>,
@@ -301,7 +273,7 @@ pub(crate) enum GitNetworkFailure {
 }
 
 impl GitNetworkFailure {
-    /// The failure to show, attributed to `step` and to the `remote` it asked (when it asked one).
+    /// The failure to show, attributed to `step` and `remote`.
     #[must_use]
     pub(crate) fn into_failure(self, step: GitStep, remote: Option<&str>) -> GitFailure {
         match self {
@@ -327,7 +299,7 @@ impl GitNetworkFailure {
             } => {
                 let report = report(&stderr, &stdout);
                 let reason = if report.is_empty() {
-                    // git exited without saying anything: state the exit, never invent a cause.
+                    // git exited silently: state the exit, never invent a cause.
                     status.map_or_else(String::new, |code| {
                         format!("git exited with status {code} and printed nothing")
                     })
@@ -368,16 +340,13 @@ impl fmt::Display for GitNetworkFailure {
 
 impl std::error::Error for GitNetworkFailure {}
 
-/// git's text that means the failure happened locally. Matched against the lines git did not
-/// prefix `remote:` — a server-side `unable to create temporary file` is the destination's
-/// problem, never a local one.
+/// git's text that means the failure was local; lines prefixed `remote:` never match.
 const LOCAL_MARKERS: &[&str] = &[
     "terminal prompts disabled",
     "could not read username",
     "could not read password",
-    // git's own words for "this directory is not a work tree", in its two forms. A path git was
-    // asked about that `does not appear to be a git repository` is the *destination* answering,
-    // never this: a local marker means the failure was local, not that no remote was reached.
+    // git's words for "not a work tree"; a `does not appear to be a git repository` is the
+    // destination's answer.
     "not a git repository:",
     "not a git repository (or any",
     "index.lock",
@@ -392,17 +361,14 @@ const LOCAL_MARKERS: &[&str] = &[
     "could not unlink",
     "unable to reset",
     "could not reset index",
-    // Only a local ref/index update: `unable to update url base from redirection` is the
-    // transport answering, and must never be called a local failure.
+    // Only a local ref/index update: `unable to update url base from redirection` is the transport
+    // answering, never a local failure.
     "unable to update ref",
     "could not update ref",
 ];
 
-/// git's text that means the remote answered and refused the credentials or the access. A bare
-/// "permission denied" is a refusal here only because the local write failures that print it are
-/// matched above first. The broad "not permitted"/"not authorized" spellings are deliberately
-/// narrowed to the access context: the same words carry a host's policy refusal, which is an
-/// update rejection, and guessing access from them would claim a cause the text does not settle.
+/// git's text that means the remote refused the credentials or the access. A bare "permission
+/// denied" counts only because the local write failures printing it are matched first.
 const ACCESS_MARKERS: &[&str] = &[
     "authentication failed",
     "authentication required",
@@ -421,20 +387,19 @@ const ACCESS_MARKERS: &[&str] = &[
     "not authorized to push",
 ];
 
-/// git's text that means the update was rejected by policy, never by access: a protected branch
-/// or a branch policy is reported with a hook refusal and with wording that reads like an access
-/// denial, so it is settled before any access marker is considered.
+/// git's text that means policy rejected the update, never access; settled first, since a protected
+/// branch reads like a denial.
 const POLICY_MARKERS: &[&str] = &[
     "protected branch",
     "branch is protected",
     "gh006",
-    // Azure DevOps states its branch policy with wording an access marker would otherwise take.
+    // Azure DevOps states its branch policy in wording an access marker would take.
     "pushes to this branch are not permitted",
     // Gerrit's own prohibition, in the same shape.
     "prohibited by",
 ];
 
-/// git's text that means the remote answered and rejected the update for another reason.
+/// git's text that means the update was rejected for another reason.
 const REJECTED_MARKERS: &[&str] = &[
     "[rejected]",
     "[remote rejected]",
@@ -447,7 +412,7 @@ const REJECTED_MARKERS: &[&str] = &[
     "stale info",
 ];
 
-/// git's text that means no answer came back at all.
+/// git's text that means no answer came back.
 const UNREACHABLE_MARKERS: &[&str] = &[
     "could not resolve host",
     "failed to connect",
@@ -465,13 +430,10 @@ const UNREACHABLE_MARKERS: &[&str] = &[
 
 /// What git's report proves about the remote.
 ///
-/// Local markers come first, and only against the lines git did not attribute to the server (a
-/// missing credential fails before anything is asked). Then a policy rejection — a protected
-/// branch, a branch policy, a host's prohibition — which is an update rejection whatever wording
-/// accompanies it. Then access refusals — an SSH refusal prints `Permission denied (publickey)`
-/// *and* `Could not read from remote repository`, and the refusal is the answer — then the other
-/// update rejections, and only then reachability, so a transport line never turns a refusal into
-/// an unreachable remote.
+/// Local markers first, against lines not attributed to the server only. Then policy rejections,
+/// then access refusals, then other update rejections, and only then reachability — an SSH refusal
+/// prints both `Permission denied (publickey)` and `Could not read from remote repository`, so a
+/// transport line must never turn a refusal into an unreachable remote.
 fn classify(report: &str) -> GitFailureKind {
     let local_text = report
         .lines()
@@ -497,11 +459,11 @@ fn classify(report: &str) -> GitFailureKind {
     }
 }
 
-/// The userinfo of any URL git echoes back: `https://user:token@host` becomes `https://***@host`.
-/// The only credential material git's own report carries is the URL it was given. A userinfo with
-/// a colon may contain `/` (a password can carry one unencoded), so the colon form is matched
-/// first and allowed to cross a slash; without a colon a `/` ends the authority and the `@` is
-/// part of a path, never a credential.
+/// The userinfo of any URL git echoes: `https://user:token@host` becomes `https://***@host`.
+///
+/// A coloned userinfo may hold `/` (a password can carry one unencoded), so that form is matched
+/// first and may cross a slash; without a colon, a `/` ends the authority and the `@` is part of a
+/// path, never a credential.
 fn redact(text: &str) -> String {
     static USERINFO: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(https?|ssh|git|ftp)://(?:[^/\s@]*:[^\s@]*|[^/\s@]+)@")
@@ -514,8 +476,7 @@ fn redact(text: &str) -> String {
 mod tests {
     use super::*;
 
-    /// The tooltip's single line keeps the claim and the line of git's text that carries the
-    /// cause — never the `hint:`/advice lines git prints after it.
+    /// The tooltip's line: the claim and the cause, never git's `hint:` lines.
     #[test]
     fn short_keeps_the_cause_line() {
         let failure = GitFailure::new(
@@ -531,7 +492,7 @@ mod tests {
             "the remote refused access \u{2014} remote: Permission to o/r.git denied to someone."
         );
 
-        // An SSH refusal names the method first and git's generic summary after it.
+        // An SSH refusal names the method before git's generic summary.
         let ssh = GitFailure::new(
             GitStep::Probe,
             Some("origin"),
@@ -546,7 +507,7 @@ mod tests {
             "the remote refused access \u{2014} git@github.com: Permission denied (publickey)."
         );
 
-        // A rejected push names the ref and its reason before git's hints.
+        // A rejected push names the ref and its reason before the hints.
         let rejected = GitFailure::new(
             GitStep::Push,
             Some("origin"),
@@ -562,7 +523,7 @@ mod tests {
              ! [rejected]        main -> main (non-fast-forward)"
         );
 
-        // A long single line keeps both ends: git's cause can sit either way.
+        // A long single line keeps both ends.
         let long = GitFailure::new(
             GitStep::Probe,
             Some("origin"),
@@ -585,8 +546,7 @@ mod tests {
         );
     }
 
-    /// git reports its own measurements, which change between attempts at the same failure: the
-    /// log dedupe key folds them out so one outage is one row.
+    /// git's measurements change; folded out so one outage is one row.
     #[test]
     fn dedupe_key_folds_out_measurements() {
         let first = GitFailure::new(
@@ -605,7 +565,6 @@ mod tests {
         );
         assert_eq!(first.dedupe_key(), second.dedupe_key());
 
-        // A different cause is a different key, even when only a status code differs.
         let forbidden = GitFailure::new(
             GitStep::Probe,
             Some("origin"),
@@ -620,8 +579,7 @@ mod tests {
         );
         assert_ne!(forbidden.dedupe_key(), unauthorized.dedupe_key());
 
-        // The step is part of the key: a probe that failed the same way must not swallow the
-        // pull or push that failed afterwards.
+        // The step is part of the key: a probe must not swallow a later pull failing alike.
         let report = "fatal: unable to access 'https://x/': Could not resolve host: x";
         let probe = GitFailure::new(
             GitStep::Probe,
@@ -638,8 +596,7 @@ mod tests {
         assert_ne!(probe.dedupe_key(), pull.dedupe_key());
     }
 
-    /// Credential material is scrubbed once, at construction, so the toast, the tooltip, the
-    /// modal and the never-pruned log row all carry the same safe text.
+    /// Scrubbed once here, so every surface carries the same text.
     #[test]
     fn credentials_are_scrubbed_from_every_surface() {
         let failure = GitFailure::new(
@@ -657,8 +614,7 @@ mod tests {
             "{message}"
         );
 
-        // A password can carry an unencoded `/`: the colon form is matched across it, while a
-        // path's `@` (no colon) is not mistaken for userinfo.
+        // A password can carry an unencoded `/`, so the colon form crosses it.
         let slash = GitFailure::new(
             GitStep::Push,
             None,
@@ -673,8 +629,7 @@ mod tests {
         assert!(path.contains("o/r@v1.git"), "{path}");
     }
 
-    /// A pathological report is capped, and the cut keeps the tail: git's cause is in the last
-    /// lines, so a head-only cut would lose it.
+    /// Capped, keeping the tail: the cause is in the last lines.
     #[test]
     fn cap_keeps_the_tail_with_the_cause() {
         let noise = "remote: counting objects\n".repeat(200);
@@ -703,9 +658,8 @@ mod tests {
         );
     }
 
-    /// The network layer's own failures are classified without reading git's text: no spawn is
-    /// local, a deadline is no answer, and a silent exit states the exit instead of inventing a
-    /// cause.
+    /// Classified without reading git's text: no spawn is local, a deadline is no answer, a silent
+    /// exit states the exit.
     #[test]
     fn network_failures_are_classified_by_origin() {
         let spawn = GitNetworkFailure::Spawn {

@@ -1,30 +1,20 @@
 //! The machine-wide model root, and the fixed table of files the speech engines read.
 //!
-//! The root is the inference crate's own ([`mahbot_inference::paths::root`]) — one
-//! location per operating system, no environment variable, no home-relative
-//! fallback, no search anywhere else. The installer provisions it; the product creates it
-//! when it is missing, so an install whose installer never ran can still fetch its set, and
-//! a path that cannot be created is an error naming it.
+//! The root is the inference crate's own ([`mahbot_inference::paths::root`]): one location per
+//! operating system, no environment variable and no fallback. The installer provisions it and the
+//! product creates it when missing, so an install whose installer never ran can still fetch its
+//! set.
 //!
-//! Inside it the product knows exactly the file names of the sets it fetches, taken from the
-//! engine's published table rather than restated here. A purpose fetches its own set and
-//! nothing else — the wake word's listening tier takes the pair alone, and the tagger comes with
-//! the recognition set — so spoken replies never make recognition require, verify or
-//! download their weights, and the other way round. The folder is never enumerated for model
-//! files, so anything else in it — the other consumer's corpus folders above all — is never read,
-//! written, overwritten or removed; the one other name touched is a part file of the
-//! product's own (`<name>.part-<pid>-<seq>`) that a killed fetch left behind.
+//! A purpose fetches its own set and nothing else, so spoken replies never make recognition
+//! download their weights; the folder is never enumerated for model files, so anything else in it —
+//! another consumer's corpus folders above all — is never touched; the one other name touched is a
+//! part file of the product's own (`<name>.part-<pid>-<seq>`) that a killed fetch left behind.
+//! Identity is the digest, never the name: the recognition body sits under this exact name in other
+//! repositories with other bytes.
 //!
-//! Identity is the digest, never the name: the recognition body sits under this exact name
-//! in other repositories with other bytes, so each entry carries its own source and pin.
-//! What a file *is* — body, projector or tagger — comes from its own metadata: the engine
-//! refuses a pair whose halves do not belong together, so a swap is caught there.
-//!
-//! The digest is checked once per process start, in the background ([`check_once`]), and the
-//! result is remembered: a load only stats the files, so the first use of an engine never pays
-//! a multi-gigabyte hash. A file the check finds wrong is recorded, and the next load fetches
-//! it again. A set that is missing is fetched in the background at start
-//! ([`super::prefetch_recognition`]) — a fetch only, never a load.
+//! The digest is checked once per process start ([`check_once`]), so a load only stats the files; a
+//! missing set is fetched in the background at start ([`super::prefetch_recognition`]) — a fetch
+//! only, never a load.
 
 use crate::util::UnwrapPoison;
 use anyhow::{Context as _, Result, bail};
@@ -35,7 +25,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-/// The root, created when it is missing, or the error naming a path that cannot be created.
+/// The root, created when it is missing: a path that cannot be created is an error naming it, never
+/// a substitute location.
 #[cfg(not(test))]
 pub(crate) fn root() -> Result<PathBuf> {
     let dir = mahbot_inference::paths::root();
@@ -43,34 +34,27 @@ pub(crate) fn root() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// No test resolves the live root: the set there is the owner's, and a test that reached it
-/// would hash and map gigabytes of their files. Everything else here takes the directory as
-/// an argument and is exercised against a temporary one.
+/// No test resolves the live root: the set there is the owner's, and hashing it would map
+/// gigabytes.
 #[cfg(test)]
 pub(crate) fn root() -> Result<PathBuf> {
     bail!("speech does not run under test")
 }
 
-/// `dir`, created when it is missing. A path that cannot be created is an error naming it.
 fn ensure_root(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("creating the model directory {}", dir.display()))
 }
 
-/// Which engine a fetch is for. A purpose is a set: its own files, its own presence check and
-/// its own fetch, so one engine never waits on the other's gigabytes.
+/// A purpose is a set: its own files and fetch, so one engine never waits on the other's gigabytes.
 #[derive(Clone, Copy)]
 pub(crate) enum Purpose {
-    /// The recognition pair alone: all the wake word's listening tier loads.
     Listening,
-    /// The recognition pair plus the audio tagger every transcription depends on.
     Recognition,
-    /// The synthesiser's talker pair.
     Synthesis,
 }
 
 impl Purpose {
-    /// The name a log line leads with.
     pub(crate) const fn title(self) -> &'static str {
         match self {
             Self::Listening => "Speech recognition (listening)",
@@ -79,7 +63,6 @@ impl Purpose {
         }
     }
 
-    /// What the set is, as a failure speaks of it.
     pub(crate) const fn what(self) -> &'static str {
         match self {
             Self::Listening | Self::Recognition => "speech",
@@ -88,10 +71,8 @@ impl Purpose {
     }
 }
 
-/// One file of the set: the engine's name for it, the bytes it must be, and where
-/// those bytes come from. The source is per entry because it cannot be derived: the
-/// recognition body's upstream file is named differently, so a URL built from our
-/// name would 404.
+/// The source is per entry because it cannot be derived: the recognition body's upstream file is
+/// named differently, so a URL built from our name would 404.
 struct ModelFile {
     name: &'static str,
     bytes: u64,
@@ -100,7 +81,6 @@ struct ModelFile {
     timeout: Duration,
 }
 
-/// The files one purpose fetches.
 fn model_files(purpose: Purpose) -> Result<Vec<ModelFile>> {
     match purpose {
         Purpose::Listening => recognition_pair(),
@@ -113,8 +93,6 @@ fn model_files(purpose: Purpose) -> Result<Vec<ModelFile>> {
     }
 }
 
-/// The recognition body and its projector: the pair the listening tier and a transcription both
-/// open.
 fn recognition_pair() -> Result<Vec<ModelFile>> {
     let Some((body, projector)) = loader::pair_files(Role::Recognition) else {
         bail!("the inference crate publishes no recognition pair");
@@ -137,7 +115,7 @@ fn recognition_pair() -> Result<Vec<ModelFile>> {
     ])
 }
 
-/// The audio tagger a transcription depends on; the wake word never reads it.
+/// The wake word never reads it.
 fn tagger() -> ModelFile {
     ModelFile {
         name: CED_MODEL,
@@ -148,10 +126,8 @@ fn tagger() -> ModelFile {
     }
 }
 
-/// The synthesiser's talker pair: the body and its projector, both from the one repository
-/// that publishes them under exactly these names. The repository carries no model card, so the
-/// digest is the whole provenance — and the projector's role is in its metadata, so the
-/// recognition projector can never stand in for it.
+/// The repository carries no model card, so the digest is the whole provenance; the projector's
+/// role is in its metadata, so the recognition projector cannot stand in for it.
 fn synthesis_pair() -> Result<Vec<ModelFile>> {
     let Some((body, projector)) = loader::pair_files(Role::Synthesis) else {
         bail!("the inference crate publishes no synthesis pair");
@@ -174,19 +150,15 @@ fn synthesis_pair() -> Result<Vec<ModelFile>> {
     ])
 }
 
-/// Names this product wrote into the root in an earlier release and no longer uses.
-/// A name dropped from [`model_files`] is moved here, so the file it left behind is
-/// removed once; the folder is never scanned to find candidates. The list is the root's,
-/// not a purpose's: a retired name is dead whichever engine's fetch removes it.
+/// Names dropped from [`model_files`] move here, so the leftover file is removed once; the folder
+/// is never scanned for candidates.
 const RETIRED: &[&str] = &[];
 
-/// The large files need a long request; the 44 MB tagger finishes far inside a
-/// shorter one.
+/// The large files need a long request; the 44 MB tagger finishes far inside a shorter one.
 const LARGE_FILE_TIMEOUT: Duration = Duration::from_mins(30);
 const SMALL_FILE_TIMEOUT: Duration = Duration::from_mins(5);
 
-/// Files the once-per-start check found not to match their pins. The fetch path downloads them
-/// again; nothing hashes a load for the rest of the process's life.
+/// Files the once-per-start check found wrong; the fetch path downloads them again.
 static BAD: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 fn is_bad(name: &'static str) -> bool {
@@ -204,9 +176,7 @@ fn clear_bad(name: &'static str) {
     BAD.lock().unwrap_poison().retain(|bad| *bad != name);
 }
 
-/// Whether a purpose's set is worth loading: every file at its pinned size and none known to be
-/// the wrong bytes. The size is a stat; the bytes are [`check_once`]'s business, so a load never
-/// hashes. A set needed before the check finishes is judged on its sizes alone.
+/// Every file at its pinned size and none known wrong: the size is a stat, so a load never hashes.
 pub(crate) fn usable(dir: &Path, purpose: Purpose) -> bool {
     model_files(purpose).is_ok_and(|files| {
         files
@@ -215,10 +185,8 @@ pub(crate) fn usable(dir: &Path, purpose: Purpose) -> bool {
     })
 }
 
-/// Hash every model file that is present, once per process start, off the request path. Nothing
-/// is fetched: a missing file is the start prefetch's or the next load's business, and a file
-/// that does not match its pin is recorded so the next load fetches it again. A set needed
-/// before this finishes still loads on its size alone, so the check never delays a request.
+/// Hash every present model file once per process start, off the request path. Nothing is fetched:
+/// a wrong file is recorded so the next load fetches it again.
 pub async fn check_once() {
     let Ok(dir) = root() else { return };
     let started = std::time::Instant::now();
@@ -248,17 +216,14 @@ pub async fn check_once() {
     );
 }
 
-/// Make one purpose's set usable under `dir`: a file at its pinned size and not known to be the
-/// wrong bytes is kept, and the ones missing, mis-sized or known wrong are fetched. `dir` is
-/// created when it is missing. `fetch_starting` is called with `dir` before the first byte of a
-/// fetch that really begins, so a caller binds its notice to a real download.
+/// A file at its pinned size and not known wrong is kept; the missing, mis-sized or known-wrong
+/// ones are fetched, and `dir` is created when it is missing. `fetch_starting` fires before the
+/// first byte of a real fetch, so a caller binds its notice to a download.
 ///
-/// Nothing here hashes: the digest is [`check_once`]'s once-per-start business, and a download
-/// verifies as it streams. A file that cannot be fetched is an error naming its path.
+/// Nothing here hashes: a download verifies as it streams.
 ///
-/// One fetch per set family runs at a time: the two recognition tiers share the pair, and a
-/// second fetch of the same gigabytes is pure waste. A tier that arrives during a fetch waits for
-/// it and then finds the files in place.
+/// One fetch per set family at a time — the two recognition tiers share the pair, and a tier that
+/// arrives during a fetch waits and then finds the files in place.
 pub(crate) async fn ensure_in(
     dir: &Path,
     purpose: Purpose,
@@ -296,14 +261,12 @@ pub(crate) async fn ensure_in(
     Ok(())
 }
 
-/// Why a file is not usable: absent, or present and not the pinned bytes.
 enum Why {
     Missing,
     Mismatch(String),
 }
 
-/// Check one file against its pin: the size first (instant), then the digest. Only the
-/// once-per-start check calls this; a load never hashes.
+/// The size first (instant), then the digest; only the once-per-start check calls this.
 async fn verify(path: &Path, file: &ModelFile) -> Result<(), Why> {
     match size_of(path) {
         None => return Err(Why::Missing),
@@ -335,9 +298,8 @@ fn file_at(dir: &Path, file: &ModelFile) -> PathBuf {
     dir.join(file.name)
 }
 
-/// Fetch one file: streamed to a sibling temp file, hashed as it arrives, and renamed
-/// into place only once it matches its pin, so a reader in the same directory never
-/// sees a half-written file.
+/// Streamed to a sibling temp file and renamed into place only once it matches its pin, so a reader
+/// never sees a half-written file.
 async fn download(client: &reqwest::Client, file: &ModelFile, path: &Path) -> Result<()> {
     info!(file = %path.display(), "Fetching a speech model file");
     crate::util::http::download_verified(
@@ -357,8 +319,7 @@ async fn download(client: &reqwest::Client, file: &ModelFile, path: &Path) -> Re
     .with_context(|| format!("fetching {}", path.display()))
 }
 
-/// Remove the retired names from the root, and nothing else: a name outside the list is
-/// somebody else's, and a file that is not there is not an error.
+/// A name outside the list is somebody else's, and a missing file is not an error.
 fn remove_retired(dir: &Path) {
     for name in RETIRED {
         let path = dir.join(name);
@@ -372,9 +333,8 @@ fn remove_retired(dir: &Path) {
     }
 }
 
-/// The HTTP client a fetch uses: no client-wide timeout, because each request carries its own
-/// bound (a gigabyte body needs a long one), and the aws-lc-rs TLS provider the rest of the product
-/// installs.
+/// No client-wide timeout — each request carries its own bound — and the aws-lc-rs TLS provider the
+/// rest of the product installs.
 pub(crate) fn download_client() -> Result<reqwest::Client> {
     crate::util::http::install_crypto_provider();
     reqwest::Client::builder()
@@ -386,9 +346,8 @@ pub(crate) fn download_client() -> Result<reqwest::Client> {
         .context("Failed to create HTTP client for model download")
 }
 
-/// Why a set is not usable, in the terms the caller reports: a failed load and a load
-/// still in progress are different news for someone who just spoke. Both name the directory the
-/// set lives in, so the failure carries the path rather than sending the owner to the log for it.
+/// A failed load and one in progress are different news for someone who just spoke; both name the
+/// directory, so the failure carries the path.
 pub(crate) fn unloaded_message(dir: &Path, purpose: Purpose, failed: bool) -> String {
     let what = purpose.what();
     if failed {
@@ -404,8 +363,7 @@ pub(crate) fn unloaded_message(dir: &Path, purpose: Purpose, failed: bool) -> St
     }
 }
 
-/// A purpose's set on disk at its pinned sizes, for a test that needs [`usable`] without
-/// gigabytes: the files are sparse.
+/// The files are sparse, so a test needs no gigabytes.
 #[cfg(test)]
 pub(crate) fn write_sparse_set(dir: &Path, purpose: Purpose) {
     for file in model_files(purpose).expect("a published set") {
@@ -424,8 +382,6 @@ mod tests {
         tempfile::tempdir().expect("a temp dir")
     }
 
-    /// The background fetch at start skips what is already on disk: a present set costs a stat per
-    /// file and no download at all.
     #[tokio::test]
     async fn a_present_set_is_not_fetched_again() {
         let dir = scratch();

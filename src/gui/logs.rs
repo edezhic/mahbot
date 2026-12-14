@@ -1,8 +1,7 @@
 //! Logs dashboard page — live log viewing with per-view pagination and search over the log store.
 //!
-//! The dashboard's Cmd+L (Ctrl+L elsewhere) shortcut is the page's only way in. Each view (All
-//! Logs / Only Issues) keeps its own entries, pagination state and search query, so switching
-//! views never reuses another view's page index or search.
+//! Each view keeps its own entries, pagination and query, so switching never reuses another view's
+//! page index or search. Cmd+L (Ctrl+L elsewhere) is the page's only way in.
 
 use crate::logs::{LogEntry, LogQuery, LogStore};
 
@@ -28,8 +27,7 @@ pub enum LogsView {
 }
 
 impl LogsView {
-    /// The level filter this view's query uses — and therefore the exact scope of its clear
-    /// button, which always empties the whole view and never the searched subset.
+    /// The scope of this view's clear button, which always empties the whole view.
     fn level_filter(self) -> Option<&'static str> {
         match self {
             Self::Issues => Some("ERROR,WARN"),
@@ -51,8 +49,6 @@ impl LogsView {
         }
     }
 
-    /// Consequence paragraphs for this view's clear confirmation, including where the deleted
-    /// records are shown elsewhere.
     fn clear_consequences(self) -> [&'static str; 3] {
         match self {
             Self::AllLogs => [
@@ -91,8 +87,7 @@ fn log_stream_producer() -> impl futures_util::Stream<Item = LogMessage> {
 
 #[derive(Debug, Clone)]
 pub enum LogMessage {
-    // Data — tagged with the originating view and refresh generation, so stale async responses
-    // are dropped instead of overwriting newer data.
+    // Tagged with the originating view and generation, so stale async responses are dropped.
     Refreshed(LogsView, u64, Vec<LogEntry>, usize),
     RefreshError(LogsView, u64, String),
 
@@ -103,8 +98,7 @@ pub enum LogMessage {
 
     ViewSelected(LogsView),
 
-    // Debounced refresh after text input (~300ms). Carries the view whose query changed, so
-    // the refresh still targets that view if the user switches within the debounce window.
+    // ~300ms debounce, carrying the view whose query changed.
     DebouncedRefresh(u64, LogsView),
 
     PrevPage,
@@ -114,20 +108,17 @@ pub enum LogMessage {
 
     FocusSearch,
 
-    /// Copy a log entry's full formatted content to the clipboard (context-menu action). Carries
-    /// the entry so the formatting happens in `update()`, not in the per-frame `view()`.
+    /// Carries the entry, so formatting happens in `update()`, not in the per-frame `view()`.
     CopyEntry(LogEntry),
 
     RequestClear,
     ClearConfirmed,
     ClearDismissed,
-    /// A clear finished. `Ok` = the delete committed; `Err` carries the failure to surface in
-    /// that view's error banner. Records already buffered by the log writer may still land.
+    /// `Err` goes to that view's error banner; records already buffered by the writer may still
+    /// land.
     Cleared(LogsView, Result<(), String>),
 }
 
-/// Per-view state shared by the All Logs and Issues views; each keeps its own entries, load
-/// state, pagination and query.
 type LogsViewData = PaginatedViewState<LogEntry>;
 
 pub struct LogsState {
@@ -196,8 +187,6 @@ impl LogsState {
         self.refresh_active_view(log_store)
     }
 
-    /// Escape: dismiss the clear confirmation, then drop the search focus. `true` when one of
-    /// them was dismissed.
     pub(crate) fn escape(&mut self) -> (bool, Task<LogMessage>) {
         if self.pending_clear.take().is_some() {
             return (true, Task::none());
@@ -206,13 +195,10 @@ impl LogsState {
         (focused, Task::none())
     }
 
-    /// Whether the page's own dialog (the clear confirmation) is open.
     pub(crate) fn dialog_open(&self) -> bool {
         self.pending_clear.is_some()
     }
 
-    /// Issue a refresh for one view, tagging the async response with its origin view and a
-    /// generation counter so stale responses are dropped by the handler.
     fn refresh_view(&mut self, log_store: &LogStore, view: LogsView) -> Task<LogMessage> {
         let data = self.view_data_mut(view);
         let generation = data.begin_refresh();
@@ -243,10 +229,9 @@ impl LogsState {
     }
 
     pub fn subscription(&self) -> Subscription<LogMessage> {
-        // Live log stream only while the All Logs view is active. Frame ticks are subscribed only
-        // while the fade animation runs — an always-on `frames()` subscription closes a
-        // self-sustaining redraw loop. A hidden window draws nothing, so the fade waits for the
-        // window to come back.
+        // Live stream only while All Logs is active; frame ticks only while the fade runs — an
+        // always-on `frames()` subscription closes a self-sustaining redraw loop. A hidden window
+        // draws nothing.
         let mut subs: Vec<Subscription<LogMessage>> = Vec::new();
         if self.active_view == LogsView::AllLogs {
             subs.push(iced::Subscription::run(log_stream_producer));
@@ -282,49 +267,40 @@ impl LogsState {
                 Task::none()
             }
             LogMessage::ClearConfirmed => {
-                // The dialog names the view it was opened for, not whichever view is active now,
-                // so a view switch behind the modal cannot retarget it.
+                // The dialog names the view it was opened for, not the active one.
                 let Some(view) = self.pending_clear.take() else {
                     return Task::none();
                 };
                 let store = log_store.clone();
                 Task::perform(
-                    // The clear scope is the view's own level filter: All Logs carries none and
-                    // empties the table.
+                    // The clear scope is the view's own level filter: All Logs carries none.
                     async move { store.clear_logs(view.level_filter()).await.map(|_| ()) },
                     move |result| LogMessage::Cleared(view, result.map_err(|e| e.to_string())),
                 )
             }
             LogMessage::Cleared(view, result) => match result {
                 Ok(()) => {
-                    // Post-clear: the pressed view returns to its first page and keeps its typed
-                    // search; its count is re-read by the refreshes below, never adjusted in place.
-                    // Both views read the same table, so the other one is re-read too.
+                    // The pressed view returns to its first page; both views read the same table.
                     self.view_data_mut(view).clear_entries();
                     Task::batch(
                         [LogsView::AllLogs, LogsView::Issues]
                             .map(|view| self.refresh_view(log_store, view)),
                     )
                 }
-                // No completion-notice plumbing here: the view's error banner is the channel for
-                // a failed clear.
+                // The view's error banner is the channel for a failed clear.
                 Err(e) => {
                     self.view_data_mut(view).load_state.fail(e);
                     Task::none()
                 }
             },
             LogMessage::LiveEntry(entry) => {
-                // Live entries only arrive while the All Logs view is active (the subscription is
-                // gated in `subscription()`).
                 let data = &mut self.all_logs;
-                // Only prepend live entries on page 0 (the live view); other pages are static
-                // snapshots from the database.
+                // Only page 0 is live; other pages are static snapshots from the database.
                 if data.pagination.page != 0 {
                     return Task::none();
                 }
 
-                // Client-side search filter for this view: the live filter and the stored-row
-                // query cover the same four parts — target, message, workspace and ticket.
+                // The live filter and the stored-row query cover the same four parts.
                 if entry.matches_search(&data.search) {
                     data.entries.insert(0, entry);
                     data.pagination.total += 1;
@@ -352,14 +328,11 @@ impl LogsState {
                 self.search_buffer.apply_action(action);
                 let text = self.search_buffer.text();
                 self.view_data_mut(self.active_view).search = text;
-                // Only text changes re-trigger the debounced refresh; cursor movement emits
-                // actions too but must not restart the timer.
+                // Cursor movement emits actions too but must not restart the timer.
                 if !changes_text {
                     return Task::none();
                 }
                 self.reset_pagination_for_active_view();
-                // Tag the debounced refresh with the view whose query changed, so it still
-                // targets that view if the user switches away within the window.
                 let view = self.active_view;
                 self.debounce
                     .trigger(300)
@@ -388,13 +361,11 @@ impl LogsState {
                 Task::none()
             }
             LogMessage::CopyEntry(entry) => {
-                // Silent copy — no toast, matching the app's clipboard convention for
-                // context-menu actions.
+                // Silent, matching the app's clipboard convention for context-menu actions.
                 iced::clipboard::write(format_log_entry(&entry))
             }
             LogMessage::ViewSelected(view) => {
                 self.active_view = view;
-                // Sync the shared search buffer to the newly-active view's query.
                 let active_search = self.active_search().to_string();
                 self.search_buffer.set_text(&active_search);
                 self.refresh_active_view(log_store)
@@ -402,8 +373,7 @@ impl LogsState {
         }
     }
 
-    /// One position of the bottom bar's view switch. Both labels always render; the active one
-    /// is accent-colored on an elevated fill, so the position is read off the control.
+    /// Both labels always render; the active one is accent-colored on an elevated fill.
     fn view_switch_segment(view: LogsView, active: LogsView) -> Element<'static, LogMessage> {
         let is_active = view == active;
         let color = if is_active {
@@ -427,9 +397,7 @@ impl LogsState {
             .into()
     }
 
-    /// The view switch as one hairline-bordered pill in the bottom bar. Rendered
-    /// unconditionally: it is the only view switcher on the page, so a store with nothing to
-    /// paginate must not hide it.
+    /// Rendered unconditionally: it is the only view switcher on the page.
     fn view_switch(active: LogsView) -> Element<'static, LogMessage> {
         container(
             row![
@@ -446,11 +414,9 @@ impl LogsState {
     pub fn view(&self) -> Element<'_, LogMessage> {
         let body: Element<'_, LogMessage> = self.logs_view();
 
-        // Log-writer persistence warning banner: surfaces log-store insert failures (the writer
-        // task cannot use tracing to report them without recursing into itself).
+        // The writer task cannot use tracing to report these without recursing into itself.
         let write_error_banner = Self::write_error_banner();
 
-        // Bottom bar: pagination + view switch + clear + search.
         let bottom_bar = self.bottom_bar();
 
         let content = column![write_error_banner, body, bottom_bar]
@@ -458,9 +424,8 @@ impl LogsState {
             .height(Length::Fill);
 
         let page = widgets::page_bare(content);
-        // Confirm-dialog overlay: the page is stack child 0, the dialog (or a type-stable
-        // placeholder) child 1 — the shapes never change, so the page keeps its widget state as
-        // the modal opens and closes.
+        // A type-stable placeholder is stack child 1, so the page keeps its widget state across the
+        // modal.
         let confirm_layer: Element<'_, LogMessage> = match self.pending_clear {
             Some(view) => Self::clear_confirm_dialog(view),
             None => stack([widgets::empty_stack_placeholder()]).into(),
@@ -468,9 +433,7 @@ impl LogsState {
         stack([page, confirm_layer]).into()
     }
 
-    /// The clear confirmation for `view`: the shared confirm-dialog/backdrop pair, with the
-    /// view's scope named in the title, the danger button and the listed consequences. There is no
-    /// undo, so nothing is deleted without it.
+    /// The view's scope is named in the title. There is no undo, so nothing is deleted without it.
     fn clear_confirm_dialog(view: LogsView) -> Element<'static, LogMessage> {
         widgets::modal_backdrop(
             dialog::confirm_dialog(
@@ -486,10 +449,8 @@ impl LogsState {
         )
     }
 
-    /// A warning banner for the log store's own bad news: the write failures observed on it — the
-    /// log-writer task's failed batches and panics, and a panic out of one telemetry record's own
-    /// write — and the telemetry rows a full queue dropped. Each number gets its own sentence, so
-    /// neither hides the other. Empty when there is nothing to report.
+    /// The writer task's failed batches and panics, a panic out of a telemetry write, and the
+    /// telemetry rows a full queue dropped; each number gets its own sentence.
     fn write_error_banner() -> Element<'static, LogMessage> {
         let info = crate::logs::log_write_error_info();
         if info.count == 0 && info.dropped == 0 {
@@ -550,8 +511,6 @@ impl LogsState {
         let data = self.view_data(self.active_view);
         let (page, total_pages) = (data.pagination.page, data.pagination.total_pages());
 
-        // Pagination cluster — hidden entirely when there are no pages, so "Page X of Y" never
-        // shows an invalid page.
         let pagination_cluster: Element<'_, LogMessage> = if total_pages == 0 {
             Space::new().width(0).into()
         } else {
@@ -582,8 +541,6 @@ impl LogsState {
             .into()
         };
 
-        // This view's clear — always rendered: a view refilling from live activity right after a
-        // clear must stay clearable, so this is not tied to the paging state.
         let clear_button = button(text(self.active_view.clear_label()).size(theme::TEXT_12))
             .style(theme::button_text_danger)
             .on_press(LogMessage::RequestClear);
@@ -655,10 +612,9 @@ impl LogsState {
                 } else {
                     1.0
                 };
-                // Per-row context menu: right-click copies the full entry in formatted form.
-                // Wrapping only the row — not the column — keeps the inter-row spacing a
-                // fall-through. Left-click drag selection is unaffected: ContextMenu forwards all
-                // non-right-click events to the underlay.
+                // Right-click copies the full entry. Wrapping only the row keeps the inter-row
+                // spacing a fall-through; ContextMenu forwards non-right-click events, so drag
+                // selection works.
                 ContextMenu::new(
                     LogsState::render_log_entry(entry, fade_progress),
                     vec![MenuItem::new(
@@ -674,8 +630,7 @@ impl LogsState {
     fn render_log_entry(entry: &LogEntry, fade_progress: f32) -> Element<'_, LogMessage> {
         let (level_color, level_bg) = theme::log_level_color(&entry.level);
 
-        // One selectable Rich widget per entry, so a whole log line can be copied in a single
-        // drag. Pills are emulated with span highlights.
+        // One selectable Rich widget per entry, so a whole log line copies in a single drag.
         let mut spans: Vec<Span<'_, (), iced::Font>> = vec![
             Span::new(theme::format_hhmmss(&entry.timestamp))
                 .size(theme::TEXT_10)
@@ -731,9 +686,7 @@ impl LogsState {
                 if key == "message" {
                     continue;
                 }
-                // Cap the tag text so long fields (e.g. error_chain) render as readable tags
-                // instead of overflowing the row; the full value stays queryable in the log store
-                // and is copied in full by the row's context menu.
+                // Long fields render as readable tags instead of overflowing the row.
                 let val_str = crate::util::truncate(&field_value_str(value), 200);
                 spans.push(Span::new("\n").size(theme::TEXT_10));
                 spans.push(
@@ -753,7 +706,6 @@ impl LogsState {
                 .width(Length::Fill);
 
         if fade_progress < 1.0 {
-            // Fade-in: interpolate background/border alpha from 0.6 → 1.0.
             container(rich)
                 .padding(theme::PAD_6)
                 .style(move |_theme: &iced::Theme| container::Style {
@@ -785,9 +737,8 @@ impl LogsState {
     }
 }
 
-/// Render a stored log-field value as text: strings verbatim, everything else via
-/// serde_json's Display. Shared by the row renderer (which truncates) and the clipboard format
-/// (which must not).
+/// Strings verbatim, everything else via serde_json's Display. The row renderer truncates; the
+/// clipboard format must not.
 #[must_use]
 fn field_value_str(value: &serde_json::Value) -> String {
     match value {
@@ -796,16 +747,12 @@ fn field_value_str(value: &serde_json::Value) -> String {
     }
 }
 
-/// Format a [`LogEntry`] for clipboard copy: the full raw RFC 3339 timestamp and level on the
-/// first line, a header line with the available role/agent/target/ticket/workspace parts (omitted
-/// entirely when none is present), then the complete untruncated message, then each remaining
-/// field as a `key: value` line.
+/// Format a [`LogEntry`] for clipboard copy: the full raw RFC 3339 timestamp and level, a header
+/// line with the available role/agent/target/ticket/workspace parts (omitted when none is
+/// present), the complete untruncated message, then each remaining field as a `key: value`.
 ///
-/// Field lines iterate the stored fields JSON in **sorted key order** (sorted explicitly, so the
-/// output is deterministic whatever serde_json's `preserve_order` state is) and skip only the
-/// `message` key. The row's scope is promoted out of the record at write time, so the keys that
-/// duplicate header parts are no longer fields: the fields section is the record's remaining
-/// payload. Non-string values render via [`field_value_str`].
+/// Field lines iterate in **sorted key order** (explicitly, whatever serde_json's `preserve_order`
+/// state is) and skip only `message`; the row's scope is promoted out of the record at write time.
 #[must_use]
 fn format_log_entry(entry: &LogEntry) -> String {
     let mut out = String::new();
@@ -838,8 +785,8 @@ fn format_log_entry(entry: &LogEntry) -> String {
     out.push_str(&entry.message);
 
     if let Some(obj) = entry.fields.as_object() {
-        // Sort explicitly: `preserve_order` is unified in by `document-engine`, so an object's keys
-        // arrive in the order they were inserted and the line must not depend on it.
+        // Sorted explicitly: `preserve_order` is unified in by `document-engine`, so keys arrive in
+        // insertion order.
         let mut keys: Vec<&String> = obj.keys().collect();
         keys.sort();
         for key in keys {

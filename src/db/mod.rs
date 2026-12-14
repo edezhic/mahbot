@@ -1,11 +1,8 @@
-//! The store layer: the two physical databases this product keeps (`core.db` for every domain
-//! store, `logs.db`), the single connection discipline every caller shares — `Connection`,
-//! `TxGuard`, `ReaderPool`, `Maintenance` — the transaction helpers, the timestamp and column
-//! conventions, the store-facing pragmas, and [`format_cell`], the one display rule every pipe
-//! table prints its cells by. The schema lives in `migrations`, the change stream in `cdc`.
-//! Not the place to build a store handle: a database opened outside `store` has neither the
-//! experimental feature flags nor the per-statement timeout, and the timeout would be silently
-//! disarmed.
+//! The store layer: `core.db` (every domain store) and `logs.db`, the shared connection discipline
+//! (`Connection`, `TxGuard`, `ReaderPool`, `Maintenance`), the transaction helpers, the timestamp
+//! and column conventions, [`format_cell`]. Schema in `migrations`, change stream in `cdc`. Never
+//! build a store handle here: an open outside `store` lacks the experimental flags and the
+//! per-statement timeout, silently disarmed.
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -42,8 +39,7 @@ pub fn now() -> String {
     Utc::now().to_rfc3339()
 }
 
-/// Parse an RFC 3339 timestamp into [`DateTime<Utc>`], normalising whatever
-/// offset the string carries (all database timestamps are written by [`now`]).
+/// Parse an RFC 3339 timestamp into [`DateTime<Utc>`], normalising the offset.
 ///
 /// # Errors
 ///
@@ -52,28 +48,21 @@ pub(crate) fn parse_utc_timestamp(s: &str) -> Result<DateTime<Utc>, chrono::Pars
     DateTime::parse_from_rfc3339(s).map(|dt| dt.with_timezone(&Utc))
 }
 
-/// Feature names for the experimental Turso features that must be enabled consistently by the
-/// running instance and the debug CLI.
+/// The **single source** of the active experimental Turso features: `store` turns it into the SDK
+/// feature string, [`experimental_database_opts`] is the typed form the debug path opens with, and
+/// a test asserts they agree (also catching a typo — the SDK ignores an unknown name).
 ///
-/// The **single source** for which features are active: `crate::db::store` turns it into the SDK's
-/// feature string, [`experimental_database_opts`] is the typed form the read-only debug path opens
-/// with, and `db::store::tests::feature_string_matches_the_debug_paths_typed_opts` asserts they
-/// agree (also catching a typo — the SDK ignores an unknown name).
-///
-/// A feature needs the `with_*()` call there and the name here; the two forms do not always spell
-/// the same (`with_views()` is `"views"`), and `autovacuum`/`unsafe_testing` are typed-only.
+/// A feature needs the `with_*()` call there and the name here; the spellings differ
+/// (`with_views()` is `"views"`), and `autovacuum`/`unsafe_testing` are typed-only.
 pub(crate) const EXPERIMENTAL_FEATURES: &[&str] = &["index_method"];
 
-/// Name (file stem) of the one consolidated domain database file — board, sessions, workspaces,
-/// users, config, chat_history, automations, custom_roles and telegram_intake. They share it (and
-/// one [`Connection`]: one writing connection, one transaction domain, one reader pool) so
-/// cross-store integrity is enforceable with real foreign keys and phase+stage updates are atomic.
-/// The logs store remains a separate file ([`LOG_DB_NAME`]).
+/// The one consolidated domain database file. Its stores share it and one [`Connection`] — one
+/// writing connection, one transaction domain — so cross-store foreign keys hold. Logs stay
+/// separate.
 pub(crate) const CONSOLIDATED_DB_NAME: &str = "core";
 
-/// Logical store names consolidated into [`CONSOLIDATED_DB_NAME`] via [`store_db_path`]. A subset
-/// of the names `mahbot debug --db` accepts ([`debug_db_names`] adds the physical `core`). The logs
-/// store is NOT here.
+/// Logical store names in [`CONSOLIDATED_DB_NAME`]; a subset of what `mahbot debug --db` accepts
+/// ([`debug_db_names`] adds the physical `core`). Logs are NOT here.
 const DOMAIN_STORE_NAMES: &[&str] = &[
     "board",
     "sessions",
@@ -83,20 +72,17 @@ const DOMAIN_STORE_NAMES: &[&str] = &[
     "chat_history",
     "automations",
     "custom_roles",
-    // The intake ledger's selector keeps its historical name, and so do its tables: renaming them
-    // would rewrite every install's store for no behaviour, so the stage that brings a second
-    // channel decides (see [`crate::intake_ledger`]).
+    // Keeps its historical name, tables included: renaming would rewrite every install's store for
+    // no behaviour (see [`crate::intake_ledger`]).
     "telegram_intake",
 ];
 
-/// Name (file stem) of the logs store — the one store that stays a separate
-/// file/connection. Opened manually in [`crate::logs::init_tracing`] before the
-/// other stores; its schema is owned by the catalog ([`crate::db::migrations`]).
+/// The logs store — the one that stays a separate file/connection, opened in
+/// [`crate::logs::init_tracing`] before the others. Schema: [`crate::db::migrations`].
 pub(crate) const LOG_DB_NAME: &str = "logs";
 
-/// The single shared consolidated domain connection, set once by [`init_all_stores`]. Every domain
-/// store struct holds a clone of this handle: one writing connection (the one transaction domain)
-/// and one reader pool. The logs store does NOT use it.
+/// The shared domain connection, set once by [`init_all_stores`]; every domain store holds a clone.
+/// Logs do NOT use it.
 pub(crate) static DOMAIN_CONN: tokio::sync::OnceCell<Connection> =
     tokio::sync::OnceCell::const_new();
 
@@ -113,36 +99,31 @@ pub(crate) fn iter_checkpoint_stores()
     .into_iter()
 }
 
-/// All canonical **logical** store names accepted by `mahbot debug --db`: the domain names plus
-/// `logs`, each mapping to a physical file via [`store_db_path`]. Not derived from
-/// [`iter_checkpoint_stores`] (which enumerates physical files): adding a domain store extends
-/// [`DOMAIN_STORE_NAMES`] alone.
+/// Every **logical** store name `mahbot debug --db` accepts: the domain names plus `logs`, each
+/// mapped to a file by [`store_db_path`]. A new domain store extends [`DOMAIN_STORE_NAMES`] alone.
 pub(crate) fn store_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = DOMAIN_STORE_NAMES.to_vec();
     names.push(LOG_DB_NAME);
     names
 }
 
-/// Every accepted `--db` selector for the read-only surface (the CLI argument and the
-/// `mahbot_debug` tool's `db`): [`store_names`] plus the physical [`CONSOLIDATED_DB_NAME`]. The
-/// single derivation of that set, so the validator, the CLI usage text and the tool's schema cannot
-/// drift.
+/// Every accepted `--db` selector (the CLI argument and the `mahbot_debug` tool's `db`):
+/// [`store_names`] plus the physical [`CONSOLIDATED_DB_NAME`]. The single derivation, so the
+/// validator, CLI usage text and tool schema cannot drift.
 pub(crate) fn debug_db_names() -> Vec<&'static str> {
     let mut names = store_names();
     names.push(CONSOLIDATED_DB_NAME);
     names
 }
 
-/// Initialize all domain stores: the canonical init path.
+/// Initialize all domain stores.
 ///
-/// The `logs` store is **not** here: it must be initialized earlier via
-/// [`crate::logs::init_tracing`] and holds the stats tables. All domain stores share ONE file
-/// ([`CONSOLIDATED_DB_NAME`]) and ONE [`Connection`] ([`DOMAIN_CONN`]), so `begin_tx` on any store
-/// takes the same mutex. The schema is applied once by [`open_consolidated_store`], and the
-/// idempotent post-open hooks (tickets FTS index, admin-user seed) run in a defined order first.
+/// `logs` is **not** here: [`crate::logs::init_tracing`] does it earlier. All domain stores share
+/// ONE file and ONE [`Connection`] ([`DOMAIN_CONN`]), so `begin_tx` on any takes the same mutex.
+/// The schema is applied once by [`open_consolidated_store`]; the idempotent post-open hooks
+/// (tickets FTS index, admin-user seed) run in a defined order first.
 pub async fn init_all_stores() -> anyhow::Result<()> {
-    // Idempotent: the consolidated connection is set once. Re-entering (e.g.
-    // a test that calls init_test_stores twice) must not re-open / re-migrate.
+    // Idempotent: re-entry (a test calling init twice) must not re-open or re-migrate.
     if DOMAIN_CONN.get().is_some() {
         return Ok(());
     }
@@ -150,8 +131,7 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
     let root = crate::config::CONFIG.global_storage_root();
     let conn = open_consolidated_store(&root).await?;
 
-    // Run the idempotent per-store post-open hooks on the shared connection, in a defined order,
-    // before exposing the store cells.
+    // Post-open hooks run in a defined order before the cells are exposed.
     let board = crate::pipeline::board::BoardStore { conn: conn.clone() };
     board.after_open().await?;
     let users = crate::users::UserStore { conn: conn.clone() };
@@ -166,12 +146,10 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
     let custom_roles = crate::custom_role::CustomRoleStore { conn: conn.clone() };
     let mcp_servers = crate::mcp::store::McpServerStore { conn: conn.clone() };
 
-    // Record the shared connection before setting any cell so a concurrent re-entry observes it and
-    // short-circuits.
+    // Set before the cells so a concurrent re-entry short-circuits.
     let _ = DOMAIN_CONN.set(conn.clone());
 
-    // Start the CDC drain loop once (it broadcasts ticket changes to the GUI and
-    // the chronicle); a reopen re-enables capture in open_consolidated_store.
+    // Once: it broadcasts ticket changes to the GUI and chronicle.
     crate::db::cdc::spawn_drainer(conn.clone());
 
     init_cell(&crate::pipeline::board::BOARD, board, "BOARD")?;
@@ -200,36 +178,28 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Set a store's global cell exactly once, failing with the store's canonical
-/// "already initialized" error otherwise (`name` is the cell's literal name).
+/// Set a store's global cell once, else the canonical "already initialized" error.
 fn init_cell<T>(cell: &tokio::sync::OnceCell<T>, value: T, name: &str) -> anyhow::Result<()> {
     cell.set(value)
         .map_err(|_| anyhow::anyhow!("{name} already initialized"))
 }
 
-/// [`turso::core::DatabaseOpts`] with every experimental feature enabled — the typed form of
-/// [`EXPERIMENTAL_FEATURES`], used by the read-only debug path.
+/// The typed form of [`EXPERIMENTAL_FEATURES`] for the read-only debug path.
 ///
-/// Every engine experimental field is a deliberate decision: one the engine adds later defaults
-/// off, and a field is only really active if its name is also in [`EXPERIMENTAL_FEATURES`]. The
-/// instance runs in default single-process mode (no `multiprocess_wal`). Forensic-family reads use
-/// these same opts, since the snapshots come from stores created with `index_method`.
-///
-/// Adding a feature: the `with_*()` call here plus the name there.
+/// Every field is a deliberate decision — one the engine adds later defaults off, and a field is
+/// only active if its name is also in [`EXPERIMENTAL_FEATURES`]. Default single-process mode (no
+/// `multiprocess_wal`). Adding a feature: the `with_*()` call here plus the name there.
 #[must_use]
 pub(crate) fn experimental_database_opts() -> turso::core::DatabaseOpts {
     turso::core::DatabaseOpts::new().with_index_method(true)
 }
 
-/// Characters Tantivy's query grammar treats as syntax operators, so FTS queries must strip them.
-/// Others (`.`, `@`, `#`, `_`, `/`, `$`, `%`, `!`, `,`, `?`) are safe word characters and stay,
-/// which is what keeps search precision. Source: Tantivy's `query_grammar.rs`.
+/// Characters Tantivy's query grammar treats as operators, so FTS queries must strip them; other
+/// punctuation (`.`, `@`, `_`, `/`, …) is a word character and stays. Source: `query_grammar.rs`.
 static TANTIVY_SPECIAL: &[char] = &[
     '+', // Must (term must be present)
     '^', // Boost modifier
-    '~', // Proximity / fuzzy — conservative guard; Tantivy only treats ~ as
-    // a modifier when it appears after a term/phrase, but stripping it in other positions is
-    // harmless.
+    '~', // Proximity / fuzzy — stripping it anywhere is harmless
     ':', // Field specifier
     '{', '}', // Exclusive range
     '"', '\'', // Phrase query delimiters
@@ -241,15 +211,12 @@ static TANTIVY_SPECIAL: &[char] = &[
     '-',  // MustNot (negation) at word start; word boundary elsewhere
 ];
 
-/// Sanitize a user-supplied query for Tantivy FTS, stripping syntax operators.
+/// Strip Tantivy syntax operators from a user query.
 ///
 /// Required because turso's FTS parses with Tantivy, whose parser errors on user text — a Tantivy
-/// design decision, not a turso version bug, so upgrading turso will not remove the need. The
-/// `ngram` tokenizer indexes character substrings, so stripping loses no search quality, and
-/// non-special punctuation (emails, `my_function`, `feature/x`) is preserved.
-///
-/// A leading `/` is stripped too (Tantivy's lenient parser would read a regex), and a query of
-/// nothing but specials yields an empty string for callers to short-circuit on.
+/// design decision, not a turso bug, so an upgrade will not remove the need. The `ngram` tokenizer
+/// indexes character substrings, so nothing searchable is lost. A leading `/` goes too; an
+/// all-specials query yields an empty string for callers to short-circuit on.
 #[must_use]
 pub(crate) fn sanitize_fts_query(query: &str) -> String {
     query
@@ -260,42 +227,38 @@ pub(crate) fn sanitize_fts_query(query: &str) -> String {
         .join(" ")
 }
 
-/// Comma-separated `?` placeholders for SQL IN-clauses; empty for `count == 0`, so callers MUST
-/// guard an empty list (`WHERE id IN ()` is invalid SQL). Turso binds `Vec<Value>` positionally for
-/// `?` and `?N` alike, so numbered placeholders are never needed — use this helper everywhere.
+/// `?` placeholders for an IN-clause; empty for `count == 0`, so callers MUST guard an empty list
+/// (`IN ()` is invalid SQL). Turso binds `Vec<Value>` positionally for `?` and `?N` alike, so
+/// numbered placeholders are never needed — use this everywhere.
 #[must_use]
 pub(crate) fn sql_in_placeholders(count: usize) -> String {
     vec!["?"; count].join(", ")
 }
 
-/// A handle to one store's connections: the one **writing connection** every change and the store's
-/// own upkeep (see [`Upkeep`]) run on, under a mutex; the [`ReaderPool`] that serves reads without
-/// touching it; and [`Maintenance`], what the periodic round makes.
+/// One store's connections: the **writing connection** every change and upkeep run on, under a
+/// mutex; the [`ReaderPool`] serving reads beside it; [`Maintenance`] for the periodic round.
 ///
-/// The engine takes many reads per connection but does **not** queue a second *write* behind the
-/// first: one starting while another is in progress is rejected outright (a busy error), because a
-/// write can suspend for async I/O. The one-at-a-time sequencing is therefore our own queue.
-///
-/// A transaction left open is rolled back before the connection is reused (a [`TxGuard`] dropped
-/// without commit/rollback arms the flag the next write acts on), and the mutex is NOT reentrant
-/// across a clone: a path holding a [`TxGuard`] MUST use `tx.query()` / `tx.execute()` /
-/// `tx.begin_tx()`. A read issued by the very task holding the transaction is refused
-/// ([`Connection::run_read`]); any other task's read is unrelated and sees committed state.
+/// The engine takes many reads per connection but does **not** queue a second *write*: one starting
+/// while another is in progress is rejected (busy), a write being able to suspend for async I/O.
+/// The one-at-a-time sequencing is therefore our own queue. An open transaction is rolled back
+/// before the connection is reused, and the mutex is NOT reentrant across a clone: a path holding a
+/// [`TxGuard`] MUST use its own entries, and a read from the very task holding it is refused
+/// ([`Connection::run_read`]).
 #[derive(Clone, Debug)]
 pub struct Connection {
     conn: Arc<tokio::sync::Mutex<store::Connection>>,
     has_dangling_tx: Arc<AtomicBool>,
-    /// The task that opened the transaction on `conn`, cleared on commit or
-    /// rollback: its own reads are refused on the read entry (see [`Self::run_read`]).
+    /// The task that opened the transaction, cleared on commit or rollback: its own reads are
+    /// refused (see [`Self::run_read`]).
     tx_task: Arc<std::sync::Mutex<Option<tokio::task::Id>>>,
-    /// The store's main-file path, stamped at open: the pre-shrink gate's stat
-    /// source (main and `-wal` sizes), never opened — wal_guard's lock rule.
+    /// The main-file path, stamped at open: the pre-shrink gate's stat source, never opened —
+    /// wal_guard's lock rule.
     db_path: Arc<std::path::Path>,
     /// The open store every connection here is made from — the writing one, the readers and
     /// [`Maintenance`] — never a second open of its file (wal_guard's lock rule).
     db: Arc<store::Database>,
-    /// The reader connections; handed the already-open store, created only once the
-    /// store is final and a read needs one (see [`Connection::enable_readers`]).
+    /// Readers, made from the already-open store only once it is final and a read needs one (see
+    /// [`Connection::enable_readers`]).
     readers: Arc<ReaderPool>,
 }
 
@@ -305,16 +268,13 @@ pub(crate) struct ReadonlyRows {
     pub truncated: bool,
 }
 
-/// A cell as the debug pipe tables print it — display only, never a serialisation: NULL empty,
-/// integer decimal, real in the default float spelling, text verbatim, blob lowercase hex.
+/// A cell as the debug pipe tables print it — display only: NULL empty, integer decimal, real in
+/// the default float spelling, text verbatim (unescaped), blob lowercase hex. Text is not escaped,
+/// so a pipe or a newline inside a value breaks the row shape.
 ///
-/// Text is not escaped, so a pipe or a newline inside a value breaks the row shape;
-/// that and the empty cell are both visible through the `mahbot_debug` output.
-///
-/// Model control tokens are masked out of text cells: the debug surface hands stored text back
-/// verbatim to whoever asked, and a refusal body recorded before the mask existed still carries
-/// the token that kills a session which reads it. Masking on read is the only cure that does not
-/// rewrite the live store.
+/// Model control tokens are masked out of text: a refusal body recorded before the mask existed
+/// still carries a token that kills the session reading it, and masking on read is the only cure
+/// that does not rewrite the live store.
 pub(crate) fn format_cell(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
@@ -325,24 +285,19 @@ pub(crate) fn format_cell(v: &Value) -> String {
     }
 }
 
-/// Message prefix of a Turso quick_check false positive, kept as a narrow exact-message guard.
-///
-/// Turso's FTS keeps tantivy chunks in an internal backing index while the dir table stays empty
-/// (upstream tursodatabase/turso#7611). Since 0.8.0 the engine skips that cardinality comparison
-/// for its own backing-btree indexes, so the row is not emitted and this mask is a no-op. It stays
-/// because it is exact and one-directional — other rows naming that index mean real corruption and
-/// stay reported, and the never-REINDEX-the-FTS guard leans on the same prefix.
+/// Message prefix of a Turso quick_check false positive (tursodatabase/turso#7611). Since 0.8.0 the
+/// row is not emitted, so the mask is a no-op; it stays exact and one-directional — other rows
+/// naming that index mean real corruption and stay reported.
 const KNOWN_FTS_DIR_COUNT_FALSE_POSITIVE: &str =
     "wrong # of entries in index __turso_internal_fts_dir_";
 
-/// Name prefix of the internal FTS backing index — never a class-B repair target
-/// (FTS rebuild is out of scope); the repair guard matches this, not the message.
+/// Name prefix of the internal FTS backing index — never a repair target (FTS rebuild is out of
+/// scope); the guard matches this, not the message.
 const FTS_INTERNAL_INDEX_PREFIX: &str = "__turso_internal_fts_dir_";
 
-/// `sqlite_master` filter for user-owned objects: excludes the engine's own `sqlite_%`, turso's
-/// protected `__turso_internal_%` (AUTOINCREMENT seq backing, FTS dir) and the engine-managed CDC
-/// tables (they reject user writes and the DDL replay recreates them). Shared by the rebuild's
-/// counts, the DDL replay and the debug schema dump so the three cannot drift.
+/// `sqlite_master` filter for user-owned objects: not `sqlite_%`, not turso's protected
+/// `__turso_internal_%`, not the engine-managed CDC tables (they reject user writes and the DDL
+/// replay recreates them). Shared by the rebuild counts, the DDL replay and the schema dump.
 pub(crate) const USER_OBJECT_FILTER: &str = "name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_internal_%' \
      AND name NOT IN ('turso_cdc', 'turso_cdc_version')";
 
@@ -352,9 +307,9 @@ fn remove_rebuild_temp(temp: &Path) {
     let _ = std::fs::remove_file(wal_path(temp));
 }
 
-/// RAII cleanup of the rebuild temp family: every exit — including a turso panic
-/// mid-copy (the documented pager-OOB class) — removes the temp main + `-wal`.
-/// `open_store` absorbs the panic as a refusal, so the data is discarded either way.
+/// RAII cleanup of the rebuild temp family: every exit, a turso panic mid-copy included, removes
+/// the temp main + `-wal`. `open_store` absorbs the panic as a refusal, so the data goes either
+/// way.
 struct TempCleanup<'a>(&'a Path);
 impl Drop for TempCleanup<'_> {
     fn drop(&mut self) {
@@ -363,7 +318,7 @@ impl Drop for TempCleanup<'_> {
 }
 
 /// True when a `quick_check` message names the internal FTS backing index — the broader
-/// never-REINDEX-the-FTS guard (the row scan masks only the exact count-mismatch message).
+/// never-REINDEX-the-FTS guard.
 #[must_use]
 fn known_fts_dir_false_positive(message: &str) -> bool {
     message.contains(FTS_INTERNAL_INDEX_PREFIX)
@@ -393,8 +348,6 @@ fn optional_row<T>(r: turso::Result<T>) -> anyhow::Result<Option<T>> {
         Err(e) => Err(e.into()),
     }
 }
-/// Map the first row of a stream (empty → `QueryReturnedNoRows`), per-row errors to
-/// `turso::Error::Error`; shared by [`Connection::query_row_impl`] and `query_row_cached`.
 async fn map_first_row<T, E>(
     mut rows: store::Rows,
     map: impl FnOnce(&Row) -> std::result::Result<T, E>,
@@ -415,7 +368,6 @@ fn strict_collect<T>(rows: Vec<turso::Result<T>>) -> anyhow::Result<Vec<T>> {
         .map_err(Into::into)
 }
 
-/// Drain a turso row stream into a `Vec` of [`Row`]s (unbounded — callers know the query shape).
 async fn drain_rows(mut rows: store::Rows) -> turso::Result<Vec<Row>> {
     let mut result = Vec::new();
     while let Some(row) = rows.next().await? {
@@ -424,12 +376,6 @@ async fn drain_rows(mut rows: store::Rows) -> turso::Result<Vec<Row>> {
     Ok(result)
 }
 
-/// Await a detached statement op — shared by [`Connection::run_detached_capturing`],
-/// [`Maintenance::run_statement`] and a reader ([`ReaderLease::run`]), so the places cannot drift
-/// in what they do with the outcome.
-///
-/// A panicking op propagates the ORIGINAL payload (only the message survives, not the location). A
-/// cancelled task means runtime shutdown, not a DB failure.
 fn join_detached<T>(
     joined: std::result::Result<turso::Result<T>, tokio::task::JoinError>,
 ) -> turso::Result<T> {
@@ -444,9 +390,6 @@ fn join_detached<T>(
     }
 }
 
-/// Drive `task` to completion in a detached runtime task, with `cause` armed for its polls when
-/// given (see [`checkpoint_cause`]). See [`Connection::run_detached`] for why a statement must
-/// never be driven by a caller's future.
 async fn spawn_detached<T: Send + 'static>(
     task: impl Future<Output = turso::Result<T>> + Send + 'static,
     cause: Option<checkpoint_cause::CauseSink>,
@@ -458,8 +401,6 @@ async fn spawn_detached<T: Send + 'static>(
     join_detached(joined)
 }
 
-/// Lock the writing connection and roll back any dangling transaction; every caller on the
-/// writing connection uses this — one left active affects read visibility in WAL mode.
 async fn run_readonly_query(
     conn: &store::Connection,
     sql: &str,
@@ -495,15 +436,12 @@ const OPEN_LOCK_RETRY_ATTEMPTS: usize = 10;
 
 const OPEN_LOCK_RETRY_DELAY: Duration = Duration::from_millis(500);
 
-/// The retry policy [`Connection::open`] applies to the open-time store lock: ten retries half a
-/// second apart, i.e. five seconds of absorbing a previous process's lock.
+/// The open-time store lock policy: ten retries half a second apart, five seconds of absorbing a
+/// previous process's lock.
 ///
-/// A test binary may shorten it through [`ENV_OPEN_LOCK_RETRIES`] and [`ENV_OPEN_LOCK_RETRY_MS`]
-/// together, and nothing else can: the reader below is compiled only into a test binary. That is
-/// what lets the boot child of `db::store_lock_check`'s held-store test — a re-execution of the test
-/// binary, so this code is its own — prove the refusal without waiting out the production five
-/// seconds, while the retry logic itself stays exercised at its real policy by the seam's own unit
-/// test.
+/// Only a test binary may shorten it, through [`ENV_OPEN_LOCK_RETRIES`] and
+/// [`ENV_OPEN_LOCK_RETRY_MS`] together, so `db::store_lock_check`'s held-store test need not wait
+/// out the production five seconds.
 fn open_lock_retry_policy() -> (usize, Duration) {
     #[cfg(test)]
     if let Some(policy) = test_open_lock_retry_policy() {
@@ -530,39 +468,28 @@ fn test_open_lock_retry_policy() -> Option<(usize, Duration)> {
 }
 
 /// Step prefix of [turso_core]'s locking-error variant as it survives into the message: the
-/// variant's `Display` prefix (`Locking error:`) plus the failing step. It covers the two steps
-/// that take the open-time lock and excludes the variant's other uses, which take no lock.
-/// `turso_sdk_kit` collapses the typed variant into a plain string, so a step prefix is the most a
+/// variant's `Display` prefix plus the failing step, covering the two steps that take the open-time
+/// lock. `turso_sdk_kit` collapses the variant into a plain string, so a step prefix is the most a
 /// predicate can key on. [turso_core]: https://github.com/tursodatabase/turso
 const LOCK_STEP_PREFIX: &str = "Locking error: Failed locking";
 
-/// The engine's wording for a lock contended by another process, where the conflict reaches it as
-/// `ErrorKind::WouldBlock` (`F_SETLK` → `EAGAIN`).
+/// The engine's wording for a lock contended by another process (`F_SETLK` → `EAGAIN`).
 const LOCK_CONTENTION_MARKER: &str = "File is locked by another process";
 
-/// Windows' contention code, as it reaches us inside the engine's message.
-/// `LockFileEx` reports `ERROR_LOCK_VIOLATION` (33), which std maps to `Uncategorized` rather than
-/// `WouldBlock`, so the engine echoes the OS text: `"Failed locking file, <localised OS text> (os
-/// error 33)"`. The text is localised and the code is not — and 33 is what std's `try_lock`
-/// matches.
+/// Windows' contention code as it reaches us inside the engine's message. `LockFileEx` reports
+/// `ERROR_LOCK_VIOLATION` (33), which std maps to `Uncategorized` rather than `WouldBlock`, so the
+/// engine echoes the localised OS text — the text is localised, the code is not.
 const WINDOWS_LOCK_VIOLATION_CODE: &str = "(os error 33)";
 
 /// Whether an error is the transient open-time store lock from
 /// [turso_core](https://github.com/tursodatabase/turso).
 ///
 /// [`store::Database::open`] takes a whole-file fcntl `F_SETLK` `F_WRLCK` record lock on the files
-/// it opens read-write — main and `-wal` (wal_guard's lock rule) — and `busy_timeout` does **not**
-/// cover it: that governs per-statement waits only.
-///
-/// The conjunction of [`LOCK_STEP_PREFIX`] and one contention token is load-bearing both ways: the
-/// step alone would retry uncontended lock failures and call them contention, the `WouldBlock`
-/// wording alone would never match on Windows. `Busy("database is locked")` and table-level locks
-/// are never this.
-///
-/// Guarded asymmetrically: `db::store_lock_check` drives a real contended open, so the Unix half
-/// fails loudly on a wording change while the Windows token has no witness. The opt-in IOCP backend
-/// is covered only half-way — its main-file path emits a localised message with neither prefix nor
-/// code — so that vfs would disable the retry.
+/// it opens read-write — main and `-wal` (wal_guard's lock rule) — which `busy_timeout` does
+/// **not** cover; that governs per-statement waits only. Both halves of the conjunction are
+/// load-bearing: the step alone would retry uncontended failures, the `WouldBlock` wording alone
+/// would never match on Windows, and only `db::store_lock_check` witnesses the Unix half.
+/// `Busy("database is locked")` and table-level locks are never this.
 fn is_open_time_lock_error(err: &turso::Error) -> bool {
     let turso::Error::Error(msg) = err else {
         return false;
@@ -571,9 +498,6 @@ fn is_open_time_lock_error(err: &turso::Error) -> bool {
         && (msg.contains(LOCK_CONTENTION_MARKER) || msg.contains(WINDOWS_LOCK_VIOLATION_CODE))
 }
 
-/// True when `e` or any cause beneath it is the open-time store lock — another
-/// instance holds a store this process is trying to open. Store bring-up records its
-/// refusal through this; the repair path decides through [`is_actionable_signal`].
 pub(crate) fn is_store_lock_error(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         cause
@@ -582,24 +506,23 @@ pub(crate) fn is_store_lock_error(e: &anyhow::Error) -> bool {
     })
 }
 
-/// True when `e` or any cause beneath it is a store (Turso) failure — the database
-/// itself could not serve the operation, as opposed to a verdict about the data.
+/// True when `e` or any cause beneath it is a store (Turso) failure — the database itself could not
+/// serve the operation, as opposed to a verdict about the data.
 pub(crate) fn is_store_error(e: &anyhow::Error) -> bool {
     e.chain()
         .any(|cause| cause.downcast_ref::<turso::Error>().is_some())
 }
 
-/// A store that exists but is not positively recognised as usable: the service
-/// refuses to start and leaves its files exactly as they are — nothing created,
-/// modified, renamed or deleted, no schema, migration or admin account built.
+/// A store that exists but is not positively recognised as usable: the service refuses to start and
+/// leaves its files exactly as they are — nothing created, modified, renamed or deleted, no schema,
+/// migration or admin account built.
 #[derive(Debug)]
 pub(crate) struct StoreRefusal {
     pub store: &'static str,
     pub db_path: std::path::PathBuf,
     pub reason: String,
     /// True when the refusal is an environment condition (unreadable file, resource exhaustion,
-    /// permissions) rather than evidence about the store's contents: it is recorded as
-    /// environment-caused, never as damage.
+    /// permissions), recorded as environment-caused, never as damage.
     pub environment: bool,
 }
 
@@ -634,9 +557,9 @@ impl std::fmt::Display for StoreRefusal {
 impl std::error::Error for StoreRefusal {}
 
 /// Retries `attempt` only for the transient open-time store lock ([`is_open_time_lock_error`] is
-/// the sole test): the previous process still holds the store locks briefly during a self-update
-/// restart, and this bounded retry absorbs that race without masking any other open failure.
-/// `attempts` counts retries *after* the first try, so total tries are `attempts + 1`.
+/// the sole test): a previous process holds the locks briefly during a self-update restart, and a
+/// bounded retry absorbs that race without masking any other failure. `attempts` counts retries
+/// *after* the first try.
 async fn with_open_lock_retry<T, F, Fut>(
     attempts: usize,
     delay: Duration,
@@ -668,9 +591,6 @@ where
     }
 }
 
-/// Which connection an access runs on. The two places differ in that and nothing else: the same
-/// detached task, the same panic propagation, the same handling of a cancelled task (see
-/// [`join_detached`]) — one runner keeps a read and an upkeep read from drifting apart.
 enum Place {
     Read,
     Writer,
@@ -681,8 +601,8 @@ impl Connection {
         let path_str = path
             .to_str()
             .with_context(|| format!("database path must be UTF-8: {}", path.display()))?;
-        // The store handle comes from the connection layer, which opens with the
-        // string form of EXPERIMENTAL_FEATURES (see `experimental_database_opts`).
+        // The store handle comes from the connection layer, which opens with the string form of
+        // EXPERIMENTAL_FEATURES (see `experimental_database_opts`).
         let (attempts, delay) = open_lock_retry_policy();
         let db = with_open_lock_retry(attempts, delay, || async {
             store::Database::open(path_str).await
@@ -692,14 +612,11 @@ impl Connection {
         let db = Arc::new(db);
         let conn = db.connect()?;
         conn.busy_timeout(BUSY_TIMEOUT);
-        // In-memory temp storage (turso's TempStore::Memory): every intermediate query structure —
-        // RETURNING buffers, ORDER BY/LIMIT heap sorts, DISTINCT, IN-subqueries, compound SELECTs,
-        // window functions, CREATE INDEX, sorter/hash-join spills — stays in RAM and never touches
-        // a temp dir. turso_core's tempdir creation has no parent-creation and no fallback, and
-        // resolves through $TMPDIR, which the instance pins to its private root: a missing root
-        // used to fail every eager-temp statement with "I/O error (tempdir): entity not found". An
-        // engine that rejects the PRAGMA fails this open loudly instead of regressing to
-        // disk-backed temp.
+        // In-memory temp storage: every intermediate query structure stays in RAM. turso_core's
+        // tempdir creation has no parent-creation and no fallback and resolves through $TMPDIR,
+        // which the instance pins to its private root, so a missing root fails every eager-temp
+        // statement. An engine that rejects the PRAGMA fails this open loudly rather than
+        // regressing to disk-backed temp.
         conn.execute("PRAGMA temp_store = MEMORY;", ())
             .await
             .context("failed to set in-memory temp storage (PRAGMA temp_store = MEMORY)")?;
@@ -708,8 +625,8 @@ impl Connection {
             has_dangling_tx: Arc::new(AtomicBool::new(false)),
             tx_task: Arc::new(std::sync::Mutex::new(None)),
             db_path: Arc::from(path),
-            // The store handle is kept so every connection of this store is made from
-            // this one open store — never a second open of its file (wal_guard's rule).
+            // Every connection of this store is made from this one open store — never a second open
+            // of its file (wal_guard's rule).
             db: Arc::clone(&db),
             readers: Arc::new(ReaderPool::new(db)),
         })
@@ -730,52 +647,44 @@ impl Connection {
         })
     }
 
-    /// Let this store's connections serve reads.
-    ///
-    /// Called once the store is final — after anything that can replace or rebuild its file — and
-    /// never for a store a reader must not be made from (the log store has no reader pool). Costs
-    /// nothing: readers are created by the first read that needs one.
-    ///
-    /// Later maintenance that rebuilds a schema object takes the readers out of service itself
-    /// ([`Self::quiet_readers`]) rather than resting on no read having happened yet.
+    /// Let this store's connections serve reads: called once the store is final — after anything
+    /// that can replace or rebuild its file — and never for a store a reader must not be made from
+    /// (the log store has no reader pool). Later maintenance that rebuilds a schema object takes
+    /// the readers out of service itself ([`Self::quiet_readers`]).
     fn enable_readers(&self) {
         self.readers.enable();
     }
 
-    /// Take the readers out of service for work that must not run while one is in use — a schema
-    /// object dropped and recreated under a reader's own snapshot — returning `None` when they did
-    /// not fall idle within [`READERS_IDLE_WAIT`]; the caller then leaves that work for a later
-    /// round. While the guard is held reads are served by the writing connection and the readers
-    /// are closed. Dropping it puts them back — unless the store released them for good
-    /// ([`Self::release_readers`]), which a late guard must not undo.
+    /// Take the readers out of service for work that must not run while one is in use (a schema
+    /// object dropped and recreated under a reader's snapshot), returning `None` when they did not
+    /// fall idle within [`READERS_IDLE_WAIT`] so the caller leaves that work for a later round.
+    /// While the guard is held reads go through the writing connection. Dropping it puts them back,
+    /// unless the store released them for good ([`Self::release_readers`]).
     async fn quiet_readers(&self) -> Option<QuietReaders> {
         self.readers.quiet().await
     }
 
-    /// Release the readers for good, before the exit round's checkpoint runs on the writing
-    /// connection. The writing connection is never dropped, so this is what makes sure no reader
-    /// holds a reading position when that checkpoint tries to truncate the WAL. A reader that
-    /// misses [`READERS_IDLE_WAIT`] is left to the runtime: the checkpoint then answers "blocked",
-    /// which the exit round expects rather than a failure.
+    /// Release the readers for good before the exit round's checkpoint runs on the writing
+    /// connection, which is never dropped: this keeps a reader from holding a reading position when
+    /// that checkpoint truncates the WAL. A reader that misses [`READERS_IDLE_WAIT`] is left to the
+    /// runtime, and the checkpoint answers "blocked" — expected, not a failure.
     pub(crate) async fn release_readers(&self) {
         self.readers.release().await;
     }
 
-    /// Lock the writing connection and roll back any dangling transaction — the entry both read and
-    /// write callers on it use.
     async fn lock_and_cleanup(&self) -> tokio::sync::MutexGuard<'_, store::Connection> {
         Self::lock_and_cleanup_owned(&self.conn, &self.has_dangling_tx, &self.tx_task).await
     }
 
-    /// Owned-handle variant of [`Self::lock_and_cleanup`] for the detached task in
-    /// [`Self::run_detached`].
+    /// Owned-handle variant of [`Self::lock_and_cleanup`] for [`Self::run_detached`].
     ///
     /// A transaction left open MUST be rolled back before the connection is reused: the engine
     /// keeps its written pages in that connection's page cache, and a WAL checkpoint refuses to
-    /// clear a cache with dirty pages (`Failed to clear page cache: Dirty { pgno: … }`) — every
-    /// later write then fails. Both sources are covered: the deferred arm ([`TxGuard::drop`],
-    /// [`Self::begin_tx`]) and the connection's autocommit state. A failed rollback keeps the arm
-    /// set so the next access retries it; `tx_task` is cleared whenever nothing is left open.
+    /// clear a cache with dirty pages (`Failed to clear page cache: Dirty { pgno: … }`), after
+    /// which every later write fails. Both sources are covered: the deferred arm
+    /// ([`TxGuard::drop`], [`Self::begin_tx`]) and the connection's autocommit state. A failed
+    /// rollback keeps the arm set so the next access retries; `tx_task` is cleared whenever
+    /// nothing is left open.
     async fn lock_and_cleanup_owned<'a>(
         conn: &'a tokio::sync::Mutex<store::Connection>,
         has_dangling_tx: &'a AtomicBool,
@@ -783,9 +692,9 @@ impl Connection {
     ) -> tokio::sync::MutexGuard<'a, store::Connection> {
         let guard = conn.lock().await;
         let armed = has_dangling_tx.swap(false, Ordering::SeqCst);
-        // The engine's autocommit state decides: `true` means nothing is open, so a
-        // stale arm is only cleared — a doomed ROLLBACK would keep the arm set for every
-        // later access. The same rule the `query_only` reset in `query_readonly` uses.
+        // The engine's autocommit state decides: `true` means nothing is open, so a stale arm is
+        // only cleared — a doomed ROLLBACK would keep the arm set for every later access. The same
+        // rule the `query_only` reset in `query_readonly` uses.
         if guard.is_autocommit() {
             *tx_task.lock().unwrap_poison() = None;
         } else {
@@ -812,14 +721,12 @@ impl Connection {
         guard
     }
 
-    /// Drive a statement op to completion even if the caller's future is dropped mid-await (a
-    /// `select!` shutdown cut, a task abort, a timeout): the op runs in a DETACHED task, so a
-    /// dropped caller abandons only the RESULT.
+    /// Drive a statement op to completion in a DETACHED task even if the caller's future is dropped
+    /// mid-await: a dropped caller abandons only the RESULT.
     ///
-    /// Mandatory: dropping a future mid-statement leaves the writing connection's pager state
-    /// inconsistent — a cache-published page whose read never completes makes every later read of
-    /// that page wait on a yield nothing will wake (turso's yields assume a fiber scheduler; the
-    /// tokio wrapper has none), hanging every later op process-wide.
+    /// Mandatory: dropping a future mid-statement leaves the pager state inconsistent — a
+    /// cache-published page whose read never completes makes every later read of it wait on a yield
+    /// nothing will wake (turso's yields assume a fiber scheduler), hanging every later op.
     async fn run_detached<T, F>(&self, op: F) -> turso::Result<T>
     where
         T: Send + 'static,
@@ -833,9 +740,8 @@ impl Connection {
         self.run_detached_capturing(op, None).await
     }
 
-    /// [`Self::run_detached`] with an engine-cause sink: the sink arms the engine-cause capture for
-    /// the op's own polls (see [`checkpoint_cause`]), so the captured reason belongs to this call
-    /// and no other.
+    /// [`Self::run_detached`] with a cause sink armed for the op's own polls (see
+    /// [`checkpoint_cause`]), so the captured reason belongs to this call alone.
     async fn run_detached_capturing<T, F>(
         &self,
         op: F,
@@ -860,19 +766,18 @@ impl Connection {
         spawn_detached(task, cause.cloned()).await
     }
 
-    /// Upsert one row without the engine's `INSERT ... ON CONFLICT ... DO UPDATE` form:
-    /// `update_sql` runs first, and when it matched no row `insert_sql` creates one.
+    /// Upsert one row: `update_sql` runs first, and when it matched no row `insert_sql` creates
+    /// one.
     ///
-    /// `insert_sql` must be an `INSERT ... ON CONFLICT ... DO NOTHING`, so a row created by another
-    /// writer in between is not an error; that insert reports zero rows and the update runs once
-    /// more, so the caller's values win. `update_params` is a closure because the update can run
-    /// twice. For an atomic pair use [`TxGuard::upsert_row`], never this — it would re-lock the
-    /// mutex the guard holds.
+    /// `insert_sql` must be `INSERT ... ON CONFLICT ... DO NOTHING`, so a row created by another
+    /// writer in between is not an error; it then reports zero rows and the update runs once more —
+    /// hence `update_params` is a closure. For an atomic pair use [`TxGuard::upsert_row`], never
+    /// this.
     ///
-    /// The engine's own upsert form is unusable under change capture (`PRAGMA
-    /// capture_data_changes_conn`): its `DO UPDATE` branch aborts with a record-decode error, and
-    /// the precise condition is not isolated. A caller wrapping this error must render the whole
-    /// `anyhow` chain (`?e`, `{:#}`) — `%e` hides it.
+    /// The engine's own upsert form is unusable under change capture
+    /// (`PRAGMA capture_data_changes_conn`): its `DO UPDATE` branch aborts with a record-decode
+    /// error, and the precise condition is not isolated. A caller wrapping this error must render
+    /// the whole `anyhow` chain (`?e`, `{:#}`) — `%e` hides it.
     pub async fn upsert_row<U, I>(
         &self,
         update_sql: &str,
@@ -926,12 +831,10 @@ impl Connection {
             .await
     }
 
-    /// Execute a **change** that reads its own result back — an `INSERT` or `UPDATE ... RETURNING`,
-    /// or a change whose result the caller needs. This is the change entry that hands rows back:
-    /// the direction of a call is never inferred from its name, so a change through [`Self::query`]
-    /// is a bug (a reader refuses it loudly) while a read through this one takes the writing
-    /// connection. The engine's `execute` discards rows, and reading a change's own result in the
-    /// same statement settles a read-then-act sequence. The statement is prepared per call;
+    /// Execute a **change** that reads its own result back — an `INSERT` or `UPDATE ... RETURNING`
+    /// — which settles a read-then-act sequence in one statement; the engine's `execute` discards
+    /// rows. A change through [`Self::query`] is a bug (a reader refuses it loudly), while a read
+    /// through this one takes the writing connection. Prepared per call;
     /// [`Self::execute_rows_cached`] is for invariant SQL text.
     pub async fn execute_rows(
         &self,
@@ -941,8 +844,6 @@ impl Connection {
         self.query_at(Place::Writer, sql, params).await
     }
 
-    /// [`Self::execute_rows`] through the prepared-statement cache (see [`Self::query_cached`] for
-    /// the contract).
     pub async fn execute_rows_cached(
         &self,
         sql: &str,
@@ -951,8 +852,8 @@ impl Connection {
         self.query_cached_at(Place::Writer, sql, params).await
     }
 
-    /// Execute a **change** that reads its own result back and must produce exactly one
-    /// row — [`Self::execute_rows`] with [`Self::query_row`]'s no-row semantics.
+    /// Execute a **change** that reads its own result back and must produce exactly one row —
+    /// [`Self::execute_rows`] with [`Self::query_row`]'s no-row semantics.
     pub async fn execute_one<T, E>(
         &self,
         sql: &str,
@@ -981,20 +882,16 @@ impl Connection {
         optional_row(self.execute_one(sql, params, map).await)
     }
 
-    /// Begin a transaction and return a guard that keeps the writing connection locked until the
-    /// transaction is committed or rolled back.
+    /// Begin a transaction; the guard keeps the writing connection locked until it ends.
     pub async fn begin_tx(&self) -> turso::Result<TxGuard<'_>> {
         let conn = self.lock_and_cleanup().await;
-        // Arm the flag BEFORE `BEGIN` is awaited: this statement runs in the caller's
-        // future, so an error, a dropped future (cancel, timeout, shutdown cut) or a
-        // panic would otherwise leave the transaction open with nothing armed.
+        // Arm the flag BEFORE `BEGIN` is awaited: this statement runs in the caller's future, so an
+        // error, a dropped future or a panic would otherwise leave a transaction unarmed.
         self.has_dangling_tx.store(true, Ordering::SeqCst);
         conn.execute("BEGIN", ()).await?;
-        // Only now is this task the holder of a transaction, and no await separates the
-        // successful `BEGIN` from this store — so a failure, dropped future or panic
-        // before this point cannot record a task as holding one. Unchanged until the
-        // guard clears it, so this task's reads are refused for as long as the
-        // transaction is open instead of being served by a reader behind its back.
+        // No await separates the successful `BEGIN` from this store, so nothing before it can
+        // record a task as the holder. Set until the guard clears it: this task's reads are refused
+        // while the transaction is open instead of being served by a reader behind its back.
         *self.tx_task.lock().unwrap_poison() = tokio::task::try_id();
         self.has_dangling_tx.store(false, Ordering::SeqCst);
         Ok(TxGuard {
@@ -1004,8 +901,6 @@ impl Connection {
         })
     }
 
-    /// Execute a read, returning all matching rows: on a reader when the store has one
-    /// free, on the writing connection otherwise (see [`Self::run_read`]).
     pub async fn query(
         &self,
         sql: &str,
@@ -1047,14 +942,10 @@ impl Connection {
         }
     }
 
-    /// Run a read on whichever connection serves reads. A read that belongs to a transaction is
-    /// served by that transaction: when the calling task holds the open transaction here the read
-    /// is refused ([`TRANSACTION_READ_REFUSAL`]) — it must go through the transaction's own
-    /// [`TxGuard`], or a reader would serve it and miss what the transaction wrote. Any other
-    /// task's read is unrelated and served. Otherwise a reader serves it when one is free, falling
-    /// back to the writing connection when the store has no readers, when they could not be
-    /// created, and while they are out of service: the fallback is deliberate, readers being a
-    /// latency optimisation and never a new failure mode.
+    /// Run a read on whichever connection serves reads: a reader when one is free, else the writing
+    /// connection — no readers, none creatable, or out of service. The fallback is deliberate,
+    /// readers being a latency optimisation and never a new failure mode. A read from the task
+    /// holding the open transaction is refused ([`TRANSACTION_READ_REFUSAL`]).
     async fn run_read<T, F>(&self, sql: &str, op: F) -> turso::Result<T>
     where
         T: Send + 'static,
@@ -1072,14 +963,10 @@ impl Connection {
         self.run_detached(op).await
     }
 
-    /// Refuse a read issued by the task holding the open transaction on this connection — that is
-    /// the transaction's own work and must be read through its [`TxGuard`].
-    ///
-    /// Reads from any other task are unrelated, and the transaction's work cannot be served any
-    /// other way: its uncommitted writes are visible only on it.
-    ///
-    /// The hole this leaves: a read issued by a task the transaction's work *spawned* is not the
-    /// same task, so it is served as an unrelated read (committed state only).
+    /// Refuse a read issued by the task holding the open transaction: that is the transaction's own
+    /// work and must be read through its [`TxGuard`], its uncommitted writes being visible only
+    /// there. A read from a task it *spawned* is served as an unrelated read (committed state
+    /// only).
     fn refuse_transaction_read(&self) -> turso::Result<()> {
         // `try_id`: a caller outside a task (`block_on` — the debug CLI, a test body) has no id,
         // and its reads are not the transaction's own work.
@@ -1092,20 +979,13 @@ impl Connection {
 
     /// Execute a read-only query with engine-level write enforcement.
     ///
-    /// On a reader the enforcement is the connection's own state: created `PRAGMA query_only = 1`
-    /// for its whole life, and the reader entry refuses the forms that switch does not cover, so
-    /// nothing is set, reset or carried over between uses.
+    /// On a reader that is its own `PRAGMA query_only = 1`, held for life. On the writing
+    /// connection the pragma is set and reset under one hold of the mutex, panic-guarded; a panic
+    /// there or a failed rollback flags `has_dangling_tx` so the next access retries. Either way
+    /// the connection keeps `query_only=1` — loud, never auto-recovered.
     ///
-    /// On the writing connection (the log store, or the reader fallback) the pragma is set, the
-    /// query runs and it is reset to `0` under one hold of the connection mutex, on every outcome
-    /// (including an engine panic) and panic-guarded. A panic there, or a failure to roll a leaked
-    /// transaction back, flags `has_dangling_tx` so the next access retries; a plain `query_only=0`
-    /// failure only surfaces an error. Either way the connection keeps `query_only=1` — loud, never
-    /// auto-recovered.
-    ///
-    /// The result is bounded to `row_limit` rows using LIMIT+1 semantics (exactly `row_limit` rows
-    /// is NOT truncated). Forms are refused identically on either connection ([`reader_refusal`]),
-    /// so a raw client cannot do on the fallback what a reader turns away.
+    /// The result is bounded to `row_limit` rows (exactly `row_limit` is NOT truncated). Forms are
+    /// refused identically on either connection ([`reader_refusal`]).
     pub(crate) async fn query_readonly(
         &self,
         sql: &str,
@@ -1113,9 +993,8 @@ impl Connection {
         row_limit: usize,
     ) -> turso::Result<ReadonlyRows> {
         self.refuse_transaction_read()?;
-        // Checked before the path is chosen, so a statement a reader refuses is refused
-        // at once; the reader entry applies the same guard for reads that do not come
-        // through here ([`ReaderLease::run`]), which keeps the verdict identical.
+        // Checked before the path is chosen, so a refused statement is refused at once; the reader
+        // entry applies the same guard for reads not coming through here ([`ReaderLease::run`]).
         if let Some(refusal) = reader_refusal(sql) {
             return Err(turso::Error::Error(refusal));
         }
@@ -1138,12 +1017,10 @@ impl Connection {
                     AssertUnwindSafe(run_readonly_query(conn, &owned, params, row_limit))
                         .catch_unwind()
                         .await;
-                // Always restore the writing connection (query_only off, autocommit) so instance
-                // writes are never left disabled: the `query_only` reset first, then a
-                // transaction-control statement a raw IPC client could send — not re-validated
-                // instance-side — is rolled back, since an open transaction here would poison
-                // subsequent writes. Panic-guarded: an engine panic must not unwind leaving
-                // query_only=1.
+                // Always restore the writing connection (query_only off, autocommit) so writes are
+                // never left disabled: the reset first, then a transaction-control statement a raw
+                // IPC client could send — an open transaction here would poison later writes.
+                // Panic-guarded: an engine panic must not unwind leaving query_only=1.
                 let (reset, tx_reset) = match AssertUnwindSafe(async {
                     let reset = conn.execute("PRAGMA query_only = 0;", ()).await;
                     let tx_reset = if conn.is_autocommit() {
@@ -1160,7 +1037,7 @@ impl Connection {
                     Err(payload) => {
                         // The reset panicked: connection state unknown. Flag it so the next
                         // `lock_and_cleanup` attempts a rollback, and surface the error rather than
-                        // leaving instance writes silently blocked.
+                        // leaving writes silently blocked.
                         dangling.store(true, Ordering::SeqCst);
                         return Err(turso::Error::Error(format!(
                             "the database engine panicked while resetting the read-only query state: {}",
@@ -1200,8 +1077,6 @@ impl Connection {
         .await
     }
 
-    /// Core query logic shared by [`Connection::query`] and [`TxGuard::query`].
-    /// Operates on an already-locked connection. Collects all rows into a `Vec`.
     async fn query_impl(
         conn: &store::Connection,
         sql: &str,
@@ -1211,8 +1086,8 @@ impl Connection {
         drain_rows(rows).await
     }
 
-    /// Execute a read-only query, mapping each row: a `Vec` of results, so callers
-    /// handle per-row errors individually. Operates on an already-locked connection.
+    /// Execute a read-only query, mapping each row: a `Vec` of results, so callers handle per-row
+    /// errors individually. Operates on an already-locked connection.
     pub async fn query_map<T, E>(
         &self,
         sql: &str,
@@ -1242,8 +1117,6 @@ impl Connection {
         strict_collect(self.query_map(sql, params, map).await?)
     }
 
-    /// Execute a read that returns exactly one row, on a reader when the store has one free (see
-    /// [`Self::run_read`]).
     pub async fn query_row<T, E>(
         &self,
         sql: &str,
@@ -1307,16 +1180,14 @@ impl Connection {
         map_first_row(rows, map).await
     }
 
-    /// Execute a read, returning all matching rows, through the connection's prepared-statement
-    /// cache. Served by a reader when the store has one free (see [`Self::run_read`]); a change
-    /// with rows to hand back goes through [`Self::execute_rows_cached`].
+    /// Read all matching rows through the prepared-statement cache.
     ///
     /// # Cache contract
     ///
-    /// Only SQL whose full text is invariant across calls — string literals or compile-time
-    /// constants — may be routed here. turso caches compiled programs per connection keyed by the
-    /// exact text and never evicts them, so per-call-composed fragments (dynamic IN-lists,
-    /// interpolated limits, user SQL) keep the plain prepare-per-call path.
+    /// Only SQL whose full text is invariant across calls may be routed here. turso caches compiled
+    /// programs per connection keyed by the exact text and never evicts them, so per-call-composed
+    /// fragments (dynamic IN-lists, interpolated limits, user SQL) keep the plain prepare-per-call
+    /// path.
     pub async fn query_cached(
         &self,
         sql: &str,
@@ -1338,8 +1209,6 @@ impl Connection {
         .await
     }
 
-    /// Core query logic shared by [`Connection::query_cached`]: an already-locked
-    /// connection, statement from turso's per-connection cache, all rows collected.
     async fn query_cached_impl(
         conn: &store::Connection,
         sql: &str,
@@ -1350,8 +1219,6 @@ impl Connection {
         drain_rows(rows).await
     }
 
-    /// Map every row, failing on the first per-row error (unlike [`Self::query_map`]), through the
-    /// cached path (see [`Self::query_cached`]).
     pub async fn query_map_strict_cached<T, E>(
         &self,
         sql: &str,
@@ -1366,8 +1233,6 @@ impl Connection {
         strict_collect(map_rows(&rows, map))
     }
 
-    /// Execute a read that returns exactly one row, through the cached path (see
-    /// [`Self::query_cached`] for the contract).
     async fn query_row_cached<T, E>(
         &self,
         sql: &str,
@@ -1388,9 +1253,6 @@ impl Connection {
         .await
     }
 
-    /// Execute a query that returns zero or one row, through the cached path (see
-    /// [`Self::query_cached`] for the contract); the no-row case folds to `Ok(None)` via
-    /// [`optional_row`].
     pub async fn query_optional_cached<T, E>(
         &self,
         sql: &str,
@@ -1404,41 +1266,31 @@ impl Connection {
         optional_row(self.query_row_cached(sql, params, map).await)
     }
 
-    /// Force a WAL checkpoint with TRUNCATE mode — the raw, UNGATED engine call.
+    /// Force a WAL checkpoint with TRUNCATE mode — the raw, UNGATED engine call. Folds the WAL into
+    /// the main file for a clean handoff before a hard exit; committed data is already durable. On
+    /// a non-WAL database it is a no-op (the row reports `log == checkpointed == -1`).
     ///
-    /// Writes all pending WAL content to the main file and truncates the WAL. Run before hard
-    /// process termination (e.g. [`std::process::exit`] in self-update) for a clean handoff;
-    /// committed data is already fsync-durable at COMMIT. On a non-WAL database it is a no-op (the
-    /// row reports `log == checkpointed == -1`).
-    ///
-    /// The row is parsed into a [`CheckpointOutcome`], so a complete checkpoint is distinguishable
-    /// from a partial one (`log > checkpointed`). An attempt the engine could not run (blocked or
-    /// failed) never reaches that parse: it returns the engine's wordless row as an error carrying
-    /// the captured reason (see [`parse_checkpoint_row`]).
-    ///
-    /// A reclaiming checkpoint must pass [`crate::db::shrink_gate::shrink_allowed`] first; the
-    /// checkpoint rounds and the boot repair do.
+    /// A partial checkpoint shows as `log > checkpointed`; an attempt the engine could not run
+    /// returns an error carrying the captured reason. A reclaiming checkpoint must pass
+    /// [`crate::db::shrink_gate::shrink_allowed`] first.
     pub(crate) async fn checkpoint_ungated(&self) -> anyhow::Result<CheckpointOutcome> {
         self.run_checkpoint(CheckpointMode::Truncate).await
     }
 
     async fn run_checkpoint(&self, mode: CheckpointMode) -> anyhow::Result<CheckpointOutcome> {
-        // The compaction is upkeep on the writing connection, never on a reader (see [`Upkeep`]) —
-        // the periodic round issues its own through [`Maintenance`], and the two share this body
-        // through [`wal_checkpoint`].
+        // Upkeep on the writing connection, never on a reader: the periodic round issues its own
+        // through [`Maintenance`], and both share this body via [`wal_checkpoint`].
         wal_checkpoint(mode, |sql, cause| async move {
             self.upkeep().query_with_cause(&sql, (), Some(&cause)).await
         })
         .await
     }
 
-    /// Run PRAGMA quick_check to verify database integrity: b-tree page structure, NOT NULL and
-    /// CHECK constraints, and index cardinality. `Ok(())` or the first corruption message.
+    /// Run PRAGMA quick_check: b-tree structure, NOT NULL and CHECK constraints, index cardinality.
+    /// `Ok(())` or the first corruption message.
     ///
-    /// Read-only, but a full scan of the store's b-trees, so its cost scales with the store. On the
-    /// live installation this is what ordinary reads used to wait seconds behind — which is why
-    /// reads have readers now, and why this is upkeep that runs on whichever of the store's own
-    /// connections runs it ([`OwnConnection`]): [`Maintenance`] or the writing connection.
+    /// Read-only but a full b-tree scan, so its cost scales with the store: it is upkeep, run on
+    /// whichever of the store's own connections ([`OwnConnection`]), never on a reader.
     pub async fn quick_check(&self) -> anyhow::Result<()> {
         if let Some(problem) = self.quick_check_problems().await?.into_iter().next() {
             anyhow::bail!("Database integrity check failed: {problem}");
@@ -1447,20 +1299,11 @@ impl Connection {
     }
 }
 
-/// The store's own upkeep reads — the reads the store issues to itself.
-///
-/// The record of changes (CDC), the compaction the exit round and the boot repair run, the
-/// search-index repair and its probes, and the pre-shrink probe are all upkeep: they judge or
-/// maintain the store rather than serve a caller, and the compaction and repair must not run
-/// against a reader's reading position (the repair not beside live readers at all). One entry keeps
-/// those exceptions in one place, which is why the reading entries can say without exception that
-/// they serve reads on a reader.
-///
-/// The periodic round's compaction and integrity verification are **not** here: they run
-/// on [`Maintenance`] (see [`OwnConnection`]), so ordinary work never waits behind them.
-///
-/// Upkeep is **not** atomic with the change that follows it: each statement takes the
-/// writing connection and gives it back, so another task's change can land in between.
+/// The reads the store issues to itself: CDC, the compaction, the search-index repair and its
+/// probes, the pre-shrink probe. They judge or maintain the store rather than serve a caller, and
+/// must not run against a reader's reading position; the periodic round's compaction and
+/// verification run on [`Maintenance`] instead. Upkeep is **not** atomic with the change that
+/// follows it.
 #[derive(Clone, Copy)]
 pub(crate) struct Upkeep<'a>(&'a Connection);
 
@@ -1480,8 +1323,7 @@ impl Upkeep<'_> {
         self.0.query_at(Place::Writer, sql, params).await
     }
 
-    /// [`Self::query`] through the writing connection's prepared-statement cache (see
-    /// [`Connection::query_cached`] for the contract).
+    /// [`Self::query`] cached (see [`Connection::query_cached`] for the contract).
     pub(crate) async fn query_cached(
         &self,
         sql: &str,
@@ -1530,9 +1372,8 @@ impl Upkeep<'_> {
         Ok(map_rows(&rows, map))
     }
 
-    /// [`Self::query`] with an optional engine-cause sink armed for the read's own polls (see
-    /// [`checkpoint_cause`]) — used by the checkpoint, whose failure row cannot carry the engine's
-    /// reason.
+    /// [`Self::query`] with an optional cause sink (see [`checkpoint_cause`]) — the checkpoint's
+    /// failure row cannot carry the engine's reason.
     async fn query_with_cause(
         &self,
         sql: &str,
@@ -1551,26 +1392,14 @@ impl Upkeep<'_> {
     }
 }
 
-/// The store's maintenance connection — a second connection of the very store this handle has open
-/// (never a second open of its file), for the upkeep that judges or compacts the store without
-/// making ordinary work wait: the periodic round's checkpoint and its integrity verification (see
-/// [`crate::db::checkpoint`]).
+/// The store's maintenance connection — a second connection of the store this handle has open
+/// (never a second open of its file) for upkeep that judges or compacts it without making ordinary
+/// work wait: the periodic round's checkpoint and integrity verification.
 ///
-/// It is made for the round that uses it and dropped when that round ends, so between rounds the
-/// store carries the connections it carried before and nothing a long-lived extra connection could
-/// accumulate (schema, header, page cache) goes stale. Making it costs no new file descriptor and
-/// takes no lock of its own.
-///
-/// It is `query_only` for its whole life, which keeps "only the writing connection may change the
-/// store" structural rather than a discipline. Its three statements are unaffected: `PRAGMA
-/// page_count`, the compaction (`PRAGMA wal_checkpoint`, which writes nothing — a checkpoint's
-/// serialization is the engine's own WAL checkpoint lock, the one the writing connection's
-/// compaction takes) and `PRAGMA quick_check`.
-///
-/// A store that cannot give the round one of these ([`Connection::maintenance`]) has the round
-/// issue both statements on its writing connection instead — a fallback, not an end to its upkeep.
-/// The checkpoint can still meet live readers and writers, and the engine then answers it blocked
-/// exactly as it always has: retried, never a failure.
+/// Made for the round that uses it and dropped when it ends, and `query_only` for its whole life,
+/// which keeps "only the writing connection may change the store" structural. Its three statements
+/// are unaffected: `PRAGMA page_count`, the compaction (`PRAGMA wal_checkpoint`, which writes
+/// nothing) and `PRAGMA quick_check`.
 pub(crate) struct Maintenance {
     conn: Arc<store::Connection>,
     db_path: Arc<Path>,
@@ -1578,12 +1407,9 @@ pub(crate) struct Maintenance {
 
 impl Maintenance {
     /// Run one statement the store issues to itself on this connection: a DETACHED task, exactly as
-    /// [`Connection::run_detached`] runs the writing connection's, with `cause` armed for its polls
-    /// when given (see [`checkpoint_cause`]).
-    ///
-    /// The connection is this round's alone and carries no transaction to clean up — it is never
-    /// issued a `BEGIN` and could not commit one (it is `query_only`) — so the run needs neither a
-    /// lock nor the dangling-transaction step.
+    /// [`Connection::run_detached`] runs the writing connection's. The connection is this round's
+    /// alone and carries no transaction to clean up, so the run needs neither a lock nor the
+    /// dangling-transaction step.
     async fn run_statement(
         &self,
         sql: String,
@@ -1598,17 +1424,13 @@ impl Maintenance {
     }
 }
 
-/// A connection the store itself owns — the writing connection or [`Maintenance`] — as opposed to a
-/// reader, which serves a caller's read ([`ReaderLease`]). One body then serves the exit round
-/// (which owns the writing connection) and the periodic round (which owns the maintenance one).
-///
-/// A reader is deliberately not one of these: its snapshot could lag the frames the very next
-/// statement tries to fold. The connection is shared by reference across a round's awaits on
-/// spawned tasks, hence the `Send + Sync` supertrait and the `+ Send` on each returned future.
+/// A connection the store itself owns — the writing one or [`Maintenance`] — so one body serves the
+/// exit round and the periodic round. A reader is deliberately not one of these: its snapshot could
+/// lag the frames the very next statement tries to fold. The `Send + Sync` supertrait and the `+
+/// Send` futures follow from the connection being shared across a round's spawned awaits.
 pub(crate) trait OwnConnection: Send + Sync {
     fn own_query(&self, sql: &str) -> impl Future<Output = turso::Result<Vec<Row>>> + Send;
 
-    /// The compaction, in the mode `truncate` names (see [`crate::db::shrink_gate`]).
     fn checkpoint(
         &self,
         truncate: bool,
@@ -1616,9 +1438,8 @@ pub(crate) trait OwnConnection: Send + Sync {
 
     fn db_path(&self) -> &Path;
 
-    /// `PRAGMA quick_check`'s problem rows (see [`Connection::quick_check`]). The class-B repair
-    /// needs the full list: an overflow-aliasing row anywhere must veto the REINDEX even when an
-    /// earlier row names an index desync.
+    /// `PRAGMA quick_check`'s problem rows. The class-B repair needs the full list: an
+    /// overflow-aliasing row anywhere vetoes the REINDEX even when an earlier row names a desync.
     fn quick_check_problems(&self) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send {
         async move {
             let rows = self
@@ -1664,32 +1485,22 @@ impl OwnConnection for Maintenance {
 
 /// How many reader connections one store keeps.
 ///
-/// The floor is two: one slow read, or one whose caller has given up, must never by itself make the
-/// next read wait for a reader. The ceiling would be the engine's reading positions — the one thing
-/// here that could make a read fail where it used to succeed — and the engine settles it: a reader
-/// gets the highest read mark at or below its snapshot instead of one position per reader.
-///
-/// Accepted residual: were the engine to deny a reader a position anyway, it would surface as that
-/// one read's own engine error after the engine's own retry — never as a state change, never as a
-/// failure of the store.
-///
-/// The cost is per connection and accepted: each reader carries its own page cache (2000 pages, ~8
-/// MiB), its own prepared-statement cache and its own blocking connect. That is the price of reads
-/// that do not wait.
+/// The floor is two: one slow read, or one whose caller gave up, must never by itself make the next
+/// read wait. The engine settles the ceiling by giving a reader the highest read mark at or below
+/// its snapshot rather than one position per reader. A reader denied a position surfaces as that
+/// one read's engine error after the engine's own retry — never as a store failure. Cost per
+/// reader: its own page cache (2000 pages, ~8 MiB), statement cache and blocking connect — the
+/// price of reads that do not wait.
 const READER_CONNECTIONS: usize = 3;
 
-/// How long a connection waits on a lock another process holds before giving up with a busy error —
-/// the writing connection ([`Connection::open`]) and every read-only connection of a store
-/// ([`read_only_connection`]) alike.
+/// How long a connection waits on a lock another process holds before a busy error: the writing
+/// connection and every read-only one alike.
 const BUSY_TIMEOUT: Duration = Duration::from_mins(1);
 
-/// Connect one read-only connection of the open store `db` — a reader ([`ReaderPool`]) or
-/// [`Maintenance`] — with the settings they all get: the writing connection's busy timeout,
-/// in-memory temp storage (the missing-temp-root guarantee) and the read-only switch, set before
-/// any statement is prepared and never reset.
-///
-/// The engine's connect is blocking (it reads the header and page 1 and refreshes its stats), so it
-/// runs off the async worker pool. `what` names the connection in the failure text.
+/// Connect one read-only connection of the open store — a reader or [`Maintenance`] — with the
+/// settings they all get: the busy timeout, in-memory temp storage and the read-only switch, set
+/// before any statement is prepared and never reset. The engine's connect is blocking, so it runs
+/// off the async worker pool. `what` names the connection in the failure text.
 async fn read_only_connection(
     db: &store::Database,
     what: &str,
@@ -1706,14 +1517,9 @@ async fn read_only_connection(
     Ok(conn)
 }
 
-/// How long [`ReaderPool::quiet`] and [`ReaderPool::release`] wait for the readers to fall idle.
-///
 /// A reader serves one read at a time, so they fall idle in the time a read takes; a long wait
-/// means a read was abandoned by a caller that gave up, and giving up on the wait is what keeps a
-/// repair, and the exit round's checkpoint, from hanging behind it.
-///
-/// The pool carries it, so a check that holds a reader on purpose can shorten its own wait without
-/// touching this value.
+/// means a read was abandoned, and giving up on the wait is what keeps a repair, and the exit
+/// round's checkpoint, from hanging behind it.
 const READERS_IDLE_WAIT: Duration = Duration::from_secs(5);
 
 const TRANSACTION_READ_REFUSAL: &str = "a read issued while this task holds an open \
@@ -1721,19 +1527,15 @@ const TRANSACTION_READ_REFUSAL: &str = "a read issued while this task holds an o
      (TxGuard::query): a reader connection cannot see what the transaction has \
      written";
 
-/// PRAGMA names a **read-only** connection may run: the read-shaped pragmas of the
-/// inspection path, shared by the reader guard ([`reader_refusal`]) and the debug validator
-/// ([`crate::db::debug::validate_read_only`]) so the two cannot drift.
-///
+/// PRAGMA names a **read-only** connection may run: the read-shaped pragmas of the inspection path,
+/// shared by the reader guard ([`reader_refusal`]) and the debug validator so the two cannot drift.
 /// A mutating PRAGMA is not on the list, and a bracketed or quoted name is the name inside it
-/// ([`pragma_form`]) — the same one the validator's tokenizer hands over. On the inspection path
-/// this is defense-in-depth on top of the engine's read-only switch; on a reader connection it is
-/// what covers the pragmas that switch leaves unclassified (`PRAGMA wal_checkpoint` compacts the
-/// store file, `PRAGMA journal_mode` rewrites its header — neither is refused by it).
+/// ([`pragma_form`]).
 ///
-/// `foreign_key_check` is listed because this product issues it as a read; the engine does not know
-/// the name and answers with no rows, so it changes nothing. The engine's own foreign-key read is
-/// `foreign_key_list`, listed beside it.
+/// On a reader this covers the pragmas the engine's read-only switch leaves unclassified (`PRAGMA
+/// wal_checkpoint` compacts the store file, `PRAGMA journal_mode` rewrites its header).
+/// `foreign_key_check` is listed because the product issues it as a read; the engine answers it
+/// with no rows, so it changes nothing.
 pub(crate) const READER_PRAGMAS: &[&str] = &[
     "quick_check",
     "integrity_check",
@@ -1780,29 +1582,17 @@ const QUERY_BODY_PRAGMAS: &[&str] = &[
 /// The statement forms a reader connection refuses, as the reason to show, or `None` when the
 /// statement may run.
 ///
-/// A reader connection is read-only for its whole life: created with `PRAGMA query_only = 1`, never
-/// turned off, so the engine refuses every change it classifies as a write at prepare time. What
-/// the switch does **not** refuse is what this guard covers: transaction control
-/// (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`), `ATTACH`/`DETACH`, and the pragmas that
-/// write without being classified as writes (`PRAGMA wal_checkpoint`, `PRAGMA journal_mode`).
+/// A reader is created `PRAGMA query_only = 1` for life, so the engine refuses every write it
+/// classifies at prepare time. This covers what the switch does **not**: transaction control,
+/// `ATTACH`/`DETACH`, and the pragmas that write without being classified as writes.
 ///
 /// It is an allowlist ([`READER_PRAGMAS`]) plus a bounded prefix look at the leading form and at
-/// whether a pragma's body assigns to it ([`QUERY_BODY_PRAGMAS`]), not a classification pass over
-/// the SQL, so it also refuses reads it need not: a pragma absent from the list, and any assignment
-/// to a name the engine does not route as a query. Refusing a read costs an error message, never a
-/// guarantee, so the list errs that way on purpose.
+/// whether a pragma's body assigns to it ([`QUERY_BODY_PRAGMAS`]), not a classification pass, so it
+/// refuses some reads it need not — refusing costs an error message, never a guarantee. One verdict
+/// per statement, whichever connection serves it.
 ///
-/// One verdict per statement, whichever connection serves it: the reader entry applies this
-/// ([`ReaderLease::run`]) and so does the inspection path's writing-connection fallback
-/// ([`Connection::query_readonly`]), so a raw client cannot do on the fallback what a reader turns
-/// away. The narrowing that follows (a no-op setter like `PRAGMA page_size = 8192` is now refused
-/// there) is intended. The call form of a listed name is left to the engine: of the listed names
-/// only `page_size`, `user_version` and `schema_version` are settable, and none can change an
-/// initialized store through it.
-///
-/// The failure it prevents is a change that succeeds on a reader and is never recorded: change
-/// capture runs on the writing connection only, and the ticket chronicle (`ticket_chronicle`) is
-/// materialized from that record.
+/// It prevents a change that succeeds on a reader and is never recorded: change capture runs on the
+/// writing connection only, and the ticket chronicle is materialized from that record.
 pub(crate) fn reader_refusal(sql: &str) -> Option<String> {
     let (keyword, rest) = leading_form(sql);
     let upper = keyword.to_ascii_uppercase();
@@ -1819,8 +1609,7 @@ pub(crate) fn reader_refusal(sql: &str) -> Option<String> {
         let (name, args) = pragma_form(rest);
         let lower = name.to_ascii_lowercase();
         if !READER_PRAGMAS.contains(&lower.as_str()) {
-            // A name that resolved to nothing (`PRAGMA [wal_checkpoint`) is not one this guard can
-            // clear: name what was written instead of an empty pragma.
+            // A name that resolved to nothing: show what was written, not an empty pragma.
             let shown = if name.is_empty() {
                 rest.trim().trim_end_matches(';').trim_end()
             } else {
@@ -1859,8 +1648,8 @@ fn pragma_form(rest: &str) -> (&str, &str) {
     }
 }
 
-/// Split a statement's leading form: the leading word and the rest after it, with
-/// whitespace, statement separators and `--` / `/* */` comments skipped.
+/// Split a statement's leading form: the leading word and the rest after it, with whitespace,
+/// statement separators and `--` / `/* */` comments skipped.
 fn leading_form(sql: &str) -> (&str, &str) {
     let rest = skip_leading(sql);
     match rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
@@ -1869,9 +1658,9 @@ fn leading_form(sql: &str) -> (&str, &str) {
     }
 }
 
-/// Skip what the engine's parser skips before a statement: whitespace, statement separators and
-/// comments. The separators matter: the engine runs the statement after a leading `;`, so a guard
-/// that stopped at one would be bypassed by a single character.
+/// Skip what the engine's parser skips before a statement: whitespace, separators and comments. The
+/// separators matter — the engine runs the statement after a leading `;`, so a guard that stopped
+/// at one would be bypassed by a single character.
 fn skip_leading(sql: &str) -> &str {
     let mut rest = sql;
     loop {
@@ -1886,49 +1675,27 @@ fn skip_leading(sql: &str) -> &str {
     }
 }
 
-/// A store's reader connections: a small fixed set of read-only connections to the same open store,
-/// each serving one read at a time.
+/// A small fixed set of read-only connections to the same open store, each serving one read at a
+/// time, so reads no longer queue behind upkeep on the writing one.
 ///
-/// A read used to be issued on the writing connection and queue behind whatever else the store was
-/// doing — behind the periodic integrity verification it waited seconds, against an ordinary read
-/// cost of milliseconds.
-///
-/// # Discipline
-///
-/// * Every connection here comes from the already-open store
-///   ([`store::Database::connect`]): a store file is never opened a second time, because the
-///   engine holds a whole-file lock on it for the process's life and closing ANY descriptor
-///   for that file drops every record lock the process holds on it (see
-///   [`crate::db::wal_guard`]). The pool holds the store handle so it outlives them.
-/// * Readers are created on the first read that needs one, and only after
-///   [`Connection::enable_readers`], so opening a store pays nothing for readers it never uses.
-/// * Each reader is read-only for its whole life (see [`reader_refusal`]), and change
-///   capture is never enabled on one: the engine records a change on the connection that
-///   commits it, so the record is complete exactly because no change may be committed
-///   anywhere but the writing connection. A reader can also never be left with a
-///   transaction open — transaction control is one of the refused forms.
-///
-/// # What is accepted
-///
-/// * A read waits only while every reader is busy; one abandoned read holds one reader,
-///   never the pool, and a read may see the state as of just before another task's change
-///   commits — never older.
-/// * A reader's cache is its own and the engine clears it at the start of a read once it
-///   sees the journal has moved, so a read after a commit re-reads what it needs: slower
-///   than on the writing connection while the store is being written to.
-/// * A reading position can be refused to a reader in the engine's own terms (see the
-///   count's doc): the read then fails with the engine's own error after its own retry.
-/// * The pool's steady-state memory and the one-time cost of creating it.
+/// Every connection comes from the already-open store ([`store::Database::connect`]): a store file
+/// is never opened a second time, the engine holding a whole-file lock on it for the process's life
+/// and closing ANY descriptor for that file dropping every record lock on it (see
+/// [`crate::db::wal_guard`]). Each reader is read-only for life ([`reader_refusal`]) with change
+/// capture never enabled on one: the record is complete exactly because no change may be committed
+/// anywhere but the writing connection. Readers are created on the first read that needs one, and
+/// only after [`Connection::enable_readers`], so opening a store pays nothing for readers it never
+/// uses.
 struct ReaderPool {
     db: Arc<store::Database>,
     inner: tokio::sync::Mutex<ReaderPoolInner>,
     freed: tokio::sync::Notify,
-    /// Whether the readers are in service; reads are served by the writing connection while `false`
-    /// — before [`Connection::enable_readers`], while a repair holds the store quiet, and once the
+    /// Whether the readers are in service; reads go to the writing connection while `false` —
+    /// before [`Connection::enable_readers`], while a repair holds the store quiet, and once the
     /// store is on its way down.
     in_service: tokio::sync::watch::Sender<bool>,
-    /// Set by [`ReaderPool::release`], never cleared: keeps a repair's [`QuietReaders`] guard,
-    /// dropped after the release, from putting readers back in service during the exit sequence.
+    /// Set by [`ReaderPool::release`], never cleared: a late [`QuietReaders`] drop must not put
+    /// readers back in service during the exit sequence.
     released: AtomicBool,
 }
 
@@ -1966,15 +1733,14 @@ impl ReaderPool {
         }
     }
 
-    /// Put the readers in service (see [`Connection::enable_readers`]). `send_replace` rather than
-    /// `send`: the pool holds no receiver, and a `watch` sender refuses to send while none exists.
+    /// Put the readers in service. `send_replace` rather than `send`: the pool holds no receiver,
+    /// and a `watch` sender refuses to send while none exists.
     fn enable(&self) {
         self.in_service.send_replace(true);
     }
 
-    /// Hand out a reader for one read, creating the readers on first use, or `None` when
-    /// no reader can serve this read (not in service, creation failed, or they went out
-    /// of service while this call waited). The caller then uses the writing connection.
+    /// Hand out a reader for one read, creating them on first use, or `None` when no reader can
+    /// serve it (not in service, creation failed, or they went out of service meanwhile).
     async fn lease(self: &Arc<Self>) -> Option<ReaderLease> {
         let mut in_service = self.in_service.subscribe();
         loop {
@@ -1983,16 +1749,14 @@ impl ReaderPool {
             }
             {
                 let mut inner = self.inner.lock().await;
-                // Re-checked while holding the lock: the check above is stale by the time
-                // this call gets it, and a read that got past it after a quiet() drained
-                // the pool would create readers and run on one — exactly what quiet() is for.
+                // Re-checked under the lock: the check above is stale by now, and a read past it
+                // after a quiet() drained the pool would create readers and run on one.
                 if !*in_service.borrow() {
                     return None;
                 }
                 match inner.state {
                     Readers::Created => {}
-                    // Not retried: a creation that failed stays failed, and its reads keep being
-                    // served the way they were before the pool existed.
+                    // Not retried: a failed creation stays failed, its reads served as before.
                     Readers::Failed => return None,
                     Readers::Uncreated => match self.create_readers().await {
                         Ok(made) => {
@@ -2034,8 +1798,7 @@ impl ReaderPool {
     }
 
     /// Take the readers out of service and wait for them to fall idle, closing them so nothing they
-    /// hold predates the caller's work. `None` when they did not fall idle within
-    /// [`READERS_IDLE_WAIT`]: the caller then defers.
+    /// hold predates the caller's work. `None` when they did not within [`READERS_IDLE_WAIT`].
     async fn quiet(self: &Arc<Self>) -> Option<QuietReaders> {
         if !*self.in_service.borrow() || self.released.load(Ordering::SeqCst) {
             return Some(QuietReaders { pool: None });
@@ -2046,8 +1809,7 @@ impl ReaderPool {
                 pool: Some(Arc::clone(self)),
             })
         } else {
-            // Back in service — unless the store was released while this call waited: the release
-            // is final.
+            // Back in service — unless the store was released meanwhile: the release is final.
             if !self.released.load(Ordering::SeqCst) {
                 self.in_service.send_replace(true);
             }
@@ -2055,16 +1817,14 @@ impl ReaderPool {
         }
     }
 
-    /// Take the readers out of service for good (see [`Connection::release_readers`]).
     async fn release(self: &Arc<Self>) {
         self.released.store(true, Ordering::SeqCst);
         self.in_service.send_replace(false);
         let _ = self.drain_idle().await;
     }
 
-    /// Close the readers once every one is idle; `false` when they did not all fall idle within
-    /// [`READERS_IDLE_WAIT`]. A reader still out keeps its own connection (and reading position)
-    /// until the runtime drops it.
+    /// Close the readers once every one is idle; `false` when they did not all within
+    /// [`READERS_IDLE_WAIT`]. A reader still out keeps its connection until the runtime drops it.
     async fn drain_idle(&self) -> bool {
         let deadline = tokio::time::Instant::now() + READERS_IDLE_WAIT;
         loop {
@@ -2075,8 +1835,7 @@ impl ReaderPool {
                     Readers::Created => inner.idle.len() == READER_CONNECTIONS,
                 };
                 if all_idle {
-                    // A pool that had readers is back to having none: the next read creates them
-                    // again. A failed creation stays failed.
+                    // Back to having none: the next read creates them again.
                     inner.idle.clear();
                     if inner.state == Readers::Created {
                         inner.state = Readers::Uncreated;
@@ -2093,8 +1852,7 @@ impl ReaderPool {
         }
     }
 
-    /// Return a reader after a read. A reader given back after the pool was drained is closed
-    /// instead of kept: the drain is what emptied it.
+    /// Return a reader after a read; one given back after a drain is closed instead of kept.
     async fn give_back(&self, conn: store::Connection) {
         {
             let mut inner = self.inner.lock().await;
@@ -2105,8 +1863,7 @@ impl ReaderPool {
         self.freed.notify_one();
     }
 
-    /// Create the readers. Each reader is made by [`read_only_connection`], which carries the
-    /// per-connection settings every read-only connection of the store gets.
+    /// Create the readers through [`read_only_connection`], which carries the shared settings.
     async fn create_readers(&self) -> Result<Vec<store::Connection>, String> {
         let mut made = Vec::with_capacity(READER_CONNECTIONS);
         for _ in 0..READER_CONNECTIONS {
@@ -2116,10 +1873,6 @@ impl ReaderPool {
     }
 }
 
-/// Held for the duration of a repair that must not run while the readers are in use:
-/// they are out of service (reads go to the writing connection) and closed. Dropping the
-/// guard puts them back in service — unless the store released them for good
-/// ([`ReaderPool::release`], the exit path), which a guard dropped late must not undo.
 struct QuietReaders {
     pool: Option<Arc<ReaderPool>>,
 }
@@ -2140,16 +1893,12 @@ struct ReaderLease {
 }
 
 impl ReaderLease {
-    /// Run one read on this reader.
-    ///
-    /// The read runs in a DETACHED task, so a caller that gave up (a timeout, a shutdown cut, an
-    /// aborted task) ends only its own wait: the statement finishes on the reader, which returns to
-    /// the pool when it does. The statement is itself bounded by the per-statement limit every
-    /// connection carries ([`crate::db::store::statement_limit`]), enforced as the engine steps, so
-    /// an overrunning statement is terminated and the reader stays usable.
+    /// Run one read on this reader, in a DETACHED task: a caller that gave up ends only its own
+    /// wait, and the reader returns to the pool when the statement finishes. The per-statement
+    /// limit ([`crate::db::store::statement_limit`]) bounds it as the engine steps.
     ///
     /// The statement is checked against [`reader_refusal`] first, so a change routed here fails
-    /// loudly instead of committing without ever being recorded.
+    /// loudly instead of committing unrecorded.
     async fn run<T, F>(self, sql: &str, op: F) -> turso::Result<T>
     where
         T: Send + 'static,
@@ -2181,8 +1930,8 @@ impl ReaderLease {
     }
 }
 
-/// Collect `quick_check` problem rows, skipping `"ok"` and the known FTS
-/// index-cardinality false positive ([`OwnConnection::quick_check_problems`]).
+/// Collect `quick_check` problem rows, skipping `"ok"` and the known FTS cardinality false
+/// positive.
 fn scan_integrity_rows(rows: &[Row]) -> anyhow::Result<Vec<String>> {
     let mut problems: Vec<String> = Vec::new();
     for row in rows {
@@ -2196,22 +1945,12 @@ fn scan_integrity_rows(rows: &[Row]) -> anyhow::Result<Vec<String>> {
     Ok(problems)
 }
 
-/// Outcome of `PRAGMA wal_checkpoint`, parsed from its 3-column row (`busy`, `log`,
-/// `checkpointed`).
-///
-/// A checkpoint the engine could not run (blocked or failed) leaves a row with `busy` set and the
-/// frame columns NULL, and [`parse_checkpoint_row`] refuses it — so only a completed or partial
-/// checkpoint is parsed here, a partial one detected via `log > checkpointed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CheckpointOutcome {
-    /// True when the engine's row itself says the attempt was blocked. The shipped engine never
-    /// writes that row with frame counts (the parse refuses it), so this is false for every row
-    /// that reaches here; it stays so the arms rendering a partial attempt keep rendering it.
     pub busy: bool,
-    /// WAL frame high-water mark after the checkpoint (`-1` for non-WAL databases). After
-    /// a complete TRUNCATE the frame index resets, so this equals `checkpointed_frames`.
+    /// WAL frame high-water mark after the checkpoint (`-1` for non-WAL); after a complete TRUNCATE
+    /// it equals `checkpointed_frames`.
     pub log_frames: i64,
-    /// Frames backfilled into the database by the checkpoint (`-1` for non-WAL).
     pub checkpointed_frames: i64,
 }
 
@@ -2231,11 +1970,9 @@ fn int_column(row: &Row, idx: usize) -> anyhow::Result<i64> {
 
 /// `PRAGMA wal_checkpoint`'s three columns as a [`CheckpointOutcome`].
 ///
-/// A checkpoint the engine could not run — blocked by a reading position, or failed in its pager —
-/// comes back as a *successful* statement whose row has `busy` set and the frame columns NULL, its
-/// reason only a debug event ([`checkpoint_cause`] captures it when armed). The NULL frame columns
-/// are what refuses the row here; the captured reason then tells a blocked attempt from a failure
-/// ([`crate::db::checkpoint_cause::is_blocked_checkpoint`]).
+/// An attempt the engine could not run comes back as a *successful* statement whose row has `busy`
+/// set and the frame columns NULL — the NULLs are what refuses it here. The captured reason then
+/// tells a blocked attempt from a failure ([`crate::db::checkpoint_cause::is_blocked_checkpoint`]).
 fn parse_checkpoint_row(row: &Row) -> anyhow::Result<CheckpointOutcome> {
     Ok(CheckpointOutcome {
         busy: int_column(row, 0)? != 0,
@@ -2244,9 +1981,9 @@ fn parse_checkpoint_row(row: &Row) -> anyhow::Result<CheckpointOutcome> {
     })
 }
 
-/// One `PRAGMA wal_checkpoint(<mode>)` over whichever of the store's own connections runs
-/// it. `run` issues `sql` with `cause` armed for its polls (see [`checkpoint_cause`]) —
-/// the reason is only available there — and returns that statement's rows.
+/// One `PRAGMA wal_checkpoint(<mode>)` over whichever of the store's own connections runs it. `run`
+/// issues the statement with the cause sink armed for its polls (see [`checkpoint_cause`]) — the
+/// reason is only available there — and returns that statement's rows.
 async fn wal_checkpoint<F, Fut>(mode: CheckpointMode, run: F) -> anyhow::Result<CheckpointOutcome>
 where
     F: FnOnce(String, checkpoint_cause::CauseSink) -> Fut,
@@ -2264,36 +2001,27 @@ where
     parse_checkpoint_row(row).map_err(|e| cause.attach(e))
 }
 
-/// A locked handle on the writing connection, scoped to one transaction: the mutex guard is
-/// held for the whole duration, and a dropped guard triggers a rollback on the next write.
-///
-/// The transaction's own work goes through this guard: `query` for what it reads, `execute`
-/// / `upsert_row` / `execute_batch` for what it changes, `execute_one` for a change reading
-/// its own result back. The [`Connection`] entry points cannot be used — a write would
-/// re-lock the mutex on a detached task and wait forever, and a read is refused outright.
-///
-/// It is the only place a read sees the transaction's own uncommitted writes: the read entry
-/// refuses a read issued by the task holding the guard ([`Connection::refuse_transaction_read`]) so
-/// a read cannot drift onto a reader behind the transaction's back.
+/// A locked handle on the writing connection, scoped to one transaction: the mutex guard is held
+/// for its whole duration, and a dropped guard triggers a rollback on the next write. The
+/// transaction's own work goes through this guard (`query`, `execute`, `upsert_row`,
+/// `execute_batch`, `execute_one`); the [`Connection`] entry points would re-lock the mutex on a
+/// detached task and wait forever, and a read is refused outright. It is the only place a read sees
+/// the transaction's own uncommitted writes: a read from the task holding the guard is refused
+/// ([`Connection::refuse_transaction_read`]).
 pub struct TxGuard<'a> {
     conn: tokio::sync::MutexGuard<'a, store::Connection>,
-    /// Shared flag on the parent Connection; set in Drop to signal a deferred rollback on the next
-    /// write, and set to None once the transaction is explicitly committed or rolled back so Drop
-    /// cannot flag a dangling one.
+    /// Set in Drop to signal a deferred rollback on the next write; `None` once the transaction is
+    /// explicitly committed or rolled back, so Drop cannot flag a dangling one.
     has_dangling_tx: Option<Arc<AtomicBool>>,
-    /// The parent's owning-task record, cleared with the flag above so the read entry stops
-    /// refusing that task's reads.
+    /// The parent's owning-task record, cleared with the flag above so its reads are served again.
     tx_task: Option<Arc<std::sync::Mutex<Option<tokio::task::Id>>>>,
 }
 
 impl TxGuard<'_> {
     /// Upsert one row inside the held transaction: the update-then-insert contract of
-    /// [`Connection::upsert_row`] — including why the engine's own upsert form is unusable under
-    /// change capture, and how a wrapping caller must render the chain — run on the connection this
-    /// guard holds.
-    ///
-    /// `insert_sql` must be the `INSERT ... ON CONFLICT ... DO NOTHING` form and `update_params` a
-    /// closure, because the update can run twice.
+    /// [`Connection::upsert_row`] — including why the engine's own form is unusable under change
+    /// capture and how a wrapping caller must render the chain — run on the connection this guard
+    /// holds.
     pub async fn upsert_row<U, I>(
         &self,
         update_sql: &str,
@@ -2326,11 +2054,6 @@ impl TxGuard<'_> {
         self.conn.execute_batch(sql).await
     }
 
-    /// Execute a read of the transaction's own work, returning zero or more rows.
-    ///
-    /// The only read that sees what the transaction itself has written: the connection's read entry
-    /// refuses a read issued by this task while the transaction is open (see
-    /// [`Connection::refuse_transaction_read`]).
     pub async fn query(
         &self,
         sql: &str,
@@ -2368,8 +2091,8 @@ impl TxGuard<'_> {
 
     pub async fn commit(mut self) -> turso::Result<()> {
         self.conn.execute("COMMIT", ()).await?;
-        // Clear the flags so Drop doesn't try to roll back an already-committed tx, and the read
-        // entry stops refusing this task's reads.
+        // Clear the flags so Drop does not roll back a committed tx, and the read entry stops
+        // refusing this task's reads.
         self.has_dangling_tx = None;
         self.release_task_record();
         Ok(())
@@ -2377,15 +2100,14 @@ impl TxGuard<'_> {
 
     pub async fn rollback(mut self) -> turso::Result<()> {
         self.conn.execute("ROLLBACK", ()).await?;
-        // Clear the flags so Drop doesn't try to roll back again
+        // Clear the flags so Drop does not roll back again
         self.has_dangling_tx = None;
         self.release_task_record();
         Ok(())
     }
 
-    /// End this guard's hold on the connection's transaction record: the task's reads are ordinary
-    /// reads again. Guard-side only — the parent's flag belongs to the write path
-    /// ([`Connection::lock_and_cleanup`]).
+    /// End this guard's hold on the transaction record, so the task's reads are ordinary again. The
+    /// parent's flag belongs to the write path ([`Connection::lock_and_cleanup`]).
     fn release_task_record(&mut self) {
         if let Some(task) = self.tx_task.take() {
             *task.lock().unwrap_poison() = None;
@@ -2395,21 +2117,19 @@ impl TxGuard<'_> {
 
 impl Drop for TxGuard<'_> {
     fn drop(&mut self) {
-        // Set the dangling_tx flag on the parent so the next write (execute, begin_tx)
-        // issues a ROLLBACK first. Deferred because Drop cannot await, but the lock is
-        // not released yet, so no other task can write before the flag is set.
+        // Flag the parent so the next write issues a ROLLBACK first. Deferred because Drop cannot
+        // await; the lock is not released yet, so no other task can write before the flag is set.
         if let Some(flag) = &self.has_dangling_tx {
             flag.store(true, Ordering::SeqCst);
         }
-        // The hold ends with the guard even when the transaction is left for the deferred
-        // rollback: a task that dropped its guard no longer has transaction work to read.
+        // The hold ends with the guard even when the rollback is deferred: a task that dropped its
+        // guard has no transaction work left to read.
         self.release_task_record();
     }
 }
 
 /// Ensure a full-text search index exists with the correct tokenizer, dropping and recreating it
-/// when the existing one differs. Index maintenance, so its shape probe reads through [`Upkeep`]
-/// like the rest of the repair family.
+/// when the existing one differs. Index maintenance: its shape probe reads through [`Upkeep`].
 pub(crate) async fn ensure_fts_index(
     conn: &Connection,
     index_name: &str,
@@ -2434,11 +2154,9 @@ pub(crate) async fn ensure_fts_index(
         .is_none_or(|sql| !sql.to_lowercase().contains(&tokenizer.to_lowercase()));
 
     if needs_rebuild {
-        // The tokenizer migration drops and recreates the index, so it holds the readers off
-        // exactly as the corruption rebuilds do (see [`Connection::quiet_readers`]). At open time
-        // the readers do not exist yet, but the guard is what the code rests on, not that ordering:
-        // a reader that does not fall idle in time leaves the index as it is — the store still
-        // opens and the next open retries.
+        // Dropping and recreating the index holds the readers off as the corruption rebuilds do. At
+        // open time they do not exist yet, but the guard is what the code rests on: a reader that
+        // does not fall idle in time leaves the index as it is and the next open retries.
         let Some(_quiet) = conn.quiet_readers().await else {
             warn!(
                 index = index_name,
@@ -2449,21 +2167,17 @@ pub(crate) async fn ensure_fts_index(
         };
         conn.execute(&format!("DROP INDEX IF EXISTS {index_name}"), ())
             .await?;
-        // Race-safe: `CREATE INDEX IF NOT EXISTS` survives concurrent schema init.
+        // Race-safe: `IF NOT EXISTS` survives concurrent schema init.
         conn.execute(ddl, ()).await?;
     }
 
     Ok(())
 }
 
-/// Probe term for the MATCH smoke probe — a plain alphanumeric token valid for any ngram
-/// width; zero rows on an empty index still proves the index is queryable end-to-end.
+/// Probe term for the MATCH smoke probe: a plain alphanumeric token valid for any ngram width; zero
+/// rows still prove the index is queryable end-to-end.
 const FTS_PROBE_TERM: &str = "mahbot";
 
-/// True when a `quick_check` problem is attributable to the ticket-title FTS index: it
-/// names the user-visible index or the internal FTS dir (the benign count-mismatch is
-/// already filtered by `scan_integrity_rows`; any other internal-dir row is real
-/// corruption). core.db carries exactly one FTS index, so such rows belong to nothing else.
 fn names_ticket_title_fts(problem: &str, index: &str) -> bool {
     problem.contains(index) || problem.contains(FTS_INTERNAL_INDEX_PREFIX)
 }
@@ -2483,22 +2197,12 @@ async fn is_fts_index(conn: &Connection, index: &str) -> bool {
         .is_some_and(|sql| sql.to_lowercase().contains("using fts"))
 }
 
-/// Name of the ticket-title FTS index. This const pair is the single shared known-good copy used by
-/// [`crate::db::ensure_fts_index`] and the repair ([`crate::db::repair_ticket_title_fts_runtime`]);
-/// the append-only migrations catalog carries its own raw-SQL entry by design.
 pub(crate) const TICKETS_FTS_INDEX_NAME: &str = "idx_tickets_title_fts";
 
-/// Known-good DDL for the ticket-title FTS index — the single shared known-good copy used by
-/// [`crate::db::ensure_fts_index`] and the repair, never rebuilt from `sqlite_master` (whose DDL
-/// for a corrupt index is untrusted). The migrations catalog carries its own raw-SQL entry by
-/// design.
+/// Known-good DDL shared by ensure and the repair; the migrations catalog carries its own copy.
 pub(crate) const TICKETS_FTS_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_tickets_title_fts ON tickets \
 USING fts (title) WITH (tokenizer = 'ngram')";
 
-/// Functional MATCH probe for the ticket-title FTS index: any successful MATCH proves the index is
-/// readable (the incident's corruption also failed plain MATCH while quick_check looked clean apart
-/// from masked rows). An `Err` is a detection signal, not a row count. Upkeep, like the rest of the
-/// repair.
 async fn title_fts_match_probe(conn: &Connection) -> anyhow::Result<()> {
     conn.upkeep()
         .query_optional(
@@ -2510,10 +2214,8 @@ async fn title_fts_match_probe(conn: &Connection) -> anyhow::Result<()> {
         .map(|_: Option<()>| ())
 }
 
-/// Corruption evidence for the ticket-title FTS index from the `quick_check` rows a caller
-/// already read plus the MATCH probe: `Some(evidence)` when the signature is present. It
-/// reads only the probe — a caller that has just scanned the store never scans it again —
-/// and the probe reaches the MATCH-level breakage `quick_check` cannot see.
+/// Corruption evidence for the ticket-title FTS index from `quick_check` rows already read plus the
+/// MATCH probe: the probe reaches MATCH-level breakage `quick_check` cannot see.
 async fn ticket_title_fts_evidence(
     conn: &Connection,
     problems: &[String],
@@ -2532,8 +2234,7 @@ async fn ticket_title_fts_evidence(
     Ok(None)
 }
 
-/// Post-rebuild verification: filtered quick_check result, index presence in
-/// `sqlite_master`, and a MATCH smoke assertion on a token from a sampled ticket title.
+/// Post-rebuild verification: filtered quick_check, index presence, MATCH smoke on a sampled title.
 async fn verify_rebuilt_ticket_title_fts(conn: &Connection, index: &str) -> anyhow::Result<()> {
     let problems = conn.quick_check_problems().await?;
     if !problems.is_empty() {
@@ -2555,9 +2256,8 @@ async fn verify_rebuilt_ticket_title_fts(conn: &Connection, index: &str) -> anyh
         present.is_some(),
         "rebuilt index '{index}' not found in sqlite_master"
     );
-    // MATCH-smoke on a single whitespace-separated token (>= 3 chars, ngram-matchable) taken from a
-    // sampled title: it must match its own row — robust against multi-token titles and titles whose
-    // sanitized form is too short to tokenize.
+    // MATCH-smoke on a single ngram-matchable token (>= 3 chars) from a sampled title: robust
+    // against multi-token titles and sanitized forms too short to tokenize.
     let titles: Vec<String> = conn
         .upkeep()
         .query_map(
@@ -2604,24 +2304,17 @@ struct TicketTitleFtsRebuildOutcome {
 }
 
 /// Rebuild the ticket-title FTS index from the KNOWN-GOOD DDL threaded in by the caller, never from
-/// `sqlite_master` (whose stored DDL for a corrupt index is untrusted). Mirrors
-/// `drop_create_index_fallback`'s transactional DROP+CREATE: a failed CREATE rolls the DROP back,
-/// leaving the original index for operator review; ticket rows are never touched. Then verify
-/// (filtered quick_check, index presence, MATCH smoke on a known title). All outcomes are logged,
-/// never propagated (fail-safe).
-///
-/// No reclaiming checkpoint is issued here: a rebuild reached from a live round must not
-/// TRUNCATE under the writers the periodic loop keeps it away from. The rebuilt pages reach
-/// the main file on the next checkpoint round; committed transactions are durable without it.
+/// `sqlite_master` (untrusted for a corrupt index). Transactional DROP+CREATE: a failed CREATE
+/// rolls the DROP back, leaving the original for operator review; ticket rows are untouched.
+/// Outcomes are logged, never propagated, and no reclaiming checkpoint is issued: a rebuild from a
+/// live round must not TRUNCATE under the writers the periodic loop keeps it away from.
 async fn rebuild_ticket_title_fts(
     conn: &Connection,
     index: &str,
     ddl: &str,
 ) -> TicketTitleFtsRebuildOutcome {
     let quoted = index.replace('"', "\"\"");
-    // Transactional DROP+CREATE: a failed CREATE rolls the DROP back via the dropped TxGuard,
-    // preserving the original index for operator review (the same deferred-rollback discipline as
-    // `drop_create_index_fallback`).
+    // A failed CREATE rolls the DROP back via the dropped TxGuard, preserving the original index.
     let drop_create = async {
         let tx = conn.begin_tx().await?;
         tx.execute_batch(&format!("DROP INDEX IF EXISTS \"{quoted}\"; {ddl};"))
@@ -2660,8 +2353,7 @@ pub(crate) enum TicketTitleFtsRuntimeRepair {
 }
 
 impl TicketTitleFtsRuntimeRepair {
-    /// A compact human-readable summary for the failure report (the derived Debug keeps the
-    /// shape but is not report-friendly): the payload variants are surfaced.
+    /// A compact human-readable summary for the failure report, payload variants surfaced.
     #[must_use]
     pub(crate) fn summary(&self) -> String {
         match self {
@@ -2674,30 +2366,14 @@ impl TicketTitleFtsRuntimeRepair {
     }
 }
 
-/// The ticket-title FTS repair as the periodic round reaches it: the round's recovery step once a
-/// checkpoint attempt failed or was answered busy (see
-/// [`crate::db::checkpoint::periodic_checkpoint_and_verify`]). That round hands nothing to a
-/// repair, so this entry point takes the scan it needs; the open's warranted scan reaches the same
-/// repair through [`repair_ticket_title_fts_from_scan`], sharing its rows.
+/// The ticket-title FTS repair as the periodic round reaches it — the recovery step after a
+/// checkpoint attempt failed or was answered busy.
 ///
-/// Execution holds the writing connection, so the store serves nothing else meanwhile —
-/// acceptable for this rare path. Its statements are ordinary statements, so the
-/// per-statement limit applies as everywhere else. The `sqlite_master` presence check makes
-/// stores without the index (e.g. logs.db) no-ops, and panics are caught per probe.
-///
-/// # What else may be in flight
-///
-/// The rebuild drops and recreates the index inside one transaction, on the premise that nothing
-/// else is in flight. The writing connection's mutex gives that for the product's writers, and the
-/// periodic round is held off by construction: it reaches this repair only after the attempt loop
-/// that used the maintenance connection returned. That connection holds no reading position across
-/// the repair, and on its next statement the engine sees the WAL has moved, drops its page cache
-/// and schema cookie, and adopts the writer's committed schema. The readers are the remaining case:
-/// they are taken out of service and closed first ([`Connection::quiet_readers`]), reads keep being
-/// served by the writing connection, and the next read creates fresh ones. A reader that does not
-/// fall idle in time defers the repair to a later round (`Deferred`) rather than running it against
-/// live readers — a reader is never invalidated on the assumption that the engine would notice the
-/// index move under it.
+/// The rebuild drops and recreates the index in one transaction, on the premise that nothing else
+/// is in flight: the writing mutex covers the writers, and the readers are quieted first
+/// ([`Connection::quiet_readers`]). A reader that does not fall idle in time defers the repair.
+/// The `sqlite_master` presence check makes stores without the index (e.g. logs.db) no-ops, and
+/// panics are caught per probe.
 pub(crate) async fn repair_ticket_title_fts_runtime(
     conn: &Connection,
 ) -> TicketTitleFtsRuntimeRepair {
@@ -2707,8 +2383,8 @@ pub(crate) async fn repair_ticket_title_fts_runtime(
             "reader connections did not fall idle".to_string(),
         );
     };
-    // Panic-guarded: a panicking probe is itself corruption evidence (boot precedent) — the rebuild
-    // is attempted on it, never escaped.
+    // Panic-guarded: a panicking probe is itself corruption evidence, so the rebuild is attempted
+    // on it rather than the panic escaping.
     match AssertUnwindSafe(conn.quick_check_problems())
         .catch_unwind()
         .await
@@ -2737,19 +2413,17 @@ enum FtsScan {
     Panicked(String),
 }
 
-/// The repair body from a scan the caller owns: the presence check, detection from `scan`
-/// plus the MATCH probe, and the drop+recreate rebuild when the evidence says so. The open's
-/// warranted scan passes the rows it already read, so that start never scans twice.
-///
-/// The callers own the readers: [`repair_ticket_title_fts_runtime`] takes them out first, and the
-/// open's call site runs before any reader exists.
+/// The repair body from a scan the caller owns: the presence check, detection from `scan` plus the
+/// MATCH probe, and the drop+recreate rebuild when the evidence says so. The open's warranted scan
+/// passes the rows it already read, so that start never scans twice. The callers own the readers:
+/// [`repair_ticket_title_fts_runtime`] takes them out first, and the open's call site runs before
+/// any reader exists.
 async fn repair_ticket_title_fts_from_scan(
     conn: &Connection,
     scan: FtsScan,
 ) -> TicketTitleFtsRuntimeRepair {
-    // Absent index → nothing to repair (non-domain stores never carry it). Panic-guarded like
-    // every probe on this path: a turso panic must become this repair's own `Failed` outcome,
-    // never escape to the outer per-store catch and skip the checkpoint round's stop.
+    // Absent index → nothing to repair. Panic-guarded like every probe here: a turso panic must
+    // become this repair's `Failed` outcome, never escape to the outer per-store catch.
     let present = AssertUnwindSafe(conn.upkeep().query_optional(
         "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
         params![TICKETS_FTS_INDEX_NAME.to_string()],
@@ -2823,17 +2497,14 @@ async fn repair_ticket_title_fts_from_scan(
             verified.as_ref().err(),
         ));
     }
-    // The rebuild logs its own verification and the caller's terminal report runs its own
-    // panic-guarded quick_check — no extra probe here, keeping this path panic-free.
+    // The rebuild logs its own verification and the caller's report runs its own quick_check.
     TicketTitleFtsRuntimeRepair::Rebuilt(format!("corruption detected: {evidence}"))
 }
 
-// Any schema creation, change, or removal is an entry in the append-only
-// catalog (see [`crate::db::migrations`]); the only tracking mechanism is the
-// id-based applied check in [`crate::db::migrations::run_migrations`].
+// Any schema creation, change or removal is an entry in the append-only catalog
+// ([`crate::db::migrations`]), tracked by the id-based applied check in `run_migrations`.
 
-/// Open a database, create parent directories if needed, and run schema init: `schema` is executed
-/// via `execute_batch` (multiple DDL statements).
+/// Open a database, create parent directories, and run schema init (`schema` is a DDL batch).
 pub(crate) async fn open_with_schema(db_path: &Path, schema: &str) -> anyhow::Result<Connection> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)
@@ -2848,15 +2519,14 @@ pub(crate) async fn open_with_schema(db_path: &Path, schema: &str) -> anyhow::Re
         .await
         .context("Failed to enable foreign key enforcement")?;
 
-    // Never embed the DDL in the error: a multi-kilobyte schema string hides the engine's
-    // actual reason (`no such column: ticket_id`), which once hid a schema failure.
+    // Never embed the DDL in the error: a multi-kilobyte schema string hides the engine's actual
+    // reason, which once hid a schema failure.
     execute_schema_ddl(&conn, schema).await?;
 
     Ok(conn)
 }
 
-/// Run a schema batch. The source Turso error is the context's cause — do not interpolate `sql`
-/// into the message (see [`open_with_schema`]).
+/// Run a schema batch. The Turso error is the context's cause — never interpolate `sql` into it.
 async fn execute_schema_ddl(conn: &Connection, sql: &str) -> anyhow::Result<()> {
     if sql.trim().is_empty() {
         return Ok(());
@@ -2867,9 +2537,6 @@ async fn execute_schema_ddl(conn: &Connection, sql: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Resolve a logical store name to its physical database file path: every domain name (and
-/// [`CONSOLIDATED_DB_NAME`] itself) maps to `root/db/{CONSOLIDATED_DB_NAME}.db`, and
-/// [`LOG_DB_NAME`] to `root/db/{LOG_DB_NAME}.db`.
 #[must_use]
 pub(crate) fn store_db_path(root: &Path, name: &str) -> std::path::PathBuf {
     store_dir(root).join(format!("{}.db", store_stem(name)))
@@ -2886,8 +2553,8 @@ fn store_stem(name: &str) -> &str {
     }
 }
 
-/// The migration catalog target of the physical store a logical name lives in —
-/// [`store_stem`]'s rule read one step on, so the layout decides the catalog.
+/// The migration catalog target of the physical store a logical name lives in — [`store_stem`]'s
+/// rule read one step on, so the layout decides the catalog.
 #[must_use]
 fn store_target(name: &str) -> migrations::TargetDb {
     if store_stem(name) == LOG_DB_NAME {
@@ -2897,29 +2564,20 @@ fn store_target(name: &str) -> migrations::TargetDb {
     }
 }
 
-/// The store directory of a storage root — where both physical stores live, together with the
-/// recovery copies kept of them. The one place the layout is spelled: anything deciding by
-/// location (the live-store refusal, the forensic listing) asks here rather than joining `db`.
 #[must_use]
 pub(crate) fn store_dir(root: &Path) -> std::path::PathBuf {
     root.join("db")
 }
 
-/// The marker a rebuild's own temp file carries — `{store}.db.rebuild-{stamp}`, beside the store it
-/// rebuilds. The tool guard recognises a rebuild temp as the service's own by it, so it is spelled
-/// once, here, beside the writer.
+/// Marks a rebuild's temp copy (`{store}.db.rebuild-{stamp}`); the tool guard knows copies by it.
 pub(crate) const REBUILD_TEMP_MARKER: &str = ".rebuild-";
 
-/// The `-wal` sidecar path of a store's database file. The WAL is the engine's own and can hold
-/// committed-but-uncheckpointed frames, so it is moved aside with the store by the quarantine and
-/// the rebuild swap, and never deleted while it might hold them.
 #[must_use]
 pub(crate) fn wal_path(db_path: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{}-wal", db_path.display()))
 }
 
-/// Resource/permission keywords for [`is_actionable_signal`]: actionable conditions (never
-/// damage), so ENOSPC/EMFILE/OOM/permission is not reported as a repair finding.
+/// Resource/permission keywords: actionable conditions, never reported as a repair finding.
 const RESOURCE_SIGNAL_KEYWORDS: [&str; 4] = [
     "no space left on device",
     "too many open files",
@@ -2941,31 +2599,27 @@ fn has_lock_signal(lower: &str) -> bool {
     LOCK_SIGNAL_KEYWORDS.iter().any(|k| lower.contains(k))
 }
 
-/// True when a failure is an actionable signal: a resource/permission condition
-/// (ENOSPC/EMFILE/OOM/permission) or lock contention with another process. Neither is damage, so
-/// the repair path propagates them loud rather than reporting a spurious finding, and the durable
-/// failure record marks them as environment-caused.
+/// True when a failure is an actionable signal: a resource/permission condition or lock contention.
+/// Neither is damage, so the repair path propagates them loud and the record marks them
+/// environment-caused.
 pub(crate) fn is_actionable_signal(e: &anyhow::Error) -> bool {
     text_is_actionable_signal(&format!("{e:#}"))
 }
 
-/// [`is_actionable_signal`] over an already-rendered message — for callers holding probe text
-/// rather than an error chain.
+/// [`is_actionable_signal`] over an already-rendered message.
 pub(crate) fn text_is_actionable_signal(text: &str) -> bool {
     let lower = text.to_lowercase();
     has_resource_signal(&lower) || has_lock_signal(&lower)
 }
 
-/// Open a store database under `<root>/db/<name>.db` (path built by [`store_db_path`]).
+/// Open a store database under `<root>/db/<name>.db` — the bring-up gate.
 ///
-/// The bring-up gate lives here. An absent data file is a genuine first launch: the store is
-/// created, the only path that builds a schema in place of nothing. An existing file must pass the
-/// file-level shape check ([`crate::db::wal_guard::classify_store_shape`]) and then open AND carry
-/// the product's own schema, otherwise the call refuses with a [`StoreRefusal`] and leaves the file
-/// exactly as it is. The data-preserving repairs run only when [`open_present_store`] finds a
-/// reason for them, and only a repair that *fails* refuses — a condition they leave report-only (an
-/// unknown quick_check signature) opens the store as it does today. Per-store `open()` constructors
-/// are generated by [`crate::define_store!`] on top of [`open_consolidated_store`].
+/// An absent data file is a genuine first launch and the only path that builds a schema from
+/// nothing. An existing file must pass the shape check
+/// ([`crate::db::wal_guard::classify_store_shape`]) and open AND carry the product's own schema,
+/// else the call refuses with a [`StoreRefusal`] and leaves the file exactly as it is. The repairs
+/// run only when [`open_present_store`] finds a reason for them, and only a repair that *fails*
+/// refuses — a report-only condition opens the store as it does today.
 pub(crate) async fn open_store(
     root: &Path,
     name: &'static str,
@@ -2973,8 +2627,7 @@ pub(crate) async fn open_store(
 ) -> anyhow::Result<Connection> {
     let db_path = store_db_path(root, name);
     match crate::db::wal_guard::classify_store_shape(&db_path) {
-        // No data file — a genuine first launch. Creating the store is the only path that builds a
-        // schema in place of nothing.
+        // No data file: a genuine first launch, the only path that builds a schema from nothing.
         crate::db::wal_guard::StoreShape::Absent => open_with_schema(&db_path, schema).await,
         crate::db::wal_guard::StoreShape::Unusable(defect) => {
             Err(StoreRefusal::new(name, &db_path, defect.reason())
@@ -2987,8 +2640,8 @@ pub(crate) async fn open_store(
                 .await;
             match opened {
                 Ok(result) => result,
-                // turso's own reopen of a damaged store can panic; a panic is a refusal, not a
-                // reason to replace the file.
+                // turso's reopen of a damaged store can panic; a panic is a refusal, not a reason
+                // to replace the file.
                 Err(payload) => Err(StoreRefusal::new(
                     name,
                     &db_path,
@@ -3000,29 +2653,13 @@ pub(crate) async fn open_store(
     }
 }
 
-/// Open an existing, shape-valid store: require it to open and to carry the product's own
-/// schema, then run the data-preserving repairs **when this start has a reason for them**.
-/// Every failure is a refusal — the store is never quarantined, recreated or emptied.
+/// Open an existing, shape-valid store: require it to open and carry the product's own schema, then
+/// run the data-preserving repairs **when this start has a reason for them**. Every failure is a
+/// refusal — the store is never quarantined, recreated or emptied.
 ///
-/// # When the integrity scan runs
-///
-/// The scan costs a full pass, so it is not on the path to readiness on an ordinary start. Three
-/// facts warrant it, all read here:
-///
-/// - **The previous run did not end cleanly.** A clean exit checkpoints with TRUNCATE,
-///   leaving the `-wal` at zero bytes (see [`crate::db::checkpoint`]); a larger journal
-///   carries frames — committed work that run wrote but never checkpointed.
-/// - **A runtime integrity check failed.** The periodic round records the failure and marks
-///   the store as owing a scan ([`crate::db::wal_guard::note_integrity_scan_owed`]) instead
-///   of repairing under live readers. A scan that completes every repair clears the marker;
-///   one whose FTS rebuild did not complete re-arms it ([`run_repairs`]).
-/// - **The catalog still has entries to apply.** This start is about to write schema DDL, so
-///   an already unreadable store must be refused *before* that, and a structural repair must
-///   land before new schema is built on top of it.
-///
-/// Everything else is left to the periodic integrity round
-/// ([`crate::db::checkpoint::periodic_checkpoint_and_verify`]), the one owner of a healthy
-/// store's verification.
+/// The scan costs a full pass, so it is off the ordinary path. Three facts warrant it: the previous
+/// run did not end cleanly (a clean exit leaves the `-wal` at zero bytes); a runtime check failed
+/// and marked the store as owing a scan; or the catalog still has entries to apply.
 async fn open_present_store(
     root: &Path,
     db_path: &Path,
@@ -3038,9 +2675,8 @@ async fn open_present_store(
     let scan_owed = crate::db::wal_guard::integrity_scan_owed(db_path);
     let conn = match open_with_schema(db_path, schema).await {
         Ok(conn) => conn,
-        // A resource/permission/lock condition is environmental, never store damage: it propagates
-        // unwrapped so the boot recorder names it (the lock case with its own wording) and records
-        // it with the environment note.
+        // Environmental, never store damage: propagate unwrapped so the boot recorder names it and
+        // records it with the environment note.
         Err(e) if is_actionable_signal(&e) => return Err(e),
         Err(e) => {
             return Err(
@@ -3107,18 +2743,12 @@ async fn has_product_schema(conn: &Connection) -> anyhow::Result<bool> {
     Ok(recorded > 0)
 }
 
-/// Run the data-preserving repairs on an opened store — the one integrity scan the open
-/// performs, and only when [`open_present_store`] found a reason for it. Only outcomes that
-/// used to fall back to moving the store aside and recreating it are refusals now.
+/// Run the data-preserving repairs on an opened store — the one integrity scan the open performs,
+/// and only when [`open_present_store`] found a reason for it.
 ///
-/// The scan is taken once and shared: the btree repair classifies its rows and the ticket-title FTS
-/// repair detects from the same ones, so a warranted start that finds nothing wrong pays for one
-/// full scan. A start that repairs pays for that scan plus the repair's own verification (see
-/// [`rebuild_ticket_title_fts`]).
-///
-/// It also settles the store's integrity-scan marker: cleared once every repair the scan owns has
-/// completed, and re-armed when the FTS rebuild reported `Failed` — a MATCH-only breakage
-/// `quick_check` cannot see, so the next start must try again.
+/// The scan is taken once and shared: the btree repair classifies its rows and the FTS repair
+/// detects from the same ones. It also settles the integrity-scan marker: cleared once every repair
+/// completed, re-armed when the FTS rebuild reported `Failed`.
 async fn run_repairs(
     conn: Connection,
     root: &Path,
@@ -3126,13 +2756,12 @@ async fn run_repairs(
     name: &'static str,
     schema: &str,
 ) -> anyhow::Result<Connection> {
-    // All problem rows, not just the first: quick_check can surface a named index desync in one row
-    // and overflow-aliasing in another — the veto must hold regardless of row order.
+    // All problem rows, not just the first: a desync and overflow-aliasing can surface in separate
+    // rows, and the veto must hold regardless of row order.
     let problems = match conn.quick_check_problems().await {
         Ok(problems) => problems,
         Err(e) => {
-            // The quick_check itself failed to run — an actionable signal is never a repair
-            // finding; propagate it.
+            // The quick_check itself failed: an actionable signal is never a repair finding.
             if is_actionable_signal(&e) {
                 return Err(e);
             }
@@ -3159,12 +2788,11 @@ async fn run_repairs(
                 .into());
             }
             Ok((outcome, conn)) => (outcome, conn),
-            // A resource/permission/lock condition is environmental, never store damage: propagate
-            // it unwrapped so it is recorded (and shown) as the condition it is.
+            // Environmental, never store damage: propagate unwrapped so it is recorded as what it
+            // is.
             Err(e) if is_actionable_signal(&e) => return Err(e),
-            // Only a data-preserving rebuild that could not complete reaches here: the original
-            // family is preserved or quarantined and the store is refused, never replaced with an
-            // empty one.
+            // Only a rebuild that could not complete reaches here: the original family is preserved
+            // or quarantined and the store refused, never replaced with an empty one.
             Err(e) => {
                 return Err(StoreRefusal::new(
                     name,
@@ -3174,20 +2802,17 @@ async fn run_repairs(
                 .into());
             }
         };
-    // A rebuilt store was created from the old DDL, filled by the row copy and verified by its own
-    // quick_check, so the FTS half has nothing to detect.
+    // A rebuilt store was verified by its own quick_check, so the FTS half has nothing to detect.
     if matches!(outcome, RepairOutcome::Migrated) {
         crate::db::wal_guard::clear_integrity_scan_owed(db_path);
         return Ok(conn);
     }
     // The same scan owns the ticket-title FTS index: its detection reaches a MATCH-only breakage
-    // quick_check cannot see, so the one FTS repair runs here from the rows already read — never by
-    // scanning again. This is before any reader exists, so no reader has to be taken out of
-    // service. Stores without the index (logs.db) are a presence-check no-op.
+    // quick_check cannot see, so the repair runs here from the rows already read, before any reader
+    // exists.
     let fts = repair_ticket_title_fts_from_scan(&conn, FtsScan::Problems(problems)).await;
     match &fts {
-        // Silent. `Deferred` is the runtime entry point's own outcome (that is the one that
-        // quietens readers) and cannot occur here.
+        // Silent. `Deferred` belongs to the runtime entry point and cannot occur here.
         TicketTitleFtsRuntimeRepair::NotApplicable
         | TicketTitleFtsRuntimeRepair::Healthy
         | TicketTitleFtsRuntimeRepair::Deferred(_) => {}
@@ -3197,8 +2822,7 @@ async fn run_repairs(
             outcome = %fts.summary(),
             "ticket-title FTS index rebuilt by the open's integrity scan",
         ),
-        // A repair that did not complete leaves the store serving a broken index: that is a finding
-        // operators must see, not an INFO line.
+        // A repair that did not complete leaves a broken index: a finding, not an INFO line.
         TicketTitleFtsRuntimeRepair::Failed(_) => error!(
             db = %name,
             outcome = %fts.summary(),
@@ -3206,8 +2830,7 @@ async fn run_repairs(
         ),
     }
     // The scan settled every repair it owns, so the store stops owing one — except a failed FTS
-    // rebuild, which quick_check cannot see: that store keeps owing a scan, so the next start
-    // retries what could not be completed here.
+    // rebuild, which quick_check cannot see: the next start retries it.
     if matches!(&fts, TicketTitleFtsRuntimeRepair::Failed(_)) {
         crate::db::wal_guard::note_integrity_scan_owed(db_path);
     } else {
@@ -3218,45 +2841,24 @@ async fn run_repairs(
 
 /// Open (or create) the single consolidated domain database file.
 ///
-/// The canonical open for the domain stores: it opens the one file ([`store_db_path`] maps all
-/// domain names to [`CONSOLIDATED_DB_NAME`]) and applies the append-only catalog
-/// ([`crate::db::migrations`]) — the single owner of every schema creation, change and removal for
-/// core.db. It does NOT run the per-store post-open hooks (tickets FTS index, admin-user seed):
-/// those are idempotent and run in [`init_all_stores`] and each store's `open` (isolated tests).
+/// It applies the append-only catalog ([`crate::db::migrations`]) — the single owner of every
+/// schema change for core.db — and does NOT run the per-store post-open hooks, which are idempotent
+/// and run in [`init_all_stores`] and each store's `open`. The catalog is a current-shape baseline
+/// (every statement `IF NOT EXISTS`), so a fresh install converges in one pass; a failure is a hard
+/// boot failure. Its order is load-bearing: SCHEMA once gained a unique index on a column a later
+/// ALTER added, and the store was rebuilt empty.
 ///
-/// # Catalog, not SCHEMA
-/// The catalog is a current-shape baseline: entries create the exact current schema (every
-/// statement `IF NOT EXISTS`), so a fresh install converges in one pass and an existing one is a
-/// no-op except the entries still pending on it. The catalog's entries, the id → release record
-/// and the resume point live in the [`crate::db::migrations`] module doc; the only control flow
-/// is the id-based applied check. A catalog failure is a hard boot failure — never a repair
-/// finding, never a reason to replace the store.
-///
-/// # Why tables → ALTER → indexes is baked into the catalog order
-///
-/// The incident was real: SCHEMA gained `CREATE UNIQUE INDEX … ON jobs(kind, ticket_id)` while
-/// `ticket_id` was only added by a later ALTER; `CREATE TABLE IF NOT EXISTS jobs` left the old
-/// table unchanged, the index failed with `no such column`, and the store was misclassified as
-/// corruption and rebuilt empty. In the baseline `jobs` is created WITH `ticket_id`, so
-/// `idx_jobs_phase_ticket` is safe in the same batch.
-///
-/// Returns a **fresh** connection: production shares it across all domain stores via
-/// [`DOMAIN_CONN`], isolated test opens drop it with the store. No process-global cache here, so
-/// test isolation never leaks a connection across roots.
+/// Returns a **fresh** connection: production shares it via [`DOMAIN_CONN`].
 pub(crate) async fn open_consolidated_store(root: &Path) -> anyhow::Result<Connection> {
-    // The catalog owns the ENTIRE schema. Open the raw connection (no DDL) and run the catalog; a
-    // catalog failure is a hard boot error, never a repair finding or a reason to replace the
-    // store.
+    // The catalog owns the ENTIRE schema: open the raw connection (no DDL) and run it.
     let conn = open_store(root, CONSOLIDATED_DB_NAME, "").await?;
     migrations::run_migrations(&conn, migrations::TargetDb::Core).await?;
 
-    // Enable CDC on the FINAL connection, after all migrations, so boot-time schema writes are not
+    // CDC on the FINAL connection, after all migrations, so boot-time schema writes are not
     // captured. This single chokepoint covers the boot open and the test-store opens.
     cdc::enable_capture(&conn).await?;
 
-    // The store is final now — nothing past this point replaces or rebuilds its file — so its reads
-    // may be served by reader connections of their own. (The log store keeps its own writing
-    // connection without readers.)
+    // The store is final now — nothing past this point replaces its file — so readers may serve it.
     conn.enable_readers();
 
     Ok(conn)
@@ -3265,16 +2867,14 @@ pub(crate) async fn open_consolidated_store(root: &Path) -> anyhow::Result<Conne
 enum RepairOutcome {
     NoRepair,
     Repaired,
-    /// Overflow-aliasing: the data was rebuilt in a fresh file and swapped into place (an in-file
-    /// DROP of the aliased b-trees would double-free the shared overflow page). The returned
-    /// connection is the reopened, verified store.
+    /// Overflow-aliasing: rebuilt in a fresh file and swapped in (an in-file DROP would double-free
+    /// the shared overflow page). The connection is the reopened, verified store.
     Migrated,
     Unreadable,
 }
 
-/// Open a fixture store and run the repair half of the existing-store open, unconditionally — what
-/// `open_present_store` runs when the start warrants the integrity scan. (The boot path
-/// additionally requires the product-schema ledger, which the raw-DDL fixtures are built without.)
+/// Open a fixture store and run the repair half of the existing-store open, unconditionally. (The
+/// boot path also requires the product-schema ledger, which raw-DDL fixtures lack.)
 #[cfg(test)]
 async fn open_and_repair_for_test(
     root: &Path,
@@ -3286,18 +2886,16 @@ async fn open_and_repair_for_test(
     run_repairs(conn, root, db_path, name, schema).await
 }
 
-/// The baked overflow-aliasing signature: a prior REINDEX/DROP+CREATE on a store whose index leaves
-/// shared an overflow page left the page doubly on the freelist, so a later allocation reuses it as
-/// both a b-tree page and an overflow chain; reading that chain yields this exact short-read on every
-/// scan. The table stays readable there — the store is rebuilt data-preservingly in a fresh sibling
-/// file, never recreated empty.
+/// The baked overflow-aliasing signature: a prior REINDEX/DROP+CREATE over index leaves sharing an
+/// overflow page left it doubly on the freelist, so a later allocation reuses it as both a b-tree
+/// page and an overflow chain. The table stays readable — the store is rebuilt, never recreated
+/// empty.
 const BAKED_OVERFLOW_ALIASING_READ: &str = "short read on page 167772160";
 
 /// What the class-B repair should do given the full quick_check problem list.
 enum RepairTarget {
     Unreadable,
-    /// Shared overflow pages between index leaves (fresh "Page N referenced multiple times" or the
-    /// baked short-read) — never REINDEX (bakes a worse error); rebuild data-preservingly.
+    /// Shared overflow pages between index leaves — never REINDEX (bakes a worse error); rebuild.
     OverflowAliasing,
     Index(String),
     Unknown,
@@ -3305,11 +2903,9 @@ enum RepairTarget {
 
 /// Classify the full quick_check problem list for the class-B repair.
 ///
-/// Ordering is deliberate and structural: unreadable-table signatures win over everything, and
-/// overflow-aliasing anywhere in the list vetoes the REINDEX even when an earlier row names an
-/// index desync (both can surface in one scan — the veto must not depend on row order). The baked
-/// short-read (page 0x0A000000) is an overflow-aliasing marker, not a table-read failure, so the
-/// generic short-read check comes after it.
+/// Ordering is structural: unreadable-table signatures win, and overflow-aliasing anywhere vetoes
+/// the REINDEX even when an earlier row names a desync — the veto must not depend on row order. The
+/// baked short-read is an aliasing marker, so the generic short-read check comes after it.
 fn classify_repair_target(problems: &[String]) -> RepairTarget {
     if problems.iter().any(|p| p.contains("Invalid page type")) {
         RepairTarget::Unreadable
@@ -3346,15 +2942,12 @@ fn pre_reindex_snapshot_path(db_path: &Path) -> std::path::PathBuf {
     ))
 }
 
-/// Forensic pre-repair snapshot of a store, produced BY THE ENGINE (`VACUUM INTO`) rather
-/// than copied with `fs::copy`: copying opens the store's main file, which wal_guard's lock
-/// rule forbids in the running service. It leaves an empty `<dest>-wal` beside the copy, so
-/// the forensic family stays db + wal. Two accepted consequences: the artifact is a logical
-/// copy, not the original bytes, and a store the engine cannot vacuum gets no snapshot — the
-/// caller only warns, since an engine that cannot read the store cannot REINDEX it either.
+/// Forensic pre-repair snapshot, produced BY THE ENGINE (`VACUUM INTO`) rather than `fs::copy`:
+/// copying opens the store's main file, which wal_guard's lock rule forbids in the running service.
+/// A store the engine cannot vacuum gets no snapshot and the caller only warns.
 ///
-/// Panic-absorbed: the vacuum walks every btree of an already-damaged store, exactly where
-/// the engine can panic, and a panic must not unwind boot for missing evidence.
+/// Panic-absorbed: the vacuum walks every btree of an already-damaged store, where the engine can
+/// panic, and that must not unwind boot for missing evidence.
 async fn snapshot_store_via_engine(
     conn: &Connection,
     db_path: &Path,
@@ -3363,9 +2956,6 @@ async fn snapshot_store_via_engine(
     // `VACUUM INTO` takes a SQL string literal (no bind parameter), so the path is single-quote
     // escaped.
     let escaped = dest.display().to_string().replace('\'', "''");
-    // `Connection::execute` routes through `run_detached`, which holds the connection mutex for the
-    // whole statement — no other statement is active on the writing connection. (The store's
-    // readers are statements of their own on their own connections.)
     match AssertUnwindSafe(conn.execute(&format!("VACUUM INTO '{escaped}'"), ()))
         .catch_unwind()
         .await
@@ -3382,16 +2972,11 @@ async fn snapshot_store_via_engine(
     }
 }
 
-/// Class-B btree-index desync repair, from the problem rows the open's single integrity scan
-/// produced ([`run_repairs`] owns that scan): `quick_check` names a specific non-FTS index →
-/// REINDEX in place, DROP+CREATE as the fallback (both validated on the 324MB prod sessions copy —
-/// both M>N and M<N desync forms, survives reopen and TRUNCATE). A problem naming the ticket-title
-/// FTS index is left report-only here; the same scan hands FTS detection its rows right after.
-///
-/// Preconditions hold at boot: single-writer, exclusive access, and a snapshot taken before the
-/// REINDEX. The overflow-aliasing signature is **never** REINDEXed — that bakes a worse error; the
-/// store is rebuilt data-preservingly instead ([`migrate_overflow_aliased_store`]). Unreadable
-/// tables surface as scan failures and refuse the store.
+/// Class-B btree-index desync repair, from the rows the open's single integrity scan produced: a
+/// named non-FTS index → REINDEX in place, DROP+CREATE as the fallback; a row naming the
+/// ticket-title FTS index is left report-only. Preconditions hold at boot: single-writer, exclusive
+/// access, a snapshot before the REINDEX. The overflow-aliasing signature is **never** REINDEXed —
+/// that bakes a worse error — the store is rebuilt instead.
 async fn repair_desynced_btree_index(
     conn: Connection,
     problems: &[String],
@@ -3412,8 +2997,8 @@ async fn repair_desynced_btree_index(
             ));
             return Ok((RepairOutcome::Unreadable, conn));
         }
-        // Overflow-aliasing (shared overflow pages between index leaves) must NEVER be REINDEXed —
-        // that bakes a worse error. Structural veto: checked across the whole problem list.
+        // Overflow-aliasing must NEVER be REINDEXed — that bakes a worse error. Structural veto:
+        // checked across the whole problem list.
         RepairTarget::OverflowAliasing => {
             crate::boot::boot_diagnostic(format!(
                 "store '{name}' quick_check reports overflow-aliasing ({}) — rebuilding \
@@ -3422,9 +3007,8 @@ async fn repair_desynced_btree_index(
             ));
             return migrate_overflow_aliased_store(conn, root, db_path, name, schema).await;
         }
-        // Report-only by decision: an unrecognised signature is not proof the data is unusable, so
-        // the store boots as it does today — never a refusal, never a rebuild over the operator's
-        // data.
+        // Report-only: an unrecognised signature is not proof the data is unusable — never a
+        // refusal, never a rebuild over the operator's data.
         RepairTarget::Unknown => {
             crate::boot::boot_diagnostic(format!(
                 "store '{name}' quick_check flagged an unknown condition: {}",
@@ -3433,9 +3017,8 @@ async fn repair_desynced_btree_index(
             return Ok((RepairOutcome::NoRepair, conn));
         }
         RepairTarget::Index(index) => {
-            // Belt-and-braces: unreachable today (`scan_integrity_rows` filters the exact FTS
-            // count-mismatch row first), but never REINDEX the out-of-scope FTS internal index if a
-            // future filter change lets it through.
+            // Belt-and-braces: unreachable today, but never REINDEX the out-of-scope FTS internal
+            // index if a future filter change lets it through.
             if known_fts_dir_false_positive(&index) {
                 crate::boot::boot_diagnostic(format!(
                     "store '{name}' quick_check flagged the known FTS false positive — \
@@ -3487,10 +3070,8 @@ async fn repair_desynced_btree_index(
     ))
 }
 
-/// Row count of a table by name (the identifier is quoted inside). Both callers in
-/// [`migrate_overflow_aliased_store`] own their per-site error handling — the pre-count's
-/// unreadable-table classification and the post-swap verification's actionable-signal split differ
-/// by site — so this only centralises the quoted `SELECT COUNT(*)` shape.
+/// Row count of a table by name (the identifier is quoted inside); callers own their own error
+/// classification.
 async fn count_table_rows(conn: &Connection, table: &str) -> turso::Result<i64> {
     let quoted = table.replace('"', "\"\"");
     conn.query_row(&format!("SELECT COUNT(*) FROM \"{quoted}\""), (), |r| {
@@ -3499,18 +3080,14 @@ async fn count_table_rows(conn: &Connection, table: &str) -> turso::Result<i64> 
     .await
 }
 
-/// Overflow-aliasing repair: rebuild the data in a fresh sibling file, verify it, then swap it into
-/// place. The in-file alternative (DROP the aliased b-trees and recreate) double-frees the shared
-/// overflow page — the free-walk frees it once per referencing leaf — corrupting the freelist, so
-/// the rebuilt store re-aliases on the next allocation. A fresh file is the only path that verifies
-/// clean. Preconditions hold at boot: single-writer, exclusive access before any live traffic. The
-/// original family is quarantined (renamed aside, never deleted) before the swap, so the data
-/// survives even when the rebuild aborts. A constraint violation during the copy (a data-integrity
-/// finding) or a fresh store that cannot be built leaves the original untouched and reports only
-/// (`NoRepair`). A table that cannot be read, and a swap that could not complete (partial
-/// quarantine, failed rename, rebuilt store that will not reopen), propagate as `Err`, which
-/// refuses the store rather than replacing it with an empty one. Actionable resource conditions
-/// propagate as `Err` too.
+/// Overflow-aliasing repair: rebuild the data in a fresh sibling file, verify it, then swap it in.
+/// The in-file alternative (DROP the aliased b-trees and recreate) double-frees the shared overflow
+/// page — the free-walk frees it once per referencing leaf — corrupting the freelist, so a fresh
+/// file is the only path that verifies clean.
+///
+/// The original family is quarantined (renamed aside, never deleted) before the swap. A constraint
+/// violation during the copy leaves it untouched and reports `NoRepair`; an unreadable table or a
+/// failed swap refuses the store rather than replacing it with an empty one.
 #[expect(clippy::too_many_lines)] // one linear boot-repair flow, split across helpers
 async fn migrate_overflow_aliased_store(
     conn: Connection,
@@ -3519,9 +3096,6 @@ async fn migrate_overflow_aliased_store(
     name: &'static str,
     schema: &str,
 ) -> anyhow::Result<(RepairOutcome, Connection)> {
-    // Readability + row-count per user table (quick_check does not name the aliased index, so every
-    // table's read is gated; unreadable → the store is refused). `__turso_internal_%` tables reject
-    // user writes and are recreated by the DDL replay — excluded from the copy + verification.
     let mut counts: Vec<(String, i64)> = Vec::new();
     let tables = match conn
         .query(
@@ -3534,8 +3108,8 @@ async fn migrate_overflow_aliased_store(
         .await
     {
         Ok(t) => t,
-        // A table-enumeration failure is an engine-level read problem, not proof the data is
-        // unreadable — report-only (conservative, no data loss), unlike the per-table read below.
+        // An enumeration failure is an engine-level read problem, not proof the data is unreadable
+        // — report-only, unlike the per-table read below.
         Err(e) => {
             let err = anyhow::anyhow!(e);
             if is_actionable_signal(&err) {
@@ -3551,8 +3125,8 @@ async fn migrate_overflow_aliased_store(
     for t in &tables {
         let tbl = match t.get::<String>(0) {
             Ok(tbl) => tbl,
-            // sqlite_master.name is always TEXT — a non-string here is an engine anomaly; fail
-            // closed rather than silently dropping the table from the copy and verification.
+            // sqlite_master.name is always TEXT; a non-string is an engine anomaly, so fail closed
+            // rather than drop the table from the copy and verification.
             Err(e) => {
                 crate::boot::boot_diagnostic(format!(
                     "store '{name}' table name is not text ({e}) — rebuild aborted; \
@@ -3564,9 +3138,8 @@ async fn migrate_overflow_aliased_store(
         match count_table_rows(&conn, &tbl).await {
             Ok(count) => counts.push((tbl, count)),
             Err(e) => {
-                // The data cannot be read, so the rebuild cannot preserve it: the store is refused
-                // (never replaced). An actionable condition is the environment — the caller
-                // propagates it.
+                // The data cannot be read, so the rebuild cannot preserve it: the store is refused,
+                // never replaced. An actionable condition is the environment.
                 let err = anyhow::anyhow!(e);
                 return Err(if is_actionable_signal(&err) {
                     err
@@ -3608,8 +3181,8 @@ async fn migrate_overflow_aliased_store(
         return match failure {
             MigrateFailure::Actionable(e) => Err(e),
             // The aliasing persists: the boot repair is the only path that acts on it, so a later
-            // warranted start re-runs this rebuild attempt before falling back to NoRepair — the
-            // operator-facing signal to intervene (e.g. restore from backup).
+            // warranted start re-runs this rebuild before falling back to NoRepair — the signal to
+            // intervene.
             MigrateFailure::Finding(msg) => {
                 crate::boot::boot_diagnostic(format!(
                     "store '{name}' rebuild aborted: {msg} — original store preserved \
@@ -3651,9 +3224,8 @@ async fn migrate_overflow_aliased_store(
         };
     }
     // Main-file rename first; the `-wal` moves only when it succeeds. The fresh store is normally
-    // TRUNCATE-checkpointed first (`checkpoint_rebuilt_before_swap`), so its main file alone holds
-    // every row; when the pre-shrink gate refused that, the journal still holds committed frames
-    // and these two renames are the crash window that refusal accepts.
+    // TRUNCATE-checkpointed first, so its main file alone holds every row; when the pre-shrink gate
+    // refused that, these two renames are the crash window that refusal accepts.
     let wal = wal_path(db_path);
     let temp_wal = wal_path(&temp);
     if let Err(e) = std::fs::rename(&temp, db_path) {
@@ -3760,9 +3332,8 @@ async fn migrate_overflow_aliased_store(
 /// Fold the rebuilt store's WAL into the temp main file before the swap, so a crash between the
 /// main and `-wal` renames cannot leave a valid-but-empty store (turso does not checkpoint on
 /// close). The checkpoint is reclaiming, so it passes the pre-shrink gate first; a refused gate
-/// skips it and those two renames remain the crash window (see [`crate::db::shrink_gate`]).
-///
-/// The gate checks the rebuilt TEMP file (`conn`), not the live store's file.
+/// skips it and those two renames remain the crash window. The gate checks the rebuilt TEMP file,
+/// not the live store's.
 async fn checkpoint_rebuilt_before_swap(
     conn: &Connection,
     name: &'static str,
@@ -3819,10 +3390,9 @@ fn row_insert_sql(table_ref: &str, row: &Row) -> Result<(String, Vec<Value>), Mi
 }
 
 /// Replay the old store's schema (tables + indexes, creation order) into the fresh store and copy
-/// every table's data row by row (two connections — the SQL engine cannot reference the old store
-/// from the fresh one). Indexes are created before the copy and maintained by the inserts. Counts
-/// are verified per table; a mismatch or constraint violation is a data-integrity finding, not
-/// corruption.
+/// every table's data row by row — two connections, the SQL engine being unable to reference the
+/// old store from the fresh one. Counts are verified per table; a mismatch or constraint violation
+/// is a data-integrity finding, not corruption.
 async fn migrate_schema_and_data(
     old: &Connection,
     fresh: &Connection,
@@ -3918,12 +3488,10 @@ async fn drop_create_index_fallback(
         ));
         return RepairOutcome::NoRepair;
     };
-    // Transactional: `execute_batch` is autocommit per statement, so a failed rebuild (e.g. a
-    // UNIQUE-constraint violation on table data) would leave the index permanently dropped.
-    // DROP+CREATE inside a tx rolls the DROP back when the CREATE fails, so the original (desynced)
-    // index survives for operator review. The rollback is deferred: the dropped guard flags the
-    // connection and the ROLLBACK fires at the next detached access (`run_detached` /
-    // `lock_and_cleanup_owned`).
+    // Transactional: `execute_batch` is autocommit per statement, so a failed rebuild would leave
+    // the index permanently dropped. DROP+CREATE inside a tx rolls the DROP back when the CREATE
+    // fails. The rollback is deferred: the dropped guard flags the connection and it fires at the
+    // next detached access.
     let outcome = async {
         let tx = conn.begin_tx().await?;
         tx.execute_batch(&format!("DROP INDEX \"{quoted}\"; {ddl};"))
@@ -3964,7 +3532,7 @@ async fn drop_create_index_fallback(
 
 /// Extract the specific btree index name from a quick_check desync message (`wrong # of entries in
 /// index <name>`). `None` for any other shape (overflow-aliasing, unreadable table — the FTS false
-/// positive is already filtered by [`scan_integrity_rows`]).
+/// positive is already filtered).
 fn desynced_index_name(msg: &str) -> Option<&str> {
     const PREFIX: &str = "wrong # of entries in index ";
     let rest = msg.strip_prefix(PREFIX)?;
@@ -3975,11 +3543,9 @@ fn desynced_index_name(msg: &str) -> Option<&str> {
 
 /// WAL checkpoint mode — the engine's two compaction levels.
 ///
-/// PASSIVE backfills as many frames as it can without blocking readers or writers and never resets
-/// the shared WAL frame index, so it is safe beside live connections; the WAL keeps growing until a
-/// TRUNCATE runs, which is why callers bound that growth with a size cap (see
-/// [`crate::db::checkpoint`]). TRUNCATE additionally resets the shared frame index — the
-/// live-writer corruption vector — so it must pass the pre-shrink gate
+/// PASSIVE backfills frames without blocking readers or writers and never resets the shared frame
+/// index, so the WAL keeps growing until a TRUNCATE runs (callers cap that growth). TRUNCATE resets
+/// the frame index — the live-writer corruption vector — so it must pass the pre-shrink gate
 /// ([`crate::db::shrink_gate`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CheckpointMode {
@@ -3988,8 +3554,6 @@ enum CheckpointMode {
 }
 
 impl CheckpointMode {
-    /// The mode a `truncate` flag selects — the rounds' cap decision, and the shape
-    /// [`OwnConnection::checkpoint`] takes.
     fn from_truncate(truncate: bool) -> Self {
         if truncate {
             Self::Truncate
@@ -4007,10 +3571,9 @@ impl CheckpointMode {
 }
 
 /// Move a store's whole artifact family (`db` + `-wal`) aside to a timestamped quarantine name.
-/// Best-effort: a rename failure is logged, never fatal. The quarantine copy is never deleted — it
-/// is the forensic record for the verify-then-swap rebuild. `false` when any existing file could
-/// not be moved (a partial quarantine — the migration path must abort with the un-moved files in
-/// place).
+/// Best-effort: a rename failure is logged, never fatal, and the quarantine copy is never deleted —
+/// it is the forensic record. `false` when any existing file could not be moved, so a partial
+/// quarantine aborts the migration with the un-moved files in place.
 #[must_use]
 pub(crate) fn quarantine_store_artifacts(db_path: &Path) -> bool {
     quarantine_family(db_path, &[(db_path, ""), (&wal_path(db_path), "-wal")])
@@ -4020,8 +3583,8 @@ pub(crate) fn quarantine_store_artifacts(db_path: &Path) -> bool {
 /// quarantine: the seq counter is process-local, so the PID disambiguates same-second renames from
 /// other processes, where POSIX rename would silently overwrite the earlier forensic copy).
 ///
-/// True when every existing source was moved aside — a partial quarantine means a later clobbering
-/// rename would destroy part of the forensic record, so the migration path aborts instead.
+/// True when every existing source was moved aside: a partial quarantine means a later clobbering
+/// rename would destroy part of the forensic record.
 #[must_use]
 fn quarantine_family(db_path: &Path, sources: &[(&Path, &str)]) -> bool {
     static QUARANTINE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4059,11 +3622,9 @@ fn quarantine_family(db_path: &Path, sources: &[(&Path, &str)]) -> bool {
 
 /// Execute `work` within a transaction on `conn`, committing on success.
 ///
-/// `action_label` is `&str` rather than `&'static str` so callers can include dynamic context.
-/// `ticket_id` (or any identifying label) and `action_label` feed the structured warn-level logging
-/// on failure.
-///
-/// Thin adapter over [`with_tx_outcome`]: commits whenever `work` returns `Ok`.
+/// `action_label` is `&str` rather than `&'static str` so callers can include dynamic context;
+/// `ticket_id` and `action_label` feed the structured warn-level logging on failure. Thin adapter
+/// over [`with_tx_outcome`], committing whenever `work` returns `Ok`.
 pub(crate) async fn with_tx(
     conn: &Connection,
     ticket_id: &str,
@@ -4084,9 +3645,6 @@ pub(crate) async fn with_tx(
 /// and nothing must be written (the board layer's claim convention for expected no-ops, e.g. a CAS
 /// phase-guard miss). `Err(e)` rolls back and logs the standard warn-level messages, including
 /// `"{action_label}: transaction rolled back"`.
-///
-/// Returns `Ok(true)` when it committed, `Ok(false)` when it rolled back silently, and the wrapped
-/// error on failure. This is the canonical transaction helper; [`with_tx`] delegates to it.
 pub(crate) async fn with_tx_outcome(
     conn: &Connection,
     ticket_id: &str,
@@ -4153,9 +3711,6 @@ pub(crate) async fn with_tx_outcome(
     }
 }
 
-/// Forensic-family name suffix `{stamp}-{pid}` (stamp `%Y%m%dT%H%M%SZ`). Parse side shape-validates
-/// it via `debug::is_family_stamp`; bind once per family, since two calls could straddle a second
-/// boundary.
 #[must_use]
 fn family_stamp() -> String {
     format!(
@@ -4165,7 +3720,6 @@ fn family_stamp() -> String {
     )
 }
 
-/// Test-support helpers shared by the db test modules (`mod.rs`, `checkpoint.rs`).
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::path::Path;
@@ -4176,8 +3730,6 @@ pub(crate) mod test_support {
     use super::wal_guard::WAL_HEADER_BYTES;
     use super::{Connection, TICKETS_FTS_INDEX_NAME, now, params};
 
-    /// Insert a minimal ticket row whose title is FTS-indexed (the `CREATE INDEX ... USING fts`
-    /// index is auto-maintained).
     pub(crate) async fn insert_fts_ticket(conn: &Connection, id: &str, title: &str) {
         conn.execute(
             "INSERT INTO tickets (id, title, description, workspace_name, created_at, updated_at) \
@@ -4188,8 +3740,6 @@ pub(crate) mod test_support {
         .unwrap();
     }
 
-    /// DDL replacing the ticket-title FTS index with a same-named plain btree — the deterministic
-    /// corruption stand-in for FTS repair tests.
     pub(crate) fn fts_corruption_ddl() -> String {
         format!(
             "DROP INDEX {TICKETS_FTS_INDEX_NAME}; \
@@ -4197,8 +3747,6 @@ pub(crate) mod test_support {
         )
     }
 
-    /// Assert that no forensic quarantine family was left in a store directory — a refused store
-    /// must be left exactly as it was.
     pub(crate) fn assert_not_quarantined(dir: &std::path::Path, what: &str) {
         let quarantined: Vec<String> = std::fs::read_dir(dir)
             .expect("read the store dir")
@@ -4212,19 +3760,13 @@ pub(crate) mod test_support {
         );
     }
 
-    /// Byte offset of the page-1 header's "database size in pages" field (a big-endian `u32`) —
-    /// exactly the `database_size` the engine's reclaiming (TRUNCATE) checkpoint derives the new
-    /// main-file size from.
     const PAGE_1_DATABASE_SIZE_OFFSET: u64 = 28;
 
-    /// The DDL and one row of every shrink-gate fixture store: real pages with a row that must
-    /// survive, so a reclaiming checkpoint that shrank the store to nothing would destroy data.
+    /// A real page and one row that must survive: a checkpoint shrinking to nothing destroys data.
     const FIXTURE_SCHEMA: &str = "CREATE TABLE fixture (id INTEGER PRIMARY KEY, v TEXT);";
     const FIXTURE_ROW: &str = "INSERT INTO fixture (v) VALUES ('data')";
 
-    /// Create the fixture store (schema plus one row) through the engine and close the connection.
-    /// turso takes no checkpoint on drop, so the committed frames stay in the `-wal` where fixture
-    /// builders want them.
+    /// Schema plus one row; turso checkpoints nothing on drop, so the frames stay in the `-wal`.
     async fn create_fixture_store(db_path: &Path) {
         let conn = super::open_with_schema(db_path, FIXTURE_SCHEMA)
             .await
@@ -4235,12 +3777,7 @@ pub(crate) mod test_support {
         drop(conn);
     }
 
-    /// Build the destructive state whose resolved page-1 header declares no pages (see
-    /// [`crate::db::shrink_gate`]): `PRAGMA page_count` answers 0 while the main file holds real
-    /// pages and the rows still read — so an ungated reclaiming checkpoint would truncate it to
-    /// nothing. A real store is checkpointed (TRUNCATE) and its page-1 header's declared page count
-    /// is then patched to 0. A test fixture may open the store file; the product may not
-    /// (wal_guard's lock rule).
+    /// Page-1 header declares no pages, so `PRAGMA page_count` is 0 while the rows still read.
     pub(crate) async fn build_zero_page_count_store(db_path: &Path) {
         use std::io::{Seek, SeekFrom, Write};
 
@@ -4265,12 +3802,6 @@ pub(crate) mod test_support {
             .expect("zero the page-1 database-size field");
     }
 
-    /// Build the destructive state of an empty main file with a non-empty journal: a real store
-    /// whose committed frames are still in the `-wal`, with the main file then truncated to 0
-    /// bytes. The engine that reopens it sees an empty database — `sqlite_schema` is empty, so the
-    /// fixture's rows are NOT readable — and discards the orphan journal as it opens: turso 0.8.0
-    /// answers 0 pages. The state is a boot refusal, and this fixture pins that it never reaches a
-    /// reclaiming round.
     pub(crate) async fn build_empty_main_file_store(db_path: &Path) {
         create_fixture_store(db_path).await;
         let wal = super::wal_path(db_path);
@@ -4281,7 +3812,6 @@ pub(crate) mod test_support {
             wal_bytes > WAL_HEADER_BYTES,
             "the fixture must leave committed frames in its journal, found {wal_bytes} bytes",
         );
-        // Truncate only the main file: the journal is left exactly as the engine committed it.
         std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -4289,15 +3819,12 @@ pub(crate) mod test_support {
             .expect("truncate the fixture's main file");
     }
 
-    /// The store's own `PRAGMA page_count` answer: exactly the field the pre-shrink gate reads.
     pub(crate) async fn page_count(conn: &Connection) -> i64 {
         conn.query_row("PRAGMA page_count;", (), |r| r.get::<i64>(0))
             .await
             .expect("ask the fixture store for its page count")
     }
 
-    /// The two foreign-client probes: a read (needs a SHARED lock to load the schema) and a write
-    /// (needs a RESERVED lock).
     pub(crate) const PROBES: [(&str, &str); 2] = [
         ("read", "SELECT count(*) FROM sqlite_schema;"),
         (
@@ -4306,9 +3833,6 @@ pub(crate) mod test_support {
         ),
     ];
 
-    /// Whether the stock `sqlite3` CLI is on `PATH`. The probes need it; the project's test run
-    /// does not (see the module doc), so its absence skips them — the evidence then says so in
-    /// place of the probe results, and the run still passes.
     pub(crate) fn sqlite3_available() -> bool {
         Command::new("sqlite3")
             .arg("--version")
@@ -4316,13 +3840,7 @@ pub(crate) mod test_support {
             .is_ok_and(|output| output.status.success())
     }
 
-    /// Run one `sqlite3` probe against a live store, require it to be refused as locked, and return
-    /// the first line of the refusal. Only called after [`sqlite3_available`]: a spawn failure here
-    /// is a hard error, not a skip — running no probe is not the same as a refused probe.
-    ///
-    /// Assert on the lock/busy substring, never a byte-exact message (the phrasing varies by
-    /// version): a non-zero exit alone proves nothing, since a lost lock lets `sqlite3` reach the
-    /// schema, where turso's FTS DDL is unparseable and also exits non-zero.
+    /// Require a lock/busy refusal: a lost lock also exits non-zero, on unparseable FTS DDL.
     pub(crate) fn probe_store(store: &Path, sql: &str) -> Result<String> {
         let output = Command::new("sqlite3")
             .arg(store)
@@ -4364,33 +3882,20 @@ mod tests {
 
     /// Guard: only [`crate::db::store`] may construct a store handle, and only it and the read-only
     /// debug CLI may arm the per-statement limit.
-    /// All database access must go through [`crate::db::Connection`], which centralises the
-    /// experimental feature flags, the per-connection settings, the per-statement limit, the
-    /// writing connection's serialization, the reader pool and dangling-transaction handling. A
-    /// handle built anywhere else — the SDK kit's `TursoDatabase::new` or the core API's
-    /// `turso::core::Database::open*` — would have neither, and the limit would be silently
-    /// disarmed.
     ///
-    /// The debug CLI (`src/db/debug.rs`) is the documented exception, and only for the limit:
-    /// it opens the store read-only with no lock and no create
-    /// (`OpenFlags::ReadOnly | OpenFlags::NoLock`) and steps statements synchronously, which
-    /// the connection layer does not offer.
-    ///
-    /// This is a source-scanning tripwire, not a security boundary: any new module that opens
-    /// a store or arms the limit directly fails with a pointer to the canonical path.
+    /// [`crate::db::Connection`] centralises the experimental flags, the per-connection settings,
+    /// the per-statement limit, the writing connection's serialization, the reader pool and
+    /// dangling-transaction handling; a handle built elsewhere has none of them and the limit would
+    /// be silently disarmed. The debug CLI (`src/db/debug.rs`) is the documented exception, and
+    /// only for the limit: it opens read-only with no lock
+    /// (`OpenFlags::ReadOnly | OpenFlags::NoLock`) and steps statements synchronously. A
+    /// source-scanning tripwire, not a security boundary.
     #[test]
     fn store_handle_creation_and_the_statement_limit_are_confined() {
-        // Spelled in halves: this file is scanned too — it is where the handle used to be built —
-        // so the literals must not match themselves. Each pattern carries its own exceptions: the
-        // debug CLI may open and arm a store the way its read-only path needs, nothing else may
-        // build a handle.
+        // Spelled in halves: this file is scanned too, so a literal must not match itself.
         const PATTERNS: [(&str, &[&str]); 4] = [
             (concat!("TursoDatabase", "::new("), &["src/db/store.rs"]),
-            // The facade's own builder: the store it makes carries neither the experiment flags nor
-            // the limit, and nothing in the tree starts one.
             (concat!("Builder", "::new_local", "("), &[]),
-            // The low-level open: the handle it makes carries neither the feature flags nor the
-            // limit unless both are set by hand.
             (concat!("core::Database", "::open"), &["src/db/debug.rs"]),
             (
                 concat!("set_query_timeout", "("),
@@ -4405,9 +3910,6 @@ mod tests {
         for file in files {
             let rel = crate::util::test::rel_source_path(manifest_dir, &file);
             let content = std::fs::read_to_string(&file).expect("read source file");
-            // Skip line comments so doc comments mentioning the connection layer don't
-            // false-positive — the tripwire targets actual code usage. Block comments are not
-            // handled (best-effort by design).
             let code_only: String = content
                 .lines()
                 .filter(|line| !line.trim_start().starts_with("//"))
@@ -4435,13 +3937,11 @@ mod tests {
 
     /// Guard: no runtime statement uses the engine's `INSERT … ON CONFLICT … DO UPDATE` form.
     ///
-    /// On the pinned turso 0.8.3 that form aborts under change capture with a record-decode error
-    /// once the target row sits on a page with free space (see [`Connection::upsert_row`]), and the
-    /// failure is layout-dependent — a test that writes the row densely will not reproduce it. The
-    /// migration catalog is the one exception: it runs before capture is enabled.
+    /// On turso 0.8.3 it aborts under change capture with a record-decode error once the target row
+    /// sits on a page with free space, and the failure is layout-dependent — a densely written row
+    /// will not reproduce it. The migration catalog is the one exception: it runs before capture.
     #[test]
     fn the_engine_upsert_form_is_confined_to_the_migration_catalog() {
-        // Spelled in halves so this file's own message does not match itself.
         let form = concat!("DO ", "UPDATE");
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut violations: Vec<String> = Vec::new();
@@ -4470,23 +3970,12 @@ mod tests {
     /// Guard: the in-memory temp-store setting is applied on EVERY turso connection the application
     /// opens.
     ///
-    /// P0 incident (2026-08-17): a missing pinned temp root failed every statement whose plan
-    /// contains eager temp-file opcodes (RETURNING buffers, ORDER BY+LIMIT heap sorts, DISTINCT,
-    /// IN-subqueries, compound SELECTs, window functions, CREATE INDEX) and every overflowing
-    /// sorter/hash-join spill with "I/O error (tempdir): entity not found" — turso_core's tempdir
-    /// creation has no parent-creation and no fallback chain. The fix: every application connection
-    /// runs with `PRAGMA temp_store = MEMORY` (the engine's `TempStore::Memory`), so intermediate
-    /// query structures stay in RAM and a missing temp root cannot affect any turso operation.
-    ///
-    /// The carriers do NOT share one opening path: the writing connection (`Connection::open`) sets
-    /// the pragma itself, the readers and the maintenance connection are made by
-    /// `read_only_connection`, and the debug CLI's `connect_readonly` has its own. If one regresses
-    /// the guarantee silently breaks; this tripwire reads each carrier's body and fails with a
-    /// pointer to the requirement.
+    /// P0 incident (2026-08-17): a missing pinned temp root failed every statement whose plan has
+    /// eager temp-file opcodes and every sorter spill with "I/O error (tempdir): entity not found".
+    /// The carriers do NOT share one opening path, so this tripwire reads each one's body.
     #[test]
     fn in_memory_temp_store_applied_on_every_opening_path() {
         const PRAGMA: &str = "PRAGMA temp_store = MEMORY";
-        // (file, the header of the function that must carry the PRAGMA itself)
         const CARRIERS: [(&str, &str); 3] = [
             ("src/db/mod.rs", "pub async fn open(path: &Path)"),
             ("src/db/mod.rs", "async fn read_only_connection("),
@@ -4499,9 +3988,6 @@ mod tests {
             let path = manifest_dir.join(file);
             let content =
                 std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {file}: {e}"));
-            // Skip line comments so doc comments mentioning the PRAGMA don't false-positive — the
-            // tripwire targets actual code usage (same best-effort approach as the store-handle
-            // guard).
             let code_only: String = content
                 .lines()
                 .filter(|line| !line.trim_start().starts_with("//"))
@@ -4530,8 +4016,6 @@ mod tests {
         );
     }
 
-    /// The body of the function whose header begins at `header`: from that line
-    /// to the line that closes it (a `}` at the header line's own indentation).
     fn function_body<'a>(code: &'a str, header: &str) -> Option<&'a str> {
         let start = code.find(header)?;
         let line_start = code[..start].rfind('\n').map_or(0, |i| i + 1);
@@ -4542,11 +4026,7 @@ mod tests {
     }
 
     /// A plausible-shaped real store with content damage must refuse, never be quarantined or
-    /// recreated: the open's integrity scan errors with a `StoreRefusal` and leaves the main file
-    /// as it was.
-    /// The scan is on the boot path only when the start has a reason for it (see
-    /// `open_present_store`); this exercises the scan's own outcome, the entry the warranted boot
-    /// takes.
+    /// recreated: the scan errors with a `StoreRefusal` and leaves the main file as it was.
     #[tokio::test]
     async fn existing_corrupt_store_is_refused_not_recreated() {
         let tmp = tempfile::TempDir::new().expect("temp dir for test");
@@ -4581,9 +4061,6 @@ mod tests {
         assert_not_quarantined(db_path.parent().unwrap(), "a refused store");
     }
 
-    /// The gate's unclean-end reason: a `-wal` carrying frames (the previous run never reached its
-    /// exit checkpoint) warrants the open's one integrity scan, and a clean start of the same store
-    /// runs none. The breakage repaired here is the ticket-title FTS index.
     #[tokio::test]
     async fn uncheckpointed_journal_warrants_the_open_scan() {
         let tmp = tempfile::TempDir::new().expect("temp dir for test");
@@ -4609,8 +4086,6 @@ mod tests {
             "an unclean previous end must reach the scan that repairs the index"
         );
 
-        // Break it again and hand the store off the way a clean exit does: the journal is
-        // truncated, so the next start has no reason to scan.
         conn.execute_batch(&fts_corruption_ddl()).await.unwrap();
         conn.checkpoint_ungated()
             .await
@@ -4662,8 +4137,6 @@ mod tests {
         )
         .await
         .expect("open test store");
-        // The failed rebuild: DROP the existing index, then CREATE a UNIQUE index on the duplicated
-        // column — the constraint violation aborts the batch; the rollback must restore `u`.
         let tx = conn.begin_tx().await.expect("begin tx");
         let err = tx
             .execute_batch("DROP INDEX u; CREATE UNIQUE INDEX u2 ON t(a);")
@@ -4674,9 +4147,6 @@ mod tests {
             "expected a constraint violation, got: {err}"
         );
         tx.rollback().await.expect("rollback");
-        // Production path: the guard is dropped without commit/rollback after the failure — the
-        // dangling flag makes the next connection op (query → lock_and_cleanup) issue the deferred
-        // ROLLBACK.
         {
             let tx = conn.begin_tx().await.expect("begin tx");
             let err = tx
@@ -4709,7 +4179,6 @@ mod tests {
         assert_eq!(n, 2);
     }
 
-    /// Open a one-column store for the orphan-transaction tests below.
     async fn open_orphan_tx_store() -> (tempfile::TempDir, Connection) {
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = open_with_schema(&tmp.path().join("t.db"), "CREATE TABLE t (a INTEGER);")
@@ -4724,15 +4193,11 @@ mod tests {
             .expect("query t")
     }
 
-    /// Whether the connection is in autocommit (no transaction open) — probed
-    /// under the connection's own lock, so the probe cleans nothing up itself.
+    /// Autocommit read on the raw connection: a public access would roll the dangling tx back.
     async fn orphan_tx_autocommit(conn: &Connection) -> bool {
         conn.conn.lock().await.is_autocommit()
     }
 
-    /// Window (a): a transaction abandoned without commit, rolled back by the deferred arm — the
-    /// guard is dropped and the next access must undo the still-open write before reusing the
-    /// connection.
     #[tokio::test]
     async fn an_abandoned_transaction_is_rolled_back_before_the_connection_is_reused() {
         let (_tmp, conn) = open_orphan_tx_store().await;
@@ -4762,14 +4227,8 @@ mod tests {
         );
     }
 
-    /// The debug validator — applied before a query is sent anywhere — takes the reader guard's
-    /// verdict as its own, so a query it accepts can never be turned away by the reader that serves
-    /// it. The validator may refuse more; that direction only keeps a query from leaving the
-    /// client.
     #[test]
     fn nothing_a_reader_refuses_survives_the_debug_validator() {
-        // Every statement form the guard must refuse — asserted first, so this check cannot pass by
-        // the guard going quiet.
         for sql in [
             "BEGIN",
             "COMMIT",
@@ -4806,8 +4265,6 @@ mod tests {
             "PRAGMA \"quick_check\"",
             "PRAGMA `stats`",
             "PRAGMA foreign_key_list(tickets)",
-            // The call form of a settable listed name: no-op on a store the engine has initialized,
-            // so the guard leaves it to the engine.
             "PRAGMA page_size(8192)",
             ";;SELECT 1",
         ] {
@@ -4822,7 +4279,6 @@ mod tests {
         }
     }
 
-    /// Open a real product store (readers enabled) for the reader-pool tests.
     async fn open_reader_store() -> (tempfile::TempDir, Connection) {
         let tmp = tempfile::TempDir::new().expect("temp dir for test");
         let conn = open_consolidated_store(tmp.path())
@@ -4831,19 +4287,12 @@ mod tests {
         (tmp, conn)
     }
 
-    /// The reader entry refuses every statement form that changes state — the ones the engine's
-    /// read-only switch already refuses (DML/DDL) and the ones it does not: transaction control,
-    /// `ATTACH`, the compaction and the pragma setters. A change left to a reader would commit and
-    /// never be recorded, because change capture runs on the writing connection only.
     #[tokio::test]
     async fn a_change_routed_to_a_reader_is_refused_loudly() {
         let (_tmp, conn) = open_reader_store().await;
         conn.execute_batch("CREATE TABLE reader_probe (id INTEGER)")
             .await
             .expect("create the probe table");
-        // The forms the reader entry refuses itself. The leading `;;` is the engine's own
-        // empty-statement skip — a guard that stopped at the separator would let the statement
-        // after it through.
         for sql in [
             "BEGIN",
             "COMMIT",
@@ -4865,17 +4314,12 @@ mod tests {
                 "'{sql}' must be refused by the reader entry, got: {err}"
             );
         }
-        // ...and one the engine's own switch refuses when the statement is prepared on the
-        // read-only connection.
         assert!(
             conn.query("INSERT INTO reader_probe VALUES (1)", ())
                 .await
                 .is_err(),
             "a write statement must be refused on a reader"
         );
-        // A quoted or bracketed name is the name inside it, which is how the engine parses it and
-        // how the debug validator's tokenizer hands it over: a bracketed writing pragma is refused
-        // all the same...
         let bracketed = conn
             .query("PRAGMA [wal_checkpoint];", ())
             .await
@@ -4892,8 +4336,6 @@ mod tests {
                 .is_empty(),
             "the bracketed form of a listed pragma is that pragma"
         );
-        // The same entry still serves reads, and the store's writing connection is untouched by the
-        // refusals.
         assert_eq!(conn.query("SELECT 1", ()).await.expect("a read").len(), 1);
         assert!(
             conn.query("SELECT count(*) FROM reader_probe", ())
@@ -4911,17 +4353,12 @@ mod tests {
             .expect("a change on the writing connection still lands");
     }
 
-    /// A read that belongs to a transaction is served by that transaction: the read entry refuses a
-    /// read issued by the task holding it, so it can no longer be served by a reader behind the
-    /// transaction's back. A read from any other task is unrelated and stays served.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_read_inside_a_transaction_goes_through_the_transaction() {
         let (_tmp, conn) = open_reader_store().await;
         conn.execute_batch("CREATE TABLE reader_probe (id INTEGER)")
             .await
             .expect("create the probe table");
-        // The transaction is opened by a spawned task, as the service's own transaction work is:
-        // the rule is about the task that holds it.
         let (tx_open, opened) = tokio::sync::oneshot::channel::<()>();
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let holder = conn.clone();
@@ -4930,14 +4367,11 @@ mod tests {
             tx.execute("INSERT INTO reader_probe VALUES (7)", ())
                 .await
                 .expect("write in the transaction");
-            // The transaction's own read sees its own uncommitted write...
             let own = tx
                 .query("SELECT id FROM reader_probe", ())
                 .await
                 .expect("the transaction's own read")
                 .len();
-            // ...while this task's read through the connection is refused instead of being served a
-            // view the transaction has not made true.
             let refused = holder
                 .query("SELECT id FROM reader_probe", ())
                 .await
@@ -4948,7 +4382,6 @@ mod tests {
             (own, refused.to_string())
         });
         opened.await.expect("the transaction must open");
-        // Another task's read is an unrelated read: served, and seeing committed state only.
         let elsewhere = tokio::spawn({
             let conn = conn.clone();
             async move { conn.query("SELECT id FROM reader_probe", ()).await }
@@ -4979,12 +4412,6 @@ mod tests {
         );
     }
 
-    /// A compacting (TRUNCATE) checkpoint blocked by a reader's reading position must not come back
-    /// as a success: the engine answers with the same wordless row it uses for a pager failure
-    /// (`busy`, no frame counts), and the parse refusing that row keeps a blocked attempt out of
-    /// the completed arm. The captured reason then tells it from a real failure, so the round
-    /// retries instead — a deferral, not a state failure, the journal staying unfolded until a
-    /// later attempt.
     #[tokio::test]
     async fn a_checkpoint_blocked_by_a_reader_is_a_deferral() {
         let (_tmp, conn) = open_reader_store().await;
@@ -4996,9 +4423,6 @@ mod tests {
                 .await
                 .expect("write a frame");
         }
-        // A reader whose statement is only partly stepped holds its reading position for as long as
-        // the cursor stays open — that is what blocks the compaction, and `LIMIT 1` over eight rows
-        // makes it a state rather than a race.
         let reader = crate::util::with_block_in_place(|| conn.readers.db.connect())
             .expect("connect a held reader");
         let mut rows = reader
@@ -5014,7 +4438,6 @@ mod tests {
             "a compaction blocked by a reading position must not look like a completed one: {blocked:?}"
         );
         drop(rows);
-        // The deferral is over: the next attempt folds the journal.
         let retried = conn
             .checkpoint_ungated()
             .await
@@ -5023,21 +4446,15 @@ mod tests {
     }
 
     /// Synthesize overflow-aliasing corruption on a closed store: patch one index leaf cell's
-    /// overflow pointer to another cell's overflow page so two index entries share an overflow
-    /// chain (turso's "Page N referenced multiple times"). Cells are located by their value prefix
-    /// preceded by the record header `[hdr][text serial][rowid serial]` — the 2007-byte text serial
-    /// is `[0x9f, 0x3b]`, and turso spills index payloads at the min threshold
-    /// (`((usable-12)*32/255)-23` = 489 bytes for a 4096 page), so the 4-byte overflow pointer sits
-    /// `local - 4` bytes after the value prefix.
+    /// overflow pointer to another cell's overflow page so two entries share a chain (turso's "Page
+    /// N referenced multiple times"). The 4-byte pointer sits `local - 4` bytes after the value
+    /// prefix, `local` being turso's spill threshold `((usable-12)*32/255)-23`.
     fn synthesize_overflow_aliasing(db_path: &Path) -> u32 {
         let file = std::fs::read(db_path).unwrap();
         let page_size = u16::from_be_bytes([file[16], file[17]]) as usize;
         let local = ((page_size - 12) * 32 / 255) - 23;
         let find = |file: &[u8], prefix: &[u8], rowid_serial: u8| -> (usize, u32) {
             for i in 0..file.len().saturating_sub(prefix.len() + 12) {
-                // The index record header is [hdr=0x04][text serial 0x9f 0x3b][rowid serial] — the
-                // table record's header differs, so the 4-byte pattern pins the index cell (leaf or
-                // interior separator, both use the same record layout).
                 if &file[i..i + prefix.len()] == prefix
                     && file[i - 4..i] == [0x04, 0x9f, 0x3b, rowid_serial]
                 {
@@ -5059,9 +4476,7 @@ mod tests {
         shared
     }
 
-    /// Build a store whose index carries overflow pages (long values), then checkpoint through a
-    /// fresh connection (the writer's own checkpoint does not flush its last frames) so the main
-    /// file holds every page the surgery will patch.
+    /// Overflow-page index, checkpointed afresh: a writer's own checkpoint leaves its last frames.
     async fn build_aliasing_candidate(
         db_path: &Path,
         schema: &str,
@@ -5103,11 +4518,9 @@ mod tests {
     }
 
     /// A constraint violation during the data copy is a data-integrity finding, not corruption: the
-    /// rebuild aborts report-only (no silent recreate, no quarantine) and the original store — with
-    /// its readable data — is preserved for operator review.
+    /// rebuild aborts report-only and the original store is preserved for operator review.
     ///
-    /// `#[ignore]` by default: real page surgery on a multi-MB fixture (~4 s). Run explicitly:
-    /// `cargo test overflow_aliasing_rebuild_constraint_finding_aborts -- --ignored`
+    /// `#[ignore]` by default (real page surgery on a multi-MB fixture).
     #[ignore = "performs real overflow-page DB surgery on a multi-MB fixture (~4 s); runs only when explicitly invoked"]
     #[tokio::test]
     async fn overflow_aliasing_rebuild_constraint_finding_aborts() {
@@ -5118,7 +4531,6 @@ mod tests {
         let schema = "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, v TEXT NOT NULL, \
                       n INTEGER NOT NULL CHECK (n < 50)); \
                       CREATE INDEX IF NOT EXISTS idx_t_v ON t(v);";
-        // Row with n=99 violates the CHECK (written with constraints ignored).
         build_aliasing_candidate(&db_path, schema, Some(("v09999x", 99))).await;
         synthesize_overflow_aliasing(&db_path);
 
@@ -5139,9 +4551,6 @@ mod tests {
         );
     }
 
-    /// The debug surface hands stored text back verbatim to whoever asked, so a control token in a cell
-    /// — a refusal body recorded before the mask existed — is masked on READ. Rewriting the live store
-    /// is forbidden, so this is the only cure for the records already there.
     #[test]
     fn format_cell_masks_model_control_tokens_in_text_cells() {
         let placeholder = crate::util::control_token::PLACEHOLDER;
@@ -5151,7 +4560,6 @@ mod tests {
         );
         assert_eq!(format_cell(&Value::Integer(7)), "7");
         assert_eq!(format_cell(&Value::Null), "");
-        // A marker shape is not a token: the debug surface still prints media markers verbatim.
         assert_eq!(
             format_cell(&Value::Text("[IMAGE:/tmp/a.png]".to_string())),
             "[IMAGE:/tmp/a.png]"

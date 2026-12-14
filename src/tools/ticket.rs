@@ -14,8 +14,7 @@ pub(crate) const GET_TICKET_DESC_MAX: usize = 500;
 pub(crate) const GET_TICKET_COMMENT_MAX: usize = 200;
 pub(crate) const GET_TICKET_LAST_N_FULL: usize = 3;
 
-/// Accepts a bare number (resolved to `{ws}-{number}`) or the fully prefixed form
-/// for the bound workspace; a prefix from any other workspace is rejected.
+/// A bare number resolves to `{ws}-{number}`; a foreign prefix is rejected.
 fn resolve_ticket_id(ws_name: &str, raw: &str) -> Result<String> {
     let (prefix, id) = parse_ticket_id(raw)?;
     match prefix {
@@ -28,9 +27,7 @@ fn resolve_ticket_id(ws_name: &str, raw: &str) -> Result<String> {
     }
 }
 
-/// Like [`resolve_ticket_id`], but a well-formed prefixed ID from any workspace is
-/// taken as written — the archive search spans the installation, and a hit is
-/// useless if the ticket cannot be opened wherever it was filed.
+/// Any well-formed prefixed ID is taken as written: the archive spans the installation.
 fn resolve_any_ticket_id(ws_name: &str, raw: &str) -> Result<String> {
     let (prefix, id) = parse_ticket_id(raw)?;
     match prefix {
@@ -39,13 +36,9 @@ fn resolve_any_ticket_id(ws_name: &str, raw: &str) -> Result<String> {
     }
 }
 
-/// The prefix is `None` for a bare number — resolved against the bound workspace —
-/// and `Some(prefix)` for a well-formed `{prefix}-{seq}`, where `id` is the trimmed
-/// raw, i.e. the full prefixed ticket ID. The prefix shape mirrors
-/// `workspace::validate_name` ([a-zA-Z_]+ starting with a letter).
-///
-/// Shared with the admin's `workspace` tool, which accepts only the full
-/// `<workspace>-<number>` spelling.
+/// `None` for a bare number, `Some(prefix)` for `{prefix}-{seq}`; the shape mirrors
+/// `workspace::validate_name`. Shared with the admin's `workspace` tool. The second element is the
+/// trimmed raw — the full prefixed ID, not the sequence.
 pub(crate) fn parse_ticket_id(raw: &str) -> Result<(Option<&str>, &str)> {
     let id = raw.trim();
     anyhow::ensure!(!id.is_empty(), "Ticket ID must not be empty");
@@ -63,8 +56,7 @@ pub(crate) fn parse_ticket_id(raw: &str) -> Result<(Option<&str>, &str)> {
     anyhow::bail!("Invalid ticket ID '{id}' — expected a bare number or '<workspace>-<number>'")
 }
 
-/// The `reporter` is fixed at construction from the using role — invisible to the
-/// agent, no parameter to pass. Bound to one workspace at construction time.
+/// The `reporter` is fixed at construction; bound to one workspace.
 pub struct CreateTicketTool {
     reporter: String,
     ws_name: String,
@@ -78,8 +70,6 @@ impl CreateTicketTool {
         }
     }
 
-    /// Only the Manager states `priority` and `label`; every other creator gets
-    /// the fixed defaults.
     fn is_manager(&self) -> bool {
         self.reporter == crate::Role::Manager.as_str()
     }
@@ -111,9 +101,8 @@ impl Tool for CreateTicketTool {
         "create_ticket"
     }
 
-    /// The shared instructions plus the Manager-only fragment, so a holder
-    /// without those arguments never learns they exist. The on-demand pointer is
-    /// appended last whatever the variant assembled above it.
+    /// Shared instructions plus the Manager-only fragment, so a holder without those arguments
+    /// never learns they exist.
     fn description(&self) -> String {
         let mut parts = vec![crate::prompt::load_prompt("tool/create_ticket.md")];
         if self.is_manager() {
@@ -156,8 +145,7 @@ impl Tool for CreateTicketTool {
             }),
         );
 
-        // The two management arguments belong to the Manager alone: the
-        // Maintainer's priority is hardcoded and every ticket it files is `maint`.
+        // Only the Manager states `priority` and `label`; the Maintainer files `maint`.
         let mut required = vec!["title", "description"];
         if self.is_manager() {
             props.insert(
@@ -194,17 +182,13 @@ impl Tool for CreateTicketTool {
             .map(|s| resolve_ticket_id(&self.ws_name, s))
             .transpose()?;
 
-        // A value outside the three is refused; every other creator files a
-        // maintenance ticket. Set once at creation — never written again; a
-        // superseding ticket states its own.
+        // A value outside the three is refused; every other creator files `maint`. Never rewritten.
         let label = if self.is_manager() {
             super::get_str(&args, "label")?.parse::<TicketLabel>()?
         } else {
             TicketLabel::Maint
         };
 
-        // Manager may set it explicitly; otherwise inherit from the superseded
-        // ticket, else the role default.
         let explicit_priority = if self.is_manager() {
             super::get_opt_i64(&args, "priority")?
         } else {
@@ -221,9 +205,8 @@ impl Tool for CreateTicketTool {
 
         let priority: i64 = match (&supersede_id, explicit_priority) {
             (Some(supersede_id), None) => {
-                // No explicit priority — inherit from the superseded ticket.
-                // Priority is immutable after ticket creation, so reading it
-                // outside the supersede transaction has no TOCTOU race.
+                // No explicit priority: inherit from the superseded ticket. Immutable after
+                // creation, so there is no TOCTOU race.
                 match store.get_ticket_priority(supersede_id).await? {
                     Some(p) => p,
                     None => anyhow::bail!(
@@ -232,7 +215,6 @@ impl Tool for CreateTicketTool {
                 }
             }
             (_, Some(p)) => p,
-            // Maintainer gets 3; the manager and every other reporter default to 1.
             (None, None) => {
                 if self.reporter == "maintainer" {
                     3
@@ -380,8 +362,7 @@ impl Tool for ListTicketsTool {
             .list_all_tickets(Some(&self.ws_name), phase_filter)
             .await?;
 
-        // Without a filter, unblocking phases are excluded; an explicit filter is
-        // respected as-is.
+        // Without a filter, unblocking phases are excluded; an explicit filter is respected.
         if phase_filter.is_none() {
             tickets.retain(|t| !t.phase.is_unblocking());
         }
@@ -399,10 +380,8 @@ impl Tool for ListTicketsTool {
     }
 }
 
-/// Unlike the write tools, not confined to its bound workspace: a fully prefixed
-/// ID from any workspace is accepted (the archive search spans the installation,
-/// so its hits must open wherever they were filed), while a bare number still
-/// resolves against the bound workspace.
+/// Not confined to its workspace: a fully prefixed ID from anywhere is accepted; a bare number
+/// still resolves here.
 pub struct GetTicketTool {
     reporter: String,
     ws_name: String,
@@ -444,8 +423,7 @@ impl Tool for GetTicketTool {
     }
 
     fn preserve_full_output(&self) -> bool {
-        // Ticket content can exceed the ~5 KB tool-output trigger — the LLM needs
-        // it in full.
+        // Ticket content can exceed the ~5 KB tool-output trigger — the LLM needs it in full.
         true
     }
 
@@ -519,11 +497,7 @@ impl Tool for AddCommentTool {
     }
 }
 
-/// Refuses a ticket in a pipeline-occupied phase. Used by create-ticket (when
-/// superseding) and update-ticket to keep in-flight tickets unmodified during
-/// automated processing. `add_comment` deliberately bypasses it — comments are
-/// allowed mid-pipeline and reach running agents as soft deferred messages. The
-/// remedy is a prompt asset: both readers are agents with no GUI to fall back on.
+/// Refuses a ticket in a pipeline-occupied phase. `add_comment` bypasses it deliberately.
 async fn guard_not_pipeline_occupied(
     store: &crate::pipeline::board::BoardStore,
     ticket_id: &str,
@@ -540,10 +514,9 @@ async fn guard_not_pipeline_occupied(
     Ok(())
 }
 
-/// The warning a move to `queued` carries when the workspace holds a failed ticket: the claim is
-/// refused until every failed ticket leaves `failed`, so the reply names them instead of reading
-/// like a move that will be picked up. `None` when nothing is failed. The move is already written,
-/// so a failed lookup costs only the warning — it never turns the answer into an error.
+/// The warning a move to `queued` carries when a failed ticket blocks the claim — the claim is
+/// refused until every failed ticket leaves `failed`; `None` when nothing is failed, and a failed
+/// lookup costs only the warning.
 async fn queue_park_warning(
     store: &crate::pipeline::board::BoardStore,
     workspace_name: &str,
@@ -574,8 +547,8 @@ mod tests {
     use crate::workspace::test_ws;
     use serde_json::json;
 
-    /// Required of the Manager, refused outside the three values, and never offered
-    /// to a creator that does not state it — whose tickets are `maint`.
+    /// Required of the Manager, refused outside the three values, never offered to a creator whose
+    /// tickets are `maint`.
     #[tokio::test]
     async fn create_ticket_labels() {
         crate::util::test::init_test_stores().await;
@@ -624,7 +597,6 @@ mod tests {
             TicketLabel::Fix
         );
 
-        // A holder that never states the label does not learn it exists, and files `maint`.
         let maintainer = CreateTicketTool::new("maintainer", &ws);
         assert!(
             maintainer.parameters_schema()["properties"]
@@ -641,7 +613,6 @@ mod tests {
         );
     }
 
-    /// Run a phase move through the tool — the Manager's own route to the board.
     async fn move_ticket(ws: &crate::Workspace, ticket_id: &str, phase: &str) -> String {
         UpdateTicketTool::new(ws)
             .execute(ws, json!({"ticket_id": ticket_id, "phase": phase}))
@@ -649,15 +620,13 @@ mod tests {
             .expect("the move succeeds")
     }
 
-    /// The reply to a move to `queued`: unchanged when nothing in the workspace is failed, and
-    /// otherwise the same confirmation followed by the warning that names the failed ticket. Only
-    /// a move to `queued` carries it.
+    /// The reply to a move to `queued`: unchanged when nothing is failed, else the confirmation and
+    /// a warning naming the failed ticket.
     #[tokio::test]
     async fn queued_move_warns_about_a_failed_ticket() {
         crate::util::test::init_test_stores().await;
         let store = board_store();
 
-        // Each scenario gets a workspace of its own: the board is shared by the whole test binary.
         let clean = crate::workspace::test_ws_named("/tmp/queue_park_clean", "queue_park_clean");
         let moved = make_ticket(store, &clean, "Clean", TicketPhase::Backlog).await;
         assert_eq!(
@@ -692,8 +661,7 @@ mod tests {
         );
     }
 
-    /// A failed ticket moved back to `queued` is not warned about itself — the exclusion mirrors
-    /// the claim gate, which never counts the candidate as its own blocker.
+    /// A failed ticket moved back to `queued` is not warned about itself, mirroring the claim gate.
     #[tokio::test]
     async fn failed_ticket_moved_to_queued_does_not_warn_about_itself() {
         crate::util::test::init_test_stores().await;
@@ -742,7 +710,6 @@ mod tests {
         let result = guard_not_pipeline_occupied(store, &unoccupied_id).await;
         assert!(result.is_ok(), "Unoccupied ticket should pass the guard");
 
-        // Nothing to block on a non-existent ticket.
         let result = guard_not_pipeline_occupied(store, "nonexistent_id").await;
         assert!(
             result.is_ok(),
@@ -750,8 +717,7 @@ mod tests {
         );
     }
 
-    /// A ticket in a pipeline-occupied phase (InDevelopment), for the wiring tests
-    /// that verify tools call `guard_not_pipeline_occupied`.
+    /// A ticket in a pipeline-occupied phase, for the guard's wiring tests.
     async fn create_occupied_ticket() -> String {
         crate::util::test::init_test_stores().await;
         let store = board_store();
@@ -764,7 +730,6 @@ mod tests {
             .expect("create")
     }
 
-    /// One mutation that the pipeline-occupied guard must refuse.
     enum BlockedMutation {
         Update,
         SupersedeCreate,
@@ -840,8 +805,6 @@ mod tests {
             .expect("bare number should resolve");
         assert_eq!(result, expected);
 
-        // A fully prefixed ID is accepted even from another workspace — the archive search spans
-        // the installation, so its hits must open here.
         let foreign = test_ws("/other");
         let result = GetTicketTool::new("manager", &foreign)
             .execute(&foreign, json!({"ticket_id": id, "full": true}))

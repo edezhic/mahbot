@@ -1,27 +1,19 @@
-//! The durable single-worker round body (`run_implement_with_job`): the worker sub-agent a
-//! `send` `worker` call dispatches, with full shell/read/edit/search access.
-//!
-//! [`crate::tools::SyncDurableCore::Worker`] dispatches the round (sync for the Engineer,
-//! async for the admin Assistant and custom roles); this module owns the round body only,
-//! the tool half living in [`crate::tools::send`]. The jobs-row kind stays `implement`.
+//! The durable single-worker round body (`run_implement_with_job`): the worker sub-agent a `send`
+//! `worker` call dispatches, with full shell/read/edit/search access. The tool half lives in
+//! [`crate::tools::send`]; the jobs-row kind stays `implement`.
 
 use crate::agent::run_agent;
 use crate::{Role, Workspace};
 use anyhow::anyhow;
 
-/// Write a fresh round's durable rows — the jobs row and the single-worker roster, in ONE
-/// tx — and return the worker's agent id, taken from the call's own
-/// [`CoreJobArgs`](crate::tools::CoreJobArgs).
-/// The fresh-spawn half of [`run_implement_with_job`], shared with the command line's
-/// handover ([`hand_over_worker_round`]), which needs these rows down BEFORE it answers.
+/// Write a fresh round's durable rows — jobs row and roster, in ONE tx — and return the worker's
+/// agent id. Shared with the command line's handover, which needs them down BEFORE it answers.
 pub(crate) async fn spawn_implement_rows(
     exec: &Workspace,
     task: &str,
     args: &crate::tools::CoreJobArgs<'_>,
 ) -> anyhow::Result<String> {
-    // The helper's own precondition, a fault rather than a caller-facing refusal: rows are
-    // written for a FRESH dispatch only, the call whose spawn record is present (a resume
-    // inserts no row — see [`CoreJobArgs::spawn`](crate::tools::CoreJobArgs::spawn)).
+    // A fault, not a caller-facing refusal: rows are written for a FRESH dispatch only.
     let Some(record) = args.spawn.as_ref() else {
         return Err(super::internal_fault(
             "a fresh worker dispatch carries no spawn record",
@@ -50,16 +42,12 @@ pub(crate) async fn spawn_implement_rows(
         &crate::jobs::SpawnChild::Implement,
         crate::jobs::Dispatch {
             caller: args.caller_agent_id,
-            // The round's execution directory, so a restart resumes into the same one.
+            // So a restart resumes into the same directory.
             exec_dir: record.exec_dir,
-            // The calling custom role's launch, so a resume rebuilds an envelope to its branch.
             custom: record.custom_launch,
-            // A chain step's row carries the chain, so a restart resumes the same chain.
             chain: args.chain,
-            // An ordinary round's row carries the schema, so a restart still transforms the answer.
             extract: args.extract,
-            // A caller that asked for no delivery: durable on the row, so the resume delivers
-            // nothing either.
+            // Durable, so the resume delivers nothing either.
             suppressed: record.suppressed,
             ..Default::default()
         },
@@ -68,8 +56,6 @@ pub(crate) async fn spawn_implement_rows(
     Ok(worker_agent_id)
 }
 
-/// Who a worker round runs for: the identity its durable `jobs` row carries, the chain it is a
-/// step of, and the schema its answer must come back as.
 struct RoundCaller<'a> {
     job_id: &'a str,
     caller_role: Role,
@@ -77,22 +63,16 @@ struct RoundCaller<'a> {
     channel: &'a str,
     chain: Option<&'a crate::launch::Chain>,
     extract: Option<&'a crate::extract::Extract>,
-    /// The caller asked that the round's result be delivered nowhere — durable on its row, so the
-    /// resume that runs the round delivers nothing either.
+    /// The caller asked for no delivery — durable on the row, so a resume delivers nothing either.
     suppressed: bool,
 }
 
 /// The COMMAND LINE's handover of a worker round.
 ///
-/// [`crate::tools::SyncDurableCore::spawn_dispatch`] answers its caller as soon as the round
-/// starts, which is right for an agent whose own turn is durable. The command line is
-/// answered and gone the moment it returns, so the round's durable rows are written FIRST
-/// (awaited) and the round then runs as a RESUME of its own rows — exactly the round a crash
-/// between the two would have started at the next boot, so a restart neither loses the
-/// handover nor repeats it. The job row carries the command line's own user and channel;
-/// there is no agent session and no custom-role launch behind a shell caller, so neither is
-/// threaded through. `Err` is a failed row write: nothing was dispatched, and the caller may
-/// be told the handover did not happen. `Ok` is the id its acknowledgement names.
+/// The command line is gone the moment `spawn_dispatch` returns, so the durable rows are written
+/// FIRST (awaited) and the round then runs as a RESUME of its own rows — exactly the round a crash
+/// between the two would have started at the next boot, so a restart neither loses the handover nor
+/// repeats it. `Err` means nothing was dispatched; `Ok` is the id its acknowledgement names.
 pub(crate) async fn hand_over_worker_round(
     delivery: &Workspace,
     place: Option<&Workspace>,
@@ -102,8 +82,6 @@ pub(crate) async fn hand_over_worker_round(
     extract: Option<&crate::extract::Extract>,
     suppressed: bool,
 ) -> anyhow::Result<Option<String>> {
-    // Read the caller's identity synchronously BEFORE the spawn (task-local contract): the
-    // job row must carry the command line's own user and channel.
     let user_name = crate::agent::tool_user_name();
     let channel = crate::agent::tool_channel();
     hand_over_round(
@@ -123,10 +101,8 @@ pub(crate) async fn hand_over_worker_round(
     .await
 }
 
-/// A CHAIN step's worker round: the same handover, carrying the chain's own identity (a step runs
-/// outside any agent turn, so there are no task-locals to read) and its deterministic record id.
-/// The chain's record is the chain's own id, opened where the chain starts, so this step opens
-/// none and reports none.
+/// A step runs outside any agent turn, so there are no task-locals; its record id is deterministic,
+/// and the chain's own record was opened where the chain started.
 pub(crate) async fn hand_over_chain_round(
     origin: &Workspace,
     place: Option<&Workspace>,
@@ -143,7 +119,7 @@ pub(crate) async fn hand_over_chain_round(
             user_name: &chain.user,
             channel: &chain.channel,
             chain: Some(chain),
-            // A chain step's schema travels on the step itself, which the hand-off clones on.
+            // A chain step's schema travels on the step itself.
             extract: None,
             // Only the chain's final answer is ever suppressed; a step runs and hands on.
             suppressed: false,
@@ -153,8 +129,7 @@ pub(crate) async fn hand_over_chain_round(
     .map(|_| ())
 }
 
-/// The handover both callers share: the durable rows are written FIRST — the hand-off the caller
-/// depends on exists before anything runs — and the round then runs as a resume of its own rows.
+/// The rows are written FIRST — the hand-off exists before anything runs.
 async fn hand_over_round(
     delivery: &Workspace,
     place: Option<&Workspace>,
@@ -173,8 +148,8 @@ async fn hand_over_round(
             custom_launch: None,
             suppressed: caller.suppressed,
         }),
-        // No agent session behind the caller: no caller session pin, and the row write is not a
-        // caller's retry (nothing is running yet).
+        // No agent session behind the caller: no session pin, and the write is not a caller's
+        // retry.
         caller_agent_id: None,
         fail_on_checkpoint_error: false,
         chain: caller.chain,
@@ -182,14 +157,13 @@ async fn hand_over_round(
     };
     spawn_implement_rows(exec, task, &args).await?;
 
-    // The rows are down, so the handover is durable, and the round has not been spawned yet: the
-    // record its id answers is the row itself, written `launched` by the insert above. Only this
-    // caller's id is the caller's to hold — a chain step's record is the chain's own id, opened
-    // where the chain starts.
+    // The rows are down and the round not yet spawned: its record is the row itself, written
+    // `launched` above. Only a caller's own id is its to hold — a chain step's record belongs to
+    // the chain.
     let opened = caller.chain.is_none();
 
-    // Run the round as a RESUME of them, so a restart landing between the two starts the very
-    // round this call promised.
+    // Run as a RESUME, so a restart landing between the two starts the very round this call
+    // promised.
     crate::tools::SyncDurableCore::Worker.spawn_resume_round(
         caller.job_id.to_string(),
         delivery.clone(),
@@ -198,8 +172,7 @@ async fn hand_over_round(
     Ok(opened.then(|| caller.job_id.to_string()))
 }
 
-/// Spawn the implement job + single-worker roster (one tx), then run the worker. A resume
-/// (`spawn: None`) reuses the stored roster — ids are never regenerated, or the PK would
+/// A resume (`spawn: None`) reuses the stored roster — ids are never regenerated, or the PK would
 /// conflict and the new id would not match the stored row.
 pub(crate) async fn run_implement_with_job(
     ws: &Workspace,
@@ -214,8 +187,7 @@ pub(crate) async fn run_implement_with_job(
             let row = rows.first().ok_or_else(|| {
                 super::internal_fault("worker round resume found no roster row for the stored job")
             })?;
-            // Only a completed worker's outcome is reconstructable — a failed or launched
-            // one is re-run with its stored task.
+            // Only a completed worker's outcome is reconstructable.
             let pre_done = (row.status == crate::outcome::Outcome::Done.as_str())
                 .then(|| row.outcome.clone())
                 .flatten();
@@ -224,15 +196,13 @@ pub(crate) async fn run_implement_with_job(
         Some(_) => (spawn_implement_rows(ws, task, &args).await?, None),
     };
 
-    // A completed worker's stored outcome IS the final response: deliver it without re-running.
+    // A completed worker's stored outcome IS the final response.
     if let Some(outcome) = pre_done {
         return Ok(crate::tools::SyncCoreOutcome::Terminal(Ok(outcome)));
     }
 
-    // Fresh (or resume-without-outcome) run. On resume the worker reuses its persisted
-    // session, so an interrupted attempt continues rather than redoing the task. A chain step
-    // carries its own group (it runs outside any agent turn); everything else inherits the
-    // caller's.
+    // On resume the worker reuses its persisted session, so an interrupted attempt continues. A
+    // chain step carries its own group; everything else inherits the caller's.
     let work = match &args.chain {
         Some(chain) => crate::work_unit::WorkUnit::Chain {
             id: chain.id.clone(),
@@ -263,9 +233,8 @@ pub(crate) async fn run_implement_with_job(
     )
     .await;
 
-    // CHECKPOINT: persist the worker's terminal outcome so a drain-cut or crash resume can
-    // reconstruct it without re-running a completed worker. A round the workspace pause froze was
-    // stopped, not failed: nothing was produced, and the round resumes at unpause.
+    // CHECKPOINT: the terminal outcome, so a drain-cut or crash resume reconstructs it without
+    // re-running. A paused-frozen round was stopped, not failed.
     let frozen = response.is_none() && agent.is_paused_frozen();
     let (status, outcome) = match &response {
         Some(r) => (crate::outcome::Outcome::Done, r.clone()),
@@ -287,26 +256,23 @@ pub(crate) async fn run_implement_with_job(
     )
     .await
     {
-        // Sync calls fail the tool call on a checkpoint DB error so the model
-        // retries; async/boot-resume warn-and-continue (the outcome is
-        // recomputable on the next resume).
+        // Sync calls fail the tool call so the model retries; async/boot-resume warn and continue.
         if args.fail_on_checkpoint_error {
             return Err(e.context("failed to checkpoint worker outcome"));
         }
         tracing::warn!(job = %args.job_id, error = %e, "Failed to checkpoint worker outcome");
     }
 
-    // Drain/shutdown cut the round: leave the job status='launched' for boot
-    // resume (the checkpointed outcome is the resume boundary). No routing, no
-    // terminalization.
+    // Leave the job status='launched' for boot resume (the checkpointed outcome is the resume
+    // boundary); no routing, no terminalization.
     if crate::shutdown::aborting() {
         return Ok(crate::tools::SyncCoreOutcome::DrainCut);
     }
 
     Ok(crate::tools::SyncCoreOutcome::Terminal(match response {
         Some(r) => Ok(r),
-        // A run the workspace pause froze was stopped, not lost: the typed reason is what lets a
-        // chain settle its step as stopped instead of delivering a failure to the caller.
+        // A paused-frozen run was stopped, not lost: the typed reason lets a chain settle its step
+        // as stopped instead of delivering a failure.
         None if frozen => Err(anyhow::Error::new(crate::launch::WorkspacePaused {
             workspace: ws.name.clone(),
         })),
@@ -317,9 +283,7 @@ pub(crate) async fn run_implement_with_job(
     }))
 }
 
-/// Boot-resume a durable implement round — thin wrapper over
-/// [`crate::tools::SyncDurableCore::resume_durable_round`]. `exec_dir` is the
-/// recorded target directory the round ran in, when it had one.
+/// A thin wrapper over [`crate::tools::SyncDurableCore::resume_durable_round`].
 pub(crate) async fn resume_implement_round(job_id: &str, ws: &Workspace, exec_dir: Option<&str>) {
     crate::tools::SyncDurableCore::Worker
         .resume_durable_round(job_id, ws, exec_dir)
@@ -333,10 +297,6 @@ mod tests {
     use crate::workspace::test_ws;
     use serde_json::json;
 
-    /// (h) Mirror the analyze durability lifecycle: with drain active the sync dispatch
-    /// surfaces [`CallSuspended`] and leaves the caller-owned job launched; a Done-worker
-    /// resume then reconstructs "WORKER_RESPONSE", settles it as the tool result contiguous
-    /// after the frame, and terminalizes the job.
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn sync_implement_draincut_and_completion_resumes_durable_job() {
@@ -381,8 +341,6 @@ mod tests {
         );
         let job_id = jobs[0].get::<String>(0).unwrap();
 
-        // The worker checkpointed Done just before the drain cut: the drain observed the round
-        // mid-flight, the durable outcome is intact.
         let roster = crate::jobs::list_agents_for_job(conn, &job_id)
             .await
             .unwrap();
@@ -457,9 +415,6 @@ mod tests {
         assert_eq!(payload.content, "WORKER_RESPONSE");
     }
 
-    /// A stop landing while the transformation runs stops the delivery too: the last look before
-    /// the route sees it, so nothing reaches the caller — while a round nobody stopped delivers its
-    /// JSON, which is what makes the assertion mean something.
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_stop_during_the_transformation_delivers_nothing() {
@@ -485,8 +440,6 @@ mod tests {
         };
         let stopped = "worker_extract_stopped";
         let _cancel_guard = crate::stop::register(stopped);
-        // The id `envelope_target` computes for this envelope: the owner's Assistant in the
-        // round's workspace.
         let caller = crate::jobs::target_agent_id(
             None,
             crate::users::ADMIN_USER_NAME,
@@ -544,7 +497,6 @@ mod tests {
         crate::agent::message_router::unregister_agent(&caller);
     }
 
-    /// Wait until the fake provider has received `calls` requests.
     async fn wait_for_calls(fake: &FakeProvider, calls: usize) {
         for _ in 0..500 {
             if fake.request_fingerprints.lock().unwrap().len() >= calls {
@@ -555,9 +507,6 @@ mod tests {
         panic!("the fake provider never received {calls} calls");
     }
 
-    /// A boot-resumed round terminalizes its own row — the row is the round's work, not a receipt —
-    /// and delivers its report to the caller. Nothing is left `launched`, so the next boot does not
-    /// run the round a second time.
     #[tokio::test]
     #[serial_test::serial(drain, handover_records)]
     async fn a_resumed_round_terminalizes_its_row_and_reports_to_its_caller() {
@@ -594,9 +543,8 @@ mod tests {
         )
         .await
         .expect("the worker's stored outcome");
-        // The handover opened the record before its round left; the restart kept it launched.
-        // The answer the completed round produced is the conversation's last assistant message —
-        // the record reads it from there rather than keeping a second copy.
+        // The handover opened the record; the answer is the conversation's last assistant message,
+        // read from there rather than kept in a second copy.
         crate::util::test::seed_session_row(
             &crate::session::store().conn,
             &worker,

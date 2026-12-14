@@ -1,7 +1,5 @@
-//! Which display server a Linux session talks to. Decided by probing, not by an
-//! environment variable: an X connection advertising `XWAYLAND` is a Wayland
-//! session, one without it is a real X server, and `WAYLAND_DISPLAY` decides
-//! only a session with no X connection at all.
+//! Linux display server, probed: X advertising `XWAYLAND` is Wayland, otherwise X;
+//! `WAYLAND_DISPLAY` decides only with no X.
 
 use std::sync::OnceLock;
 
@@ -15,8 +13,7 @@ pub(crate) enum DisplayServer {
 
 static DISPLAY_SERVER: OnceLock<DisplayServer> = OnceLock::new();
 
-/// Cached for the life of the process — a session does not change server under
-/// it — but a probe that could not reach the server is retried by the next caller.
+/// Cached for the process; a probe that failed is retried by the next caller.
 pub(crate) fn display_server() -> Option<DisplayServer> {
     if let Some(known) = DISPLAY_SERVER.get() {
         return Some(*known);
@@ -26,8 +23,7 @@ pub(crate) fn display_server() -> Option<DisplayServer> {
     Some(probed)
 }
 
-/// Whether this is a Wayland session — the branch every still, coordinate map and input-idle
-/// reading takes.
+/// The branch every still and input-idle reading takes.
 pub(crate) fn wayland() -> bool {
     display_server() == Some(DisplayServer::Wayland)
 }

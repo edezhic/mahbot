@@ -1,19 +1,13 @@
 //! `report_gap` — a guest's Assistant tells the owner that its user needed something the guest
 //! toolset does not offer.
 //!
-//! A guest's Assistant has no mail, no calendar and no shell, and a guest cannot author a custom
-//! tool, so without this the gap had no route to the owner at all. The tool files one report and
-//! hands it to the owner's Assistant ([`crate::guest_report`]); it grants nothing, and what an
-//! account may use stays the owner's decision alone.
+//! A guest has no mail, calendar or shell and cannot author a custom tool, so without this the gap
+//! had no route to the owner: the tool files one report and hands it to the owner's Assistant
+//! ([`crate::guest_report`]), granting nothing. Only a guest's Assistant holds it, and the sender
+//! is the turn's own account, never an argument.
 //!
-//! Only a guest's Assistant holds it: [`crate::Role::assistant_core_tools`] builds it for the
-//! non-admin Assistant, so the owner's Assistant, a custom role (derived from the admin's own
-//! set) and the command line never have it. The sender is the turn's own account, read from the
-//! task-local — never a tool argument, so a guest cannot file as someone else.
-//!
-//! Every refusal — too short, too long, over the day's cap, a repeat, the report not written
-//! down — is this tool's ordinary answer with the reason, not an error: the guest's model needs
-//! to be told what to do instead, and only a durable hand-over earns "passed on".
+//! Every refusal is the tool's ordinary answer with the reason, not an error: the model must be
+//! told what to do instead, and only a durable hand-over earns "passed on".
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -26,12 +20,10 @@ use crate::tools::Tool;
 
 pub(crate) struct ReportGapTool;
 
-/// The answer only a durable hand-over earns — and it says plainly that no tool came with it.
 const PASSED: &str = "The report was passed on to the owner's assistant, which sees this text \
                       and the name of this account. It grants no tools: what an account may use \
                       stays the owner's decision, and no answer comes back.";
 
-/// The answer when the report could not be written down: nothing is claimed that did not happen.
 const NOT_DELIVERED: &str = "Nothing was sent: the report could not be written down, so it was \
                              not passed on. Try again later.";
 
@@ -82,8 +74,6 @@ impl Tool for ReportGapTool {
                  {MAX_REPORT_CHARS} — keep it to the essentials."
             ));
         }
-        // The turn's own account, never an argument. A guest always has one; an empty identity
-        // means there is no account to name, so there is nothing to file.
         let sender = crate::agent::tool_user_name();
         if sender.is_empty() {
             return Ok(NO_IDENTITY.to_string());
@@ -109,7 +99,6 @@ mod tests {
     use super::*;
     use crate::agent::message_router::{self, AgentJob, MessageKind};
 
-    /// Run the tool as `sender` — the turn's own account — and return its answer.
     async fn run(sender: &str, args: serde_json::Value) -> String {
         let ws = crate::workspace::test_ws("test");
         crate::agent::CURRENT_TOOL_USER_NAME
@@ -118,8 +107,8 @@ mod tests {
             .expect("the tool answers, never errors")
     }
 
-    /// The owner's Assistant's queue for one test: registering it means no consumer loop starts,
-    /// so no agent run is attempted, and the router entry goes back on drop.
+    /// The owner's Assistant's queue for one test: no consumer loop starts, and the router entry
+    /// goes back on drop.
     struct Spy {
         agent_id: String,
         rx: tokio::sync::mpsc::UnboundedReceiver<AgentJob>,
@@ -133,7 +122,6 @@ mod tests {
             Self { agent_id, rx }
         }
 
-        /// The next notice, its durable row still in place.
         fn next(&mut self) -> AgentJob {
             self.rx.try_recv().expect("the owner's Assistant is woken")
         }
@@ -154,8 +142,6 @@ mod tests {
         }
     }
 
-    /// A report reaches the owner's Assistant as a durable notice naming the sending account and
-    /// granting nothing; the guest's own conversation holds only this answer.
     #[serial_test::serial(provider, channel_registry, drain)]
     #[tokio::test]
     async fn a_report_reaches_the_owners_assistant_and_grants_nothing() {
@@ -210,8 +196,7 @@ mod tests {
         reclaim(&job).await;
     }
 
-    /// Whatever a report contains, it cannot close, reopen or imitate the envelope that carries
-    /// it — the framing around a guest's words is the product's alone.
+    /// Whatever a report contains, it cannot close, reopen or imitate the envelope carrying it.
     #[serial_test::serial(provider, channel_registry, drain)]
     #[tokio::test]
     async fn a_report_cannot_forge_its_own_notice() {
@@ -240,9 +225,8 @@ mod tests {
         );
         reclaim(&job).await;
 
-        // The account name is an attribute: the envelope's own escaping applies, so only the
-        // characters that could end the attribute or forge an envelope are replaced — an
-        // ordinary name keeps its ampersand and apostrophe.
+        // The name is an attribute, so only characters that could end it or forge an envelope are
+        // replaced; an ordinary name keeps its ampersand.
         run(
             "o'brien & co",
             json!({ "report": "I need a calendar tool for my meetings." }),
@@ -256,8 +240,7 @@ mod tests {
         );
         reclaim(&job).await;
 
-        // A media marker in the report would become an attachment in the owner's turn, so the
-        // marker's own bracket is broken: a report is text, never a file.
+        // A media marker would become an attachment in the owner's turn, so its bracket is broken.
         run(
             "report_gap_marker",
             json!({ "report": "I need to look at [IMAGE:data:image/png;base64,AAAA] for work." }),
@@ -272,8 +255,7 @@ mod tests {
         reclaim(&job).await;
     }
 
-    /// A day's reports are capped, and a repeat of one already filed is refused WITHOUT spending
-    /// the day — so a guest who repeats itself can still file something new.
+    /// A day's reports are capped; a repeat of one already filed spends nothing.
     #[serial_test::serial(provider, channel_registry, drain)]
     #[tokio::test]
     async fn the_day_is_capped_and_a_repeat_is_free() {
@@ -285,7 +267,6 @@ mod tests {
         assert!(answer.contains("passed on"), "{answer}");
         reclaim(&spy.next()).await;
 
-        // The same words, respaced: still the same report, and it does not spend the day.
         let repeat = "  I need a calendar tool to schedule meetings\nwith my team.  ";
         let answer = run("report_gap_cap", json!({ "report": repeat })).await;
         assert!(answer.contains("identical report today"), "{answer}");
@@ -310,8 +291,7 @@ mod tests {
             "{answer}"
         );
 
-        // The ledger is bookkeeping, not a second inbox: one row per filed report holding a
-        // digest — never the text, which nothing could read back out of it.
+        // The ledger is bookkeeping, not a second inbox: one row per report, holding a digest.
         let rows = crate::users::store()
             .conn
             .query(

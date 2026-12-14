@@ -1,39 +1,22 @@
-//! Compaction spill-dump: the recovery artifact of the conversation messages a
-//! summarization compaction deletes.
+//! Compaction spill-dump: the recovery artifact of the messages a summarization compaction deletes.
+//! [`crate::session::Session::apply_summary`] keeps only a fresh system prompt, the summary and the
+//! retention window; this module writes the rest to a readable `.md` and returns its path.
 //!
-//! [`crate::session::Session::apply_summary`] rebuilds history keeping only a fresh system
-//! prompt, the summary and the latest retention window
-//! ([`crate::session::select_retention_window`]); everything else is dropped permanently. This
-//! module writes the dropped messages to a readable `.md` dump and returns its path so the
-//! persisted summary can point the agent at it.
-//!
-//! Lifecycle: the dump is NOT registered for owner-delete-at-run-end cleanup (unlike the
-//! `spill_*` shell files) and no startup purge exists. For every role but the Assistant it
-//! lives under the pinned temp root, so the periodic temp cleaner sweeps it once it is a day
-//! old ([`crate::temp`]); the Assistant's lives in its personal workspace, outside the
-//! cleaner's scope. A compaction whose persist fails orphans its dump — accepted, since
-//! deleting a dump a concurrently-retried persist might reference would be worse.
-//!
-//! Media-marker handling in [`crate::util`] (data-URI stripping) exists for the read tool's
-//! `MAX_FILE_SIZE_BYTES` cap.
+//! The dump is NOT registered for run-end cleanup (unlike `spill_*` shell files) and no startup
+//! purge exists: outside the Assistant the temp cleaner sweeps it a day later. A persist that fails
+//! orphans its dump — accepted.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::{ChatMessage, ChatRole, Role};
 
-/// Directory name (inside the role-appropriate root) holding compaction dumps. For the
-/// Assistant it is a hidden dir in the personal workspace, elsewhere a plain dir under the agent
-/// temp root. `personal_changes::is_skipped` prunes it at any depth, so neither the
-/// session-start picture nor the change report shows it, and ripgrep keeps it out of search.
+/// The dump directory, inside the role-appropriate root. `personal_changes::is_skipped` prunes it
+/// at any depth, so the session-start picture, the change report and ripgrep never see it.
 const DUMP_DIR_NAME: &str = ".compaction";
 
-/// Dump the messages this compaction deletes to a `.md` file. The caller's persist removes them
-/// from the session, so this dump is their only copy; lifecycle is in the module header.
-///
-/// Fail-open: any filesystem failure logs a warning and returns `None` — a dump failure never
-/// blocks compaction. `None` also when there is nothing to dump, the root cannot be
-/// resolved/created, or the write fails.
+/// Dump the messages this compaction deletes — their only copy once the persist removes them.
+/// Fail-open: any failure logs and returns `None`, so a dump failure never blocks compaction.
 pub(crate) async fn dump_deleted_messages(
     agent_id: &str,
     old_history: &[ChatMessage],
@@ -60,14 +43,8 @@ pub(crate) async fn dump_deleted_messages(
     Some(path)
 }
 
-/// Compute the messages `old_history` contributes to the dump: everything except the retained
-/// window and System-role messages.
-///
-/// Multiset matching, not set matching: each non-System message consumes the FIRST
-/// not-yet-consumed equal message (role + content) in `retained_window`, so two identical user
-/// messages are both deleted only if the window really holds two. System-role messages are
-/// skipped: the regenerated context prefix and the superseded summary are not conversation
-/// content. The items borrow `old_history`, so the render stays allocation-free per message.
+/// Everything `old_history` contributes except the retained window and System messages. Multiset
+/// matching: each message consumes the first not-yet-consumed equal one in `retained_window`.
 fn deleted_conversation_messages<'a>(
     old_history: &'a [ChatMessage],
     retained_window: &[ChatMessage],
@@ -76,7 +53,6 @@ fn deleted_conversation_messages<'a>(
     let mut deleted = Vec::new();
     for msg in old_history {
         if msg.role == ChatRole::System {
-            // Regenerated context prefix / superseded summary — never dumped.
             continue;
         }
         if let Some(slot) = retained_window
@@ -92,7 +68,6 @@ fn deleted_conversation_messages<'a>(
     deleted
 }
 
-/// Render the deleted messages as a plain readable transcript.
 fn render_dump(messages: &[&ChatMessage]) -> String {
     let mut out = String::new();
     for msg in messages {
@@ -126,7 +101,6 @@ fn render_dump(messages: &[&ChatMessage]) -> String {
                 let _ = writeln!(out, "[result for tool_call {tool_call_id}]");
                 let _ = writeln!(out, "{}", crate::util::strip_data_uris(&content));
             }
-            // Plain text (never JSON-wrapped): render as-is.
             None => {
                 let _ = writeln!(out, "{}", crate::util::strip_data_uris(&msg.content));
             }
@@ -136,15 +110,11 @@ fn render_dump(messages: &[&ChatMessage]) -> String {
     out.trim_end().to_string()
 }
 
-/// - [`Role::Assistant`]: `<personal_workspace>/{[`DUMP_DIR_NAME`]}` — the one location both
-///   audiences' read tools can open (the admin's reaches the machine, a guest's only its
-///   workspace, and the general read's temp allowlist is not the guest's). `user_name` is
-///   validated via [`crate::users::is_valid_personal_user_name`].
-/// - Every other role has the general read tool and the pinned temp root is inside its
-///   allowlist, so the dump goes to `<agent_temp_dir>/compaction` — deliberately NOT the
-///   `spill_*` shape and NOT in `SPILL_OWNERS`, since a dump outlives its run.
-///
-/// Fail-open: `None` when validation fails or the directory cannot be created.
+/// The Assistant gets `<personal_workspace>/.compaction`, the one location both audiences' read
+/// tools can open; every other role gets `<agent_temp_dir>/compaction`. Deliberately not the
+/// `spill_*` shape, since a dump outlives its run. `user_name` is validated
+/// ([`crate::users::is_valid_personal_user_name`]) and `None` when it fails or the directory cannot
+/// be created.
 async fn dump_dir(role: &Role, user_name: &str) -> Option<PathBuf> {
     let dir = if matches!(role, Role::Assistant) {
         if !crate::users::is_valid_personal_user_name(user_name) {
@@ -158,11 +128,8 @@ async fn dump_dir(role: &Role, user_name: &str) -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Pick the next dump path: `compaction-{sanitized_agent_id}-{seq:03}-{unix_millis}.md`.
-///
-/// `seq` is per-session monotonic, derived by counting existing files with the same prefix (from
-/// 1). The unix-millis suffix keeps names unique even after an earlier dump was reclaimed. `None`
-/// on `read_dir` failure.
+/// `compaction-{sanitized_agent_id}-{seq:03}-{unix_millis}.md`: `seq` counts existing files with
+/// the prefix, and the millis keep names unique after a reclaim. `None` on `read_dir` failure.
 async fn next_dump_path(dir: &Path, agent_id: &str) -> Option<PathBuf> {
     let sanitized: String = agent_id
         .chars()
@@ -189,9 +156,8 @@ async fn next_dump_path(dir: &Path, agent_id: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// The dump carries the complement of the retention window as a MULTISET: older turns only,
-    /// never the system prompt, and one of two identical user messages still counts as deleted
-    /// while the window holds only the other.
+    /// The dump is the window's complement as a MULTISET: older turns only, never the system
+    /// prompt.
     #[test]
     fn deleted_set_is_the_window_complement_counted_as_a_multiset() {
         let history = vec![
@@ -205,7 +171,6 @@ mod tests {
             ChatMessage::user("u4"),
             ChatMessage::assistant("a4"),
         ];
-        // Mirrors select_retention_window output: last 3 users + assistants.
         let retained: Vec<ChatMessage> = history[3..].to_vec();
         let deleted = deleted_conversation_messages(&history, &retained);
         let contents: Vec<&str> = deleted.iter().map(|m| m.content.as_str()).collect();

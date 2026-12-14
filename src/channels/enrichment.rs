@@ -1,29 +1,13 @@
-//! Channel message enrichment: media markers, link enrichment, file operations and media
-//! handling — what transforms a [`ChannelMessage`]'s content before it reaches the agent pipeline.
+//! Channel message enrichment: transforms a [`ChannelMessage`]'s content before the agent pipeline
+//! — media markers, link enrichment, file operations.
 //!
-//! Media markers (`[IMAGE: ...]`, `[AUDIO: ...]`, `[VIDEO: ...]`, `[FILE: ...]`): an inbound
-//! local image becomes a native data-URI part carrying the original bytes, re-encoded to a
-//! bounded JPEG only when it would exceed the encoded-payload cap; audio is a workspace copy
-//! plus its transcript; video is a workspace copy plus its timeline; an inbound document is copied
-//! into the workspace and converted to text and its first
-//! [`crate::document::MAX_READ_PICTURES`] pictures. Link enrichment prepends webpage
-//! summaries for URLs in the message.
-//!
-//! **Containment invariant**: every local read, copy and delete is scoped to the message's
-//! own staging directories ([`ChannelMessage::attachment_dirs`], built by
-//! `staging::dir_name`) — one for a single message, several for a merged
-//! album. A marker is in scope only when it names a file inside one of those; everything
-//! else (another chat's or message's attachment, a hand-typed marker, a message owning no
-//! directory) is inert text: IMAGE/AUDIO/VIDEO degrade to a plain annotation and
-//! `[FILE:...]` stays verbatim, so nothing is read, transcribed, copied or deleted. The
-//! desktop composer stages attachments the same way (`gui::attachment`), so a GUI message is
-//! enriched exactly like one a transport produced.
-//!
-//! Entry points are [`enrich_message`] and [`enrich_links`]; [`has_inbound_temp_marker`] is
-//! called by `channels::persist_content` to decide what is persisted to chat history.
-//! [`enrich_message`] takes the workspace whose `uploads/` receives saved full-resolution
-//! copies (`None` disables copies) — the path that makes a clip's timeline possible, and the one
-//! place every kept copy lives, aged out by `research_cleanup::sweep_media`'s mention rule.
+//! **Containment**: every local read, copy and delete is scoped to the message's own staging
+//! directories ([`ChannelMessage::attachment_dirs`], one per message, several for a merged album).
+//! A marker naming anything outside them — another chat's attachment, a hand-typed one, a message
+//! owning no directory — is inert text: IMAGE/AUDIO/VIDEO degrade to a plain annotation and
+//! `[FILE:…]` stays verbatim, so nothing is read, copied or deleted. The desktop composer stages
+//! attachments the same way (`gui::attachment`), so a GUI message is enriched exactly like one a
+//! transport produced.
 
 use crate::channels::ChannelMessage;
 use crate::channels::contract::media_target::{self, MediaTarget};
@@ -38,38 +22,31 @@ use std::fmt::Write;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Matches http:// and https:// URLs, stopping at whitespace, angle brackets or quotes.
+/// http(s) URLs, up to whitespace, angle brackets or quotes.
 static URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>"']+"#).expect("URL regex must compile"));
 
-/// Process-global sequence for link-enricher session names: the `link-enricher-` prefix is
-/// load-bearing (`is_mahbot_session_name` sweeps only sessions starting with it) and unique
-/// suffixes keep concurrent [`enrich_links`] runs from sharing a chrome session.
+/// Link-enricher session counter; the `link-enricher-` prefix is load-bearing
+/// (`is_mahbot_session_name` sweeps only sessions starting with it), and unique suffixes keep
+/// concurrent runs from sharing a session.
 static LINK_ENRICHER_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// The icon combo a transcribed message opens with. The assistant's role prompts read it as "was
-/// transcribed from the user's voice", so it never appears on a message that carries no transcript.
+/// Opens a transcribed message; the role prompts read it as "transcribed from the user's voice".
 const AUDIO_ICON: &str = "🔊✍️";
 
-/// What a recording reads as when it could not be transcribed and no copy of it was kept: the
-/// assistant role prompts key "transcribed" off [`AUDIO_ICON`], so the failure says so in words.
-/// It carries no `[AUDIO:…]` shape — that grammar is the media markers' own.
+/// An untranscribed recording, in words: the prompts key "transcribed" off [`AUDIO_ICON`], and it
+/// carries no `[AUDIO:…]` shape — that grammar is the media markers' own.
 const AUDIO_UNTRANSCRIBED: &str = "[Audio could not be transcribed]";
 
-/// A transcribed message as presented: the icon combo, one space, then the text. The one
-/// definition of that form — an inbound audio attachment and a voice recording both go
-/// through it, so a spoken message reads the same however it arrived.
+/// The one definition of the marked-transcript form: it reads the same however it arrived.
 #[must_use]
 pub(crate) fn marked_transcript(text: &str) -> String {
     format!("{AUDIO_ICON} {text}")
 }
 
-/// One recording into words: the transcript, or `None` when transcription fails or reads nothing.
-/// Saving the file is the caller's business — the recording outlives the words either way, so this
-/// never deletes or renames it.
+/// One recording into words, or `None` on failure.
 async fn transcribe_audio_marker(path: &std::path::Path) -> Option<String> {
-    // The 10-minute engine bound: attached audio can be arbitrarily long (voice memos,
-    // meeting recordings, etc.).
+    // The 10-minute engine bound: attached audio can be arbitrarily long.
     match crate::speech::transcribe_file_async(path, crate::speech::INFERENCE_TIMEOUT).await {
         Ok(text) => {
             tracing::debug!("Local audio transcription succeeded");
@@ -87,36 +64,21 @@ async fn transcribe_audio_marker(path: &std::path::Path) -> Option<String> {
     None
 }
 
-/// Whether `path` is above the size automatic processing stops at.
-///
-/// `bound` is the transport's own limit — a channel that puts none on a message has none — and a
-/// file above it could only have arrived through a local Bot API server, and receiving such a file
-/// means saving it. The bound stays on the conversions that read the whole file into memory — a
-/// document, or a recording, whose sound the recogniser reads whole: from the file itself, or from
-/// what the media toolchain converted it to. A video is not one of them: its timeline is decoded
-/// from the file on disk, a piece at a time, so every inbound video gets one.
+/// Whether `path` exceeds the transport's `bound` for whole-file reads.
 async fn too_large_to_process(path: &std::path::Path, bound: u64) -> bool {
     tokio::fs::metadata(path)
         .await
         .is_ok_and(|meta| meta.len() > bound)
 }
 
-/// A media file copied into the workspace `uploads/` directory: the
-/// `[Saved {label}: path]` annotation for the message and the destination
-/// path for agent tool references.
 struct SavedMedia {
     annotation: String,
     dest: std::path::PathBuf,
 }
 
-/// Copy a media file (image/video/audio) into the workspace `uploads/` directory
-/// under a fresh `upload_<millis>.<ext>` name, so the agent can reference it
-/// via tool calls. Returns `None` when no uploads dir is available or the copy fails.
-///
-/// The source's own extension is kept, so the copy is the container it really is. `fallback_ext`
-/// names one only where the source has none and its kind guarantees it; a recording passes `None`,
-/// because an unknown container must not be renamed to one it is not — the copy is then named
-/// `upload_<millis>` with no extension at all.
+/// Copy a media file into `uploads/` as `upload_<millis>.<ext>`; `None` on failure. The source's
+/// extension is kept; `fallback_ext` names one only where the source has none, so a recording
+/// passes `None` and an unknown container is not renamed to one it is not.
 async fn save_media_to_workspace(
     media_path: &std::path::Path,
     uploads_dir: Option<&std::path::Path>,
@@ -140,12 +102,7 @@ async fn save_media_to_workspace(
     })
 }
 
-/// Copy `src` into the workspace uploads dir `dir` as `name`, creating the dir
-/// and disambiguating the name when a file of that name is already there.
-///
-/// Fail-open: `None` when the dir cannot be created or the copy fails — the
-/// caller then annotates the message without a workspace handle (a document's
-/// conversion still runs).
+/// Copy `src` to `dir`/`name`; `None` on failure.
 async fn copy_to_uploads(
     src: &std::path::Path,
     dir: &std::path::Path,
@@ -159,9 +116,6 @@ async fn copy_to_uploads(
         );
         return None;
     }
-    // The created file *is* the collision check, so a failure after this point
-    // would leave an empty or truncated file in the uploads dir with nothing
-    // referencing it.
     let (mut dest, path) = match crate::util::create_unique_file(dir, name).await {
         Ok(handle) => handle,
         Err(e) => {
@@ -192,30 +146,23 @@ async fn copy_to_uploads(
 }
 
 enum ImageAction {
-    /// Keep the marker unchanged (e.g. HTTP/HTTPS URL).
+    /// The marker is unchanged — an HTTP/HTTPS URL has no local file.
     Keep,
-    /// Replace the marker with the given text, optionally including an
-    /// upload-path annotation for agent tool references. `delete_temp` is set
-    /// only when the source file was consumed from this message's inbound
-    /// attachments (copied/read) — out-of-scope and missing files are never deleted.
+    /// `delete_temp`: the source was consumed from this message's attachments.
     Replace {
         replacement: String,
         upload_annotation: Option<String>,
         delete_temp: bool,
     },
-    /// The target is not a decodable local raster. Each caller phrases its own
-    /// note: a user-typed marker reads as an invalid image reference, while an
-    /// image a document pass extracted reads as a converter note about the
-    /// page (its path is a temp artifact the same pass deletes, so it must
-    /// never reach model-visible content). `delete_temp` is set when the file
-    /// was in scope (this message's inbound attachments).
+    /// The target is not a decodable local raster. Each caller phrases its own note — a typed
+    /// marker reads as an invalid image reference, a document-extracted image as a converter note
+    /// about the page, whose path is a temp artifact that must never reach model-visible content.
+    /// `delete_temp` is set when the file was in this message's inbound attachments.
     Invalid { delete_temp: bool },
 }
 
 impl ImageAction {
-    /// Whether the source temp file was consumed from this message's inbound
-    /// attachments and may be deleted. `false` for [`Self::Keep`] (an
-    /// HTTP/HTTPS URL: no local file) and for a missing or out-of-scope path.
+    /// `false` for [`Self::Keep`] — an HTTP/HTTPS URL has no local file — and out of scope.
     fn delete_temp(&self) -> bool {
         match self {
             Self::Keep => false,
@@ -224,17 +171,11 @@ impl ImageAction {
     }
 }
 
-/// Produce a data-URI for a confirmed-decodable local raster that is guaranteed
-/// under the shared encoded-payload cap the provider accepts, so an image is
-/// never silently dropped downstream. The primary encode passes the original
-/// bytes through; any over-cap result is re-encoded to a bounded JPEG, and a
-/// degenerate over-cap result even after that re-encode fails closed.
+/// A data-URI under the encoded-payload cap; over-cap re-encodes, then fails closed.
 async fn bounded_image_data_uri(path: &std::path::Path) -> anyhow::Result<String> {
     match crate::util::local_image_to_data_uri(path).await {
         Ok(uri) if uri.len() <= media_target::MAX_DATA_URI_ENCODED_BYTES => Ok(uri),
         Ok(_) => {
-            // Over-cap: fall back to a bounded JPEG re-encode; still over cap means failing
-            // closed rather than forwarding an over-cap payload.
             tracing::warn!(path = %path.display(), "image data-URI exceeds the encoded-payload cap — re-encoding to a bounded JPEG");
             let reencoded = crate::util::local_image_to_compressed_data_uri_with_meta(path)
                 .await?
@@ -251,18 +192,13 @@ async fn bounded_image_data_uri(path: &std::path::Path) -> anyhow::Result<String
     }
 }
 
-/// Handle an IMAGE marker — a data URI, an [`ImageAction::Invalid`] target, or (out of scope)
-/// a plain-text annotation; a workspace copy is saved when `uploads_dir` is available. The
-/// reported `delete_temp` tells the caller whether the source temp file was consumed from this
-/// message's inbound attachments and may be cleaned up.
+/// Handle an IMAGE marker; `delete_temp` says whether the source may be cleaned up.
 async fn handle_image(
     path: &str,
     path_obj: &std::path::Path,
     uploads_dir: Option<&std::path::Path>,
     staging_dirs: &[String],
 ) -> ImageAction {
-    // Only a well-formed http(s) URL is sent as-is; a malformed one falls through to the
-    // classifier and stays inert text, matching the provider's final image gate.
     if media_target::is_valid_remote_url(path) {
         return ImageAction::Keep;
     }
@@ -272,7 +208,7 @@ async fn handle_image(
         return ImageAction::Invalid { delete_temp: false };
     }
 
-    // Containment: only this message's own inbound attachment may be read, copied or deleted.
+    // Containment: only this message's own attachment may be touched.
     if !crate::staging::is_staged(path_obj, staging_dirs).await {
         tracing::warn!(%path, "Image path outside this message's inbound attachments — annotating without copy");
         return ImageAction::Replace {
@@ -282,9 +218,6 @@ async fn handle_image(
         };
     }
 
-    // Only a real raster converts. The file is in scope, so it is a pure temp artifact and
-    // is cleaned up even though it is never consumed as an image. The classifier needs a real
-    // decode (authoritative, not a magic sniff), so it runs off the async worker.
     if !matches!(
         crate::util::with_block_in_place(|| media_target::classify_media_image_target(path)),
         MediaTarget::LocalImage
@@ -292,12 +225,9 @@ async fn handle_image(
         return ImageAction::Invalid { delete_temp: true };
     }
 
-    // The classifier established a decodable native raster, so the only failure left is an
-    // image too large even after the bounded re-encode — never a junk data-URI.
     let data_uri = bounded_image_data_uri(path_obj).await;
 
-    // The workspace copy waits until the image converts, so a dead file leaves no junk upload
-    // plus a "[Saved image: ...]" annotation beside the invalid ref.
+    // The workspace copy waits until the image converts, so a dead file leaves no junk.
     let saved = match &data_uri {
         Ok(_) => save_media_to_workspace(path_obj, uploads_dir, "image", Some("png"))
             .await
@@ -319,20 +249,15 @@ async fn handle_image(
     }
 }
 
-/// The replacement text, whether the source temp file was copied into the workspace uploads
-/// (so the agent can feed the clip to the video tool as the one to edit) and can be cleaned up, and the
-/// optional timeline annotation. HTTP(S) URLs, missing files and out-of-scope paths degrade to
-/// plain annotations; in-scope inbound attachments are always cleaned up.
+/// The replacement text, whether the temp file was copied, and the optional timeline.
 struct VideoAction {
     replacement: String,
     delete_temp: bool,
-    /// The clip's timeline in both forms: the model's carries its pictures as ordinary
-    /// `[IMAGE:]` markers, the owner's bubble shows the timeline text alone.
+    /// The clip's timeline: the model's with pictures, the bubble's without.
     timeline: Option<Annotation>,
 }
 
 impl VideoAction {
-    /// No workspace copy, no timeline.
     fn annotation(replacement: String) -> Self {
         Self {
             replacement,
@@ -361,19 +286,14 @@ async fn handle_video(
     }
     if let Some(saved) = save_media_to_workspace(path_obj, uploads_dir, "video", Some("mp4")).await
     {
-        // Read the persistent workspace copy, never the temp file. A failure becomes the
-        // timeline's own sentence, carried beside the `[Saved video: ...]` annotation. Every
-        // inbound video gets one, whatever its size: the timeline decodes from the file on disk
-        // rather than holding it in memory, and a read has no bound of its own.
+        // Read the workspace copy, never the temp file.
         return VideoAction {
             replacement: saved.annotation,
             delete_temp: true,
             timeline: Some(video_timeline(&saved.dest).await),
         };
     }
-    // Copy failed (or no uploads dir): annotate without a timeline, but the in-scope temp file is
-    // still a pure intermediate and is cleaned up. A recording is the opposite case — it is the
-    // artifact the user wants, so it is deleted only once its workspace copy exists.
+    // Copy failed: annotate without a timeline; the in-scope temp file is cleaned up.
     VideoAction {
         replacement: format!("[Video attached: {}]", file_name_or_path(path)),
         delete_temp: true,
@@ -381,17 +301,11 @@ async fn handle_video(
     }
 }
 
-/// The clip's timeline as the message carries it: what the model reads — the timeline text, the
-/// line naming the frames each picture holds, then its pictures as ordinary `[IMAGE:]` markers —
-/// and what the owner's own bubble shows, which is the same timeline without the pictures. A
-/// failure says what happened — a decode failure, a missing sound track and a failed recognition
-/// are different sentences.
+/// The clip's timeline: the text, each picture's frames, then `[IMAGE:]` markers.
 async fn video_timeline(path: &std::path::Path) -> Annotation {
     match crate::media::read(path, crate::media::Window::Overview).await {
         Ok(reading) => {
             let (model, attached) = crate::media::inline(&reading).await;
-            // The bubble attaches no pictures, so it shows the timeline as it stands — and only
-            // a reading that really inlined one needs that second form.
             Annotation {
                 display: attached.then_some(reading.text),
                 model,
@@ -404,17 +318,7 @@ async fn video_timeline(path: &std::path::Path) -> Annotation {
     }
 }
 
-/// Handle an AUDIO marker, answering the annotation to add and whether the source temp file may be
-/// deleted.
-///
-/// A recording that is this message's own inbound attachment is copied into the workspace before
-/// anything reads it, and lives there by the same rule as every other saved media. Saving does not
-/// depend on the transcript: a format the recogniser cannot read, a failed or empty transcription
-/// and one still waiting for its model all leave the file saved. A recording above the
-/// automatic-processing bound is saved and never read (only the local Bot API server could have
-/// delivered it, and receiving it means keeping it). A marker naming anything else — one
-/// typed by the user, another message's attachment — is annotated without a transcript, never
-/// copied, and its file is never deleted.
+/// Handle an AUDIO marker: the annotation and whether the temp file may be deleted.
 async fn handle_audio(
     path: &str,
     path_obj: &std::path::Path,
@@ -430,39 +334,30 @@ async fn handle_audio(
         return (Annotation::shared(AUDIO_UNTRANSCRIBED.to_string()), false);
     }
 
-    // Above the bound the recording is kept but not read: the recogniser reads the whole file into
-    // memory, whichever decoder reads it.
+    // Above the bound the recording is kept but not read.
     let too_large = match processing_bound {
         Some(bound) => too_large_to_process(path_obj, bound).await,
         None => false,
     };
 
-    // Save first: the recording outlives the words, so a transcription that fails or reads
-    // nothing must not take the file with it.
+    // Save first: a failed transcription must not take the file.
     let saved = save_media_to_workspace(path_obj, uploads_dir, "audio", None).await;
     let transcript = if too_large {
         None
     } else {
-        // The persistent workspace copy, never the temp file.
         let source = saved
             .as_ref()
             .map_or(path_obj, |saved| saved.dest.as_path());
         transcribe_audio_marker(source).await
     };
-    // Without a workspace copy the temp file stays for the OS sweep rather than being deleted:
-    // losing it is the outcome this path exists to prevent.
     (
         audio_annotation(saved.as_ref(), transcript),
         saved.is_some(),
     )
 }
 
-/// What a recording reads as. The model gets the transcript with the saved location on the line
-/// under it; the owner's bubble keeps the transcript alone, because the location is a filesystem
-/// path the user's own message never shows. A recording that produced no words — one above the
-/// processing bound, one whose recognition failed, or one that read nothing — reads as its saved
-/// location in both forms: the icon combo means "transcribed", so it is never shown without a
-/// transcript.
+/// What a recording reads as: the model gets the saved location under the transcript, the bubble
+/// the transcript alone.
 fn audio_annotation(saved: Option<&SavedMedia>, transcript: Option<String>) -> Annotation {
     let Some(transcript) = transcript else {
         return Annotation::shared(saved.map_or_else(
@@ -479,13 +374,7 @@ fn audio_annotation(saved: Option<&SavedMedia>, transcript: Option<String>) -> A
     }
 }
 
-/// An inbound attachment the receive path saved under the staging root. Returns
-/// the marker's replacement text, or `None` out of scope: a user-typed `[FILE:...]` is the
-/// user's own text, and another chat's or message's attachment is never read, copied or
-/// deleted. An in-scope attachment is copied into the workspace uploads dir under the sender's
-/// name and converted into text and images, accumulating the copy, the text and the converter's
-/// notes into `batch`; a missing attachment, an unrouted message and a failed copy each degrade
-/// to a plain annotation. A file above the automatic-processing bound is saved, not read.
+/// An inbound attachment under the staging root, or `None` out of scope.
 async fn handle_file(
     path: &str,
     path_obj: &std::path::Path,
@@ -494,16 +383,12 @@ async fn handle_file(
     processing_bound: Option<u64>,
     batch: &mut EnrichmentBatch,
 ) -> Option<String> {
-    // Containment: only this message's own inbound attachment may be read, copied or deleted.
     if !crate::staging::is_staged(path_obj, staging_dirs).await {
-        // Also the vanished-staging-directory shape: the parent fallback needs that directory
-        // to exist, so the path reads as hand-typed and its marker stays verbatim.
+        // The vanished-staging-directory shape: the parent fallback needs that directory.
         tracing::warn!(%path, "File path outside this message's inbound attachment — leaving the marker untouched");
         return None;
     }
     let name = file_name_or_path(path);
-    // A pure intermediate: the workspace copy (or the extracted text) outlives this call, so a
-    // real file is queued for deletion; a marker naming the staging directory is never removed.
     if path_obj.is_file() {
         batch.files_to_delete.push(path_obj.to_path_buf());
     } else if path_obj.exists() {
@@ -517,14 +402,12 @@ async fn handle_file(
         ));
     }
     let Some(uploads_dir) = uploads_dir else {
-        // No workspace path: nowhere to copy the file into and no agent to convert it for.
+        // No workspace path: nowhere to copy and no agent to convert.
         return Some(format!(
             "[File {name}: received, not saved to the workspace]"
         ));
     };
 
-    // Copy first: the workspace handle is what the agent reads, and the conversion then runs
-    // off a file that outlives the temp cleanup.
     let copy = copy_to_uploads(path_obj, uploads_dir, name).await;
     let copied_to_workspace = copy.is_some();
     let replacement = match &copy {
@@ -532,8 +415,7 @@ async fn handle_file(
         None => format!("[File {name}: received, not saved to the workspace]"),
     };
 
-    // Above the bound the file could only have come through the local Bot API server, and
-    // receiving it means keeping it: converting would read the whole file into memory.
+    // Above the bound the file could only have come through the local Bot API server.
     if let Some(bound) = processing_bound
         && too_large_to_process(path_obj, bound).await
     {
@@ -550,8 +432,7 @@ async fn handle_file(
         return Some(replacement);
     }
 
-    // Extracted images go into the attachment's own per-message directory, which is what the
-    // inbound IMAGE containment accepts. A file always has a parent directory.
+    // Extracted images go into the attachment's own directory, which IMAGE containment accepts.
     let out_dir = path_obj.parent().unwrap_or(path_obj);
     match convert_document_file(path_obj, name, out_dir, &Request::default()).await {
         DocOutcome::Text {
@@ -563,32 +444,22 @@ async fn handle_file(
             page_text,
             ..
         } => {
-            // The IMAGE pipeline runs before the annotations are composed, because whether an
-            // image was delivered decides how the no-text sentence reads.
+            // IMAGE runs first: whether one was delivered decides the no-text sentence.
             let delivered =
                 deliver_document_images(name, &images, uploads_dir, staging_dirs, batch).await;
-            // "The content was provided as images" is only true when every picture the reading
-            // produced was delivered.
             let images_complete = delivered.kept > 0 && delivered.left_out == 0;
-            // The reader failed on every page, so the pages carry no text: the notes below name
-            // them and the "no text could be extracted" sentence — which would report a reader
-            // failure as an absence — is left out. Anything else the conversion read (a comment,
-            // a filled field value) is content and is delivered regardless.
+            // The reader failed on every page: naming an absence would report a failure.
             if !all_page_text_lost || !text.trim().is_empty() {
                 batch.annotate(
                     extracted_text_annotation(uploads_dir, name, &text, images_complete).await,
                 );
             }
-            // The report of what the reading did not show leads the notes, as in the read tool's
-            // answer: a kind and its count ahead of the detail of each loss.
             for line in &unshown {
                 batch.annotate(format!("[File {name}: {line}]"));
             }
             for note in notes {
                 batch.annotate(format!("[File {name}: {note}]"));
             }
-            // A description, annotation or form list can carry the text while no page produced
-            // any: the reading still says so, naming an image only when one was delivered.
             if !page_text && !all_page_text_lost && !text.trim().is_empty() {
                 let note = crate::document::no_text_note(images_complete);
                 batch.annotate(format!("[File {name}: {note}]"));
@@ -597,13 +468,9 @@ async fn handle_file(
         DocOutcome::Unreadable { reason } | DocOutcome::Refused { reason } => {
             batch.annotate(format!("[File {name}: {reason}]"));
         }
-        // Unreachable from the request above, which asks for the document's own answer and states
-        // no range: a pictures request is the only reading that needs one. Exhaustiveness needs
-        // the arm; it adds no wording of its own.
+        // Unreachable from the request above; exhaustiveness needs the arm.
         DocOutcome::NeedsRange { .. } => {}
         DocOutcome::Unsupported => {
-            // The copy is what the agent would open, so claim it is openable only when it landed
-            // in the workspace.
             let saved = if copied_to_workspace {
                 " — open the saved file directly"
             } else {
@@ -617,13 +484,8 @@ async fn handle_file(
     Some(replacement)
 }
 
-/// Delivered through the ordinary IMAGE pipeline: a native data-URI part plus a workspace copy,
-/// so the model sees them and the agent can reopen them. Only the pictures the shared limit
-/// allows are delivered; the ones it left out and the ones the pipeline rejected are each
-/// counted into one note, like the converter's skipped-media note. The batch effects are
-/// applied here.
+/// Delivered through the IMAGE pipeline: a data-URI part plus a workspace copy.
 struct DeliveredImages {
-    /// How many images the model actually received.
     kept: usize,
     /// How many pictures the document held beyond the limit.
     left_out: usize,
@@ -644,8 +506,7 @@ async fn deliver_document_images(
         match handle_image(&image_path, image, Some(uploads_dir), staging_dirs).await {
             ImageAction::Keep => delivered.kept += 1,
             ImageAction::Invalid { delete_temp } => {
-                // A temp artifact written by this pass, so the note must not name it — the file
-                // is deleted right below.
+                // A temp artifact written by this pass, so the note must not name it.
                 unreadable += 1;
                 if delete_temp {
                     batch.files_to_delete.push(image.clone());
@@ -668,8 +529,7 @@ async fn deliver_document_images(
         }
     }
     if left_out > 0 {
-        // Never delivered, so their only copy is this pass's own temp artifact: consumed here
-        // rather than left for the OS temp sweep.
+        // Never delivered: this pass's own temp artifact is consumed here.
         batch
             .files_to_delete
             .extend(images[pictures.len()..].iter().cloned());
@@ -688,10 +548,7 @@ async fn deliver_document_images(
     delivered
 }
 
-/// Short text is inlined; longer text is spilled to `<uploads>/<stem>.extracted.txt` and the
-/// annotation points at that file, so a book-sized document cannot blow up the message. Empty
-/// text (a scanned, image-only document) names the delivered images instead — only when the
-/// read delivered all of them, never when the picture limit left some out.
+/// Short text is inlined; longer text spills to `<uploads>/<stem>.extracted.txt`.
 async fn extracted_text_annotation(
     uploads_dir: &std::path::Path,
     name: &str,
@@ -730,18 +587,13 @@ async fn extracted_text_annotation(
     )
 }
 
-/// One line the enriched message carries ahead of its body.
 struct Annotation {
-    /// What the model reads: a clip's timeline carries its pictures as ordinary `[IMAGE:]`
-    /// markers, and a recording's transcript carries the path it was saved at.
     model: String,
-    /// What the owner's own bubble shows instead, when it differs — the same line without the
-    /// pictures, or without the saved path. Usually it does not, and then nothing is kept for it.
+    /// What the owner's bubble shows instead when it differs; `None` reuses the model text.
     display: Option<String>,
 }
 
 impl Annotation {
-    /// One line both forms read the same.
     fn shared(text: String) -> Self {
         Self {
             model: text,
@@ -758,34 +610,24 @@ impl Annotation {
     }
 }
 
-/// Accumulators shared by the per-kind marker handlers in [`enrich_message`]: what the finished
-/// message gets prepended/appended, and which temp artifacts the pass consumed.
+/// Accumulators shared by the per-kind marker handlers.
 #[derive(Default)]
 struct EnrichmentBatch {
-    /// Annotation blocks prepended to the finished message.
     annotations: Vec<Annotation>,
-    /// `[Saved ...]` upload annotations appended to the body.
     upload_annotations: Vec<String>,
-    /// `[IMAGE:data:...]` parts a FILE ingestion extracted, appended after the marker loop
-    /// (`captures_iter` already snapshotted the source, so the loop never visits them).
+    /// `[IMAGE:data:…]` parts a FILE extraction, appended after the loop snapshotted its source.
     appended_markers: Vec<String>,
-    /// Only ever queued for this message's own inbound attachments, so user-typed markers can
-    /// never delete arbitrary local files. The staging directories go afterwards.
+    /// Only this message's own attachments are queued.
     files_to_delete: Vec<std::path::PathBuf>,
 }
 
 impl EnrichmentBatch {
-    /// One line both forms share.
     fn annotate(&mut self, text: String) {
         self.annotations.push(Annotation::shared(text));
     }
 
-    /// Delete the queued artifacts and the message's staging directories, then assemble the
-    /// enriched content: append the native parts, strip the handled markers, prepend the
-    /// annotations. Both forms are returned — the model's, then the owner's bubble's when an
-    /// annotation differs between them.
+    /// Delete the queued artifacts and staging directories, then assemble the content.
     async fn finish(self, mut body: String, staging_dirs: &[String]) -> (String, Option<String>) {
-        // Deletion errors are logged; a file already gone is not an error.
         for file_path in &self.files_to_delete {
             if let Err(e) = tokio::fs::remove_file(file_path).await
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -798,9 +640,7 @@ impl EnrichmentBatch {
             }
         }
 
-        // `remove_dir` removes only an empty directory, so a staging directory still holding an
-        // unconsumed artifact is left to the OS temp sweep; an already-gone directory is not an
-        // error.
+        // `remove_dir` removes only an empty directory; anything else is left to the OS sweep.
         let root = crate::staging::root();
         for staging_dir in staging_dirs {
             if !crate::staging::is_dir_name(staging_dir) {
@@ -809,7 +649,6 @@ impl EnrichmentBatch {
             let _ = tokio::fs::remove_dir(root.join(staging_dir)).await;
         }
 
-        // Upload path annotations, preceded by the `[IMAGE:data:...]` parts a document produced.
         if !self.appended_markers.is_empty() {
             let _ = write!(body, "\n\n{}", self.appended_markers.join("\n"));
         }
@@ -818,8 +657,7 @@ impl EnrichmentBatch {
             let _ = write!(body, "\n\n{annotation_block}");
         }
 
-        // Strip only the kinds this pass consumed (AUDIO, VIDEO): IMAGE carries the native parts
-        // the model consumes, FILE the workspace handle the agent opens itself.
+        // Strip only the kinds this pass consumed (AUDIO, VIDEO).
         let cleaned = MEDIA_MARKER_RE
             .replace_all(&body, |caps: &regex::Captures| {
                 if matches!(
@@ -834,11 +672,8 @@ impl EnrichmentBatch {
             .to_string();
         let cleaned = cleaned.trim().to_string();
 
-        // Prepend the accumulated text descriptions: an AUDIO transcript and saved location, VIDEO
-        // annotations and a FILE's extracted text. Prepending rather than inlining at the marker
-        // keeps marker-shaped text inside a document away from the strip pass above. The owner's
-        // form is built only when an annotation differs from it — for a clip's timeline pictures,
-        // or a recording's saved location.
+        // Prepend the descriptions, keeping marker-shaped text inside a document away from the
+        // strip.
         let content = composed(&self.annotations, &cleaned, Annotation::model);
         let display = self
             .annotations
@@ -849,7 +684,6 @@ impl EnrichmentBatch {
     }
 }
 
-/// The message as one form reads it: the annotations, then the body.
 fn composed(annotations: &[Annotation], body: &str, pick: fn(&Annotation) -> &str) -> String {
     let prefix = annotations.iter().map(pick).collect::<Vec<_>>().join("\n");
     match (prefix.is_empty(), body.is_empty()) {
@@ -859,31 +693,13 @@ fn composed(annotations: &[Annotation], body: &str, pick: fn(&Annotation) -> &st
     }
 }
 
-/// Process every media marker (`[IMAGE:...]`, `[AUDIO:...]`, `[VIDEO:...]`, `[FILE:...]`) in a
-/// single pass:
-///
-/// | Kind | Behavior |
-/// |------|----------|
-/// | IMAGE | data URI (original bytes, bounded-JPEG re-encode over the cap only) + in-scope copy |
-/// | AUDIO | workspace copy + `[Saved audio: path]` beside the transcript, or alone |
-/// | VIDEO | workspace copy + `[Saved video: path]` + the clip's timeline |
-/// | FILE | workspace copy + extracted text and images; verbatim when out of scope |
-///
-/// The kinds this pass consumed (AUDIO, VIDEO) are then stripped and the annotations prepended;
-/// IMAGE (native parts) and FILE (workspace handle) are preserved. Temp files are cleaned up
-/// within this message's own directories. `workspace_path` is the workspace whose `uploads/`
-/// receives saved media copies; `None` disables copies.
-// Marker dispatch hub: per-kind handling lives in the handlers above, keeping this loop flat.
+/// Process every media marker in one pass; AUDIO and VIDEO are then stripped.
 pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&std::path::Path>) {
     let mut batch = EnrichmentBatch::default();
     let mut result = msg.content.clone();
     let uploads_dir = workspace_path.map(|p| p.join("uploads"));
-    // The staging directories this message's producer created: a transport's receive path or the
-    // desktop composer. Empty when it has no attachment.
     let staging_dirs = msg.attachment_dirs.clone();
-    // Automatic processing stops at the carrying transport's bound for the conversions that read
-    // the whole file into memory — a document, or a recording, whatever its codec. Only a producer
-    // that puts a bound on what it delivers names one.
+    // Automatic processing stops at the transport's bound for whole-file reads.
     let processing_bound = msg.attachment_limit;
 
     for caps in MEDIA_MARKER_RE.captures_iter(&msg.content) {
@@ -913,10 +729,9 @@ pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&st
                 let delete_temp = action.delete_temp();
                 match action {
                     ImageAction::Keep => {
-                        // HTTP/HTTPS URL — no local file to clean up.
+                        // An HTTP/HTTPS URL — no local file to clean up.
                     }
                     ImageAction::Invalid { .. } => {
-                        // Not a decodable raster: name the failed reference.
                         let replacement = format!("[Invalid image reference: {path}]");
                         result = result.replacen(whole.as_str(), &replacement, 1);
                     }
@@ -931,15 +746,12 @@ pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&st
                         }
                     }
                 }
-                // Local IMAGE temp files are cleaned up only when consumed from this message's
-                // inbound attachments (`delete_temp`).
+                // IMAGE temp files are cleaned up only when consumed from this message.
                 if delete_temp {
                     batch.files_to_delete.push(path_obj.to_path_buf());
                 }
             }
             MediaMarkerKind::Audio => {
-                // Containment applies: only this message's own inbound attachment is saved,
-                // transcribed or deleted; an out-of-scope marker is annotated as untranscribed.
                 let (annotation, delete_temp) = handle_audio(
                     path,
                     path_obj,
@@ -975,14 +787,10 @@ pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&st
     msg.content = content;
 }
 
-/// A marker naming a path under the staging root.
-///
-/// [`crate::channels::persist_content`] uses it to decide what reaches chat history: those
-/// markers name the staging files a message arrived in — paths that are never what the enriched
-/// form refers to (a kept copy is named by its own `[Saved …]` line) — so the enriched content is
-/// persisted instead. Purely syntactic, and deliberately looser than
-/// [`crate::staging::is_staged`]: a hand-typed marker naming that root also qualifies, which is
-/// safe because this only decides which text is replaced — it never reads, copies or deletes.
+/// A marker naming a path under the staging root; [`crate::channels::persist_content`] then
+/// persists the enriched content. Purely syntactic and deliberately looser than
+/// [`crate::staging::is_staged`] — it only chooses which text is replaced, so it never reads,
+/// copies or deletes.
 #[must_use]
 pub(crate) fn has_inbound_temp_marker(content: &str) -> bool {
     let root = crate::staging::root();
@@ -1007,20 +815,16 @@ fn extract_urls(text: &str) -> Vec<String> {
     result
 }
 
-/// How many pages one incoming message may make the product fetch on its own. Every part of the
-/// message draws from the same allowance, so a link-dense article — or a burst of them — cannot
-/// turn one message into dozens of background fetches on the owner's browser.
+/// How many pages one incoming message may make the product fetch.
 const MAX_PAGES_PER_MESSAGE: usize = 5;
 
-/// One incoming message's remaining page allowance, shared by every part of it. The parts of a
-/// burst are enriched in send order, so the allowance goes to the earliest links.
+/// One message's remaining page allowance.
 #[derive(Debug)]
 pub struct LinkBudget {
     remaining: usize,
 }
 
 impl LinkBudget {
-    /// A fresh allowance for one incoming message.
     #[must_use]
     pub const fn per_message() -> Self {
         Self {
@@ -1028,7 +832,7 @@ impl LinkBudget {
         }
     }
 
-    /// Take up to `wanted` pages from the allowance, returning how many were granted.
+    /// Take up to `wanted` pages, returning how many were granted.
     fn take(&mut self, wanted: usize) -> usize {
         let granted = wanted.min(self.remaining);
         self.remaining -= granted;
@@ -1036,24 +840,19 @@ impl LinkBudget {
     }
 }
 
-/// Prepends link summaries for any URLs found in the text; with none, the message is returned
-/// unchanged. Links are fetched concurrently through the shared `ChromeTool` — each URL gets
-/// its own isolated session tab, closed after text extraction.
-///
-/// The caller owns the page allowance: every part of one incoming message must draw from the
-/// same [`LinkBudget`], so a burst cannot multiply the pages the product fetches.
+/// Prepend link summaries for any URLs found; with none the message is unchanged. Callers share one
+/// [`LinkBudget`] across every part of an incoming message, so a burst cannot multiply the pages
+/// fetched.
 pub async fn enrich_links<'a>(content: &'a str, budget: &mut LinkBudget) -> Cow<'a, str> {
-    // The cap is in bytes: it is the only bound on page text reaching the model, so it must not
-    // grow with a page's character count.
+    // The cap is in bytes: the only bound on page text reaching the model.
     const MAX_TEXT_BYTES: usize = 5000;
     let mut urls = extract_urls(content);
     if urls.is_empty() {
         return Cow::Borrowed(content);
     }
 
-    // Gate on the cached (non-probing) daemon advertisement first — the in-memory check
-    // short-circuits the `--version` spawn while the daemon is confirmed down. A stale state
-    // passes optimistically and the fetch tasks re-discover liveness under the probe timeout.
+    // Gate on the cached daemon advertisement; a stale state passes and the fetch re-discovers
+    // liveness.
     if !(crate::tools::chrome_daemon::is_advertised()
         && matches!(
             crate::tools::chrome_daemon::cli_probe().await,
@@ -1064,8 +863,7 @@ pub async fn enrich_links<'a>(content: &'a str, budget: &mut LinkBudget) -> Cow<
         return Cow::Borrowed(content);
     }
 
-    // Spend the allowance on the pages this part will attempt: a failed fetch spends its page
-    // too, which is what bounds the work one message can cause.
+    // A failed fetch spends its page, which bounds the work one message can cause.
     urls.truncate(budget.take(urls.len()));
     if urls.is_empty() {
         tracing::debug!("page allowance spent, skipping link enrichment");
@@ -1083,7 +881,7 @@ pub async fn enrich_links<'a>(content: &'a str, budget: &mut LinkBudget) -> Cow<
         let chrome = std::sync::Arc::clone(&chrome);
         tasks.push(tokio::spawn(async move {
             let result = chrome.fetch_page_text(&url, &tab).await;
-            // Close the tab (best-effort) whatever the fetch outcome.
+            // Close the tab (best-effort) whatever the outcome.
             chrome.close_session(&tab).await;
             (url, result)
         }));
@@ -1125,12 +923,9 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
 
-    /// The chat id every inbound fixture belongs to: the test messages carry it and the fixture
-    /// directories are named after it.
     const TEST_CHAT_ID: &str = "1";
 
-    /// Carries [`TEST_CHAT_ID`] but no message id, so it owns no inbound attachment — containment
-    /// is per message, and any inbound fixture is out of scope for it.
+    /// Carries [`TEST_CHAT_ID`] but no message id, so it owns no inbound attachment.
     fn test_msg(content: &str) -> ChannelMessage {
         let mut message = ChannelMessage::new("test", "test", content);
         message.reply_target = "test".into();
@@ -1139,8 +934,7 @@ mod tests {
         message
     }
 
-    /// Owning the staging directories of `message_ids` — one for a single message, several for
-    /// the album shape. The origin's message id stays the first, as an album merge keeps the first.
+    /// The origin id is the first, as an album merge keeps the first; every id gets a staging dir.
     fn inbound_album_msg(message_ids: &[i64], content: &str) -> ChannelMessage {
         let mut message = test_msg(content);
         message.origin = message_ids
@@ -1161,14 +955,12 @@ mod tests {
         crate::staging::root()
     }
 
-    /// Create the staging root. The containment root must exist before path canonicalization — a
-    /// missing root makes every path look out of scope.
+    /// Create the staging root before path canonicalization.
     async fn ensure_staging_dir() {
         tokio::fs::create_dir_all(staging_root()).await.unwrap();
     }
 
-    /// A unique scratch dir under the system temp dir (outside the staging root) with a fake
-    /// workspace and one arbitrary media file. Returns `(tmp_root, ws_path, arbitrary_file)`.
+    /// A unique scratch dir with a fake workspace and one media file.
     async fn out_of_scope_fixture(
         prefix: &str,
         file_name: &str,
@@ -1183,9 +975,7 @@ mod tests {
         (tmp_root, ws_path, arbitrary)
     }
 
-    /// Exactly as a receive path delivers one: the file inside its own staging subdirectory of the
-    /// staging root. Each test uses its own message id, which is what the per-message containment
-    /// compares against. Returns `(msg_dir, attachment)`.
+    /// The file inside its own staging subdirectory, as a receive path delivers one.
     async fn staging_attachment_fixture(
         chat_id: &str,
         message_id: i64,
@@ -1200,8 +990,6 @@ mod tests {
         (msg_dir, attachment)
     }
 
-    /// An inbound attachment of [`TEST_CHAT_ID`]: in scope for [`inbound_msg`] with the same
-    /// message id.
     async fn inbound_attachment_fixture(
         message_id: i64,
         file_name: &str,
@@ -1210,8 +998,6 @@ mod tests {
         staging_attachment_fixture(TEST_CHAT_ID, message_id, file_name, bytes).await
     }
 
-    /// Set up an inbound attachment of [`TEST_CHAT_ID`] plus a workspace to ingest it into. Returns
-    /// `(tmp_root, ws_path, msg_dir, attachment)`.
     async fn inbound_ingest_fixture(
         prefix: &str,
         message_id: i64,
@@ -1230,7 +1016,6 @@ mod tests {
         (tmp_root, ws_path, msg_dir, attachment)
     }
 
-    /// Generate a real decodable PNG of the given dimensions (solid gradient).
     fn real_png(w: u32, h: u32) -> Vec<u8> {
         let img = image::RgbImage::from_fn(w, h, |x, y| {
             image::Rgb([
@@ -1249,11 +1034,8 @@ mod tests {
         bytes
     }
 
-    /// Read into a data URI of the source bytes exactly, with the temp file and its per-message
-    /// directory going with the read.
     #[tokio::test]
     async fn enrich_image_valid_file_converts_to_data_uri_and_deletes_temp() {
-        // The fixture must be one of this message's inbound attachments to be in scope.
         let source_bytes = real_png(2, 1);
         let (msg_dir, tmp) = inbound_attachment_fixture(7001, "photo.png", &source_bytes).await;
         let path_str = tmp.to_string_lossy().to_string();
@@ -1276,7 +1058,6 @@ mod tests {
         );
         assert!(!msg_dir.exists(), "Per-message directory must be deleted");
 
-        // The data URI carries the source bytes untouched, at any size.
         let source_bytes = real_png(64, 48);
         let (_msg_dir, tmp) = inbound_attachment_fixture(7006, "art.png", &source_bytes).await;
         let path_str = tmp.to_string_lossy().to_string();
@@ -1324,8 +1105,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
-    // The read reaches the process-global ffmpeg install (root and the failed-attempt latch), which
-    // the install tests own: this one takes their key so the two cannot interleave.
+    // Reaches the process-global ffmpeg install, whose tests own that state.
     #[tokio::test]
     #[serial_test::serial(ffmpeg_releases)]
     async fn enrich_video_with_workspace_copies_and_annotates() {
@@ -1333,7 +1113,6 @@ mod tests {
         let ws_path = tmp_root.join("myworkspace");
         tokio::fs::create_dir_all(&ws_path).await.unwrap();
 
-        // Only this message's own inbound attachments are eligible for the copy.
         let mp4_header: &[u8] = &[
             0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D, 0x00, 0x00,
             0x00, 0x00, 0x69, 0x73, 0x6F, 0x6D, 0x69, 0x73, 0x6F, 0x32,
@@ -1344,8 +1123,7 @@ mod tests {
         let mut msg = inbound_msg(7003, &format!("Edit this clip: [VIDEO:{video_path_str}]"));
         enrich_message(&mut msg, Some(ws_path.as_path())).await;
 
-        // The annotation points at the workspace uploads copy, so the agent can feed it to the
-        // video tool as the clip to edit.
+        // The annotation points at the uploads copy, so the agent can feed it to the video tool.
         assert!(
             msg.content.contains("[Saved video:"),
             "Video upload annotation must be present, got: {}",
@@ -1361,16 +1139,12 @@ mod tests {
             !msg.content.contains("[VIDEO:"),
             "VIDEO marker must be stripped"
         );
-        // The fixture's bytes are a bare header, so the read cannot produce a timeline: it is the
-        // distinguishable failure sentence instead. Which one depends on the machine — a managed
-        // ffmpeg that is present reports the decode, one that is not reports itself — so only the
-        // envelope is asserted.
+        // A bare header cannot produce a timeline: only the envelope is asserted.
         assert!(
             msg.content.contains("The clip could not be read: "),
             "Timeline failure must be annotated, got: {}",
             msg.content
         );
-        // A failed timeline has no pictures, so the two forms are the same.
         assert!(msg.display_content.is_none());
         assert!(
             !tmp_video.exists(),
@@ -1382,8 +1156,7 @@ mod tests {
 
     #[tokio::test]
     async fn enrich_image_outside_inbound_attachments_annotates_without_read_or_copy() {
-        // An injected marker naming an arbitrary readable file must not be read into model
-        // context, copied into uploads, or deleted.
+        // An injected marker naming an arbitrary readable file must not be read or deleted.
         let (tmp_root, ws_path, arbitrary) = out_of_scope_fixture(
             "test_enrich_img_outside",
             "secret.png",
@@ -1422,10 +1195,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
-    /// A file in this message's own inbound directory that is not a decodable raster must never
-    /// fail open to a junk data URI: the classifier rejects a non-image with an image extension,
-    /// and the primary encode refuses a PNG whose payload is truncated. Both degrade to an
-    /// `[Invalid image reference: …]` note, and the in-scope temp file is cleaned up.
+    /// An in-scope file that is not a decodable raster must never fail open to a junk data URI.
     #[tokio::test]
     async fn enrich_image_that_is_not_a_decodable_raster_never_fails_open_to_a_junk_data_uri() {
         let (_msg_dir, tmp) = inbound_attachment_fixture(7007, "photo.png", b"not an image").await;
@@ -1473,9 +1243,6 @@ mod tests {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
 
-    /// A recording is kept in the workspace whatever the transcript does: here the bytes are not a
-    /// container the recogniser reads, so there is no transcript at all and the file is still saved
-    /// — the outcome the whole path exists for.
     #[tokio::test]
     async fn enrich_audio_saved_to_workspace_when_transcription_fails() {
         let tmp_root = crate::util::test::test_root().join("test_enrich_audio_ws");
@@ -1489,7 +1256,7 @@ mod tests {
         let mut msg = inbound_msg(7010, &format!("Audio: [AUDIO:{path_str}]"));
         enrich_message(&mut msg, Some(ws_path.as_path())).await;
 
-        // The copy keeps the recording's real container and its bytes, and is the only file left.
+        // The copy keeps the recording's real container and bytes.
         let uploads = ws_path.join("uploads");
         let saved: Vec<_> = std::fs::read_dir(&uploads)
             .unwrap()
@@ -1505,9 +1272,7 @@ mod tests {
         assert!(!tmp.exists(), "Temp file is deleted once the copy exists");
         assert!(!msg_dir.exists(), "Per-message directory must be deleted");
 
-        // Nothing was transcribed, so both forms are the saved location: the bubble labels it as a
-        // file row, and the icon that means "transcribed" is not shown. The temp path the marker
-        // carried is gone.
+        // Nothing was transcribed: both forms are the saved location, no icon.
         assert_eq!(
             msg.content,
             format!("[Saved audio: {}]\n\nAudio:", saved[0].display())
@@ -1517,14 +1282,13 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
-    /// Above the automatic-processing bound the recording is saved and never read.
+    /// Above the bound the recording is saved and never read.
     #[tokio::test]
     async fn enrich_audio_above_processing_bound_is_saved_not_transcribed() {
         let tmp_root = crate::util::test::test_root().join("test_enrich_audio_large");
         let ws_path = tmp_root.join("myworkspace");
         tokio::fs::create_dir_all(&ws_path).await.unwrap();
 
-        // A sparse file: the size is what the bound reads, and no page is materialized by writing it.
         let (msg_dir, tmp) = inbound_attachment_fixture(7027, "song.mp3", b"").await;
         let oversized = 4096;
         std::fs::OpenOptions::new()
@@ -1534,7 +1298,6 @@ mod tests {
             .set_len(oversized)
             .unwrap();
 
-        // Only a producer that puts a bound on what it delivers names one.
         let mut msg = inbound_msg(7027, &format!("Song: [AUDIO:{}]", tmp.display()));
         msg.attachment_limit = Some(oversized / 2);
         enrich_message(&mut msg, Some(ws_path.as_path())).await;
@@ -1552,8 +1315,6 @@ mod tests {
         );
         assert!(!tmp.exists(), "Temp file is deleted once the copy exists");
         assert!(!msg_dir.exists(), "Per-message directory must be deleted");
-        // Both forms are the saved location, as they always were for a recording kept this way —
-        // the GUI labels it as a file row, so the bubble never shows the raw path.
         assert_eq!(
             msg.content,
             format!("[Saved audio: {}]\n\nSong:", saved[0].display())
@@ -1563,7 +1324,6 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
-    /// The two forms of a saved recording, and of one that was never decoded at all.
     #[test]
     fn audio_annotation_keeps_the_location_for_the_model_alone() {
         let saved = SavedMedia {
@@ -1572,7 +1332,6 @@ mod tests {
         };
         let transcript = Some(marked_transcript("hello there"));
 
-        // The words, then the location for the model; the bubble keeps the words alone.
         let annotation = audio_annotation(Some(&saved), transcript.clone());
         assert_eq!(
             annotation.model(),
@@ -1580,9 +1339,7 @@ mod tests {
         );
         assert_eq!(annotation.display(), "🔊✍️ hello there");
 
-        // Saved with no transcript — above the bound, a failed recognition, or one still waiting
-        // for its model: both forms are the saved location, and the icon that means "transcribed"
-        // is not shown.
+        // Saved with no transcript: both forms are the saved location, no icon.
         let annotation = audio_annotation(Some(&saved), None);
         assert_eq!(
             annotation.model(),
@@ -1593,7 +1350,6 @@ mod tests {
             "[Saved audio: /ws/uploads/upload_1.oga]"
         );
 
-        // No copy: one line both forms read the same, the transcript or the failure.
         let annotation = audio_annotation(None, transcript);
         assert_eq!(annotation.model(), "🔊✍️ hello there");
         assert_eq!(annotation.display(), "🔊✍️ hello there");
@@ -1646,9 +1402,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
-    /// A document the reader failed on for every page it could read, yet which
-    /// still produced text: the attachment path must deliver that text. Dropping
-    /// it because the reader failed is exactly the loss this covers.
+    /// A document the reader failed on for every page, yet which still produced text.
     #[tokio::test]
     async fn enrich_file_keeps_text_of_pages_that_fail_after_producing_it() {
         let (tmp_root, ws_path, _msg_dir, attachment) = inbound_ingest_fixture(
@@ -1692,11 +1446,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
-    /// A document holding more pictures than one read may attach: the attachment
-    /// path delivers the first six and says how many the document holds and how
-    /// many the limit left out — the same count the read tool's answer carries —
-    /// and never claims a partial delivery was its whole content provided as
-    /// images.
+    /// More pictures than one read may attach: the first six are delivered, the rest counted.
     #[tokio::test]
     async fn enrich_file_delivers_at_most_six_document_pictures() {
         use crate::document::test_fixtures::zip_fixture;
@@ -1735,8 +1485,6 @@ mod tests {
             "a partial delivery is not its whole content provided as images, got: {}",
             msg.content
         );
-        // The pictures left out are this pass's own artifacts: consumed, so nothing lingers
-        // beside the (deleted) attachment.
         assert!(
             !msg_dir.exists(),
             "the per-message directory must be emptied and deleted"
@@ -1756,7 +1504,7 @@ mod tests {
         let mut msg = inbound_msg(7012, &marker);
         enrich_message(&mut msg, Some(ws_path.as_path())).await;
 
-        // No inline body — the text goes to a sidecar the message names.
+        // No inline body — the text goes to a sidecar.
         assert!(
             !msg.content.contains(&text[..200]),
             "Long text must not be inlined, got: {}",
@@ -1775,8 +1523,6 @@ mod tests {
             }
         }
         let spill = spill.expect("an .extracted.txt sidecar must be written");
-        // The note is asserted in full, closing bracket included, so a note
-        // left undelimited cannot pass unnoticed.
         assert!(
             msg.content.contains(&format!(
                 "[File long.txt: the extracted text is too long to inline ({} characters); \
@@ -1797,8 +1543,7 @@ mod tests {
 
     #[tokio::test]
     async fn enrich_file_out_of_scope_marker_left_verbatim() {
-        // A `[FILE:...]` marker is also user-typed text: reading, copying, or
-        // deleting anything it names would be an exfiltration vector.
+        // A `[FILE:...]` marker is also user-typed text: touching what it names would exfiltrate.
         let (tmp_root, ws_path, arbitrary) =
             out_of_scope_fixture("test_enrich_file_outside", "secret.md", b"# top secret").await;
         let marker = format!("Look at [FILE:{}]", arbitrary.display());
@@ -1824,9 +1569,8 @@ mod tests {
 
     #[tokio::test]
     async fn enrich_file_album_members_all_ingested() {
-        // An album is merged into one message keeping only the first member's
-        // message id, so every member's directory must be carried over or all
-        // but the first attachment would be rejected by containment.
+        // An album keeps only the first member's message id, so every member's directory is carried
+        // over.
         let (tmp_root, ws_path, first_dir, first) =
             inbound_ingest_fixture("test_enrich_file_album", 7017, "first.md", b"# first").await;
         let (second_dir, second) =
@@ -1873,10 +1617,7 @@ mod tests {
 
     #[tokio::test]
     async fn enrich_file_vanished_attachment_annotated_and_dir_removed() {
-        // The download wrote the file into its staging directory and the file is
-        // gone by enrichment: the parent-directory fallback still recognizes the
-        // directory as ours, so the marker is annotated and the now-empty
-        // directory is cleaned up.
+        // The file is gone; the parent fallback still recognizes the staging directory.
         let (tmp_root, ws_path, msg_dir, attachment) =
             inbound_ingest_fixture("test_enrich_file_vanished", 7020, "gone.md", b"# gone").await;
         tokio::fs::remove_file(&attachment).await.unwrap();
@@ -1906,11 +1647,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn enrich_file_symlink_in_inbound_dir_marker_left_verbatim() {
-        // A symlink planted in this message's own per-message directory but
-        // pointing outside the temp root exists, so the parent-directory
-        // fallback must not rescue it: reading or copying it would exfiltrate
-        // the target, and deleting it would remove a path the user placed
-        // inside the containment root.
+        // A symlink inside the per-message directory but pointing outside the temp root must not be
+        // rescued by the parent fallback.
         let (tmp_root, ws_path, outside) =
             out_of_scope_fixture("test_enrich_file_symlink", "secret.md", b"# top secret").await;
         let (msg_dir, _) =

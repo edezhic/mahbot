@@ -1,24 +1,13 @@
 //! The engine's own reason for a failed WAL checkpoint, kept for the product's failure record.
 //!
-//! The engine reports a failed checkpoint as a *successful* statement whose row is always the
-//! same three values (`busy=1`, `NULL`, `NULL`), so [`crate::db::wal_checkpoint`] fails with the
-//! same constant text for a corrupt store and a healthy one. The real reason is emitted only by
-//! a debug-level event inside `turso_core`'s VDBE execution ([`ENGINE_TARGET`]), which the
-//! product's logging filter drops. This module keeps that one event — and nothing else — via a
-//! narrow capture layer, armed per engine call by a [`CauseSink`] so a cause is never stale and
-//! never belongs to another store's call, and attaches it to the checkpoint error instead of
-//! emitting a log record of its own. The daemon's log-layer stack installs it
-//! ([`crate::logs::log_layers`]).
+//! The engine reports a failed checkpoint as a *successful* statement with constant values, so
+//! [`crate::db::wal_checkpoint`] fails identically for a corrupt and a healthy store. The real
+//! reason is a debug-level event inside `turso_core`'s VDBE ([`ENGINE_TARGET`]) that the logging
+//! filter drops; this module captures that one event, armed per engine call by a [`CauseSink`], and
+//! attaches it to the checkpoint error.
 //!
-//! That reason carries two duties: the failure record shows it to the operator, and
-//! [`is_blocked_checkpoint`] uses it to tell a blocked attempt, which never counts towards a
-//! stop, from a genuine pager error ([`crate::db::checkpoint`]).
-//!
-//! Accepted cost: enabling DEBUG on that engine module enables its other debug callsites too,
-//! whose arguments are evaluated and reach this layer's cheap "no sink armed" check; and
-//! enabling a target at DEBUG raises the subscriber's `max_level_hint`, so every `debug!`
-//! callsite gets past the static level check to its own interest (this layer interests no other
-//! target, so the added work is that lookup).
+//! [`is_blocked_checkpoint`] reads it to tell a blocked attempt from a genuine pager error.
+//! Accepted cost: DEBUG on that engine module enables its other debug callsites too.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -28,23 +17,18 @@ use crate::util::UnwrapPoison;
 /// The engine's event site (`turso_core/vdbe/execute.rs`).
 const ENGINE_TARGET: &str = "turso_core::vdbe::execute";
 const CAUSE_PREFIX: &str = "PRAGMA wal_checkpoint failed";
-/// The engine's reason for a checkpoint it could not run because another operation held the
-/// store back: `LimboError::Busy`, as the captured sentence renders it (the engine formats its
-/// error with `{:?}`). A blocked checkpoint shares the failure row and sentence with every
-/// genuine pager error, so this reason is the only thing that tells them apart.
+/// `LimboError::Busy` as captured (the engine formats its error with `{:?}`): the one reason that
+/// tells a blocked checkpoint from a pager error.
 pub(crate) const BLOCKED_REASON: &str = "PRAGMA wal_checkpoint failed: Busy";
 
 tokio::task_local! {
-    /// The sink armed for the polls of the engine call currently running. Set only by
-    /// [`CauseSink::scoped`].
+    /// The sink armed for the running engine call's polls ([`CauseSink::scoped`]).
     static ARMED: Arc<Mutex<Option<String>>>;
 }
 
-/// True when the engine's own reason in `e` says the checkpoint was blocked by another
-/// operation rather than genuinely failing. Matched up to a word boundary, never as a bare
-/// `Busy` substring, so the engine's `BusySnapshot` is not read as a blocked checkpoint. A
-/// reason that never arrived keeps its round failing; a blocked attempt opens no window and is
-/// no failure of its own.
+/// True when the engine's reason says the checkpoint was blocked, not failing; matched to a word
+/// boundary so `BusySnapshot` does not read as blocked. A reason that never arrived keeps its round
+/// failing.
 pub(crate) fn is_blocked_checkpoint(e: &anyhow::Error) -> bool {
     format!("{e:#}")
         .split_once(BLOCKED_REASON)
@@ -57,20 +41,18 @@ pub(crate) fn filter() -> tracing_subscriber::filter::Targets {
         .with_target(ENGINE_TARGET, tracing::level_filters::LevelFilter::DEBUG)
 }
 
-/// A per-call sink for the engine's own reason for a failed checkpoint: only events emitted
-/// inside [`Self::scoped`]'s future reach this sink.
+/// A per-call sink: only events inside [`Self::scoped`]'s future reach it.
 #[derive(Clone)]
 pub(crate) struct CauseSink(Arc<Mutex<Option<String>>>);
 
 impl CauseSink {
-    /// An empty sink; nothing is captured until it arms a future through [`Self::scoped`].
+    /// An empty sink, capturing nothing until [`Self::scoped`] arms it.
     pub(crate) fn new() -> Self {
         Self(Arc::new(Mutex::new(None)))
     }
 
-    /// Arm this sink for `fut`'s polls: an engine event fired inside them lands in this sink and
-    /// nowhere else. The future owns its clone, so it carries no borrow of `self` (precise
-    /// capturing keeps `'_` out of the opaque type; callers spawn the result).
+    /// Arm this sink for `fut`'s polls: events fired inside them land here. The future owns its
+    /// clone, so the result carries no borrow of `self`.
     pub(crate) fn scoped<T, F>(&self, fut: F) -> impl Future<Output = T> + use<T, F>
     where
         F: Future<Output = T>,
@@ -78,8 +60,7 @@ impl CauseSink {
         ARMED.scope(Arc::clone(&self.0), fut)
     }
 
-    /// Attach the captured engine reason to `e` when the engine reported one: its own chain link
-    /// rendered as `engine cause: <engine text>` so the record line stays greppable.
+    /// Attach the captured reason to `e` as `engine cause: <text>`.
     pub(crate) fn attach(&self, e: anyhow::Error) -> anyhow::Error {
         match self.0.lock().unwrap_poison().take() {
             Some(cause) => e.context(format!("engine cause: {cause}")),
@@ -88,8 +69,7 @@ impl CauseSink {
     }
 }
 
-/// Keeps the engine's own reason for a failed checkpoint — the one event this process enables
-/// on the engine's behalf.
+/// Keeps the engine's one checkpoint-failure event.
 pub(crate) struct CauseCaptureLayer;
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CauseCaptureLayer {
@@ -98,9 +78,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CauseCaptureLayer 
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        // No sink armed for this task (or one already holds a reason) → drop the event before
-        // any work: the engine's unrelated debug events cost one lock check, no `String`
-        // allocation and no `Debug` formatting.
+        // No sink armed → drop before any work: one lock check per unrelated engine event.
         let capturing = ARMED
             .try_with(|sink| sink.lock().unwrap_poison().is_none())
             .unwrap_or(false);
@@ -113,8 +91,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CauseCaptureLayer 
             return;
         };
         if message.starts_with(CAUSE_PREFIX) {
-            // Still armed and still empty: `on_event` runs synchronously on the task that armed
-            // the sink.
+            // Still armed and empty: `on_event` runs synchronously on the arming task.
             let _ = ARMED.try_with(|sink| *sink.lock().unwrap_poison() = Some(message));
         }
     }
@@ -131,8 +108,7 @@ impl tracing::field::Visit for MessageVisitor {
 
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
-            // A `format_args!` message renders its arguments through `Debug`, so this keeps the
-            // engine's full sentence.
+            // `format_args!` renders through `Debug`, keeping the full sentence.
             self.0 = Some(format!("{value:?}"));
         }
     }
@@ -149,12 +125,9 @@ mod tests {
         Registry::default().with(CauseCaptureLayer.with_filter(filter()))
     }
 
-    /// The engine's blocked checkpoint and its genuine pager errors arrive as the same failure
-    /// row, so the captured reason is the only thing that tells them apart: the engine's own busy
-    /// sentence — captured for real here — is the blocked attempt, and every other reason,
-    /// including the similarly spelled `BusySnapshot`, is a genuine failure. The sentence is
-    /// written out instead of read from [`BLOCKED_REASON`], so the classifier's constant meets an
-    /// independently spelled copy.
+    /// The busy sentence is blocked; every other reason, `BusySnapshot` included, is genuine —
+    /// spelled out here, not read from [`BLOCKED_REASON`], so the constant meets an independent
+    /// copy.
     #[tokio::test]
     async fn only_the_engines_busy_sentence_reads_as_blocked() {
         let _guard = tracing::subscriber::set_default(filtered_subscriber());
@@ -191,14 +164,9 @@ mod tests {
         }
     }
 
-    /// The production layer stack — the real one, built by [`crate::logs::log_layers`], not a
-    /// copy: the `EnvFilter` must stay a LAYER filter on the JSON log layer, because installed
-    /// globally it would drop the engine's DEBUG event and the record would silently fall back
-    /// to the constant text with every other test still green.
-    ///
-    /// It is also the layer's whole filter: the checkpoint-failure sentence on the engine's own
-    /// target is kept whole — prefix and interpolated diagnostics — while a different message on
-    /// that target is dropped and the same sentence on another target never reaches the layer.
+    /// The production stack from [`crate::logs::log_layers`]: its `EnvFilter` must stay a layer
+    /// filter on the JSON log layer, or the engine's DEBUG event is dropped globally. The layer
+    /// keeps the engine target's sentence whole and drops another message there.
     #[tokio::test]
     async fn the_production_filter_stack_keeps_only_the_engine_sentence() {
         use tracing_subscriber::EnvFilter;
@@ -245,8 +213,7 @@ mod tests {
             "the product's own text must survive: {rendered:?}"
         );
 
-        // The engine's real event interpolates its diagnostics, so a formatted message must be
-        // kept whole as well as a literal one.
+        // The engine interpolates its diagnostics, so a formatted message must survive too.
         let interpolated = CauseSink::new();
         interpolated
             .scoped(async {

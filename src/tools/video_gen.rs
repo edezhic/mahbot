@@ -1,8 +1,6 @@
 //! The `video_gen` tool: one job on OpenRouter's async videos API — submit, poll, download —
-//! returning the path the reply can embed. One tool, three mutually exclusive shapes decided by
-//! the inputs: text-to-video (one optional reference image), image-to-video anchored on the first
-//! and/or last frame, and editing a referenced clip. Not local encoding — cutting, trimming and
-//! retiming a real recording is `hyperframes`.
+//! returning the path the reply can embed. Three mutually exclusive shapes, decided by the inputs:
+//! text-to-video, image-to-video anchored on the first and/or last frame, and editing a clip.
 
 use super::media_catalog::video::VideoModelInfo;
 use crate::Tool;
@@ -11,27 +9,21 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::io::{Read, Seek, SeekFrom};
 
-/// The resolution asked for when the caller names none: sent only to a model whose catalog
-/// declares it, so a fixed-tier model is sent none and keeps the provider's own tier.
+/// The resolution asked for when the caller names none.
 const DEFAULT_RESOLUTION: &str = "720p";
 
-/// Maximum length of the prompt in characters (per-model limits surface via the model nuances).
 const MAX_PROMPT_CHARS: usize = 5000;
 
-/// Input clip size cap for every video model: guards the local-file upload path against
-/// unbounded reads.
 const MAX_INPUT_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Input image size cap (provider-declared 30 MB bound for hailuo-3).
 const MAX_IMAGE_BYTES: u64 = 30 * 1024 * 1024;
 
-/// Maximum reference images guiding one edit: hailuo-3 allows 9, seedance-2.0-mini documents 9
-/// (Cloudflare's relay schema says 4 — not adopted). Applied uniformly.
+/// Maximum reference images guiding one edit (hailuo-3 and seedance-2.0-mini both document 9).
 const MAX_REFERENCE_IMAGES: usize = 9;
 
-/// The parameters only a fresh generation takes. With a video reference or frame anchors they are
-/// refused, never silently dropped: a value the provider never sees is exactly the ambiguity this
-/// one tool must not have.
+/// The parameters only a fresh generation takes; with a video reference or frame anchors they are
+/// refused.
 const GENERATION_ONLY: &[&str] = &[
     "resolution",
     "aspect_ratio",
@@ -40,17 +32,14 @@ const GENERATION_ONLY: &[&str] = &[
     "seed",
 ];
 
-/// Per-model video capability classification, driving validation and the description. The active
-/// model is user-switchable via `/video_models`.
+/// Per-model video capability classification, driving validation and the description.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VideoModel {
     /// minimax/hailuo-3: 5-15s output, 2K fixed, always audio, no seed.
     Hailuo3,
-    /// google/gemini-omni-1.2-flash: 3-15 s output, 360p-4K, 16:9/9:16, first/last frame anchors,
-    /// audio and seed accepted. Its output envelope is the catalog's; the arm carries the one bound
-    /// the catalog does not state — the input-clip ceiling. Matching is the `gemini-omni-1.2`
-    /// substring, so a future `-1.2` variant classifies here and inherits it; only the flash slug
-    /// is shipped.
+    /// google/gemini-omni-1.2-flash: 3-15 s, 360p-4K, 16:9/9:16, frame anchors, audio and seed. It
+    /// carries the input-clip ceiling the catalog does not state, matched on the `gemini-omni-1.2`
+    /// substring.
     Omni,
     /// runway/aleph-2: output mirrors input, preserves audio, seed best-effort.
     Aleph2,
@@ -58,15 +47,13 @@ enum VideoModel {
     Seedance,
     /// bytedance/seedance-2.0-mini: whole-frame restyle; edits accept explicit 4-15s durations.
     SeedanceMini,
-    /// Any other configured model: no hand-verified rules of its own, so only the live catalog's
-    /// declared envelope applies.
+    /// Any other configured model: only the live catalog's declared envelope applies.
     Unknown,
 }
 
 fn classify_model(model: &str) -> VideoModel {
     let m = model.to_ascii_lowercase();
-    // Substring match (not exact) so vendor-prefixed IDs like "minimax/hailuo-3" resolve; an
-    // unrecognised model keeps only the catalog-driven checks.
+    // Substring match (not exact) so vendor-prefixed IDs like "minimax/hailuo-3" resolve.
     if m.contains("gemini-omni-1.2") {
         VideoModel::Omni
     } else if m.contains("hailuo") {
@@ -82,8 +69,7 @@ fn classify_model(model: &str) -> VideoModel {
     }
 }
 
-/// A model's input-clip duration bounds in milliseconds — the single table backing the pre-flight
-/// local-clip check. An unbounded side is `None`, so the all-`None` value enforces nothing.
+/// A model's input-clip duration bounds in milliseconds; `None` on a side enforces nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ClipBounds {
     min_ms: Option<i64>,
@@ -91,10 +77,7 @@ struct ClipBounds {
 }
 
 impl VideoModel {
-    /// The input-clip bounds of the model actually called.
-    ///
-    /// An unbounded model yields the all-`None` value and fails open: the seedance family trims
-    /// over-long inputs instead of rejecting them, and an unrecognised model lands on the same arm.
+    /// The input-clip bounds of the model actually called; an unbounded model fails open.
     fn input_clip_bounds(self) -> ClipBounds {
         match self {
             // minimax/hailuo-3: 2–15 s per clip (provider and MiniMax docs).
@@ -102,14 +85,12 @@ impl VideoModel {
                 min_ms: Some(2_000),
                 max_ms: Some(15_000),
             },
-            // google/gemini-omni-1.2-flash: clips up to 15 s, and no source minimum is documented,
-            // so none is enforced — an inferred floor would refuse a clip the provider accepts.
+            // google/gemini-omni-1.2-flash: clips up to 15 s, and no source minimum is documented.
             VideoModel::Omni => ClipBounds {
                 min_ms: None,
                 max_ms: Some(15_000),
             },
-            // aleph-2 mirrors its input's duration; the seedance models TRIM over-long inputs —
-            // never hard-reject; an unrecognised model has no bound.
+            // aleph-2 mirrors its input's duration; the seedance models TRIM over-long inputs.
             VideoModel::Aleph2
             | VideoModel::Seedance
             | VideoModel::SeedanceMini
@@ -118,9 +99,8 @@ impl VideoModel {
     }
 }
 
-/// Static per-model editing nuances for the `<active-models-opts>` block: informational facts
-/// only — an edit takes no resolution or editing-mode argument. Keyed via [`classify_model`] so
-/// rendering cannot drift from validation.
+/// Static per-model editing nuances for the `<active-models-opts>` block, keyed via
+/// [`classify_model`].
 pub(crate) fn video_model_nuances(model: &str) -> Option<&'static str> {
     match classify_model(model) {
         VideoModel::Hailuo3 => Some(
@@ -140,20 +120,15 @@ pub(crate) fn video_model_nuances(model: &str) -> Option<&'static str> {
     }
 }
 
-/// Which of the three mutually exclusive shapes one call has, decided by the inputs it carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
-    /// Text-to-video, optionally from one reference image.
     Generate,
-    /// Image-to-video anchored on the exact first and/or last frame.
     Anchors,
-    /// Editing the referenced clip, optionally guided by reference images.
     Edit,
 }
 
 impl Shape {
-    /// How a refusal names what the caller passed instead of a fresh generation — `None` when
-    /// that is exactly what it asked for, and nothing is refused on that account.
+    /// How a refusal names what the caller passed instead of a fresh generation.
     const fn passed_input(self) -> Option<&'static str> {
         match self {
             Self::Generate => None,
@@ -163,23 +138,16 @@ impl Shape {
     }
 }
 
-/// One parsed call: the shape it asks for and every value that shape accepts.
 #[derive(Debug)]
 struct Request<'a> {
     shape: Shape,
-    /// The one text input, shared by all three shapes.
     prompt: &'a str,
-    /// The clip to edit — present only on [`Shape::Edit`].
     video_url: Option<&'a str>,
-    /// One start picture for a fresh clip, or up to [`MAX_REFERENCE_IMAGES`] guiding an edit.
     images: Vec<String>,
     /// The exact first and/or last frame — present only on [`Shape::Anchors`].
     first_frame: Option<&'a str>,
     last_frame: Option<&'a str>,
-    /// The output length: a fresh generation's is measured against the model's declared durations,
-    /// while an edit takes its length from the source clip.
     duration: Option<i64>,
-    /// The fresh-generation parameters, refused on the other two shapes.
     resolution: Option<&'a str>,
     aspect_ratio: Option<&'a str>,
     size: Option<&'a str>,
@@ -188,8 +156,7 @@ struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    /// Read the arguments strictly and decide the shape. Every refusal here happens before any
-    /// upload or billable submission.
+    /// Read the arguments strictly and decide the shape, before any upload or billable submission.
     fn parse(args: &'a serde_json::Value) -> anyhow::Result<Self> {
         let prompt = super::get_str(args, "prompt")?;
         let char_count = prompt.chars().count();
@@ -202,8 +169,8 @@ impl<'a> Request<'a> {
                  Retry with a shorter prompt."
             );
         }
-        // A present input names a real one or is a refusal: an empty value would otherwise read
-        // as absent and silently turn the call into a different, paid shape.
+        // A present input names a real one or is a refusal: an empty value would otherwise read as
+        // absent.
         let video_url = super::get_opt_named_str(args, "video_url")?;
         let images: Vec<String> = super::get_str_array(args, "images")?;
         if let Some(empty) = images.iter().position(String::is_empty) {
@@ -231,9 +198,7 @@ impl<'a> Request<'a> {
             first_frame,
             last_frame,
             duration: super::get_opt_i64(args, "duration")?,
-            // The generation-only parameters are read as strictly as the shape-deciding inputs:
-            // a wrong-typed or empty value is refused rather than dropped, which would render the
-            // clip with defaults and hide the mistake behind a bill.
+            // The generation-only parameters are read as strictly as the shape-deciding inputs.
             resolution: super::get_opt_named_str(args, "resolution")?,
             aspect_ratio: super::get_opt_named_str(args, "aspect_ratio")?,
             size: super::get_opt_named_str(args, "size")?,
@@ -274,9 +239,7 @@ impl<'a> Request<'a> {
         }
     }
 
-    /// The per-model gates, run before any upload: an image-incompatible model, a duration
-    /// outside the model's own range, and a parameter the model rejects outright are refused here
-    /// rather than by the provider after a bill.
+    /// The per-model gates, run before any upload rather than by the provider after a bill.
     fn validate(&self, spec: VideoModel) -> anyhow::Result<()> {
         let image_inputs =
             !self.images.is_empty() || self.first_frame.is_some() || self.last_frame.is_some();
@@ -304,20 +267,9 @@ impl<'a> Request<'a> {
         validate_duration(spec, self.shape, self.duration)
     }
 
-    /// The live catalog's envelope for the model actually called: every output field it declares —
-    /// `aspect_ratio`, `resolution`, `size`, and a fresh generation's `duration`. The provider
-    /// answers an undeclared value with a 400 at submit time, so a declared mismatch is refused
-    /// here, before anything is uploaded or submitted.
-    ///
-    /// The catalog is the only source, and the stance is the same for every field: a field it does
-    /// not declare, a list it declares empty (exactly as [`offers_default`] and the capability block
-    /// read it), and a catalog that cannot answer all refuse nothing — so nothing here can reject a
-    /// value the model actually takes. A refusal names the supported set, so the caller can still
-    /// recover when the snapshot has moved on; the hand-verified per-model rules in
-    /// [`Self::validate`] are what remains without a catalog.
-    ///
-    /// Only a fresh generation is measured against the model's generation range: an edit's length
-    /// comes from its source clip, and an anchor-shaped call is not a fresh generation either.
+    /// The live catalog's envelope for the model actually called: an undeclared value is refused
+    /// here, before anything is submitted, while a field the catalog does not declare refuses
+    /// nothing.
     fn validate_declared(&self, model: &str, info: Option<&VideoModelInfo>) -> anyhow::Result<()> {
         let Some(info) = info else {
             return Ok(());
@@ -357,9 +309,7 @@ impl<'a> Request<'a> {
     }
 }
 
-/// Whether the request body must omit `duration`: seedance-2.5 edit-classified tasks require
-/// 'auto' and an explicit integer is provider-rejected (omission is schema-valid). Image-to-video
-/// keeps the catalog range; seedance-2.0-mini accepts 4-15s, so it never omits.
+/// Whether the request body must omit `duration`: seedance-2.5 edit tasks require 'auto'.
 fn omit_duration(spec: VideoModel, shape: Shape) -> bool {
     matches!((spec, shape), (VideoModel::Seedance, Shape::Edit))
 }
@@ -381,13 +331,11 @@ fn ensure_duration_in(
     Ok(())
 }
 
-/// Per-model duration validation: a fresh generation's range is the catalog's to state, so these
-/// arms are the hand-verified rules for the shapes it does not cover.
+/// Per-model duration validation for the shapes the catalog does not cover.
 fn validate_duration(spec: VideoModel, shape: Shape, duration: Option<i64>) -> anyhow::Result<()> {
     match (spec, shape) {
         // A fresh generation's range is the catalog's to state, and a seedance-2.5 edit takes
-        // 'auto' — the field is omitted at body build (see [`omit_duration`]) — so neither is
-        // bounded here.
+        // 'auto'.
         (_, Shape::Generate) | (VideoModel::Seedance, Shape::Edit) => {}
         (VideoModel::Hailuo3, _) => {
             ensure_duration_in(duration, 5..=15, "hailuo-3 output duration")?;
@@ -400,8 +348,7 @@ fn validate_duration(spec: VideoModel, shape: Shape, duration: Option<i64>) -> a
                 );
             }
         }
-        // Explicit 4-15s edit duration per native docs/catalog; the check here refuses anything
-        // outside it.
+        // Explicit 4-15s edit duration per native docs/catalog.
         (VideoModel::SeedanceMini, _) => {
             ensure_duration_in(duration, 4..=15, "seedance-2.0-mini duration")?;
         }
@@ -426,9 +373,8 @@ fn set_opt<T: Into<serde_json::Value>>(body: &mut serde_json::Value, key: &str, 
     }
 }
 
-/// The resolution the request must name: the caller's own verbatim, else [`DEFAULT_RESOLUTION`]
-/// when the caller named neither a resolution nor an exact size — the two say the same thing —
-/// and the model's declared capabilities offer it.
+/// The resolution the request must name: the caller's own, else [`DEFAULT_RESOLUTION`] when the
+/// model declares it.
 fn requested_resolution(request: &Request<'_>, info: Option<&VideoModelInfo>) -> Option<String> {
     if let Some(named) = request.resolution {
         return Some(named.to_string());
@@ -442,9 +388,7 @@ fn requested_resolution(request: &Request<'_>, info: Option<&VideoModelInfo>) ->
     Some(DEFAULT_RESOLUTION.to_string())
 }
 
-/// Whether the model declares [`DEFAULT_RESOLUTION`], compared by value so another spelling
-/// (`720P`) counts. No catalog entry, no declared resolutions, or a set without the tier all
-/// answer `false`, leaving the request exactly as it is today.
+/// Whether the model declares [`DEFAULT_RESOLUTION`], compared by value so `720P` counts.
 fn offers_default(info: Option<&VideoModelInfo>) -> bool {
     info.and_then(|info| info.resolutions.as_ref())
         .is_some_and(|resolutions| {
@@ -454,14 +398,12 @@ fn offers_default(info: Option<&VideoModelInfo>) -> bool {
         })
 }
 
-/// The containers the editing provider takes as an uploaded clip. Narrower than the channel
-/// interface's `VIDEO_EXTENSIONS` table, which is what an arrival reads: a local clip is uploaded as
-/// `video/mp4`, so a container outside this set would be refused by the provider after the upload
-/// was paid for.
+/// The containers the editing provider takes as an uploaded clip — narrower than
+/// `VIDEO_EXTENSIONS`.
 const UPLOADABLE_CLIPS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm"];
 
-/// Resolve the video reference: public URL as-is, local file → pre-flight validation
-/// (containment, extension, size, duration gate) → upload bridge.
+/// Resolve the video reference: public URL as-is, local file → pre-flight validation → upload
+/// bridge.
 async fn resolve_video_source(
     video_url: &str,
     ws: &crate::Workspace,
@@ -471,8 +413,8 @@ async fn resolve_video_source(
     if crate::util::is_http_url(video_url) {
         return Ok(video_url.to_string());
     }
-    // Only clips already inside the caller's own workspace may be uploaded — an arbitrary local
-    // file is an exfiltration risk.
+    // Only clips already inside the caller's own workspace may be uploaded — an arbitrary file is
+    // an exfiltration risk.
     let canonical = super::resolve_local_media_path(video_url, ws, "clip").await?;
     if !crate::util::has_extension(&canonical, UPLOADABLE_CLIPS) {
         anyhow::bail!(
@@ -486,13 +428,13 @@ async fn resolve_video_source(
         anyhow::bail!("Source clip is limited to 50 MB, got {len} bytes. Trim the clip and retry.");
     }
     // Pre-flight duration gate: reject clips the active model would reject before any upload or
-    // billable submission — a doomed clip otherwise costs an upload, a job, and a retry.
+    // bill.
     check_local_input_duration(&canonical, model, spec)?;
     crate::util::upload_bridge::upload_video_ephemeral(&canonical).await
 }
 
-/// Resolve an image input: public URL (GET-validated — a broken reference bills anyway) or a
-/// local file inside the caller's workspace. `label` names the input in error messages.
+/// Resolve an image input: public URL (GET-validated) or a local file inside the caller's
+/// workspace.
 async fn resolve_image_input(
     input: &str,
     ws: &crate::Workspace,
@@ -521,34 +463,29 @@ async fn resolve_image_input(
     crate::util::upload_bridge::upload_image_ephemeral(&canonical).await
 }
 
-/// Pre-flight input-duration gate for a local clip, run after containment, extension and size
-/// validation and before any upload.
-///
-/// Hard-rejects only when the model carries a bound (see [`VideoModel::input_clip_bounds`]) and a
-/// parsed MP4/MOV duration falls outside it. Fails open for everything uncertain: other containers,
-/// fragmented or corrupt files, unreadable metadata, and models with no bound.
+/// Pre-flight input-duration gate for a local clip, after containment, extension and size
+/// validation: hard-rejects only when the model carries a bound and a parsed MP4/MOV duration falls
+/// outside it.
 fn check_local_input_duration(
     canonical: &std::path::Path,
     model: &str,
     spec: VideoModel,
 ) -> anyhow::Result<()> {
     let bounds = spec.input_clip_bounds();
-    // Only ISO-BMFF containers carry a readable mvhd duration; the other accepted extensions
-    // (webm/mkv/avi) are skipped by design.
+    // Only ISO-BMFF containers carry a readable mvhd duration.
     if !crate::util::has_extension(canonical, &["mp4", "mov"]) {
         return Ok(());
     }
     let Some(duration_ms) = mp4_duration_ms(canonical) else {
-        // Fragmented, corrupt, or unreadable — cannot verify the provider
-        // would reject it, so the submission proceeds (fail-open).
+        // Fragmented, corrupt, or unreadable — cannot verify the provider would reject it, so fail
+        // open.
         tracing::debug!(
             path = %canonical.display(),
             "video_gen pre-flight duration unreadable — failing open"
         );
         return Ok(());
     };
-    // Rounded tenths of a second for readability; the exact ms the provider validates against is
-    // stated too.
+    // Rounded tenths of a second for readability, with the exact ms stated too.
     let tenths = (duration_ms + 50) / 100;
     if let Some(max) = bounds.max_ms
         && duration_ms > max
@@ -580,9 +517,7 @@ struct BoxSpan {
     payload_end: u64,
 }
 
-/// Read a box header at `offset` and return its payload span, bounded by `parent_end` (a
-/// size==0 box runs to the end of its scope; size==1 carries a 64-bit largesize). `None` on
-/// any malformed header.
+/// Read a box header at `offset` and return its payload span, bounded by `parent_end`.
 fn read_box(file: &mut std::fs::File, offset: u64, parent_end: u64) -> Option<BoxSpan> {
     let mut header = [0u8; 8];
     file.seek(SeekFrom::Start(offset)).ok()?;
@@ -612,21 +547,18 @@ fn read_box(file: &mut std::fs::File, offset: u64, parent_end: u64) -> Option<Bo
     })
 }
 
-/// Read an MP4/MOV file's duration in milliseconds from its `mvhd` box, using only the
-/// standard library. The `moov` box may sit anywhere (end-of-file for iPhone MOVs), so
-/// top-level boxes are walked by seek rather than from a fixed header window. `None`
-/// (fail-open) for non-ISO-BMFF data, fragmented files (`moof`/`mvex` — mvhd does not cover
-/// fragments), a zero or unreadable duration, and I/O errors.
+/// Read an MP4/MOV file's duration from its `mvhd` box, walking top-level boxes by seek because
+/// `moov` may sit anywhere. `None` (fail-open) for fragmented files, a zero or unreadable duration,
+/// and I/O errors.
 fn mp4_duration_ms(path: &std::path::Path) -> Option<i64> {
     let mut file = std::fs::File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
-    // Pass 1: scan the full top-level layout for fragmentation. A moof AFTER moov must fail
-    // open too, so no moov is parsed until the whole file is confirmed unfragmented.
+    // Pass 1: scan the top-level layout for fragmentation — a moof AFTER moov must fail open too.
     let mut offset: u64 = 0;
     while offset.checked_add(8).is_some_and(|o| o <= file_len) {
         let span = read_box(&mut file, offset, file_len)?;
         if matches!(&span.box_type, b"moof") {
-            // Fragmented: the real duration lives in moof/traf, not mvhd.
+            // The real duration lives in moof/traf, not mvhd.
             return None;
         }
         offset = span.payload_end;
@@ -645,9 +577,8 @@ fn mp4_duration_ms(path: &std::path::Path) -> Option<i64> {
     None
 }
 
-/// Walk the children of a `moov` box looking for a usable `mvhd`; `mvex` marks a fragmented
-/// movie. The whole payload is scanned before returning, because `mvex` typically sits AFTER
-/// `mvhd` — returning on the first mvhd would trust a duration that does not cover the fragments.
+/// Walk the children of a `moov` box for a usable `mvhd`; `mvex` marks a fragmented movie, so the
+/// whole payload is scanned before returning.
 fn parse_moov_duration(
     file: &mut std::fs::File,
     moov_payload_start: u64,
@@ -671,9 +602,7 @@ fn parse_moov_duration(
     mvhd
 }
 
-/// Parse an `mvhd` payload into milliseconds (`duration * 1000 / timescale`, the exact value
-/// the provider validates), versions 0 and 1. A zero duration is indistinguishable from
-/// 'unknown' and returns `None` — the gate must fail open.
+/// Parse an `mvhd` payload into milliseconds, versions 0 and 1. A zero duration means 'unknown'.
 fn parse_mvhd_duration(
     file: &mut std::fs::File,
     payload_start: u64,
@@ -718,9 +647,7 @@ fn parse_mvhd_duration(
     i64::try_from(ms).ok()
 }
 
-/// The submit body for one call: the model and prompt plus every parameter the shape accepts.
-/// Reference material is resolved and uploaded here, so every refusal that needs no network has
-/// already happened.
+/// The submit body for one call: reference material is resolved and uploaded here.
 async fn request_body(
     ws: &crate::Workspace,
     request: &Request<'_>,
@@ -748,8 +675,8 @@ async fn request_body(
                         .await?,
                 );
             }
-            // Aggregate body budget: one reference at the per-image cap already approaches the
-            // ~2 MB client-side body budget once base64 + JSON overhead is added.
+            // Aggregate body budget: one reference at the per-image cap already approaches the ~2
+            // MB body budget.
             super::fit_request_body_budget(
                 &mut body,
                 &mut references,
@@ -792,15 +719,14 @@ async fn request_body(
             body[super::INPUT_REFERENCES_KEY] = json!(references);
         }
     }
-    // seedance-2.5 edit tasks require 'auto' — omit the field (schema-valid) instead of
-    // forwarding a provider-rejected integer.
+    // seedance-2.5 edit tasks require 'auto' — omit the field instead of forwarding an integer.
     if let Some(duration) = request.duration
         && !omit_duration(spec, request.shape)
     {
         body["duration"] = json!(duration);
     }
-    // The model's own provider pin travels with the submission: video always targets OpenRouter,
-    // so the chat endpoint cannot switch it off.
+    // The model's own provider pin travels with the submission, so the chat endpoint cannot switch
+    // it off.
     if let Some(pin) = crate::providers::selection::media_pin(model)
         && let Some(block) = crate::providers::media_provider_json(&pin)
     {
@@ -809,9 +735,8 @@ async fn request_body(
     Ok(body)
 }
 
-/// Tool for one model-driven video job — generate a clip, or edit a referenced one — through
-/// OpenRouter's async videos API: submit, poll, download, and return the path so the agent can
-/// send it via `[VIDEO:path]` in its reply.
+/// Tool for one model-driven video job through OpenRouter's async videos API, answering
+/// `[VIDEO:path]`.
 pub struct VideoGenTool;
 
 #[async_trait]
@@ -825,9 +750,7 @@ impl Tool for VideoGenTool {
     }
 
     fn preserve_full_output(&self) -> bool {
-        // The result is the marker plus the clip's timeline — the frames as pictures of four with
-        // their marks, the speech with marks and text — which can exceed the 5 KB budget: the
-        // Assistant needs the whole timeline to reason about its own output.
+        // The result is the marker plus the clip's timeline, which can exceed the 5 KB budget.
         true
     }
 
@@ -915,9 +838,7 @@ impl Tool for VideoGenTool {
 }
 
 impl VideoGenTool {
-    /// The job itself: parse, validate, submit, poll, download, save — answering the `[VIDEO:path]`
-    /// marker and the file it names, so the one run serves both the text-only and the
-    /// payload-carrying answer.
+    /// The job itself: parse, validate, submit, poll, download, save.
     async fn run(
         &self,
         ws: &crate::Workspace,
@@ -929,9 +850,8 @@ impl VideoGenTool {
         let spec = classify_model(&model);
         request.validate(spec)?;
 
-        // The catalog states a fresh generation's envelope — the four output fields and the default
-        // tier it may take. An edit or an anchor-shaped call names none of those and its length
-        // comes from elsewhere, so neither waits on the fetch.
+        // The catalog states a fresh generation's envelope; an edit or an anchor-shaped call waits
+        // on no fetch.
         let catalog = match request.shape {
             Shape::Generate => super::media_catalog::video::get_catalog().await,
             Shape::Edit | Shape::Anchors => None,
@@ -949,8 +869,7 @@ impl VideoGenTool {
         };
         let video_bytes = super::fetch_async_video(&api_base, &body, labels).await?;
 
-        // Save to the caller's output directory and format the media marker; the caller appends
-        // the clip's own timeline.
+        // Save to the caller's output directory and format the media marker.
         let output_path = super::save_generated_file(ws, &video_bytes, "video", "mp4").await?;
         let marker = self.format_media_result(&output_path);
         Ok((marker, output_path))
@@ -968,7 +887,6 @@ mod tests {
         }
     }
 
-    /// The fields of gemini-omni-1.2-flash's live catalog entry that the pre-flight reads.
     fn omni_info() -> VideoModelInfo {
         VideoModelInfo {
             resolutions: Some(vec![
@@ -1074,7 +992,6 @@ mod tests {
         assert!(body.get("resolution").is_none());
         assert!(body.get("frame_images").is_none());
 
-        // The default tier is added when the model declares it.
         let body = request_body(
             &ws,
             &request,
@@ -1086,7 +1003,6 @@ mod tests {
         .unwrap();
         assert_eq!(body["resolution"], DEFAULT_RESOLUTION);
 
-        // A public reference needs no upload, so an edit body is checkable without files.
         let args = json!({ "prompt": "restyle", "video_url": "https://example.test/c.mp4", "duration": 8 });
         let request = Request::parse(&args).unwrap();
         let body = request_body(&ws, &request, "m", VideoModel::Unknown, None)
@@ -1094,16 +1010,13 @@ mod tests {
             .unwrap();
         assert_eq!(body["input_references"][0]["type"], "video_url");
         assert_eq!(body["duration"], 8);
-        // seedance-2.5 edit tasks require 'auto': the field is omitted instead.
         let body = request_body(&ws, &request, "m", VideoModel::Seedance, None)
             .await
             .unwrap();
         assert!(body.get("duration").is_none());
     }
 
-    /// The submission carries the model's pinned provider as the videos API's allow-list, the
-    /// default tier a declaring model offers, and hailuo-3's audio/seed behaviour is refused up
-    /// front instead of by the provider after a bill.
+    /// The submission carries the model's pinned provider as the videos API's allow-list.
     #[tokio::test]
     async fn a_body_pins_the_provider_and_hailuo_refuses_what_it_rejects() {
         let ws = crate::workspace::test_ws("video-gen-pin");
@@ -1155,7 +1068,6 @@ mod tests {
                 .expect_err("hailuo-3 rejects the parameter")
                 .to_string();
             assert!(err.contains(expected), "message: {err}");
-            // The same arguments are fine on a model that accepts them.
             let request = Request::parse(&args).unwrap();
             assert!(request.validate(VideoModel::Unknown).is_ok());
         }
@@ -1224,8 +1136,7 @@ mod tests {
 
     #[test]
     fn mp4_duration_reads_mvhd_in_end_of_file_moov() {
-        // iPhone-MOV layout: moov (with mvhd) sits at the very end, after mdat — the parser must
-        // seek, not read a header window.
+        // iPhone-MOV layout: moov sits at the very end, after mdat — the parser must seek.
         let (_dir, path) = write_mp4(&[box_bytes(*b"mvhd", &mvhd_payload(0, 1000, 35_167))]);
         assert_eq!(mp4_duration_ms(&path), Some(35_167));
         // Non-1000 timescale: 9760 ticks @ 600/s = 16.266 s → 16266 ms.
@@ -1244,8 +1155,8 @@ mod tests {
 
     #[test]
     fn mp4_duration_fails_open_on_fragmented_files() {
-        // Any top-level moof marks the file fragmented — mvhd does not cover fragments, so the
-        // check must fail open.
+        // Any top-level moof marks the file fragmented — mvhd does not cover fragments, so fail
+        // open.
         let dir = tempfile::tempdir().unwrap();
         let path = write_raw(&dir, &fragmented_mp4_bytes());
         assert_eq!(mp4_duration_ms(&path), None);
@@ -1269,51 +1180,40 @@ mod tests {
     #[test]
     fn mp4_duration_fails_open_on_unparseable_input() {
         let dir = tempfile::tempdir().unwrap();
-        // Truncated header.
         assert_eq!(
             mp4_duration_ms(&write_raw(&dir, b"\x00\x00\x00\x18ftyp")),
             None
         );
-        // Box size overruns the file.
         let mut bytes = vec![0u8; 16];
         bytes[..4].copy_from_slice(&1000u32.to_be_bytes());
         bytes[4..8].copy_from_slice(b"moov");
         assert_eq!(mp4_duration_ms(&write_raw(&dir, &bytes)), None);
-        // No moov at all.
         let mut bytes = box_bytes(*b"ftyp", b"isom");
         bytes.extend_from_slice(&box_bytes(*b"mdat", &[0u8; 16]));
         assert_eq!(mp4_duration_ms(&write_raw(&dir, &bytes)), None);
-        // Non-ISO-BMFF data (mkv-like bytes).
         assert_eq!(
             mp4_duration_ms(&write_raw(&dir, b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81")),
             None
         );
-        // Zero timescale is unreadable (fail-open).
         let (_dir, path) = write_mp4(&[box_bytes(*b"mvhd", &mvhd_payload(0, 0, 35_000))]);
         assert_eq!(mp4_duration_ms(&path), None);
-        // Zero duration is indistinguishable from 'unknown' — fail open, never a hard-reject.
         let (_dir, path) = write_mp4(&[box_bytes(*b"mvhd", &mvhd_payload(0, 1000, 0))]);
         assert_eq!(mp4_duration_ms(&path), None);
-        // Missing file.
         assert_eq!(mp4_duration_ms(&dir.path().join("nope.mp4")), None);
     }
 
     #[test]
     fn check_local_input_duration_fails_open_on_uncertain_inputs() {
         let hailuo = ("minimax/hailuo-3", VideoModel::Hailuo3);
-        // Non-MP4/MOV containers (webm/mkv/avi) are never parsed.
         let dir = tempfile::tempdir().unwrap();
         let mkv = dir.path().join("clip.mkv");
         std::fs::write(&mkv, b"\x1a\x45\xdf\xa3garbage").unwrap();
         assert!(check_local_input_duration(&mkv, hailuo.0, hailuo.1).is_ok());
-        // Corrupt mp4 fails open (cannot verify the provider would reject).
         let corrupt = dir.path().join("corrupt.mp4");
         std::fs::write(&corrupt, b"not a real mp4").unwrap();
         assert!(check_local_input_duration(&corrupt, hailuo.0, hailuo.1).is_ok());
-        // Fragmented mp4 (moof) fails open even with an over-long mvhd.
         let frag = write_raw(&dir, &fragmented_mp4_bytes());
         assert!(check_local_input_duration(&frag, hailuo.0, hailuo.1).is_ok());
-        // Zero-duration mvhd is 'unknown' — fails open below the floor.
         let (_dir, zero) = write_mp4(&[box_bytes(*b"mvhd", &mvhd_payload(0, 1000, 0))]);
         assert!(check_local_input_duration(&zero, hailuo.0, hailuo.1).is_ok());
     }

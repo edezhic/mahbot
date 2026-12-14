@@ -1,14 +1,6 @@
-//! Shell command output filter profiles.
-//!
-//! Each profile defines how to filter and truncate output for a specific
-//! command or command family. Profiles are compiled once at module init
-//! via [`LazyLock`] and selected by [`crate::tools::shell::select_profile`].
-//!
-//! A profile never decides *whether* a command succeeded: that judgement is the
-//! exit status alone (the pipeline's project-commands run classifies by it). The
-//! patterns below only trim what the agent is *shown*, and — being English-keyed
-//! — they can keep or strip a line a translated answer spells differently, while
-//! the outcome is judged the same either way.
+//! Shell command output filter profiles, compiled once via [`LazyLock`] and selected by
+//! [`crate::tools::shell::select_profile`]. A profile never decides *whether* a command succeeded —
+//! only the exit status does; the patterns trim what the agent is *shown*.
 
 use regex::{Regex, RegexSet};
 use std::sync::LazyLock;
@@ -91,44 +83,31 @@ impl Profile {
         self
     }
 
-    /// Set the message shown when all output is stripped and the exit code is
-    /// non-zero. Self-contained — replaces both the `on_empty` message and
-    /// the `(failed)` suffix, so output like `[cargo clippy: ok] (failed)` is
-    /// avoided. When `None` (the default), the existing behavior (`on_empty`
-    /// + `(failed)` suffix) is preserved.
-    ///
-    /// **Note:** This is only effective when `on_empty` is also set — it is an
-    /// alternative message for the `on_empty` pathway, not an independent one.
+    /// The message shown when all output is stripped and the exit code is non-zero, replacing both
+    /// the `on_empty` message and the `(failed)` suffix; effective only with `on_empty` set.
     const fn on_fail(mut self, msg: &'static str) -> Self {
         self.on_fail_msg = Some(msg);
         self
     }
 
-    /// Set an output transform that replaces the pipeline output after line-level
-    /// processing but before `combine_output` and `finish_shell_output`.
+    /// An output transform over the line-level result, before `combine_output`.
     fn output_transform(mut self, transform: fn(&str, exit_code: i32) -> String) -> Self {
         self.output_transform = Some(transform);
         self
     }
 
-    /// Restrict the `output_transform` to standalone commands only (no chaining).
-    /// When set, `select_profile` skips this profile entirely for chained commands
-    /// (`&&`, `||`, `;`, `|`), causing them to fall through to `GEN_FALLBACK`
-    /// with its sensible truncation defaults. This is useful for transforms like
-    /// `compact_ls` that assume homogeneous output and would silently drop
-    /// output from later command segments.
+    /// Restrict the `output_transform` to standalone commands: `select_profile` skips it for
+    /// chained ones (`&&`, `||`, `;`, `|`), which fall through to `GEN_FALLBACK`, so a transform
+    /// cannot drop later segments.
     const fn standalone_only(mut self) -> Self {
         self.standalone_only = true;
         self
     }
 }
 
-/// Canonical list of cargo compilation noise prefixes (plain text): the single source of truth for
-/// both the regexes built below and `filter_cargo_test_output`'s `starts_with` skips.
-///
-/// `Running` is included on purpose — it is noise in cargo build output (`Running \`rustc ...\``) —
-/// while `filter_cargo_test_output` skips it, because `Running unittests src/lib.rs` is useful
-/// context in test output.
+/// Cargo compilation noise prefixes: the single source of truth for the regexes below and for
+/// `filter_cargo_test_output`'s skips. `Running` is included for build output, though tests skip
+/// it.
 pub(super) const CARGO_COMPILE_PREFIXES: &[&str] = &[
     "Compiling",
     "Checking",
@@ -163,10 +142,10 @@ fn small_util(matcher: &str, max_lines: usize) -> Profile {
         .max(max_lines)
 }
 
-/// Build a cargo subcommand profile (build/check/clippy). Strips compilation noise,
-/// keeps stderr warnings/errors, signals clean success via on_empty.
-/// `fail_msg` is used when all output is stripped and the exit code is non-zero —
-/// pass `Some("[cargo clippy: failed]")` to avoid the contradictory `[cargo clippy: ok] (failed)`.
+/// A cargo subcommand profile (build/check/clippy): strips compilation noise, keeps stderr
+/// warnings/errors, and signals clean success via `on_empty`; `fail_msg` covers an all-stripped
+/// non-zero exit — pass `Some("[cargo clippy: failed]")` to avoid a contradictory
+/// `[cargo clippy: ok] (failed)`.
 fn cargo_tool(
     matcher: &str,
     max_lines: usize,
@@ -192,7 +171,7 @@ fn lint_tool(matcher: &str, max_lines: usize, ok_msg: &'static str) -> Profile {
         .on_empty(ok_msg)
 }
 
-/// Generic fallback applied to all commands that don't match a specific profile.
+/// Fallback for commands that match no specific profile.
 pub(super) static GEN_FALLBACK: LazyLock<Profile> = LazyLock::new(|| {
     Profile::new("")
         .max_line_len(500)
@@ -201,14 +180,10 @@ pub(super) static GEN_FALLBACK: LazyLock<Profile> = LazyLock::new(|| {
         .max(200)
 });
 
-/// The product's own answer surfaces: `mahbot chrome` emits exactly ONE line of
-/// JSON (the OutEnvelope), `mahbot audio transcribe` emits ONE line of transcript,
-/// `mahbot jobs status` prints a record's answer whole, and every command-line
-/// family of the product answers in prose (their words come from the CLI registry,
-/// so a family added there cannot silently lose this profile) — a per-line cap would
-/// truncate the envelope mid-JSON into invalid JSON, or shred a transcript, a prose
-/// answer or a stored answer, and head/tail would cut either short. No cap of any
-/// kind for them; each answer is byte-bounded by the product's own limits.
+/// The product's own answer surfaces — `mahbot chrome` (one line of JSON), `mahbot audio
+/// transcribe` (one line), `mahbot jobs status` (a whole answer) and every CLI family (prose, from
+/// the CLI registry, so a family added there cannot silently lose this profile). No cap: a per-line
+/// cap would truncate the envelope mid-JSON, head/tail cut it short.
 fn product_surface_profile() -> Profile {
     let families = crate::cli::family_words().collect::<Vec<_>>().join("|");
     Profile::new(&format!(r"^mahbot\s+(?:chrome|audio|jobs|{families})\b"))
@@ -344,12 +319,9 @@ pub(super) static PROFILES: LazyLock<Vec<Profile>> = LazyLock::new(|| {
         Profile::new(r"^yarn\b")
             .strip(&[r"^info\s", r"\[\d+/\d+\]"])
             .max(20),
-        // NOTE: Only `^pytest\b` is needed here — `python -m pytest` and
-        // `poetry run pytest` intentionally fall through to GEN_FALLBACK
-        // because canonical_command() strips intermediate flags (like `-m`)
-        // and doesn't treat `pytest` as a subcommand after `run`. The
-        // canonical forms become `python pytest` and `poetry run`
-        // respectively, neither of which match `^pytest\b`.
+        // NOTE: Only `^pytest\b` is needed: `python -m pytest` and `poetry run pytest` fall through
+        // to `GEN_FALLBACK`, since `canonical_command()` strips flags and does not treat `pytest`
+        // as a subcommand after `run`.
         Profile::new(r"^pytest\b")
             .strip(&[
                 BLANK_LINE,

@@ -1,20 +1,15 @@
-//! The `verification` stage runs the workspace's project commands, the read-only code
-//! reviewers and the single functional tester at the same time on one phase job, and the
-//! round produces ONE consolidated comment and one advance/bounce decision. The project
-//! commands are nobody's roster slot: they are the round's own work, run in parallel with
-//! the participants. A failing command's record carries the part of its output that names the
-//! failure ([`failed_command_record`]), so the next round can tell what broke.
+//! The `verification` stage runs the workspace's project commands, the read-only code reviewers and
+//! the single functional tester together on one phase job, producing ONE consolidated comment and
+//! one advance/bounce decision. Project commands are the round's own work, not a roster slot, and a
+//! failure's record carries the output naming it ([`failed_command_record`]).
 //!
-//! The round's cohorts are told apart by their stored `agents.kind` labels, never by slot
-//! order, and a roster that is not the round's shape is never resumed as one. The
-//! identical-content skip, the churn-calibrated reviewer count and the reviewed-base
-//! recording are reviewer-only: the tester is never skipped.
+//! Cohorts are told apart by stored `agents.kind` labels, never slot order, and a roster of another
+//! shape is never resumed. The identical-content skip, churn-calibrated reviewer count and
+//! reviewed-base recording are reviewer-only: the tester is never skipped.
 //!
-//! Who runs each cohort comes from the workspace's profile: the shipped role, a custom role the
-//! owner put in its place, or — the reviewer alone — nobody. A custom role brings its own
-//! instructions and tools, and judges by them: the shipped approval criteria are rendered only for
-//! a slot running its shipped role, and the owner's own criteria text wins over both. The round
-//! bounces on any failed project command or any verdict under [`PASS_SCORE`].
+//! Staffing comes from the workspace's profile: the shipped role, a custom role in its place, or —
+//! reviewers alone — nobody. The round bounces on any failed project command or any verdict under
+//! [`PASS_SCORE`].
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -40,38 +35,26 @@ use super::{
     reset_phase_attempt, run_parallel_agents, sync_phase_job_task, warn,
 };
 
-/// The stage's own name: the role the consolidated round comment is authored under, and the
-/// label in log fields. (The recorded transition actor is the phase token.)
 pub(crate) const STAGE: &str = "Verification";
 
 const ACTIVE_PHASE: TicketPhase = TicketPhase::Verification;
 
 const SUCCESS_PHASE: TicketPhase = TicketPhase::InSanitation;
 
-/// The functional tester runs exactly one agent per round — the round's functional check,
-/// which no round may run without.
+/// The functional tester runs exactly one agent per round; no round may run without it.
 const TESTER_COUNT: usize = 1;
 
-/// Rendered ahead of the participants' verdict — the head of the whole comment when the workspace
-/// has no project commands — for a round whose reviewers were staffed but not dispatched: the
-/// content is unchanged, so there was nothing new for them to read. It ends with the blank line
-/// that separates it from the verdict's own sections. A workspace whose profile does not staff the
-/// code review says nothing at all — its configuration is not the round's result.
+/// Rendered ahead of the verdict when the reviewers were staffed but not dispatched (content
+/// unchanged).
 const SKIPPED_REVIEW_NOTE: &str = "\
 **Code review skipped** — the content is identical to what the reviewers were \
 last handed on this ticket (same commit, same working tree, no changes since), \
 so they were not dispatched again. The functional check still ran.\n\n";
 
-/// The score a participant's verdict must reach for the round to pass: below it the round bounces
-/// to development.
+/// The score a verdict must reach to pass; below it the round bounces.
 const PASS_SCORE: u8 = 9;
 
-/// Static metadata for one participant cohort of a verification round — the code reviewers or the
-/// functional tester. A cohort differs from the other only here: the slot it staffs (which decides
-/// the shipped role, the roster kind its slots are stored under and the approval list it reads when
-/// the owner sets none), the work prompt, the angle supplements and the extraction prompt. A slot
-/// staffed by a custom role runs that role's own instructions and tools instead, and the owner's
-/// criteria text replaces the shipped list for either.
+/// Static metadata for one cohort: its slot, work prompt, angle supplements and extraction prompt.
 #[derive(Copy, Clone)]
 struct Cohort {
     slot: Slot,
@@ -100,8 +83,7 @@ const TESTER: Cohort = Cohort {
 };
 
 impl Cohort {
-    /// The round's work prompt with the engineer's response, the project-commands brief and the
-    /// approval criteria baked in.
+    /// The round's work prompt with the response, the commands brief and the approval criteria.
     fn prompt(self, ticket: &Ticket, commands_brief: &str, criteria_block: &str) -> String {
         substitute(
             &load_prompt(self.prompt_template),
@@ -121,8 +103,7 @@ impl Cohort {
         load_prompt(self.extraction_prompt_path)
     }
 
-    /// This participant's name in the round: the tester is its only member, the reviewers are
-    /// numbered by their slot.
+    /// This participant's name: the tester is its only member, reviewers are numbered by slot.
     fn label(self, slot: &AgentSlot) -> String {
         match self.kind {
             crate::jobs::AgentKind::Tester => "functional tester".to_string(),
@@ -131,12 +112,8 @@ impl Cohort {
     }
 }
 
-/// The approval criteria block a cohort's prompt carries, from the one resolution the read-back also
-/// prints ([`Profile::judged_by`]): the owner's text when the workspace set one, the shipped list
-/// when the slot runs its shipped role, and the role's own instructions when a custom role staffs
-/// it. The round's scoring band names this section, so it is never empty; the heading and the
-/// section's shape live in one asset (`criteria_section.md`) that every source fills, and the
-/// round's work prompt carries the blank line that follows it.
+/// The approval criteria a prompt carries: the owner's text, the shipped list for a shipped role,
+/// or the role's own instructions. Never empty.
 fn criteria_block(profile: &Profile, cohort: Cohort, staffed: &Staffed) -> String {
     let body = profile.judged_by(cohort.slot, staffed).map_or_else(
         || {
@@ -152,7 +129,6 @@ fn criteria_block(profile: &Profile, cohort: Cohort, staffed: &Staffed) -> Strin
     )
 }
 
-/// The latest engineer comment on the ticket — the change under verification.
 fn engineer_response(ticket: &Ticket) -> &str {
     ticket
         .comments
@@ -162,8 +138,7 @@ fn engineer_response(ticket: &Ticket) -> &str {
         .map_or("(no output)", |c| c.content.as_str())
 }
 
-/// Record the profile a fresh round runs on, on its job row, so a resume finishes on the settings it
-/// began with. Best-effort: a failed write is logged and the round runs on the profile anyway.
+/// Record the profile a fresh round runs on, on its job row; best-effort.
 async fn record_round_profile(ticket: &Ticket, job_id: &str, profile: &Profile) {
     if let Err(e) = crate::jobs::set_round_profile(job_id, &profile.to_json()).await {
         warn!(
@@ -175,9 +150,7 @@ async fn record_round_profile(ticket: &Ticket, job_id: &str, profile: &Profile) 
     }
 }
 
-/// The profile the round runs on: a resumed round finishes on the one it recorded when it started,
-/// and a fresh one reads the live profile — which [`record_round_profile`] writes once the round's
-/// staffing has resolved.
+/// The profile the round runs on: a resumed round keeps the recorded one, a fresh one reads live.
 async fn round_profile(ws: &Workspace, ticket: &Ticket, job_id: &str, resume: bool) -> Profile {
     if resume {
         resumed_round_profile(ws, ticket, job_id).await
@@ -186,9 +159,6 @@ async fn round_profile(ws: &Workspace, ticket: &Ticket, job_id: &str, resume: bo
     }
 }
 
-/// The profile a resumed round finishes on: the one it recorded when it started. Best-effort: a
-/// failed read or an unreadable record leaves it on the live profile, which is what it would have
-/// used anyway.
 async fn resumed_round_profile(ws: &Workspace, ticket: &Ticket, job_id: &str) -> Profile {
     let live = crate::workspace_profile::read(ws).profile;
     match crate::jobs::round_profile(job_id).await {
@@ -215,15 +185,13 @@ async fn resumed_round_profile(ws: &Workspace, ticket: &Ticket, job_id: &str) ->
     }
 }
 
-/// Run the verification stage on a phase job: build a fresh round, or resume the round
-/// recorded in the job's roster.
+/// Run the stage on a phase job: build a fresh round, or resume the one in the job's roster.
 pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
     if guard_job_phase(&ticket.id, ACTIVE_PHASE, &job_id).await {
         return;
     }
-    // The round's project-commands part — the workspace's discovered diagnostics commands — read
-    // once before anything is dispatched: not being able to read them is a technical failure (no
-    // bounce budget) — the round cannot be judged without knowing them.
+    // Read the project commands once before dispatch: unreadable is a technical failure, since the
+    // round cannot be judged.
     let commands = match crate::workspace::store().get_diagnostics(&ws.name).await {
         Ok(Some(cmds)) if !cmds.is_empty() => Some(cmds),
         Ok(_) => None,
@@ -253,8 +221,7 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
     };
     let resume = !roster.is_empty();
     let profile = round_profile(&ws, &ticket, &job_id, resume).await;
-    // An assignment that could not be read, or one that edits a folder another editor holds, waits a
-    // tick — resolved before the round's prologue records anything.
+    // An unreadable assignment, or one editing a held folder, waits a tick.
     let Some(staffing) = round_staffing(&profile, &ws, &ticket.id).await else {
         return;
     };
@@ -282,10 +249,8 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
             return;
         }
         let Some(plan) = RoundPlan::from_roster(&roster) else {
-            // A roster that is not a verification round is never resumed as one: dropping the
-            // job makes the poller re-create it, so the round re-runs whole — with the
-            // functional check in it. The job is gone afterwards, so the roster's shape is
-            // logged here or not at all.
+            // A roster of another shape is never resumed: dropping the job makes the poller
+            // re-create it and re-run the round whole.
             warn!(
                 ticket = %ticket.id,
                 job = %job_id,
@@ -298,8 +263,7 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
         };
         plan
     } else {
-        // A roster write failure leaves the job with no plan: bail and let the poller re-drive
-        // it rather than run a round the resume path could misread.
+        // A roster write failure leaves the job with no plan: bail and let the poller re-drive it.
         let Some(plan) = RoundPlan::fresh(
             &ticket,
             &ws,
@@ -317,23 +281,22 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
     execute_round(ticket, ws, job_id, plan, resume, commands, staffing).await;
 }
 
-/// Who staffs a verification round's two cohorts: the reviewer when the profile keeps one, and the
-/// always-present tester. The pair travels as one value so the two cohorts can never be swapped.
+/// Who staffs the two cohorts: the reviewer when the profile keeps one, and the always-present
+/// tester — one value, so they cannot be swapped.
 struct RoundStaffing {
     reviewer: Option<Staffed>,
     tester: Staffed,
 }
 
-/// Who staffs the round's two cohorts, or `None` when the round must wait for a later tick: the
-/// reviewer may be dropped and the tester may not, a named role the role store could not be read for
-/// is neither, and a cohort that edits the tree waits while another editor holds the folder.
+/// Staffing, or `None` when the round must wait: the reviewer may be dropped and the tester may
+/// not; an unreadable role or a held folder waits.
 async fn round_staffing(
     profile: &Profile,
     ws: &Workspace,
     ticket_id: &str,
 ) -> Option<RoundStaffing> {
-    // An unreadable reviewer is not a dropped one: the round waits rather than silently drop the
-    // review the owner asked for.
+    // An unreadable reviewer is not a dropped one: the round waits rather than drop the review the
+    // owner asked for.
     let reviewer = match profile.staffed(Slot::Reviewer).await {
         SlotRole::Run(staffed) => Some(staffed),
         SlotRole::Dropped => None,
@@ -347,16 +310,16 @@ async fn round_staffing(
     Some(RoundStaffing { reviewer, tester })
 }
 
-/// One verification round's dispatch plan: the two participant cohorts. The reviewer cohort
-/// is empty exactly when the code review does not run.
+/// One round's dispatch plan; the reviewer cohort is empty exactly when the code review does not
+/// run.
 struct RoundPlan {
     reviewers: Vec<AgentSlot>,
     testers: Vec<AgentSlot>,
 }
 
 impl RoundPlan {
-    /// Build a fresh round: calibrated reviewers (none when the profile drops them, or when the
-    /// content is already checked) plus the always-present functional tester.
+    /// Build a fresh round: calibrated reviewers (none when dropped or already checked) plus the
+    /// always-present tester.
     async fn fresh(
         ticket: &Ticket,
         ws: &Workspace,
@@ -371,8 +334,8 @@ impl RoundPlan {
             &commands_brief,
             &criteria_block(profile, TESTER, &staffing.tester),
         );
-        // The profile decides whether reviewers staff the stage; the identical-content rule
-        // decides whether they run this round. Neither ever skips the tester.
+        // The profile decides staffing; the identical-content rule decides this round. Neither ever
+        // skips the tester.
         let (reviewer_prompt, reviewers) = match &staffing.reviewer {
             None => {
                 info!(
@@ -408,8 +371,8 @@ impl RoundPlan {
                 }
             }
         };
-        // The tester's idx continues the reviewer pack — its value only orders the roster and
-        // the Running Agents view; cohorts are identified by roster kind.
+        // The tester's idx only orders the roster and the Running Agents view; cohorts are
+        // identified by roster kind.
         let testers = build_agent_slots(
             &ticket.id,
             &staffing.tester.pin_role(),
@@ -419,8 +382,6 @@ impl RoundPlan {
             TESTER_COUNT,
         );
 
-        // The job's stored task records the round's primary work prompt (the phase dispatch
-        // re-derives prompts from live state).
         let task = reviewer_prompt.as_deref().unwrap_or(&tester_prompt);
         sync_phase_job_task(&crate::session::store().conn, &ticket.id, job_id, task).await;
         let cohorts = [
@@ -446,12 +407,9 @@ impl RoundPlan {
         Some(Self { reviewers, testers })
     }
 
-    /// Split a stored roster back into its cohorts by the rows' own roster labels — never by
-    /// slot order, so a slot appended mid-round cannot be read as the functional tester.
+    /// Split a stored roster into cohorts by row labels, never slot order.
     ///
-    /// `None` for a roster this stage cannot read back as a round: it must carry exactly
-    /// [`TESTER_COUNT`] tester row (any number of reviewer rows — a resumed round replays the
-    /// cohort it wrote) and no row of any other kind. Such a roster is never resumed.
+    /// `None` unless it carries exactly [`TESTER_COUNT`] tester row and no other kind.
     fn from_roster(roster: &[crate::jobs::AgentRow]) -> Option<Self> {
         let cohort = |kind: crate::jobs::AgentKind| -> Vec<AgentSlot> {
             roster
@@ -469,20 +427,14 @@ impl RoundPlan {
     }
 }
 
-/// The content identity the code reviewers were handed: `HEAD` plus the working tree's
-/// identity ([`crate::git::commands::run_git_worktree_identity`]), read before the round's
-/// cohorts run.
-///
-/// On a resumed round that reading happens at resume time, after whatever the interrupted
-/// attempt left in the tree: what the pre-round reading removes from "already reviewed" is a
-/// participant's own work, not an interrupted run's leftovers.
+/// The content identity the reviewers were handed (`HEAD` plus the tree), read before the cohorts
+/// run; on resume, after whatever the interrupted attempt left.
 struct ReviewBase {
     head: String,
     tree: String,
 }
 
-/// The round's project-commands brief for the participants' work prompts: the concrete list of
-/// commands this round runs, in execution order, or the notice that it runs none.
+/// The project-commands brief for the prompts: the commands in order, or the notice that none run.
 fn commands_brief(commands: Option<&DiagnosticsCommands>) -> String {
     let Some(commands) = commands.filter(|c| !c.is_empty()) else {
         return load_prompt("pipeline/round_commands_none.md");
@@ -499,35 +451,27 @@ fn commands_brief(commands: Option<&DiagnosticsCommands>) -> String {
     )
 }
 
-/// The round's project-commands result: the comment section that records the run (commands in
-/// execution order, what passed, and the command it stopped at) and whether every command
-/// passed — vacuously true, with an empty section, when the workspace has no commands configured.
+/// The project-commands result: the comment section recording the run, and whether every command
+/// passed (vacuously true when none is configured).
 struct ProjectCommands {
     section: String,
     passed: bool,
 }
 
-/// Run the workspace's project commands — in order, stopping at the first failure — on the
-/// phase body's own task, concurrently with the participant cohorts. A command that changes the
-/// tree (an auto-formatter, a lint auto-fix) is part of the round like a check: no command is
-/// held back to a step of its own.
+/// Run the project commands in order, stopping at the first failure, alongside the cohorts. A
+/// command that changes the tree is part of the round.
 ///
-/// The judgement is the exit status and nothing else (`Some(0)` is a pass): what a command
-/// writes is kept for the comment, but never read to decide the outcome. A failing command's
-/// output is read unfiltered, so the record is built from what the tool printed rather than from
-/// a profile's positional reading of it — [`failed_command_record`] keeps the lines that name
-/// the failure, wherever they are in the output.
+/// The judgement is the exit status alone (`Some(0)` passes); output is kept for the comment but
+/// never read to decide, and a failure's record keeps the lines naming it.
 ///
-/// These commands write the folder outside any agent, so the freeze reaches them here: the pause is
-/// read live before each one, and a frozen workspace stops the round instead of running the rest.
-/// `Ok(None)` is that stop; `Err` is a pause that could not be read, which is no freeze at all.
+/// The freeze reaches them here: the pause is read before each command; `Ok(None)` stops the round,
+/// `Err` is no freeze.
 async fn run_project_commands(
     commands: Option<&DiagnosticsCommands>,
     ws: &Workspace,
 ) -> anyhow::Result<Option<ProjectCommands>> {
     let Some(commands) = commands.filter(|c| !c.is_empty()) else {
-        // No commands configured is no part of the round's report: the absence is the product's
-        // configuration, not the change under review.
+        // No commands configured is configuration, not the change under review.
         return Ok(Some(ProjectCommands {
             section: String::new(),
             passed: true,
@@ -558,8 +502,6 @@ async fn run_project_commands(
                 failed_at = Some(label);
                 break;
             }
-            // A timeout or a launch failure: the tool's message carries the captured output's
-            // failure-identifying excerpt, so the record needs no second cut here.
             Err(e) => {
                 write_failed(&mut lines, label, cmd, elapsed(), "", &e.to_string());
                 failed_at = Some(label);
@@ -578,11 +520,10 @@ async fn run_project_commands(
     }))
 }
 
-/// The record of one failed command: the exit status on the command's own line, then the part of
-/// its output that names the failure — inline, because the record must stand on its own. Output
-/// that fits is recorded whole; a longer one is cut to the lines that identify the failure and
-/// their context ([`failure_excerpt`]), never to a positional head and tail that a middle failure
-/// would not survive.
+/// One failed command's record: the exit status, then the output naming the failure, inline because
+/// the record must stand on its own. Output that fits is kept whole; longer is cut to the failure
+/// lines and their context ([`failure_excerpt`]), never to a positional head and tail that a middle
+/// failure would not survive.
 fn failed_command_record(
     lines: &mut String,
     label: &str,
@@ -604,8 +545,8 @@ fn failed_command_record(
     write_failed(lines, label, cmd, elapsed, &suffix, &display);
 }
 
-/// Write a failed command's record: its verdict line (`suffix` naming how it failed), then its text
-/// in a fence no run of backticks in that text can close.
+/// Write a failed command's record: the verdict line, then its text in a fence no backtick run can
+/// close.
 fn write_failed(
     lines: &mut String,
     label: &str,
@@ -622,9 +563,9 @@ fn write_failed(
     );
 }
 
-/// Run one verification round: the two participant cohorts and the project commands together, then
-/// the round's one verdict. `staffing`'s reviewer is absent when the profile drops the code review;
-/// its tester is always resolved, because the functional check is never dropped.
+/// Run one round: cohorts and project commands together, then one verdict. The reviewer is absent
+/// when the profile drops the code review; the tester is always resolved, because the functional
+/// check is never dropped.
 #[expect(clippy::too_many_lines)]
 async fn execute_round(
     ticket: Arc<Ticket>,
@@ -636,8 +577,6 @@ async fn execute_round(
     staffing: RoundStaffing,
 ) {
     if resume {
-        // A fresh round's slots are already launched — re-arming them would only stamp the
-        // job's updated time again.
         let cohorts: [&[AgentSlot]; 2] = [&plan.reviewers, &plan.testers];
         rearm_resumed_slots(&ticket.id, &job_id, "verification", &cohorts).await;
     }
@@ -651,14 +590,11 @@ async fn execute_round(
         "Dispatching {reviewer_count} reviewer(s), {tester_count} tester(s) and {command_count} project command(s) in parallel",
     );
 
-    // A code review that did not run was never dispatched, so it has neither content to record nor
-    // slots to write. Whether it ran is one answer for both the record and the dispatch: the profile
-    // staffs the cohort and the round built slots for it. A resumed round can carry roster rows the
-    // live profile no longer staffs, so the two halves must not be decided apart — a round can
-    // never record reviewed content nobody reviewed. The identity is read BEFORE either cohort
-    // runs: the round records the content the code review was handed, never the tree the tester may
-    // have touched by the end. A repository the reading cannot read leaves no base, which only
-    // means a later round reviews the same content again.
+    // A code review that did not run has neither content nor slots, and one answer covers both, so
+    // a round can never record reviewed content nobody reviewed — a resumed round can carry
+    // roster rows the live profile no longer staffs, so the two halves must not be decided apart.
+    // The identity is read BEFORE either cohort runs, never the tree the tester may touch; an
+    // unreadable repository leaves no base.
     let review = if staffing.reviewer.is_some() && !plan.reviewers.is_empty() {
         CodeReview::Ran {
             base: match crate::git::commands::run_git_worktree_identity(ws.as_path()).await {
@@ -679,8 +615,6 @@ async fn execute_round(
         CodeReview::Absent
     };
 
-    // One round: the two participant cohorts and the project commands, all started at the same
-    // time on the same phase job. A dropped reviewer cohort has no staffing to dispatch under.
     let reviewers = async {
         match &staffing.reviewer {
             Some(staffed) if review.ran() => {
@@ -715,14 +649,11 @@ async fn execute_round(
     if guard_job_phase(&ticket.id, ACTIVE_PHASE, &job_id).await {
         return;
     }
-    // A pause-freeze is NOT a technical failure: leave the job in place for the unpause re-drive.
-    // Each of the three sources read the pause live by itself — the cohorts at their run start, the
-    // project commands before each command — so what is handled here is the freeze in force when
-    // the work stopped, not the one seen when it was decided.
+    // A pause-freeze is NOT a technical failure: leave the job for the unpause re-drive.
     let frozen = reviewer_paused || tester_paused;
     let commands = match commands {
-        // A pause that cannot be read is not one: nothing would ever unpause this workspace, so the
-        // round is reset for a fresh attempt instead of being parked for a re-drive that cannot come.
+        // A pause that cannot be read is not one: reset the round rather than park it for a
+        // re-drive that cannot come.
         Err(e) => {
             warn!(
                 ticket = %ticket.id,
@@ -733,14 +664,13 @@ async fn execute_round(
             return;
         }
         Ok(Some(commands)) if !frozen => commands,
-        // A cohort's freeze, or the project commands': the round returns with its job in place.
         Ok(_) => {
             pause_freezing(&ticket, &job_id).await;
             return;
         }
     };
-    // The custom role the consolidated comment is written beside: the one name both staffed
-    // cohorts share, or none when two different roles judged the round.
+    // The custom role the comment is written beside: the one both cohorts share, or none when two
+    // judged.
     let reviewer_name = staffing
         .reviewer
         .as_ref()
@@ -776,12 +706,9 @@ async fn execute_round(
     .await;
 }
 
-/// One participant's outcome in the round, named as the round reports it — the identity a stage
-/// death notice needs, which the merged verdict list does not carry.
 type Labelled = (String, MemberOutcome);
 
-/// Dispatch one participant cohort on the shared phase job, named per slot. A cohort with no slot
-/// (a code review that did not run) loads nothing and dispatches nothing. `staffed` is who runs it.
+/// Dispatch one cohort on the shared phase job, named per slot; no slot means nothing to dispatch.
 async fn dispatch_cohort(
     ticket: &Arc<Ticket>,
     ws: &Workspace,
@@ -806,7 +733,6 @@ async fn dispatch_cohort(
         resume,
     )
     .await;
-    // The results come back in slot order, so a label and its outcome stay paired.
     let named = slots
         .iter()
         .zip(outcomes)
@@ -815,30 +741,27 @@ async fn dispatch_cohort(
     (named, paused)
 }
 
-/// The custom role(s) a verification round's record is written beside: the one name both staffed
-/// cohorts share, the line naming two different roles ahead of the comment, and the role the
-/// consolidated record is grouped under — the tester's.
+/// The custom role(s) the record is written beside: the shared one, the line naming two, and the
+/// tester's grouping role.
 struct RoundRoles<'a> {
     role_name: Option<&'a str>,
     staff_line: Option<&'a str>,
     grouping_role: Role,
 }
 
-/// The code review a round ran: the content identity it was handed, the content-identical skip it
-/// leaves ahead of the consolidated comment, or nothing at all when the workspace's profile does
-/// not staff the code review. Never more than one.
+/// The code review a round ran: the identity handed, the identical-content skip, or nothing when
+/// not staffed.
 enum CodeReview {
     /// The reviewers were dispatched; the identity they were handed.
     Ran { base: Option<ReviewBase> },
-    /// Staffed, but the content is identical to what they last read, so they were not dispatched.
+    /// Staffed, but the content is identical to what they last read.
     Skipped,
-    /// The profile does not staff the code review: the round says nothing about it.
+    /// The profile does not staff the code review.
     Absent,
 }
 
 impl CodeReview {
-    /// Whether the reviewers were dispatched this round. The grouping pass is skipped for a
-    /// single-participant round, and that is decided here — never by whether a note is present.
+    /// Whether the reviewers were dispatched; decided here, never by whether a note is present.
     fn ran(&self) -> bool {
         matches!(self, Self::Ran { .. })
     }
@@ -856,17 +779,14 @@ async fn finalize_round(
     let transitioned =
         process_round_verdicts(ws, ticket, results, &review, job_id, commands, roles).await;
     if let CodeReview::Ran { base } = review {
-        // Tied to the code review having actually run: the recording is what makes the
-        // identical-content rule fire later, and the tester's verdict must never stand in for
-        // it. A round that did not move the ticket on stages nothing.
+        // Tied to the code review having run: the recording makes the identical-content rule fire
+        // later; the tester's verdict must never stand in.
         record_reviewed_base(ws, &ticket.id, base, transitioned).await;
     }
 }
 
-/// The round's ONE comment, both halves of its result: the project commands, then the participants'
-/// verdict. A workspace with no commands configured contributes no section — and no separator is
-/// left dangling at the head of the comment. Two different custom roles judging the round are named
-/// on a line of their own, ahead of it.
+/// The round's ONE comment: the project commands, then the verdict; two different custom roles are
+/// named on a line of their own.
 fn round_comment(staff_line: &str, commands: &ProjectCommands, verdict: &str) -> String {
     if commands.section.is_empty() {
         format!("{staff_line}{verdict}")
@@ -875,8 +795,7 @@ fn round_comment(staff_line: &str, commands: &ProjectCommands, verdict: &str) ->
     }
 }
 
-/// Process the merged round's verdicts: build the consolidated comment, decide pass/fail, and
-/// update the ticket phase. Returns whether the outcome was applied.
+/// Build the comment, decide pass/fail, update the phase; returns whether the outcome was applied.
 async fn process_round_verdicts(
     ws: &Workspace,
     ticket: &Ticket,
@@ -886,10 +805,9 @@ async fn process_round_verdicts(
     commands: &ProjectCommands,
     roles: &RoundRoles<'_>,
 ) -> bool {
-    // Two failure classes: a participant that did NOT complete (NoResponse/ParseFailed) is a
-    // HARD TECHNICAL failure — reset the attempt (delete job + pause; no bounce budget). One
-    // that completed but found issues is a rework verdict — bounce to development, consuming
-    // bounce budget.
+    // Two failure classes: a participant that did NOT complete (NoResponse/ParseFailed) is a hard
+    // technical failure — reset, no bounce budget. One that completed with issues bounces to
+    // development and consumes budget.
     let technical_failure = results
         .iter()
         .any(|(_, outcome)| outcome.verdict.is_technical_failure());
@@ -897,7 +815,7 @@ async fn process_round_verdicts(
         .iter()
         .map(|(_, outcome)| outcome.verdict.clone())
         .collect();
-    // The rework condition is the participants' verdicts OR the project commands.
+    // The rework condition is the verdicts OR the project commands.
     let rework_failure = !technical_failure && round_fails(commands.passed, &verdicts);
 
     if crate::shutdown::aborting() {
@@ -910,14 +828,13 @@ async fn process_round_verdicts(
     }
 
     if technical_failure {
-        // Hard technical failure: the whole merged round is destroyed and re-driven as a unit.
+        // Hard technical failure: the merged round is destroyed and re-driven as a unit.
         warn!(
             ticket = %ticket.id,
             stage = STAGE,
             "Verification round hit a technical participant failure — resetting for a fresh attempt",
         );
-        // One notice per stage death, naming every participant that failed. A round whose only
-        // failures were cancellations or bails reports nothing: those are not deaths.
+        // One notice per stage death; cancellations and bails are not deaths.
         let failed: Vec<notice::Member> = results
             .iter()
             .filter_map(|(label, outcome)| notice::Member::of(label, outcome))
@@ -927,15 +844,14 @@ async fn process_round_verdicts(
         return false;
     }
 
-    // The round's one artifact: the consolidated joint comment, carrying the
-    // skipped-code-review note when the reviewers were staffed but not dispatched.
+    // The round's one artifact: the consolidated comment, with the skipped-code-review note when
+    // reviewers were staffed but not dispatched.
     let (round, outcome) = build_round_grouping(
         STAGE,
         &verdicts,
-        // The consolidated record is labelled under the tester's badge, so the grouping pass runs
-        // as the role that staffs the tester — the shipped tester, or the custom role in its place.
+        // The record is labelled under the tester's badge, so the grouping pass runs as the role
+        // that staffs the tester.
         roles.grouping_role,
-        // A round whose code review did not run has the tester as its only participant.
         !review.ran(),
         ws,
         &ticket.id,
@@ -972,8 +888,8 @@ async fn process_round_verdicts(
     matches!(outcome, Outcome::Done)
 }
 
-/// Apply the clean-pass outcome: write the joint comment, transition the ticket to sanitation,
-/// and delete the phase job. `false` if the transition was not applied (phase moved concurrently).
+/// Apply the clean pass: write the comment, transition to sanitation, delete the phase job; `false`
+/// if the phase moved concurrently.
 async fn apply_clean_round(
     ticket: &Ticket,
     comment: &str,
@@ -999,13 +915,11 @@ async fn apply_clean_round(
         return false;
     }
     info!(ticket = %ticket.id, "{STAGE}: passed");
-    // Delete the phase job; the puller creates the next phase job.
     let _ = crate::jobs::terminalize_job(&crate::session::store().conn, job_id).await;
     true
 }
 
-/// Whether the round must bounce: a project command that failed, or a participant that scored under
-/// [`PASS_SCORE`].
+/// Whether the round must bounce: a failed command, or a verdict under [`PASS_SCORE`].
 fn round_fails(commands_passed: bool, verdicts: &[ParallelVerdict]) -> bool {
     !commands_passed
         || verdicts
@@ -1019,8 +933,8 @@ async fn git_available(ws: &Workspace) -> bool {
         && crate::git::commands::is_git_repo(ws.as_path())
 }
 
-/// Whether this round's code review may be skipped: the working tree is identical to the
-/// ticket's recorded reviewed base. A git failure is fail-open — the reviewers run.
+/// Whether the code review may be skipped: the tree is identical to the recorded reviewed base. A
+/// git failure is fail-open.
 async fn skip_review_for_identical_content(ticket: &Ticket, ws: &Workspace) -> bool {
     if !git_available(ws).await {
         return false;
@@ -1077,24 +991,21 @@ async fn compute_review_skip(ticket: &Ticket, repo_path: &Path) -> anyhow::Resul
 
 async fn working_tree_churn(repo_path: &Path) -> anyhow::Result<i64> {
     let snapshot = run_git_worktree_snapshot(repo_path).await?;
-    // An unborn HEAD is not a valid churn baseline: surface as Err so the caller defaults the
-    // reviewer base instead of calibrating on a zero diff.
+    // An unborn HEAD is not a valid churn baseline: `Err` lets the caller default the base.
     if snapshot.unborn_head {
         anyhow::bail!("Repository has no commits — no churn baseline");
     }
-    // Churn calibration uses only the exact line counts — the huge/binary untracked file-count
-    // must NOT influence reviewer counts.
+    // Churn calibration uses only exact line counts; the untracked file-count must NOT influence
+    // it.
     Ok(snapshot.stats.added + snapshot.stats.removed)
 }
 
-/// Compute the reviewer count for a round: the working tree's churn calibrates the band (1 up
-/// to [`crate::pipeline::verdict::DEFAULT_REVIEW_COUNT_LOW_CHURN`] changed lines, 2 below
-/// [`crate::pipeline::verdict::DEFAULT_REVIEW_COUNT_HIGH_CHURN`], and
-/// [`crate::pipeline::verdict::MAX_REVIEWERS`] from there), the priority floor applies on top,
-/// and an unmeasurable churn falls back to the ceiling.
+/// Compute the reviewer count: churn calibrates the band (1 below `DEFAULT_REVIEW_COUNT_LOW_CHURN`
+/// changed lines, 2 below `DEFAULT_REVIEW_COUNT_HIGH_CHURN`, `MAX_REVIEWERS` from there), the
+/// priority floor applies on top, and unmeasurable churn falls back to the ceiling.
 ///
-/// Every path stays between one reviewer and the ceiling — an empty cohort would be
-/// indistinguishable from the identical-content skip, which the *plan* decides.
+/// Always between one reviewer and the ceiling: an empty cohort would be indistinguishable from the
+/// identical-content skip, which the *plan* decides.
 pub(crate) async fn compute_reviewer_count(ticket: &Ticket, repo_path: &Path) -> usize {
     use crate::pipeline::verdict::{
         DEFAULT_REVIEW_COUNT_HIGH_CHURN, DEFAULT_REVIEW_COUNT_LOW_CHURN, MAX_REVIEWERS,
@@ -1108,8 +1019,6 @@ pub(crate) async fn compute_reviewer_count(ticket: &Ticket, repo_path: &Path) ->
                 DEFAULT_REVIEW_COUNT_LOW_CHURN,
                 DEFAULT_REVIEW_COUNT_HIGH_CHURN,
             );
-            // Debug: per-round calibration bookkeeping; an uncomputable churn keeps its warn
-            // record below.
             debug!(
                 ticket = %ticket.id,
                 total_churn = total,
@@ -1130,18 +1039,15 @@ pub(crate) async fn compute_reviewer_count(ticket: &Ticket, repo_path: &Path) ->
     review_agent_count(base, ticket.priority)
 }
 
-/// Write out the ticket's reviewed base from the identity read before the round ran — the
-/// content the code reviewers were handed (see [`ReviewBase`]) — in a round whose code review
-/// ran and whose outcome was applied (a pass OR a bounce, which is what makes the
-/// identical-content rule fire on the round after a bounced one).
+/// Write the ticket's reviewed base from the identity read before the round, in a round whose code
+/// review ran and whose outcome was applied (pass OR bounce).
 ///
-/// `git add -A` still runs here, and only here: it is not part of the recording, but the next
-/// round's skip check reads HEAD and the *index* tree, so the index has to end a recorded round
-/// holding the working tree. It runs under the round's own gate, so a round that never moves on
-/// leaves the index and the working tree as it found them.
+/// `git add -A` runs here and only here: the next round's skip check reads HEAD and the *index*, so
+/// the index must end a recorded round holding the working tree; it runs under the round's own
+/// gate.
 ///
-/// Nothing holds the folder for this: a verification round reads, so an agent that edits the tree may
-/// be working in it while the round runs, and what is staged is the tree as it then stands.
+/// Nothing holds the folder for this: a verification round reads, so an agent may be editing the
+/// tree while it runs, and what is staged is the tree as it then stands.
 async fn record_reviewed_base(
     ws: &Workspace,
     ticket_id: &str,
@@ -1151,8 +1057,8 @@ async fn record_reviewed_base(
     if !transitioned || !git_available(ws).await {
         return;
     }
-    // Staged first, recorded second: a round that moves the ticket on leaves the index holding
-    // the working tree exactly as before, whether or not the identity could be read.
+    // Staged first, recorded second: a round that moves the ticket on leaves the index holding the
+    // tree.
     if let Err(e) = run_git_add_all(ws.as_path()).await {
         warn!(
             ticket = %ticket_id,
@@ -1186,8 +1092,8 @@ async fn record_reviewed_base(
 mod tests {
     use super::*;
 
-    /// A command that fails after ~28 KB of noise: the record must carry the lines that name the
-    /// failure, wherever they are, and never the positional head a volume-based cut would show.
+    /// A failure after ~28 KB of noise: the record carries the lines naming it, never the
+    /// positional head.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failing_project_command_records_the_lines_that_name_the_failure() {
@@ -1242,7 +1148,7 @@ mod tests {
         );
     }
 
-    /// A command's own output cannot end the record's block: the fence grows past its backticks.
+    /// A command's own output cannot end the block: the fence grows past its backticks.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_record_fences_output_that_holds_backticks() {
@@ -1271,8 +1177,8 @@ mod tests {
         );
     }
 
-    /// A freeze stops the project commands before the first one runs: the round is left for the
-    /// unpause re-drive, so nothing was written and there is no record to render.
+    /// A freeze stops the commands before the first runs: the round is left for the unpause
+    /// re-drive.
     #[cfg(unix)]
     #[serial_test::serial]
     #[tokio::test]
@@ -1305,8 +1211,7 @@ mod tests {
         assert!(!marker.exists(), "and nothing was written to the folder");
     }
 
-    /// Every prompt a cohort names is embedded, so a typo in one of its fields fails here rather
-    /// than at the round's first render — the asset tripwire in `prompt` sees string literals only.
+    /// Every prompt a cohort names is embedded, so a typo fails here, not at the first render.
     #[test]
     fn every_cohort_prompt_asset_is_embedded() {
         for cohort in [REVIEWER, TESTER] {
@@ -1327,8 +1232,8 @@ mod tests {
         }
     }
 
-    /// The criteria a cohort's prompt carries: the owner's text wins, the shipped list fills a slot
-    /// running its shipped role, and a custom role gets none — it judges by its own instructions.
+    /// The criteria a prompt carries: the owner's text wins, the shipped list fills a shipped role,
+    /// a custom role gets none.
     #[tokio::test]
     #[serial_test::serial]
     async fn approval_criteria_follow_the_owner_and_the_staffing() {
@@ -1384,8 +1289,8 @@ mod tests {
         );
     }
 
-    /// A resumed round finishes on the profile it started with: the record on its job row wins over
-    /// whatever the workspace carries now, so a mid-round edit cannot change the criteria it judges by.
+    /// A resumed round finishes on the profile it started with, so a mid-round edit cannot change
+    /// its criteria.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_resumed_round_reads_the_profile_it_recorded() {

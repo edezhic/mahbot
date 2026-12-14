@@ -1,6 +1,5 @@
-//! Shared agent-session rendering layer — one view-model ("ledger") plus shared
-//! components for the Sessions page (full transcript) and the Running Agents page (a
-//! compact projection of the same ledger, never a second data structure).
+//! Shared agent-session rendering layer — one ledger view-model plus components for the Sessions
+//! and Running Agents pages.
 
 use iced::widget::markdown;
 
@@ -17,14 +16,13 @@ mod render;
 
 pub(crate) use render::{MAX_TOOL_TOOLTIP_WIDTH, ToolBlockView, tool_block, truncate_at_boundary};
 
-/// One entry of the flat session ledger: a regular message (optionally carrying a thinking
-/// block) or one assistant tool-call round with its `tool_call_id`-matched results.
+/// One ledger entry: a message (optionally with thinking) or a tool-call round.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SessionEntry {
     Message {
         role: crate::ChatRole,
         content: Option<String>,
-        /// The decoded Reasoning, else a literal [thinking] block from the content.
+        /// The decoded Reasoning, else a literal [thinking] block.
         thinking: Option<String>,
     },
     ToolRound {
@@ -41,9 +39,8 @@ pub(crate) struct ToolCallEntry {
     pub result: Option<String>,
 }
 
-/// Split a decoded assistant message into (thinking, visible body): the decoded Reasoning
-/// wins, else a literal `[thinking]…[/thinking]` pair is extracted panic-safely — the closer
-/// is searched only after the opener (historical slice-panic regression — see tests).
+/// Split an assistant message into (thinking, body): the decoded Reasoning wins, else a literal
+/// `[thinking]…[/thinking]` pair, its closer searched after the opener.
 fn split_thinking(
     content: Option<String>,
     reasoning: Option<String>,
@@ -68,22 +65,17 @@ fn split_thinking(
     (None, none_if_empty(&content))
 }
 
-/// [`build_ledger_with_sources`]'s entries alone, for callers that never need the row mapping.
 pub(crate) fn build_ledger(messages: &[ChatMessage]) -> Vec<SessionEntry> {
     build_ledger_with_sources(messages).0
 }
 
-/// Decode the native history messages into the flat ledger plus a parallel `sources` vec
-/// mapping each entry back to the message row that CREATED it: the assistant tool-call frame
-/// for a [`SessionEntry::ToolRound`], the message row for a [`SessionEntry::Message`].
+/// Decode the native history into the flat ledger plus a parallel `sources` vec mapping each entry
+/// back to the row that CREATED it: the tool-call frame for a [`SessionEntry::ToolRound`], the
+/// message row for a [`SessionEntry::Message`]. A stray tool result renders like a message, so
+/// `sources` is NOT the identity.
 ///
-/// Pure and deterministic: each assistant message becomes a regular message (with an
-/// optional thinking block) or a tool round, and each tool result attaches to the first
-/// unmatched call of the nearest preceding tool round; stray results render like a regular
-/// message — so `sources` is NOT the identity.
-///
-/// Contract: `sources` is strictly increasing, and cutting stored rows from `sources[i]` on
-/// removes exactly the entries `i..` — the Sessions page's truncate relies on both.
+/// Contract: `sources` is strictly increasing, and cutting stored rows from `sources[i]` on removes
+/// exactly the entries `i..` — the Sessions page's truncate relies on both.
 pub(crate) fn build_ledger_with_sources(
     messages: &[ChatMessage],
 ) -> (Vec<SessionEntry>, Vec<usize>) {
@@ -111,7 +103,6 @@ pub(crate) fn build_ledger_with_sources(
                             .collect(),
                     });
                 } else {
-                    // No (or an empty) tool-call list: a regular message.
                     let (thinking, body) =
                         split_thinking(content, plaintext_for_display(reasoning.as_ref()));
                     entries.push(SessionEntry::Message {
@@ -154,8 +145,6 @@ pub(crate) fn build_ledger_with_sources(
                 });
             }
         }
-        // A message produces at most one entry, so the delta is that entry's
-        // source row.
         if entries.len() != before {
             sources.push(index);
         }
@@ -163,16 +152,15 @@ pub(crate) fn build_ledger_with_sources(
     (entries, sources)
 }
 
-/// A transcript body parsed for display: its markdown items and the attachments in body
-/// order (drawn as one block above the text, a file row's click revealing it).
+/// A transcript body parsed for display: its markdown items and the attachments in body order
+/// (drawn as one block above the text, a file row's click revealing it).
 pub(crate) struct ParsedBody {
     pub items: Vec<markdown::Item>,
     pub attachments: Vec<media_markers::MediaAttachment>,
 }
 
-/// Per-entry markdown parse for bubble bodies: Message → its content, ToolRound → its
-/// narration; `None` = nothing to render. `workspace` is the root relative marker targets
-/// resolve against — every body follows the same rule whatever role it arrived under.
+/// Per-entry markdown parse: Message → content, ToolRound → narration; `None` = nothing to render;
+/// `workspace` roots the marker targets.
 pub(crate) fn parse_entry_bodies(
     entries: &[SessionEntry],
     workspace: Option<&std::path::Path>,
@@ -190,10 +178,8 @@ pub(crate) fn parse_entry_bodies(
         .collect()
 }
 
-/// The reasoning promoted into a tool round's narration slot, if any: the assistant text
-/// content is empty (whitespace-only counts) while a decoded Reasoning block is present.
-/// Render-only — the ledger is untouched, so empty content stays empty in the history and
-/// in the model replay.
+/// The reasoning promoted into a tool round's narration slot when the assistant text is empty;
+/// render-only, so the ledger and the replay keep their empty text.
 pub(crate) fn promoted_reasoning<'a>(
     narration: Option<&'a str>,
     reasoning: Option<&'a str>,

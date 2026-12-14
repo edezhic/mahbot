@@ -1,20 +1,8 @@
-//! The shared middle of every conversation: the helpers that move a message between a
-//! transport, the persistence layer and the GUI, plus the pieces every transport shares.
-//!
-//! [`contract`] is the interface itself — neutral types, the [`Channel`] trait and the services a
-//! channel is handed, referring to nothing in this product. [`product`] is the product's answer to
-//! it, [`lifecycle`] is the generic machinery that builds, registers and retires whatever transport
-//! is configured, and [`composition`] is the one place a transport is named: it installs that
-//! transport's services, its credential claim and its factory, and serves it. [`registry`] holds
-//! what is live. Everything else here is the middle: broadcast-and-persist fan-out, link enrichment,
-//! reply references, GUI chat history and drafts, and the dispatch of a channel's own control input
-//! ([`dispatch_control_input`]). Not the message routing into an agent
-//! (`crate::agent::message_router`).
-//!
-//! A transport's own code lives in its submodule under this one, and [`composition`] names the one
-//! this product serves. The Bot API server a transport can be served from is a product service
-//! ([`crate::telegram_bot_api`]), because it has its own release stream and its own journal and
-//! outlives every listener.
+//! The shared middle of every conversation: the helpers moving a message between a transport, the
+//! persistence layer and the GUI. [`contract`] is the interface, [`product`] the answer to it,
+//! [`lifecycle`] builds and retires the configured transport, [`composition`] names it, and
+//! [`registry`] holds what is live; the Bot API server is a product service because it outlives
+//! every listener. Not the message routing into an agent (`crate::agent::message_router`).
 
 pub(crate) mod chat_draft;
 pub(crate) mod chat_history;
@@ -39,12 +27,10 @@ pub use enrichment::{LinkBudget, enrich_links, enrich_message};
 pub use registry::{CHANNEL_REGISTRY, ChannelRegistry, channel_registry};
 pub use reply::apply_reply_marker;
 
-/// What one collected burst's parts are joined with: an explicit boundary, so the assistant can
-/// tell two messages apart even when the first ends mid-sentence.
+/// The boundary a collected burst's parts are joined with.
 pub(crate) const GROUP_PART_SEPARATOR: &str = "\n\n--- next message ---\n\n";
 
-/// The one request the assistant receives for a collected burst: the parts in send order with an
-/// explicit boundary between them. A burst of one is its own text, unchanged.
+/// The one request for a collected burst: the parts in send order, boundary-joined.
 #[must_use]
 pub fn compose_group_content(parts: Vec<ChannelMessage>) -> String {
     match <[ChannelMessage; 1]>::try_from(parts) {
@@ -68,26 +54,16 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const CHANNEL_TYPING_REFRESH_INTERVAL_SECS: u64 = 4;
-/// How long the first readiness re-check waits: a relay that is about to register costs the notice
-/// no extra latency, and each following wait doubles towards [`USER_DELIVERY_WAIT_CAP`], so a slow
-/// one costs a handful of reads rather than a poll per tick.
+/// The first readiness re-check's wait; each following one doubles towards
+/// [`USER_DELIVERY_WAIT_CAP`].
 const USER_DELIVERY_WAIT_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
-/// What each following re-check's wait doubles towards.
 const USER_DELIVERY_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long a channel that *is* registered but reports itself not ready may hold a notice before it
-/// is sent anyway: a local relay that failed its start is retried for the life of the process, and a
-/// notice must not be held that long. A transport that has not registered yet is not bounded — that
-/// is a listener preparing what it needs, and the notice it protects is the one that says the
-/// product is back.
+/// How long a registered but not-ready channel may hold a notice: a relay that failed its start
+/// never becomes ready. An unregistered transport is unbounded.
 const USER_DELIVERY_NOT_READY_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Deliver one message on one named channel, falling back to the most recent instance a hot reload
-/// moved past: a credential switch takes the live channel out of the registry for a moment, and
-/// exactly then the owner has to be told what happened.
-///
-/// No one-off channel is constructed when nothing is registered under the name: there is nothing to
-/// send through — such a stand-in would still need a configured token and a served endpoint, and
-/// [`ChannelRegistry::get_or_last`] already covers the hand-over window.
+/// Deliver on one named channel, falling back to the instance a hot reload moved past (a credential
+/// switch briefly unregisters the live one). No stand-in is built when nothing is registered.
 pub async fn send_message(channel: &str, message: &SendMessage) -> anyhow::Result<()> {
     let Some(registered) = channel_registry().get_or_last(channel) else {
         anyhow::bail!("the {channel} channel is not registered");
@@ -98,7 +74,7 @@ pub async fn send_message(channel: &str, message: &SendMessage) -> anyhow::Resul
         .map_err(Into::into)
 }
 
-/// Deliver a plain text reply to one address on one named channel — no agent turn, no chat history.
+/// Deliver a plain text reply to one address — no agent turn, no history.
 pub async fn send_text(
     channel: &str,
     recipient: &str,
@@ -107,20 +83,16 @@ pub async fn send_text(
     send_message(channel, &SendMessage::new(content, recipient)).await
 }
 
-/// Deliver a plain text reply to the address a message carries, on the channel it came from.
+/// Deliver a plain text reply to the address a message carries, on its own channel.
 pub async fn reply_to(message: &ChannelMessage, content: impl Into<String>) -> anyhow::Result<()> {
     send_text(&message.channel, &message.reply_target, content).await
 }
 
-/// Give `message` to the channel it arrived on when that channel answers control input of its own —
-/// a bot command, an action payload, a model picker — and report whether it did.
+/// Give `message` to the channel it arrived on when that channel answers control input, and report
+/// whether it did.
 ///
-/// Only that one channel is asked, never a scan of the registry for a taker: a board command typed
-/// into the GUI must never be read as another transport's. The most recent instance a hot reload
-/// moved past answers too ([`ChannelRegistry::get_or_last`]), so a control input arriving while a
-/// credential is being replaced is handled rather than dropped. `false` — ordinary content, a
-/// button press of no known kind, or a channel fully retired with nothing left to answer with — is
-/// the agent's.
+/// Only that channel is asked, never a registry scan: a board command typed into the GUI must never
+/// be read as another transport's. `false` is the agent's.
 pub async fn dispatch_control_input(message: &ChannelMessage) -> bool {
     match channel_registry().get_or_last(&message.channel) {
         Some(channel) => channel.handle_control(message).await,
@@ -128,28 +100,23 @@ pub async fn dispatch_control_input(message: &ChannelMessage) -> bool {
     }
 }
 
-/// What one fan-out delivery did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
     /// At least one channel took it.
     Delivered,
-    /// The account has no channel that can take a message — no binding, none with an address yet,
-    /// only bindings whose transport has been retired, or only ones whose transport has not come up
-    /// yet. Nothing was attempted, and this is a supported configuration (a dashboard-only install,
-    /// or a notice sent before a listener has finished preparing), not a failure.
+    /// No channel can take it — no binding, none addressed, all retired or not up. Nothing was
+    /// attempted; a supported configuration, not a failure.
     Unbound,
 }
 
 /// Deliver a plain text reply to every channel the account is bound to.
 ///
-/// `Err` only when a send was actually attempted and every attempt failed, or when the store that
-/// names the bindings could not be read; the error names every failure. [`Delivery::Unbound`] is
-/// not one: a notice with nowhere to go is a supported configuration, not a fault.
+/// `Err` only when a send was attempted and every attempt failed, or the bindings' store could not
+/// be read; the error names every failure. [`Delivery::Unbound`] is not one: a notice with nowhere
+/// to go is a supported configuration, not a fault.
 ///
-/// The store and the registry can both be absent while boot is still bringing them up — this is
-/// called from the failure reports of both — so a missing one is named in an error rather than
-/// panicked on. It cannot know whether the owner is reachable before boot finishes, so a caller
-/// running inside boot must have settled reachability itself.
+/// Both store and registry may be absent during boot, so a missing one is an error, not a panic. A
+/// caller running inside boot must have settled reachability itself.
 pub async fn notify_user(user_name: &str, content: impl Into<String>) -> anyhow::Result<Delivery> {
     let Some(store) = crate::users::store_if_ready() else {
         anyhow::bail!("the user store is not running yet");
@@ -158,33 +125,26 @@ pub async fn notify_user(user_name: &str, content: impl Into<String>) -> anyhow:
     notify_bindings(user_name, bindings, content).await
 }
 
-/// Where one binding delivers, as the channel that owns it decides.
+/// Where one binding delivers, as its channel decides.
 enum Address {
-    /// The channel, and the address it produced for this binding.
     Reachable(Arc<dyn Channel>, String),
-    /// The binding holds no address yet — a nickname whose first message has not arrived. Nothing
-    /// was attempted and there is nothing wrong: this is the dashboard-only install's own state.
+    /// No address yet — a nickname whose first message has not arrived; the dashboard-only state.
     Waiting,
-    /// A stored address the channel would not produce one from.
     Unresolved,
-    /// The binding's channel is configured but has not registered yet — its listener is still
-    /// preparing what it needs. A notice waits for it.
+    /// Configured but not registered yet; a notice waits for it.
     Starting,
-    /// The binding's channel is neither live nor configured: its transport has been retired while
-    /// the rows stay in place. Nothing was attempted, nothing will change by waiting, and nothing
-    /// is wrong.
+    /// Neither live nor configured: the transport was retired and the rows stay. Nothing was
+    /// attempted.
     Retired,
 }
 
-/// Resolve one binding to the channel and address it delivers to. The single resolution
-/// [`any_reachable`], [`notify_bindings`], [`wait_for_user_delivery`] and the local mirror all use,
-/// so a caller that spends a one-off notice only where a send can happen asks the same question the
-/// send asks.
+/// Resolve one binding to the channel and address it delivers to — the one resolution every path
+/// here uses.
 fn address_of(user_name: &str, binding: &crate::users::ChannelBinding) -> Address {
     let Some(reply_target) = binding.reply_target.as_deref() else {
         return Address::Waiting;
     };
-    // No registry yet is boot's own ordering: every transport is still coming up.
+    // Boot ordering: every transport is still coming up.
     let Some(registry) = CHANNEL_REGISTRY.get() else {
         return Address::Starting;
     };
@@ -209,10 +169,9 @@ pub fn any_reachable(user_name: &str, bindings: &[crate::users::ChannelBinding])
         .any(|binding| matches!(address_of(user_name, binding), Address::Reachable(..)))
 }
 
-/// Deliver `message` through `channel`, noting that a channel which took it is serving — the one
-/// place a delivery clears the "has not come up yet" memory, so whichever path delivers clears it.
-///
-/// A send that failed after the body reached the owner proves the same thing, so it clears it too.
+/// Deliver through `channel`, noting that a channel which took it is serving — the one place a
+/// delivery clears the "not up yet" memory. A send that failed after the body reached the owner
+/// proves the same.
 pub(crate) async fn deliver(
     channel: &dyn Channel,
     message: &SendMessage,
@@ -228,12 +187,10 @@ pub(crate) async fn deliver(
     result
 }
 
-/// Deliver a plain text notice to every channel one account's bindings name. The bindings are the
-/// caller's, so a caller running inside boot — where the global store is not up yet — can supply
-/// them from the store it already holds.
+/// Deliver a plain text notice to every channel one account's bindings name; boot can supply the
+/// bindings from the store it holds.
 ///
-/// Each binding's address is asked of its channel ([`Channel::resolve_recipient`]) rather than sent
-/// raw: an address is the channel's to produce.
+/// Each address is asked of its channel (`resolve_recipient`) rather than sent raw.
 pub async fn notify_bindings(
     user_name: &str,
     bindings: Vec<crate::users::ChannelBinding>,
@@ -248,15 +205,13 @@ pub async fn notify_bindings(
     for binding in bindings {
         let (channel, recipient) = match address_of(user_name, &binding) {
             Address::Reachable(channel, recipient) => (channel, recipient),
-            // Nothing was attempted and there is nothing wrong: a binding with no address yet is a
-            // supported configuration (a dashboard-only install).
+            // Nothing attempted, nothing wrong: no address is a supported configuration.
             Address::Waiting => continue,
-            // A configured transport still preparing what it needs. Worth one line at the shipped
-            // filter the first time — a relay that never registers is otherwise indistinguishable
-            // from an install that never had one — and nothing per notice after that.
+            // A configured transport still preparing. Worth one line the first time, nothing per
+            // notice after.
             Address::Starting => {
-                // The registry holds the memory: a name is reported once until it serves or its
-                // transport is declared anew.
+                // The registry holds the memory: a name is reported once until it serves or is
+                // declared anew.
                 if channel_registry().note_waiting(&binding.channel) {
                     tracing::info!(
                         user_name,
@@ -266,8 +221,7 @@ pub async fn notify_bindings(
                 }
                 continue;
             }
-            // A retired transport whose rows stay in place: nothing will change by waiting, and
-            // nothing is wrong.
+            // A retired transport whose rows stay: waiting changes nothing.
             Address::Retired => {
                 tracing::debug!(
                     user_name,
@@ -288,17 +242,15 @@ pub async fn notify_bindings(
         match deliver(channel.as_ref(), &message).await {
             Ok(_) => delivered = true,
             Err(failure) => {
-                // A body that reached the owner is delivery even when the send then failed — the
-                // same reading `deliver` takes of the same signal — so the failure is logged, not
-                // reported to the caller as "nobody was told".
+                // A body that reached the owner is delivery even if the send then failed: log it,
+                // do not report "nobody was told".
                 delivered |= failure.delivered;
                 failures.push(format!("{}: {failure}", binding.channel));
             }
         }
     }
     if delivered {
-        // One channel taking it is the notice delivered; the rest is worth a line in the log, not
-        // an error the caller has to read as "nobody was told".
+        // One channel taking it is the notice delivered; the rest is a log line.
         if !failures.is_empty() {
             tracing::debug!(
                 user_name,
@@ -317,18 +269,12 @@ pub async fn notify_bindings(
     )
 }
 
-/// Wait until every channel the account is bound to can deliver, then send. `false` only when
-/// shutdown ended the wait — a channel not up yet is no fault, so the caller sends nothing and
-/// keeps its place.
+/// Wait until every channel the account is bound to can deliver, then send; `false` only when
+/// shutdown ended the wait — the caller sends nothing and keeps its place.
 ///
-/// A binding whose transport is configured but has not registered yet is waited for as long as that
-/// takes: its listener installs and starts what it needs first, and losing the notice there is the
-/// regression this wait exists to prevent. A channel that *is* registered but reports itself not
-/// ready ([`Channel::is_ready`]) is waited for at most [`USER_DELIVERY_NOT_READY_LIMIT`], because a
-/// relay that failed its start never becomes ready and a notice must not be held for the life of the
-/// process. A binding that cannot become deliverable by waiting at all — no address yet, an address
-/// its channel refuses, a retired transport — is not waited for: the send reports what it could not
-/// reach.
+/// An unregistered transport is waited for as long as it takes. A registered but not-ready channel
+/// is waited for at most [`USER_DELIVERY_NOT_READY_LIMIT`]; a binding that cannot become
+/// deliverable is not waited for.
 pub async fn wait_for_user_delivery(user_name: &str) -> bool {
     let mut wait = USER_DELIVERY_WAIT_FIRST;
     let mut not_ready_until = None;
@@ -336,9 +282,8 @@ pub async fn wait_for_user_delivery(user_name: &str) -> bool {
     loop {
         let blocker = match delivery_blocker(user_name).await {
             Ok(blocker) => blocker,
-            // A store that cannot be read says nothing about readiness, so it is bounded like a
-            // relay that never becomes ready rather than holding the notice for the life of the
-            // process — and it is said once, not once per re-check.
+            // A store that cannot be read says nothing about readiness: bounded like a relay that
+            // never becomes ready, and said once.
             Err(error) => {
                 if !read_failure_reported {
                     read_failure_reported = true;
@@ -353,7 +298,7 @@ pub async fn wait_for_user_delivery(user_name: &str) -> bool {
         };
         match blocker {
             Blocker::Ready => return true,
-            // A transport that has not registered yet is coming up: wait as long as that takes.
+            // An unregistered transport is coming up: wait as long as that takes.
             Blocker::ComingUp => {}
             Blocker::NotReady => {
                 let limit = *not_ready_until.get_or_insert_with(|| {
@@ -371,28 +316,21 @@ pub async fn wait_for_user_delivery(user_name: &str) -> bool {
     }
 }
 
-/// What one readiness reading is still waiting for.
 enum Blocker {
-    /// Every binding that can take a message can take it now.
     Ready,
-    /// A configured transport has not registered yet.
     ComingUp,
-    /// A registered channel reports it cannot send yet.
     NotReady,
 }
 
-/// One reading of what [`wait_for_user_delivery`] waits on: re-asked rather than signalled, because
-/// a local relay reports itself ready without knowing who is waiting. The bindings' read is the one
-/// fallible part — a store that is not answering is reported, not mistaken for a transport that is
-/// coming up.
+/// One reading of what [`wait_for_user_delivery`] waits on, re-asked rather than signalled because
+/// a local relay reports ready without knowing who waits. A store that is not answering is
+/// reported, not mistaken for a transport coming up.
 async fn delivery_blocker(user_name: &str) -> anyhow::Result<Blocker> {
     let Some(store) = crate::users::store_if_ready() else {
         return Ok(Blocker::ComingUp);
     };
     let bindings = store.get_user_channels(user_name).await?;
-    // The resolution the send itself uses: only a binding whose channel produced an address can be
-    // waited on. One that cannot — no address yet, an address its channel refuses, a transport
-    // retired — does not become deliverable by waiting.
+    // Only a binding whose channel produced an address can be waited on.
     let mut blocker = Blocker::Ready;
     for binding in &bindings {
         match address_of(user_name, binding) {
@@ -404,14 +342,12 @@ async fn delivery_blocker(user_name: &str) -> anyhow::Result<Blocker> {
     Ok(blocker)
 }
 
-/// The claims installed at boot, one per channel ([`contract::CredentialOwner`]): the one mechanism
-/// that answers "which channel owns this key". Installed before any listener exists — a credential
-/// has to be checkable exactly when the first one is being saved — and it outlives every reload.
+/// The claims installed at boot, one per channel: the one answer to "which channel owns this key",
+/// in place before any listener exists.
 static CREDENTIAL_OWNERS: std::sync::Mutex<Vec<CredentialOwner>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Install a channel's claim on the keys it owns. Idempotent: a channel that installs twice (a
-/// second boot, a test) keeps one claim, the latest.
+/// Install a channel's claim on the keys it owns; idempotent, the latest wins.
 pub fn install_credential_owner(owner: CredentialOwner) {
     let mut owners = CREDENTIAL_OWNERS.lock().unwrap_poison();
     match owners.iter_mut().find(|held| held.channel == owner.channel) {
@@ -420,7 +356,7 @@ pub fn install_credential_owner(owner: CredentialOwner) {
     }
 }
 
-/// The installed claim naming `key`, cloned out so the caller can await without the lock.
+/// The installed claim naming `key`, cloned out of the lock.
 fn installed_owner_of(key: &str) -> Option<CredentialOwner> {
     CREDENTIAL_OWNERS
         .lock()
@@ -430,20 +366,19 @@ fn installed_owner_of(key: &str) -> Option<CredentialOwner> {
         .cloned()
 }
 
-/// The first stored value among the keys a claim owns, read from `config`. The claim names the
-/// keys, so nothing here knows a transport.
+/// The first stored value among a claim's keys.
 fn claim_value(config: &crate::config::ConfigData, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|key| crate::config::trimmed_or_none(config.get_string_field(key)?))
 }
 
-/// The claim installed under `name`, cloned out so a caller can await without the lock.
+/// The claim installed under `name`, cloned out of the lock.
 fn installed_claim(owners: &[CredentialOwner], name: &str) -> Option<CredentialOwner> {
     owners.iter().find(|owner| owner.channel == name).cloned()
 }
 
-/// The claim `name` installed, and the credential it has stored — the first value among the keys
-/// that claim owns. `None` when nothing claims `name`, or when the claim's keys hold nothing.
+/// The claim `name` installed and the credential it stores; `None` when nothing claims it or its
+/// keys are empty.
 fn stored_claim(
     owners: &[CredentialOwner],
     config: &crate::config::ConfigData,
@@ -454,23 +389,21 @@ fn stored_claim(
     Some((owner, value))
 }
 
-/// The credential the channel `name` has stored, for a channel that asks what it was configured
-/// with. `None` before the composition root has installed the claim — a channel is never built
-/// that early in production, and a harness that builds one has to install it first.
+/// The credential the channel `name` has stored; `None` before the composition root installs the
+/// claim.
 #[must_use]
 pub(crate) fn stored_credential(name: &str) -> Option<String> {
     let owners = CREDENTIAL_OWNERS.lock().unwrap_poison();
     stored_claim(&owners, &crate::config::CONFIG.snapshot(), name).map(|(_, value)| value)
 }
 
-/// Check the credential the channel `name` has stored through its own claim — the check a save
-/// passes, asked before a listener is rebuilt on that value.
+/// Check the channel `name`'s stored credential through its own claim — the check a save passes.
 pub(crate) async fn validate_stored_credential(name: &str) -> anyhow::Result<()> {
     let (owner, value) = {
         let owners = CREDENTIAL_OWNERS.lock().unwrap_poison();
         let owner = installed_claim(&owners, name)
             .ok_or_else(|| anyhow::anyhow!("the {name} channel has no credential configured"))?;
-        // The keys are the claim's, so the refusal can name what is missing without this module
+        // The keys are the claim's, so the refusal names what is missing without this module
         // knowing a transport.
         let value =
             claim_value(&crate::config::CONFIG.snapshot(), owner.keys).ok_or_else(|| {
@@ -484,18 +417,14 @@ pub(crate) async fn validate_stored_credential(name: &str) -> anyhow::Result<()>
     (owner.validate)(value).await.map(|_| ())
 }
 
-/// Whether a channel owns `key` — the one question a config write asks before it treats a value as
-/// a credential rather than a plain setting.
+/// Whether a channel owns `key` — what a config write asks before treating a value as a credential.
 #[must_use]
 pub fn owns_credential(key: &str) -> bool {
     installed_owner_of(key).is_some()
 }
 
-/// Check a credential before it is stored, through the installed claim on the key. `Ok(None)` when
-/// nothing owns the key.
-///
-/// The claim is installed at boot, before any listener exists, so the first credential an
-/// installation saves is checked too — the one save that has no live channel to ask.
+/// Check a credential before it is stored, through the installed claim on the key; `Ok(None)` when
+/// nothing owns it.
 pub async fn validate_credential(key: &str, value: &str) -> anyhow::Result<Option<String>> {
     let Some(owner) = installed_owner_of(key) else {
         return Ok(None);
@@ -503,13 +432,9 @@ pub async fn validate_credential(key: &str, value: &str) -> anyhow::Result<Optio
     (owner.validate)(value.to_string()).await.map(Some)
 }
 
-/// Tell the channel that owns a key that its stored value changed, so it is rebuilt on the new
-/// value. `Ok(false)` when nothing owns it, or when the owner has no live channel yet — the first
-/// save of all, which has nothing to restart.
-///
-/// The rebuild is the composition root's (`lifecycle::restart`): a listener cannot replace
-/// itself, because a fresh intake claim is what makes the replacement take over what the run it
-/// replaced left held.
+/// Tell the channel that owns a key that its stored value changed, so it is rebuilt; `Ok(false)`
+/// when nothing owns it or no live channel exists. A listener cannot replace itself: the rebuild is
+/// the composition root's (`lifecycle::restart`).
 pub fn restart_owner_of(key: &str) -> anyhow::Result<bool> {
     let Some(owner) = installed_owner_of(key) else {
         return Ok(false);
@@ -524,18 +449,12 @@ pub fn restart_owner_of(key: &str) -> anyhow::Result<bool> {
     lifecycle::restart(owner.channel)
 }
 
-/// Mirror a message a user typed on a local surface — the GUI, the voice pipeline, the command
-/// line — to the other channels the same account is bound to, as a quote, before enrichment, so the
-/// original typed text is preserved (pre-link-summary, pre-transcription).
+/// Mirror a message typed on a local surface (GUI, voice, command line) to the account's other
+/// channels as a quote, before enrichment, so the typed text is preserved.
 ///
-/// Only local sources mirror: they can never come from a remote channel, so accepting them cannot
-/// create an echo loop. Empty messages, media-only messages, and accounts with no other binding are
-/// skipped silently, and **all** of an account's other bindings get the quote.
-///
-/// Media markers are stripped so no raw marker syntax reaches the quote, and a message that is
-/// nothing but media is skipped — unless it carries a [`ReplyReference`], which leads as a `↩
-/// {author}: {snippet}` line even then. `<blockquote>` is the quote form the product's own surfaces
-/// render, so the same string reads as a quote in the GUI and in a chat.
+/// Only local sources mirror, so no echo loop. Empty messages are skipped, and so is a media-only
+/// one unless it carries a [`ReplyReference`], which leads as a `↩ {author}: {snippet}` line; media
+/// markers are stripped. `<blockquote>` is the quote form the product's own surfaces render.
 pub async fn mirror_to_user_channels(message: &ChannelMessage) {
     if !matches!(message.channel.as_str(), "gui" | "voice")
         && message.channel != crate::cli::CHANNEL
@@ -579,13 +498,13 @@ pub async fn mirror_to_user_channels(message: &ChannelMessage) {
         if binding.channel == message.channel {
             continue;
         }
-        // The same resolution a notice asks for: the channel, and the address it produces.
+        // The same resolution a notice asks for: the channel and the address it produces.
         let Address::Reachable(channel, recipient) = address_of(&message.user_name, &binding)
         else {
             continue;
         };
-        // The quote is already marker-free, so an empty root list cannot turn the user's own text
-        // into a "Could not send ..." refusal.
+        // The quote is marker-free, so an empty root list cannot turn the user's text into a
+        // refusal.
         let quote = SendMessage::new(quoted.clone(), recipient.clone());
         if let Err(error) = deliver(channel.as_ref(), &quote).await {
             tracing::error!(
@@ -598,15 +517,9 @@ pub async fn mirror_to_user_channels(message: &ChannelMessage) {
     }
 }
 
-/// Broadcast an agent response to CHAT_BROADCAST for live GUI display and persist it to
-/// chat_history. The canonical entry point for all agent responses: the delivery paths in
-/// [`crate::agent::message_router`] and the voice pipeline's notice in `crate::audio::voice`.
-///
-/// No speech happens here or on any event this broadcasts: the only way the product speaks is
-/// the admin Assistant's `say` tool, which calls `crate::speech::synth` itself.
-///
-/// Primitive fields rather than [`crate::channels::SendMessage`], so the per-agent consumer loop
-/// can call it with a [`crate::users::UserRecord`].
+/// Broadcast an agent response to CHAT_BROADCAST and persist it to chat_history — the canonical
+/// entry point for every agent response. Nothing speaks here: only the admin `say` tool does.
+/// Primitive fields so the per-agent loop can pass a `UserRecord`.
 pub(crate) async fn broadcast_and_persist_agent_response(
     user_name: &str,
     channel: &str,
@@ -647,10 +560,9 @@ pub(crate) async fn broadcast_and_persist_agent_response(
         .await;
 }
 
-/// Send a [`ChatEvent::Message`] to the broadcast channel — the single shared entry point for
-/// every message broadcast (typing indicators go straight to the channel), so construction stays
-/// consistent. The caller generates a stable [`message_id`] and [`timestamp`] if it must
-/// correlate the broadcast with a persist.
+/// Send a [`ChatEvent::Message`] to the broadcast channel — the single entry point for every
+/// message broadcast. A caller that must correlate the broadcast with a persist generates a stable
+/// [`message_id`] and [`timestamp`].
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn broadcast_chat_event(
     message_id: &str,
@@ -682,11 +594,9 @@ pub(crate) fn broadcast_chat_event(
     }
 }
 
-/// Normally the pre-enrichment `original` text (avoiding the large data URIs image enrichment
-/// produces), but the data-URI-stripped `enriched` content when the original carried a marker for
-/// an inbound attachment — those markers name temp files the daemon deletes right after enrichment.
-///
-/// A hand-typed audio marker names no inbound attachment, so it is kept as written.
+/// Normally the pre-enrichment `original`, but the stripped `enriched` content when the original
+/// carried an inbound-attachment marker naming a temp file the daemon deletes. A hand-typed audio
+/// marker is kept.
 #[must_use]
 pub fn persist_content(original: &str, enriched: &str) -> String {
     if has_inbound_temp_marker(original) {
@@ -696,12 +606,9 @@ pub fn persist_content(original: &str, enriched: &str) -> String {
     }
 }
 
-/// Broadcast an incoming user message to the GUI and persist it to chat_history, mirroring it to
-/// the account's other channels in parallel. `broadcast_content` is the enriched text sent to the
-/// GUI; `content_for_history` is what is stored and mirrored — callers derive it with
-/// [`persist_content`]. The GUI bubble is broadcast synchronously before the async persist +
-/// mirror join begins. Forwards [`ChannelMessage::optimistic_id`] so the GUI can replace its
-/// optimistic bubble with the real one.
+/// Broadcast an incoming user message to the GUI and persist it, mirroring it to the account's
+/// other channels. `content_for_history` is what is stored and mirrored (see [`persist_content`]);
+/// the GUI bubble goes out first. Forwards [`ChannelMessage::optimistic_id`].
 pub async fn broadcast_and_persist_incoming_message(
     msg: &ChannelMessage,
     broadcast_content: &str,
@@ -779,29 +686,23 @@ pub fn spawn_scoped_typing_task(
     })
 }
 
-/// Log a typing task's crash. Cancellation belongs to the caller: cancel the token the task was
-/// spawned with, then await this.
+/// Log a typing task's crash; cancel the token first.
 pub async fn stop_typing(handle: tokio::task::JoinHandle<()>) {
     if let Err(error) = handle.await {
         tracing::error!("Typing task crashed: {error}");
     }
 }
 
-/// The GUI channel — always registered, even in dashboard-only mode.
-///
-/// Unlike a transport's async listener loop, this uses an internal mpsc pair: the Iced UI pushes
-/// `ChannelMessage` values into `GUI_MESSAGE_TX`, and `listen()` reads them from the paired
-/// receiver, forwarding each into the shared pipeline `tx`. `send()` is pure transport (a no-op):
-/// outgoing responses are broadcast and persisted centrally by
-/// [`broadcast_and_persist_agent_response`].
+/// The GUI channel — always registered, even dashboard-only. The UI pushes into `GUI_MESSAGE_TX`
+/// and `listen()` forwards from the paired receiver; `send()` is a no-op, since responses are
+/// broadcast and persisted centrally by [`broadcast_and_persist_agent_response`].
 pub struct GuiChannel {
-    /// The internal receiver, stored so `listen()` can consume it.
     gui_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<ChannelMessage>>>,
 }
 
 impl GuiChannel {
-    /// Returns `(Self, gui_tx)`. The caller must store `gui_tx` in `GUI_MESSAGE_TX`, register this
-    /// channel in the registry, and call `listen(tx)`.
+    /// Returns `(Self, gui_tx)`; the caller stores `gui_tx`, registers this channel and calls
+    /// `listen(tx)`.
     #[must_use]
     pub fn new() -> (Self, mpsc::UnboundedSender<ChannelMessage>) {
         let (gui_tx, gui_rx) = mpsc::unbounded_channel::<ChannelMessage>();
@@ -814,15 +715,13 @@ impl GuiChannel {
 
 #[async_trait]
 impl Channel for GuiChannel {
-    /// Pure transport — broadcast and persistence are handled centrally by
-    /// [`broadcast_and_persist_agent_response`].
+    /// Pure transport — broadcast and persistence are central.
     async fn send(&self, _message: &SendMessage) -> Result<SendOutcome, SendFailure> {
         Ok(SendOutcome::default())
     }
 
     async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
-        // Take the receiver from the internal mutex: after this we own it and can drop the &self
-        // reference.
+        // Take the receiver from the internal mutex: after this we own it.
         let mut gui_rx = self
             .gui_rx
             .lock()
@@ -850,15 +749,10 @@ impl Channel for GuiChannel {
     }
 }
 
-// VoiceChannel: the transport for the voice pipeline, its only producer — the pipeline runs on
-// every platform, so the `"voice"` channel name always resolves.
+// VoiceChannel: the transport for the voice pipeline, its only producer; the pipeline runs on every
+// platform, so the name always resolves.
 
-/// Registered so routing can resolve the `"voice"` channel name when delivering agent responses.
-///
-/// There is no outbound voice transport: responses are broadcast to the GUI and persisted by the
-/// standard delivery path, so `send()` is a no-op like [`GuiChannel`]. The voice pipeline runs
-/// its own mic-capture loop, and a recording's transcript never arrives through a channel
-/// listener: it joins the Home composer's message, delivered on the GUI channel.
+/// Registered so routing can resolve `"voice"`; `send()` is a no-op like [`GuiChannel`].
 struct VoiceChannel;
 
 #[async_trait]
@@ -876,11 +770,8 @@ impl Channel for VoiceChannel {
     }
 }
 
-/// Register the transports that are always present, whatever the configuration: today that is the
-/// voice pipeline's channel, so the `"voice"` name always resolves.
-///
-/// Called from `init_message_pipeline`, before the configured transports are started; the registry
-/// must already exist.
+/// Register the transports that are always present: today the voice channel. Called from
+/// `init_message_pipeline`; the registry must already exist.
 pub fn register_global() {
     let channel: Arc<dyn Channel> = Arc::new(VoiceChannel);
     channel_registry().register(channel);
@@ -890,8 +781,7 @@ pub fn register_global() {
 mod tests {
     use super::*;
 
-    /// An account name no test binds: these tests only ever read the shared user store, so a name
-    /// nothing has written is the whole fixture.
+    /// An account name no test binds: these tests only read the shared user store.
     const UNBOUND_ACCOUNT: &str = "nobody-is-bound-here";
 
     /// An account bound to the stub that takes the body and then fails.
@@ -900,19 +790,17 @@ mod tests {
     /// The transport the [`ReadyChannel`] stub stands in for.
     const COMING_UP_CHANNEL: &str = "coming-up";
 
-    /// The key the test-only claim below owns — never a key the product owns, so the transport's
-    /// claim stays untouched. The checks that install it never read the configuration.
+    /// The test-only key the claim below owns, never a product key.
     const TEST_CLAIM_KEY: &str = "test_claim_key";
 
-    /// Two real configuration fields, in priority order, for a claim that is read through the
-    /// configuration: a claim's keys are configuration keys, so a fixture cannot invent one.
+    /// Two real configuration fields, in priority order: a claim's keys are configuration keys.
     const TEST_CLAIM_CONFIG_KEYS: [&str; 2] = [
         crate::config::CONFIG_KEY_PROVIDER_KEY,
         crate::config::CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
     ];
 
-    /// Install a claim under a key nothing else claims, so a check is exercised without touching
-    /// the transport's own.
+    /// Install a claim under a key nothing else claims, so a check runs without touching the
+    /// transport's own.
     fn install_test_claim() {
         install_credential_owner(CredentialOwner::new(
             "test-claim",
@@ -921,8 +809,8 @@ mod tests {
         ));
     }
 
-    /// An account with no binding has nowhere to deliver to, and that is a supported configuration
-    /// — a dashboard-only install — so the fan-out says so instead of failing.
+    /// No binding means nowhere to deliver — a supported configuration, so the fan-out says so
+    /// instead of failing.
     #[tokio::test]
     #[serial_test::serial(channel_registry)]
     async fn notify_user_answers_unbound_for_an_account_with_no_binding() {
@@ -934,8 +822,7 @@ mod tests {
         );
     }
 
-    /// A send that failed after the body reached the owner is delivery, not "nobody was told": the
-    /// failure is worth a line in the log, not an error the caller reports as unreachable.
+    /// A send that failed after the body reached the owner is delivery, not "nobody was told".
     #[tokio::test]
     #[serial_test::serial(channel_registry)]
     async fn notify_user_answers_delivered_when_the_body_reached_the_owner() {
@@ -967,9 +854,7 @@ mod tests {
         registry.unregister_if(&registry.get(COMING_UP_CHANNEL).expect("just registered"));
     }
 
-    /// A channel that is ready and resolves any address: enough for a delivery wait. `delivers`
-    /// picks whether its send succeeds — one that fails after the body reached the owner is serving
-    /// all the same.
+    /// A ready channel that resolves any address; `delivers` picks whether its send succeeds.
     struct ReadyChannel {
         delivers: bool,
     }
@@ -994,9 +879,8 @@ mod tests {
         }
     }
 
-    /// The credential a channel reads is the one its own claim names, read by that claim's keys: a
-    /// name nothing claims reads nothing, and a claimed one reads its first stored key and is
-    /// checked on it.
+    /// The credential a channel reads is the one its claim names; a claimed one reads its first
+    /// stored key and is checked on it.
     #[tokio::test]
     async fn a_channels_credential_comes_through_its_own_claim() {
         let claim = CredentialOwner::new("test-claim", &TEST_CLAIM_CONFIG_KEYS, |value| {
@@ -1020,8 +904,7 @@ mod tests {
         );
     }
 
-    /// A key nothing claims is not checked at all; a claimed one is checked through its claim,
-    /// which exists before any listener does.
+    /// A key nothing claims is not checked; a claimed one is checked through its claim.
     #[tokio::test]
     #[serial_test::serial(credential_owners)]
     async fn validate_credential_asks_only_the_installed_claim() {
@@ -1038,10 +921,8 @@ mod tests {
         );
     }
 
-    /// A channel that has not come up yet is reported once at the shipped filter, and anything that
-    /// proves it is serving clears the entry — a delivery on it, its listener registering, its
-    /// transport declared anew — so a channel that goes away again is reported again rather than
-    /// being silent for the rest of the process's life.
+    /// A channel that has not come up is reported once at the shipped filter; anything proving it
+    /// serves clears the entry, so a channel that goes away is reported again.
     #[tokio::test]
     #[serial_test::serial(channel_registry)]
     async fn a_channel_waiting_to_come_up_is_reported_once() {

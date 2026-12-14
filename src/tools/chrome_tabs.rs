@@ -1,114 +1,44 @@
-//! Closing the browser tabs one chrome session created — straight from the browser's extension,
-//! never from chrome-use's endpoint-bound record.
+//! Closing the browser tabs one chrome session created — through the extension's own ledger, never
+//! through chrome-use's endpoint-bound `.created-targets.json`. Names are whatever a caller
+//! recorded, matched exactly against live tab-group titles.
 //!
-//! The names this module is handed are the physical session names the product mints (`agent-tab-<12
-//! hex>-<tab>`), but it assumes nothing about their shape: whatever a caller recorded is what it
-//! looks for, matched exactly against the live tab-group titles.
+//! chrome-use's per-session record is bound to the relay endpoint it was written under: re-mint it
+//! (Chrome restart, re-pairing, extension re-install) and a `session stop` through it closes
+//! nothing, while the extension's `ownedTabs` ledger is endpoint-independent. `tabs.remove` refuses
+//! the WHOLE call unless every id is one the extension holds: the ledger decides which ids may be
+//! asked for, the exact title match ([`group_ids_titled`]) what is asked for, and closure is
+//! verified from the browser's own answers ([`verify`]).
 //!
-//! ## Why the extension ledger, not chrome-use's `.created-targets.json`
-//!
-//! chrome-use's per-session record (`~/.chrome-use/<session>.created-targets.json`) is bound to the
-//! relay endpoint it was written under: re-mint that endpoint — a Chrome restart, a re-pairing, an
-//! extension re-install — and it points at a browser that no longer exists, so a `session stop`
-//! routed through it closes nothing. The extension's own ledger (`ownedTabs`) is independent of any
-//! endpoint, so it is the only durable record of which ids the extension will remove.
-//!
-//! ## What makes the removal safe
-//!
-//! `tabs.remove` is the extension's allow-listed door, and it refuses the WHOLE call unless every
-//! id handed to it is one it holds (agent-created or adopted tabs only). A close is backed by two
-//! things: the ledger decides which ids may be asked for at all, and the exact title match decides
-//! what is asked for ([`group_ids_titled`]). The call's exit status is never proof: closure is
-//! verified from the browser's own answers, read exactly as [`plan_removal`] read them before it.
-//!
-//! ## The session these reads run in
-//!
-//! An `extension call` goes through a chrome-use session, and a call naming none gets one derived
-//! from the working directory — a name no product rule owns, whose daemon opens an `about:blank`
-//! group in the owner's real browser. Every call here therefore names a session, and the choice
-//! ([`close_sessions`]) keeps the product from opening anything of its own: a tab group lives in
-//! the Chrome profile its session is pinned to, so the close runs one pass per profile and each
-//! pass reads through one of that profile's own names — a name the work already has, so a live
-//! session brings no new page. A name whose daemon chrome-use had recycled is started by the call
-//! and opens the page it works in inside that session's group; that group is the one the pass
-//! closes, so the close removes the page again — except the protected-namespace case below.
-//!
-//! [`OWN_SESSION`] is what is left for a pass with no name to borrow, and such a pass lets it go
-//! ([`release_own_session`]) through the same connection-independent route a run's tabs are closed
-//! by, so a re-minted endpoint cannot strand it; a let-go that route cannot confirm is queued for
-//! the caller's let-go step, which asks the session's graceful `session stop` — the route that
-//! closes the tabs a session created even when the ledger no longer reaches them.
+//! A call naming no session gets one derived from the working directory, whose daemon opens an
+//! `about:blank` group in the owner's real browser. Every call here names a session: one pass per
+//! Chrome profile, each reading through a name the work already has. [`OWN_SESSION`] is the
+//! fallback for a pass with nothing to borrow ([`release_own_session`]).
 //!
 //! ## Honest limits
 //!
-//! - A browser side with no ownership door — no extension in the driving profile, one disabled, or
-//!   an ab-connect older than the capability — has no `extension state` / `extension call` route;
-//!   the only one left is chrome-use's `session stop` by name, which this module falls back to when
-//!   it can establish the gap. That route's only verdict is the helper's own report that the session
-//!   is stopped (see [`stop_by_name`]), and every failure it reports stays a retry. What is lost is
-//!   the sweep's side: nothing can enumerate the groups, so a leftover no record names is out of
-//!   reach — a host-level gap the caller reports once ([`ownership_door_missing`]). A relay merely
-//!   unreachable (Chrome closed, extension restarting) is NOT that gap: names stay retries.
-//! - Where a tab is grouped is chrome-use's rule. Since 1.5.243 agent tabs live in one group per
-//!   project root, titled `✦ <project>` and shared by every session of it — not the per-session
-//!   groups this route matches. On such a browser no live title carries a session name, so every
-//!   recorded name settles as already gone and an ended run's leftovers go to chrome-use's own idle
-//!   cleanup. The agent tail names that shared group ([`crate::tools::chrome_groups`]) but leaves a
-//!   group titled after its session alone, so it never takes a title these routes can match.
-//! - A group renamed in Chrome is invisible here — the match is exact on the recorded name. A rename
-//!   that KEEPS [`crate::tools::chrome::AGENT_TAB_PREFIX`] is still reclaimed by the release
-//!   module's sweep (it enumerates live titles); a name that leaves the prefix is left alone rather
-//!   than guessed at, since nothing ties those tabs to a session any more.
-//! - Ownership is per tab and lives only in the installed extension: one updated or re-installed
-//!   since the tabs were created no longer holds them, so those tabs are reported as unclosable
-//!   rather than guessed at.
-//! - The ledger is a list of ids and nothing else, so this route cannot tell a tab the session
-//!   CREATED from one the relay merely ADOPTED — chrome-use marks a re-owned leftover adopted, and
-//!   the extension holds "agent-created or adopted tabs only", while `parse_owned_tabs` gets no
-//!   ownership kind to filter on. What keeps the close off the owner's own tabs is therefore its
-//!   scope, not a kind: the exact title of a group this product minted, and only ids the extension
-//!   already holds. A tab the agent took over by hand through chrome-use's `tab adopt` would be
-//!   closed with its session's, and so would one the owner drags into an agent group the relay then
-//!   adopts; both are accepted residuals, named here rather than filtered on a kind that does not
-//!   travel.
-//! - A close of an ended run's tabs that the browser answered and left standing is a `Retry` with a
-//!   [`RetryLeg::LeftOpen`] leg, never a verdict from one pass (see that leg and
-//!   [`remove_answered`]); every other failure proves nothing and stays [`RetryLeg::Silent`]. The
-//!   caller counts those answers per ended run and concludes its names unclosable once the browser
-//!   answered that way its policy's number of times — reported with the run and dropped from its
-//!   record, though the reclaim sweep examines such a group again at its own cadence, so a browser
-//!   that recovered (a restarted extension with a fresh ledger, a `tabs.remove` that now goes
-//!   through) still gets it closed.
-//! - A mis-shaped element in any of the three envelope reads (`tabGroups.query` group without an
-//!   integer `id` or string `title`, `tabs.query` element without an integer `groupId`, a
-//!   non-integer `ownedTabs` entry) makes that whole answer unreadable ([`parse_live_groups`] /
-//!   [`parse_tabs_by_group`] / [`parse_owned_tabs`]) — one fact about the host, not a per-name
-//!   silence, so the caller files one de-duplicated host-level notice ([`saw_unreadable_answer`]).
-//!   On a host with the ownership door, every name that read would have settled stays a retry — the
-//!   safe direction (a dropped element would read as a group that is gone); a door-less host takes
-//!   [`fallback_outcomes`]' `session stop` for a failed plan read. An unreadable answer to the
-//!   removal or a `session stop` is deliberately not latched: neither settles a name by itself, so
-//!   such a name stays a retry with a `debug!` line, a later pass asking again.
-//! - A borrowed read session that is WEDGED — daemon registered but not answering — leaves every
-//!   read of that pass a failure that settles nothing, so nothing is settled or stopped, the names
-//!   stay retries, and the next pass borrows the same name. What clears it is chrome-use's own
-//!   replacement of an unreachable worker on the next browser command through that session, not
-//!   this product: this route never stops a session a run may own, which would be a second route to
-//!   the same end.
-//! - The one page any read here can add is chrome-use's own: a call that starts a session whose
-//!   daemon had been recycled opens the page it then works in. In a borrowed session it lands in
-//!   that session's group, which the record holding the name closes — EXCEPT while that namespace
-//!   is protected (its run holds it again, or a resumable job claims it), when the page waits inside
-//!   that run's group for a later pass, and except when the extension's ledger no longer holds it,
-//!   when that close reports an unclosable leftover instead of dropping it. A pass that stops a name
-//!   only to read again ([`confirm_unclosable`]) mints one such page in the session it restarted:
-//!   the name settles gone and the let-go step stops the session right after, or it is concluded
-//!   unclosable — the record dropped with the leftover reported, and the page it left is a live
-//!   `agent-tab-*` group no run or record claims, which the reclaim sweep closes at its next ask
-//!   while the ledger holds it.
-//! - A pass with no name to borrow at all — the sweep armed for a leftover no record names, while no
-//!   queued or parked record carries one either — reads in [`OWN_SESSION`] and shows its scratch
-//!   group, let go by the same pass: rare, driven by a real leftover rather than a timer.
+//! - No ownership door (no extension, one disabled, an older ab-connect) leaves only chrome-use's
+//!   `session stop` by name ([`stop_by_name`]): its sole verdict is the helper's report, every
+//!   failure stays a retry, and nothing can enumerate groups — a host-level gap reported once
+//!   ([`ownership_door_missing`]). An unreachable relay is NOT that gap.
+//! - chrome-use groups agent tabs per project root (`✦ <project>`), so no live title carries a
+//!   session name and every recorded name settles as gone. The match is exact, so a renamed group
+//!   is invisible here; a rename that keeps [`AGENT_TAB_PREFIX`] is still reclaimed by the release
+//!   module's sweep.
+//! - Ownership lives only in the installed extension, so tabs an updated or re-installed one no
+//!   longer holds are reported unclosable, never guessed at.
+//! - The ledger is ids only, so created and adopted tabs cannot be told apart. Scope — a title this
+//!   product minted, ids the extension holds — is what keeps the close off the owner's own tabs.
+//! - A close the browser answered and left standing is [`RetryLeg::LeftOpen`]; every other failure
+//!   stays [`RetryLeg::Silent`], and the caller concludes unclosable only after its policy's count
+//!   of those.
+//! - A mis-shaped element in any envelope read makes that whole answer unreadable
+//!   ([`parse_live_groups`] / [`parse_tabs_by_group`] / [`parse_owned_tabs`]): one host-level fact,
+//!   filed once ([`saw_unreadable_answer`]), and every name it would settle stays a retry.
+//! - A wedged borrowed session fails every read of the pass, and chrome-use replaces the worker
+//!   itself. This route never stops a session a run may own; the one page a read can add is
+//!   chrome-use's own, closed with its group unless that namespace is protected or the ledger lost
+//!   it.
+//! - A pass with no name to borrow reads in [`OWN_SESSION`], shown and let go in that pass.
 
 use super::chrome_daemon::{ExtensionState, NoVerdict, extension_state_from, run_cli_json_at};
 use crate::tools::chrome::AGENT_TAB_PREFIX;
@@ -122,48 +52,36 @@ use tracing::debug;
 const TAB_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The share of a pass one phase of three browser reads is owed, each allowed [`TAB_READ_TIMEOUT`].
-/// Two phases have this shape: the planning reads ([`read_live_groups`], [`read_ownership`]) and
-/// [`confirm_unclosable`]'s deciding reads. It gives its stops only what the pass has left beyond
-/// this share, so one stop cannot starve reads that decide for every name — and a pass already past
-/// its planning, removal and verification reads spawns no stop, so those names stay retries. The
-/// fallback a failed plan read takes ([`fallback_outcomes`]: one `extension status` read plus a
-/// `session stop` per name) is bounded by the pass deadline, not this reserve; a read that overruns
-/// the pass anyway leaves every name a retry, never a verdict.
+/// Stops get only what is left beyond it, so none can starve the reads that decide for every name.
 pub(crate) const READ_PHASE_RESERVE: Duration = TAB_READ_TIMEOUT.saturating_mul(3);
 
 const MIN_EXTENSION_VERSION: semver::Version = semver::Version::new(0, 5, 25);
 
-/// Why one name is not settled yet. Only the caller knows which of the two it can act on: a silent
-/// leg establishes nothing, a left-open leg is the browser's own answer about this run's close.
+/// Why one name is not settled yet: a silent leg establishes nothing, a left-open leg is the
+/// browser's own answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetryLeg {
-    /// The browser or the helper never answered. Nothing was established, so the name is simply
-    /// tried again.
+    /// The browser or the helper never answered, so the name is simply tried again.
     Silent,
-    /// The browser answered this run's close and the tabs were left standing: the removal refused
-    /// as not the extension's own to make ([`remove_answered`]), or answered success with a
-    /// ledger-owned tab still in the group ([`verify`]'s reading). Every other failed call says
-    /// nothing about the tabs and stays [`Self::Silent`]. The caller retries and says so durably:
-    /// an answered-and-left-open name nobody can act on must not age out.
+    /// The browser answered this run's close and left the tabs standing — a removal refused as not
+    /// the extension's own ([`remove_answered`]), or success with an owned tab still there
+    /// ([`verify`]).
     LeftOpen,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TabOutcome {
     Gone,
-    /// Established: no route this cleanup has closes the tabs this session left — the record stops
-    /// retrying it, while the reclaim sweep keeps examining such a group.
+    /// Established: no route closes these tabs; the record stops retrying, the reclaim sweep keeps
+    /// looking.
     Unclosable,
-    /// The browser side did not settle it; the caller tries again later.
+    /// The browser side did not settle it; retried later.
     Retry(RetryLeg),
 }
 
-/// What the browser side reports about the ownership door, out of `extension status`: the version
-/// the relay answers for right now, and — when nothing is connected — the one installed in the
-/// driving profile. The envelope's `installed` flag is NEITHER: it is the native-messaging host
-/// manifest, which this product writes on every start, so it says nothing about the extension being
-/// there (a host with no Chrome profile answers `installed: true`). The fields below are what
-/// answer, as are `crate::tools::chrome_daemon`'s own extension-state reads.
+/// What `extension status` reports about the door: the relay's live version, else the installed
+/// one. The envelope's `installed` flag is NEITHER — that is the host manifest, written on every
+/// start.
 #[derive(Default, Clone)]
 struct ExtensionStatus {
     live: Option<semver::Version>,
@@ -174,9 +92,8 @@ struct ExtensionStatus {
 
 impl ExtensionStatus {
     /// Whether this host provably has no ownership door: an extension installed but disabled, one
-    /// older than the gate (the live one if the relay has one, else the installed one), or one the
-    /// envelope described as absent. A relay merely unreachable (Chrome closed, extension
-    /// restarting) still reports a usable extension, so it is NOT that gap.
+    /// older than the gate, or one reported absent. An unreachable relay still reports a usable
+    /// extension.
     fn door_missing(&self) -> bool {
         if self.disabled {
             return true;
@@ -190,45 +107,32 @@ impl ExtensionStatus {
     }
 }
 
-/// Whether `name`'s session belongs to a run that owns it again RIGHT NOW. Asked immediately before
-/// each act a close performs — the removal, and each `session stop` — because every read that came
-/// before takes seconds: a run that re-registered its namespace in that window owns its sessions,
-/// and none of them may be touched.
+/// Whether `name`'s session belongs to a run that owns it again RIGHT NOW. Asked before each act,
+/// because the reads before take seconds.
 pub(crate) type OwnedAgain<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
 
-/// The chrome-use session this module's own browser reads run in — see the module doc. It must stay
-/// a name [`crate::tools::chrome_daemon::is_mahbot_session_name`] sweeps: that is what closes the
-/// group when a pass dies before [`release_own_session`] reaches it.
+/// The chrome-use session this module's own reads run in; it must stay a name
+/// [`crate::tools::chrome_daemon::is_mahbot_session_name`] sweeps, or a pass dying early strands
+/// its group.
 pub(crate) const OWN_SESSION: &str = "mahbot-chrome-ephemeral-tabs";
 
-/// Every call this module has made through [`OWN_SESSION`], as a running count, and the count a
-/// let-go already covered: a pass owes the teardown exactly when a call happened since the last
-/// one, which also serves an overlapping pass (the driver and the shutdown flush) — one session
-/// name, so whatever scratch group exists is the one the last teardown closed. Both let-gos advance
-/// it: [`release_own_session`] once the ledger route closed the group, [`forget_settled_sessions`]
-/// once a graceful `session stop` settled the session — the second matters as much, or the next
-/// pass starts that session again and mints a fresh blank group for no new reason.
+/// Every call this module has made through [`OWN_SESSION`], and the count a let-go already covered:
+/// a pass owes the teardown exactly when a call happened since, and both let-gos advance it.
 static DOOR_CALLS: AtomicU64 = AtomicU64::new(0);
 static DOOR_RELEASED: AtomicU64 = AtomicU64::new(0);
-/// Calls in flight right now. A let-go must never stop the session under one that is still running,
-/// so it defers to the next pass instead — [`release_own_session`] before it starts one, and
-/// [`forget_settled_sessions`] before its stop.
+/// Calls in flight right now: a let-go must never stop the session under one, so it defers to the
+/// next pass.
 static DOOR_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-/// The calls the browser side answered with a successful envelope, as a running count: a scratch
-/// group exists only if one of them did. The session's daemon opens that group when it starts, and
-/// every call here runs with chrome-use's own relay self-heal suppressed, so a call that never got
-/// an answer never opened one either ([`own_scratch_group_possible`]).
+/// Calls the browser answered successfully: a scratch group exists only if one did, since every
+/// call runs with chrome-use's relay self-heal suppressed ([`own_scratch_group_possible`]).
 static DOOR_ANSWERED: AtomicU64 = AtomicU64::new(0);
-/// Whether a browser answer this process received carried no decision this route can take
-/// ([`NoVerdict::Unreadable`]): a parser that met a mis-shaped element, bytes with no envelope, or
-/// an envelope with neither a verdict nor a reason. Such an answer settles no name, and the fact is
-/// about the host, so the caller files one host-level notice ([`saw_unreadable_answer`]). Latched
-/// for the process: the fact is about the browser side, not about one pass.
+/// Whether an answer carried no decision this route can take ([`NoVerdict::Unreadable`]): a
+/// mis-shaped element, no envelope, or neither verdict nor reason. The caller files one host-level
+/// notice ([`saw_unreadable_answer`]).
 static UNREADABLE_ANSWER: AtomicBool = AtomicBool::new(false);
 
-/// Holds one [`DOOR_IN_FLIGHT`] count for as long as one call runs: dropped however that call ends
-/// — completion, panic, or the pass future dropped mid-call — so the count can never be left
-/// standing and block every later let-go.
+/// Holds one [`DOOR_IN_FLIGHT`] count for as long as one call runs: dropped however the call ends,
+/// so the count can never block a later let-go.
 struct DoorCallInFlight;
 
 impl Drop for DoorCallInFlight {
@@ -237,13 +141,9 @@ impl Drop for DoorCallInFlight {
     }
 }
 
-/// One browser call through `session` — the session the work itself already has wherever one exists
-/// (a run whose tabs are being closed), so a pass with a name to borrow mints none of ours. The
-/// counts above are [`OWN_SESSION`]'s alone: they are what its let-go owes, and a borrowed session
-/// owes none. A session that is gone is started by this call, chrome-use opening the page its
-/// daemon then works in — which is why the caller borrows a name a record holds, whose own close
-/// removes the page again unless that namespace is still protected (the Honest limits case). A
-/// `session stop` acts on an existing session and calls [`run_cli_json_at`] directly.
+/// One browser call through `session`: the session the work already has, so a pass with a name to
+/// borrow mints none of ours (the counts above are [`OWN_SESSION`]'s alone). A session that is gone
+/// is started by this call, chrome-use opening the page its daemon works in.
 async fn door_call(
     cli: &Path,
     args: &[&str],
@@ -251,8 +151,7 @@ async fn door_call(
     timeout: Duration,
 ) -> Result<Value, NoVerdict> {
     let ours = session == OWN_SESSION;
-    // The guard must be built only for a call of ours: one built to be discarded would still run
-    // its `Drop` and underflow the count, so this cannot be a `then_some`.
+    // Only for a call of ours: a discarded guard still runs its `Drop` and underflows the count.
     let _in_flight = if ours {
         DOOR_CALLS.fetch_add(1, Ordering::SeqCst);
         DOOR_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
@@ -267,10 +166,8 @@ async fn door_call(
     result
 }
 
-/// Whether a scratch group could exist at all: true once the browser side answered one of this
-/// module's calls (see [`DOOR_ANSWERED`]). On a host where it never did — the browser is closed,
-/// the relay is gone — an unconfirmed let-go says nothing about the owner's tab strip, so the
-/// caller surfaces nothing for it.
+/// Whether a scratch group could exist at all: true once the browser answered one of our calls
+/// ([`DOOR_ANSWERED`]).
 pub(crate) fn own_scratch_group_possible() -> bool {
     DOOR_ANSWERED.load(Ordering::SeqCst) > 0
 }
@@ -279,36 +176,21 @@ pub(crate) fn saw_unreadable_answer() -> bool {
     UNREADABLE_ANSWER.load(Ordering::SeqCst)
 }
 
-/// Test-only: forget an unreadable answer one test made, so it cannot make another test's pass
-/// report the host row.
+/// Test-only: forget an unreadable answer so it cannot leak into another test's pass.
 #[cfg(test)]
 pub(crate) fn reset_unreadable_answer() {
     UNREADABLE_ANSWER.store(false, Ordering::SeqCst);
 }
 
-/// Let go of the session this module's own browser reads ran in: the `about:blank` group its first
-/// command opened in the owner's real browser is closed through the extension's own door, and once
-/// that door confirmed it gone the session's chrome-use record is dropped with the `--force` stop.
-/// When it did not, the caller queues the name and the graceful stop — the one route that closes
-/// the tabs a session created — is issued by the caller's let-go step
-/// ([`crate::tools::chrome_release`]'s, the single place that stop is asked for) or by the queue's
-/// own retry on its armed deadline, so a visible group never waits for the next start's sweep. See
-/// the module doc for why this is our one scratch group.
+/// Let go of the session this module's own reads ran in: close the `about:blank` group its first
+/// command opened through the extension's own door, then drop the chrome-use record with `--force`.
+/// When the door did not confirm, the caller queues the name and asks the graceful stop — the one
+/// route that closes the tabs a session created.
 ///
-/// `true` when nothing of ours is known to be left: nothing was owed, no call has been made since
-/// the last let-go, a call was in flight and this pass deferred, or the browser confirmed the group
-/// gone (a `--force` stop that did not answer leaves only chrome-use's per-session record, which is
-/// bookkeeping, never a tab, and is not retried). `false` means one thing: this pass made the reads
-/// and the browser did not confirm the group gone — including when a read itself failed — so a
-/// group may or may not be there; the caller surfaces, queues and retries it, and this pass's reads
-/// stay outstanding for the next pass.
-///
-/// Nothing happens when nothing is owed or a call is in flight: that check is the check-then-act
-/// every read here is (passes CAN overlap — the driver and the shutdown flush). The scratch group
-/// can therefore be left for a later pass or the boot sweep, or a pass can read "nothing in flight"
-/// just before an overlapping pass starts a read and stops the shared session under that call,
-/// leaving it unanswered — those names stay retries (the safe direction) while this pass still
-/// closes the group. Best-effort throughout: never a run's leftover.
+/// `true` when nothing of ours is known to be left: nothing owed, no call since the last let-go, a
+/// call in flight, or the group confirmed gone. `false` means the reads ran and the browser did not
+/// confirm. Passes CAN overlap (the driver and the shutdown flush), so a stop can land under a read
+/// an overlapping pass just started, leaving those names retries.
 pub(crate) async fn release_own_session(cli: &Path, deadline: Instant) -> bool {
     if DOOR_IN_FLIGHT.load(Ordering::SeqCst) != 0
         || DOOR_CALLS.load(Ordering::SeqCst) == DOOR_RELEASED.load(Ordering::SeqCst)
@@ -317,18 +199,12 @@ pub(crate) async fn release_own_session(cli: &Path, deadline: Instant) -> bool {
     }
     let gone = close_own_scratch_group(cli, deadline).await;
     if gone {
-        // The marker is taken BEFORE the stop below: what it covers is the reads that saw the group
-        // gone, and the stop takes the session's daemon down — a call an overlapping pass starts in
-        // between would mint a new scratch group there, so covering it would make that pass skip
-        // the group it left standing. `fetch_max`, so a let-go another pass ran is not pulled back.
-        // A call started in that window is covered and that pass's let-go skips: at most one blank
-        // group waits for its next call or the boot sweep, and no run's tab is involved.
+        // The marker is taken BEFORE the stop: the stop takes the daemon down, and a call an
+        // overlapping pass starts in between would mint a new scratch group there.
         DOOR_RELEASED.fetch_max(DOOR_CALLS.load(Ordering::SeqCst), Ordering::SeqCst);
-        // The ledger route took the group's tabs, so only chrome-use's record is left, and
-        // `--force` clears it without asking the session's browser again (live-verified: a graceful
-        // stop on a session whose tab is gone fails with "ownership was preserved" and keeps the
-        // record). A record this leaves behind is the helper's own bookkeeping, and nothing here
-        // retries it.
+        // The ledger route took the group's tabs, so only chrome-use's record is left; `--force`
+        // clears it without asking the browser again (a graceful stop on a session whose tab is
+        // gone fails with "ownership was preserved").
         if let Some(timeout) = spawn_budget(deadline, crate::chrome::SESSION_STOP_TIMEOUT)
             && let Err(verdict) = run_cli_json_at(
                 cli,
@@ -344,23 +220,15 @@ pub(crate) async fn release_own_session(cli: &Path, deadline: Instant) -> bool {
             );
         }
     }
-    // An unconfirmed group is NOT stopped here: the graceful stop is the caller's let-go step,
-    // which runs in this same pass and asks it once (see the doc above), while stopping it here as
-    // well would put two `session stop` children on one stuck session per pass.
+    // An unconfirmed group is NOT stopped here: the caller's let-go step asks the graceful stop in
+    // this same pass, and two `session stop` children on one session would race.
     gone
 }
 
-/// Close the scratch group [`OWN_SESSION`]'s daemon opened, through the extension's own door, and
-/// say whether the browser confirms it gone — `false` for every leg that answered nothing, and for
-/// a group holding a tab the extension does not hold, which this route may not remove.
-///
-/// The single-name core of the pipeline [`close_sessions`] owns through
-/// [`plan_removal`]/[`remove_and_verify`]: the same ledger decides which ids may be removed, and
-/// the call is never its own proof — the browser's own re-read ([`groups_gone`]) is. Two
-/// differences are deliberate: no door-less fallback (a host without the door cannot close this
-/// group), and a group holding a tab the extension does not own is not confirmed — the caller
-/// queues the session's own graceful `session stop`, chrome-use's documented cleanup for the tabs a
-/// session created, which is not limited to the ids the ledger still holds.
+/// Close the scratch group [`OWN_SESSION`]'s daemon opened through the extension's own door, and
+/// say whether the browser confirms it gone — `false` for a leg that answered nothing, and for a
+/// group holding a tab the extension does not hold. No door-less fallback: the ledger decides which
+/// ids may be removed, and the browser's own re-read ([`groups_gone`]) is the proof.
 async fn close_own_scratch_group(cli: &Path, deadline: Instant) -> bool {
     let door = Door {
         cli,
@@ -386,12 +254,9 @@ async fn close_own_scratch_group(cli: &Path, deadline: Instant) -> bool {
     groups_gone(door, &ids).await
 }
 
-/// Close the tabs of `names`, one outcome per name. `deadline` bounds the whole sequence: a call
-/// whose remaining budget is spent is not spawned (those names come back `Retry`).
-///
-/// One pass per profile: a tab group lives in the Chrome profile its session is pinned to, and an
-/// `extension call` reaches only the profile its own session is bound to. Each group is read in one
-/// of its own names — a pinned one carries the pin, an unpinned one is profile-blind like the group.
+/// Close the tabs of `names`, one outcome per name. `deadline` bounds the sequence: a call with no
+/// budget left is not spawned. One pass per profile: an `extension call` reaches only its session's
+/// profile.
 pub(crate) async fn close_sessions(
     cli: &Path,
     names: &[String],
@@ -416,17 +281,16 @@ pub(crate) async fn close_sessions(
     outcomes
 }
 
-/// One profile's share of a close pass: the reads and the acts all run through the group's own first
-/// name, which carries the profile the whole group is in.
+/// One profile's share of a close pass: every read and act runs through the group's first name,
+/// which carries the profile the group is in.
 async fn close_group(
     cli: &Path,
     names: &[String],
     deadline: Instant,
     owned_again: OwnedAgain<'_>,
 ) -> Vec<(String, TabOutcome)> {
-    // The group's first name is the one whose session the whole group is read and acted in. A group
-    // is built from at least one name, but this routine also runs from a detached eviction, where a
-    // panic would be silent, so the empty case ends the pass instead.
+    // The group's first name carries the profile. A group always has one, but this also runs from a
+    // detached eviction where a panic would be silent, so the empty case ends the pass.
     let Some(session) = names.first().map(String::as_str) else {
         return Vec::new();
     };
@@ -438,8 +302,7 @@ async fn close_group(
     let mut outcomes: Vec<Option<TabOutcome>> = vec![None; names.len()];
 
     // The LIVE enumeration, and the only one: `extension state`'s `groups` map is the extension's
-    // own in-memory name→id map — empty after a service-worker restart, and never the browser's
-    // live group list — so it must never be enumerated.
+    // in-memory name→id map — empty after a service-worker restart — never the live group list.
     let groups = match read_live_groups(door).await {
         Ok(groups) => groups,
         Err(reason) => {
@@ -455,9 +318,8 @@ async fn close_group(
         .collect();
     for (i, group_ids) in matched.iter().enumerate() {
         if group_ids.is_empty() {
-            // A name with no live group left nothing to close (a group with no tabs no longer
-            // exists), so the common case — every recorded name already gone — settles here, on the
-            // one read, and never reaches a remove call.
+            // No live group left nothing to close (a group with no tabs no longer exists), so the
+            // common case settles here, on the one read.
             outcomes[i] = Some(TabOutcome::Gone);
         }
     }
@@ -488,8 +350,8 @@ async fn close_group(
         remove_and_verify(door, &matched, &plan, &owned, &mut outcomes).await;
     }
 
-    // No name is called unclosable on one read of state the extension keeps elsewhere: each one
-    // gets the session's own route and a second read of the browser first.
+    // No name is called unclosable on one read: each gets the session's own route and a second read
+    // of the browser first.
     let unclosable: Vec<usize> = outcomes
         .iter()
         .enumerate()
@@ -510,9 +372,8 @@ async fn close_group(
     zip_outcomes(names, outcomes)
 }
 
-/// Titles of every live tab group the browser holds whose name starts with
-/// `crate::tools::chrome::AGENT_TAB_PREFIX` ("agent-tab-"). `Err` carries the reason the browser
-/// could not be asked.
+/// Titles of every live tab group whose name starts with [`AGENT_TAB_PREFIX`]. `Err` carries the
+/// reason the browser could not be asked.
 pub(crate) async fn agent_group_names(
     cli: &Path,
     session: &str,
@@ -531,33 +392,15 @@ pub(crate) async fn agent_group_names(
         .collect())
 }
 
-/// Let go of a session chrome-use's own record still claims: one `chrome-use` child each takes the
-/// session's daemon down, and the verb follows what the name is still waiting for.
+/// Let go of a session chrome-use's own record still claims: one `chrome-use` child per name takes
+/// the daemon down, and the verb follows what the name still waits for.
 ///
-/// A settled run's session is bookkeeping by now — its tabs went through the extension's ledger —
-/// and `session stop --force` clears that record: `session stop` with the reconnect-and-close step
-/// skipped, so the record is dropped instead of kept for a browser that is gone (its answer counts
-/// what it could not reach in `forgottenTabs`). A GRACEFUL stop on such a record fails with
-/// "ownership was preserved" and keeps it (live-verified), retrying a record forever.
+/// A settled run's session is bookkeeping — its tabs went through the ledger — so `session stop
+/// --force` drops the record; a GRACEFUL stop on such a record fails with "ownership was preserved"
+/// and keeps it. [`OWN_SESSION`] is here for the opposite reason: only the graceful stop reaches
+/// tabs the ledger lost.
 ///
-/// This module's own scratch session ([`OWN_SESSION`]) is here for the opposite reason: queued when
-/// [`release_own_session`] could not confirm its group gone, so the group may still stand in the
-/// owner's tab strip, and only the graceful stop closes the tabs a session created — reaching them
-/// even when the ledger no longer holds them (live-verified). `--force` would drop the record and
-/// leave that group where it is.
-///
-/// One sequential `chrome-use` child each, so `deadline` can cut the sequence short: a stop is
-/// attempted with whatever the pass has left ([`spawn_budget`]) — the whole
-/// [`crate::chrome::SESSION_STOP_TIMEOUT`] when it holds that much, a shorter one otherwise — and
-/// that attempt decides the class: a stop with its whole bound the helper did not settle is a
-/// failure; a cut-short one asked the helper but could not hear a real answer, so it charges
-/// nothing. What happened to each name comes back in [`LetGoOutcome`].
-///
-/// [`OWN_SESSION`] follows two rules: never stopped while a call of ours is in flight
-/// ([`DOOR_IN_FLIGHT`], the deferral [`release_own_session`] makes, reported as
-/// [`LetGoOutcome::busy`] since nothing is owed until that call and its pass run their let-go), and
-/// a stop that lands is what lets the covered reads stop being owed ([`DOOR_RELEASED`]), so the
-/// next pass does not start the session again for reads this stop already ended.
+/// One sequential child each, so `deadline` can cut the sequence short.
 pub(crate) async fn forget_settled_sessions(
     cli: &Path,
     names: &[String],
@@ -570,8 +413,8 @@ pub(crate) async fn forget_settled_sessions(
             outcome.owned.push(name.clone());
             continue;
         }
-        // The verb each name is still waiting for: a settled run's session has only its record
-        // left, the scratch session may still have its group (see the doc above).
+        // The verb each name still waits for: a settled run's session has only its record left, the
+        // scratch session may still have its group.
         let ours = name == OWN_SESSION;
         let stop: &[&str] = if ours {
             &["session", "stop"]
@@ -579,30 +422,25 @@ pub(crate) async fn forget_settled_sessions(
             &["session", "stop", "--force"]
         };
         if ours && DOOR_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
-            // A call of ours is running in this very session: a stop now would end it under that
-            // call. The name is deferred, not failed — nothing was asked — and told apart from a
-            // deferral because nothing is owed until that call, and the let-go step behind it, are
-            // done.
+            // A call of ours is running in this session: a stop now would end it under that call.
+            // Deferred, not failed — nothing is owed until that call and the let-go step behind it.
             outcome.busy.push(name.clone());
             continue;
         }
-        // The calls this stop is about to cover, read before it runs: a call an overlapping pass
-        // starts meanwhile is that pass's to let go, not this one's.
+        // The calls this stop covers, read before it runs: one an overlapping pass starts meanwhile
+        // is that pass's to let go.
         let calls_before_stop = ours.then(|| DOOR_CALLS.load(Ordering::SeqCst));
         let Some(timeout) = spawn_budget(deadline, crate::chrome::SESSION_STOP_TIMEOUT) else {
             outcome.deferred.extend(names[index..].iter().cloned());
             return outcome;
         };
-        // Whether this stop got its whole bound — the same rule [`stop_budget`] applies, read off
-        // the budget above, because the stop is worth attempting either way (a helper whose daemon
-        // is up answers well inside the bound — live-verified at seconds) while only a whole one's
-        // failure may be charged.
+        // Whether this stop got its whole bound, read off the budget above: a helper whose daemon
+        // is up answers well inside it, but only a whole one's failure may be charged.
         let whole = timeout == crate::chrome::SESSION_STOP_TIMEOUT;
         match run_cli_json_at(cli, stop, Some(name), timeout).await {
-            // The helper settled the session: its record is gone, and for the scratch session that
-            // stop is also what removed its group, so the reads these calls covered are no longer
-            // owed ([`DOOR_RELEASED`]). `fetch_max`, so an overlapping pass that has already
-            // covered more is not pulled back.
+            // The helper settled the session: its record is gone and, for the scratch session, its
+            // group too — the reads covered are no longer owed. `fetch_max`, so an overlapping pass
+            // is not pulled back.
             Ok(_) => {
                 if let Some(calls) = calls_before_stop {
                     DOOR_RELEASED.fetch_max(calls, Ordering::SeqCst);
@@ -611,8 +449,8 @@ pub(crate) async fn forget_settled_sessions(
             }
             Err(verdict) => {
                 if whole {
-                    // The stop had its whole bound and the helper still did not settle the session,
-                    // so its record is still there: the name comes back for the caller to queue.
+                    // Its whole bound and still not settled: the record is there, so the name comes
+                    // back for the caller to queue.
                     debug!(
                         name = %name,
                         reason = %verdict.text(),
@@ -620,8 +458,8 @@ pub(crate) async fn forget_settled_sessions(
                     );
                     outcome.tried.push(name.clone());
                 } else {
-                    // A cut short stop is best-effort: the name is kept, but not charged for an
-                    // answer the pass never had the time to hear (see [`LetGoOutcome::deferred`]).
+                    // Cut short: the name is kept but not charged for an answer never heard
+                    // ([`LetGoOutcome::deferred`]).
                     debug!(
                         name = %name,
                         reason = %verdict.text(),
@@ -635,37 +473,29 @@ pub(crate) async fn forget_settled_sessions(
     outcome
 }
 
-/// What one [`forget_settled_sessions`] sequence came to, one class per name it did not let go of —
-/// the four a caller acts on differently — and the names it DID let go of.
+/// What one [`forget_settled_sessions`] sequence came to: one class per name it did not let go of,
+/// and the names it did.
 #[derive(Default)]
 pub(crate) struct LetGoOutcome {
-    /// Names the helper settled: the session's record is gone (and, for [`OWN_SESSION`], its group
-    /// with it), so nothing is owed for them and their profile pin ends with the session.
+    /// Names the helper settled: the record is gone (and its group, for [`OWN_SESSION`]), so
+    /// nothing is owed.
     pub(crate) settled: Vec<String>,
-    /// Names a `session stop` RAN for — with its whole bound — and did not settle. Only these are
-    /// charged a failed attempt: the stop is the helper not answering, not a budget the pass never
-    /// spent.
+    /// Names a `session stop` ran for with its whole bound and did not settle — the only ones
+    /// charged a failed attempt.
     pub(crate) tried: Vec<String>,
-    /// Names whose session a run owns again right now: stopping one is what would end that run's
-    /// own session, so they are not ours to retry — the run's own end hands over its own release.
+    /// Names whose session a run owns again: stopping one would end that run's session, so they are
+    /// not ours to retry.
     pub(crate) owned: Vec<String>,
-    /// Names the pass could not give a stop its whole bound: either its budget was spent and no
-    /// stop was spawned at all, or the one it spawned was cut short and its answer is therefore no
-    /// answer. Nothing either way may be charged — a name the pass never heard a real verdict for
-    /// is deferred, not failed.
+    /// Names the pass could not give a stop its whole bound: budget spent before spawning, or a
+    /// stop cut short. Nothing may be charged — deferred, not failed.
     pub(crate) deferred: Vec<String>,
-    /// [`OWN_SESSION`] while a call of ours is running in it, which a stop must never land under:
-    /// nothing was asked and nothing is charged, like [`Self::deferred`] — and told apart from it
-    /// because nothing is owed until that call is done and the pass holding it has spent its own
-    /// let-go step, so a caller arms the next attempt at one whole stop rather than at the base
-    /// gap.
+    /// [`OWN_SESSION`] while a call of ours runs in it: nothing is owed until that call and its
+    /// pass's let-go step are done.
     pub(crate) busy: Vec<String>,
 }
 
 /// One pass's browser side: the chrome-use binary, the session every read and removal runs in
-/// ([`close_sessions`] owns the choice), and the deadline the whole pass shares. `Copy`, so a
-/// decide-and-act step hands it on without ceremony — and module-private: the entry points spell
-/// their own `cli`/`session`/`deadline` out, so a caller outside never builds one.
+/// ([`close_sessions`] chooses it), and the shared deadline.
 #[derive(Debug, Clone, Copy)]
 struct Door<'a> {
     cli: &'a Path,
@@ -684,25 +514,19 @@ pub(crate) fn spawn_budget(deadline: Instant, cap: Duration) -> Option<Duration>
     (!remaining.is_zero()).then(|| remaining.min(cap))
 }
 
-/// The bound for a `session stop` a pass means to run to completion: its whole
-/// [`crate::chrome::SESSION_STOP_TIMEOUT`] while `deadline` still holds that much, `None` otherwise
-/// — a stop is never spawned truncated, since one cut off at the start could not have finished and
-/// would be read as a route tried when it was not. Used by the two passes whose stops run whole
-/// ([`confirm_unclosable`]'s extra route per name, and [`stop_by_name`]'s only route door-less).
-/// [`forget_settled_sessions`] spends [`spawn_budget`] instead and reads its answer by this rule:
-/// only a stop that got the whole bound is charged a failed attempt, a cut-short one is deferred.
-/// [`release_own_session`]'s stop decides nothing at all.
+/// The bound for a `session stop` meant to run to completion: its whole
+/// [`crate::chrome::SESSION_STOP_TIMEOUT`] while `deadline` holds that much, `None` otherwise — a
+/// stop is never spawned truncated, or it would read as a route tried when it was not. Only a stop
+/// that got the whole bound is charged a failed attempt; a cut-short one is deferred.
 fn stop_budget(deadline: Instant) -> Option<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     (remaining >= crate::chrome::SESSION_STOP_TIMEOUT)
         .then_some(crate::chrome::SESSION_STOP_TIMEOUT)
 }
 
-/// Whether a failed call must be read as saying nothing about the tabs rather than as a verdict on
-/// them: it never got past the browser side's own structure (the transport, the daemon, a wrapper
-/// that refused before the extension), it was cut off at our own bound ([`NoVerdict::TimedOut`]),
-/// or it carried no decision at all ([`note_unreadable`]). Such a call neither answered for the
-/// tabs nor showed its route failing to close them, so a name it covered stays queued.
+/// Whether a failed call says nothing about the tabs rather than deciding them: it never got past
+/// the browser side's own structure — the transport, the daemon, a wrapper, a refusal not about
+/// ownership — or it was cut off at our own bound ([`NoVerdict::TimedOut`]).
 fn proved_nothing_about_the_tabs(reason: &NoVerdict) -> bool {
     match reason {
         NoVerdict::TimedOut | NoVerdict::SpawnFailure | NoVerdict::Unreadable => true,
@@ -711,10 +535,7 @@ fn proved_nothing_about_the_tabs(reason: &NoVerdict) -> bool {
 }
 
 /// Note a [`NoVerdict::Unreadable`] as it passes: the answer carried no decision this route can
-/// take — a field a parser here refuses to guess at, no envelope at all, or an envelope with
-/// neither a verdict nor a reason — which the caller owes the owner as a fact about the host
-/// ([`saw_unreadable_answer`]). Every other leg — an unreachable browser, a refusal — is a
-/// transient this route retries without a report.
+/// take, which the caller owes the owner as a fact about the host ([`saw_unreadable_answer`]).
 fn note_unreadable(reason: NoVerdict) -> NoVerdict {
     if matches!(reason, NoVerdict::Unreadable) {
         UNREADABLE_ANSWER.store(true, Ordering::SeqCst);
@@ -722,9 +543,8 @@ fn note_unreadable(reason: NoVerdict) -> NoVerdict {
     reason
 }
 
-/// A name this pass could not settle. The cause is logged here at `debug!` — a per-attempt reason
-/// is not durable, and the caller owes the Issues view one row per left-open NAME, not one per
-/// ladder step — and only the leg travels, because that is all the caller acts on.
+/// A name this pass could not settle. The cause is logged at `debug!` — not durable — and only the
+/// leg travels: the caller owes one Issues row per left-open name.
 fn retry(leg: RetryLeg, cause: &str) -> TabOutcome {
     debug!(
         cause,
@@ -733,8 +553,8 @@ fn retry(leg: RetryLeg, cause: &str) -> TabOutcome {
     TabOutcome::Retry(leg)
 }
 
-/// Leave every name in `indexes` a retry with the same `cause` — the shape a browser read that did
-/// not happen leaves behind, since one such read decides for every name at once.
+/// Leave every name in `indexes` a retry with the same `cause`: one browser read that did not
+/// happen decides for every name at once.
 fn retry_all(
     outcomes: &mut [Option<TabOutcome>],
     indexes: impl IntoIterator<Item = usize>,
@@ -758,8 +578,8 @@ async fn read_live_groups(door: Door<'_>) -> Result<Vec<LiveGroup>, NoVerdict> {
     parse_live_groups(&envelope).map_err(note_unreadable)
 }
 
-/// Whether none of `group_ids` is in the browser's live group list any more — the browser's own
-/// answer to "did the removal take", never the call's exit status.
+/// Whether none of `group_ids` is in the browser's live group list — the browser's own answer to
+/// "did the removal take", never the call's exit status.
 async fn groups_gone(door: Door<'_>, group_ids: &[i64]) -> bool {
     read_live_groups(door)
         .await
@@ -795,9 +615,8 @@ async fn read_tabs_by_group(door: Door<'_>) -> Result<HashMap<i64, Vec<i64>>, No
     parse_tabs_by_group(&envelope).map_err(note_unreadable)
 }
 
-/// Ask chrome-use what the browser side says about itself, from `extension status`. `None` for
-/// every leg that answered nothing readable — the caller then treats the door as "cannot
-/// establish".
+/// Ask chrome-use what the browser side says about itself. `None` for every leg that answered
+/// nothing readable — the caller then treats the door as "cannot establish".
 async fn read_extension_status(door: Door<'_>) -> Option<ExtensionStatus> {
     let timeout = spawn_budget(door.deadline, TAB_READ_TIMEOUT)?;
     let envelope = door_call(door.cli, &["extension", "status"], door.session, timeout)
@@ -817,9 +636,9 @@ pub(crate) async fn ownership_door_missing(cli: &Path, session: &str, deadline: 
     .is_some_and(|status| status.door_missing())
 }
 
-/// Remove `tab_ids` in one call. The ids are the call's own single argument — a nested array,
-/// because the extension spreads the JSON as `chrome.tabs.remove`'s positional arguments, so
-/// `[[1,2]]` is one argument (the id array) while `[1,2]` would be a tab id and a callback.
+/// Remove `tab_ids` in one call. The ids are the call's single argument — a nested array, because
+/// the extension spreads the JSON as `chrome.tabs.remove`'s positional arguments, so `[[1,2]]` is
+/// one argument while `[1,2]` would be a tab id and a callback.
 async fn remove_tabs(door: Door<'_>, tab_ids: &[i64]) -> Result<(), NoVerdict> {
     let timeout = spawn_budget(door.deadline, TAB_READ_TIMEOUT).ok_or(NoVerdict::TimedOut)?;
     let payload = serde_json::to_string(&[tab_ids]).expect("an array of tab ids always serializes");
@@ -833,19 +652,15 @@ async fn remove_tabs(door: Door<'_>, tab_ids: &[i64]) -> Result<(), NoVerdict> {
     .map(|_| ())
 }
 
-/// The extension's own words when it refuses a `tabs.remove`: relayed verbatim through the helper's
-/// error field, as `call: tabs.remove refused — tab N is not owned by this relay (agent-created or
-/// adopted tabs only)`. This is the only fragment that counts as the browser answering about the
-/// tabs; a rephrase upstream degrades the leg to [`RetryLeg::Silent`], never to a false left-open
-/// answer.
+/// The extension's own words when it refuses a `tabs.remove`, relayed verbatim through the helper's
+/// error field: `call: tabs.remove refused — tab N is not owned by this relay …`. Only this
+/// fragment counts as the browser answering; a rephrase upstream degrades the leg to
+/// [`RetryLeg::Silent`].
 const REFUSAL_FRAGMENT: &str = "not owned by this relay";
 
-/// Whether a failed `tabs.remove` was the browser side answering about the tabs, or a leg that
-/// proved nothing about them: a relay that is not connected, a wedged daemon, a capability or CLI
-/// rejection, a call cut off at our own bound and an unreadable answer all settle nothing, so none
-/// of them may be read as the browser answering for the tabs — the caller concludes a left-open
-/// name only once that answer has repeated. Strictly positive: only the extension's own ownership
-/// sentence in the error counts.
+/// Whether a failed `tabs.remove` was the browser answering about the tabs or a leg that proved
+/// nothing: an unconnected relay, a wedged daemon, a capability or CLI rejection, a cut-off call
+/// and an unreadable answer all settle nothing.
 fn remove_answered(reason: &NoVerdict) -> bool {
     let NoVerdict::Reported(message) = reason else {
         return false;
@@ -853,9 +668,9 @@ fn remove_answered(reason: &NoVerdict) -> bool {
     message.contains(REFUSAL_FRAGMENT)
 }
 
-/// Hand [`RemovalPlan::tab_ids`] to the browser's own removal door, then settle every
-/// [`RemovalPlan::verifying`] name from the fresh read that follows ([`verify`]): the call's own
-/// success is never proof of closure, only the browser's answers are.
+/// Hand [`RemovalPlan::tab_ids`] to the browser's removal door, then settle every
+/// [`RemovalPlan::verifying`] name from the fresh read ([`verify`]): the call's success is never
+/// proof.
 async fn remove_and_verify(
     door: Door<'_>,
     matched: &[Vec<i64>],
@@ -866,12 +681,9 @@ async fn remove_and_verify(
     let remove_leg = match remove_tabs(door, &plan.tab_ids).await {
         Ok(()) => RetryLeg::LeftOpen,
         Err(reason) => {
-            // A failed call closes nothing, but it is not a verdict either — the browser's own
-            // answers still decide, read exactly as the plan read them. A ledger that no longer
-            // holds these tabs is a verdict even here (the door and the ledger disagree because the
-            // extension was replaced since); tabs it still lists leave the call a retry — and only
-            // when the browser side actually answered about them, since only the extension's own
-            // refusal sentence counts ([`remove_answered`]).
+            // A failed call closes nothing but is not a verdict either — the browser's answers
+            // still decide. A ledger that no longer holds these tabs is a verdict even here; tabs
+            // it still lists leave it a retry.
             debug!(
                 reason = %reason.text(),
                 "chrome tabs.remove did not go through — reading the browser again"
@@ -886,11 +698,9 @@ async fn remove_and_verify(
     verify(door, matched, &plan.verifying, owned, remove_leg, outcomes).await;
 }
 
-/// The fallback for a browser answer this module could not get: a host with no ownership door takes
-/// chrome-use's own `session stop` by name for the names in `indices`; any other outcome — a door
-/// that is there, or one that could not be established — leaves them as `Retry`, because the
-/// failure was transient. The door is probed once per close ([`ownership_door_missing`]); both call
-/// sites in [`close_sessions`] return as soon as this answers.
+/// The fallback for an answer this module could not get: a host with no ownership door takes
+/// chrome-use's `session stop` by name for the names in `indices`; any other outcome leaves them
+/// `Retry`. The door is probed once per close ([`ownership_door_missing`]).
 async fn fallback_outcomes(
     door: Door<'_>,
     names: &[String],
@@ -907,14 +717,8 @@ async fn fallback_outcomes(
 }
 
 /// The extension cannot answer ownership queries, so close each session the only way left:
-/// chrome-use's own `session stop` by name. A stop the helper reports as done settles the name — it
-/// reports success only after every tab it CREATED is confirmed closed, and on a host with no door
-/// there is no ledger for a second opinion — while every failure stays a retry, because it proves
-/// nothing about the tabs. A per-run verdict from here would state something this host cannot
-/// establish, so what the helper's word cannot cover is the host-level residue the caller reports
-/// once (see the module doc's Honest limits).
-///
-/// The names are asked in [`rotated_order`] — see there why the rotation matters.
+/// chrome-use's `session stop` by name, in [`rotated_order`]. A stop reported as done settles the
+/// name — success means every tab it CREATED is closed — while every failure stays a retry.
 async fn stop_by_name(
     door: Door<'_>,
     names: &[String],
@@ -945,13 +749,10 @@ async fn stop_by_name(
     }
 }
 
-/// Verify a removal from the browser's own answers: re-read the live groups, and for a name whose
-/// groups survive, the tabs still in them. Each name is then read by [`settled_by_tabs`] — the same
-/// reading the removal was planned with, so a name cannot mean one thing before the call and
-/// another after it.
-///
-/// `remove_leg` is the browser's answer about the call that did not close every tab; see
-/// [`RetryLeg::LeftOpen`] for the two shapes that produce it.
+/// Verify a removal from the browser's own answers: re-read the live groups and, for a name whose
+/// groups survive, the tabs still in them, read by [`settled_by_tabs`] — the reading the removal
+/// was planned with, so a name cannot mean one thing before the call and another after.
+/// `remove_leg` is the browser's answer about the call that did not close every tab.
 async fn verify(
     door: Door<'_>,
     matched: &[Vec<i64>],
@@ -994,9 +795,8 @@ async fn verify(
         }
     };
     for (i, group_ids) in surviving {
-        // A group that still holds a tab the extension owns was not closed; one holding only tabs
-        // it does not own is a leftover no route here can close. A group whose tabs all left
-        // between the two reads is simply gone.
+        // A group still holding a tab the extension owns was not closed; one holding only tabs it
+        // does not own is a leftover no route can close; one whose tabs all left is simply gone.
         outcomes[i] = Some(match settled_by_tabs(&tabs_of(&group_ids, &tabs), owned) {
             Some(settled) => settled,
             None => retry(remove_leg, "the browser did not remove the session's tabs"),
@@ -1004,17 +804,14 @@ async fn verify(
     }
 }
 
-/// Where the next rotated stop order starts — the order one pass asks its `session stop`s in,
-/// shared by the confirmation ([`confirm_unclosable`]) and the door-less fallback
-/// ([`stop_by_name`]). Process-wide and monotonic, deliberately: nothing in it is per name, since a
-/// name that needs a stop has had its turn due.
+/// Where the next rotated stop order starts, shared by the confirmation ([`confirm_unclosable`])
+/// and the door-less fallback ([`stop_by_name`]). Process-wide and monotonic: nothing in it is per
+/// name.
 static STOP_ROTATION: AtomicUsize = AtomicUsize::new(0);
 
-/// The order one pass asks its stops in — the same order one further along on every call. A pass's
-/// stop slice fits about one stop, so a stable order would spend it on the same leading names for
-/// as long as they need convincing while the tail never got its turn; on a door-less host
-/// ([`stop_by_name`]), where the stop is the only close route there is, that tail is exactly what
-/// would be left open.
+/// The order one pass asks its stops in — one further along on every call. A pass's stop slice fits
+/// about one stop, so a stable order would spend it on the same leading names while the tail never
+/// got its turn; on a door-less host that tail is exactly what would be left open.
 fn rotated_order(len: usize) -> impl Iterator<Item = usize> {
     let rotation = if len == 0 {
         0
@@ -1026,15 +823,11 @@ fn rotated_order(len: usize) -> impl Iterator<Item = usize> {
 
 /// The last word before a name is called a leftover no route can close.
 ///
-/// The extension's ledger holds none of the tabs in that name's group, which is the whole reason no
-/// `tabs.remove` may be asked for them. Two things can be true instead of "no route can close
-/// these": chrome-use's own per-session record (endpoint-bound, but it may still match) can close
-/// the tabs it created, and the ledger read can simply have failed — the extension's own storage
-/// read is not reported to us, and the empty ledger it then hands back reads exactly like one that
-/// lost its tabs. So the other route is asked once and the browser is read again: only an answer
-/// that REPEATS — still no tab the extension owns in a group still standing — is the verdict. A
-/// read that fails, a stop the pass could not give its whole bound, or a tab the second read finds
-/// in the ledger leaves the name a retry for the next pass to plan again.
+/// The ledger holds none of the tabs in that name's group, which is why no `tabs.remove` may be
+/// asked for them. Two things can be true instead: chrome-use's own per-session record
+/// (endpoint-bound, but it may still match) can close the tabs it created, and the ledger read may
+/// simply have failed. So the other route is asked once and the browser read again: only an answer
+/// that REPEATS is the verdict.
 async fn confirm_unclosable(
     door: Door<'_>,
     names: &[String],
@@ -1043,10 +836,8 @@ async fn confirm_unclosable(
     owned_again: OwnedAgain<'_>,
     outcomes: &mut [Option<TabOutcome>],
 ) {
-    // The stops are one best-effort extra route each, and their answers are not read: the reads
-    // below are what decides every name, except the ones a stop the pass could not hold in full
-    // left queued (see the loop). So the stops get only what is left beyond the reads' own phase
-    // reserve ([`READ_PHASE_RESERVE`]).
+    // The stops are best-effort extra routes and their answers are not read: the reads below decide
+    // every name except those a cut-short stop left queued.
     let stops_until = door
         .deadline
         .checked_sub(READ_PHASE_RESERVE)
@@ -1054,15 +845,12 @@ async fn confirm_unclosable(
     let order: Vec<usize> = rotated_order(indexes.len())
         .map(|offset| indexes[offset])
         .collect();
-    // The names the reads below must NOT conclude: one whose run owns the session again, and one
-    // whose stop proved nothing about the tabs. Both stay queued — a leftover is never called
-    // unclosable while a route that may close it has not been tried, and the next pass asks the
-    // next name's stop.
+    // The names the reads must NOT conclude: one whose run owns the session again, one whose stop
+    // proved nothing. Both stay queued — a route that may close it has not been tried.
     let mut keep_queued: HashSet<usize> = HashSet::new();
     for (position, &i) in order.iter().enumerate() {
-        // The reads that decided this took seconds; stopping a session is what ends the run driving
-        // it if one is back, and the session's own route is asked only while the run that would own
-        // it is still gone.
+        // The reads took seconds; stopping a session is what ends the run driving it if one is
+        // back, so the session's own route is asked only while that run is still gone.
         if owned_again(&names[i]) {
             outcomes[i] = Some(retry(RetryLeg::Silent, "the run owns its session again"));
             keep_queued.insert(i);
@@ -1078,9 +866,9 @@ async fn confirm_unclosable(
             }
             break;
         };
-        // Whatever this call answers is not read as the verdict: a host WITH the door has the
-        // browser as its authority, so this is one more route tried, not a new one — and a failure
-        // that proved nothing about the tabs is not even a route tried.
+        // Whatever this call answers is not the verdict: a host WITH the door has the browser as
+        // its authority, so this is one more route tried — and a failure that proved nothing is not
+        // even that.
         match run_cli_json_at(door.cli, &["session", "stop"], Some(&names[i]), timeout).await {
             Err(verdict) if proved_nothing_about_the_tabs(&verdict) => {
                 outcomes[i] = Some(retry(
@@ -1097,9 +885,8 @@ async fn confirm_unclosable(
             Ok(_) => {}
         }
     }
-    // Nothing left to read for: every name here is already answered as a retry — a run owning its
-    // session again, or a stop this pass could not hold in full — and the concluding loop below
-    // skips exactly those names, so the three reads would decide nothing.
+    // Nothing left to read for: every name here is already answered as a retry, and the concluding
+    // loop skips exactly those, so the three reads would decide nothing.
     if keep_queued.len() == indexes.len() {
         return;
     }
@@ -1119,9 +906,8 @@ async fn confirm_unclosable(
     };
     let live_ids: HashSet<i64> = live.into_iter().map(|group| group.id).collect();
     for &i in indexes {
-        // A name a run took back while this ran, or one whose stop proved nothing about the tabs,
-        // is NOT read from the browser: it was already answered as a retry above, and classifying
-        // it here would write a verdict about tabs a live run owns, or one no route was actually
+        // A name a run took back while this ran, or one whose stop proved nothing, is NOT read from
+        // the browser: that would write a verdict about tabs a live run owns, or one no route was
         // tried for.
         if keep_queued.contains(&i) {
             continue;
@@ -1142,8 +928,7 @@ async fn confirm_unclosable(
 }
 
 struct RemovalPlan {
-    /// One slot per requested name: an outcome where the answer already settles it, `None` where
-    /// only the remove call and its verification can.
+    /// One slot per requested name: known outcomes, `None` where the remove call must settle it.
     settled: Vec<Option<TabOutcome>>,
     tab_ids: Vec<i64>,
     verifying: Vec<usize>,
@@ -1158,8 +943,7 @@ fn group_ids_titled(groups: &[LiveGroup], title: &str) -> Vec<i64> {
 }
 
 /// What the browser's own answer ALREADY settles about one name's tabs: `None` while a tab the
-/// extension owns is still there, because only the remove call and a fresh read can say what
-/// becomes of it. Shared by [`plan_removal`] and [`verify`] so the same browser answer can never be
+/// extension owns is still there. Shared by [`plan_removal`] and [`verify`] so one answer is never
 /// read two ways.
 fn settled_by_tabs(tabs: &[i64], owned: &HashSet<i64>) -> Option<TabOutcome> {
     if tabs.is_empty() {
@@ -1184,8 +968,7 @@ fn plan_removal(
     for (i, group_ids) in matched.iter().enumerate() {
         if group_ids.is_empty() {
             // No live group of that title: nothing to close, whoever owns the name — and the
-            // liveness re-check below must not turn that into a retry, which would keep a record
-            // for a rung longer over a group the browser has just said is not there.
+            // liveness re-check below must not turn that into a retry.
             settled[i] = Some(TabOutcome::Gone);
             continue;
         }
@@ -1224,8 +1007,8 @@ fn tabs_of(group_ids: &[i64], tabs_by_group: &HashMap<i64, Vec<i64>>) -> Vec<i64
     tabs
 }
 
-/// The tabs of `group_ids` the extension's own ledger holds — the only ids `tabs.remove` may be
-/// asked for, since the extension refuses the whole call otherwise.
+/// The tabs of `group_ids` the extension's ledger holds — the only ids `tabs.remove` may be asked
+/// for, since it refuses the whole call otherwise.
 fn owned_group_tabs(
     group_ids: &[i64],
     tabs_by_group: &HashMap<i64, Vec<i64>>,
@@ -1237,9 +1020,9 @@ fn owned_group_tabs(
         .collect()
 }
 
-/// One `(name, outcome)` per requested name, in the order given. Every name is decided by the time
-/// this runs; a gap would be a bug in this module, so it comes back as a retry — a record kept
-/// alive and retried costs a pass, a panic here would kill the release task for the whole boot.
+/// One `(name, outcome)` per requested name, in the order given. Every name is decided by now; a
+/// gap is a bug, so it comes back as a retry — a panic here kills the release task for the whole
+/// boot.
 fn zip_outcomes(names: &[String], outcomes: Vec<Option<TabOutcome>>) -> Vec<(String, TabOutcome)> {
     names
         .iter()
@@ -1259,11 +1042,10 @@ fn zip_outcomes(names: &[String], outcomes: Vec<Option<TabOutcome>>) -> Vec<(Str
         .collect()
 }
 
-/// The live group list out of a `tabGroups.query` envelope. `Err` when the browser's answer carried
-/// no readable list at all — a plain refusal the caller turns into `Retry`, never into "nothing
-/// exists" — and also when a listed group carries no integer `id` or no string `title`: a group
-/// silently dropped from the answer would read as a group that is gone, the one verdict this route
-/// must never invent.
+/// The live group list out of a `tabGroups.query` envelope. `Err` when the answer carried no
+/// readable list — a refusal, never "nothing exists" — or a group has no integer `id` or no string
+/// `title`: a group dropped silently would read as gone, the one verdict this route must never
+/// invent.
 fn parse_live_groups(envelope: &Value) -> Result<Vec<LiveGroup>, NoVerdict> {
     let result = envelope
         .get("data")
@@ -1288,12 +1070,10 @@ fn parse_live_groups(envelope: &Value) -> Result<Vec<LiveGroup>, NoVerdict> {
         .collect()
 }
 
-/// The extension's `ownedTabs` ledger out of an `extension state` envelope. Only the ledger is
-/// read: `data.groups` in the same answer is the extension's own in-memory name→id map — empty
-/// after a service-worker restart, and never the browser's live group list ([`read_live_groups`] is
-/// that) — so it must never be enumerated. An element that is not an integer makes the whole answer
-/// unreadable rather than dropping that tab: the ledger is what allows a close to be asked for at
-/// all, and a swallowed entry would read as a tab the extension does not hold.
+/// The extension's `ownedTabs` ledger. Only the ledger is read: `data.groups` in the same answer is
+/// the extension's in-memory name→id map, empty after a service-worker restart, never the live
+/// group list. A non-integer element makes the whole answer unreadable — a swallowed entry would
+/// read as a tab the extension does not hold.
 fn parse_owned_tabs(envelope: &Value) -> Result<HashSet<i64>, NoVerdict> {
     let owned = envelope
         .get("data")
@@ -1306,10 +1086,9 @@ fn parse_owned_tabs(envelope: &Value) -> Result<HashSet<i64>, NoVerdict> {
         .collect()
 }
 
-/// The tabs out of a `tabs.query` envelope, indexed by the group each belongs to. `groupId` is `-1`
-/// for an ungrouped tab, which belongs to no session's group and is simply skipped. A tab carrying
-/// no integer `id` or `groupId` makes the whole answer unreadable: a tab dropped here would leave
-/// its group looking empty, which reads as a group whose tabs are all gone.
+/// The tabs out of a `tabs.query` envelope, indexed by group; `groupId` `-1` is an ungrouped tab,
+/// which belongs to no session's group. A tab with no integer `id` or `groupId` makes the whole
+/// answer unreadable.
 fn parse_tabs_by_group(envelope: &Value) -> Result<HashMap<i64, Vec<i64>>, NoVerdict> {
     let result = envelope
         .get("data")
@@ -1333,11 +1112,9 @@ fn parse_tabs_by_group(envelope: &Value) -> Result<HashMap<i64, Vec<i64>>, NoVer
     Ok(by_group)
 }
 
-/// What the browser side reports about the ownership door, out of an `extension status` envelope:
-/// the live extension's version and the one installed in the driving profile (see
-/// [`ExtensionStatus`]), plus whether the extension is absent at all — the CLI's own explicit-null
-/// signal, read by the same parser `chrome_daemon` uses ([`extension_state_from`]), so the absence
-/// rule has one home — and whether it is installed but disabled, which that same parser reports.
+/// What the browser side reports about the door out of an `extension status` envelope: the live and
+/// installed versions (see [`ExtensionStatus`]), the absent flag — the CLI's explicit null, read by
+/// [`extension_state_from`] so the rule has one home — and whether it is installed but disabled.
 fn parse_extension_status(envelope: &Value) -> ExtensionStatus {
     let version = |value: Option<&Value>| {
         value
@@ -1361,9 +1138,8 @@ fn parse_extension_status(envelope: &Value) -> ExtensionStatus {
 mod tests {
     use super::*;
 
-    /// The stop order rotates one name further along on every call, so a pass's single-stop slice
-    /// does not spend itself on the same leading name while the tail never gets a turn; a lone name
-    /// is always itself.
+    /// The order rotates one name further on every call, so a single-stop slice does not spend
+    /// itself on the same leading name; a lone name is always itself.
     #[test]
     #[serial_test::serial(chrome_release)]
     fn rotated_order_moves_the_start_by_one_each_call() {
@@ -1411,9 +1187,8 @@ mod tests {
             let tabs_by_group =
                 HashMap::from([(10, vec![100, 101]), (11, vec![200]), (12, vec![300])]);
             let owned: HashSet<i64> = [100, 200].into_iter().collect();
-            // name 0: no group                -> Gone
-            // name 1: group holds an owned tab -> closeable
-            // name 2: group holds only tabs the extension no longer holds -> Unclosable
+            // name 0: no group -> Gone; name 1: owned tab in group -> closeable name 2: only unheld
+            // tabs -> Unclosable
             let matched = vec![vec![], vec![10], vec![12]];
             let plan = plan_removal(&matched, &tabs_by_group, &owned, &[false; 3]);
             assert_eq!(plan.settled[0], Some(TabOutcome::Gone), "case {case}");
@@ -1446,18 +1221,15 @@ mod tests {
         assert!(plan.tab_ids.is_empty());
         assert!(plan.verifying.is_empty());
 
-        // A name the browser holds no group of is gone whoever owns it: the re-check above is about
-        // tabs to leave alone, and there are none — keeping the record for a rung longer would be a
-        // pass over a decision the same read already made.
+        // A name with no live group is gone whoever owns it: the re-check is about tabs to leave
+        // alone, and there are none.
         let absent = plan_removal(&[vec![]], &tabs_by_group, &owned, &[true]);
         assert_eq!(absent.settled[0], Some(TabOutcome::Gone));
     }
 
     /// Only the extension's own refusal sentence is the browser answering about the tabs. A
-    /// structured error that says nothing about them — a relay, daemon or auto-launch wrapper, a
-    /// capability or CLI rejection, a timeout text — proves nothing, and neither does an answer
-    /// with no readable envelope: all of them stay a silent retry, so a transient or structural
-    /// failure is never counted as the browser answering.
+    /// structured error that says nothing about them — a relay, daemon or wrapper, a CLI rejection,
+    /// a timeout — proves nothing.
     #[test]
     fn only_the_extensions_own_refusal_counts_as_an_answered_close() {
         let refusal = NoVerdict::Reported(

@@ -2,35 +2,22 @@
 //!
 //! The watchdog [`super::run_command_with_timeout`] runs needs one number: the resident memory of
 //! the child *and every descendant*, sampled while the command runs, against a ceiling of
-//! [`MEMORY_LIMIT_FRACTION`] of physical RAM. The ceiling exists because the shell tool imposes no
-//! memory bound of its own — a single command can allocate the whole machine away — and the sample
-//! is what lets the run be ended before the system starts thrashing.
+//! [`MEMORY_LIMIT_FRACTION`] of physical RAM — the shell tool imposes no memory bound of its own.
+//! Only the two queries are per platform: the machine's total and the tree's usage.
 //!
-//! Only the two queries are spelled per platform: the machine's *total* (`sysctl hw.memsize`,
-//! `sysconf(_SC_PHYS_PAGES)`, `GlobalMemoryStatusEx`) and the tree's *usage* (each process's
-//! resident footprint — `proc_pid_rusage`, `/proc/<pid>/statm`, `GetProcessMemoryInfo` — summed
-//! over the tree the platform's own child discovery yields).
-//!
-//! Everything here fails open. A query that cannot answer returns `None`, a descendant already
-//! gone contributes nothing, and no measurement failure ever ends a run or panics one: a watchdog
-//! that killed a command because it could not read a number would be worse than the unbounded
-//! command it was added to stop.
-//!
-//! One accepted limitation follows from discovering the tree by parent pid: a descendant whose
-//! parent has already exited is reparented away and no longer reachable, so its memory is not
-//! counted. The measurement is a lower bound — it can miss memory, never invent it.
+//! Everything here fails open: a query that cannot answer returns `None`, a descendant already gone
+//! contributes nothing, and no measurement failure ever ends a run — a watchdog that killed a
+//! command because it could not read a number would be worse than the unbounded command it stops. A
+//! descendant whose parent exited is reparented away and not counted, so the measurement is a lower
+//! bound.
 
 #[cfg(any(target_os = "linux", windows))]
 use std::collections::HashMap;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::collections::HashSet;
 
-/// Fraction of physical RAM a command's process tree may use before the
-/// watchdog ends the run.
 const MEMORY_LIMIT_FRACTION: f64 = 0.8;
 
-/// The ceiling a run is watched against — [`MEMORY_LIMIT_FRACTION`] of physical RAM — or `None`
-/// when the total cannot be read (a run is never ended for memory when the total is unknown).
 #[must_use]
 pub(super) fn default_limit() -> Option<u64> {
     // The share is the only float involved; physical RAM is far below 2^53, so `f64` is exact.
@@ -43,24 +30,20 @@ pub(super) fn default_limit() -> Option<u64> {
     Some(limit)
 }
 
-/// A byte count as a one-decimal GiB figure (`~15.4 GiB`), in integer arithmetic.
 #[must_use]
 pub(super) fn gib(bytes: u64) -> String {
-    /// One gibibyte; a tenth of it is `bytes % GIB * 10 / GIB`.
     const GIB: u64 = 1 << 30;
     let whole = bytes / GIB;
     let tenth = bytes % GIB * 10 / GIB;
     format!("{whole}.{tenth} GiB")
 }
 
-/// The failure class a run the product ended carries, in front of the reason itself: what
-/// [`super::ProgramOutcome::stop_reason`] reads the reason out of.
 pub(super) const TERMINATED: &str = "terminated: ";
 
 /// The one-line memory failure every run shape reports, e.g. `terminated: exceeded memory limit
-/// (used ~15.4 GiB of 18.0 GiB)`. Spelled once so the tool's error block and a direct run's typed
-/// error cannot drift. `used` is reported against total RAM, and against `limit` only when the
-/// total cannot be read.
+/// (used ~15.4 GiB of 18.0 GiB)`, spelled once so the tool's error block and a direct run's cannot
+/// drift. `used` is reported against total RAM, and against `limit` only when the total cannot be
+/// read.
 #[must_use]
 pub(super) fn exceeded_failure(used: u64, limit: u64) -> String {
     let total = physical_memory().unwrap_or(limit);
@@ -71,15 +54,13 @@ pub(super) fn exceeded_failure(used: u64, limit: u64) -> String {
     )
 }
 
-/// Total physical RAM in bytes, or `None` when it cannot be read.
 #[cfg(target_os = "macos")]
 #[must_use]
 pub(super) fn physical_memory() -> Option<u64> {
     let mut size = 0_u64;
     let mut len = std::mem::size_of::<u64>();
-    // SAFETY: the name is a NUL-terminated literal; `size` is a live `u64`
-    // whose length `len` states; the new-value arguments are null and zero,
-    // which `sysctl` reads as a pure query.
+    // SAFETY: the name is a NUL-terminated literal; `size` is a live `u64` whose length `len`
+    // states; the new-value arguments are null.
     let ok = unsafe {
         libc::sysctlbyname(
             c"hw.memsize".as_ptr(),
@@ -92,7 +73,6 @@ pub(super) fn physical_memory() -> Option<u64> {
     (ok == 0).then_some(size)
 }
 
-/// Total physical RAM in bytes, or `None` when it cannot be read.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub(super) fn physical_memory() -> Option<u64> {
@@ -110,14 +90,12 @@ pub(super) fn physical_memory() -> Option<u64> {
     )
 }
 
-/// Total physical RAM in bytes, or `None` when it cannot be read.
 #[cfg(windows)]
 #[must_use]
 pub(super) fn physical_memory() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-    // SAFETY: all-zero is the documented starting value; `dwLength` is set to
-    // the struct's size, which is what the call requires.
+    // SAFETY: all-zero is the documented starting value; `dwLength` is the struct's size.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength =
         u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>()).expect("memory status fits in u32");
@@ -126,20 +104,15 @@ pub(super) fn physical_memory() -> Option<u64> {
     (ok != 0).then_some(status.ullTotalPhys)
 }
 
-/// No physical-RAM reading on any other platform (fail open).
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 #[must_use]
 pub(super) fn physical_memory() -> Option<u64> {
     None
 }
 
-/// Sum [`process_rss`] over `root` and every pid `children` reaches from it, or `None` when the
-/// root's own reading cannot be had. A descendant that cannot be read — it exited mid-walk — is
-/// skipped rather than failing the sample, and a pid reached twice is measured once.
-///
-/// Only the discovery of `children` is per platform, and so is what its failure costs: Linux
-/// degrades to a root-only measurement, the Windows Toolhelp snapshot yields no total at all, and
-/// macOS has nothing that could fail on its own.
+/// Sum [`process_rss`] over `root` and every pid `children` reaches, or `None` when the root's own
+/// reading cannot be had; a pid reached twice is measured once. What a `children` failure costs is
+/// per platform.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn sum_tree_rss(root: u32, children: impl Fn(u32) -> Vec<u32>) -> Option<u64> {
     let mut total = process_rss(root)?;
@@ -159,15 +132,14 @@ fn sum_tree_rss(root: u32, children: impl Fn(u32) -> Vec<u32>) -> Option<u64> {
     Some(total)
 }
 
-/// Resident bytes `root` and every live descendant hold, descended one level at a time with the
-/// kernel's own child listing — macOS has no whole-table snapshot.
+/// Resident bytes the root and its descendants hold, descended with the kernel's own child listing
+/// — macOS has no whole-table snapshot.
 #[cfg(target_os = "macos")]
 #[must_use]
 pub(super) fn tree_rss(root: u32) -> Option<u64> {
     sum_tree_rss(root, children_of)
 }
 
-/// Resident bytes `root` and every live descendant hold, from the `/proc` parent index.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub(super) fn tree_rss(root: u32) -> Option<u64> {
@@ -175,7 +147,6 @@ pub(super) fn tree_rss(root: u32) -> Option<u64> {
     sum_tree_rss(root, |pid| children.get(&pid).cloned().unwrap_or_default())
 }
 
-/// Resident bytes `root` and every live descendant hold, from one Toolhelp snapshot.
 #[cfg(windows)]
 #[must_use]
 pub(super) fn tree_rss(root: u32) -> Option<u64> {
@@ -183,23 +154,19 @@ pub(super) fn tree_rss(root: u32) -> Option<u64> {
     sum_tree_rss(root, |pid| children.get(&pid).cloned().unwrap_or_default())
 }
 
-/// No resident-memory reading on any other platform (fail open).
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 #[must_use]
 pub(super) fn tree_rss(_root: u32) -> Option<u64> {
     None
 }
 
-/// Resident bytes one macOS process holds: its physical footprint.
 #[cfg(target_os = "macos")]
 fn process_rss(pid: u32) -> Option<u64> {
     let id = libc::c_int::try_from(pid).ok()?;
     // SAFETY: all-zero is a valid starting value for the flavor's struct.
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-    // SAFETY: `info` is a live `rusage_info_v2` and `RUSAGE_INFO_V2` is the
-    // flavor whose layout the kernel fills into exactly that type; the address
-    // passed is the struct's own, which is the shape the C API's
-    // `rusage_info_t *` parameter takes.
+    // SAFETY: `info` is a live `rusage_info_v2`, the flavor the kernel fills into exactly that
+    // type.
     let ok = unsafe {
         libc::proc_pid_rusage(
             id,
@@ -210,11 +177,9 @@ fn process_rss(pid: u32) -> Option<u64> {
     (ok == 0).then_some(info.ri_phys_footprint)
 }
 
-/// The pids macOS reports as `pid`'s direct children. A refusal or an empty answer yields an
-/// empty list (fail open: the parent's own footprint still answers).
+/// The pids macOS reports as `pid`'s direct children; a refusal yields an empty list (fail open).
 #[cfg(target_os = "macos")]
 fn children_of(pid: u32) -> Vec<u32> {
-    /// Direct children one process may have before this walk stops growing its buffer.
     const CHILD_CAPACITY: usize = 1024;
 
     let Ok(parent) = libc::pid_t::try_from(pid) else {
@@ -223,10 +188,8 @@ fn children_of(pid: u32) -> Vec<u32> {
     let mut buffer: Vec<libc::pid_t> = vec![0; CHILD_CAPACITY];
     let bytes = libc::c_int::try_from(std::mem::size_of_val(buffer.as_slice()))
         .expect("the child buffer fits in a C int");
-    // SAFETY: `buffer` is live for the call and `bytes` is exactly its length,
-    // so the kernel writes no more than the buffer holds.
+    // SAFETY: `buffer` is live for the call and `bytes` is exactly its length.
     let written = unsafe { libc::proc_listchildpids(parent, buffer.as_mut_ptr().cast(), bytes) };
-    // The call reports how many pids it filled in, capped at the buffer.
     let Ok(filled) = usize::try_from(written) else {
         return Vec::new();
     };
@@ -237,7 +200,6 @@ fn children_of(pid: u32) -> Vec<u32> {
         .collect()
 }
 
-/// Resident bytes one Linux process holds, from `/proc/<pid>/statm`'s second field.
 #[cfg(target_os = "linux")]
 fn process_rss(pid: u32) -> Option<u64> {
     let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
@@ -247,7 +209,6 @@ fn process_rss(pid: u32) -> Option<u64> {
     Some(resident_pages.saturating_mul(page_size()))
 }
 
-/// The system page size, which `/proc/<pid>/statm` counts resident memory in.
 #[cfg(target_os = "linux")]
 fn page_size() -> u64 {
     // SAFETY: `sysconf` is a read-only query with no arguments to misuse.
@@ -256,7 +217,6 @@ fn page_size() -> u64 {
     u64::try_from(size).unwrap_or(4096)
 }
 
-/// Resident bytes one Windows process holds: its working set.
 #[cfg(windows)]
 fn process_rss(pid: u32) -> Option<u64> {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -267,8 +227,7 @@ fn process_rss(pid: u32) -> Option<u64> {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
     };
 
-    // SAFETY: a plain open by pid, asking for the two rights
-    // `GetProcessMemoryInfo` documents.
+    // SAFETY: a plain open by pid, asking for the two rights `GetProcessMemoryInfo` documents.
     let process =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
     if process.is_null() {
@@ -289,8 +248,8 @@ fn process_rss(pid: u32) -> Option<u64> {
     u64::try_from(counters.WorkingSetSize).ok()
 }
 
-/// Every live pid mapped to its parent's, walked from `/proc`. A walk that cannot read the table
-/// yields an empty index (fail open: the root's own footprint still answers).
+/// Every live pid mapped to its parent's, walked from `/proc`; an unreadable table yields an empty
+/// index.
 #[cfg(target_os = "linux")]
 fn children_map() -> HashMap<u32, Vec<u32>> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -312,8 +271,7 @@ fn children_map() -> HashMap<u32, Vec<u32>> {
     children
 }
 
-/// Every live process mapped to its parent's, from one Toolhelp snapshot. `None` when the
-/// snapshot itself fails (fail open).
+/// Every live process mapped to its parent's, from one Toolhelp snapshot; `None` when it fails.
 #[cfg(windows)]
 fn children_map() -> Option<HashMap<u32, Vec<u32>>> {
     let entries = crate::util::proc_table::process_table()?;
@@ -334,8 +292,7 @@ mod tests {
             return;
         };
         let limit = default_limit().expect("a known total has a limit");
-        // Four fifths, the fraction `default_limit` documents, written as integer arithmetic so
-        // the assertion cannot drift with the float.
+        // Four fifths, in integer arithmetic so the assertion cannot drift with the float.
         assert_eq!(limit, total.saturating_mul(4) / 5);
     }
 }

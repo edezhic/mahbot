@@ -1,5 +1,4 @@
-//! The registry's value shapes, shared by the modules that read and write them:
-//! the UTF-16 the API takes and gives back, and the sentence a failed call reports.
+//! Registry value shapes: the API's UTF-16 and a failure's sentence.
 
 pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -21,7 +20,7 @@ pub(crate) fn utf16_text(data: &[u8]) -> String {
         .to_string()
 }
 
-/// A failure's reason: `what` with only the OS error code appended.
+/// `what` plus the OS error code.
 #[must_use]
 pub(crate) fn os_reason(what: &str, code: u32) -> String {
     format!("{what} (os error {code})")

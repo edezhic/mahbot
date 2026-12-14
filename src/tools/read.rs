@@ -1,17 +1,14 @@
 //! The `read` tool: one reader for every kind a path can name — text, a folder, a picture, markup,
-//! an http(s) address, a document container, media, an archive, a binary — answered as words,
-//! pictures or both.
+//! an http(s) address, a document container, media, an archive, a binary — as words, pictures or
+//! both.
 //!
 //! [`reading`] is the one matrix: an address first (never a path), then a wildcard listing, the
-//! resolution every read goes through, a directory, media, a document container
-//! ([`super::read_document`]), and the ordinary text/archive/binary reading. The tool and the
-//! command line ([`super::read_files`]) both answer through it, so the two can never disagree
-//! about what a file is or what it says; only the delivery differs — pictures attached to a
-//! conversation in one case, files written into a folder in the other.
+//! resolution every read goes through, a directory, media, a document container, and the ordinary
+//! reading. The tool and the command line both answer through it, so the two can never disagree
+//! about what a file is or says; only the delivery differs.
 //!
-//! Not the document converter ([`crate::document`]), the page renderer ([`super::render`]) or the
-//! media timeline ([`crate::media`]): this decides which of them a file needs. Not the search tool
-//! either — a read returns the file, and a symbol in it is found by searching.
+//! Not the document converter, the page renderer or the media timeline: this decides which of them
+//! a file needs. Not the search tool either — a symbol in a file is found by searching.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,10 +25,9 @@ use anyhow::Context;
 use async_trait::async_trait;
 use serde_json::json;
 /// The `read` tool. `access` is the caller's [`PathAccess`], fixed when the role's toolset is
-/// built: a guest Assistant's read is confined to its workspace, a pipeline role's reaches the
-/// read allowlist too, and the admin Assistant's reaches any path the shell could name. `chrome`
-/// is the run's own session tracker, so a page read opens in the tab the run already works in and
-/// is released with the run.
+/// built: a guest Assistant is confined to its workspace, a pipeline role reaches the read
+/// allowlist, the admin any path the shell could name. `chrome` is the run's own tracker, so a page
+/// read uses its tab.
 pub struct ReadTool {
     access: PathAccess,
     chrome: Arc<ChromeRunSessions>,
@@ -43,8 +39,6 @@ impl ReadTool {
         Self { access, chrome }
     }
 
-    /// A read with no run behind it: a test's. Its chrome tracker has no namespace, so an address
-    /// read resolves to the default page.
     #[cfg(test)]
     #[must_use]
     pub fn general() -> Self {
@@ -55,44 +49,34 @@ impl ReadTool {
     }
 }
 
-/// One picture a reading delivers.
 pub(super) struct Picture {
-    /// The file holding it — what a delivery copies, and what the tool encodes.
     pub(super) path: PathBuf,
     pub(super) source: crate::tools::ImagePayloadSource,
-    /// The line its own annotation carries, for a picture whose meaning is not in its file name: a
-    /// video's frame grid names the frames it holds.
     pub(super) note: Option<String>,
-    /// The exact payload the picture is delivered as, when the reader already holds what the model
-    /// should get: a video's frame grid is one, and encoding its written file again would downscale
-    /// it and claim a smaller copy.
+    /// The exact payload the picture is delivered as: re-encoding a frame grid's written file would
+    /// downscale it.
     pub(super) payload: Option<crate::tools::ImagePayload>,
 }
 
-/// What one reading answers, whatever the kind: the text it returns (empty when none), the
-/// pictures it delivers in delivery order, the reader's own notes, and the two flags the agent
-/// loop reads.
 pub(super) struct Reading {
     pub(super) text: String,
     pub(super) pictures: Vec<Picture>,
     pub(super) notes: Vec<String>,
-    /// The text is the file's own content (extracted text, a page's text, markup, numbered lines)
-    /// — or the reading's own account of the picture beside it, which must survive that picture's
-    /// annotation — rather than only a claim the annotation replaces.
+    /// The text is the file's own content (extracted text, a page's, markup, numbered lines) rather
+    /// than a claim the picture's annotation replaces.
     pub(super) text_is_content: bool,
-    /// The text must reach the model whole: a media timeline is not lines, and the text budget
-    /// would cut it mid-clip.
+    /// The text must reach the model whole: a media timeline is not lines, and the budget would cut
+    /// it mid-clip.
     pub(super) preserve_text: bool,
-    /// Part of the reading was lost (the document reader failed on every page, say). The command
-    /// line's answer reads it; the tool's has no partial state.
+    /// Part of the reading was lost (the document reader failed on every page, say). Read by the
+    /// command line's answer only.
     pub(super) partial: bool,
-    /// The read's typo-recovery note. It travels beside the text rather than inside it, so an
-    /// answer whose claim the picture's annotation replaces still carries it.
+    /// The typo-recovery note, beside the text rather than inside it, so an answer whose claim the
+    /// annotation replaces still carries it.
     pub(super) recovery_note: Option<String>,
 }
 
 impl Reading {
-    /// A reading whose text is all it answers.
     fn words(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
@@ -105,7 +89,6 @@ impl Reading {
         }
     }
 
-    /// A page drawn as the whole answer: the picture, and the line naming what it is of.
     pub(super) fn page_drawn(display: &str, picture: Picture) -> Self {
         Self {
             text: note_line(display, "the page, drawn"),
@@ -118,17 +101,12 @@ impl Reading {
         }
     }
 
-    /// The reading with the read's typo-recovery note — the one place the note is put on a
-    /// reading, so every kind words it identically. The answer words it as its own line, and the
-    /// tool also carries it into the picture's annotation when the claim is replaced.
     fn recovered(mut self, note: Option<&str>) -> Self {
         self.recovery_note = note.map(str::to_owned);
         self
     }
 }
 
-/// One reading's request: what to read, what to return, and over which range — parsed once, so the
-/// tool and the command line read their arguments the same way.
 pub(super) struct Ask<'a> {
     pub(super) path: &'a str,
     pub(super) wanted: Wanted,
@@ -136,8 +114,7 @@ pub(super) struct Ask<'a> {
 }
 
 /// Parse a call's arguments into an [`Ask`]. `as` is the three-value choice; an unknown value is
-/// refused naming the three, never silently defaulted. A `limit` of zero is not a range of
-/// anything, whatever the file's unit — refused here, once, rather than described as empty.
+/// refused naming the three. A `limit` of zero is refused here, once.
 pub(super) fn ask_of(args: &serde_json::Value) -> anyhow::Result<Ask<'_>> {
     let range = UnitRange {
         start: super::get_opt_u64(args, "offset")?,
@@ -156,7 +133,6 @@ pub(super) fn ask_of(args: &serde_json::Value) -> anyhow::Result<Ask<'_>> {
     })
 }
 
-/// The three values `as` takes, in the order the refusal names them.
 const AS_CHOICES: &[&str] = &["words", "pictures", "both"];
 
 fn wanted_of(args: &serde_json::Value) -> anyhow::Result<Wanted> {
@@ -169,20 +145,17 @@ fn wanted_of(args: &serde_json::Value) -> anyhow::Result<Wanted> {
     }
 }
 
-/// Whether the call asked for a picture at all: only `pictures` and `both` do, so a text read pays
-/// nothing for the markup test.
+/// Only `pictures` and `both` ask for one, so a text read pays nothing for the markup test.
 const fn wants_pictures(wanted: Wanted) -> bool {
     matches!(wanted, Wanted::Pictures | Wanted::Both)
 }
 
-/// One of the reader's own notes: `[<path as displayed>: <what it says>]` — the envelope every
-/// note in a reading shares, so a note never floats free of the file it is about.
+/// One of the reader's own notes: `[<path as displayed>: <what it says>]` — the envelope every note
+/// shares.
 pub(super) fn note_line(display: &str, body: impl std::fmt::Display) -> String {
     format!("[{display}: {body}]")
 }
 
-/// The notes a kind with no picture to draw adds when one was asked for: a `words` request asked
-/// for none, so it earns no line.
 fn nothing_to_draw(display: &str, wanted: Wanted, what: &str) -> Vec<String> {
     if wants_pictures(wanted) {
         vec![note_line(display, format!("nothing to draw — {what}"))]
@@ -191,8 +164,6 @@ fn nothing_to_draw(display: &str, wanted: Wanted, what: &str) -> Vec<String> {
     }
 }
 
-/// The note a kind that is not a picture says when one was asked for: an archive and a binary
-/// are answered by what they are, and a picture of one is not a thing this reader produces.
 fn cannot_be_shown(display: &str, wanted: Wanted) -> Vec<String> {
     if wants_pictures(wanted) {
         vec![note_line(display, "it cannot be shown as a picture")]
@@ -201,22 +172,16 @@ fn cannot_be_shown(display: &str, wanted: Wanted) -> Vec<String> {
     }
 }
 
-/// How a reading is delivered. Three named modes, so a future uncapped conversation or capped
-/// command line cannot silently flip one of the three behaviours it fixes: the picture cap, the
-/// text budget, and whether pictures are written to disk.
+/// How a reading is delivered: three named modes, so a caller cannot silently flip the picture cap,
+/// the text budget or file writing.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Delivery {
-    /// A conversation's answer: at most `picture_cap` pictures attached, bounded text.
     Conversation { picture_cap: usize },
-    /// The command line's folder: every picture, the whole text, each picture written to disk.
     Files,
-    /// `ask`: every picture attached, the whole text, and only what the reader must write (a
-    /// document's pages) written at all.
     Attach,
 }
 
 impl Delivery {
-    /// The picture cap a conversation applies; the two uncapped deliveries have none.
     pub(super) fn picture_cap(self) -> Option<usize> {
         match self {
             Self::Conversation { picture_cap } => Some(picture_cap),
@@ -224,21 +189,18 @@ impl Delivery {
         }
     }
 
-    /// Whether the text is bounded by the tool output budget (and a long listing spilled).
     pub(super) fn bounded_text(self) -> bool {
         matches!(self, Self::Conversation { .. })
     }
 
-    /// Whether this delivery needs every picture on disk rather than as a payload the caller
-    /// attaches.
     pub(super) fn writes_files(self) -> bool {
         matches!(self, Self::Files)
     }
 }
 
-/// The one matrix: what `ask` names, read as one [`Reading`]. `out_dir` is where every picture the
-/// reading produces is written — the tool's per-call scratch area, or the command line's
-/// destination folder — and `delivery` says how the answer is delivered.
+/// The one matrix: what `ask` names, read as one [`Reading`]. `out_dir` takes every picture the
+/// reading produces — the tool's per-call scratch area or the command line's destination — and
+/// `delivery` says how the answer is delivered.
 pub(super) async fn reading(
     ws: &Workspace,
     ask: &Ask<'_>,
@@ -247,8 +209,8 @@ pub(super) async fn reading(
     out_dir: &Path,
     delivery: Delivery,
 ) -> anyhow::Result<Reading> {
-    // An address is recognised before any path handling: it is never resolved, stat'ed or opened
-    // as a file, and a scheme this product does not read is refused by name rather than looked up.
+    // An address is recognised before any path handling: it is never resolved or opened as a file,
+    // and a scheme this product does not read is refused by name.
     if let Some(address) = crate::util::http::address_of(ask.path) {
         return match address {
             crate::util::http::Address::Http(url) => {
@@ -271,8 +233,8 @@ pub(super) async fn reading(
     Ok(reading.recovered(res.recovery_note.as_deref()))
 }
 
-/// The refusal for an address this product does not read: the scheme is named, because a caller
-/// who spelled `file://` or `ftp://` needs to know which part is the problem.
+/// The refusal for an address this product does not read: the scheme is named, so a caller who
+/// spelled `file://` knows which part is wrong.
 fn unreadable_address(spelled: &str) -> anyhow::Error {
     let scheme = spelled
         .split_once(':')
@@ -294,8 +256,8 @@ fn unreadable_address(spelled: &str) -> anyhow::Error {
     }
 }
 
-/// What a resolved path is, in the matrix's order: a directory is listed, media is read as media,
-/// a document container is converted, and everything else is the ordinary read.
+/// What a resolved path is, in the matrix's order: directory listed, media read as media, document
+/// converted, else the ordinary read.
 async fn resolved(
     ws: &Workspace,
     res: &ResolvedRead,
@@ -311,7 +273,7 @@ async fn resolved(
         .map_err(|e| path_io_error(path, &e, "Failed to read file metadata"))?;
     if meta.is_dir() {
         // A conversation's listing must fit the tool output budget, so a long one is spilled; the
-        // command line writes the whole listing into a file and is bounded by nothing.
+        // command line writes it whole.
         let text = list_directory(path, delivery.bounded_text()).await?;
         return Ok(listing_reading(
             &display,
@@ -320,15 +282,13 @@ async fn resolved(
             "this is a folder",
         ));
     }
-    // A video or a recording is read because it is one: neither the text size gate nor the text
-    // output budget applies to it.
+    // A video or a recording is read because it is one: neither the text size gate nor the output
+    // budget applies.
     if crate::media::is_media_path(path) {
-        // A grid reaches the model as its own payload; only the command line, which writes files
-        // instead of attaching pictures, needs the grid on disk.
         return media_reading(path, ask, out_dir, delivery.writes_files()).await;
     }
     // The container's own detection, before the text gate: a document is accepted up to the
-    // converter's own ceiling (50 MB), not the read's 10 MB one.
+    // converter's 50 MB ceiling, not the read's 10 MB.
     if let Some(reading) = super::read_document::reading(res, ask, out_dir, delivery, &meta).await?
     {
         return Ok(reading);
@@ -347,9 +307,8 @@ async fn resolved(
     file_reading(ws, path, &bytes, ask, access, out_dir).await
 }
 
-/// A listing — a directory's or a wildcard's — as a reading: the listing itself, and the note that
-/// says there is nothing in it to draw. `what` names the listing, so a wildcard's files are not
-/// called a folder.
+/// A listing — a directory's or a wildcard's — as a reading: the listing, and the note that there
+/// is nothing in it to draw. `what` names it.
 fn listing_reading(display: &str, text: String, wanted: Wanted, what: &str) -> Reading {
     Reading {
         notes: nothing_to_draw(display, wanted, what),
@@ -358,9 +317,7 @@ fn listing_reading(display: &str, text: String, wanted: Wanted, what: &str) -> R
 }
 
 /// A media read: a video's timeline with its frame grids, or a recording's transcript. `offset` is
-/// the start second and `limit` how many — a different meaning from a text read's lines.
-/// `write_files` is the command line's delivery, which needs each grid on disk; the tool attaches
-/// the grid's own payload and writes nothing.
+/// the start second and `limit` how many — not lines. `write_files` is the command line's delivery.
 async fn media_reading(
     path: &Path,
     ask: &Ask<'_>,
@@ -372,15 +329,14 @@ async fn media_reading(
         .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
     let display = path.display().to_string();
     if !crate::util::is_video_extension(path) {
-        // A recording has no frames at all, so there is nothing a picture could be. Its transcript
-        // is a timeline like a video's: the text budget would cut it mid-clip.
+        // A recording has no frames, so there is nothing a picture could be; its transcript is a
+        // timeline the budget would cut mid-clip.
         return Ok(Reading {
             notes: nothing_to_draw(&display, ask.wanted, "a recording has no frames"),
             preserve_text: true,
             ..Reading::words(media.text)
         });
     }
-    // `words` asks for the timeline alone: the grids are neither composed nor written.
     let grids = if ask.wanted == Wanted::Words {
         Vec::new()
     } else {
@@ -391,7 +347,7 @@ async fn media_reading(
     for (index, grid) in grids.into_iter().enumerate() {
         let picture = out_dir.join(format!("frame_grid_{}.jpg", index + 1));
         // The grid's own data URI is what the model gets; the file beside it is only for the
-        // command line's folder, and re-encoding it would downscale the picture.
+        // command line, and re-encoding would downscale it.
         if write_files {
             let Some(jpeg) = data_uri_bytes(&grid.data_uri) else {
                 continue;
@@ -409,9 +365,7 @@ async fn media_reading(
         });
     }
     Ok(Reading {
-        // A pictures-only read says nothing about the clip — the annotations say what each grid
-        // holds — unless no grid could be taken, when the timeline is the only thing that can say
-        // why.
+        // A pictures-only read with grids drops the timeline — the annotations say what they hold.
         text: if ask.wanted == Wanted::Pictures && !pictures.is_empty() {
             String::new()
         } else {
@@ -427,8 +381,8 @@ async fn media_reading(
     })
 }
 
-/// The window a media read covers: neither argument names a stretch (the whole clip at overview
-/// density); either does, so an explicit `offset: 0` reads the whole clip as a window.
+/// The window a media read covers: neither argument means the whole clip at overview density;
+/// either does, so `offset: 0` alone reads the whole clip.
 fn media_window(range: UnitRange) -> crate::media::Window {
     #[expect(
         clippy::cast_precision_loss,
@@ -445,23 +399,18 @@ fn media_window(range: UnitRange) -> crate::media::Window {
     }
 }
 
-/// The bytes behind a `data:` URI: a frame grid is composed in memory, and a picture a reading
-/// delivers is a file.
 fn data_uri_bytes(uri: &str) -> Option<Vec<u8>> {
     let (_, payload) = uri.split_once("base64,")?;
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload).ok()
 }
 
 enum SniffedImage {
-    /// A native raster (PNG/JPEG/WebP) that can be delivered as a picture.
     Native { label: String },
-    /// A recognised-but-unsupported image format (GIF/BMP/...). Described rather than decoded to
-    /// garbage, and never given a codec of its own.
     Unsupported { label: String },
 }
 
-/// Cheap magic-sniff `bytes` for a raster image. Returns `None` for non-images (SVG, text,
-/// arbitrary binary) so those keep the text path. No decode is performed here.
+/// Cheap magic-sniff `bytes` for a raster image; `None` for non-images (SVG, text, binary), which
+/// keep the text path. No decode.
 #[must_use]
 fn sniff_read_image(bytes: &[u8]) -> Option<SniffedImage> {
     let format = image::guess_format(bytes).ok()?;
@@ -475,22 +424,21 @@ fn sniff_read_image(bytes: &[u8]) -> Option<SniffedImage> {
     }
 }
 
-/// A picture file as a reading: a native raster is delivered as the picture itself unless only its
-/// words were asked for, and any other recognised format is described and never decoded.
+/// A picture file as a reading: a native raster is delivered as the picture unless only words were
+/// asked for; any other format is described, never decoded.
 fn image_reading(path: &Path, bytes: &[u8], wanted: Wanted) -> Option<Reading> {
     let display = path.display().to_string();
     let dimensions = image_dimensions(bytes);
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     match sniff_read_image(bytes)? {
         SniffedImage::Native { label } => Some(match wanted {
-            // The words of a picture are what it is: its format, its pixels and its size.
             Wanted::Words => Reading {
                 notes: vec![note_line(&display, "the picture itself was not asked for")],
                 text_is_content: false,
                 ..Reading::words(image_description(&display, &label, dimensions, size))
             },
-            // The claim is deliberately neutral — the agent loop appends the 'attached' qualifier,
-            // with the authoritative post-EXIF size, from the payload it actually injects.
+            // The claim is deliberately neutral: the agent loop appends the 'attached' qualifier,
+            // with the post-EXIF size, from the payload it injects.
             Wanted::Default | Wanted::Pictures => Reading {
                 text: format!("Read image file {display} ({label})."),
                 pictures: vec![Picture {
@@ -535,7 +483,6 @@ fn image_reading(path: &Path, bytes: &[u8], wanted: Wanted) -> Option<Reading> {
     }
 }
 
-/// One picture file described in words: `[<path>: PNG image, 800×600 pixels, 120.0K]`.
 fn image_description(
     display: &str,
     label: &str,
@@ -552,7 +499,7 @@ fn image_description(
     }
 }
 
-/// A picture's pixel size, read from its own header — never a full decode.
+/// A picture's pixel size from its header alone — never a full decode.
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -561,9 +508,7 @@ fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         .ok()
 }
 
-/// What a file's bytes are, once it is neither media, a picture nor a document.
 enum Body {
-    /// The file's own text.
     Text(String),
     Archive(ArchiveKind),
     /// Bytes that are neither text nor an archive: reported as what they are, never written out as
@@ -571,7 +516,6 @@ enum Body {
     Binary,
 }
 
-/// The archive containers a read reports by kind rather than as bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArchiveKind {
     Zip,
@@ -588,8 +532,7 @@ impl ArchiveKind {
         }
     }
 
-    /// How many entries the archive holds; a gzip stream names none, and one this reader cannot
-    /// walk says nothing rather than a guess.
+    /// How many entries it holds; `None` for a gzip stream and for one this reader cannot walk.
     fn entries(self, bytes: &[u8]) -> Option<usize> {
         match self {
             Self::Zip => zip::ZipArchive::new(std::io::Cursor::new(bytes))
@@ -600,8 +543,7 @@ impl ArchiveKind {
         }
     }
 
-    /// The archive a file's leading bytes name, if any. A ZIP that holds nothing is only its
-    /// end-of-central-directory record, which is the other magic a ZIP opens with.
+    /// The archive its leading bytes name — an empty ZIP is only its end-of-directory record.
     fn of(bytes: &[u8]) -> Option<Self> {
         if crate::document::is_zip_container(bytes) || bytes.starts_with(b"PK\x05\x06") {
             return Some(Self::Zip);
@@ -617,38 +559,32 @@ impl ArchiveKind {
     }
 }
 
-/// How many entries a tar stream holds. A stream that stops mid-entry counts what it reached.
 fn tar_entries(bytes: &[u8]) -> Option<usize> {
     let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
     Some(archive.entries().ok()?.filter_map(Result::ok).count())
 }
 
-/// The extensions a read draws as a page when pictures were asked for. A gzip-compressed SVG is
-/// not one: this reader answers it as the archive it is, and only the `document` tool's render
-/// action draws one.
+/// Extensions drawn as a page when pictures were asked for; a gzipped SVG reads as its archive.
 const MARKUP_EXTENSIONS: &[&str] = &["svg", "html", "htm"];
 
-/// What the bytes say a file is, in the one order the two rules need: a name the caller gave as
-/// text wins over the byte tests, a UTF-16 file is decoded to its characters rather than passed
-/// through as null-laden mojibake, a recognised archive is its kind rather than the bytes that
-/// happen to be valid text, and a file with neither a text name nor text bytes is what it is.
+/// What the bytes say a file is, in the order the rules need: a text name the caller gave wins over
+/// the byte tests, UTF-16 is decoded rather than passed as mojibake, a recognised archive is its
+/// kind.
 fn body_of(path: &Path, bytes: &[u8]) -> Body {
     // A background shell session's own output file is a program's output, read the way the shell
-    // reads it — the platform's own text, not a guess at a file's encoding.
+    // reads it — no guess at an encoding.
     if let Some(text) = super::shell::decode_session_output(path, bytes) {
         return Body::Text(text);
     }
-    // UTF-16 before the encoding test: Latin text in UTF-16 is valid UTF-8 with a NUL between
-    // every character, so the byte-order mark or the nulls are what tells the two apart.
+    // UTF-16 before the encoding test: Latin text in UTF-16 is valid UTF-8 with a NUL between every
+    // character, so the mark or the nulls tell them apart.
     if let Some(text) = utf16_text(bytes) {
         return Body::Text(text);
     }
     let named_text = crate::util::has_extension(path, crate::util::PLAIN_TEXT_EXTENSIONS);
-    // A name the caller gave as text wins over both tests below: a `.txt` of a legacy code page,
-    // or of a binary nobody should have named that, is still read as text, exactly as before.
+    // A name the caller gave as text wins over both tests below: a `.txt` of a legacy code page is
+    // still read as text.
     if !named_text {
-        // An archive's own bytes can be valid UTF-8 — a tar of ASCII names is padded with NULs —
-        // so its kind is read before the encoding test.
         if let Some(archive) = ArchiveKind::of(bytes) {
             return Body::Archive(archive);
         }
@@ -659,13 +595,11 @@ fn body_of(path: &Path, bytes: &[u8]) -> Body {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return Body::Text(text.to_string());
     }
-    // Neither text nor a binary this reader can name: a legacy single-byte encoding, read as it
-    // has always been read.
     Body::Text(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// Whether bytes with no text name are not text at all: a NUL no UTF-16 reading explained, or more
-/// than one byte in twenty a control character other than a tab or a line break.
+/// Whether bytes with no text name are not text: a NUL no UTF-16 reading explained, or more than
+/// one byte in twenty a control character.
 fn looks_binary(bytes: &[u8]) -> bool {
     if bytes.contains(&0) {
         return true;
@@ -677,9 +611,8 @@ fn looks_binary(bytes: &[u8]) -> bool {
     controls * 20 > bytes.len()
 }
 
-/// The text a UTF-16 file holds, or `None` when the bytes are not UTF-16: a byte-order mark says
-/// so outright, and a file with no mark is UTF-16 when one side of every character is a null —
-/// which is what text written in UTF-16 looks like.
+/// The text a UTF-16 file holds, or `None` when the bytes are not UTF-16: a byte-order mark says so
+/// outright, otherwise one side of every character is a null.
 fn utf16_text(bytes: &[u8]) -> Option<String> {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         return Some(utf16_units(rest, true));
@@ -713,7 +646,6 @@ fn utf16_text(bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// `bytes` read as UTF-16 code units, little- or big-endian, with a trailing odd byte dropped.
 fn utf16_units(bytes: &[u8], little_endian: bool) -> String {
     let units: Vec<u16> = bytes
         .as_chunks::<2>()
@@ -730,9 +662,8 @@ fn utf16_units(bytes: &[u8], little_endian: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// Whether a file is a page this product draws rather than text it returns: an SVG or an HTML
-/// file, by extension or by what its first bytes open as. Only asked when pictures were wanted, so
-/// the text path costs nothing extra.
+/// Whether a file is a page this product draws: an SVG or HTML file, by extension or by its first
+/// bytes. Only asked when pictures were wanted.
 fn drawable(path: &Path, bytes: &[u8]) -> bool {
     if crate::util::has_extension(path, MARKUP_EXTENSIONS) {
         return true;
@@ -742,8 +673,8 @@ fn drawable(path: &Path, bytes: &[u8]) -> bool {
     }
     let markup = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let start = markup.trim_ascii_start();
-    // A drawing is named by its root element, wherever a declaration or a comment comes first —
-    // but not every XML document is a drawing, and an XML file this reader cannot draw stays text.
+    // A drawing is named by its root element, wherever a declaration or a comment comes first — but
+    // not every XML document is a drawing.
     start
         .get(..4)
         .is_some_and(|tag| tag.eq_ignore_ascii_case(b"<svg"))
@@ -753,8 +684,8 @@ fn drawable(path: &Path, bytes: &[u8]) -> bool {
                 .is_some_and(|head| head.windows(4).any(|window| window == b"<svg")))
 }
 
-/// The ordinary read of a file that is neither media, a picture nor a document: its source or its
-/// text (line-windowed), the page it draws when pictures were asked for, or what it is.
+/// The ordinary read of a file that is neither media, a picture nor a document: its source or
+/// windowed text, the page it draws, or what it is.
 async fn file_reading(
     ws: &Workspace,
     path: &Path,
@@ -794,7 +725,6 @@ async fn file_reading(
     })
 }
 
-/// One archive described: its kind, how many entries it holds and how large it is.
 fn archive_description(
     display: &str,
     kind: ArchiveKind,
@@ -815,8 +745,6 @@ fn archive_description(
     }
 }
 
-/// A page read of markup: the source (a range slices its lines) and, when pictures were asked for,
-/// the rendered page.
 async fn page_reading(
     ws: &Workspace,
     path: &Path,
@@ -829,20 +757,16 @@ async fn page_reading(
     let requested = display.clone();
     let drawn = rendered_page(ws, access, &requested, out_dir, None).await;
     if ask.wanted == Wanted::Pictures {
-        // The page only: the source is not what was asked for, and the line names what the
-        // picture is of.
         return Ok(Reading::page_drawn(&display, drawn?));
     }
-    // `both` asked for the source as well, so a page that cannot be drawn — no browser helper, say
-    // — costs the picture and not the reading: the source comes back with the reason.
+    // `both` asked for the source too, so a page that cannot be drawn — no browser helper, say —
+    // costs the picture and not the reading.
     let (pictures, notes) = match drawn {
         Ok(picture) => (vec![picture], Vec::new()),
         Err(error) => (Vec::new(), vec![note_line(&display, format!("{error:#}"))]),
     };
     let source = match body_of(path, bytes) {
         Body::Text(text) => text,
-        // An archive or a binary is never markup, so this is unreachable; answering with no source
-        // is still better than a panic.
         Body::Archive(_) | Body::Binary => String::new(),
     };
     Ok(Reading {
@@ -857,8 +781,7 @@ async fn page_reading(
 }
 
 /// Draw `requested` — a markup file or an address — into `out_dir` as the picture a reading
-/// delivers. An address is captured in `chrome`'s run tab when the caller has one, so its
-/// captures are released with the run.
+/// delivers. An address is captured in `chrome`'s run tab.
 pub(super) async fn rendered_page(
     ws: &Workspace,
     access: PathAccess,
@@ -880,8 +803,6 @@ pub(super) async fn rendered_page(
     })
 }
 
-/// The name a drawn page is written under: the input's own name with `.png`, so a picture of
-/// `diagram.svg` is `diagram.png` beside it.
 fn rendered_name(requested: &str) -> String {
     let name = crate::util::file_name_or_path(requested);
     let stem = name
@@ -892,16 +813,15 @@ fn rendered_name(requested: &str) -> String {
 }
 
 /// The per-call area a reading writes its pictures into, created by the reading that first needs
-/// it: a read that produces no picture never touches the disk.
+/// it: no picture, no disk.
 async fn ensure_out_dir(out_dir: &Path) -> anyhow::Result<()> {
     tokio::fs::create_dir_all(out_dir)
         .await
         .with_context(|| format!("failed to create {}", out_dir.display()))
 }
 
-/// The directory this call's produced pictures go in. The workspace-only read cannot open a temp
-/// path, so its artifacts go to a directory it can reach; every other access uses the shared agent
-/// temp area. Nothing is created here — [`ensure_out_dir`] is.
+/// The directory this call's pictures go in: a workspace-only read cannot open a temp path, so its
+/// artifacts go somewhere it can reach. Nothing is created here.
 fn artifact_dir(ws: &Workspace, access: PathAccess) -> PathBuf {
     let parent = if access == PathAccess::Workspace {
         ws.as_path().join("uploads")
@@ -911,8 +831,6 @@ fn artifact_dir(ws: &Workspace, access: PathAccess) -> PathBuf {
     parent.join(format!("read_{:016x}", rand::random::<u64>()))
 }
 
-/// Candidate paths for a literal `path` that `resolve_read_target` could not resolve (a typo or a
-/// missing path), queried by filename.
 async fn find_recovery_candidates(ws: &Workspace, path: &str) -> Vec<String> {
     let hint = std::path::Path::new(path)
         .file_name()
@@ -934,14 +852,12 @@ pub(super) struct ResolvedRead {
     pub(super) recovery_note: Option<String>,
 }
 
-/// Resolve a read's `path` to a file it should open — the one resolution every read goes through,
-/// whatever it ends up doing with the file. When the literal path does not exist (and only then) a
-/// single high-confidence filename match is recovered, so a typo'd picture is still attached and a
-/// typo'd document still converted; both receive the original `path`, hence the note travelling
-/// with the result.
+/// Resolve a read's `path` to a file it should open — the one resolution every read goes through.
+/// When the literal path does not exist (and only then) a single high-confidence filename match is
+/// recovered, so a typo'd picture is still attached; the result keeps the original `path`.
 ///
-/// The error is the one the tool shows: the resolution failure, with the `Did you mean:` candidates
-/// appended when the search found several.
+/// The error is the one the tool shows: the failure, with the `Did you mean:` candidates appended
+/// when the search found several.
 pub(super) async fn resolve_content_read(
     ws: &Workspace,
     path: &str,
@@ -953,8 +869,8 @@ pub(super) async fn resolve_content_read(
             recovery_note: None,
         }),
         // Recovery is for a typo's sake, and only where the workspace is the frame: the admin
-        // reaches the whole machine, so a path that is not there is answered as missing rather
-        // than answered with a different file of the same name from the workspace.
+        // reaches the whole machine, so a path that is not there is missing, not a same-named
+        // workspace file.
         Err(e)
             if access == PathAccess::Unrestricted || !e.to_string().contains("File not found") =>
         {
@@ -1014,8 +930,7 @@ fn read_parameters_schema(path_desc: &str) -> serde_json::Value {
 }
 
 /// The one line a call that still passes a retired argument gets, naming only the ones it passed:
-/// `mode` and `symbol` were the old symbol machinery's, and a read returns the file's text now.
-/// `mode: "content"` was the old default and earns no word.
+/// `mode` and `symbol` were the old symbol machinery's.
 fn retired_arguments(args: &serde_json::Value, display: &str) -> Option<String> {
     let mode = super::get_opt_str(args, "mode").is_some_and(|value| value != "content");
     let symbol = super::get_opt_str(args, "symbol").is_some_and(|value| !value.is_empty());
@@ -1038,8 +953,8 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> String {
-        // The path boundary, in the wording of this read's own access level — the skeleton is
-        // shared, so the three statements cannot drift from each other's structure.
+        // The path boundary, in the wording of this read's own access level — one skeleton, so the
+        // three statements cannot drift.
         let path_policy = crate::prompt::load_prompt(match self.access {
             PathAccess::Workspace => "tool/read_paths_workspace.md",
             PathAccess::Allowlisted => "tool/read_paths_allowlisted.md",
@@ -1073,8 +988,7 @@ impl Tool for ReadTool {
 
     fn side_effects(&self) -> bool {
         // Inspection: the pictures it writes go to a path unique to the call. Two address reads
-        // share the run's tab but serialise on its lock, so neither can change what the other
-        // observes.
+        // share the run's tab but serialise on its lock.
         false
     }
 
@@ -1083,9 +997,9 @@ impl Tool for ReadTool {
             return output.to_string();
         }
 
-        // The line-count header is the answer's own claim about how many lines follow it, and the
-        // reader always puts it first: a page's content claim follows the header, never precedes
-        // it. A first line that is no header is not a text answer, and takes the generic cut.
+        // The line-count header is the answer's own claim about how many lines follow, and the
+        // reader always puts it first. A first line that is no header is not a text answer and
+        // takes the generic cut.
         let Some((header, body)) = output.split_once('\n') else {
             return crate::util::truncate_tool_output(output);
         };
@@ -1094,7 +1008,6 @@ impl Tool for ReadTool {
             return crate::util::truncate_tool_output(output);
         }
 
-        // Worst-case marker length — `omitted ≤ expected` bounds the actual marker here
         let marker_budget = format!("\n{}", omitted_lines(expected, "omitted")).len();
         let body_budget = TOOL_OUTPUT_BUDGET_BYTES.saturating_sub(header.len() + marker_budget + 1);
 
@@ -1106,7 +1019,7 @@ impl Tool for ReadTool {
             0
         } else {
             // Count only the numbered lines the header counts: a page's content claim and the
-            // reader's notes sit in the body too, and are not lines of the text.
+            // reader's notes sit in the body too.
             kept_body
                 .lines()
                 .filter(|line| is_numbered_text_line(line))
@@ -1119,8 +1032,8 @@ impl Tool for ReadTool {
         )
     }
 
-    /// The read's answer is one [`Reading`] whatever the kind, so the text and the pictures it
-    /// delivers are built in that single pass and can never disagree.
+    /// The read's answer is one [`Reading`] whatever the kind, so its text and pictures are built
+    /// in one pass and cannot disagree.
     async fn execute_with_payloads(
         &self,
         ws: &Workspace,
@@ -1132,8 +1045,8 @@ impl Tool for ReadTool {
         let preserve_text = reading.preserve_text;
         let pictures = std::mem::take(&mut reading.pictures);
         let (mut image_payloads, unattached) = attach(pictures).await;
-        // The claim text is replaced by the picture's annotation, so the call's own notes must
-        // ride the annotation instead.
+        // The claim text is replaced by the picture's annotation, so the call's own notes must ride
+        // the annotation.
         if !text_is_content {
             Self::carry_call_notes(&mut image_payloads, &reading, &args, &ask);
         }
@@ -1148,9 +1061,8 @@ impl Tool for ReadTool {
 }
 
 impl ReadTool {
-    /// One call's reading and the scratch area it may have written into. The area is reclaimed
-    /// here when the reading left it empty and handed to the run when it did not, so a picture the
-    /// answer names stays readable until the run ends.
+    /// One call's reading and the scratch area it may have written into: reclaimed when empty,
+    /// handed to the run when not, so a named picture stays readable until the run ends.
     async fn read(&self, ws: &Workspace, ask: &Ask<'_>) -> anyhow::Result<(Reading, PathBuf)> {
         let dir = artifact_dir(ws, self.access);
         let reading = reading(
@@ -1167,17 +1079,13 @@ impl ReadTool {
         if tokio::fs::metadata(&dir).await.is_ok() {
             crate::tools::shell::record_spill_owner(dir.clone());
         }
-        // Empty-only removal: a reading that produced nothing leaves no directory behind, and one
-        // that produced a picture keeps it until the run-end hook reclaims it.
         let _ = tokio::fs::remove_dir(&dir).await;
         Ok((reading?, dir))
     }
 
     /// The text one call answers with: the reading's own text, its notes, the line a retired
-    /// argument earns, and — for a picture that could not be encoded — where it was left.
-    ///
-    /// The notes a reading made are already worded with the path it resolved; the others this
-    /// adds are worded with the path the caller named, because they answer its call.
+    /// argument earns, and where an unencodable picture was left. Notes are worded with the path
+    /// they resolve — the reading's, or the one the caller named.
     fn answer(
         reading: Reading,
         ask: &Ask<'_>,
@@ -1211,8 +1119,7 @@ impl ReadTool {
     }
 
     /// Carry the call's own notes onto the picture's annotation when the claim text is replaced:
-    /// the recovery note as its prefix, and a retired argument's line as its last line. Every
-    /// reading whose text is only a claim delivers exactly one picture.
+    /// the recovery note first, a retired argument's line last.
     fn carry_call_notes(
         payloads: &mut [crate::tools::ImagePayload],
         reading: &Reading,
@@ -1235,14 +1142,14 @@ impl ReadTool {
     }
 }
 
-/// The payloads a reading's pictures become, and how many could not be encoded. A picture that
-/// cannot be encoded is counted rather than failing the call, because the file itself was read.
+/// The payloads a reading's pictures become, and how many could not be encoded — counted, not
+/// failing the call: the file itself was read.
 pub(super) async fn attach(pictures: Vec<Picture>) -> (Vec<crate::tools::ImagePayload>, usize) {
     let mut payloads = Vec::with_capacity(pictures.len());
     let mut unattached = 0usize;
     for picture in pictures {
-        // A picture the reader already holds as the payload the model gets — a video's frame grid —
-        // is attached as it is, never re-encoded from its written file.
+        // A picture the reader already holds as the model's payload — a video's frame grid — is
+        // attached as it is, never re-encoded.
         if let Some(mut payload) = picture.payload {
             payload.note = payload.note.or(picture.note);
             payloads.push(payload);
@@ -1294,15 +1201,12 @@ async fn recover_wildcard_path(ws: &Workspace, path: &str) -> anyhow::Result<Str
     Ok(output)
 }
 
-/// Format file contents for a content read: line numbering over the range, and the header the
-/// truncation reads its own count from.
 fn format_content(contents: &str, range: UnitRange) -> String {
     format_content_with(contents, range, None)
 }
 
-/// [`format_content`] with `preamble` inserted between the line-count header and the numbered
-/// lines — where a page read states what the text is before the model reads it. The header stays
-/// first, so the shared formatter's single-header contract holds.
+/// [`format_content`] with `preamble` between the line-count header and the numbered lines — where
+/// a page read says what the text is. The header stays first.
 pub(super) fn format_content_with(
     contents: &str,
     range: UnitRange,
@@ -1352,8 +1256,8 @@ pub(super) fn format_content_with(
     }
 }
 
-/// Whether `line` is one of the reader's numbered text lines — `<n>: <content>` — rather than a
-/// page's content claim or a note, so a kept count matches the header's own count.
+/// Whether `line` is one of the reader's numbered text lines — `<n>: <content>` — not a content
+/// claim or a note, so a kept count matches the header's.
 fn is_numbered_text_line(line: &str) -> bool {
     line.split_once(": ")
         .is_some_and(|(number, _)| number.parse::<usize>().is_ok())
@@ -1379,29 +1283,19 @@ fn parse_header_line_count(header: &str) -> usize {
     0
 }
 
-/// List the directory at `dir` in-process, on every platform: the format is
-/// [`format_listing`]'s, which the shell's own `ls` profile renders too, and no
-/// Unix listing program is involved (Windows has none on the shells' path).
+/// List the directory at `dir` in-process, on every platform: the format is [`format_listing`]'s,
+/// which the shell's own `ls` profile renders too; no Unix listing program is involved.
 ///
-/// Classification comes from non-following metadata, so a link is a file entry
-/// carrying the link's own size and never a directory entry:
+/// Classification uses non-following metadata, so a link is a file entry with the link's own size,
+/// never a directory entry: on Unix `file_type` reads `d_type` (falling back to `lstat`) and
+/// `metadata` is an `lstat`, so a symlink is not a directory; on Windows both read values the scan
+/// already returned, so neither can fail, and std counts a junction as a symlink too.
 ///
-/// * Unix — `DirEntry::file_type` reads `d_type` (falling back to `lstat`) and
-///   `DirEntry::metadata` is an `lstat`, so a symlink is `S_IFLNK`, i.e. not a
-///   directory, and its size is the length of its target path.
-/// * Windows — both read the values the directory scan already returned
-///   (`FindNextFile`), so neither call can fail: a link's size is the reparse
-///   point's own recorded size (0 B for a symlink), and `FileType::is_dir` is
-///   false for a symlink there too. std counts a junction as a symlink as well
-///   (both reparse tags carry the name-surrogate bit), so it is a file entry too; a
-///   non-name-surrogate reparse point (a cloud placeholder, say) is an ordinary entry.
+/// A failed call is a Unix-only race leaving an entry uninspectable: it is still listed, with an
+/// unknown size. Only a directory the process cannot read at all is a failure.
 ///
-/// A failed call is a Unix-only race that leaves an entry uninspectable: it is
-/// still listed, as a file with an unknown size, and only a directory the
-/// process cannot read at all is a failure.
-///
-/// `bounded` spills a listing past the conversation's output budget to a file; the command line
-/// writes the whole listing and passes `false`.
+/// `bounded` spills a listing past the conversation's output budget; the command line passes
+/// `false`.
 async fn list_directory(dir: &Path, bounded: bool) -> anyhow::Result<String> {
     let mut reader = tokio::fs::read_dir(dir)
         .await
@@ -1417,8 +1311,6 @@ async fn list_directory(dir: &Path, bounded: bool) -> anyhow::Result<String> {
             .file_type()
             .await
             .is_ok_and(|file_type| file_type.is_dir());
-        // A directory's size is never printed, so only a file is measured. A
-        // failed measurement keeps the entry, with its size unknown.
         let size = if is_dir {
             None
         } else {
@@ -1430,8 +1322,8 @@ async fn list_directory(dir: &Path, bounded: bool) -> anyhow::Result<String> {
             size: size.map(human_readable_size),
         });
     }
-    // Byte order — what `ls` printed under a `C` collation — never the
-    // filesystem's own enumeration order, so the listing is deterministic.
+    // Byte order — what `ls` printed under a `C` collation — never the filesystem's enumeration
+    // order, so the listing is deterministic.
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let listing = format_listing(&entries);
     Ok(if bounded {
@@ -1441,9 +1333,8 @@ async fn list_directory(dir: &Path, bounded: bool) -> anyhow::Result<String> {
     })
 }
 
-/// The error to report for an I/O failure on `path`: the wording the read tool
-/// uses for a missing path and for a denied one, and `context` with the path
-/// and the raw cause otherwise.
+/// The error to report for an I/O failure on `path`: the wording used for a missing and a denied
+/// path, else `context` with the path and the cause.
 fn path_io_error(path: &Path, err: &std::io::Error, context: &str) -> anyhow::Error {
     match err.kind() {
         std::io::ErrorKind::NotFound => anyhow::anyhow!("File not found: {}", path.display()),
@@ -1457,10 +1348,8 @@ fn path_io_error(path: &Path, err: &std::io::Error, context: &str) -> anyhow::Er
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Only the `#[cfg(unix)]` FIFO test drives the write side of a refused read.
     #[cfg(unix)]
     use crate::tools::EditTool;
-    // Only that test builds a workspace.
     #[cfg(unix)]
     use crate::workspace::test_ws;
     use std::path::PathBuf;
@@ -1470,7 +1359,6 @@ mod tests {
         ReadTool::general()
     }
 
-    /// A temp directory holding text `files` — hold the `TempDir` to keep the dir alive.
     fn temp_workspace(files: &[(&str, &str)]) -> (TempDir, PathBuf) {
         let bytes: Vec<(&str, &[u8])> = files
             .iter()
@@ -1598,15 +1486,11 @@ mod tests {
             .expect("a typo'd workspace path is recovered");
         assert!(recovered.contains("[Recovered path:"), "{recovered}");
 
-        // An absent path outside every allowed root — nothing is created for it,
-        // and it is named after this process so it cannot be someone's file.
         let absent = PathBuf::from(format!(
             "/mahbot-read-outside-{}/notes.md",
             std::process::id()
         ));
 
-        // The admin's read of a missing path is a missing path — never the
-        // workspace's own file of the same name.
         let err = ReadTool::new(
             PathAccess::Unrestricted,
             Arc::new(ChromeRunSessions::default()),
@@ -1757,8 +1641,6 @@ mod tests {
         assert!(err.contains("File too large"));
     }
 
-    /// An archive's own bytes can be valid UTF-8, so the kind is read before the encoding test: a
-    /// tar of ASCII names is an archive, not text — and a name the caller gave as text still wins.
     #[tokio::test]
     async fn an_archive_of_ascii_is_still_an_archive() {
         let mut tar = Vec::new();
@@ -1773,8 +1655,6 @@ mod tests {
                 .expect("append entry");
             builder.finish().expect("finish archive");
         }
-        // A ZIP that holds nothing is its end-of-central-directory record alone: the magic and
-        // eighteen zero bytes.
         let mut empty_zip = b"PK\x05\x06".to_vec();
         empty_zip.extend([0u8; 18]);
         let named = tar.clone();
@@ -1804,8 +1684,6 @@ mod tests {
         assert!(text.contains("notes.x"), "{text}");
     }
 
-    /// A UTF-16 file is decoded to its characters: a byte-order mark, or the nulls a UTF-16 file
-    /// of Latin text is made of, never reaches the answer as mojibake.
     #[tokio::test]
     async fn a_utf16_file_is_decoded() {
         let mut marked = vec![0xFF, 0xFE];
@@ -1837,8 +1715,6 @@ mod tests {
         }
     }
 
-    /// An address is recognised before any path handling, and the one this product does not read is
-    /// refused by the scheme it spells — never looked up as a file.
     #[tokio::test]
     async fn an_address_this_product_does_not_read_is_refused_by_scheme() {
         let (_dir, ws_path) = temp_workspace(&[]);
@@ -1890,8 +1766,6 @@ mod tests {
         );
     }
 
-    /// A directory the process cannot read is a failed listing, not an empty one.
-    /// (Skipped for a supervisor user, who can read a `0o000` directory.)
     #[cfg(unix)]
     #[tokio::test]
     async fn directory_listing_unreadable_is_a_failure() {
@@ -1972,9 +1846,6 @@ mod tests {
         );
     }
 
-    /// A channel (FIFO) is neither a regular file nor a directory: the read
-    /// refuses it for every role rather than blocking on a writer that may
-    /// never appear, and the same refusal meets the read an edit does.
     #[cfg(unix)]
     #[tokio::test]
     async fn non_regular_file_is_refused() {

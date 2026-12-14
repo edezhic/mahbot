@@ -1,33 +1,14 @@
-//! General CDC (change-data-capture) subscription engine over the Turso CDC log.
+//! Change-data-capture subscription engine over the Turso CDC log.
 //!
-//! [`drain_once`] drains the engine-managed `turso_cdc` table (created by enabling `PRAGMA
-//! capture_data_changes_conn('full,turso_cdc')`), decodes the business key for each changed row,
-//! and broadcasts a [`ChangeEvent`] to subscribers of that table. It prunes consumed `turso_cdc`
-//! rows bottom-up so the log stays bounded and the WAL `NewRowid` `change_id` stays monotonic for
-//! new rows. This module writes no domain/timeline tables: its only write is that pruning (which
-//! the engine self-excludes from capture).
+//! [`drain_once`] drains `turso_cdc`, decodes each changed row's business key, and broadcasts a
+//! [`ChangeEvent`] to that table's subscribers; consumed rows are pruned bottom-up, keeping the log
+//! bounded and the WAL `NewRowid` `change_id` monotonic. Its only write is that pruning, which the
+//! engine self-excludes from capture.
 //!
-//! Decoding is deliberately a Rust-side positional read over the `before`/`after` full-record
-//! blobs, using a cached `PRAGMA table_info` column/PK map. The drainer invokes any registered
-//! synchronous ticket materializer ([`register_ticket_materializer`]) before broadcasting to
-//! channel subscribers, so a non-lossy subscriber (e.g. the chronicle) observes every tickets
-//! transition even when a broadcast receiver lags. The event DTOs are `pub` because [`ChangeEvent`]
-//! is part of the public GUI message surface; the module itself is `pub(crate)`, so they are not
-//! nameable outside the crate. The bin never touches `cdc` directly: warm-up goes through the
-//! `gui::init_*_tx()` wrappers.
-//!
-//! Pinned-engine caveat:
-//!
-//! - CDC is per-connection and mutually exclusive with MVCC (mahbot is WAL, so that does not
-//!   apply). Per-connection is what makes the change record complete with capture enabled on the
-//!   writing connection alone: no change may be committed on any other connection (the readers are
-//!   read-only for their whole life).
-//! - `full` capture guarantees `before`/`after` are populated for every `change_type`
-//!   (`1`=INSERT, `0`=UPDATE, `-1`=DELETE, `2`=COMMIT), so business keys are recoverable for all
-//!   three mutations.
-//! - In WAL mode `change_id` is a plain `NewRowid` (not a global monotonic cursor); the drainer
-//!   therefore reads and prunes strictly in `change_id` order and re-drains surviving rows on
-//!   restart (at-least-once, idempotent consumers).
+//! Capture is per-connection, so only the writing connection has it enabled: no change may be
+//! committed anywhere else (the readers are read-only for life). Delivery is at-least-once, so
+//! consumers must be idempotent, and the ticket materializer runs before the broadcast so the
+//! chronicle misses no tickets transition.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -42,18 +23,16 @@ use crate::util::UnwrapPoison;
 
 const CHANNEL_CAPACITY: usize = 1024;
 
-/// Maximum `turso_cdc` rows processed per drain batch (bounds the per-cycle read for a large
-/// transaction; the prune keeps the table small).
+/// Maximum `turso_cdc` rows per drain batch: bounds the per-cycle read for one large transaction.
 const DRAIN_BATCH: i64 = 1000;
 
-/// Fixed poll interval for the drainer: a constant cadence keeps GUI reaction latency bounded
-/// whatever the idle/busy state, and an empty poll costs one cheap cached-prepare read.
+/// A constant cadence keeps GUI reaction latency bounded, and an empty poll is one cheap cached
+/// read.
 const DRAIN_POLL: Duration = Duration::from_millis(100);
 
 pub(crate) const CDC_TABLE: &str = "turso_cdc";
 
-/// Tables that must never be broadcast (self-feed prevention): writes to these on the CDC-enabled
-/// connection would otherwise re-enter the drainer.
+/// Never broadcast: writes here would re-enter the drainer.
 const EXCLUDED_TABLES: &[&str] = &[CDC_TABLE, "turso_cdc_version", "ticket_chronicle"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +99,6 @@ impl RowRecord {
         })
     }
 
-    /// Look up a column by name: `None` when the column is absent or its value is SQL NULL.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&CdcValue> {
         self.columns
@@ -134,17 +112,16 @@ impl RowRecord {
 #[derive(Debug, Clone)]
 pub struct ChangeEvent {
     pub table: String,
-    /// The drainer's ordering key (WAL `NewRowid`). **Not** a GUI watermark: it restarts after
-    /// `turso_cdc` is fully pruned, so it is only informational today.
+    /// Ordering key (WAL `NewRowid`), **not** a GUI watermark: it restarts once `turso_cdc` is
+    /// fully pruned.
     pub change_id: i64,
-    /// The original unix-second commit time. Informational today; the chronicle subscriber prefers
-    /// the after-record `updated_at` (microsecond precision) as the transition timestamp.
+    /// Informational; the chronicle uses the after-record `updated_at` (microseconds) instead.
     pub change_time: i64,
     pub change_type: ChangeType,
     pub pk: Pk,
-    /// Full row before the change (populated for UPDATE/DELETE in `full` mode).
+    /// Full row before the change — populated for UPDATE/DELETE only in `full` capture mode.
     pub before: Option<RowRecord>,
-    /// Full row after the change (populated for INSERT/UPDATE in `full` mode).
+    /// Full row after the change — populated for INSERT/UPDATE only in `full` capture mode.
     pub after: Option<RowRecord>,
 }
 
@@ -162,9 +139,7 @@ impl ChangeEvent {
     }
 }
 
-/// Cached `PRAGMA table_info` shape for a table. The PK columns are leading and never dropped, so
-/// the map is stable in practice; it is re-queried when the table's column count drifts (a DDL
-/// change) rather than trusted blindly.
+/// Cached `PRAGMA table_info` shape, re-queried when the column count drifts (a DDL change).
 #[derive(Debug, Clone)]
 struct TableInfo {
     columns: Vec<String>,
@@ -173,8 +148,7 @@ struct TableInfo {
 }
 
 impl TableInfo {
-    /// Upkeep: the drain's own bookkeeping read, so it runs on the writing connection with the rest
-    /// of the drain.
+    /// Upkeep: runs on the writing connection, like the rest of the drain.
     async fn query(conn: &Connection, table: &str) -> anyhow::Result<Self> {
         let rows = conn
             .upkeep()
@@ -199,17 +173,12 @@ impl TableInfo {
 
 static TABLE_INFO: OnceLock<Mutex<HashMap<String, TableInfo>>> = OnceLock::new();
 
-/// Registry of generic per-table broadcast senders. The drainer derives `subscribed_tables` from
-/// this map's keys and [`broadcast_event`] sends via it, so every consumed non-tickets table MUST
-/// have an entry. The `workspaces`/`users`/`user_channels` tables have dedicated sender slots
-/// initialised through [`init_table_sender`], which keeps the slot and this map on the SAME channel
-/// — if they diverged, the drainer would prune rows without broadcasting. `tickets` is
-/// special-cased in [`broadcast_event`].
+/// Per-table broadcast senders: the drainer derives `subscribed_tables` from these keys and
+/// [`broadcast_event`] sends via them, so every consumed non-tickets table MUST have an entry, on
+/// the SAME channel as its dedicated slot below — otherwise rows are pruned un-broadcast.
 static TABLES: OnceLock<Mutex<HashMap<String, tokio::sync::broadcast::Sender<ChangeEvent>>>> =
     OnceLock::new();
 
-/// The tickets-table broadcast sender (the only table the GUI and chronicle consume today), created
-/// on first access.
 static TICKET_SENDER: OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>> = OnceLock::new();
 
 #[must_use]
@@ -220,24 +189,21 @@ pub(crate) fn ticket_sender() -> &'static tokio::sync::broadcast::Sender<ChangeE
     })
 }
 
-/// The tickets-table sender as a `OnceLock`, for `gui::common::broadcast_stream_producer`.
+/// For `gui::common::broadcast_stream_producer`.
 #[must_use]
 pub(crate) fn ticket_sender_lock() -> &'static OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>>
 {
     &TICKET_SENDER
 }
 
-// Dedicated per-table sender slots for the GUI subscription helper, each kept on the SAME channel
-// as its [`TABLES`] entry (see [`init_table_sender`] for the invariant).
+// Dedicated per-table sender slots for the GUI subscription helper, each on the SAME channel as its
+// [`TABLES`] entry (see [`init_table_sender`]).
 static WORKSPACE_SENDER: OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>> = OnceLock::new();
 static USER_SENDER: OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>> = OnceLock::new();
 static USER_CHANNEL_SENDER: OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>> = OnceLock::new();
 
-/// Initialise the dedicated sender slot for `table` and register the SAME channel in [`TABLES`], so
-/// the drainer's `subscribed_tables` and [`broadcast_event`] see a subscriber. The two MUST be the
-/// same channel: if they diverged the drainer would prune rows without broadcasting. The slot is
-/// first-writer-wins (idempotent); the registry entry is (re)written to the slot's channel so the
-/// two cannot drift.
+/// Register `table`'s slot channel in [`TABLES`]. First-writer-wins; the entry is (re)written from
+/// the slot so the two cannot drift.
 fn init_table_sender(
     table: &'static str,
     slot: &'static OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>>,
@@ -252,49 +218,42 @@ fn init_table_sender(
         .insert(table.to_string(), tx);
 }
 
-/// Warm the workspaces CDC sender before the iced application runs (same immediately-ending-stream
-/// rationale as the board sender), so the GUI's subscription always has a source. Called from
-/// `main`.
+/// Warm the sender before the iced application runs, so the GUI's subscription always has a source.
 pub(crate) fn init_workspace_tx() {
     init_table_sender("workspaces", &WORKSPACE_SENDER);
 }
 
-/// Warm the users CDC sender before the iced application runs (same rationale as the board sender).
 pub(crate) fn init_users_tx() {
     init_table_sender("users", &USER_SENDER);
 }
 
-/// Warm the user_channels CDC sender before the iced application runs (same rationale as the board
-/// sender).
 pub(crate) fn init_user_channels_tx() {
     init_table_sender("user_channels", &USER_CHANNEL_SENDER);
 }
 
-/// The workspaces-table sender as a `OnceLock`, for `gui::common::broadcast_stream_producer`.
+/// For `gui::common::broadcast_stream_producer`.
 #[must_use]
 pub(crate) fn workspace_sender_lock()
 -> &'static OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>> {
     &WORKSPACE_SENDER
 }
 
-/// The users-table sender as a `OnceLock`, for `gui::common::broadcast_stream_producer`.
+/// The `users` change stream, for `gui::common::broadcast_stream_producer`.
 #[must_use]
 pub(crate) fn users_sender_lock() -> &'static OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>>
 {
     &USER_SENDER
 }
 
-/// The user_channels-table sender as a `OnceLock`, for `gui::common::broadcast_stream_producer`.
+/// The `user_channels` change stream, for `gui::common::broadcast_stream_producer`.
 #[must_use]
 pub(crate) fn user_channels_sender_lock()
 -> &'static OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>> {
     &USER_CHANNEL_SENDER
 }
 
-/// A synchronous subscriber the drainer invokes for each tickets change before broadcasting to the
-/// GUI: the chronicle's non-lossy materializer (a broadcast channel drops events on a lagging
-/// receiver, losing transitions from the source-of-truth table). `cdc` itself performs no domain
-/// write — the materializer owns its own.
+/// Run for each tickets change before the broadcast: the chronicle's non-lossy materializer, since
+/// a broadcast channel drops events on a lagging receiver.
 type TicketMaterializer = Arc<
     dyn for<'a> Fn(&'a ChangeEvent) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>
         + Send
@@ -302,8 +261,7 @@ type TicketMaterializer = Arc<
 >;
 static TICKET_MATERIALIZER: OnceLock<TicketMaterializer> = OnceLock::new();
 
-/// Register the synchronous tickets materializer (once, idempotent). Must run before the drainer's
-/// first drain (typically right after store init).
+/// Register the tickets materializer (once); must run before the first drain.
 pub(crate) fn register_ticket_materializer(
     f: impl for<'a> Fn(&'a ChangeEvent) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>
     + Send
@@ -313,9 +271,7 @@ pub(crate) fn register_ticket_materializer(
     let _ = TICKET_MATERIALIZER.set(Arc::new(f));
 }
 
-/// Test-only generic subscription entry point: a receiver for `table`'s channel, creating the
-/// sender (and a [`TABLES`] entry) on first call. Production uses `ticket_sender()` or the
-/// dedicated accessors; "tickets" is special-cased here as [`broadcast_event`] does.
+/// Test-only: receiver for `table`'s channel, creating the sender on first call.
 #[cfg(test)]
 pub(crate) fn subscribe(table: &str) -> tokio::sync::broadcast::Receiver<ChangeEvent> {
     if table == "tickets" {
@@ -333,9 +289,8 @@ pub(crate) fn subscribe(table: &str) -> tokio::sync::broadcast::Receiver<ChangeE
         .subscribe()
 }
 
-/// Enable CDC on `conn`: capture mode `full` into [`CDC_TABLE`]. Idempotent (the engine uses
-/// `CREATE TABLE IF NOT EXISTS` + `INSERT OR IGNORE`). Must run AFTER migrations and boot hooks so
-/// those writes are not captured.
+/// Enable `full` capture into [`CDC_TABLE`]. Idempotent. Must run AFTER migrations and boot hooks,
+/// so those writes are not captured.
 pub(crate) async fn enable_capture(conn: &Connection) -> anyhow::Result<()> {
     conn.execute(
         &format!("PRAGMA capture_data_changes_conn('full,{CDC_TABLE}');"),
@@ -345,9 +300,8 @@ pub(crate) async fn enable_capture(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Spawn the background drain loop (once per process), pumping [`drain_once`] at a fixed cadence.
-/// The connection is the boot connection every domain store shares via `DOMAIN_CONN`, established
-/// before this runs and process-stable after — so no runtime re-pointing is needed.
+/// Spawn the drain loop (once per process). The connection is the boot connection every domain
+/// store shares via `DOMAIN_CONN`, process-stable after boot.
 pub(crate) fn spawn_drainer(conn: Connection) {
     static STARTED: OnceLock<()> = OnceLock::new();
     if STARTED.get().is_some() {
@@ -364,30 +318,23 @@ pub(crate) fn spawn_drainer(conn: Connection) {
     });
 }
 
-/// Drain a batch of `turso_cdc` rows: decode and broadcast subscribed-table changes, then prune the
-/// consumed rows bottom-up. Public so tests can drive one deterministic drain. A row that fails to
-/// decode (an engine-managed shadow table) is logged and skipped — the batch still prunes, so a bad
-/// row never stalls the drainer. A row whose tickets materializer errors is left for the next drain
-/// (its `change_id` is not pruned), so a transient DB failure during the chronicle write is retried
-/// rather than losing the transition. Read and prune both run on the writing connection (the read
-/// through [`Connection::upkeep`]): this drain is the bookkeeping half of the store's own change
-/// recording, it reads that record rather than domain state, and it stays one read-then-prune
-/// sequence instead of reading a snapshot a reader may lag behind. Concurrent invocations are
-/// serialized by [`DRAIN_LOCK`]: the drainer runs both from the background loop and from
-/// synchronous flushes (`notify_ticket`, the Manager path), and without serialization two drains
-/// could interleave their prunes, letting a freshly-captured row whose `change_id` restarted low be
-/// deleted before it was ever processed.
+/// Serializes drains: the background loop and the synchronous flushes (`notify_ticket`, the Manager
+/// path) would otherwise interleave their prunes and delete a freshly-captured row whose
+/// `change_id` restarted low.
 static DRAIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// One drain pass: at most [`DRAIN_BATCH`] captured rows, pruned as they are delivered. The count
-/// of rows the pass took is the caller's signal that the record is not yet empty.
+/// One drain pass: at most [`DRAIN_BATCH`] rows, decode and broadcast, then prune the consumed rows
+/// bottom-up. Public so tests can drive one deterministic drain. A decode failure is logged and
+/// skipped so a bad row never stalls the drainer; a materializer error leaves its row and all later
+/// ones for the next drain, retrying a transient failure instead of losing the transition. Read and
+/// prune both run on the writing connection ([`Connection::upkeep`]). Returns the count taken,
+/// which tells the caller the record is not yet empty.
 pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
     let _drain_guard = DRAIN_LOCK.lock().await;
     let rows = conn
         .upkeep()
         .query_cached(
-            // prepare_cached caches by SQL text, so the same formatted string still hits the
-            // statement cache.
+            // prepare_cached keys on SQL text, so this formatted string still hits the cache.
             &format!(
                 "SELECT change_id, change_time, change_type, \
                  table_name, id, before, after \
@@ -402,8 +349,7 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
     let consumed = rows.len();
     // Cache table_info per batch for multi-row transactions.
     let mut infos: HashMap<String, TableInfo> = HashMap::new();
-    // Tables with at least one broadcast subscriber, so decode can be skipped (and the row pruned)
-    // for tables nobody consumes.
+    // Tables with a subscriber; other tables are pruned without being decoded.
     let subscribed_tables: std::collections::HashSet<String> = {
         let mut s = std::collections::HashSet::new();
         if let Some(map) = TABLES.get().and_then(|m| m.lock().ok()) {
@@ -411,17 +357,14 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
         }
         s
     };
-    // Highest change_id whose row was fully delivered — the prune bound. Rows at/after a
-    // materializer failure are left for the next drain, so a transient DB error is retried rather
-    // than dropping the transition.
+    // Highest change_id fully delivered — the prune bound.
     let mut prune_up_to: i64 = -1;
     for row in &rows {
         let Some(change_id) = row.get_value(0).ok().and_then(|v| v.as_integer().copied()) else {
             continue;
         };
         let Some(table) = row.get_value(3).ok().and_then(|v| v.as_text().cloned()) else {
-            // No table name — cannot determine the row; drop it so a malformed row never stalls the
-            // drainer.
+            // No table name: drop it so a malformed row never stalls the drainer.
             prune_up_to = change_id;
             continue;
         };
@@ -433,7 +376,7 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
             Some(1) => ChangeType::Insert,
             Some(0) => ChangeType::Update,
             Some(-1) => ChangeType::Delete,
-            // COMMIT (2) or an unknown type: no business row to broadcast.
+            // COMMIT (2) or unknown: no business row to broadcast.
             _ => {
                 prune_up_to = change_id;
                 continue;
@@ -447,7 +390,7 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
         match decode_row(conn, &mut infos, row, &table, change_type).await {
             Ok(event) => {
                 // The non-lossy materializer runs before the broadcast, so a re-delivered
-                // transition is materialized even if a lagging receiver drops the broadcast copy.
+                // transition is materialized even if a lagging receiver drops the copy.
                 if event.table == "tickets"
                     && let Some(m) = TICKET_MATERIALIZER.get().cloned()
                     && let Err(e) = m(&event).await
@@ -459,7 +402,7 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
                         error = %e,
                         "ticket materializer failed",
                     );
-                    // Leave this row (and later ones) for the next drain so the transition is
+                    // Leave this row and all later ones for the next drain, so the transition is
                     // retried.
                     break;
                 }
@@ -520,8 +463,7 @@ async fn decode_row(
 
 fn broadcast_event(event: &ChangeEvent) {
     if event.table == "tickets" {
-        // Best-effort: a lagging receiver gets `Lagged` → the GUI forces a full refresh rather than
-        // dropping the delta.
+        // Best-effort: a lagging receiver gets `Lagged`, and the GUI then forces a full refresh.
         let _ = ticket_sender().send(event.clone());
         return;
     }
@@ -536,10 +478,8 @@ fn broadcast_event(event: &ChangeEvent) {
     }
 }
 
-/// Resolve the business key from the record (before for DELETE, after for INSERT/UPDATE), falling
-/// back to the rowid when the record is absent — an INTEGER PRIMARY KEY rowid alias also carries
-/// its value in the record, to the raw rowid: a known latent gap, since no current subscriber reads
-/// one.
+/// Business key from the record (before for DELETE, after for INSERT/UPDATE), else the raw rowid —
+/// a known latent gap, since no subscriber reads a rowid PK today.
 fn resolve_pk(
     info: &TableInfo,
     rowid: i64,
@@ -566,12 +506,10 @@ fn resolve_pk(
     Pk::Integer(rowid)
 }
 
-/// Build (and cache) the column/PK map for `table`, re-querying when the schema's column count
-/// drifts. Upkeep, like [`TableInfo::query`], so both run on the writing connection with the rest
-/// of the drain.
+/// Upkeep, like [`TableInfo::query`].
 async fn cached_table_info(conn: &Connection, table: &str) -> anyhow::Result<TableInfo> {
-    // Fast path: a cached map whose schema is unchanged. The clone leaves the mutex guard before
-    // the await below, so the future stays `Send`.
+    // Fast path: an unchanged cached map. The clone drops the guard before the await below, so the
+    // future stays `Send`.
     let cached = TABLE_INFO
         .get()
         .and_then(|m| m.lock().ok())

@@ -1,22 +1,15 @@
 //! The owner's own shell environment.
 //!
-//! An agent's shell command must run in the environment the owner's own terminal
-//! would give it, not one the product fabricates. Where that environment comes from is
-//! platform-specific: on macOS the account's shell is started the way Terminal.app
-//! starts it (login AND interactive) and asked to run this binary's hidden `__env-dump`
-//! subcommand; on every other unix the same with an interactive (not login) shell; on
-//! Windows there is no startup to replay, so the OS's own assembly is asked for directly.
+//! An agent's shell command must run in the environment the owner's own terminal would give it: on
+//! macOS the account's shell is started login AND interactive and asked to run this binary's hidden
+//! `__env-dump` subcommand, on other unix interactively, on Windows the OS's own assembly is asked.
 //!
-//! The read is a background task ([`run_reader_loop`]): it re-reads every
-//! [`READ_INTERVAL`] and never blocks a command, which reads the cached [`snapshot`]
-//! alone. Until a read succeeds, and whenever one cannot be obtained, the reduced
-//! environment in [`crate::tools::shell`] is what the command runs with.
+//! A background task ([`run_reader_loop`]) re-reads every [`READ_INTERVAL`]; a command reads the
+//! cached [`snapshot`], falling back to the reduced environment in [`crate::tools::shell`].
 //!
-//! Running the owner's startup files is deliberate — it is the only way to obtain the
-//! environment they produce. Nothing is filtered out: the owner's secrets reach the
-//! agent's commands by design, because those commands are the owner's own work. No value
-//! is ever logged or stored: the reader logs counts, shape and timing only, and the
-//! snapshot lives in memory for the life of the process.
+//! Running the owner's startup files is deliberate — the only way to obtain their environment — and
+//! nothing is filtered: his secrets reach the agent's commands by design, and no value is ever
+//! logged or stored.
 
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -29,76 +22,55 @@ use std::ffi::OsStr;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 
-/// How long the reader waits between reads while reads keep succeeding: a re-check
-/// rather than a poll, the environment a startup file produces being stable.
+/// How long the reader waits between successful reads: a re-check, not a poll.
 const READ_INTERVAL: Duration = Duration::from_mins(10);
 
-/// Ceiling on the retry backoff: [`READ_INTERVAL`] doubles per consecutive failure up to
-/// this, so a shell gone for good costs one bounded read every 80 minutes instead of a spin.
+/// Ceiling on the retry backoff: [`READ_INTERVAL`] doubles per failure up to this, so a shell gone
+/// for good costs one read every 80 minutes.
 const READ_RETRY_MAX: Duration = Duration::from_mins(80);
 
-/// Bound on one read's capture: the dumper's dump must arrive inside it, and the whole
-/// process group is killed when it does not. A startup file can be slow (network mounts, a
-/// version manager's first run), so this is generous rather than tight.
+/// Bound on one read's capture: the dump must arrive inside it, or the group is killed. A startup
+/// file can be slow (network mounts, a version manager's first run), so it is generous, not tight.
 #[cfg(unix)]
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Cap on the bytes collected from the dumper's stdout: a real environment is a few
-/// kilobytes, and the cap only keeps a runaway startup file from growing the buffer.
+/// Cap on the dumper's stdout: a real environment is a few kilobytes.
 #[cfg(unix)]
 const DUMP_STDOUT_CAP: usize = 1024 * 1024;
 
-/// Size of one read from a pipe. Deliberately modest: each in-flight read future carries
-/// its own chunk inline, and the whole read's futures must stay well under the size clippy
-/// flags as a large future.
+/// Size of one pipe read: modest, as each in-flight read future carries its chunk inline.
 #[cfg(unix)]
 const READ_CHUNK: usize = 4096;
 
-/// The shell basenames [`shell_recipe`] knows how to start. A shell outside this list is
-/// refused rather than guessed at — the flags that make a shell read its startup files are
-/// shell-specific. csh/tcsh belongs outside deliberately: its login-ness is not a flag, so
-/// its owner keeps the [`crate::tools::shell`] fallback instead of a wrong recipe.
+/// The shell basenames [`shell_recipe`] starts; any other is refused rather than guessed at, the
+/// startup flags being shell-specific. csh/tcsh is outside deliberately: its login-ness is not a
+/// flag, so its owner keeps the [`crate::tools::shell`] fallback instead of a wrong recipe.
 #[cfg(unix)]
 const KNOWN_SHELLS: &[&str] = &[
     "sh", "bash", "dash", "ash", "zsh", "fish", "ksh", "ksh93", "mksh", "pdksh",
 ];
 
-/// Whether the product knows `shell` — the one list of the shells whose environment it
-/// reads: [`crate::util::owner_path`] writes the product's block into the startup file of
-/// exactly this set.
+/// Whether the product knows `shell`: [`crate::util::owner_path`] writes into exactly this set's
+/// startup files.
 #[cfg(unix)]
 #[must_use]
 pub(crate) fn knows_shell(shell: &str) -> bool {
     KNOWN_SHELLS.contains(&shell)
 }
 
-/// Why a read produced no environment.
-///
-/// The variants carry basenames and short I/O descriptions only, never an
-/// environment value: a failure is logged, and a value must never reach a log.
+/// Why a read produced no environment. Never carries a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReadFailure {
-    /// Neither the account's recorded shell nor `$SHELL` yielded a path.
     #[cfg(unix)]
     NoShell,
-    /// The recorded shell is not one [`shell_recipe`] knows how to start. The
-    /// payload is the basename (a locally installed program name, so nothing more).
     #[cfg(unix)]
     UnknownShell(String),
-    /// The shell could not be started, or its exit could not be collected (a short I/O
-    /// description).
     #[cfg(unix)]
     Spawn(String),
-    /// The read did not finish within its bound. With the kills below, this is what keeps a
-    /// stray startup-file process from holding the reader.
     #[cfg(unix)]
     Timeout,
-    /// The shell started but produced no usable dump: a missing marker or entries, or an entry
-    /// mangled by another writer of the pipe.
     #[cfg(unix)]
     NoDump(String),
-    /// The OS could not assemble the owner's environment (Windows, where there
-    /// is no shell read at all).
     #[cfg(windows)]
     AssemblyFailed(String),
 }
@@ -124,15 +96,12 @@ impl std::fmt::Display for ReadFailure {
     }
 }
 
-/// A successfully read environment, held as `NAME=VALUE` pairs.
-///
-/// Deliberately not `Debug`: a stray `{:?}` would print the owner's secrets into a log.
+/// A successfully read environment. Deliberately not `Debug`: a stray `{:?}` would print secrets.
 pub(crate) struct OwnerEnv {
     vars: Vec<(OsString, OsString)>,
 }
 
 impl OwnerEnv {
-    /// Wrap the pairs a read recovered, in the order it recovered them.
     #[must_use]
     pub(crate) fn new(vars: Vec<(OsString, OsString)>) -> Self {
         Self { vars }
@@ -144,41 +113,30 @@ impl OwnerEnv {
     }
 }
 
-/// The last successfully read environment, empty until one succeeds. Lock-free on
-/// purpose: [`snapshot`] runs on every command's path, and a failed read must leave the
-/// previous value untouched rather than clear it.
+/// The last successfully read environment, empty until one succeeds.
 static SNAPSHOT: ArcSwapOption<OwnerEnv> = ArcSwapOption::const_empty();
 
-/// The cached owner environment, `None` until a read succeeds. Safe to call at connect time.
 #[must_use]
 pub(crate) fn snapshot() -> Option<Arc<OwnerEnv>> {
     SNAPSHOT.load_full()
 }
 
-/// Publish a freshly read environment; the next [`snapshot`] sees it.
 fn publish(env: Arc<OwnerEnv>) {
     SNAPSHOT.store(Some(env));
 }
 
-/// Replace the cached environment from a test — the only test writer (the production
-/// writer is the background reader, which needs a real shell).
 #[cfg(all(test, unix))]
 pub(crate) fn set_snapshot(env: Option<OwnerEnv>) {
     SNAPSHOT.store(env.map(Arc::new));
 }
 
-/// Read the owner's environment now, then re-read it every [`READ_INTERVAL`] until
-/// shutdown. Spawned as a background task; never returns except on shutdown.
+/// Read the owner's environment now, then re-read it every [`READ_INTERVAL`] until shutdown. A
+/// success is logged at DEBUG, a failure at WARN with the count and next delay; neither carries a
+/// value.
 ///
-/// A success is logged at DEBUG (the routine heartbeat, dropped by default) and a failure
-/// at WARN with the consecutive-failure count and next retry delay. Neither line ever
-/// carries a value out of the environment.
-///
-/// The regex-search parity verdict is re-measured after every read attempt — an
-/// environment already measured is a no-op. Never before the first read: until a verdict
-/// for the environment in effect is published, the fast path is closed rather than
-/// assumed. A refresh that measures runs on the reader's own path, so the period is
-/// `READ_INTERVAL` plus that measurement, never on a command's path.
+/// The regex-search parity verdict is re-measured after every read attempt, never before the first:
+/// until a verdict for the environment in effect is published the fast path is closed rather than
+/// assumed.
 pub async fn run_reader_loop() {
     let mut failures: u32 = 0;
     loop {
@@ -197,27 +155,18 @@ pub async fn run_reader_loop() {
                 let names = env.vars().len();
                 let path_entries = path_entry_count(env.vars());
                 let elapsed_ms = started.elapsed().as_millis();
-                // The verdict in effect was measured for the environment about to
-                // be replaced, so it is dropped first: what commands will get is
-                // computed once, here, and the same list is what the measurement
-                // below is keyed on — no command is ever served the new environment
-                // under the old verdict, and the gate cannot be filed under a pair
-                // list a command does not actually get. The measurement itself
-                // follows on the blocking pool.
+                // The verdict was measured for the environment about to be replaced, so it is
+                // dropped first: the measurement is keyed on what commands will get.
                 let pairs = crate::tools::shell::agent_env_pairs_from(&env);
                 crate::tools::shell::grep_engine::invalidate_verdict_for(&pairs);
                 let env = Arc::new(env);
                 publish(Arc::clone(&env));
                 failures = 0;
-                // The product's own block in the owner's files is decided from the
-                // environment just published — the one his own commands get — so the
-                // decision is remade here, after every successful read, and never
-                // The publish happened first: the block is only ever written for an environment a
-                // command can already be served before one.
+                // The product's block in the owner's files is decided from the environment just
+                // published, the one his commands get.
                 crate::util::owner_path::sync(env).await;
-                // How the served search stands under the environment just read: a measured verdict
-                // on unix; on Windows asking is meaningless (its gate never consults one), so the
-                // word says that instead of a `false` that would read as a closed fast path.
+                // How the served search stands under the environment just read: on Windows its gate
+                // never consults one, so the word says so instead of a `false`.
                 #[cfg(unix)]
                 let search = if refresh_grep_parity(pairs).await {
                     "verdict measured for the environment in effect"
@@ -226,8 +175,6 @@ pub async fn run_reader_loop() {
                 };
                 #[cfg(windows)]
                 let search = "not applicable (the served path is the only search)";
-                // Debug: the routine per-refresh heartbeat — a failed read is
-                // reported at warn below.
                 tracing::debug!(
                     names,
                     path_entries,
@@ -238,8 +185,6 @@ pub async fn run_reader_loop() {
             }
             Err(reason) => {
                 failures = failures.saturating_add(1);
-                // No publish here: a failed read leaves the last good snapshot in place, so a
-                // command never loses an environment it had.
                 let retry_secs = retry_delay(failures).as_secs();
                 tracing::warn!(
                     consecutive_failures = failures,
@@ -247,9 +192,8 @@ pub async fn run_reader_loop() {
                     reason = %reason,
                     "owner environment read failed"
                 );
-                // The environment in effect is unchanged, so this measures only if no verdict for
-                // it has been taken yet — the first read failed and commands are still on the
-                // fallback.
+                // The environment in effect is unchanged: this measures only if no verdict for it
+                // was taken yet.
                 refresh_grep_parity(crate::tools::shell::agent_env_pairs()).await;
             }
         }
@@ -260,20 +204,10 @@ pub async fn run_reader_loop() {
     }
 }
 
-/// Re-measure the regex-search parity verdict if the environment a command runs under
-/// differs from the one the published verdict was measured for.
-///
-/// The measurement is blocking (it runs the real search over a fixture), so it rides the
-/// blocking pool: the async runtime never blocks, but the reader's own next read waits for
-/// it while nothing on a command path does (`serve_allowed` reads the verdict lock-free).
-/// A shutdown that tears the pool down mid-measurement is not fatal — the join result is dropped.
-///
-/// The previous environment's verdict is dropped in the step that publishes a new read, so
-/// the two never mix: while the battery runs, the fast path is closed and the real search
-/// answers instead.
-///
-/// Returns whether a verdict for the environment in effect stands afterwards. `env` is the
-/// pairs that read produced (or, after a failed read, the ones in effect).
+/// Re-measure the regex-search parity verdict if the environment a command runs under differs from
+/// the one the published verdict was measured for. The measurement is blocking, so it rides the
+/// blocking pool, and the previous verdict is dropped where a new read is published. Answers
+/// whether a verdict for the environment now in effect stands.
 async fn refresh_grep_parity(env: Vec<(OsString, OsString)>) -> bool {
     if cfg!(windows) {
         return false;
@@ -285,8 +219,8 @@ async fn refresh_grep_parity(env: Vec<(OsString, OsString)>) -> bool {
     .unwrap_or(false)
 }
 
-/// The wait before the next read after `failures` consecutive failures: [`READ_INTERVAL`]
-/// doubled per failure — 10, 20, 40 — then held at [`READ_RETRY_MAX`].
+/// The wait before the next read after `failures` consecutive failures: [`READ_INTERVAL`] doubled
+/// per failure, held at [`READ_RETRY_MAX`].
 #[must_use]
 fn retry_delay(failures: u32) -> Duration {
     let doublings = failures.saturating_sub(1).min(3);
@@ -294,7 +228,6 @@ fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs(secs.min(READ_RETRY_MAX.as_secs()))
 }
 
-/// The number of entries in a set's `PATH`, for the log line. Only the count is ever used.
 #[must_use]
 fn path_entry_count(vars: &[(OsString, OsString)]) -> usize {
     vars.iter()
@@ -306,30 +239,19 @@ fn path_entry_count(vars: &[(OsString, OsString)]) -> usize {
         })
 }
 
-/// The byte sequence opening a dump: `RS <nonce> US`.
 #[must_use]
 fn start_marker(nonce: &str) -> String {
     format!("\u{1e}{nonce}\u{1f}")
 }
 
-/// The byte sequence closing a dump: `RS <nonce> GS`.
 #[must_use]
 fn end_marker(nonce: &str) -> String {
     format!("\u{1e}{nonce}\u{1d}")
 }
 
-/// Body of the hidden `__env-dump` subcommand: write the inherited environment to stdout
-/// in the dump protocol, then return `0`.
-///
-/// `args[0]` is the nonce the reader chose. The output is the start marker, every
-/// [`std::env::vars_os`] entry as `NAME=VALUE` plus a NUL, then the end marker. On unix the
-/// raw `OsStr` bytes go out verbatim, so a value with a newline, an `=` or invalid UTF-8
-/// survives as the shell exported it; on Windows the UTF-8 spelling is written for manual
-/// inspection only.
-///
-/// Write errors are ignored: a truncated dump reaches the reader as
-/// [`ReadFailure::NoDump`] either way, and a closed stdout must not become a
-/// panic in a process whose only job is to print its environment.
+/// Body of the hidden `__env-dump` subcommand: write the inherited environment to stdout in the
+/// dump protocol, then return `0`. `args[0]` is the nonce. On unix the raw `OsStr` bytes go out
+/// verbatim, so a value with a newline, an `=` or invalid UTF-8 survives; write errors are ignored.
 pub fn dump_environment(args: &[String]) -> i32 {
     use std::io::Write as _;
 
@@ -362,12 +284,9 @@ pub fn dump_environment(args: &[String]) -> i32 {
     0
 }
 
-/// The flags the owner's shell is started with for a read, given its basename and whether
-/// this is macOS: only the leading flags, the caller appends `-c` and the dump command.
-/// macOS starts it login AND interactive, every other unix interactive only.
-///
-/// `None` for a basename outside [`KNOWN_SHELLS`]: the caller then fails the read with
-/// [`ReadFailure::UnknownShell`] rather than running a shell with flags it may not understand.
+/// The flags the owner's shell is started with for a read: the caller appends `-c` and the dump
+/// command. macOS starts it login AND interactive, other unix interactive only. `None` outside
+/// [`KNOWN_SHELLS`] ([`ReadFailure::UnknownShell`]).
 #[cfg(unix)]
 #[must_use]
 fn shell_recipe(shell_basename: &str, macos: bool) -> Option<Vec<&'static str>> {
@@ -379,17 +298,11 @@ fn shell_recipe(shell_basename: &str, macos: bool) -> Option<Vec<&'static str>> 
 
 /// Parse a dumper's stdout into `(name, value)` pairs.
 ///
-/// The protocol is the start marker, `NAME=VALUE\0` per entry, then the end marker. The
-/// LAST start marker wins (a startup file's own output before it is ignored) and the dump
-/// ends at the FIRST end marker after it (a background job's output after it is ignored too).
-///
-/// Between the markers the bytes split on NUL, and a chunk that is not `NAME=VALUE` with a
-/// non-empty name is skipped. A stray write from another pipe holder glues to the next
-/// entry's name; the one shape caught is a name carrying a control byte, which makes the
-/// dump [`ReadFailure::NoDump`] rather than an approximation of the owner's environment. A
-/// stray write with no control byte cannot be told from a name — accepted.
-///
-/// A missing end marker, or no entries, is [`ReadFailure::NoDump`].
+/// The protocol is the start marker, `NAME=VALUE\0` per entry, then the end marker: the LAST start
+/// marker wins and the dump ends at the FIRST end marker after it. Between them the bytes split on
+/// NUL, and a chunk that is not `NAME=VALUE` with a non-empty name is skipped. A stray write from
+/// another pipe holder glues to the next entry's name; a name carrying a control byte makes the
+/// dump [`ReadFailure::NoDump`].
 #[cfg(unix)]
 fn parse_dump(bytes: &[u8], nonce: &str) -> Result<Vec<(OsString, OsString)>, ReadFailure> {
     use std::os::unix::ffi::OsStrExt as _;
@@ -430,9 +343,8 @@ fn parse_dump(bytes: &[u8], nonce: &str) -> Result<Vec<(OsString, OsString)>, Re
     Ok(vars)
 }
 
-/// Read at most `cap` bytes from `reader`, stopping early once `stop_at` appears in what
-/// has been read (or at EOF). The early stop keeps the read from waiting on a startup
-/// file's own background process, which inherits the pipes so EOF may never arrive.
+/// Read at most `cap` bytes from `reader`, stopping early once `stop_at` appears: a startup file's
+/// background process inherits the pipes, so EOF may never arrive.
 #[cfg(unix)]
 async fn read_capped(
     mut reader: impl tokio::io::AsyncRead + Unpin,
@@ -461,8 +373,7 @@ async fn read_capped(
     buf
 }
 
-/// Read `reader` to EOF, discarding it. The shell's stderr is never inspected, logged or
-/// attached to a failure; it is drained only so a talkative startup file cannot block the
+/// Read `reader` to EOF, discarding it: drained only so a talkative startup file cannot block the
 /// shell on a full pipe.
 #[cfg(unix)]
 async fn drain(mut reader: impl tokio::io::AsyncRead + Unpin) {
@@ -476,12 +387,8 @@ async fn drain(mut reader: impl tokio::io::AsyncRead + Unpin) {
     }
 }
 
-/// Releases a read's reaper when its capture is over.
-///
-/// A `Drop` rather than a plain call because the capture can end by the read being left
-/// early (cancelled at shutdown, or a panic), and the reaper has no other way out of its
-/// wait: a shell left unreaped would park it, and the stderr drainer it owns, for the life
-/// of the process.
+/// Releases a read's reaper when its capture is over. A `Drop` because the capture can end by the
+/// read being left early, and a shell left unreaped would park the reaper for the process's life.
 #[cfg(unix)]
 #[derive(Clone)]
 struct CaptureDone(Arc<tokio::sync::Notify>);
@@ -504,14 +411,8 @@ impl Drop for CaptureDone {
     }
 }
 
-/// SIGKILL a read shell's whole process group.
-///
-/// The shell leads its own session and group (`setsid`), so the group id is the pid it was
-/// spawned with and grandchildren die with it.
-///
-/// Must be called while the shell is still unreaped: a group whose last member has been
-/// reaped can have its id reused, and the signal would reach a group the read never
-/// started. [`run_shell`] holds the reap until after this call.
+/// SIGKILL a read shell's whole process group (`setsid` made it the group leader). Must be called
+/// while it is still unreaped: a reaped group's id can be reused.
 #[cfg(unix)]
 fn kill_group(pgid: Option<u32>) {
     let Some(pgid) = pgid else {
@@ -520,23 +421,18 @@ fn kill_group(pgid: Option<u32>) {
     let Ok(pgid) = libc::pid_t::try_from(pgid) else {
         return;
     };
-    // SAFETY: `kill` with a negative pid signals the process group `-pgid`. The
-    // caller's guarantee that the shell is unreaped is what makes that group the
-    // read's own: the shell leads it, and its descendants are its only other members.
+    // SAFETY: a negative pid signals the process group `-pgid`; the caller guarantees the shell is
+    // unreaped, so that group is the read's own.
     let ret = unsafe { libc::kill(-pgid, libc::SIGKILL) };
     if ret != 0 {
         let err = std::io::Error::last_os_error();
-        // ESRCH: the group is already gone, so nothing can be in it to stray and the warning
-        // would claim a stray that does not exist.
         if err.raw_os_error() != Some(libc::ESRCH) {
             tracing::warn!(pgid, err = %err, "kill(-pgid) failed — a read stray may survive");
         }
     }
 }
 
-/// One read through a shell: start `shell` the platform's way, run `dump_cmd` in it, and
-/// parse what it prints. `nonce` is the marker [`parse_dump`] looks for, and its end marker
-/// also stops the capture.
+/// One read through a shell: start it the platform's way, run `dump_cmd`, parse what it prints.
 #[cfg(unix)]
 async fn read_with_shell(
     shell: &Path,
@@ -552,16 +448,9 @@ async fn read_with_shell(
 
 /// Start `shell` the platform's way and run `cmd` in it, returning its stdout.
 ///
-/// The shell inherits this process's environment exactly as it is — deliberately no
-/// `env_clear`: the point is the environment a startup file produces on top of the
-/// daemon's. Only the working directory is set (`cwd`, the owner's home when it is one).
-///
-/// The capture ends as soon as `stop_at` has been read (or at EOF) and is bounded by
-/// `timeout`: on expiry the whole group is killed. The shell is not waited for once its
-/// output is in — a detached task reaps it under the same bound and discards its stderr. A
-/// startup file's background process therefore outlives the read holding the shell's pipes:
-/// writing to the captured stdout after the stop gets EPIPE, and one still holding them at
-/// the bound loses the shell to the reaper's kill.
+/// The shell inherits this process's environment exactly as it is — deliberately no `env_clear`:
+/// the point is what a startup file adds on top of the daemon's. The capture ends as soon as
+/// `stop_at` has been read and is bounded by `timeout`, which kills the whole group.
 #[cfg(unix)]
 async fn run_shell(
     shell: &Path,
@@ -586,18 +475,12 @@ async fn run_shell(
         if let Some(dir) = cwd {
             cmd_builder.current_dir(dir);
         }
-        // A session of its own, with no controlling terminal: this is what makes an *interactive*
-        // shell usable here — such a shell does job-control setup and calls `tcsetpgrp`, which
-        // stops a group leader that does not own the controlling terminal (SIGTTOU), leaving it
-        // stopped before it ever ran the command. `setsid` also makes the child its own group
-        // leader, which is what lets a timed-out read kill the whole group.
+        // A session of its own, with no controlling terminal: that is what makes an *interactive*
+        // shell usable here — such a shell calls `tcsetpgrp`, which stops a group leader that does
+        // not own the controlling terminal (SIGTTOU). `setsid` also makes the child its own group
+        // leader, which lets a timed-out read kill the whole group.
         //
-        // One of the starts that keep the forking path on purpose
-        // (`tools::shell::program_command`'s reason), so macOS prints its memory-tooling line to
-        // the daemon's stderr on each read.
-        //
-        // SAFETY: `setsid` is async-signal-safe, and the child is freshly forked, so
-        // it is not a group leader and the call succeeds.
+        // SAFETY: `setsid` is async-signal-safe, and the child is freshly forked.
         unsafe {
             cmd_builder.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -618,13 +501,8 @@ async fn run_shell(
         return Err(ReadFailure::Spawn("no stderr pipe".into()));
     };
 
-    // The reaper owns the child from here. It drains stderr from the moment the shell is
-    // spawned (a talkative startup file must not block it on a full pipe) but does not reap
-    // until the capture below is over: `kill_group` signals the shell's own process group, and
-    // the signal must never race the reap.
-    //
-    // Its wait is bounded by the read's own timeout, and a shell that outlives it is killed as
-    // a group (still unreaped, so the id is still its own) and collected under the same bound.
+    // The reaper owns the child from here: it drains stderr but does not reap until the capture is
+    // over, as `kill_group` must never race the reap.
     let capture_done = CaptureDone::new();
     tokio::spawn({
         let capture_done = capture_done.clone();
@@ -632,9 +510,8 @@ async fn run_shell(
             let draining = tokio::spawn(drain(stderr));
             capture_done.wait().await;
             if tokio::time::timeout(timeout, child.wait()).await.is_err() {
-                // The shell outlived its own bound: kill its group (still unreaped, so the id is
-                // still its own) and give the kill the same bound. One that survives even SIGKILL
-                // is left to the OS — the task ends here, and its pipes with it.
+                // The shell outlived its bound: kill its group (still unreaped, so the id is its
+                // own). One that survives SIGKILL is left to the OS.
                 kill_group(pgid);
                 let _ = tokio::time::timeout(timeout, child.wait()).await;
             }
@@ -644,7 +521,7 @@ async fn run_shell(
 
     let captured =
         tokio::time::timeout(timeout, read_capped(stdout, DUMP_STDOUT_CAP, stop_at)).await;
-    // The child is still unreaped here, so its group id is still its own.
+    // The child is still unreaped, so its group id is its own.
     if captured.is_err() {
         kill_group(pgid);
     }
@@ -653,8 +530,6 @@ async fn run_shell(
     captured.map_err(|_elapsed| ReadFailure::Timeout)
 }
 
-/// The file name of a shell path — what [`shell_recipe`] is keyed on. The directory is
-/// skipped: the same shell is often reachable by several paths.
 #[cfg(unix)]
 #[must_use]
 pub(crate) fn shell_basename(shell: &Path) -> String {
@@ -663,18 +538,17 @@ pub(crate) fn shell_basename(shell: &Path) -> String {
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }
 
-/// A fresh nonce for one dump — 16 hex characters, from the process RNG, so a
-/// stray line from a startup file can never coincide with a marker.
+/// A fresh nonce for one dump — 16 hex characters from the process RNG, so a stray startup-file
+/// line cannot coincide with a marker.
 #[cfg(unix)]
 #[must_use]
 fn new_nonce() -> String {
     format!("{:016x}", rand::random::<u64>())
 }
 
-/// The command the shell runs to dump its environment: this binary's hidden
-/// `__env-dump` verb with the read's nonce. The dumper runs as a CHILD of the
-/// shell (no `exec`), so it inherits the environment the startup files exported
-/// — the whole point of the read.
+/// The command the shell runs to dump its environment: this binary's hidden `__env-dump` verb with
+/// the read's nonce. It runs as a CHILD of the shell (no `exec`), so it inherits what the startup
+/// files exported.
 #[cfg(unix)]
 #[must_use]
 fn dump_command(exe: &Path, nonce: &str) -> String {
@@ -684,7 +558,6 @@ fn dump_command(exe: &Path, nonce: &str) -> String {
     )
 }
 
-/// One unix read: resolve the owner's shell, start it the platform's way, and let the child
 #[cfg(unix)]
 async fn read_unix() -> Result<OwnerEnv, ReadFailure> {
     let (shell, home) = owner_shell_and_home();
@@ -695,16 +568,10 @@ async fn read_unix() -> Result<OwnerEnv, ReadFailure> {
     read_with_shell(&shell, &dump_cmd, &nonce, home.as_deref(), READ_TIMEOUT).await
 }
 
-/// The owner's shell and home directory, from one lookup of the account record: the shell
-/// the system records (falling back to a non-empty `$SHELL`), and the home a non-empty
-/// `$HOME` names when it is a directory, else the passwd home when that is one.
-///
-/// The home may resolve to nothing, in which case the read sets no working directory and
-/// the shell starts wherever the daemon is (a home that does not exist would fail the
-/// spawn, leaving the agent on the fallback for good).
-///
-/// The owner-path sync asks for the same shell and home: it writes into the file the shell
-/// resolved here really reads.
+/// The owner's shell and home from one lookup of the account record: the recorded shell (falling
+/// back to a non-empty `$SHELL`), and the home `$HOME` names when it is a directory, else the
+/// passwd home. A home that resolves to nothing would fail the spawn and leave the agent on the
+/// fallback.
 #[cfg(unix)]
 #[must_use]
 pub(crate) fn owner_shell_and_home() -> (Option<PathBuf>, Option<PathBuf>) {
@@ -722,20 +589,18 @@ pub(crate) fn owner_shell_and_home() -> (Option<PathBuf>, Option<PathBuf>) {
     (shell, home)
 }
 
-/// The shell and home directory the system records for the effective uid, or `None`.
-/// `getpwuid_r` rather than `getpwuid`: the reentrant form keeps the entry in a
-/// caller-owned buffer instead of shared mutable state.
+/// The shell and home the system records for the effective uid, or `None`. `getpwuid_r` keeps the
+/// entry in a caller-owned buffer.
 #[cfg(unix)]
 #[must_use]
 fn passwd_record() -> Option<(Option<PathBuf>, Option<PathBuf>)> {
-    // One passwd entry is a few hundred bytes; 16 KiB is the customary
-    // _SC_GETPW_R_SIZE_MAX with room to spare, and a fixed size avoids an ERANGE retry loop.
+    // One passwd entry is a few hundred bytes; 16 KiB is the customary _SC_GETPW_R_SIZE_MAX, and a
+    // fixed size avoids an ERANGE retry loop.
     let mut buf = vec![0; 16 * 1024];
     let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
     let mut found: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: the buffer is ours and 16 KiB, the result pointer is ours, and
-    // `getpwuid_r` has no other precondition. The entry it fills points into
-    // `buf`, which outlives the reads below.
+    // SAFETY: the buffer and the result pointer are ours; the entry points into `buf`, which
+    // outlives the reads below.
     let ret = unsafe {
         libc::getpwuid_r(
             libc::geteuid(),
@@ -748,18 +613,17 @@ fn passwd_record() -> Option<(Option<PathBuf>, Option<PathBuf>)> {
     if ret != 0 || found.is_null() {
         return None;
     }
-    // SAFETY: both pointers are fields of the entry the call just filled, valid
-    // until the next `getpw*` call.
+    // SAFETY: both pointers are fields of the entry the call just filled, valid until the next
+    // `getpw*` call.
     Some(unsafe { (c_path(entry.pw_shell), c_path(entry.pw_dir)) })
 }
 
-/// The path a NUL-terminated C string pointer spells, or `None` for a null
-/// pointer or an empty string.
+/// The path a NUL-terminated C string pointer spells, or `None` for a null pointer or an empty
+/// string.
 ///
 /// # Safety
 ///
-/// `ptr` must be null, or point to a valid NUL-terminated C string that stays
-/// live for the duration of the call.
+/// `ptr` must be null, or a valid NUL-terminated C string live for the call.
 #[cfg(unix)]
 #[must_use]
 unsafe fn c_path(ptr: *const libc::c_char) -> Option<PathBuf> {
@@ -775,14 +639,9 @@ unsafe fn c_path(ptr: *const libc::c_char) -> Option<PathBuf> {
 
 /// One Windows read: the environment the OS assembles for the owner's own programs.
 ///
-/// `CreateEnvironmentBlock` builds a fresh block from the token's user's settings and the
-/// machine's — the same assembly the system performs at logon, so references are expanded
-/// and both search paths are there in the system's own order. The token is the calling
-/// account's own (`OpenProcessToken`): *not* a null token (system variables only) and *not*
-/// the current process's environment, which `bInherit = FALSE` keeps out.
-///
-/// `%USERPROFILE%` and its family are present because a desktop launch runs with the user's
-/// profile loaded; an empty block is refused rather than published.
+/// `CreateEnvironmentBlock` builds a fresh block from the token user's settings and the machine's,
+/// as at logon. The token is the calling account's own, never a null token (system variables only)
+/// and never the process's environment.
 #[cfg(windows)]
 fn read_windows() -> Result<OwnerEnv, ReadFailure> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -795,19 +654,15 @@ fn read_windows() -> Result<OwnerEnv, ReadFailure> {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: the pseudo-handle needs no cleanup and this out-pointer is ours.
     let process = unsafe { GetCurrentProcess() };
-    // SAFETY: `process` is the (always valid) current-process pseudo-handle and
-    // the out-pointer is ours. The token `GetCurrentProcess` stands behind is a
-    // *primary* token, and `CreateEnvironmentBlock` requires one with
-    // `TOKEN_DUPLICATE` alongside `TOKEN_QUERY` — asking for both is what the API
-    // documents, and asking for less would fail every read on a system that
-    // enforces it (leaving the agent on the fallback with only a WARN row).
+    // SAFETY: the pseudo-handle and the out-pointer are ours; the token is a *primary* one, and the
+    // call needs `TOKEN_DUPLICATE` and `TOKEN_QUERY`.
     if unsafe { OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &raw mut token) } == 0 {
         return Err(ReadFailure::AssemblyFailed("OpenProcessToken".into()));
     }
 
     let mut block: *mut std::ffi::c_void = std::ptr::null_mut();
-    // SAFETY: `token` was just opened and outlives the call; `block` is ours to
-    // receive the allocation, which `DestroyEnvironmentBlock` frees below.
+    // SAFETY: `token` was just opened and outlives the call; `block` is ours to receive the
+    // allocation.
     let created = unsafe { CreateEnvironmentBlock(&raw mut block, token, 0) };
     // The block is a copy: the token is not needed once it exists.
     // SAFETY: `token` came from `OpenProcessToken` and is closed exactly once.
@@ -815,11 +670,10 @@ fn read_windows() -> Result<OwnerEnv, ReadFailure> {
     if created == 0 || block.is_null() {
         return Err(ReadFailure::AssemblyFailed("CreateEnvironmentBlock".into()));
     }
-    // SAFETY: `block` is the double-NUL-terminated UTF-16 block the call just
-    // filled and is still owned here.
+    // SAFETY: `block` is the double-NUL-terminated UTF-16 block the call just filled and is still
+    // owned here.
     let vars = unsafe { walk_block(block.cast()) };
-    // SAFETY: `block` came from `CreateEnvironmentBlock` and is freed exactly
-    // once; it is not used afterwards.
+    // SAFETY: `block` came from `CreateEnvironmentBlock` and is freed exactly once.
     unsafe { DestroyEnvironmentBlock(block) };
     if vars.is_empty() {
         return Err(ReadFailure::AssemblyFailed("empty block".into()));
@@ -827,19 +681,13 @@ fn read_windows() -> Result<OwnerEnv, ReadFailure> {
     Ok(OwnerEnv::new(vars))
 }
 
-/// Walk the UTF-16, double-NUL-terminated block `CreateEnvironmentBlock`
-/// returns into `(name, value)` pairs.
-///
-/// The `=X:` per-drive current-directory pseudo entries carry their whole
-/// spelling in the value position with an empty name, which `Command::env`
-/// cannot express (a name containing `=` is rejected), so they are skipped. A
-/// child that needs a per-drive current directory is not something this
-/// product's commands do.
+/// Walk the UTF-16, double-NUL-terminated block `CreateEnvironmentBlock` returns into `(name,
+/// value)` pairs. The `=X:` per-drive entries have an empty name, which `Command::env` cannot
+/// express, so they are skipped.
 ///
 /// # Safety
 ///
-/// `block` must be the block `CreateEnvironmentBlock` returned and must still be
-/// owned by the caller.
+/// `block` must be the block `CreateEnvironmentBlock` returned, still owned by the caller.
 #[cfg(windows)]
 unsafe fn walk_block(block: *const u16) -> Vec<(OsString, OsString)> {
     use std::os::windows::ffi::OsStringExt as _;
@@ -869,8 +717,7 @@ unsafe fn walk_block(block: *const u16) -> Vec<(OsString, OsString)> {
     vars
 }
 
-/// The unit tests: all unix-only (the Windows read is a single OS call with no shell to
-/// drive), so the module is gated on unix with no per-test `cfg`.
+/// The unit tests: all unix-only, so the module is gated on unix with no per-test `cfg`.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -880,8 +727,8 @@ mod tests {
     #[test]
     fn parse_dump_round_trips_exotic_bytes() {
         let nonce = "0123456789abcdef";
-        // A newline, an `=`, a space and an invalid-UTF-8 byte: each must come
-        // back byte for byte, which is what the raw-`OsStr` protocol buys.
+        // A newline, an `=`, a space and an invalid-UTF-8 byte must each come back byte for byte:
+        // the raw-`OsStr` protocol buys that.
         let invalid = OsStr::from_bytes(b"b\xffd");
         let mut bytes = Vec::new();
         bytes.extend_from_slice(start_marker(nonce).as_bytes());
@@ -915,15 +762,12 @@ mod tests {
         );
     }
 
-    /// Whatever a startup file prints around the dump is tolerated, while bytes written
-    /// *between* two entries fail the read: they glue to the next entry's name, which no
-    /// variable name could carry. A dump not framed by both markers, or holding no entry, is
-    /// no dump either.
+    /// Whatever a startup file prints around the dump is tolerated, while bytes written *between*
+    /// two entries fail the read: they glue to the next entry's name.
     #[test]
     fn parse_dump_tolerates_surrounding_output_and_refuses_a_corrupt_one() {
         let nonce = "feedfacefeedface";
         let mut surrounded = Vec::new();
-        // A startup file's own output before the dump.
         surrounded.extend_from_slice(b"nvm: warning\n");
         surrounded.extend_from_slice(start_marker(nonce).as_bytes());
         surrounded.extend_from_slice(b"NAME=value");
@@ -931,7 +775,6 @@ mod tests {
         surrounded.extend_from_slice(b"OTHER=x");
         surrounded.push(0);
         surrounded.extend_from_slice(end_marker(nonce).as_bytes());
-        // A background job's line after the dump — a complete dump is complete.
         surrounded.extend_from_slice(b"stray noise\n");
 
         let vars =
@@ -944,7 +787,6 @@ mod tests {
             ]
         );
 
-        // Another holder of the pipe writing between two entries.
         let mut interleaved = Vec::new();
         interleaved.extend_from_slice(start_marker(nonce).as_bytes());
         interleaved.extend_from_slice(b"NAME=value");
@@ -958,8 +800,7 @@ mod tests {
             Err(ReadFailure::NoDump(_))
         ));
 
-        // No marker at all; a start marker with no end marker; both markers with
-        // nothing between them.
+        // No marker at all; a start marker with no end marker; both markers with nothing between.
         let mut unterminated = Vec::new();
         unterminated.extend_from_slice(start_marker(nonce).as_bytes());
         unterminated.extend_from_slice(b"NAME=value\0");
@@ -976,15 +817,11 @@ mod tests {
         }
     }
 
-    /// The read through a real shell, bounded by the timeout it is given. `/bin/sh` is driven
-    /// with the reader's own recipe, so on macOS these lanes run the host's startup files. The
-    /// 10 s timeout keeps a slow one from hanging the lane.
     #[tokio::test]
     async fn read_with_shell_parses_a_synthetic_dump() {
         const NONCE: &str = "0123456789abcdef";
-        // `\036`/`\037`/`\000`/`\035` are the markers and the separator as
-        // `printf` understands them, so the shell emits the exact protocol
-        // bytes without this test owning a binary to dump with.
+        // `\036`/`\037`/`\000`/`\035` are the markers and the separator as `printf` understands
+        // them.
         let dump = format!("printf '\\036{NONCE}\\037NAME=VALUE\\000\\036{NONCE}\\035'");
 
         let env = read_with_shell(
@@ -1002,7 +839,6 @@ mod tests {
         );
     }
 
-    /// A shell that prints nothing has no dump, and a shell with no recipe is refused outright.
     #[tokio::test]
     async fn read_with_shell_refuses_a_silent_or_unknown_shell() {
         let failure = read_with_shell(

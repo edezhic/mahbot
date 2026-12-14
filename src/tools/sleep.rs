@@ -1,9 +1,5 @@
-//! Sleep tool — end the agent's turn gracefully and go quiet.
-//!
-//! Called when there is nothing left to do right now and the agent is only
-//! waiting for new input (a user message, an async sub-agent result, or a
-//! fired automation). The session is preserved and resumed by the next such event;
-//! the tool never waits inside a turn.
+//! Sleep tool: ends the turn and goes quiet until the next event; the session resumes, and the tool
+//! never waits inside a turn.
 
 use anyhow::Result;
 use async_trait::async_trait;

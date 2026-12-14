@@ -1,4 +1,4 @@
-//! Settings Users section state — user list, delete confirmation, Telegram channel binding.
+//! Settings Users section: list, delete confirmation, Telegram binding.
 
 use crate::users::telegram;
 use crate::users::{UserRecordEntry, UserStore};
@@ -8,21 +8,18 @@ use iced::Task;
 use super::common::SingleLineEditorState;
 use super::editor_widget::EditorAction;
 
-/// De-duplicated access to the global user store.
 pub(crate) fn user_store() -> Result<&'static UserStore, String> {
     crate::users::USER_STORE
         .get()
         .ok_or_else(|| "User store not initialized".to_string())
 }
 
-/// Run a single-field `set_selected_workspace`, mapping an empty value (or a `personal:{user}`
-/// workspace name) to `None` — the personal workspace is stored as NULL and computed on the fly.
+/// An empty or personal workspace name maps to `None`: personal is stored as NULL.
 pub(crate) async fn set_selected_workspace_field(
     sender: String,
     workspace: String,
 ) -> Result<(), String> {
     let store = user_store()?;
-    // Empty and personal-workspace values both mean "no managed workspace selected" → NULL.
     let val = if workspace.is_empty() || crate::users::is_personal_workspace(&workspace) {
         None
     } else {
@@ -46,7 +43,7 @@ pub enum UsersMessage {
     OpenBindInput(String),
     CloseBindInput,
     BindInputChanged(EditorAction),
-    /// Confirm binding the entered Telegram @username or numeric id to the target user.
+    /// Binds the entered Telegram @username or numeric id.
     SubmitBind(String),
     UnbindChannel(String),
     BindResult(Result<(), String>, String),
@@ -62,7 +59,6 @@ pub struct UsersState {
 
     pub(crate) delete_target: Option<String>,
 
-    // Telegram binding inline input (single-target, like delete_target)
     pub(crate) bind_target: Option<String>,
     pub(crate) bind_input: SingleLineEditorState,
     pub(crate) binding: bool,
@@ -81,13 +77,11 @@ impl UsersState {
         }
     }
 
-    /// Whether the delete confirmation is open. The bind row is an edit inside the table, not a
-    /// dialog, so it does not hold the window.
+    /// Whether the delete confirmation is open; the bind row is not a dialog.
     pub(crate) fn dialog_open(&self) -> bool {
         self.delete_target.is_some()
     }
-    /// Whether the inline bind row is being edited. Escape clears it like a dialog, so the page
-    /// reports it as closed even though it gates nothing.
+    /// Whether the bind row is edited; Escape clears it, so it reports closed.
     pub(crate) fn editing_binding(&self) -> bool {
         self.bind_target.is_some()
     }
@@ -111,7 +105,6 @@ impl UsersState {
         match msg {
             UsersMessage::Refreshed(users) => {
                 self.users = users;
-                // A successful read replaces the previous failure.
                 self.load_state.clear_error();
 
                 Task::none()
@@ -152,7 +145,7 @@ impl UsersState {
             UsersMessage::OpenBindInput(user_name) => {
                 self.bind_target = Some(user_name);
                 self.bind_input.clear();
-                // Also cancel any pending delete confirmation (mutual exclusion).
+                // Opening the bind row cancels a pending delete confirmation.
                 self.delete_target = None;
                 Task::none()
             }
@@ -203,7 +196,7 @@ impl UsersState {
             }
             UsersMessage::BindResult(Err(e), user_name) => {
                 self.binding = false;
-                // A failed bind leaves the editor open with the toast as its only signal.
+                // The editor stays open; the toast is the only signal.
                 if self.bind_target.as_deref() != Some(&user_name) {
                     self.load_state.fail(format!("Failed to unbind: {e}"));
                 }

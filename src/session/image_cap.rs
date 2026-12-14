@@ -1,29 +1,23 @@
-//! The picture cap: no model request may carry more pictures than the product's one picture
-//! number, [`SUMMARIZATION_IMAGE_COUNT`](super::SUMMARIZATION_IMAGE_COUNT).
+//! The picture cap: no request may carry more pictures than the product's one picture number,
+//! [`SUMMARIZATION_IMAGE_COUNT`](super::SUMMARIZATION_IMAGE_COUNT), which the 20-distinct-image
+//! compaction trigger counts.
 //!
-//! Every request re-sends the whole conversation, so pictures accumulate across tool rounds and
-//! turns until a provider refuses the request outright. The two request builders that carry
-//! conversation history — [`crate::Agent::build_chat_request`] (the agent loop, the reasoning
-//! continuation and summarisation) and
-//! [`crate::agent::extraction::retry_extract_structured_scoped`] (verdict extraction, research
-//! wrap-up, comment summaries) — call [`apply`], which replaces the OLDEST pictures in place with
-//! the omission note the product already uses for a picture that was not delivered
-//! ([`crate::util::strip_data_uris`]), a batch at a time. The conversation itself is never touched:
-//! only what is sent is bounded.
+//! Every request re-sends the conversation, so pictures accumulate until a provider refuses it. The
+//! two request builders that carry history — [`crate::Agent::build_chat_request`] and
+//! [`crate::agent::extraction::retry_extract_structured_scoped`] — call [`apply`], which replaces
+//! the OLDEST pictures in place with the omission note [`crate::util::strip_data_uris`] uses, a
+//! batch at a time: only what is sent is bounded, never the conversation.
 //!
-//! A picture is what the provider receives as a picture: an `[IMAGE:data:image/…]` marker in a
-//! User-role message. A local path or a remote link stays text and is never retired. The prefix
-//! gate is the same documented superset the picture-based summarisation trigger counts, so counting
-//! costs no decode: a malformed `data:image/` payload may count and be replaced by the note, which
-//! over-counts only and so never lets a request past the cap.
+//! A picture is an `[IMAGE:data:image/…]` marker in a User-role message — what the provider
+//! receives as an image part; a path or link stays text. The prefix gate is the same superset the
+//! summarisation trigger counts, so counting costs no decode and can only over-count.
 
 use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker, parse_media_marker};
 use crate::{ChatMessage, ChatRole};
 use std::collections::HashSet;
 
-/// Pictures retired per crossing — half the cap, so a retirement leaves the request well under it.
-/// Whole batches: the retirement point then jumps by ten instead of following every new picture, so
-/// the provider's cached prefix survives between retirements.
+/// Pictures retired per crossing — half the cap. Whole batches, so the retirement point jumps
+/// instead of following every new picture and the provider's cached prefix survives.
 pub(crate) const RETIRE_BATCH: usize = super::SUMMARIZATION_IMAGE_COUNT / 2;
 
 /// Values of the `[IMAGE:…]` markers in User-role messages — the only role whose markers become
@@ -45,7 +39,6 @@ pub(crate) fn user_image_values(messages: &[ChatMessage]) -> impl Iterator<Item 
         })
 }
 
-/// How many pictures these messages would send as image parts.
 #[must_use]
 pub(crate) fn count(messages: &[ChatMessage]) -> usize {
     user_image_values(messages)
@@ -53,9 +46,7 @@ pub(crate) fn count(messages: &[ChatMessage]) -> usize {
         .count()
 }
 
-/// The pictures a request built from these messages would still send: the newest, after the
-/// retirement [`apply`] would make. A caller that must not claim a picture is attached when it is
-/// not (the tool-image dedup) keys off this rather than the whole history.
+/// The pictures a request built from these messages would still send, after [`apply`]'s retirement.
 pub(crate) fn sent_picture_values(messages: &[ChatMessage]) -> HashSet<String> {
     let pictures: Vec<&str> = user_image_values(messages)
         .filter(|value| is_picture(value))
@@ -72,17 +63,11 @@ pub(crate) fn sent_picture_values(messages: &[ChatMessage]) -> HashSet<String> {
         .collect()
 }
 
-/// Retire the oldest pictures when the request would carry more than the cap: whole batches of
-/// [`RETIRE_BATCH`] until it is under the cap again, which leaves at least a batch and at most
-/// `SUMMARIZATION_IMAGE_COUNT - 1` of the newest pictures.
-///
-/// `known` is the conversation's recorded picture count
-/// ([`Session::image_count`](super::Session::image_count)): `Some(n)` at or below the cap skips the
-/// walk entirely — the per-round path. `None` (a caller whose history has no session behind it)
-/// counts the messages. The recorded count is a gate, never the authority: a stale value must not be
-/// able to size a retirement, so an over-cap request counts its own pictures and a `known` that
-/// overstates them only costs the walk. A request at or below the cap is sent byte-for-byte as it is
-/// today.
+/// Retire the oldest pictures when the request would carry more than the cap, in whole batches of
+/// [`RETIRE_BATCH`], leaving at least one batch and at most `SUMMARIZATION_IMAGE_COUNT - 1` of the
+/// newest. `known` is the recorded picture count: `Some(n)` at or below the cap skips the walk (the
+/// per-round path), `None` counts the messages. That count is a gate, never the authority, so a
+/// stale value cannot size a retirement.
 pub(crate) fn apply(messages: &mut [ChatMessage], known: Option<usize>) {
     if known.is_some_and(|known| known <= super::SUMMARIZATION_IMAGE_COUNT) {
         return;
@@ -109,8 +94,6 @@ pub(crate) fn apply(messages: &mut [ChatMessage], known: Option<usize>) {
     }
 }
 
-/// How many of `total` pictures step aside: whole batches until the rest is under the cap. Only
-/// called for a request over the cap.
 fn retire_count(total: usize) -> usize {
     let mut retire = RETIRE_BATCH;
     while total - retire >= super::SUMMARIZATION_IMAGE_COUNT {
@@ -119,8 +102,7 @@ fn retire_count(total: usize) -> usize {
     retire
 }
 
-/// Replace the oldest `limit` pictures of one message with the omission note, returning the
-/// rewritten content and how many actually stepped aside.
+/// Replace the oldest `limit` pictures of one message with the omission note.
 fn retire_oldest(content: &str, limit: usize) -> (String, usize) {
     let mut retired = 0;
     let rewritten = MEDIA_MARKER_RE.replace_all(content, |caps: &regex::Captures| {
@@ -135,8 +117,6 @@ fn retire_oldest(content: &str, limit: usize) -> (String, usize) {
     (rewritten.into_owned(), retired)
 }
 
-/// True when the marker's value is a picture the provider receives as an image part: an inline data
-/// URI. A local path or a remote link stays text and is never retired.
 fn is_picture(value: &str) -> bool {
     value.trim().starts_with("data:image/")
 }
@@ -156,7 +136,6 @@ mod tests {
         format!("[IMAGE:{}]", value(serial))
     }
 
-    /// `pictures` pictures spread one per user message, oldest first.
     fn spread(pictures: usize) -> Vec<ChatMessage> {
         (0..pictures)
             .map(|serial| ChatMessage::user(format!("shot {serial} {}", picture(serial))))
@@ -192,9 +171,8 @@ mod tests {
         assert_eq!(messages[messages.len() - 1].content, picture(0));
     }
 
-    /// The retirement point is a batch, not a sliding window: pictures appended one at a time leave
-    /// the retired prefix alone until the cap is crossed again, which is what keeps the provider's
-    /// cached prefix intact between retirements.
+    /// The retirement point is a batch, not a sliding window, which keeps the provider's cached
+    /// prefix.
     #[test]
     fn the_retirement_point_moves_once_per_batch() {
         let mut messages = spread(SUMMARIZATION_IMAGE_COUNT + 1);
@@ -206,7 +184,6 @@ mod tests {
         let first_retired = messages[0].content.clone();
 
         let mut total = SUMMARIZATION_IMAGE_COUNT + 1;
-        // Pictures appended one at a time grow the request back to the cap without moving anything.
         while total < SUMMARIZATION_IMAGE_COUNT + RETIRE_BATCH {
             messages.push(ChatMessage::user(picture(total)));
             total += 1;

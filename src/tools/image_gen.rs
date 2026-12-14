@@ -1,10 +1,5 @@
-//! The `image_gen` tool: text-to-image and image-to-image through OpenRouter's dedicated
-//! Image API, walking the account's model picker and returning the file paths the reply can embed.
-//!
-//! One call carries one prompt shared by up to [`MAX_GENERATIONS`] generations, each with its
-//! own reference images, aspect ratio and size. They are dispatched together — a batch is
-//! bounded by its slowest picture — and each stands on its own: a generation that produced
-//! nothing costs its siblings nothing.
+//! The `image_gen` tool: text-to-image and image-to-image through OpenRouter's dedicated Image API,
+//! walking the account's model picker and returning the file paths the reply can embed.
 
 use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker};
 use crate::retry::RETRY_AFTER_MAX_MS;
@@ -22,14 +17,12 @@ use std::time::{Duration, Instant};
 /// The most pictures one call may ask for — a current limit, not a setting.
 const MAX_GENERATIONS: usize = 10;
 
-/// Tool for generating images via OpenRouter's dedicated Image API, returning the paths the agent
-/// embeds as `[IMAGE:path]`. One attempt walks the account's picker — its own model first, then
-/// each other once — until one serves; when another model produced the picture, the result names
-/// it and says what happened with the account's own.
+/// The `image_gen` tool: one attempt walks the account's picker until a model serves, returning the
+/// paths the reply embeds as `[IMAGE:path]`; when another model produced the picture, the result
+/// names it and says what happened with the account's own.
 pub struct ImageGenTool;
 
 impl ImageGenTool {
-    /// The tool's own name — what [`Tool::name`] reports and what the envelope is measured with.
     const NAME: &'static str = "image_gen";
 }
 
@@ -91,8 +84,6 @@ impl Tool for ImageGenTool {
         self.output(ws, &args, &HttpSender).await
     }
 
-    /// A command-line call is one generation built from its own flags, and reads the
-    /// single-picture answer: the marker with the note, or that generation's own failure wording.
     async fn execute_answer(
         &self,
         ws: &Workspace,
@@ -106,9 +97,7 @@ impl Tool for ImageGenTool {
     }
 }
 
-/// A finished generation: the picture on disk, its own pixel size (the file the user receives —
-/// `None` when it holds no decodable raster picture), and the note that must reach the assistant
-/// with it (`None` when the account's own model produced it).
+/// A finished generation: the picture on disk, its pixel size, and the note for the assistant.
 struct Generated {
     path: PathBuf,
     size: Option<(u32, u32)>,
@@ -116,8 +105,8 @@ struct Generated {
 }
 
 impl Generated {
-    /// The payload carrying the picture into the conversation as a native image. `None` when
-    /// the saved file cannot be re-encoded (fail-open, e.g. an SVG).
+    /// The picture as a native-image payload; `None` when the file cannot be re-encoded
+    /// (fail-open).
     async fn payload(&self) -> Option<super::ImagePayload> {
         let meta = crate::util::local_image_to_compressed_data_uri_with_meta(&self.path)
             .await
@@ -134,13 +123,11 @@ impl Generated {
 enum Produced {
     /// The picture on disk.
     Picture(Generated),
-    /// Nothing was produced: the one-line reason every report carries, and — for a call asking
-    /// for a single picture — the wording such a call has always failed with.
+    /// Nothing was produced: the one-line reason every report carries.
     Failed { short: String, full: Option<String> },
 }
 
 impl Produced {
-    /// A generation that produced nothing, its one-line reason the whole wording too.
     fn failed(reason: impl Into<String>) -> Self {
         Self::Failed {
             short: reason.into(),
@@ -152,7 +139,6 @@ impl Produced {
 /// The one outcome a generation cannot own: global shutdown cut it, and the call keeps nothing.
 struct Aborted;
 
-/// One generation of a call, prepared before anything is sent: what its walk needs.
 struct Prepared {
     plan: WalkPlan,
     aspect_ratio: Option<String>,
@@ -160,8 +146,6 @@ struct Prepared {
     references: Vec<crate::util::ReferenceImage>,
 }
 
-/// What every generation of a call sends through: the shared prompt, the account's own model,
-/// the endpoint and credentials, and whether the call asked for a single picture.
 #[derive(Clone, Copy)]
 struct Call<'a> {
     prompt: &'a str,
@@ -173,8 +157,7 @@ struct Call<'a> {
 }
 
 impl ImageGenTool {
-    /// Every picture travels with the tool's own result and the report naming them has to
-    /// reach the assistant: the report is CONTENT, so the pictures are appended after it.
+    /// The pictures follow the report, which is CONTENT and must reach the assistant whole.
     async fn output(
         &self,
         ws: &Workspace,
@@ -190,7 +173,6 @@ impl ImageGenTool {
         })
     }
 
-    /// The call's answer: the report of each generation, or the failure naming every position.
     fn answer(&self, outcomes: &[Produced]) -> anyhow::Result<String> {
         if !outcomes
             .iter()
@@ -201,9 +183,8 @@ impl ImageGenTool {
         Ok(self.report(outcomes))
     }
 
-    /// The report the assistant reads: one line per generation, in position order — a produced
-    /// picture's marker with the walk's note, or why it produced nothing. Each line is cut to its
-    /// share of what a tool result may return, so ten lines never lose a middle generation.
+    /// The report: one line per generation — a marker with the walk's note, or why nothing was
+    /// produced.
     fn report(&self, outcomes: &[Produced]) -> String {
         let line_bytes = line_bytes(outcomes.len(), 0, WALK_MESSAGE_BYTES);
         outcomes
@@ -216,9 +197,7 @@ impl ImageGenTool {
             .join("\n")
     }
 
-    /// The whole-call failure, naming each position with its own reason.
-    /// A lone generation has the room to itself and keeps the full single-picture wording;
-    /// siblings share the room and say only what their walk ended with.
+    /// The whole-call failure, naming each position with its reason.
     fn failure(outcomes: &[Produced]) -> String {
         if let [Produced::Failed { short, full }] = outcomes {
             let wording = full.as_deref().unwrap_or(short);
@@ -242,8 +221,7 @@ impl ImageGenTool {
         out
     }
 
-    /// One generation's report line, by position — always exactly one line. The picture's own size
-    /// comes before the walk's note so a cut line never loses it.
+    /// One generation's report line — always exactly one; the picture's size comes before the note.
     fn line(&self, position: usize, outcome: &Produced) -> String {
         let line = match outcome {
             Produced::Picture(generated) => {
@@ -258,7 +236,6 @@ impl ImageGenTool {
         line.replace('\n', " ")
     }
 
-    /// The pictures as native-image payloads, in position order.
     async fn payloads(&self, outcomes: &[Produced]) -> Vec<super::ImagePayload> {
         let mut payloads = Vec::new();
         for outcome in outcomes {
@@ -271,8 +248,7 @@ impl ImageGenTool {
         payloads
     }
 
-    /// The answer a lone generation's call has always given, which the command line reads: the
-    /// marker with the note, or that generation's own failure wording, never a position prefix.
+    /// The answer a lone generation's call has always given, never a position prefix.
     fn lone_answer(&self, outcomes: &[Produced]) -> anyhow::Result<String> {
         match outcomes {
             [Produced::Picture(generated)] => Ok(self.result_text(generated)),
@@ -283,8 +259,8 @@ impl ImageGenTool {
         }
     }
 
-    /// The tool result text for one picture: the delivery marker with the picture's own size, then
-    /// the note naming the model when it was not the account's own.
+    /// The tool result text for one picture: the marker with its size, then the note naming the
+    /// model.
     fn result_text(&self, generated: &Generated) -> String {
         let picture = self.picture_text(generated);
         match &generated.note {
@@ -293,9 +269,8 @@ impl ImageGenTool {
         }
     }
 
-    /// A produced picture's marker and its own pixel size — the size of the file the user
-    /// receives. Stated in the result itself because the command line reads only the result and
-    /// never sees the attachment annotation.
+    /// A produced picture's marker and pixel size, stated here because the command line sees only
+    /// this.
     fn picture_text(&self, generated: &Generated) -> String {
         let marker = self.format_media_result(&generated.path);
         match generated.size {
@@ -306,9 +281,6 @@ impl ImageGenTool {
 }
 
 impl ImageGenTool {
-    /// Run one whole call: every generation prepared first — the call fails before a picture is
-    /// requested when one is unusable — then dispatched together, so the batch is bounded by its
-    /// slowest generation.
     async fn batch(
         &self,
         ws: &Workspace,
@@ -319,12 +291,9 @@ impl ImageGenTool {
         let entries = generations_arg(args)?;
         let user_name = crate::agent::tool_user_name();
         let own_model = crate::users::resolve_image_gen_model(&user_name).await;
-        // The other models the account could have picked: the list exactly as configured — a
-        // default the picker never showed was never offered to the account, so it is not a
-        // candidate (see [`plan_walk`]).
+        // The other models, exactly as configured: a default the picker never showed is not a
+        // candidate.
         let picker = crate::config::CONFIG.image_gen_models_raw();
-        // The command line builds a batch of one and reads the single-picture wording, so its
-        // refusals name no position.
         let positioned = !crate::agent::tool_command_line();
 
         let mut prepared = Vec::with_capacity(entries.len());
@@ -346,8 +315,8 @@ impl ImageGenTool {
             }
         }
 
-        // Image generation always targets OpenRouter — a custom chat endpoint never serves
-        // image models. A missing key fails preparing the request, so nothing is walked.
+        // Image generation always targets OpenRouter: a custom chat endpoint never serves image
+        // models.
         let api_base = crate::providers::ensure_base_url(crate::config::DEFAULT_PROVIDER_ENDPOINT);
         let images_url = format!("{api_base}/images");
         let auth = bearer_auth_header().ok_or_else(|| {
@@ -363,8 +332,8 @@ impl ImageGenTool {
             lone: prepared.len() == 1,
         };
 
-        // A generation that panics mid-flight is that generation's own line, not the batch's
-        // (see `tools::caught_round` and `tools::internal_fault`).
+        // A generation that panics mid-flight is its own line, not the batch's
+        // (`tools::caught_round`).
         let outcomes: Vec<Result<Produced, Aborted>> =
             join_all(prepared.into_iter().map(|generation| async move {
                 let produced = run_generation(ws, generation, &call);
@@ -384,8 +353,8 @@ impl ImageGenTool {
         Ok(outcomes.into_iter().filter_map(Result::ok).collect())
     }
 
-    /// Prepare one generation before anything is sent: references confined, walk planned,
-    /// reference material checked and loaded — the single-picture checks, in the same order.
+    /// Prepare one generation before anything is sent: references confined, walk planned, material
+    /// loaded.
     async fn prepare(
         &self,
         ws: &Workspace,
@@ -393,14 +362,13 @@ impl ImageGenTool {
         own_model: &str,
         picker: &[String],
     ) -> anyhow::Result<Prepared> {
-        // A setting is a value or a refusal: a wrong-typed or empty one would be dropped and the
-        // picture rendered with defaults, hiding the mistake behind a paid generation.
+        // A setting is a value or a refusal: a dropped wrong-typed one hides the mistake behind a
+        // paid call.
         let aspect_ratio_arg = super::get_opt_named_str(entry, "aspect_ratio")?;
         let size_arg = super::get_opt_named_str(entry, "size")?;
         let images: Vec<String> = super::get_str_array(entry, "images")?;
 
-        // Confine every reference before any other filesystem or provider access: a refused path
-        // is never stat'ed or read, and the plan below cannot precede the refusal.
+        // Confine every reference before any other access: a refused path is never stat'ed or read.
         let mut reference_paths = Vec::with_capacity(images.len());
         for img_path in &images {
             reference_paths
@@ -409,8 +377,7 @@ impl ImageGenTool {
 
         let plan = plan_walk(own_model, reference_paths.len(), size_arg, picker).await?;
 
-        // Combined-size pre-flight before loading any file: the per-image ceilings do not bound
-        // the total, and a pathological request must be refused without reading it all in.
+        // Combined-size pre-flight before loading: per-image ceilings do not bound the total.
         if !reference_paths.is_empty() {
             crate::util::check_reference_total_input(&reference_paths).await?;
         }
@@ -433,8 +400,7 @@ impl ImageGenTool {
     }
 }
 
-/// The call's generations, read and bounded before anything is spent: required, non-empty, and
-/// never longer than [`MAX_GENERATIONS`].
+/// The call's generations, read and bounded before anything is spent.
 fn generations_arg(args: &serde_json::Value) -> anyhow::Result<&[serde_json::Value]> {
     let Some(serde_json::Value::Array(entries)) = args.get("generations") else {
         anyhow::bail!(
@@ -457,9 +423,7 @@ fn generations_arg(args: &serde_json::Value) -> anyhow::Result<&[serde_json::Val
     Ok(entries)
 }
 
-/// The room one line of the tool's own text has — a walk's failure, a call's batch report: what a
-/// tool result may return, less everything fixed around the lines and the newline each takes,
-/// shared out over the lines. Counted in bytes, so a name cannot eat its neighbour's room.
+/// The room one line of the tool's text has, counted in bytes so a name cannot eat its neighbour's.
 fn line_bytes(lines: usize, fixed: usize, cap: usize) -> usize {
     let lines = lines.max(1);
     let share = WALK_MESSAGE_BYTES
@@ -469,9 +433,8 @@ fn line_bytes(lines: usize, fixed: usize, cap: usize) -> usize {
     share.min(cap)
 }
 
-/// A provider's own words before they enter the report: media markers broken — a marker the
-/// provider wrote must not become a file this tool never produced, because a reply that copies it
-/// would deliver that file.
+/// A provider's own words with media markers broken, so none becomes a file this tool never
+/// produced.
 fn provider_words(text: &str) -> String {
     if !has_media_marker(text, MediaMarkerKind::Image) {
         return text.to_string();
@@ -483,8 +446,7 @@ fn provider_words(text: &str) -> String {
         .into_owned()
 }
 
-/// Run one prepared generation to its picture, or to why it produced nothing. A failure of any
-/// step — walk, response, file — is this generation's own line; only shutdown is the call's.
+/// Run one prepared generation: a failure of any step is this generation's own line.
 async fn run_generation(
     ws: &Workspace,
     prepared: Prepared,
@@ -535,7 +497,6 @@ async fn run_generation(
         response,
     } = served
     else {
-        // Nothing served the request: the report gets what the walk ended with.
         return Ok(Produced::Failed {
             short: walk.short_failure(),
             full: lone.then(|| walk.failure_message()),
@@ -548,8 +509,7 @@ async fn run_generation(
     };
     // The written file's own size — what the user receives, not what the provider claimed.
     let size = crate::util::local_raster_dimensions(&path).await;
-    // The record the walk leaves behind: which model produced the picture, so a fallback stays
-    // diagnosable afterwards.
+    // Which model produced the picture, so a fallback stays diagnosable afterwards.
     tracing::info!(
         model = %served_by,
         own_model = %own_model,
@@ -562,8 +522,8 @@ async fn run_generation(
     }))
 }
 
-/// Turn one served response into the file the reply embeds. Every failure here is a
-/// response-processing failure, and a billed one: never walked to another model, never retried.
+/// Turn one served response into the file the reply embeds: every failure here is billed, never
+/// retried.
 async fn save_response(ws: &Workspace, response: &serde_json::Value) -> anyhow::Result<PathBuf> {
     let (b64_json, media_type) = match extract_response_image(response) {
         Ok(x) => x,
@@ -585,20 +545,17 @@ async fn save_response(ws: &Workspace, response: &serde_json::Value) -> anyhow::
     .await
 }
 
-/// The request every model's body is built from: the prompt, the resolved aspect ratio, and the
-/// references — already confined, loaded and compressed.
 struct RequestMaterial<'a> {
     prompt: &'a str,
-    /// The aspect ratio the request resolved to — the user's own argument on a fail-open
-    /// attempt. Sent only to a model whose declarations carry the parameter.
+    /// The aspect ratio the request resolved to — the user's own on a fail-open attempt.
     aspect_ratio: Option<String>,
     size_arg: Option<&'a str>,
     references: &'a mut [crate::util::ReferenceImage],
 }
 
 enum Step {
-    /// Attempt it: the catalog declarations that shape its body — `None` only for the account's
-    /// own fail-open attempt — and the size they accept.
+    /// Attempt it: the declarations that shape its body (`None` on fail-open) and the size
+    /// accepted.
     Attempt {
         info: Option<ImageModelInfo>,
         size: Option<(&'static str, String)>,
@@ -608,8 +565,7 @@ enum Step {
 
 enum Visited {
     Skipped(String),
-    /// Sent, and this is what came back. A failure that may have been produced and charged
-    /// stops the walk, and the walk's stop reason says so.
+    /// Sent, and this is what came back. A failure that may have been charged stops the walk.
     Attempted(Vec<AttemptFailure>),
 }
 
@@ -618,7 +574,6 @@ enum Walked {
         model: String,
         response: serde_json::Value,
     },
-    /// Nothing served the request — every visited model's answer is in the walk's trail.
     Unserved,
 }
 
@@ -630,25 +585,21 @@ enum WalkHalt {
     Aborted,
 }
 
-/// What the walk will do, decided before any reference is loaded: the account's own model's
-/// step, the other models its picker offers, and whether the catalog was reached.
 struct WalkPlan {
     own_step: Step,
     candidates: Vec<String>,
     catalog_reached: bool,
 }
 
-/// Decide the walk before any reference is loaded. `Err` refuses the request before anything is
-/// sent: the provider's reference ceiling, or the own model refusing with nothing to walk to.
+/// Decide the walk before any reference is loaded; `Err` refuses before anything is sent.
 async fn plan_walk(
     own_model: &str,
     reference_count: usize,
     size_arg: Option<&str>,
     picker: &[String],
 ) -> anyhow::Result<WalkPlan> {
-    // The provider's ceiling on how many references a request may carry is a property of the
-    // REQUEST, not of any model, so it is refused before the catalog is consulted — and it is
-    // the wording when both that ceiling and the own model's lower cap are exceeded.
+    // The provider's reference ceiling belongs to the REQUEST, so it is refused before the catalog
+    // is consulted.
     if reference_count > super::MAX_REFERENCE_IMAGES_PER_REQUEST {
         anyhow::bail!(
             "Image generation supports at most {} reference image(s), got {}. \
@@ -658,16 +609,14 @@ async fn plan_walk(
         );
     }
 
-    // Capability comes from the catalog: a membership miss forces one refresh, an outage
-    // degrades to minimal user-provided parameters (fail-open), and a model confirmed absent
-    // from a fresh catalog is the walk's first reason instead of the attempt's end.
+    // Capability comes from the catalog: a membership miss forces one refresh, an outage degrades
+    // to fail-open.
     let capability = resolve_image_model(crate::config::DEFAULT_PROVIDER_ENDPOINT, own_model).await;
-    // Without a reachable catalog no capability can be established, so nothing is walked.
     let catalog_reached = !matches!(capability, Ok(None));
     let own_step = own_step(own_model, capability, reference_count, size_arg);
 
-    // The other models, in picker order, exactly as configured (`image_gen_models_raw`, never
-    // the accessor that fills in a default): a default never offered is not a candidate.
+    // The other models, in picker order, exactly as configured: a default never offered is no
+    // candidate.
     let candidates = if catalog_reached {
         fallback_candidates(own_model, picker)
     } else {
@@ -675,7 +624,7 @@ async fn plan_walk(
     };
 
     // With nothing else to walk to, a refusal ends the attempt before the request's material is
-    // touched, so which of two faults is reported stays as it was.
+    // touched.
     if candidates.is_empty()
         && let Step::Skip(reason) = &own_step
     {
@@ -688,8 +637,7 @@ async fn plan_walk(
     })
 }
 
-/// The other image models the account could have picked: the picker list in order, with every
-/// entry of the model already tried and repeats of any other left out, so each is visited once.
+/// The other models the account could have picked: picker order, without the one tried or repeats.
 fn fallback_candidates(own_model: &str, picker_list: &[String]) -> Vec<String> {
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::from([own_model]);
     picker_list
@@ -699,9 +647,8 @@ fn fallback_candidates(own_model: &str, picker_list: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The account's own model's step, decided as that model was validated before the walk
-/// existed: its capability verdict, then the reference cap and the size it accepts. A refusal
-/// becomes the walk's first reason instead of the attempt's end.
+/// The account's own model's step: its capability verdict, then the reference cap and the size it
+/// accepts. A refusal becomes the walk's first reason instead of the attempt's end.
 fn own_step(
     model: &str,
     capability: anyhow::Result<Option<ImageModelInfo>>,
@@ -713,8 +660,7 @@ fn own_step(
         Err(e) => return Step::Skip(e.to_string()),
     };
     match info {
-        // Catalog unreachable: fail-open — no capability is known, nothing is checked, and the
-        // requested size is dropped before [`resolve_size`] is consulted.
+        // Catalog unreachable: fail-open — nothing is checked and the requested size is dropped.
         None => {
             if let Some(size) = size_arg {
                 tracing::debug!(size, "Image generation: size dropped — catalog unavailable");
@@ -735,9 +681,8 @@ fn own_step(
     }
 }
 
-/// Whom a pre-send refusal speaks to. The account's own model's attempt refuses the user, who
-/// can put another model in that pick. The walk's line about a model it merely passed over
-/// states the fact alone: the account never picked it, so the advice does not apply.
+/// Whom a pre-send refusal speaks to: the own model refuses the user, a passed-over model the fact
+/// alone.
 #[derive(Clone, Copy)]
 enum RefusalVoice {
     OwnModel,
@@ -745,8 +690,7 @@ enum RefusalVoice {
 }
 
 /// The reference cap and size checks one model's declarations decide: `Ok` with the size they
-/// accept when it can serve the request, `Err` with the reason when it cannot. Only reached for
-/// a model whose declarations are known (see [`own_step`]).
+/// accept, `Err` with the reason. Only reached for a model whose declarations are known.
 fn eligibility(
     model: &str,
     info: &ImageModelInfo,
@@ -760,9 +704,6 @@ fn eligibility(
     resolve_size(model, size_arg, info, voice).map_err(|e| e.to_string())
 }
 
-/// The aspect ratio the request carries to every model: the value it resolved to when the
-/// catalog was reached (auto-detected from the references unless the user named one), and the
-/// user's own argument alone on a fail-open attempt.
 fn request_aspect_ratio(
     aspect_ratio_arg: Option<&str>,
     reference_paths: &[PathBuf],
@@ -775,14 +716,10 @@ fn request_aspect_ratio(
     }
 }
 
-/// The room everything around the tool's own text takes: the wrapper `Agent::execute_tool`
-/// raises a fault with, and the failure envelope [`crate::tools::tool_failure_envelope_bytes`]
-/// accounts for — derived from those pieces so neither wrapper can drift from this budget.
 const WALK_ENVELOPE_BYTES: usize =
     crate::tools::tool_failure_envelope_bytes(ImageGenTool::NAME.len());
 
-/// The room the tool's own text has: what a tool result is truncated to, less everything wrapped
-/// around that text.
+/// The room the tool's text has: the result truncation less everything wrapped around it.
 const WALK_MESSAGE_BYTES: usize = crate::util::TOOL_OUTPUT_BUDGET_BYTES - WALK_ENVELOPE_BYTES;
 
 /// The most room one visited model's line takes, and the most the fallback note gets.
@@ -798,22 +735,19 @@ const SHUTDOWN_ABORTED: &str = "Shutting down — image generation aborted";
 const CATALOG_UNREACHABLE: &str =
     "the image-models catalog could not be reached, so the model's capability is unknown";
 
-/// A candidate the catalog does not offer for image output — absent, or listed as text-only.
-/// The walk says so in its own words: the resolver's message speaks to the account's pick.
+/// A candidate the catalog does not offer for image output: absent, or listed as text-only.
 const NOT_AN_IMAGE_MODEL: &str = "the image-models catalog does not offer it for image output";
 
-/// The walk over the account's own image model and the others its picker offers: the own model
-/// first, then each other once, in picker order, until one serves. Every visited model's answer
-/// is kept, so a failure can name what each answered or why it was never sent to.
+/// The walk over the own model and the others, in picker order, until one serves; every answer is
+/// kept, so a failure can name what each answered or why it was never sent to.
 struct ImageWalk<'a> {
     request: RequestMaterial<'a>,
     own_model: &'a str,
     url: &'a str,
     auth: &'a str,
-    /// The POST the walk makes — its only outward step, and the seam a test drives.
     sender: &'a dyn ImageSender,
     trail: Vec<(String, Visited)>,
-    /// Why the walk stopped before exhausting the candidates, when it did.
+    /// Why the walk stopped before exhausting the candidates; `None` when it ran them all.
     stopped: Option<String>,
 }
 
@@ -828,15 +762,15 @@ impl ImageWalk<'_> {
         }
 
         for (index, model) in candidates.iter().enumerate() {
-            // A visit that left its outcome unknown, or found the request unsendable, set the
-            // reason: nothing after it may be tried.
+            // A visit that left its outcome unknown or found the request unsendable set the reason:
+            // nothing after it.
             if self.stopped.is_some() {
                 break;
             }
             let more_models = index + 1 < candidates.len();
             let Some(step) = self.candidate_step(model).await else {
-                // The catalog's loss is stated on this model's own line; the stop line only
-                // says the walk ended here.
+                // The catalog's loss is stated on the model's own line; the stop line only says the
+                // walk ended here.
                 self.trail.push((
                     model.clone(),
                     Visited::Skipped(CATALOG_UNREACHABLE.to_string()),
@@ -853,9 +787,8 @@ impl ImageWalk<'_> {
         Ok(Walked::Unserved)
     }
 
-    /// Prepare one candidate: its declarations checked against the request, so the step to visit
-    /// it with is known before anything is sent. `None` when the catalog itself could not be
-    /// reached — this model's capability is unknown, and so is every later candidate's.
+    /// Prepare one candidate: `None` when the catalog could not be reached and its capability is
+    /// unknown.
     async fn candidate_step(&mut self, model: &str) -> Option<Step> {
         let info = match resolve_image_model(crate::config::DEFAULT_PROVIDER_ENDPOINT, model).await
         {
@@ -879,9 +812,11 @@ impl ImageWalk<'_> {
         }
     }
 
-    /// Visit one model: skip it when it can never be sent the request, otherwise attempt it and
-    /// read what came back. `more_models` is whether any model is left after this one, so a stop
-    /// is explained only when something was actually left untried.
+    /// Visit one model: skip what can never be sent the request, else attempt it and read the
+    /// answer.
+    /// Visit one model: skip what can never be sent the request, else attempt it and read the
+    /// answer. `more_models` is whether any model is left after this one, so a stop is explained
+    /// only when something was actually left untried.
     async fn visit(
         &mut self,
         model: &str,
@@ -897,9 +832,8 @@ impl ImageWalk<'_> {
             }
             Step::Attempt { info, size } => (info, size),
         };
-        // A body the client-side budget cannot fit is the REQUEST's own limit: no other model
-        // changes it. On the own model nothing has been sent, so the attempt is refused; mid-walk
-        // the walk stops there, naming the model the request could no longer be built for.
+        // A body the client budget cannot fit is the REQUEST's limit: the attempt is refused, or
+        // the walk stops.
         let body = match self.body(model, info.as_ref(), size) {
             Ok(body) => body,
             Err(e) if model == self.own_model => return Err(WalkHalt::Failed(e.to_string())),
@@ -950,9 +884,8 @@ impl ImageWalk<'_> {
         }
     }
 
-    /// Build one model's attempt request from its declarations and fit it to the aggregate body
-    /// budget. `info` is `None` only for the own model's fail-open attempt, which sends only what
-    /// the user provided, with no requested size.
+    /// Build one model's attempt request and fit it to the body budget; `info` is `None` on
+    /// fail-open.
     fn body(
         &mut self,
         model: &str,
@@ -967,16 +900,13 @@ impl ImageWalk<'_> {
             self.request.references,
             info,
         );
-        // The model's own provider pin travels with the call: media always targets OpenRouter, so
-        // the chat endpoint cannot switch it off, and the walk's next model carries its own pin.
         if let Some(pin) = crate::providers::selection::media_pin(model)
             && let Some(block) = crate::providers::provider_routing_json(&pin)
         {
             body["provider"] = block;
         }
-        // Per-image caps do not bound multi-reference totals, so compress further until the
-        // serialized request fits the ~2 MB client-side body budget (not a documented OpenRouter
-        // number). The references belong to the REQUEST, so the first fit releases their bytes.
+        // Compress further until the request fits the ~2 MB client budget (not a documented
+        // OpenRouter number).
         super::fit_request_body_budget(
             &mut body,
             self.request.references,
@@ -985,14 +915,12 @@ impl ImageWalk<'_> {
         Ok(body)
     }
 
-    /// Whether the request carries reference images — the refusal hint may only appear when it
-    /// does.
+    /// Whether the request carries references — the refusal hint may only appear when it does.
     fn has_references(&self) -> bool {
         !self.request.references.is_empty()
     }
 
-    /// What the walk ended with, in one line: why it stopped before trying everything, or else
-    /// the last visited model's answer. The full wording is [`Self::failure_message`].
+    /// What the walk ended with in one line; the full wording is [`Self::failure_message`].
     fn short_failure(&self) -> String {
         let text = if let Some(stopped) = &self.stopped {
             stopped.clone()
@@ -1015,8 +943,7 @@ impl ImageWalk<'_> {
         provider_words(&text)
     }
 
-    /// The failure text: with nothing else to walk to, exactly what a lone attempt reported;
-    /// otherwise what every visited model answered, what was skipped, and why the walk stopped.
+    /// The failure text: a lone attempt's own message, else every answer, what was skipped and why.
     fn failure_message(&self) -> String {
         let [(_, visited)] = &self.trail[..] else {
             return self.walk_failure();
@@ -1025,8 +952,8 @@ impl ImageWalk<'_> {
             Visited::Skipped(reason) => reason.clone(),
             Visited::Attempted(failures) => build_terminal_message(failures, self.has_references()),
         };
-        // Stopped at the first model: the lone attempt's message stands, with the reason
-        // nothing else was tried after it.
+        // Stopped at the first model: the lone attempt's message stands, with the reason nothing
+        // else was tried.
         match &self.stopped {
             Some(stopped) => format!("{message}\n{WALK_STOPPED_PREFIX}{stopped}"),
             None => message,
@@ -1057,8 +984,8 @@ impl ImageWalk<'_> {
         out
     }
 
-    /// One visited model's line: the name, the label marking the account's own pick, and what it
-    /// answered or why it was never sent to.
+    /// One visited model's line: its name, the own-pick label, and what it answered or why it was
+    /// skipped.
     fn line(&self, model: &str, visited: &Visited) -> String {
         let own = if model == self.own_model {
             " (the account's image model)"
@@ -1072,8 +999,8 @@ impl ImageWalk<'_> {
         format!("\n- `{model}`{own}: {described}")
     }
 
-    /// The note the assistant receives with a picture another model produced: which model made
-    /// it, and what happened with the account's own model. `None` when that model produced it.
+    /// The note sent with a picture another model produced: which model made it, and the own
+    /// model's fate.
     fn fallback_note(&self, served_by: &str) -> Option<String> {
         if served_by == self.own_model {
             return None;
@@ -1086,8 +1013,7 @@ impl ImageWalk<'_> {
                 describe_failure(failures, self.has_references())
             ),
         };
-        // The note carries the provider's own answer into the report, marker-free before it is cut,
-        // so a marker in a provider's words never becomes a file (see `provider_words`).
+        // Marker-free before it is cut, so a marker in a provider's words never becomes a file.
         let fate = crate::util::cut_bytes(&provider_words(&own_fate), WALK_ENTRY_MAX_BYTES);
         let full_stop = if fate.ends_with(['.', '…']) {
             ""
@@ -1101,55 +1027,46 @@ impl ImageWalk<'_> {
     }
 }
 
-/// Default aspect ratio: supported by every model in the image-models catalog.
 const DEFAULT_ASPECT_RATIO: &str = "9:16";
 
-/// Total POST attempts (first attempt + 1 retry).
 const IMAGE_GEN_MAX_ATTEMPTS: u32 = 2;
 
 /// Retry only failures that surface within this window. Generations complete in 92–99 s, so a
-/// failure inside it is a prompt transport/availability one, not a cut-off generation — which
-/// all-or-nothing billing never charges. Never retry a near-full-timeout attempt: it may have
-/// completed server-side with the response lost.
+/// failure inside it is a prompt transport/availability one; a later one may have completed
+/// server-side with the response lost.
 const IMAGE_GEN_QUICK_FAILURE_MS: u64 = 60_000;
 
 /// Backoff before the retry when the response carries no Retry-After header.
 const IMAGE_GEN_BACKOFF_MS: u64 = 5_000;
 
-/// Classification of one attempt failure, captured at the HTTP boundary so the true cause
-/// survives (a reqwest error's `Display` hides the source chain).
+/// Classification of one attempt failure, captured at the HTTP boundary so the true cause survives.
 enum AttemptFailure {
-    /// Client-side timeout. `connect` distinguishes a connection timeout (never reached the
-    /// provider — safe to retry) from the full 10-minute request timeout (may have completed).
+    /// Client-side timeout: `connect` separates one that never reached the provider from a
+    /// full-timeout one.
     Timeout { elapsed_ms: u64, connect: bool },
-    /// Transport-level failure (connection refused/reset, no HTTP response).
+    /// Transport-level failure: connection refused or reset, no HTTP response.
     Transport { elapsed_ms: u64 },
-    /// Non-2xx HTTP response (provider error).
     Http {
         status: u16,
         body: String,
         retry_after_ms: Option<u64>,
         elapsed_ms: u64,
     },
-    /// 2xx response whose body could not be read — the generation may have
-    /// completed and been billed server-side; never retried.
+    /// A 2xx body that could not be read — possibly completed and billed, never retried.
     BodyRead,
-    /// 2xx body that did not parse as JSON.
+    /// A 2xx body that did not parse as JSON.
     Parse { message: String },
 }
 
 impl AttemptFailure {
-    /// Whether this failure may be retried: prompt, transient failures only. Body-read and parse
-    /// failures never are (billable-ambiguous or non-transient).
+    /// Whether this failure may be retried: prompt, transient ones only.
     fn retryable(&self) -> bool {
         match self {
             Self::Timeout {
                 elapsed_ms,
                 connect,
             } => {
-                // Only connect timeouts are safe to retry — the request never reached the
-                // provider. The elapsed guard is defensive: the 10s connect cap keeps genuine
-                // connect timeouts inside the quick-failure window.
+                // Only connect timeouts are safe: the request never reached the provider.
                 *connect && *elapsed_ms < IMAGE_GEN_QUICK_FAILURE_MS
             }
             Self::Transport { elapsed_ms } => *elapsed_ms < IMAGE_GEN_QUICK_FAILURE_MS,
@@ -1170,12 +1087,8 @@ impl AttemptFailure {
         }
     }
 
-    /// Whether another configured model may be offered the request after this failure: the cause
-    /// is on the side of the chosen model or its provider, or the request never reached the
-    /// provider. Every HTTP refusal qualifies whatever it says, since the product does not judge
-    /// a refusal from its wording; a transport failure qualifies only inside the quick-failure
-    /// window, where nothing can have been generated. A failure whose outcome is unknown — a wait
-    /// that ran out, an unreadable answer — never does.
+    /// Whether another model may be offered the request: an HTTP refusal, or a transport failure
+    /// before anything ran.
     fn walkable(&self) -> bool {
         match self {
             Self::Http { .. } => true,
@@ -1192,15 +1105,13 @@ impl AttemptFailure {
 enum AttemptOutcome {
     /// Walk on: another configured model may still serve the request.
     WalkOn(Vec<AttemptFailure>),
-    /// The outcome is unknown — the request may have been produced and charged, so
-    /// nothing may re-issue it.
+    /// The outcome is unknown — produced and charged maybe — so nothing may re-issue it.
     Unknown(Vec<AttemptFailure>),
     /// Global shutdown raced the attempt.
     Aborted,
 }
 
 impl AttemptOutcome {
-    /// Classify one model's terminal failure trail (its last failure decides).
     fn of(failures: Vec<AttemptFailure>) -> Self {
         if failures.last().is_some_and(AttemptFailure::walkable) {
             Self::WalkOn(failures)
@@ -1220,14 +1131,13 @@ trait ImageSender: Send + Sync {
         auth: &str,
     ) -> Result<serde_json::Value, AttemptFailure>;
 
-    /// The floor of the retry backoff, [`IMAGE_GEN_BACKOFF_MS`] for the production sender. A
-    /// check's scripted sender shortens it: what it drives is the retry itself, not the pause.
+    /// The retry backoff floor; a check's scripted sender shortens it, since it drives the retry,
+    /// not the pause.
     fn backoff_ms(&self) -> u64 {
         IMAGE_GEN_BACKOFF_MS
     }
 }
 
-/// The production sender: OpenRouter's dedicated Image API over the 10-minute client.
 struct HttpSender;
 
 #[async_trait]
@@ -1242,15 +1152,10 @@ impl ImageSender for HttpSender {
     }
 }
 
-/// POST one model's request with bounded retries.
-///
-/// Retry policy: auto-retry ONLY prompt failures — transport errors and HTTP
-/// 429/502/503/524/529 — with backoff (Retry-After when present, else 5 s) and at most one
-/// retry per model. Every
-/// retryable arm is additionally gated by `IMAGE_GEN_QUICK_FAILURE_MS`: a failure outside that
-/// window means a long generation was in flight, possibly billed, never re-submitted. Never
-/// retry: full-timeout hangs, a 4xx outside the retryable statuses (402 = insufficient credits),
-/// body-read failures after a 2xx, or 200-with-error bodies.
+/// POST one model's request with bounded retries: prompt failures only (transport,
+/// 429/502/503/524/529), backoff, at most one retry, and only inside `IMAGE_GEN_QUICK_FAILURE_MS` —
+/// later means a long generation may have been billed. Never retry full-timeout hangs, other 4xx, a
+/// body-read failure after a 2xx, or a 200-with-error body.
 async fn generate_image_with_retries(
     url: &str,
     body: &serde_json::Value,
@@ -1281,8 +1186,8 @@ async fn generate_image_with_retries(
     unreachable!("loop is bounded by IMAGE_GEN_MAX_ATTEMPTS")
 }
 
-/// One image-generation POST attempt with the dedicated 10-minute client.
-/// Returns the parsed 2xx body, or a classified failure.
+/// One POST attempt with the dedicated 10-minute client: the parsed 2xx body or a classified
+/// failure.
 async fn attempt_image_generation(
     url: &str,
     body: &serde_json::Value,
@@ -1304,7 +1209,7 @@ async fn attempt_image_generation(
                 AttemptFailure::Timeout {
                     elapsed_ms,
                     // A connect timeout never reached the provider (safe to retry); the full
-                    // request timeout may have completed. `is_connect()` covers DNS and TCP.
+                    // timeout may have completed.
                     connect: e.is_connect(),
                 }
             } else {
@@ -1343,9 +1248,7 @@ async fn attempt_image_generation(
     Ok(parsed)
 }
 
-/// Build the user-visible terminal error from the failure trail, stating the actual cause (timeout
-/// vs HTTP status vs transport vs billable-ambiguous). `has_references` lets a refusal carry the
-/// reference-count hint only where it could apply.
+/// The user-visible terminal error from the failure trail, stating the actual cause.
 fn build_terminal_message(failures: &[AttemptFailure], has_references: bool) -> String {
     let last = failures.last().expect("at least one failure");
     let cause = failure_cause(last, has_references);
@@ -1353,8 +1256,7 @@ fn build_terminal_message(failures: &[AttemptFailure], has_references: bool) -> 
     let prefix = if attempts > 1 {
         format!("Image generation failed after {attempts} attempt(s): ")
     } else if matches!(last, AttemptFailure::Parse { .. }) {
-        // A single-attempt parse failure keeps its fully-formed message
-        // without an extra "Image generation failed: " prefix.
+        // A single-attempt parse failure keeps its message without an extra prefix.
         String::new()
     } else {
         "Image generation failed: ".to_string()
@@ -1362,8 +1264,6 @@ fn build_terminal_message(failures: &[AttemptFailure], has_references: bool) -> 
     format!("{prefix}{cause}")
 }
 
-/// One model's answer as the walk's failure names it: the cause of its terminal
-/// attempt, with the attempt count when its own single retry ran.
 fn describe_failure(failures: &[AttemptFailure], has_references: bool) -> String {
     let cause = failure_cause(
         failures.last().expect("at least one failure"),
@@ -1376,20 +1276,18 @@ fn describe_failure(failures: &[AttemptFailure], has_references: bool) -> String
     }
 }
 
-/// The cause of one attempt failure — the provider's own explanation where it gave
-/// one, never an invented one.
+/// The cause of one attempt failure — the provider's own explanation, never an invented one.
 fn failure_cause(last: &AttemptFailure, has_references: bool) -> String {
     match last {
-        // Parse failures already carry a fully-formed message (error context
-        // plus a raw-body preview) — used verbatim.
+        // Parse failures already carry a fully-formed message, used verbatim.
         AttemptFailure::Parse { message } => message.clone(),
         AttemptFailure::Timeout {
             elapsed_ms,
             connect,
         } => {
             let secs = elapsed_ms / 1000;
-            // Only two combinations are reachable: a connect timeout fires inside the 10s cap, a
-            // request timeout at the full cap.
+            // Only two combinations are reachable: a connect timeout inside the 10s cap, a request
+            // timeout at it.
             if *connect {
                 format!(
                     "connection timed out after {secs} s — the request never reached \
@@ -1428,15 +1326,10 @@ fn failure_cause(last: &AttemptFailure, has_references: bool) -> String {
     }
 }
 
-/// Map an HTTP status to the typed provider error description, including the provider's embedded
-/// error message when the body is parseable JSON.
-///
-/// The detail comes from a conservative cascade over the envelope fields providers actually use
-/// (`error.message`, then `metadata.raw`, `provider_error_code`, `code`, `type` — see
-/// [`crate::util::extract_provider_error_detail`]). The refusal's cause is never invented: an HTTP
-/// 400 is reported as a refusal, with the provider's own explanation as the verdict. When the
-/// request carried input images (`has_references`), the message adds a conditional hint that the
-/// provider may accept fewer references than the catalog declares.
+/// Map an HTTP status to the typed provider error description, including the provider's own message
+/// when the body parses. The cause is never invented. When the request carried input images
+/// (`has_references`), the message hints that the provider may accept fewer references than the
+/// catalog declares.
 fn describe_http_failure(status: u16, body: &str, has_references: bool) -> String {
     let typed = match status {
         400 => "provider refused the request (HTTP 400)".to_string(),
@@ -1465,13 +1358,10 @@ fn describe_http_failure(status: u16, body: &str, has_references: bool) -> Strin
     described
 }
 
-/// Build the dedicated Image API request body from tool args and (when available) the model's
-/// declared capabilities. `info` is `Some` exactly when the catalog is available and the model
-/// passed the capability check; `None` is the fail-open shape, with only user-provided parameters
-/// that need no capability check and the size already dropped (see [`own_step`]).
-///
-/// `size` is the pre-validated [`resolve_size`] result. Reference-count validation is the
-/// caller's ([`eligibility`]); this builder trusts the count.
+/// Build the dedicated Image API body from tool args and the model's declarations; `info` is `None`
+/// on the fail-open shape, which sends only user-provided parameters. `size` is the pre-validated
+/// [`resolve_size`] result; reference-count validation is the caller's, so this builder trusts the
+/// count.
 fn build_request_body(
     model: &str,
     prompt: &str,
@@ -1489,8 +1379,8 @@ fn build_request_body(
         if info.declares("aspect_ratio")
             && let Some(ratio) = aspect_ratio
         {
-            // "auto" is only valid where the model declares it; otherwise
-            // fall back to the safe default.
+            // "auto" is only valid where the model declares it; otherwise fall back to the safe
+            // default.
             let ratio = if ratio == "auto" && !info.enum_contains("aspect_ratio", "auto") {
                 DEFAULT_ASPECT_RATIO
             } else {
@@ -1503,8 +1393,7 @@ fn build_request_body(
             body[super::INPUT_REFERENCES_KEY] = super::reference_json(references);
         }
     } else {
-        // Fail-open: only what the user explicitly provided. A requested size never gets here —
-        // with no catalog data, guessing the size parameter is not an option.
+        // Fail-open: only what the user provided; guessing the size parameter is not an option.
         if let Some(ratio) = aspect_ratio {
             body["aspect_ratio"] = json!(ratio);
         }
@@ -1521,9 +1410,8 @@ fn build_request_body(
     body
 }
 
-/// Validate the reference count against the catalog's `input_references` range, clamped to the
-/// provider's documented ceiling. Runs in [`eligibility`] before any model's body is built, and is
-/// worded for `voice`, exactly as [`unsupported_size`] is.
+/// Validate the reference count against the catalog's range, clamped to the provider's ceiling.
+/// Runs in [`eligibility`] before any model's body is built, and is worded for `voice`.
 fn validate_reference_count(
     model: &str,
     info: &ImageModelInfo,
@@ -1558,14 +1446,10 @@ fn validate_reference_count(
     })
 }
 
-/// Resolve the requested `size` against the model's declared capabilities, returning the
-/// request-body key and the normalised value the request must carry.
-///
-/// The model — not MahBot — decides which sizes exist, so a value it cannot express is refused
-/// with the values it does support (or an explicit "no adjustable size") instead of being dropped
-/// silently or bounced back as an opaque provider error. A tier (`2K`) is case-insensitive and
-/// goes through `resolution` when the model declares it, `size` otherwise; pixels (`1024x1024`)
-/// always go through `size`.
+/// Resolve the requested `size` to the request-body key and value the model accepts. The model
+/// decides which sizes exist, so an inexpressible value is refused with the ones it supports. A
+/// tier (`2K`) is case-insensitive and goes through `resolution` when the model declares it, else
+/// `size`; pixels (`1024x1024`) always go through `size`.
 fn resolve_size(
     model: &str,
     size: Option<&str>,
@@ -1587,8 +1471,8 @@ fn resolve_size(
     if !info.declares(key) {
         return Err(unsupported_size(model, size, info, voice));
     }
-    // A declared enum is the model's own list of what it takes; another
-    // constraint shape declares the parameter without enumerating values.
+    // A declared enum is the model's own list; another constraint shape declares the parameter
+    // unenumerated.
     if let Some(values) = info.enum_values(key)
         && !values.iter().any(|v| v.eq_ignore_ascii_case(&value))
     {
@@ -1598,8 +1482,7 @@ fn resolve_size(
     Ok(Some((key, value)))
 }
 
-/// The refusal for a size the model cannot express: the values it accepts, or — with no size
-/// parameter declared — a statement that it has no adjustable size, in the voice of `voice`.
+/// The refusal for a size the model cannot express: the values it accepts, or that it has none.
 fn unsupported_size(
     model: &str,
     size: &str,
@@ -1632,9 +1515,6 @@ fn unsupported_size(
     }
 }
 
-/// All canonical aspect ratios supported by OpenRouter, mapped to their float
-/// value (width / height). Used to find the closest match when auto-detecting
-/// from a reference image.
 static CANONICAL_ASPECT_RATIOS: &[(&str, f64)] = &[
     ("1:1", 1.0),
     ("16:9", 16.0 / 9.0),
@@ -1659,8 +1539,6 @@ static CANONICAL_ASPECT_RATIOS: &[(&str, f64)] = &[
     ("20:9", 20.0 / 9.0),
 ];
 
-/// Resolve the effective aspect ratio: the user's value, the closest canonical ratio detected
-/// from the first reference image, or [`DEFAULT_ASPECT_RATIO`].
 fn resolve_aspect_ratio(aspect_ratio: Option<&str>, reference_paths: &[PathBuf]) -> String {
     match aspect_ratio {
         Some(ar) => ar.to_string(),
@@ -1684,15 +1562,12 @@ fn resolve_aspect_ratio(aspect_ratio: Option<&str>, reference_paths: &[PathBuf])
     }
 }
 
-/// Detect the closest canonical aspect ratio from an image file, reading only the header (no full
-/// decode). `None` if the file cannot be read, is an unsupported format (only PNG/JPEG/WebP are
-/// compiled in), or has zero dimensions.
+/// Closest canonical ratio from a header-only read (PNG/JPEG/WebP); `None` if unreadable or zero.
 fn detect_aspect_ratio_from_image(path: &Path) -> Option<&'static str> {
     let (width, height) = image::image_dimensions(path).ok()?;
     find_closest_aspect_ratio(width, height)
 }
 
-/// Find the closest canonical aspect ratio for the given dimensions; `None` if either is zero.
 fn find_closest_aspect_ratio(width: u32, height: u32) -> Option<&'static str> {
     // Guard against zero dimensions (would produce ∞ or panic at division)
     if width == 0 || height == 0 {
@@ -1712,13 +1587,10 @@ fn find_closest_aspect_ratio(width: u32, height: u32) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
-/// Why a 2xx image response could not be turned into an image. Both cases
-/// mean the attempt completed and was billed server-side — never retried.
+/// Why a 2xx response could not become an image — billed either way, never retried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExtractImageError {
-    /// The body carries a provider `error` object (a billed 200-with-error).
     Provider { err_type: String, message: String },
-    /// The body has no usable `data[].b64_json` payload.
     NoImageData,
 }
 
@@ -1734,9 +1606,9 @@ impl std::fmt::Display for ExtractImageError {
 }
 
 /// Extract the first non-empty `data[].b64_json` payload and its optional `media_type`: raw base64
-/// (not a data URI), with `media_type` possibly absent (PNG default). `Err` when the body carries a
-/// provider `error` object — a billed 200-with-error — or lacks image data; the variant picks
-/// the telemetry class.
+/// (not a data URI), `media_type` possibly absent (PNG default). `Err` when the body carries a
+/// provider `error` object — a billed 200-with-error — or lacks image data; the variant picks the
+/// telemetry class.
 fn extract_response_image(
     body: &serde_json::Value,
 ) -> Result<(String, Option<String>), ExtractImageError> {
@@ -1771,7 +1643,6 @@ fn extract_response_image(
     Err(ExtractImageError::NoImageData)
 }
 
-/// Map a response media type to a file extension; PNG when absent or unknown.
 #[must_use]
 fn extension_for_media_type(media_type: Option<&str>) -> &'static str {
     match media_type {
@@ -1791,9 +1662,8 @@ mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};
 
-    /// Fixture catalog: a hybrid model (resolution + reference caps), a recraft-like model (aspect
-    /// ratio only, declares "auto"), an explicit-pixel `size` model, one declaring more references
-    /// than the provider accepts, and a text-only model.
+    /// Fixture catalog: a hybrid model, a recraft-like one, an explicit-pixel one, one over the
+    /// cap, a text-only one.
     fn fixture_catalog() -> ImageCatalog {
         parse_catalog(&json!({
             "data": [
@@ -1838,7 +1708,6 @@ mod tests {
         .expect("valid fixture")
     }
 
-    /// One tiny 1×1 reference PNG on disk and the `ReferenceImage`s loaded from it.
     struct Refs {
         _dir: tempfile::TempDir,
         paths: Vec<PathBuf>,
@@ -1855,7 +1724,6 @@ mod tests {
         }
     }
 
-    /// Build `n` real validated reference images from one tiny PNG file.
     async fn refs(n: usize) -> Refs {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("ref.png");
@@ -1875,8 +1743,6 @@ mod tests {
         }
     }
 
-    /// Every model's body carries its own provider pin, and the chat endpoint cannot switch it
-    /// off: media always targets OpenRouter, so the pin is sent even when chat runs elsewhere.
     #[tokio::test]
     #[serial_test::serial(active_models, config_persist)]
     async fn a_models_body_carries_its_provider_pin() {
@@ -1912,8 +1778,7 @@ mod tests {
             "each walk step carries its own model's pin"
         );
 
-        // The coded pin is a default, exactly like the chat model's list: a stored per-model order
-        // for this model wins.
+        // The coded pin is a default: a stored per-model order wins.
         let mut overridden = crate::config::CONFIG.snapshot();
         overridden.model_routings = vec![crate::config::ModelRouting {
             model: crate::config::DEFAULT_IMAGE_GEN_MODEL.to_string(),
@@ -1936,8 +1801,6 @@ mod tests {
         );
     }
 
-    /// Scripted answers per model: the walk is driven by exactly the answers the
-    /// product would receive, never by a provider.
     struct Scripted {
         answers: Mutex<HashMap<String, VecDeque<Result<serde_json::Value, AttemptFailure>>>>,
         sent: Mutex<Vec<(String, serde_json::Value)>>,
@@ -1991,7 +1854,6 @@ mod tests {
                 .push_back(answer);
         }
 
-        /// The models POSTed to, in POST order.
         fn models_sent(&self) -> Vec<String> {
             self.sent
                 .lock()
@@ -2001,7 +1863,6 @@ mod tests {
                 .collect()
         }
 
-        /// Every POST's body, in POST order.
         fn bodies(&self) -> Vec<serde_json::Value> {
             self.sent
                 .lock()
@@ -2011,7 +1872,6 @@ mod tests {
                 .collect()
         }
 
-        /// The body of the last POST made to `model`.
         fn body_for(&self, model: &str) -> serde_json::Value {
             self.sent
                 .lock()
@@ -2026,7 +1886,6 @@ mod tests {
         }
     }
 
-    /// An HTTP refusal that came back in 1 s.
     fn http(status: u16, body: &str) -> AttemptFailure {
         AttemptFailure::Http {
             status,
@@ -2036,19 +1895,15 @@ mod tests {
         }
     }
 
-    /// A 2xx body carrying one base64 picture.
     fn served(b64: &str) -> serde_json::Value {
         json!({"data": [{"b64_json": b64}]})
     }
 
-    /// A picker list from bare model names.
     fn picker(models: &[&str]) -> Vec<String> {
         models.iter().map(|model| (*model).to_string()).collect()
     }
 
-    /// What the model actually receives for a failure: the wrapper the caller raises
-    /// the fault text with, then the failure envelope — with a long multi-byte request
-    /// preview in it — as `Agent::execute_tool`'s error arm composes them.
+    /// What the model receives for a failure: the caller's wrapper, then the failure envelope.
     fn delivered(failure: &str) -> String {
         crate::tools::format_tool_failure_feedback(
             "image_gen",
@@ -2061,19 +1916,14 @@ mod tests {
         crate::tools::media_catalog::image::seed_cache(Some(Arc::new(fixture_catalog())));
     }
 
-    /// Seed the process-global catalog with the fixture, arming the membership-miss refresh
-    /// cooldown on the way.
-    ///
-    /// Resolving a model the snapshot does not list forces one refresh; with no provider key that
-    /// refresh fails and records a negative cache entry, wiping the snapshot. Priming the cooldown
-    /// once makes every later membership miss re-check the seeded snapshot, as production does.
+    /// Seed the process-global catalog, arming the membership-miss refresh cooldown so later misses
+    /// re-check it.
     async fn seed_fixture_catalog() {
         seed_fixture();
         let _ = resolve_image_model(crate::config::DEFAULT_PROVIDER_ENDPOINT, "probe/absent").await;
         seed_fixture();
     }
 
-    /// The plan `generate` builds for these fixtures.
     async fn plan_for(
         own: &str,
         refs: &Refs,
@@ -2085,7 +1935,6 @@ mod tests {
             .expect("the plan walks")
     }
 
-    /// Run the walk `generate` would run for these fixtures.
     async fn planned_report(
         own: &str,
         size_arg: Option<&str>,
@@ -2097,7 +1946,6 @@ mod tests {
         walk_report(own, plan, size_arg, refs, scripted).await
     }
 
-    /// One walk driven by scripted answers: its outcome and the models POSTed to.
     struct WalkReport {
         walked_is_served: Option<String>,
         failure: Option<String>,
@@ -2105,9 +1953,7 @@ mod tests {
         sent: Vec<String>,
     }
 
-    /// Run one walk from an explicit plan — for the states [`plan_walk`] never returns
-    /// (a catalog that goes unreachable mid-walk, and the walk-only skip the plan
-    /// refuses outright).
+    /// Run one walk from an explicit plan — for the states [`plan_walk`] never returns.
     async fn walk_report(
         own: &str,
         plan: WalkPlan,
@@ -2126,8 +1972,6 @@ mod tests {
             loaded,
         } = refs;
         let mut references = loaded;
-        // What `generate` resolves for these fixtures — no fixture carries an aspect
-        // ratio argument of its own, so it is the detection over the same references.
         let aspect_ratio = request_aspect_ratio(None, &paths, catalog_reached);
         let mut walk = ImageWalk {
             request: RequestMaterial {
@@ -2162,9 +2006,8 @@ mod tests {
         }
     }
 
-    /// The note and a failed generation's reason carry the provider's own words, and they enter
-    /// a SUCCESSFUL tool result, which the agent scans for media markers and prints — so marker
-    /// shapes are broken where they are built.
+    /// Provider words enter a SUCCESSFUL result the agent prints, so marker shapes are broken where
+    /// built.
     #[tokio::test]
     #[serial_test::serial(active_models)]
     async fn the_fallback_note_breaks_the_providers_media_markers() {
@@ -2194,15 +2037,14 @@ mod tests {
         );
     }
 
-    /// One walk whose candidates are skipped before sending: the request, the
-    /// candidates and the per-model refusal lines the failure must carry.
+    /// One walk whose candidates are skipped before sending: the request, the candidates, their
+    /// refusal lines.
     struct CandidateSkipCase {
         name: &'static str,
         own: &'static str,
         size_arg: Option<&'static str>,
         refs: usize,
         candidates: &'static [&'static str],
-        /// `(model, reason)` — the model's line must carry the reason.
         expected_lines: &'static [(&'static str, &'static str)],
         contains: &'static [&'static str],
         not_contains: &'static [&'static str],
@@ -2216,7 +2058,6 @@ mod tests {
                 name: "missing model, text-only model and a capped reference count",
                 own: "qwen/qwen-image-3-pro",
                 size_arg: None,
-                // Two references: `recraft` declares at most one.
                 refs: 2,
                 candidates: &["gone/model", "text-only/model", "recraft/recraft-v4.1"],
                 expected_lines: &[
@@ -2229,22 +2070,19 @@ mod tests {
                 ],
                 contains: &[
                     "Image generation failed: no configured image model served the request.",
-                    // A candidate the walk passed over is not the account's pick to
-                    // change: the fact alone, no repeated model name, no remediation.
+                    // A candidate the walk passed over is not the account's pick to change: the
+                    // fact alone.
                     "`recraft/recraft-v4.1`: not sent to — \
                      supports at most 1 reference image(s), got 2",
                 ],
                 not_contains: &["Set an image-capable model"],
             },
-            // A candidate whose declarations cannot express the requested size is
-            // skipped with the declaration fact, in the walk's own voice: the
-            // `usage:`/`hint:` framing speaks to the user's own pick, which a
-            // passed-over model never was.
+            // A candidate whose declarations cannot express the requested size is skipped with the
+            // declaration fact: the `usage:`/`hint:` framing speaks to the user's own pick.
             CandidateSkipCase {
                 name: "two candidates whose declarations cannot express the tier",
                 own: "qwen/qwen-image-3-pro",
-                // qwen expresses the 1K tier; recraft declares no size parameter at
-                // all, and acme declares only explicit pixel values.
+                // qwen expresses the 1K tier; recraft declares no size parameter, acme only pixels.
                 size_arg: Some("1K"),
                 refs: 0,
                 candidates: &["recraft/recraft-v4.1", "acme/pixels"],
@@ -2299,8 +2137,8 @@ mod tests {
                 );
             }
             assert_contains_not_contains(case.name, &failure, case.contains, case.not_contains);
-            // The failure reaches the assistant whole, through the truncation a
-            // tool result goes through.
+            // The failure reaches the assistant whole, through the truncation a tool result goes
+            // through.
             assert_eq!(
                 crate::util::truncate_tool_output(&failure),
                 failure,
@@ -2310,9 +2148,8 @@ mod tests {
         }
     }
 
-    /// A failure whose outcome is unknown — a wait that ran out, an answer that could
-    /// not be read — is never retried and never handed to another model, since the
-    /// request may have been produced and billed.
+    /// A failure whose outcome is unknown — a wait that ran out, an unreadable answer — is never
+    /// retried and never handed to another model: the request may have been billed.
     #[tokio::test]
     #[serial_test::serial(active_models)]
     async fn walk_never_reissues_an_unknown_outcome() {
@@ -2358,18 +2195,15 @@ mod tests {
         }
     }
 
-    /// Each model is sent a body built from its own catalog declarations — the size
-    /// under the key it declares, an aspect ratio only where it declares one, and a
-    /// reference-carrying request never turned into a plain generation nor handed to
-    /// a model that declares fewer.
+    /// Each model is sent a body built from its own catalog declarations: the size under the key it
+    /// declares, an aspect ratio only where it declares one, and references never dropped.
     #[tokio::test]
     #[serial_test::serial(active_models)]
     async fn candidate_body_is_built_from_its_own_declarations() {
         seed_fixture_catalog().await;
 
-        // A request carrying one reference and no size: the auto-detected aspect
-        // ratio goes only to a model that declares the parameter (qwen does,
-        // `huge/refs` does not), and the same reference reaches both.
+        // The auto-detected aspect ratio goes only to a model that declares the parameter, and the
+        // same reference reaches both.
         let own = "qwen/qwen-image-3-pro";
         let candidate = "huge/refs";
         let scripted = Scripted::new();
@@ -2386,7 +2220,6 @@ mod tests {
         assert_eq!(report.walked_is_served, None);
         assert_eq!(report.sent, [own, candidate]);
         let own_body = scripted.body_for(own);
-        // The 1×1 fixture reference auto-detects as 1:1, which qwen declares.
         assert_eq!(own_body["aspect_ratio"], "1:1");
         let body = scripted.body_for(candidate);
         assert!(
@@ -2407,7 +2240,6 @@ mod tests {
             "the request keeps carrying the same references"
         );
 
-        // No references: a candidate that declares no aspect ratio gets none.
         let own = "qwen/qwen-image-3-pro";
         let candidate = "acme/pixels";
         let size_arg = Some("1024x1024");
@@ -2427,7 +2259,6 @@ mod tests {
         assert_eq!(body["size"], "1024x1024");
     }
 
-    /// One generation's own settings — what the answer's position identifies.
     fn generation(
         images: &[String],
         aspect_ratio: Option<&str>,
@@ -2450,7 +2281,6 @@ mod tests {
         json!({ "prompt": "retouch the defects", "generations": generations })
     }
 
-    /// Everything the picture path reads from the config, restored however the test ends.
     fn batch_config(picker: &str) -> ConfigFixture {
         let guard = ConfigFixture::snapshot();
         let _ = crate::config::CONFIG.set_string_field("provider_key", "test-key");
@@ -2458,7 +2288,6 @@ mod tests {
         guard
     }
 
-    /// Run one call as `user`, whose own image model is `model` — where every walk starts.
     async fn as_account<T>(
         user: &str,
         model: &str,
@@ -2474,7 +2303,6 @@ mod tests {
             .await
     }
 
-    /// A workspace holding `count` reference pictures in its `uploads/` directory.
     fn uploads_ws(count: usize) -> (tempfile::TempDir, crate::Workspace, Vec<String>) {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let ws = crate::workspace::test_ws_named(&dir.path().to_string_lossy(), "image-gen-batch");
@@ -2490,8 +2318,7 @@ mod tests {
         (dir, ws, paths)
     }
 
-    /// An unusable generation refuses the whole call before a picture is requested, naming the
-    /// position at fault.
+    /// An unusable generation refuses the whole call before a picture is requested.
     #[tokio::test]
     #[serial_test::serial(active_models, config_persist)]
     async fn a_call_is_refused_before_anything_is_spent() {
@@ -2601,8 +2428,8 @@ mod tests {
         .await
         .expect("both generations produce a picture");
 
-        // Both generations are dispatched together, so which request reaches the sender first is no
-        // position: the bodies are read as a set.
+        // Both generations are dispatched together, so the bodies are read as a set, not by
+        // position.
         let bodies = scripted.bodies();
         assert_eq!(bodies.len(), 2, "one request per generation");
         for body in &bodies {
@@ -2658,8 +2485,8 @@ mod tests {
         );
     }
 
-    /// One generation failing costs its siblings nothing: every produced picture arrives, and the
-    /// report names every position, the failed one with why it produced nothing.
+    /// One generation failing costs its siblings nothing: every produced picture arrives, the
+    /// report naming all.
     #[tokio::test]
     #[serial_test::serial(active_models, config_persist)]
     async fn a_failed_generation_never_costs_its_siblings() {
@@ -2718,8 +2545,7 @@ mod tests {
         );
     }
 
-    /// The tightest room a call has: ten generations whose lines hold everything the answer owes,
-    /// so nothing is lost to truncation — in the report or in the all-failed message.
+    /// The tightest room a call has: ten generations whose lines hold everything the answer owes.
     #[tokio::test]
     #[serial_test::serial(active_models, config_persist)]
     async fn ten_generations_fit_the_tool_result_budget() {
@@ -2797,8 +2623,8 @@ mod tests {
         }
     }
 
-    /// The whole path: the own model is refused, another model the picker offers serves the
-    /// picture, and the note naming it reaches the assistant — the account keeps its own choice.
+    /// The whole path: the own model is refused, another serves, and the note naming it reaches the
+    /// assistant.
     #[tokio::test]
     #[serial_test::serial(active_models, config_persist)]
     async fn fallback_reaches_the_assistant_through_the_real_batch_path() {

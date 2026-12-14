@@ -1,18 +1,10 @@
 //! The command line's read: one reading, delivered to a folder of its own — and the same reading
 //! for one `ask` turn, delivered to the conversation instead.
 //!
-//! The reading is the tool's own ([`super::read::reading`]) — the same detection, the same
-//! conversion and the same words — with no picture cap, so the whole text and every picture the
-//! range yields are written out. The text goes into `<folder>/<folder>.txt` when the choice asked
-//! for it, every picture the reading produced is already in the folder, and a picture of a file
-//! the caller read (a raster's own source) is copied in beside it. The answer lists what was
-//! written, with the folder named once when the listing itself would not fit.
-//!
-//! [`TurnReader`] delivers the same reading into a conversation: one scratch area for a whole
-//! `ask`, its pictures handed over as the payloads a user turn attaches, and the area removed
-//! behind it.
-//!
-//! Not a second reader: nothing here decides what a file is or what it says.
+//! The reading is the tool's own ([`super::read::reading`]) with no picture cap: the whole text
+//! goes into `<folder>/<folder>.txt` when the choice asked for it, every picture the range yields
+//! is written out, and a picture that is the file the caller read is copied in beside it. The
+//! answer lists what was written, naming the folder once when the listing would not fit.
 
 use std::path::{Path, PathBuf};
 
@@ -22,10 +14,8 @@ use crate::Workspace;
 
 /// Read `args`'s `path` the way the read tool does, for the command line.
 ///
-/// `destination` is the caller's `--output-dir`, already resolved to an existing, writable
-/// directory by the frontend ([`crate::cli::resolve_output_dir`]) and not judged again here. A
-/// failure after the folder is made removes it; a killed process cannot clean up, so what it wrote
-/// stays.
+/// `destination` is the caller's already-writable `--output-dir`; a failure after the folder is
+/// made removes it, a killed process cannot.
 pub(crate) async fn write_for_command_line(
     ws: &Workspace,
     args: &serde_json::Value,
@@ -43,9 +33,8 @@ pub(crate) async fn write_for_command_line(
         .await
         .with_context(|| format!("failed to create a folder in {}", destination.display()))?;
 
-    // The command line is the owner: the reading reaches any path, and an address is read through
-    // the product's own browser in a session of this call's own — there is no run to share a tab
-    // with, so the session is stopped below rather than handed to a run end.
+    // The command line is the owner: any path is readable, and an address is read through the
+    // product's own browser in a session of this call's own.
     let chrome = crate::tools::chrome::ChromeRunSessions::ephemeral();
     let answer = write_reading(ws, &ask, &folder, &chrome).await;
     chrome.stop_sessions().await;
@@ -55,7 +44,6 @@ pub(crate) async fn write_for_command_line(
     answer
 }
 
-/// Write one reading's whole delivery into `folder`, and answer what was written.
 async fn write_reading(
     ws: &Workspace,
     ask: &super::read::Ask<'_>,
@@ -88,9 +76,8 @@ async fn write_reading(
         produced.push(delivered(folder, &picture.path).await?);
     }
 
-    // The picture count is only interesting when pictures were written — a text-only reading's
-    // answer is its file marker, not "wrote 0 pictures". The typo-recovery note is the tool's own
-    // answer line, so the command line carries it too.
+    // A text-only reading's answer is its file marker, not "wrote 0 pictures"; the recovery note is
+    // carried too.
     let pictures = reading.pictures.len();
     let mut summary = Vec::new();
     if pictures > 0 {
@@ -104,7 +91,7 @@ async fn write_reading(
     }
     summary.extend(reading.notes.iter().cloned());
 
-    // Nothing was written: the folder goes away and the reader's own words are the whole answer.
+    // Nothing written: the folder goes, the reader's words are the answer.
     if produced.is_empty() {
         let _ = tokio::fs::remove_dir_all(folder).await;
         return Ok(answer(reading.partial, summary.join("\n")));
@@ -123,8 +110,7 @@ async fn write_reading(
     let text = if full.len() <= crate::util::TOOL_OUTPUT_BUDGET_BYTES {
         full
     } else {
-        // The listing is replaced by the folder once; every file is still written, and the
-        // picture count and the reader's own notes stay.
+        // Only the listing collapses, to the folder once: every file is written, the counts stay.
         summary.push(format!(
             "read {} files — they are all in {}",
             produced.len(),
@@ -135,19 +121,16 @@ async fn write_reading(
     Ok(answer(reading.partial, text))
 }
 
-/// Whether a reading's text is a deliverable of its own: a file's text, a listing, a transcript,
-/// a page — not the claim a picture beside it carries. A pictures-only reading's text is a claim
-/// unless it delivered no picture at all (an image the product cannot decode), when the
-/// description is all there is to write.
+/// Whether a reading's text is a deliverable of its own — a file's text, a listing, a transcript, a
+/// page — not the claim a picture beside it carries; unless it delivered no picture at all.
 fn text_is_deliverable(reading: &super::read::Reading, wanted: crate::document::Wanted) -> bool {
     !reading.text.is_empty()
         && (reading.pictures.is_empty()
             || (reading.text_is_content && wanted != crate::document::Wanted::Pictures))
 }
 
-/// One picture where the delivery keeps it: a picture the reading produced is already in the
-/// folder, and one that is the file the caller read — a raster's own source — is copied in under
-/// its own name.
+/// One picture: already in the folder if the reading produced it there, else a source the caller
+/// read, copied in.
 async fn delivered(folder: &Path, picture: &Path) -> anyhow::Result<PathBuf> {
     if crate::util::is_within(picture, folder) {
         return Ok(picture.to_path_buf());
@@ -160,8 +143,8 @@ async fn delivered(folder: &Path, picture: &Path) -> anyhow::Result<PathBuf> {
     Ok(target)
 }
 
-/// A reading the reader failed on every page of is a PARTIAL read: what it could not read is named
-/// in the notes, and the family's exit classes keep a partial operation in the failed class.
+/// A reading the reader failed on every page of is PARTIAL — the notes name what — which the exit
+/// classes count as failed.
 fn answer(partial: bool, text: String) -> crate::tools::ToolAnswer {
     if partial {
         crate::tools::ToolAnswer::partial(text)
@@ -170,18 +153,16 @@ fn answer(partial: bool, text: String) -> crate::tools::ToolAnswer {
     }
 }
 
-/// One turn's file, read the way the command line's `read` reads it: the whole text and every
-/// picture the reading yields — no per-document picture cap and no text budget, because the caller
-/// named the file and gets its reading. The pictures are the payloads the model gets, so the caller
-/// can attach them to a user turn.
+/// One turn's file read the way the command line's `read` reads it: the whole text and every
+/// picture the reading yields — no picture cap, no text budget. The pictures are the payloads a
+/// user turn attaches.
 pub(crate) struct TurnReading {
     pub(crate) text: String,
     pub(crate) pictures: Vec<crate::tools::ImagePayload>,
 }
 
-/// The scratch area and browser session one `ask` conversation reads its turn files through — one
-/// of each for the whole conversation, and neither made until a turn actually names a file, so a
-/// conversation of literal text touches nothing.
+/// The scratch area and browser session one `ask` reads its turn files through, neither made until
+/// a turn names a file.
 pub(crate) struct TurnReader {
     scratch: tokio::sync::OnceCell<PathBuf>,
     chrome: tokio::sync::OnceCell<std::sync::Arc<crate::tools::chrome::ChromeRunSessions>>,
@@ -196,8 +177,8 @@ impl TurnReader {
         }
     }
 
-    /// Read one turn's file. Every `@` that is not a readable file is refused here — missing, a
-    /// directory, a glob, a device — because a turn names a file and nothing else.
+    /// Read one turn's file. Every `@` that is not a readable file — missing, a directory, a glob,
+    /// a device — is refused here.
     pub(crate) async fn read(&self, ws: &Workspace, path: &Path) -> anyhow::Result<TurnReading> {
         let meta = tokio::fs::metadata(path).await.with_context(|| {
             format!(
@@ -265,8 +246,7 @@ impl TurnReader {
         Ok(TurnReading { text, pictures })
     }
 
-    /// Remove the scratch area and stop any browser session a reading opened, so nothing is left
-    /// where the caller could see it.
+    /// Remove the scratch area and stop any browser session opened.
     pub(crate) async fn close(self) {
         if let Some(chrome) = self.chrome.into_inner() {
             chrome.stop_sessions().await;
@@ -322,8 +302,6 @@ mod tests {
             .collect()
     }
 
-    /// A document the reader cannot read is delivered as the reader's own words: the folder holds
-    /// that sentence and nothing else, never the document's raw bytes.
     #[tokio::test]
     async fn command_line_reading_writes_the_readers_words_for_a_document_it_cannot_read() {
         crate::util::test::init_test_stores().await;
@@ -366,8 +344,6 @@ mod tests {
         }
     }
 
-    /// The command line has no length limit: a long text and a hundred pictures are all written,
-    /// and only the ANSWER is collapsed — to one folder line.
     #[tokio::test]
     async fn command_line_reading_is_uncapped() {
         crate::util::test::init_test_stores().await;
@@ -416,8 +392,6 @@ mod tests {
         );
     }
 
-    /// The product's live store is refused by the read tool's own resolution, before anything is
-    /// opened — and no folder is left behind.
     #[tokio::test]
     async fn command_line_reading_refuses_the_products_live_store_before_reading() {
         crate::util::test::init_test_stores().await;
@@ -443,8 +417,6 @@ mod tests {
         );
     }
 
-    /// The command line writes the whole listing, never the conversation's spilled preview: a
-    /// folder with more entries than the inline budget holds is one text file naming every entry.
     #[tokio::test]
     async fn a_folder_reading_writes_the_whole_listing() {
         crate::util::test::init_test_stores().await;

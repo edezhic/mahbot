@@ -1,14 +1,6 @@
 //! Declarative macros for column-index constant generation.
-//!
-//! The [`crate::columns!`] macro eliminates the brittle hand-maintained coupling
-//! between a `*_COLUMNS` SQL column-string and its `COL_*` positional-index
-//! constants. Instead of 3–4 separate locations to update per column set,
-//! a single `columns!` invocation serves as the single source of truth.
 
-// Helper: join literals with ", " — used internally by columns!
-
-/// Join literal strings with `", "` separator.
-///
+/// Join literals with `", "`.
 #[macro_export]
 macro_rules! __columns_join {
     ($first:literal $(, $rest:literal)* $(,)?) => {
@@ -16,21 +8,16 @@ macro_rules! __columns_join {
     };
 }
 
-// Helper: generate COL_* index constants — used internally by columns!
-
-/// Generate `COL_{prefix}_{name}` index constants with positional indices.
-///
-/// Recursively processes each column identifier, emitting a `const COL_{P}_{N}: usize`
-/// with the appropriate zero-based position.
+/// Generate `COL_{prefix}_{name}` constants at their zero-based position.
 #[macro_export]
 macro_rules! __columns_gen {
-    // Terminal case: last column
+    // Last column.
     ($vis:vis $prefix:ident $n:expr, $col:ident) => {
         ::paste::paste! {
             $vis const [<COL_ $prefix _ $col>]: usize = $n;
         }
     };
-    // Recursive case: emit one constant, then process the rest with incremented index
+    // Recursive case: one constant, then the rest at `n + 1`.
     ($vis:vis $prefix:ident $n:expr, $col:ident, $($rest:ident),+) => {
         ::paste::paste! {
             $vis const [<COL_ $prefix _ $col>]: usize = $n;
@@ -39,21 +26,12 @@ macro_rules! __columns_gen {
     };
 }
 
-/// Generate a column-string constant and matching column-index constants from
-/// a single source-of-truth list.
+/// Generate a column-string constant and its `COL_*` index constants from one list — the single
+/// source of truth for both, so a column is added once instead of in 3–4 places.
 ///
-/// # Expansion
-///
-/// `columns!(MY_COLUMNS [MC] { FOO => "foo", BAR => "bar" })` expands to:
-/// - `const MY_COLUMNS: &str = "foo, bar";`
-/// - `const COL_MC_FOO: usize = 0;`
-/// - `const COL_MC_BAR: usize = 1;`
-///
-/// # Expression overrides
-///
-/// The `=> "..."` syntax accepts any SQL expression as a string literal, so
-/// complex expressions like `"json_each.value AS error"`, `"COUNT(s.id)"`,
-/// or `"sm.agent_id"` are fully supported.
+/// `columns!(MY_COLUMNS [MC] { FOO => "foo", BAR => "bar" })` yields `const MY_COLUMNS: &str =
+/// "foo, bar";` plus `COL_MC_FOO = 0` and `COL_MC_BAR = 1`. Any SQL expression works as the
+/// literal.
 #[macro_export]
 macro_rules! columns {
     (
@@ -69,35 +47,18 @@ macro_rules! columns {
     };
 }
 
-/// Generate a DB-backed store struct, its `open()` constructor, and a global
-/// singleton accessor (`store()`).
+/// Generate a DB-backed store struct, its `open()` constructor and a global `store()` accessor.
 ///
-/// Eliminates ~64 lines of boilerplate per store module.
+/// The optional `post_open = $method` names an `async fn(&self) -> anyhow::Result<()>` called after
+/// the connection is established, before the store is returned; it lives in a separate `impl`
+/// block.
 ///
-/// The `post_open` field is optional.  When present, it names an
-/// `async fn(&self) -> anyhow::Result<()>` method that is called after the
-/// database connection is established (via `this.$method().await?`) but before
-/// the store is returned.  The method must be defined in a separate
-/// `impl Store { … }` block.
+/// Every store opens the ONE consolidated database file via [`crate::db::open_consolidated_store`]:
+/// no `db_name`/`schema` argument, no per-module `SCHEMA`, since schema changes are append-only
+/// entries in [`crate::db::migrations`].
 ///
-/// # Generated items
-///
-/// The macro generates:
-/// - `#[derive(Clone, Debug)] pub struct $Store { pub conn: Connection }`
-/// - `impl $Store { pub async fn open(root: &Path) -> anyhow::Result<Self> { … } }`
-/// - A `static` [`OnceCell`] plus a `store()` accessor returning `&'static $Store`
-///
-/// # Consolidated layout
-///
-/// The macro no longer takes `db_name`/`schema`: after consolidation every
-/// domain store opens the ONE consolidated database file via
-/// [`crate::db::open_consolidated_store`]. Every schema creation/change is an
-/// entry in the append-only catalog ([`crate::db::migrations`]); there is no
-/// per-module `SCHEMA` const anymore.
-///
-/// An arbitrary-block form is **not** provided because Rust `macro_rules!`
-/// hygiene prevents user-provided `self` / `conn` tokens inside generated
-/// method bodies.  The `post_open` approach avoids this limitation entirely.
+/// An arbitrary-block form is **not** provided: Rust `macro_rules!` hygiene prevents user-provided
+/// `self` / `conn` tokens inside generated bodies; `post_open` avoids that.
 #[macro_export]
 macro_rules! define_store {
     (
@@ -109,26 +70,16 @@ macro_rules! define_store {
         $(#[$attr])*
         #[derive(Clone, Debug)]
         $vis struct $ty {
-            /// The store's connection. `pub` rather than `pub(crate)` so a store written outside
-            /// this crate can be built on the same handle.
+            /// The connection; `pub` so a store outside this crate can share the handle.
             pub conn: $crate::db::Connection,
         }
 
         impl $ty {
-            /// Open the store's database — the single consolidated domain file.
+            /// Open the consolidated domain database and return a **fresh** connection owned by
+            /// this store — used by isolated `open_test_store!`.
             ///
-            /// For the domain stores this opens the consolidated database file
-            /// ([`crate::db::CONSOLIDATED_DB_NAME`]) via
-            /// [`crate::db::open_consolidated_store`], which runs the unified,
-            /// append-only schema catalog ([`crate::db::migrations`]).
-            /// The connection returned is **fresh** and owned by this store
-            /// (used by isolated `open_test_store!`); the production bootstrap
-            /// shares one connection across all domain stores via
-            /// [`crate::db::init_all_stores`].
-            ///
-            /// This is intentionally **test-only**: production never calls it for
-            /// the domain stores (they are constructed directly in
-            /// [`crate::db::init_all_stores`]), so the `dead_code` lint is silenced.
+            /// Intentionally **test-only**: production constructs the domain stores directly in
+            /// [`crate::db::init_all_stores`], so the `dead_code` lint is silenced.
             #[allow(dead_code)]
             $vis async fn open(
                 root: &std::path::Path,

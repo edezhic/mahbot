@@ -1,24 +1,19 @@
 //! How a connection is reached: a screened URL over the product's HTTP stack, or a local command
-//! launched through the product's own bun or `uvx`.
-//!
-//! The retired 2024-11-05 transport — the one that keeps a separate event stream — is not spoken.
-//! [`is_retired_transport`] probes for it and names it, which is a different thing from the older
-//! `initialize` handshake: that handshake is supported over the current transport.
+//! launched through the product's own bun or `uvx`. The retired 2024-11-05 transport is not spoken;
+//! [`is_retired_transport`] probes for it. The older `initialize` handshake is supported.
 
 use std::path::PathBuf;
 use std::process::Stdio;
 
 use anyhow::Result;
 
-/// Whether a remote server's URL may be reached: the product's URL screen
-/// ([`crate::util::http::validate_loopback_url`]) with its one deliberate exception — loopback is
-/// allowed, because a server on this machine is the point of the feature — plus the addresses the
-/// product's narrow screen leaves out and a server URL may still never name: IPv6 link-local and
+/// Whether a remote server's URL may be reached: the product's URL screen with its one deliberate
+/// exception — loopback — plus the address classes a server URL may never name: IPv6 link-local and
 /// multicast, the unspecified address, and IPv4 multicast and broadcast.
 pub(crate) fn validate_server_url(url: &str) -> Result<()> {
-    // The shared screen is the one authority for the scheme, the host and every address it denies.
+    // The shared screen is the one authority for the scheme, host and every address it denies.
     crate::util::http::validate_loopback_url(url)?;
-    // Parsing again is only for the extra classes below, so the screen's own message stands.
+    // Parsing again is only for the extra classes below.
     let Ok(parsed) = url::Url::parse(url.trim()) else {
         return Ok(());
     };
@@ -42,10 +37,8 @@ pub(crate) fn validate_server_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether the URL answers as the retired 2024-11-05 HTTP+SSE transport: a GET with
-/// `Accept: text/event-stream` that opens an event stream carrying an `endpoint` event. The
-/// current transport's GET stream never carries that event, so this is a probe, never a guess from
-/// the URL.
+/// Whether the URL answers as the retired 2024-11-05 HTTP+SSE transport: a GET with `Accept:
+/// text/event-stream` whose stream carries an `endpoint` event.
 pub(crate) async fn is_retired_transport(url: &str) -> bool {
     use futures_util::StreamExt as _;
 
@@ -70,8 +63,7 @@ pub(crate) async fn is_retired_transport(url: &str) -> bool {
     if !is_event_stream {
         return false;
     }
-    // Only the first few events matter: the endpoint event is the first one the retired transport
-    // sends. The read is bounded so a chatty stream cannot hold the probe.
+    // The endpoint event is the first the retired transport sends; the read is bounded.
     let mut body = String::new();
     let mut stream = response.bytes_stream();
     while let Some(Ok(chunk)) = stream.next().await {
@@ -86,17 +78,13 @@ pub(crate) async fn is_retired_transport(url: &str) -> bool {
     false
 }
 
-/// How a local command is started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LocalInvocation {
-    /// Run the program directly, with its arguments.
     Direct { program: String, args: Vec<String> },
-    /// Run an npm package through the product's bun: `bun x <package> <args>`.
     Bun { package: String, args: Vec<String> },
 }
 
 impl LocalInvocation {
-    /// The words a status line may show for what will run.
     #[must_use]
     pub(crate) fn describe(&self) -> String {
         match self {
@@ -113,14 +101,8 @@ impl LocalInvocation {
     }
 }
 
-/// Resolve a local connection's target to how it is started.
-///
-/// A target that names an executable on this machine runs directly. A target that is an npm
-/// package runs through the product's bun with `bun x`, honouring the package's own shebang — so a
-/// package that asks for Node gets Node, and bun's runtime is used only where the package does not.
-/// A Python interpreter is refused outright: a plain system `python3` is not a substitute for
-/// `uvx`, because system interpreters refuse installs and are usually older than the servers
-/// require.
+/// Resolve a local target to how it is started: an executable runs directly, an npm package through
+/// the product's bun, a Python interpreter is refused.
 pub(crate) fn local_invocation(target: &str, args: &[String]) -> Result<LocalInvocation> {
     let target = target.trim();
     anyhow::ensure!(!target.is_empty(), "a local server needs a command");
@@ -138,8 +120,7 @@ pub(crate) fn local_invocation(target: &str, args: &[String]) -> Result<LocalInv
         "'{first}' is a Python interpreter, which a server may not use — run Python servers \
          through `uvx` only (a plain system python3 is not a substitute)"
     );
-    // `uvx` (and `uv`) always run as themselves: they are a package runner, never an npm package,
-    // and a missing one must report "uvx is missing" rather than become `bun x uvx`.
+    // `uvx`/`uv` always run as themselves, so a missing one reports "uvx is missing".
     if matches!(first, "uvx" | "uv") {
         return Ok(LocalInvocation::Direct {
             program: first.to_string(),
@@ -152,15 +133,14 @@ pub(crate) fn local_invocation(target: &str, args: &[String]) -> Result<LocalInv
             args: args.to_vec(),
         });
     }
-    // A scoped npm package (`@scope/name`) is a package, not a path, even though it holds a slash.
+    // A scoped package is a package, though it holds a slash.
     if first.starts_with('@') {
         return Ok(LocalInvocation::Bun {
             package: first.to_string(),
             args: args.to_vec(),
         });
     }
-    // The product's own bun is the one it manages, which may not be on `PATH`; a target that names
-    // `bun` uses it rather than being read as a package called "bun".
+    // A target naming `bun` uses the product's managed runtime.
     if first == "bun"
         && let Some(bun) = crate::tools::bun::bun_binary_path()
     {
@@ -169,8 +149,7 @@ pub(crate) fn local_invocation(target: &str, args: &[String]) -> Result<LocalInv
             args: args.to_vec(),
         });
     }
-    // An absolute or relative path that is not on PATH is still a command; let the start report
-    // what is wrong with it rather than turning a typo into a package name.
+    // A path not on PATH is still a command; let the start report what is wrong.
     if first.contains('/') || first.contains('\\') || first.starts_with('.') {
         return Ok(LocalInvocation::Direct {
             program: first.to_string(),
@@ -183,7 +162,6 @@ pub(crate) fn local_invocation(target: &str, args: &[String]) -> Result<LocalInv
     })
 }
 
-/// Whether `program` is an executable on `PATH`.
 pub(crate) fn program_on_path(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -191,14 +169,12 @@ pub(crate) fn program_on_path(program: &str) -> Option<PathBuf> {
         .find(|candidate| crate::util::is_executable(candidate))
 }
 
-/// Whether Node is installed and reachable. Node is never shipped with the product.
 #[must_use]
 pub(crate) fn node_available() -> bool {
     program_on_path("node").is_some()
 }
 
-/// Whether a program is the `uv` package runner, however it is spelled: `uvx`, `uv`, or a path to
-/// either.
+/// Whether a program is the `uv` runner.
 fn is_uvx(program: &str) -> bool {
     matches!(
         std::path::Path::new(program)
@@ -208,8 +184,6 @@ fn is_uvx(program: &str) -> bool {
     )
 }
 
-/// Whether the program a target names is there: a bare name is looked up on `PATH`, and one named
-/// by a path is the file that path names.
 fn runner_available(program: &str) -> bool {
     if program.contains(['/', '\\']) {
         crate::util::is_executable(std::path::Path::new(program))
@@ -225,7 +199,7 @@ pub(crate) async fn missing_prerequisite(
     invocation: &LocalInvocation,
     target: &str,
 ) -> Option<&'static str> {
-    // A runner named by its path is the same runner: its absence is the same missing prerequisite.
+    // A runner named by its path is the same runner.
     if let LocalInvocation::Direct { program, .. } = invocation
         && is_uvx(program)
         && !runner_available(program)
@@ -245,7 +219,6 @@ pub(crate) async fn missing_prerequisite(
 #[must_use]
 pub(crate) fn npm_package_name(spec: &str) -> &str {
     if let Some(rest) = spec.strip_prefix('@') {
-        // A scoped name's first `@` is part of it; the version is after the second.
         rest.split_once('@')
             .map_or(spec, |(name, _)| &spec[..=name.len()])
     } else {
@@ -253,7 +226,7 @@ pub(crate) fn npm_package_name(spec: &str) -> &str {
     }
 }
 
-/// The version a `bun x` spec pins (`@scope/name@1.2.3`), or `latest` when it pins none.
+/// The version a spec pins, or `latest`.
 #[must_use]
 pub(crate) fn npm_version(spec: &str) -> &str {
     spec.strip_prefix(npm_package_name(spec))
@@ -262,8 +235,7 @@ pub(crate) fn npm_version(spec: &str) -> &str {
         .unwrap_or("latest")
 }
 
-/// Whether the package's own declaration asks for Node. `None` when the declaration cannot be
-/// read — then the process's own error text is the only evidence, and nothing is guessed.
+/// Whether the package's declaration asks for Node.
 pub(crate) async fn package_declares_node(package: &str) -> Option<bool> {
     let name = npm_package_name(package);
     let version = npm_version(package);
@@ -281,7 +253,6 @@ pub(crate) async fn package_declares_node(package: &str) -> Option<bool> {
     )
 }
 
-/// The stderr text that means the package asked for Node and did not find it.
 #[must_use]
 pub(crate) fn stderr_needs_node(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
@@ -291,15 +262,13 @@ pub(crate) fn stderr_needs_node(stderr: &str) -> bool {
         || lower.contains("'node' is not recognized")
 }
 
-/// The stderr text that means `uvx` is not installed.
 #[must_use]
 pub(crate) fn stderr_needs_uvx(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("uvx") && (lower.contains("not found") || lower.contains("no such file"))
 }
 
-/// Spawn a local server with its stdin/stdout piped (the MCP transport) and its stderr piped for
-/// the error file. `environment` is added to the owner's own environment.
+/// Spawn a local server with stdin/stdout and stderr piped.
 pub(crate) fn spawn_local(
     invocation: &LocalInvocation,
     environment: &[(String, String)],
@@ -355,9 +324,7 @@ pub(crate) fn spawn_local(
     })
 }
 
-/// The most of a command a start refusal shows. The stored reason is bounded at 400 characters and
-/// the system's own reason sits after the command, so a long invocation is cut here — never the
-/// reason that says what the system said.
+/// How much of a command a start refusal shows: the system's reason sits after it.
 const COMMAND_CHARS: usize = 120;
 
 #[cfg(test)]
@@ -415,9 +382,7 @@ mod tests {
         }
     }
 
-    /// A start the system refuses carries the operating system's own reason beside the command, so
-    /// a missing file, a file that is not executable and a permissions problem each read as what
-    /// the system said.
+    /// A refused start carries the operating system's own reason beside the command.
     #[cfg(unix)]
     #[test]
     fn a_start_the_system_refuses_reports_its_own_reason() {
@@ -437,8 +402,7 @@ mod tests {
         );
         assert!(text.contains("os error 2"), "{text}");
 
-        // A long invocation is cut at the command, so the system's reason survives the bound the
-        // stored reason carries.
+        // A long invocation is cut at the command, so the system's reason survives.
         let error = spawn_local(
             &LocalInvocation::Direct {
                 program: format!("/nonexistent/{}", "x".repeat(300)),

@@ -5,22 +5,16 @@
 //! one `pause_notices` row per death, written by the death site in the same transaction as the
 //! pause it explains ([`stop_workspace`]).
 //!
-//! The row holds the DEATH, not its text. The notice states the workspace's pause state as it is
-//! when it is delivered — a workspace resumed in between is never described as paused — so
-//! [`run_delivery_loop`] renders it on every delivery attempt. The two facts it reports are
-//! independent: whether THIS failure stopped the workspace (the pause transaction's own answer,
-//! frozen with the row) and whether the workspace is paused now (read at delivery).
+//! The row holds the DEATH, not its text: [`run_delivery_loop`] renders it on every attempt, so a
+//! workspace resumed in between is never described as paused. Its two facts are independent —
+//! whether THIS failure stopped the workspace (frozen with the row) and whether it is paused now
+//! (read at delivery).
 //!
-//! Every death produces its own notice, however often the same stage dies, and two deaths with
-//! identical text are two notices: rows are never deduplicated or coalesced. One attempt records
-//! one notice (its phase job id is unique), so a stage body that records its death and then panics
-//! keeps the notice it already recorded. A notice is consumed only by a Manager turn that ran to
-//! completion ([`confirm_delivered`]); a turn that failed or never ran leaves the row and the loop
-//! retries it while the service is up. No other durable message changes its guarantee.
+//! Every death produces its own notice, never deduplicated or coalesced. One attempt records one
+//! notice (its phase job id is unique), so a body that records its death and then panics keeps it.
+//! A notice is consumed only by a Manager turn that ran to completion ([`confirm_delivered`]).
 //!
-//! The notice's prose lives in `src/prompt/pipeline/`: the body, the four pause-state sections and
-//! one details asset per cause. Only the failure's data — a participant's label, its
-//! classification, its attempt count, its error text — is assembled here.
+//! The prose lives in `src/prompt/pipeline/`; only the failure's data is assembled here.
 
 use std::time::Duration;
 
@@ -35,17 +29,15 @@ use crate::prompt::{load_prompt, load_prompt_sections, substitute};
 use crate::retry::{FailureClass, RetryExhausted};
 use crate::workspace;
 
-/// How often the delivery loop looks for a notice that is due.
 const TICK: Duration = Duration::from_secs(5);
 
-/// The wait before a notice whose turn did not complete is attempted again. It doubles with every
-/// attempt up to [`MAX_RETRY_SECS`], so an outage that outlasts the Manager's turn is retried for
-/// as long as the service is up without turning into a hot loop. A notice is never re-routed while
-/// the Manager is mid-turn, so this wait only starts once a turn has ended.
+/// The wait after a failed delivery: it doubles with every attempt up to [`MAX_RETRY_SECS`], so an
+/// outage that outlasts the Manager's turn is retried for as long as the service is up without
+/// becoming a hot loop. A notice is never re-routed while the Manager is mid-turn, so this wait
+/// only starts once a turn has ended.
 const FIRST_RETRY_SECS: i64 = 60;
 const MAX_RETRY_SECS: i64 = 1_800;
 
-/// The stage whose death stops the workspace, and therefore notifies.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Stage {
     Development,
@@ -54,8 +46,6 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    /// The stage a phase belongs to, when that stage's death stops the workspace. Analysis does
-    /// not stop it, so an analysis death has no notice.
     #[must_use]
     pub(crate) fn of_phase(phase: TicketPhase) -> Option<Self> {
         match phase {
@@ -66,7 +56,6 @@ impl Stage {
         }
     }
 
-    /// The stage's name as the notice and the Manager's instructions print it.
     fn name(self) -> &'static str {
         match self {
             Self::Development => "Development",
@@ -75,7 +64,7 @@ impl Stage {
         }
     }
 
-    /// The stored form. Never renamed: a row written by an older build must stay readable.
+    /// The stored form; never renamed, so a row written by an older build stays readable.
     fn token(self) -> &'static str {
         match self {
             Self::Development => "development",
@@ -91,38 +80,23 @@ impl Stage {
     }
 }
 
-/// What died. Serialized into the row as written, so a notice replayed after a restart reports
-/// the failure exactly as it was.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Cause {
-    /// The engineer's hard failure — the notice the development stage already had.
     Engineer { terms: Terms },
-    /// The sanitation round could not finish: the repository state was unreadable or the commit
-    /// failed — the notice the sanitation stage already had.
     SanitationStop { terms: Terms },
-    /// Round participants never produced a usable result. One notice per death, naming every
-    /// participant that failed.
     Participants(Vec<Member>),
-    /// The workspace's project commands could not be loaded — the round cannot be judged without
-    /// them, and no participant was involved.
     ProjectCommands { terms: Terms },
-    /// The stage body crashed.
     Panic(String),
 }
 
-/// One member of a round that failed.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Member {
-    /// Its name in the round — "code reviewer 2", "functional tester", "sanitation agent".
     pub label: String,
-    /// What it produced instead of a result.
     pub produced: Produced,
     pub terms: Terms,
 }
 
 impl Member {
-    /// The member a round reports as a stage death, or `None` when it completed or was
-    /// cut short — a phase-gate bail, a pause-freeze, a cancellation, a shutdown or a drain.
     #[must_use]
     pub(crate) fn of(label: &str, member: &MemberOutcome) -> Option<Self> {
         if member.cut_short {
@@ -152,12 +126,9 @@ impl Member {
     }
 }
 
-/// What a failed participant produced instead of a usable result.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum Produced {
-    /// It never produced an answer.
     NoAnswer,
-    /// It produced an answer whose verdict could not be read.
     UnreadableVerdict,
 }
 
@@ -172,13 +143,11 @@ impl Produced {
     }
 }
 
-/// How a failure is reported: the product's own classification, the attempts the failing call
-/// made before giving up, and the error text as recorded — masked and capped once, when the row
-/// is written ([`crate::util::failure_detail`]), so the row is exactly what the notice says.
+/// How a failure is reported: the product's own classification, the attempts the failing call made
+/// before giving up, and the error text as recorded — masked and capped once, when the row is
+/// written ([`crate::util::failure_detail`]), so the row is exactly what the notice says.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Terms {
-    /// The classification label, `None` when the product has no classification for this kind of
-    /// failure — reported as such rather than invented.
     pub class: Option<String>,
     /// `None` when the product cannot say how many attempts the failing call made.
     pub attempts: Option<usize>,
@@ -199,14 +168,11 @@ impl Terms {
         }
     }
 
-    /// A failure the product does not classify — a store read, a crashed body, a missing answer.
     #[must_use]
     pub(crate) fn plain(error: impl Into<String>) -> Self {
         Self::new(None, None, error)
     }
 
-    /// A verdict extraction that ran out of attempts: its class, how many attempts it made and
-    /// the last attempt's failure chain.
     #[must_use]
     pub(crate) fn of_extraction(exhausted: &RetryExhausted) -> Self {
         Self::new(
@@ -217,26 +183,21 @@ impl Terms {
     }
 }
 
-/// One attempt records one notice: the phase job id is unique, so a stage body that reports its
-/// death and then panics keeps the notice it already recorded.
-///
-/// The same uniqueness also coalesces one narrow case: a second genuine death of an attempt that a
-/// drain resumed under the SAME job id, while that attempt's earlier notice is still undelivered.
-/// It needs a drain to start between the pause commit and the engineer's re-check, and a notice
-/// already recorded for that attempt is the more truthful one either way.
+/// One attempt records one notice: the job id is unique, so a stage that reports its death and
+/// then panics keeps the notice it already recorded.
 const INSERT_NOTICE: &str = "INSERT INTO pause_notices \
      (id, workspace_name, ticket_id, ticket_title, stage, cause, stopped_workspace, job_id, \
       created_at, attempted_at, delivery_attempts) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, 0) \
      ON CONFLICT(job_id) DO NOTHING";
 
-/// Record a stage's technical death and stop the workspace for it, in ONE transaction: a pause is
+/// Record a stage's technical death and stop the workspace for it in ONE transaction: a pause is
 /// never committed without the notice that explains it, so a crash between the two cannot leave a
 /// frozen workspace with nobody told. A workspace already paused by something else is not stopped
 /// by this failure, and the row says so.
 ///
-/// A death cut short by a shutdown or drain is not a failure and does nothing. A failure here is
-/// logged and never propagates into the stage's own failure path.
+/// A death cut short by a shutdown or drain is not a failure and does nothing; a failure here is
+/// logged, never propagated into the stage's own failure path.
 pub(crate) async fn stop_workspace(ticket: &Ticket, stage: Stage, cause: Cause, job_id: &str) {
     if crate::shutdown::aborting() {
         return;
@@ -302,7 +263,6 @@ pub(crate) async fn stop_workspace(ticket: &Ticket, stage: Stage, cause: Cause, 
     }
 }
 
-/// Remove one row: a notice a completed turn consumed, an orphan, or one no build can read.
 async fn delete(notice_id: &str) -> anyhow::Result<()> {
     crate::session::store()
         .conn
@@ -314,16 +274,14 @@ async fn delete(notice_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A Manager turn that ran to completion consumed the notice — whether or not it said anything in
-/// that turn. A turn that failed or never ran does not call this, so its row stays and the loop
-/// retries it.
+/// A Manager turn that ran to completion consumed the notice, whether or not it said anything. A
+/// turn that failed or never ran leaves the row, and the loop retries it.
 pub(crate) async fn confirm_delivered(notice_id: &str) {
     if let Err(e) = delete(notice_id).await {
         warn!(notice = %notice_id, error = %e, "Failed to confirm a workspace-stop notice's delivery");
     }
 }
 
-/// The notice delivery loop, for the process's whole life (spawned by the boot's background set).
 pub async fn run_delivery_loop() {
     loop {
         deliver_due().await;
@@ -333,8 +291,6 @@ pub async fn run_delivery_loop() {
     }
 }
 
-/// Route every notice that is due; a drain stops it from routing a fresh Manager turn while the
-/// process winds down.
 async fn deliver_due() {
     if crate::shutdown::aborting() {
         return;
@@ -352,17 +308,16 @@ async fn deliver_due() {
     }
 }
 
-/// Route one notice, with the workspace's pause state read NOW.
 async fn deliver_row(row: &Notice) {
-    // The workspace's Manager is mid-turn: its own turn may still complete with this notice, and
-    // routing again would only queue a duplicate behind it. The row stays due, so it goes out as
-    // soon as the turn ends.
+    // The workspace's Manager is mid-turn: routing again would only queue a duplicate behind it,
+    // and its own turn may still complete with this notice. The row stays due and goes out when the
+    // turn ends.
     if crate::agent::registry::AGENT_REGISTRY
         .contains(&crate::address::AgentAddress::manager(&row.workspace_name).id())
     {
         return;
     }
-    // Stamped before the read and the route: a crash or a failed read between them costs a retry
+    // Stamped before the read and the route: a crash or failed read between them costs a retry
     // after the backoff, never a duplicate on the next tick.
     if let Err(e) = stamp_attempt(&row.id).await {
         warn!(notice = %row.id, error = %e, "Failed to stamp a workspace-stop notice's delivery attempt");
@@ -370,10 +325,9 @@ async fn deliver_row(row: &Notice) {
     }
     match workspace::store().get_by_name(&row.workspace_name).await {
         Ok(Some(ws)) => route(row, ws.paused),
-        // Nothing to tell a workspace that no longer exists, and nothing will ever deliver this
-        // row: it goes, rather than retrying forever. `WorkspaceStore::delete` already removes a
-        // deleted workspace's notices with the workspace itself, so this only catches a row an
-        // older build left behind.
+        // Nothing will ever deliver this row, so it goes rather than retrying forever.
+        // `WorkspaceStore::delete` already removes a deleted workspace's notices with it, so this
+        // only catches a row an older build left behind.
         Ok(None) => {
             warn!(
                 notice = %row.id,
@@ -393,8 +347,6 @@ async fn deliver_row(row: &Notice) {
     }
 }
 
-/// Whether the notice is due for another delivery attempt: never attempted, or the backoff that
-/// follows its attempt count has elapsed.
 fn is_due(row: &Notice, now: chrono::DateTime<chrono::Utc>) -> bool {
     let Some(attempted) = row.attempted_at.as_deref() else {
         return true;
@@ -405,8 +357,6 @@ fn is_due(row: &Notice, now: chrono::DateTime<chrono::Utc>) -> bool {
     attempted + retry_delay(row.delivery_attempts) <= now
 }
 
-/// The wait after `attempts` failed deliveries: doubling from [`FIRST_RETRY_SECS`] to
-/// [`MAX_RETRY_SECS`].
 fn retry_delay(attempts: u32) -> chrono::TimeDelta {
     let doublings = attempts.saturating_sub(1).min(5);
     let secs = FIRST_RETRY_SECS.saturating_mul(1_i64 << doublings);
@@ -425,8 +375,8 @@ async fn stamp_attempt(notice_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Hand the rendered notice to the workspace's Manager. The row id rides the envelope so the
-/// consumer confirms exactly this notice when the turn completes.
+/// The row id rides the envelope, so the consumer confirms exactly this notice when the turn
+/// completes.
 fn route(row: &Notice, paused_now: bool) {
     let content = render(row, paused_now);
     message_router::route(
@@ -451,7 +401,6 @@ fn route(row: &Notice, paused_now: bool) {
     );
 }
 
-/// One undelivered notice, as stored.
 struct Notice {
     id: String,
     workspace_name: String,
@@ -505,8 +454,7 @@ async fn undelivered() -> anyhow::Result<Vec<Notice>> {
     Ok(notices)
 }
 
-/// A stored notice, or the reason this build cannot read it — never delivered with an invented
-/// cause.
+/// A stored notice, or the reason this build cannot read it — never an invented cause.
 fn notice_row(row: &Row) -> anyhow::Result<Notice> {
     let stage_token: String = row.get(COL_NOTICE_STAGE)?;
     let stage = Stage::from_token(&stage_token)
@@ -534,7 +482,6 @@ fn render(row: &Notice, paused_now: bool) -> String {
             ("{{workspace_name}}", &row.workspace_name),
             ("{{ticket_id}}", &row.ticket_id),
             ("{{ticket_title}}", &row.ticket_title),
-            // The assets end with their last line's newline; the body's blank lines are its own.
             ("{{failure_details}}", details.trim()),
             (
                 "{{pause_facts}}",
@@ -544,8 +491,7 @@ fn render(row: &Notice, paused_now: bool) -> String {
     )
 }
 
-/// The notice's two independent facts — whether this failure stopped the workspace, and whether
-/// the workspace is paused right now — in the asset's section order.
+/// The two independent facts, in the asset's section order: stopped by this failure, paused now.
 fn pause_facts(stopped_workspace: bool, paused_now: bool) -> String {
     let sections = load_prompt_sections("pipeline/workspace_stop_pause_facts.md");
     let index = match (stopped_workspace, paused_now) {
@@ -554,12 +500,9 @@ fn pause_facts(stopped_workspace: bool, paused_now: bool) -> String {
         (false, true) => 2,
         (false, false) => 3,
     };
-    // The asset carries exactly these four sections; an empty one costs the notice a paragraph,
-    // never its delivery.
     sections.get(index).cloned().unwrap_or_default()
 }
 
-/// What failed and how, for the row's cause: one details asset per cause, only the data filled in.
 fn details(row: &Notice) -> String {
     match &row.cause {
         Cause::Engineer { terms } => {
@@ -581,19 +524,15 @@ fn details(row: &Notice) -> String {
     }
 }
 
-/// A details asset with its `{{terms}}` filled in.
 fn with_terms(template: &str, terms: &Terms) -> String {
     substitute(template, &[("{{terms}}", &terms_block(terms))])
 }
 
-/// The failed participants: the list's intro, then one bullet per participant — the asset's shape
-/// for what it produced, with the product's own terms indented under it.
 fn participants_block(participants: &[Member]) -> String {
     let sections = load_prompt_sections("pipeline/stage_failure_participants.md");
     let bullets = participants
         .iter()
         .map(|participant| {
-            // Section 0 is the intro; the shapes follow in `Produced` order.
             let shape = sections
                 .get(1 + participant.produced.section())
                 .cloned()
@@ -612,8 +551,8 @@ fn participants_block(participants: &[Member]) -> String {
     substitute(&intro, &[("{{participants}}", &bullets)])
 }
 
-/// How a failure is reported: the product's classification (or that it has none), the attempts
-/// the failing call made before giving up, and the error text as recorded. The lines are
+/// How a failure is reported: the product's classification (or that it has none), the attempts the
+/// failing call made before giving up, and the error text as recorded. The lines are
 /// `stage_failure_terms.md`'s four sections, in its order: classification, no classification,
 /// attempts, error.
 fn terms_block(terms: &Terms) -> String {
@@ -636,7 +575,6 @@ fn terms_block(terms: &Terms) -> String {
     lines.join("\n")
 }
 
-/// Every line of `text` indented two spaces — a participant's terms sit under its bullet.
 fn indent(text: &str) -> String {
     text.lines()
         .map(|line| format!("  {line}"))
@@ -644,7 +582,6 @@ fn indent(text: &str) -> String {
         .join("\n")
 }
 
-/// Record a notice directly, for tests that need a row without driving a death site.
 #[cfg(test)]
 pub(crate) async fn record_for_test(id: &str, workspace: &str, job_id: &str, cause: &Cause) {
     crate::session::store()
@@ -682,7 +619,6 @@ mod tests {
             .build()
     }
 
-    /// A notice as the delivery loop reads one.
     fn notice(stage: Stage, cause: Cause, stopped_workspace: bool) -> Notice {
         Notice {
             id: "n1".to_string(),
@@ -707,8 +643,6 @@ mod tests {
             .collect()
     }
 
-    /// The notice names the workspace, the ticket by id and title, the stage, every failed
-    /// participant, and how each one failed in the product's own terms.
     #[test]
     fn a_participant_death_names_every_failed_participant() {
         let row = notice(
@@ -843,8 +777,8 @@ mod tests {
         assert!(text.contains("is paused right now"), "{text}");
     }
 
-    /// Deleting a workspace removes the notices it will never be told, so nothing is left behind
-    /// to retry against a name that no longer exists.
+    /// Deleting a workspace removes the notices it will never be told, so nothing is left behind to
+    /// retry against a name that no longer exists.
     #[tokio::test]
     async fn deleting_a_workspace_drops_its_undelivered_notices() {
         let _guard = STORE_LOCK.lock().await;
@@ -965,8 +899,8 @@ mod tests {
         .await;
         let row = &stored("notice_delivery_ws").await[0];
         let id = row.id.clone();
-        // Resumed between the failure and the delivery: the notice still reports the failure as
-        // the one that stopped the workspace, and the pause state as it is NOW.
+        // Resumed between the failure and the delivery: the notice still reports the failure as the
+        // one that stopped the workspace, and the pause state as it is NOW.
         workspace::store()
             .set_paused("notice_delivery_ws", false)
             .await
@@ -1007,8 +941,8 @@ mod tests {
         );
     }
 
-    /// A round frozen by a pause, a superseded round and a completed participant are never
-    /// reported as deaths; a genuine technical failure is.
+    /// A round frozen by a pause, a superseded round and a completed participant are never reported
+    /// as deaths; a genuine technical failure is.
     #[test]
     fn only_a_genuine_technical_failure_is_a_stage_death() {
         let member = |verdict, paused, cut_short| MemberOutcome {

@@ -1,10 +1,7 @@
-//! Carrying one command-line operation out in the running product: the instance side of the command
-//! line. The endpoint hands over a [`CallRequest`] and gets back a [`CallReply`]. The operation
-//! runs on the very tool an agent's assistant calls, in the owner's own workspace and with the
-//! owner's own toolset, so the frontend has no rules of its own to keep in step with the product's.
-//! Two commands are served apart: `read`'s answer is a folder, not a conversation
-//! ([`crate::tools::read_files::write_for_command_line`]), and `ask` is one model request with no
-//! tool behind it ([`crate::ask`]) — both run before the toolset is consulted.
+//! Carrying one command-line operation out in the running product: the endpoint hands over a
+//! [`CallRequest`] and gets back a [`CallReply`], run on the very tool an agent's assistant calls,
+//! in the owner's own workspace and toolset. `read` (a folder, not a conversation) and `ask` (one
+//! model request, no tool behind it) are served before the toolset is consulted.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -17,11 +14,10 @@ use crate::db::ipc::{CallReply, CallRequest};
 use crate::tools::ToolAnswer;
 use crate::tools::custom::AccountTools;
 
-/// Carry one command-line operation out in the running product. An operation is a side effect that
-/// may route into the message pipeline, so it is never served before the instance has finished
-/// starting ([`crate::cli::mark_ready`]) and never on a socket another user could reach (the
-/// endpoint's rule). The endpoint also holds the registry guard that keeps a graceful drain from
-/// ending while this is in flight, across the writing of the answer too — see [`hold_flight`].
+/// Carry one command-line operation out in the running product. It may route into the message
+/// pipeline, so it is never served before the instance has finished starting and never on a socket
+/// another user could reach. The endpoint holds the registry guard that keeps a graceful drain from
+/// ending while this is in flight — see [`hold_flight`].
 pub(crate) async fn execute(call: CallRequest) -> CallReply {
     match crate::cli::wait_for_service().await {
         crate::cli::ServiceGate::Ready => {}
@@ -45,29 +41,24 @@ pub(crate) async fn execute(call: CallRequest) -> CallReply {
         }
     }
 
-    // `ask` is not a tool: the command line is its only way in, so it is served on its own branch
-    // before the toolset is consulted. The front end sends the protocol value this build added for
-    // it, so an older product refuses the frame as an unknown store before reaching here.
+    // `ask` is not a tool: the command line is its only way in, so it is served before the toolset.
     if call.tool == crate::ask::OPERATION {
         return execute_ask(&call).await;
     }
 
     // Only a tool a frontend publishes is served by name: the owner's whole toolset must not be
-    // reachable through the channel, or a same-user socket would drive a surface neither reviewable
-    // nor tied to the command line.
+    // reachable.
     if !crate::cli::fronts_tool(&call.tool) {
         return unknown_tool_refusal(&call);
     }
 
-    // The `read` family runs the product's own READER on the tool an agent calls, but delivers its
-    // answer to a folder rather than into a conversation: the whole text, and every picture the
-    // requested range yields. The frontend resolves the destination before it sends anything.
+    // The `read` family delivers into a folder rather than a conversation; the frontend resolves
+    // the destination.
     if call.tool == "read" {
         return execute_read(&call).await;
     }
 
-    // The owner's workspace and the admin Assistant's own toolset: the command line exposes exactly
-    // what the owner's own tools hold.
+    // The owner's workspace and the admin Assistant's toolset.
     let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
     let tools = crate::Role::Assistant.tools(
         &ws,
@@ -75,34 +66,24 @@ pub(crate) async fn execute(call: CallRequest) -> CallReply {
         Arc::new(crate::tools::chrome::ChromeRunSessions::default()),
     );
     let Some(tool) = crate::tools::find_tool(&tools, &call.tool) else {
-        // Unreachable while the registry test holds — but a refusal, never a panic, if the two
-        // drift.
+        // Unreachable while the registry test holds — a refusal, never a panic.
         return unknown_tool_refusal(&call);
     };
     let tool_name = tool.name();
 
-    // Everything the tool's task-locals need is read SYNCHRONOUSLY, before the await — the
-    // task-local contract: a read inside the awaited tool would see nothing. The command acts as
-    // the machine's owner and sets no agent id (there is no agent session behind it). The channel
-    // IS set to the command line's own, which attributes the operation to the shell rather than a
-    // dashboard the owner typed into. The MARKER is what makes the call recognisable as the command
-    // line's — the flag tool code reads to behave as the shell caller's — while the channel is set
-    // for provenance and cannot stand in for it.
+    // The task-locals are read SYNCHRONOUSLY, before the await: a read inside the awaited tool
+    // would see nothing. The MARKER is what makes the call recognisable as the command line's.
     let user_name = crate::users::ADMIN_USER_NAME.to_string();
     let channel = crate::cli::CHANNEL.to_string();
     let tracking = Some(crate::agent::registry::AgentTracking {
         role: "cli".to_string(),
         ticket: String::new(),
     });
-    // The caller's id the tools attribute their own records to; a command line is one caller.
     let agent_id = Some("cli".to_string());
 
     let args = call.args.clone();
     let started = Instant::now();
-    // The destination a command line chose for the files this call produces, as the producing tools
-    // read it through [`crate::agent::tool_output_dir`]. Read here because nothing in the tools'
-    // arguments carries it: a tool argument would be model input, while this is the caller's own
-    // operand.
+    // The destination the call's files go to, read through [`crate::agent::tool_output_dir`].
     let output_dir = call.output_dir.as_deref().map(std::path::PathBuf::from);
     let outcome = carry_out(&ws, async {
         crate::agent::CURRENT_TOOL_COMMAND_LINE
@@ -135,7 +116,7 @@ pub(crate) async fn execute(call: CallRequest) -> CallReply {
     .await;
     let duration_ms = crate::util::millis_i64(started.elapsed());
 
-    // A call that carries a credential is recorded as the tool allows it, never as it was made.
+    // A credential-bearing call is recorded as the tool allows it.
     let recorded = tool.recorded_arguments(&call.args);
     record_operation(
         &call,
@@ -149,9 +130,8 @@ pub(crate) async fn execute(call: CallRequest) -> CallReply {
     reply(outcome)
 }
 
-/// Serve `ask`: one model request from the command line, on the worker model slot. No `tool_calls`
-/// row is written — `ask` is not a tool, and its accounting is the `llm_requests` row the call
-/// records.
+/// Serve `ask`: one model request on the worker slot, accounted in `llm_requests`, not
+/// `tool_calls`.
 async fn execute_ask(call: &CallRequest) -> CallReply {
     let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
     match carry_out(&ws, crate::ask::run(&ws, &call.args)).await {
@@ -162,12 +142,10 @@ async fn execute_ask(call: &CallRequest) -> CallReply {
     }
 }
 
-/// Serve the `read` family: the same reading the read tool does, with the caller's destination and
-/// the files it wrote as the answer.
+/// Serve the `read` family: the read tool's reading, with the files it wrote as the answer.
 async fn execute_read(call: &CallRequest) -> CallReply {
     let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
-    // The frontend resolves the destination before it sends anything, so a call without one is
-    // malformed, not retryable: there is nowhere to write.
+    // The frontend resolves the destination first, so a call without one is malformed.
     let Some(destination) = call.output_dir.as_deref() else {
         return CallReply::refused(
             "the read family was sent with no destination directory, so nothing ran",
@@ -186,7 +164,7 @@ async fn execute_read(call: &CallRequest) -> CallReply {
     record_operation(
         call,
         "read",
-        // No tool stands behind this delivery, so nothing can carry a credential in its arguments.
+        // No tool stands behind this delivery, so no argument can carry a credential.
         None,
         crate::util::millis_i64(started.elapsed()),
         &outcome,
@@ -195,12 +173,10 @@ async fn execute_read(call: &CallRequest) -> CallReply {
     reply(outcome)
 }
 
-/// Run one command-line operation the way the instance carries every one out: under the span the
-/// agent loop opens (so the logs bridge attributes its rows to `cli` as it does an agent's), with a
-/// panic turned into its own message rather than a severed exchange (the crate builds with `panic =
-/// "unwind"` on purpose), and an error returned as the product's own wording — unwrapped, because
-/// the caller reads it as the answer and the `Error executing <tool>: …` envelope is worded for a
-/// model, with any context chain kept since `Display` alone would hide the cause.
+/// Run one operation as the instance always does: under the agent loop's span (so the logs bridge
+/// attributes its rows to `cli`), a panic turned into its own message (the crate builds
+/// `panic = "unwind"` on purpose), an error as the product's own wording with its context chain
+/// kept.
 async fn carry_out<T>(
     ws: &crate::Workspace,
     operation: impl std::future::Future<Output = anyhow::Result<T>>,
@@ -223,30 +199,16 @@ async fn carry_out<T>(
 }
 
 /// Hold the registry guard that keeps a graceful drain (or an update hand-off) from ending while
-/// one command-line operation is in flight. Taken BEFORE the operation is served and held until the
-/// answer is written, so an accepted operation is always finished and always reported. The
-/// drain-watch fires the shutdown token only when `AGENT_REGISTRY` and `NON_AGENT_CALLS` are BOTH
-/// empty.
+/// one operation is in flight, until its answer is written.
 pub(crate) fn hold_flight() -> crate::agent::registry::NonAgentCallGuard {
     let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
     crate::agent::registry::NON_AGENT_CALLS.register("cli_command", &ws.name, None, false, None)
 }
 
-/// The answer for a tool this command line does not serve — a name no family
-/// publishes, or one the owner's toolset does not hold. The running product
-/// cannot take this operation on (one shared command-line contract: see
-/// [`crate::cli::FAMILIES`]), so it is [`Unavailable`](CallReply::unavailable),
-/// NOT `Refused`.
-///
-/// The two callers are not the same kind of thing. A name no family fronts
-/// ([`crate::cli::fronts_tool`]) is the safety net for a frontend whose family
-/// this build does not know while the value it sends is one this build serves —
-/// a build that added a family without bumping that value; the reading side
-/// treats this class as the environment's, so the sentence carries the restart
-/// advice. A tool a family DOES front that the owner's toolset does not hold is a
-/// product-side inconsistency ([`crate::Role::Assistant`]'s own toolset is the
-/// command line's whole tool surface), where nothing is implied about the build
-/// and a restart is the wrong advice.
+/// The answer for a tool this command line does not serve: [`Unavailable`](CallReply::unavailable),
+/// NOT `Refused`. A name no family fronts is the safety net for a frontend this build does not
+/// know, so the sentence carries restart advice; a tool a family DOES front that the toolset lacks
+/// is a product-side inconsistency, where a restart is wrong.
 fn unknown_tool_refusal(call: &CallRequest) -> CallReply {
     let wording = if crate::cli::fronts_tool(&call.tool) {
         format!(
@@ -263,17 +225,13 @@ fn unknown_tool_refusal(call: &CallRequest) -> CallReply {
     CallReply::unavailable(wording)
 }
 
-/// What a partly carried-out operation's row says: the tool's own text names the
-/// part that did not happen, and this is the reason a reader sees beside the
-/// unset `success`.
+/// What a partly carried-out operation's row says, beside the unset `success`.
 const PARTIAL_RECORD_REASON: &str = "the operation reported that part of it was not done";
 
-/// Record the operation exactly as the agent path records a call, with
-/// [`CallSource::CommandLine`](crate::stats::CallSource::CommandLine).
-///
-/// `agent_id`/`role`/`source` are what make a change a script made
-/// distinguishable from one the assistant made — the row is otherwise the same
-/// shape, in the same table, attributed to the owner's workspace path.
+/// Record the operation as the agent path records a call, with
+/// [`CallSource::CommandLine`](crate::stats::CallSource::CommandLine). The `cli` agent id and role
+/// are what tell a script's change from the assistant's; the row is otherwise the same shape, in
+/// the same table.
 fn record_operation(
     call: &CallRequest,
     tool_name: &str,
@@ -283,8 +241,7 @@ fn record_operation(
     workspace_path: &str,
 ) {
     let record = operation_record(call, tool_name, recorded, duration_ms, outcome);
-    // The row goes on the telemetry queue like the agent path's: the operation's own answer is what
-    // the caller is owed.
+    // The row goes on the telemetry queue like the agent path's.
     crate::telemetry::enqueue(crate::telemetry::TelemetryRecord::ToolCalls(
         crate::telemetry::ToolCallBatch {
             source: crate::stats::CallSource::CommandLine,
@@ -297,12 +254,8 @@ fn record_operation(
     ));
 }
 
-/// The row a finished operation becomes. The reason is recorded with the same
-/// `Error executing <tool>: …` wrap the agent path uses, even though the caller
-/// was answered with the tool's own words: the record is read as a tool failure,
-/// not a human's answer. A partly carried-out operation is recorded as
-/// [`PARTIAL_RECORD_REASON`] with `success` unset, so the caller's failed answer
-/// and the row agree.
+/// The row a finished operation becomes: the reason keeps the agent path's `Error executing <tool>:
+/// …` wrap, and a partial one is [`PARTIAL_RECORD_REASON`] with `success` unset.
 fn operation_record(
     call: &CallRequest,
     tool_name: &str,
@@ -312,10 +265,8 @@ fn operation_record(
 ) -> crate::ToolCallRecord {
     crate::ToolCallRecord {
         tool_name: tool_name.to_string(),
-        // The DESTINATION is deliberately not among the arguments: it is this command line's own
-        // operand rather than an argument the tool was handed, and the answer already names every
-        // produced file by absolute path. What a credential-bearing call may be recorded with is
-        // the tool's own answer, passed in.
+        // The DESTINATION is deliberately not among the arguments: it is this command line's
+        // operand, and the answer names every produced file by absolute path.
         arguments: crate::stats::recorded_arguments(recorded.unwrap_or(&call.args)),
         duration_ms,
         success: matches!(outcome, Ok(answer) if !answer.partial),
@@ -330,8 +281,7 @@ fn operation_record(
     }
 }
 
-/// The reply one finished execution becomes. The product's answer is neither shortened nor
-/// rewritten, and a partly carried-out operation is marked as such rather than dressed up.
+/// The reply a finished execution becomes: the answer verbatim, a partial one marked as such.
 fn reply(outcome: Result<ToolAnswer, String>) -> CallReply {
     match outcome {
         Ok(answer) => {
@@ -351,9 +301,8 @@ mod tests {
     use super::*;
     use crate::db::ipc::CallOutcome;
 
-    /// The recorded row says what the caller saw: a whole operation is a success with nothing to
-    /// report, a partly carried-out one a failure naming the shortfall, and a refusal keeps the
-    /// tool's own reason.
+    /// The row says what the caller saw: a whole operation a success, a partial one a failure
+    /// naming the shortfall, a refusal the tool's own reason.
     #[test]
     fn a_recorded_row_reports_a_partial_answer_as_a_failure() {
         let call = |args: serde_json::Value| CallRequest {
@@ -399,9 +348,8 @@ mod tests {
         );
     }
 
-    /// The `read` family, end to end through the instance: the product's own reader runs on the
-    /// tool an agent calls, and what it delivers lands in a folder of its own under the
-    /// destination the caller chose.
+    /// The `read` family end to end: the product's own reader runs and delivers into a folder under
+    /// the destination.
     #[tokio::test]
     async fn execute_reads_a_file_into_a_folder_under_the_destination_the_caller_chose() {
         crate::util::test::init_test_stores().await;

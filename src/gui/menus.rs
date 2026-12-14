@@ -1,18 +1,8 @@
 //! Popup menus rendered as overlays: the chat context menu.
 //!
-//! Context menus rendered in the normal widget tree get clipped by parent containers, so this
-//! one uses [`Widget::overlay`] and the [`Overlay`] trait to render above the entire tree.
-//! Right-clicking the underlay opens it at the cursor position; clicking an item fires its
-//! action and dismisses it; clicking outside or pressing Escape also dismisses it. Its pure
-//! geometry helpers ([`item_index_from_y`], the menu item height, the popup backdrop) and the
-//! layering constants are module-local.
-//!
-//! [`Widget::overlay`]: iced::advanced::widget::Widget::overlay
-//! [`Overlay`]: iced::advanced::overlay::Overlay
-//! [`Overlay::index`]: iced::advanced::overlay::Overlay::index
-
-// Menu item counts are small, so f32 precision loss on usize→f32 casts is not a concern;
-// f32→usize casts are guarded by `rel_y >= 0.0` and `idx < len()`.
+//! Context menus in the normal widget tree get clipped by parent containers, so this one renders
+//! through `Widget::overlay`; right-click opens it at the cursor, an item click fires and
+//! dismisses, and a click outside or Escape dismisses.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::overlay;
@@ -28,7 +18,7 @@ use super::theme;
 
 const MENU_ITEM_HEIGHT: f32 = 28.0;
 
-/// Overlay render index for the chat context menu; a future overlay should use a higher one.
+/// A future overlay must use a higher index.
 const CONTEXT_MENU_OVERLAY_INDEX: f32 = 2.0;
 
 fn draw_menu_backdrop<Renderer>(renderer: &mut Renderer, bounds: Rectangle)
@@ -49,9 +39,7 @@ where
     );
 }
 
-/// Convert a y-offset (relative to the menu origin, minus menu padding) into an item index. The
-/// slots are contiguous, so every in-bounds offset maps to an item; `None` for a negative offset
-/// or one past the last item.
+/// The item index at a y-offset (relative to the menu origin, minus padding).
 fn item_index_from_y(rel_y: f32, item_height: f32, item_count: usize) -> Option<usize> {
     if rel_y < 0.0 {
         return None;
@@ -64,9 +52,9 @@ fn item_index_from_y(rel_y: f32, item_height: f32, item_count: usize) -> Option<
 #[derive(Debug, Clone)]
 pub struct MenuItem<Message> {
     pub label: String,
-    /// Action to fire when clicked. `None` for disabled items (rendered in muted style).
+    /// `None` for a disabled item, rendered muted.
     pub action: Option<Message>,
-    /// Lucide glyph codepoint rendered left of the label. `None` = label-only.
+    /// Lucide glyph codepoint left of the label.
     pub icon: Option<char>,
 }
 
@@ -80,8 +68,8 @@ impl<Message> MenuItem<Message> {
         }
     }
 
-    /// Create a menu item with a lucide icon glyph rendered left of the label. `icon` is an
-    /// `iced_fonts::lucide::advanced_text::*` function; the codepoint it yields is extracted here.
+    /// `icon` is an `iced_fonts::lucide::advanced_text::*` function; its codepoint is extracted
+    /// here.
     #[must_use]
     pub fn with_icon(
         icon: fn() -> (String, iced::Font, text::Shaping),
@@ -97,7 +85,7 @@ impl<Message> MenuItem<Message> {
     }
 }
 
-/// A widget that wraps an underlay element and shows a context menu overlay on right-click.
+/// Shows a context menu overlay over its underlay on right-click.
 pub struct ContextMenu<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer>
 where
     Message: Clone + 'a,
@@ -123,12 +111,10 @@ where
         }
     }
 
-    /// Binds the menu to the entry it wraps, identified by `key` (a stable id that survives a
-    /// re-read of the list).
+    /// Binds the menu to the entry it wraps, by a stable id.
     ///
-    /// The open state lives in the widget tree slot the menu was rendered at: when that slot
-    /// holds a different entry on a later frame, the menu is dismissed instead of firing its
-    /// action against the new occupant.
+    /// The open state lives in the widget tree slot the menu was rendered at: a different entry
+    /// there on a later frame dismisses it rather than firing against the new occupant.
     #[must_use]
     pub fn key(mut self, key: &'a str) -> Self {
         self.key = Some(key);
@@ -136,14 +122,13 @@ where
     }
 }
 
-/// Widget state for [`ContextMenu`], stored in the widget tree.
+/// [`ContextMenu`] state, stored in the widget tree.
 #[derive(Debug, Clone)]
 struct ContextMenuState {
     show: bool,
     position: Point,
-    /// Currently hovered menu item index, persisted across frames so the highlight stays visible.
+    /// Hovered item index, kept across frames so the highlight stays.
     hovered: Option<usize>,
-    /// The [`ContextMenu::key`] the open menu was opened on; `None` unkeyed.
     key: Option<String>,
 }
 
@@ -252,9 +237,8 @@ where
     ) {
         let state = tree.state.downcast_mut::<ContextMenuState>();
 
-        // Always forward the event to the underlay first, so child widgets (nested ContextMenus
-        // included) process it before we decide to capture it — an outer menu can then be the
-        // fallback for empty-space right-clicks without overriding inner ones.
+        // Forward to the underlay first: a nested menu captures before this one, so an outer menu
+        // only catches empty-space right-clicks.
         self.underlay.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -307,8 +291,8 @@ where
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        // Always forward to the underlay's overlay so nested overlays are rendered. The underlay's
-        // tree is tree.children[0], and ContextMenu's layout node IS the underlay's layout node.
+        // Forward to the underlay's overlay so nested ones render; its tree is children[0] and its
+        // layout node is ours.
         let underlay_overlay = self.underlay.as_widget_mut().overlay(
             &mut tree.children[0],
             layout,
@@ -320,11 +304,9 @@ where
         let position = {
             let state = tree.state.downcast_ref::<ContextMenuState>();
             if !state.show {
-                // Not showing our menu — just return underlay's overlays.
                 return underlay_overlay;
             }
-            // `position` was captured in content coordinates and `translation` is the inverse of
-            // the scroll offset, so adding them converts to viewport coordinates.
+            // `position` is in content coordinates; `translation` is the inverse scroll.
             state.position + translation
         };
 
@@ -337,8 +319,8 @@ where
             menu_items: &self.menu_items,
         }));
 
-        // Combine our overlay with any underlay overlays in a Group; ours uses
-        // [`CONTEXT_MENU_OVERLAY_INDEX`] so it renders on top when both are visible.
+        // Grouped with the underlay's overlays; ours renders on top
+        // ([`CONTEXT_MENU_OVERLAY_INDEX`]).
         let mut overlays = Vec::new();
         if let Some(underlay) = underlay_overlay {
             overlays.push(underlay);
@@ -603,14 +585,13 @@ where
         }
     }
 
-    /// Renders above any inner overlays when both are visible simultaneously.
+    /// Above any inner overlays.
     fn index(&self) -> f32 {
         CONTEXT_MENU_OVERLAY_INDEX
     }
 }
 
-/// The single character of an iced_fonts generated lucide icon: `advanced_text::*` returns
-/// `(String, Font, Shaping)`, and the string is the one codepoint extracted from the font cmap.
+/// The one character of an iced_fonts lucide icon.
 fn lucide_glyph(glyph: fn() -> (String, iced::Font, text::Shaping)) -> char {
     glyph()
         .0

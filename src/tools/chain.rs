@@ -1,39 +1,24 @@
 //! A `send` chain: one call whose answer travels through more addressees before coming back.
 //!
-//! The `for` argument belongs to the owner's Assistant alone (and its command-line twin): it names
-//! where a step's answer goes next, in the same shape as the call minus `message`, and may carry
-//! its own `for`, so a single call describes the whole chain. The call itself is step one; a chain
-//! of ten is the outer call plus up to nine nested `for`. The records themselves live beside the
-//! launch that carries them ([`crate::launch`]).
+//! `for` belongs to the owner's Assistant alone: it names where a step's answer goes next, in the
+//! same shape as the call minus `message`, and may nest its own `for` — the call is step one, so
+//! ten steps is nine nested.
 //!
-//! A step's durable record is one of the records a hop already has: a worker round's `jobs` row, a
-//! branch launch's queued envelope, or — for a role or worker-branch step, which has no round of
-//! its own — the conversation's `session_metadata.chain`. That last one is what makes a role step
-//! survive a restart: the boot replay reclaims its queued envelope as already appended, and its
-//! conversation is what still says it is a chain step.
+//! A step's durable record is one a hop already has: a worker round's `jobs` row, a branch launch's
+//! queued envelope, or — for a role or worker-branch step, which has no round of its own — the
+//! conversation's `session_metadata.chain`.
 //!
 //! A step that names no `place` works in the folder the nearest earlier step that named one moved
-//! the chain to — the outer call included. That folder is handed on in the form the next step
-//! resolves (a managed workspace's name, a `personal:<user>` key or a canonical path), so a step is
-//! never refused over how an earlier step spelled it; a step that cannot work there at all refuses
-//! the whole chain before anything runs.
+//! the chain to — the outer call included — handed on in the form the next step resolves (a
+//! workspace name, a `personal:<user>` key or a canonical path), so no step is refused over an
+//! earlier step's spelling.
 //!
-//! The hand-off is the durability boundary, and it is one rule: a step that has not answered
-//! continues from where it was (its conversation resumed, its launch rebuilt from its row), and a
-//! step that answered but whose hand-off did not commit is replayed. Every step's durable record is
-//! named [`record_id`], which is what keeps a replay from forking the chain: the replayed step
-//! finds the next step's record already there and leaves it alone. The window past that — the next
-//! step having finished too — is the same at-least-once window the product already accepts for
-//! delegations.
+//! The hand-off is the durability boundary: an unanswered step continues from where it was, one
+//! that answered without committing its hand-off is replayed, and [`record_id`] keeps a replay from
+//! forking the chain.
 //!
-//! A step that fails, answers nothing or cannot reach its folder ends the chain; the caller — the
-//! owner's Assistant, the one conversation a chain can be started from — gets one step-numbered
-//! failure in the envelope that step's addressee already uses. Only the final answer comes back.
-//! A chain is one stoppable group in Running Agents for its whole life. Ending a chain is loud in
-//! every case but two: a chain the owner stopped delivers nothing, and a step cut short by a
-//! workspace freeze is [`stop_quietly`](crate::tools::chain::stop_quietly) — stopped, not failed,
-//! so the caller is told nothing either. Any other way its records disappear is a failure the
-//! caller is told about.
+//! A failing step ends the chain with one step-numbered failure to the caller; only the final
+//! answer comes back. Ending is loud except for an owner stop and a freeze cut ([`stop_quietly`]).
 
 use anyhow::{Context as _, Result, bail};
 
@@ -46,36 +31,26 @@ use crate::tools::delegation::Provenance;
 use crate::tools::send::{Addressee, Argument, FOR_ARG};
 use crate::util::UnwrapPoison as _;
 
-/// The marker a suppressed chain's identity carries, so a suppressed call and a delivering one are
-/// two different chains. Length-prefixed where it enters the hash, like every other field.
+/// Marks a suppressed chain apart from a delivering one.
 const SUPPRESSED_MARKER: &[u8] = b"suppressed";
 
-/// The chain's id, derived from the call itself: the task and every address it names, plus the
-/// caller's delivery choice. A re-issued call computes the same id, so while the chain it started is
-/// still in flight it resumes that chain instead of starting a second one.
+/// The chain's id, derived from the call: a re-issue resumes the chain it started.
 #[must_use]
 pub(crate) fn id_of(task: &str, outer: &Step, next: &[Step], suppressed: bool) -> String {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
     let mut hasher = Sha256::new();
     hasher.update(task.as_bytes());
-    // Asking for no delivery makes this a different chain, so a suppressed call never re-arms the
-    // delivering one already in flight (and the other way round). It joins the identity only when
-    // it is on, so a delivering call produces exactly the identity it produced before — and it is
-    // length-prefixed like every other field, so no task text can end in bytes that stand in for
-    // it.
+    // Length-prefixed, and only when on, so a delivering call's id is unchanged.
     if suppressed {
         hasher.update((SUPPRESSED_MARKER.len() as u64).to_le_bytes());
         hasher.update(SUPPRESSED_MARKER);
     }
-    // A step's schema is part of what makes this chain this chain, and two schemas differing only
-    // in key order or whitespace are the same one. It joins the identity only when a step carries
-    // one, so a call without a schema produces exactly the identity it produced before.
+    // Canonicalised and only when carried, so a call without a schema keeps its id.
     let schemas = std::iter::once(outer)
         .chain(next)
         .any(|step| step.extract.is_some());
     for step in std::iter::once(outer).chain(next) {
-        // Every step is the same length-prefixed fields, so no two calls can hash alike.
         for part in [
             Some(step.addressee.as_str()),
             step.place.as_deref(),
@@ -109,15 +84,13 @@ pub(crate) fn id_of(task: &str, outer: &Step, next: &[Step], suppressed: bool) -
     id
 }
 
-/// Read the `for` value into the steps that follow the call. The call itself is step one, so the
-/// returned list holds steps two onwards.
+/// Read `for` into the steps after the call.
 pub(crate) fn parse(value: &serde_json::Value) -> Result<Vec<Step>> {
     let mut steps = Vec::new();
     let mut level = value.clone();
     loop {
         let object = as_object(&level)?;
         steps.push(step_from(&object)?);
-        // The call itself is step one, so `for` may nest at most nine deep.
         if steps.len() >= MAX_STEPS {
             bail!(
                 "usage: a chain is at most {MAX_STEPS} steps — the call itself is step one, so `for` \
@@ -132,7 +105,7 @@ pub(crate) fn parse(value: &serde_json::Value) -> Result<Vec<Step>> {
     }
 }
 
-/// The one refusal a malformed `for` value gets, wherever its shape is wrong.
+/// The one refusal a malformed `for` value gets.
 const SHAPE: &str = "usage: `for` must be a JSON object with an `addressee` and, when that \
                      addressee needs them, `place`, `branch` or `name`";
 
@@ -146,7 +119,6 @@ const STEP_KEYS: [&str; 6] = [
     crate::extract::ARG,
 ];
 
-/// The `for` value's own shape, whichever form it was given in.
 fn as_object(value: &serde_json::Value) -> Result<serde_json::Map<String, serde_json::Value>> {
     let object = match value {
         serde_json::Value::Object(map) => Some(map.clone()),
@@ -182,7 +154,7 @@ fn step_from(object: &serde_json::Map<String, serde_json::Value>) -> Result<Step
             "usage: `{raw}` is not an address — a chain step is `worker`, `worker_branch` or `role`"
         )
     })?;
-    // The three addresses a chain cannot use, each for a reason of its own.
+    // The three addresses a chain cannot use.
     match addressee {
         Addressee::Worker | Addressee::WorkerBranch | Addressee::Role => {}
         Addressee::Guest => bail!(
@@ -201,7 +173,7 @@ fn step_from(object: &serde_json::Map<String, serde_json::Value>) -> Result<Step
     let text = |key: &str| -> Result<Option<String>> {
         match object.get(key) {
             None | Some(serde_json::Value::Null) => Ok(None),
-            // An empty value is an absent one, exactly as an empty flag on the command line is.
+            // An empty value is an absent one, as an empty command-line flag is.
             Some(serde_json::Value::String(value)) if value.trim().is_empty() => Ok(None),
             Some(serde_json::Value::String(value)) => Ok(Some(value.trim().to_string())),
             Some(_) => bail!("usage: `{key}` of a chain step must be a string"),
@@ -212,15 +184,13 @@ fn step_from(object: &serde_json::Map<String, serde_json::Value>) -> Result<Step
         place: text("place")?,
         branch: text("branch")?,
         name: text("name")?,
-        // The schema the step asks its answer to match: an object or its JSON text, validated
-        // whole before anything runs.
+        // Validated whole before anything runs.
         extract: match object.get(crate::extract::ARG) {
             None | Some(serde_json::Value::Null) => None,
             Some(value) => Some(crate::extract::Extract::from_arg(value)?),
         },
     };
-    // The same per-address argument rules the command line applies: an argument the step's own
-    // address does not take is refused rather than half-understood.
+    // The command line's per-address argument rules.
     let given = |arg: Argument| match arg {
         Argument::Place => step.place.is_some(),
         Argument::Branch => step.branch.is_some(),
@@ -247,9 +217,7 @@ fn step_from(object: &serde_json::Map<String, serde_json::Value>) -> Result<Step
     Ok(step)
 }
 
-/// Refuse a chain that cannot run, before anything starts: an unknown role, an invalid branch, an
-/// unusable place, or a folder a step would inherit and cannot work in. What only becomes false
-/// later — a role deleted, a folder gone — ends the chain at that step instead (see [`dispatch`]).
+/// Refuse a chain that cannot run before anything starts; later breakage ends it at that step.
 pub(crate) async fn precheck(outer: &Step, next: &[Step]) -> Result<()> {
     let total = next.len() + 1;
     let mut inherited = None;
@@ -260,8 +228,7 @@ pub(crate) async fn precheck(outer: &Step, next: &[Step]) -> Result<()> {
     Ok(())
 }
 
-/// The folder a step names, when it names one: a blank value is no value, exactly as it is for the
-/// same delegation outside a chain.
+/// The folder a step names, blank counting as none.
 fn named_place(step: &Step) -> Option<&str> {
     step.place
         .as_deref()
@@ -269,15 +236,13 @@ fn named_place(step: &Step) -> Option<&str> {
         .filter(|place| !place.is_empty())
 }
 
-/// The folder the steps after `step` inherit: the one it named, else the one it already had.
+/// The folder the steps after `step` inherit.
 fn inherited_after(step: &Step, inherited: Option<String>) -> Option<String> {
     named_place(step).map_or(inherited, |place| Some(address_of(place)))
 }
 
-/// A named folder in the durable form every later step resolves: a managed workspace's name or a
-/// `personal:<user>` key as it was written, and any other folder as its canonical path — the same
-/// address [`crate::launch::launch_workspace`] stores for it, and what
-/// [`crate::users::resolve_workspace`] resolves back.
+/// A named folder in the form later steps resolve: name or `personal:<user>` as written, else
+/// canonical path.
 fn address_of(place: &str) -> String {
     let place = place.trim();
     let expanded = crate::util::expand_tilde(place);
@@ -290,7 +255,6 @@ fn address_of(place: &str) -> String {
     }
 }
 
-/// One step's own checks, before anything runs.
 async fn check(step: &Step, index: usize, total: usize, inherited: Option<&str>) -> Result<()> {
     match step.addressee {
         Addressee::Worker => {}
@@ -321,12 +285,8 @@ async fn check(step: &Step, index: usize, total: usize, inherited: Option<&str>)
     Ok(())
 }
 
-/// The folder a step works in: the one it names, the one the chain was moved to when it names none,
-/// and — for a worker with neither — `None`, the chain's own workspace. A role always resolves one,
-/// the administrator's personal workspace being its own default.
-///
-/// `provenance` voices the refusal a folder the step inherits gets; a caller that never shows it
-/// passes [`Provenance::Named`].
+/// The folder a step works in: named, inherited, or `None` (the chain's own workspace) for a worker
+/// with neither. `provenance` voices an inherited refusal.
 async fn place_of(
     step: &Step,
     inherited: Option<&str>,
@@ -355,7 +315,7 @@ async fn place_of(
     }
 }
 
-/// What a step runs as, for a refusal that says why a folder does not suit it.
+/// What a step runs as, named in a folder refusal.
 fn runs_as(step: &Step) -> &'static str {
     match step.addressee {
         Addressee::Assistant => "your own assistant",
@@ -367,19 +327,15 @@ fn runs_as(step: &Step) -> &'static str {
     }
 }
 
-/// Start a chain: dispatch step one with its own message and answer with what will happen.
+/// Start a chain: dispatch step one and answer with what will happen.
 pub(crate) async fn start(
     chain: Chain,
     origin: &Workspace,
     answered_for: AnsweredFor,
 ) -> Result<String> {
-    // The command line's own chain names the id its record answers in every acknowledgement — a
-    // re-issue included, which finds the run in flight and gets the same id back. A chain's record
-    // is the chain's id, never a step's; an agent's own chain opens none.
+    // A command-line chain names its id in acknowledgements; an agent's own opens none.
     let id = crate::agent::tool_command_line().then_some(chain.id.as_str());
-    // The id is derived from the call, so a re-issued call finds the chain it already started —
-    // any of its steps' records still standing — and dispatches nothing again, saying so rather
-    // than claiming to have started it. The record it names is the most recent run's.
+    // A re-issued call finds the chain it already started and says so instead of dispatching again.
     match crate::jobs::chain_has_records(&chain.id, 1..=chain.total()).await {
         Some(false) => {}
         Some(true) => {
@@ -396,19 +352,16 @@ pub(crate) async fn start(
                 id,
             ));
         }
-        // The read failed: dispatching a second copy of a chain is worse than sending nothing, and
-        // claiming it started would be a lie about work that never began.
+        // The read failed: a second copy is worse than nothing, and claiming a start would be a
+        // lie.
         None => bail!(
             "the chain could not be checked for one already in flight, so nothing was sent — try \
              again"
         ),
     }
-    // A re-issued call after a stop is a NEW chain: the stop's mark belongs to the chain that was
-    // running, and this call asks for another.
+    // After a stop a re-issued call is a NEW chain: the mark belonged to the run that was going.
     STOPPED.lock().unwrap_poison().remove(&chain.id);
-    // The record row is written before step one leaves: the run in flight returned above, leaving
-    // the record it reports untouched. A chain's record is the chain's own dispatch row, keyed by
-    // its id, with its length on it — and a re-issued identical chain re-arms it there.
+    // The record row is written before step one leaves, and a re-issued identical chain re-arms it.
     if id.is_some()
         && let Err(e) = crate::jobs::open_chain_record(&chain).await
     {
@@ -417,13 +370,11 @@ pub(crate) async fn start(
     let message = first_message(&chain);
     if let Err(e) = dispatch(&chain, &message, origin, answered_for).await {
         forget(&chain.id);
-        // A frozen workspace is not a failed chain: `dispatch` settles it as stopped before it
-        // returns the freeze, and the typed error carries the one refusal sentence.
+        // A frozen workspace is not a failure: `dispatch` settles the chain as stopped first.
         if crate::launch::is_paused(&e) {
             return Err(e);
         }
-        // No caller ever received this id and nothing will answer it, so its record must not read
-        // as running.
+        // Nothing will answer this id, so its record must not read as running.
         crate::jobs::settle_record(&chain.id, Outcome::Failed, Some(&e.to_string())).await;
         return Err(e);
     }
@@ -441,8 +392,8 @@ pub(crate) async fn start(
     ))
 }
 
-/// The message step one receives: the task as it was sent, plus where in the chain it is and that
-/// its answer continues to another agent.
+/// The message step one receives: the task, where in the chain it is, and that its answer
+/// continues.
 fn first_message(chain: &Chain) -> String {
     crate::prompt::substitute(
         &crate::prompt::load_prompt("chain_first.md"),
@@ -458,9 +409,8 @@ fn first_message(chain: &Chain) -> String {
     )
 }
 
-/// The message a later step receives: the original task, the previous step's whole answer, and —
-/// for every step that still carries a `for` — where it is, who produced the text, and that its
-/// answer continues to another agent.
+/// The message a later step receives: the original task, the previous step's whole answer, and
+/// where it is.
 fn later_message(chain: &Chain, producer: &str, answer: &str) -> String {
     let asset = if chain.next.is_empty() {
         "chain_last.md"
@@ -483,16 +433,14 @@ fn later_message(chain: &Chain, producer: &str, answer: &str) -> String {
     )
 }
 
-/// Dispatch one step's address: a worker round, a worker branch, or a custom role — the launch
-/// authority each of them already has, handed the chain so the step's record carries it.
+/// Dispatch one step's address through the launch authority that addressee already has.
 pub(crate) async fn dispatch(
     chain: &Chain,
     message: &str,
     origin: &Workspace,
     answered_for: AnsweredFor,
 ) -> Result<()> {
-    // Every step re-asserts the chain's run-lifetime marker, so the group stays visible across a
-    // restart and while a step waits in a conversation's queue.
+    // Every step re-asserts the marker, so the group stays visible across a restart.
     keep_visible(chain);
     let step = &chain.current;
     let place = place_of(
@@ -507,9 +455,7 @@ pub(crate) async fn dispatch(
     let folder = place.as_ref().unwrap_or(origin);
     let dispatched = match step.addressee {
         Addressee::Worker => {
-            // A single worker run in an occupied folder fails the chain: one agent that edits the
-            // tree holds a folder at a time — not just another chain — and a step only waits its
-            // turn in its own chain's folder.
+            // One agent that edits the tree holds a folder at a time, another chain included.
             match BusyFolder::Chain(chain).check(folder, None).await {
                 Ok(()) => {
                     crate::tools::implement::hand_over_chain_round(
@@ -524,8 +470,8 @@ pub(crate) async fn dispatch(
             }
         }
         Addressee::WorkerBranch => {
-            // A step waits its turn in the conversation it names; another agent in the folder still
-            // fails it, and the launch owns that rule.
+            // A step waits in the conversation it names; another agent in the folder still fails
+            // it.
             crate::launch::worker_branch(
                 origin,
                 step.branch.as_deref().unwrap_or_default(),
@@ -533,25 +479,21 @@ pub(crate) async fn dispatch(
                 place.as_ref(),
                 None,
                 BusyFolder::Chain(chain),
-                // The chain record owns the step's schema (`settle` reads it from there), so the
-                // launch carries none: two carriers could disagree, and the launch's copy would
-                // outlive the step it describes.
+                // The chain record owns the step's schema, so the launch carries none: two carriers
+                // could disagree.
                 None,
                 answered_for,
-                // Only the chain's FINAL answer is ever suppressed: a step hands on to the next
-                // one whatever the caller asked for.
+                // Only the chain's FINAL answer is suppressed: a step hands on whatever the caller
+                // asked.
                 false,
             )
             .await
             .map(|_| ())
         }
         Addressee::Role => {
-            // `place_of` always resolves a role's folder — the step's own, the one the chain was
-            // moved to, or the owner's personal folder when nothing named one — so the chain's own
-            // workspace is never reached here.
+            // `place_of` always resolves a role's folder, so the chain's own is never reached here.
             let workspace = place.as_ref().unwrap_or(origin);
-            // The launch owns the folder rule: only it knows which conversation the address names,
-            // so only it can tell the step's own turn from another agent's.
+            // The launch owns the folder rule: only it knows which conversation is named.
             crate::launch::custom_role(
                 step.name.as_deref().unwrap_or_default(),
                 message,
@@ -562,8 +504,7 @@ pub(crate) async fn dispatch(
                 // The chain record owns the step's schema — see the worker-branch arm.
                 None,
                 answered_for,
-                // Only the chain's FINAL answer is ever suppressed: a step hands on to the next
-                // one whatever the caller asked for.
+                // Only the FINAL answer is suppressed: a step hands on whatever the caller asked.
                 false,
             )
             .await
@@ -571,10 +512,8 @@ pub(crate) async fn dispatch(
         }
         other => bail!("usage: `{}` cannot be a chain step", other.as_str()),
     };
-    // A frozen workspace stops the chain instead of failing a step: the owner asked for the pause,
-    // so nothing failed — the chain settles as stopped — and the caller learns the step never
-    // started instead of waiting for an answer that cannot come. Every arm's refusal passes through
-    // here, and the pause each one obeys is read live at the moment the step would start.
+    // A frozen workspace stops the chain instead of failing a step: nothing failed, and the pause
+    // is read live.
     if let Err(e) = &dispatched
         && crate::launch::is_paused(e)
     {
@@ -583,18 +522,15 @@ pub(crate) async fn dispatch(
     dispatched
 }
 
-/// Hand one step's answer on: dispatch the next step, or deliver the final answer to the chain's
-/// caller. `conversation` is the session that produced the answer: the chain's record keeps that
-/// answer (the bare text, before the envelope its recipient receives wraps it) and names the
-/// conversation beside it. An ended chain says what became of it — silence only for a deliberate
-/// stop.
+/// Hand one step's answer on: dispatch the next step or deliver the final answer. `conversation` is
+/// the session that produced it.
 async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
     if stopped(chain) {
         // Stopped: nothing is delivered, and the group went with the stop.
         return;
     }
-    // Every other way the chain's records can disappear ends with the failure said out loud; a
-    // read failure is not one of them, because delivering is the safe side.
+    // Any other way the records disappear is said out loud; a read failure is not, since delivering
+    // is safe.
     if crate::jobs::chain_has_records(&chain.id, 1..=chain.total()).await == Some(false) {
         fail(
             chain,
@@ -605,9 +541,7 @@ async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
     }
     let Some(next) = chain.next.first() else {
         forget(&chain.id);
-        // The final answer is the chain's outcome and is final here, before the envelope the
-        // caller's conversation receives wraps it — so the chain's record keeps it, and a caller
-        // that asked for no delivery gets nothing wrapped around it.
+        // The final answer is the chain's outcome and is final here, before the envelope wraps it.
         if let Some(conversation) = conversation
             && let Err(e) = crate::jobs::attach_conversation(
                 &chain.id,
@@ -629,9 +563,7 @@ async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
         consume(chain).await;
         return;
     };
-    // The hand-off is idempotent: a replayed step whose answer was already handed on finds the
-    // next step's record — its round, its queued envelope, or its conversation — and leaves it
-    // alone.
+    // The hand-off is idempotent: a replayed step finds the next step's record and leaves it.
     if crate::jobs::chain_has_records(&chain.id, [chain.step + 1]).await == Some(true) {
         consume(chain).await;
         return;
@@ -641,8 +573,7 @@ async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
     next_chain.current = next.clone();
     next_chain.step += 1;
     next_chain.next = chain.next[1..].to_vec();
-    // The step after this one works in the folder this one named, or — when it named none — in the
-    // folder the chain already had.
+    // The next step works in the folder this one named, or in the one the chain already had.
     next_chain.inherited = inherited_after(&chain.current, chain.inherited.clone());
     let message = later_message(&next_chain, &producer, answer);
     let origin = match origin(&next_chain).await {
@@ -652,28 +583,20 @@ async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
             return;
         }
     };
-    // `AnsweredFor::Caller`: a step is dispatched from outside any agent turn, so a hand-off that
-    // could not be recorded is reported to the caller rather than swallowed as an agent's own
-    // best-effort delivery would be.
+    // `AnsweredFor::Caller`: a step runs outside any agent turn, so a failed hand-off is reported.
     if let Err(e) = dispatch(&next_chain, &message, &origin, AnsweredFor::Caller).await {
-        // A pause between steps is a stop, not a failure: the step already settled the chain as
-        // stopped and nothing was dispatched.
+        // A pause between steps is a stop, not a failure: nothing was dispatched.
         if !crate::launch::is_paused(&e) {
             fail(&next_chain, &e.to_string()).await;
         }
         return;
     }
-    // The hand-off is one transition: the next step's record is durable before this one is
-    // consumed, so a replay finds the next step instead of starting it twice.
+    // The next step's record is durable before this one is consumed, so a replay finds it.
     consume(chain).await;
 }
 
-/// What a step's turn came to: its answer, or none at all plus why. The one place the "hand the
-/// answer on, or end the chain" rule lives — whichever path ran the step: a worker round, a branch
-/// turn or a role turn. `conversation` is the session that produced the answer, whose recorded
-/// model and provider the transformation follows. A turn with no answer is a failure inside a chain,
-/// and `reason` is where the caller says why, so a generic sentence is never the only thing the
-/// owner learns.
+/// What a step's turn came to: its answer, or none plus why. `conversation` is the session that
+/// produced it; a turn with no answer is a chain failure, and `reason` says why.
 pub(crate) async fn settle(
     chain: &Chain,
     conversation: Option<&str>,
@@ -682,8 +605,8 @@ pub(crate) async fn settle(
 ) {
     match answer {
         Some(answer) if !answer.trim().is_empty() => {
-            // A step that asked for JSON hands JSON on; a transformation that fails forwards the
-            // whole answer, and a stop landing meanwhile is caught by `hand_on`.
+            // A JSON step hands JSON on; a failed transformation forwards the whole answer, and a
+            // stop meanwhile is caught by `hand_on`.
             let answer = crate::extract::answer_as_json(
                 chain.current.extract.as_ref(),
                 &crate::extract::StepContext {
@@ -701,8 +624,7 @@ pub(crate) async fn settle(
     }
 }
 
-/// The step is over: its durable record goes, and its conversation stops being a chain step, so
-/// nothing replays it and a later turn there is an ordinary turn again.
+/// The step is over: its record goes and its conversation stops being a chain step.
 async fn consume(chain: &Chain) {
     if let Err(e) = crate::jobs::delete_chain_step(&record_id(&chain.id, chain.step)).await {
         tracing::warn!(
@@ -722,12 +644,9 @@ async fn consume(chain: &Chain) {
     }
 }
 
-/// Deliver one message to the chain's caller, in the envelope the step running now already uses:
-/// a `<worker-report>` for a worker or a branch, a `<custom-role-message>` for a role. A step that
-/// never ran names the folder it would have worked in.
+/// Deliver one message to the caller in the envelope the step's addressee already uses.
 async fn deliver(chain: &Chain, message: &str) {
-    // The chain's own workspace is where a step that named no folder ran; when it no longer
-    // resolves, its durable address is the same answer in the form the envelope takes.
+    // An unresolvable chain workspace is named by its durable address instead.
     let origin = origin(chain).await.unwrap_or_else(|_| Workspace {
         name: chain.workspace.clone(),
         path: chain.workspace.clone(),
@@ -738,13 +657,11 @@ async fn deliver(chain: &Chain, message: &str) {
         .await;
 }
 
-/// The folder an envelope for `step` names and the workspace it belongs to: the step's own `place`
-/// when it names one, the folder the chain was moved to when it inherits one, else `origin` — the
-/// chain's own workspace, where the same delegation from the owner's Assistant runs. A folder that
-/// no longer resolves is named by its durable address instead.
+/// The folder an envelope names and its workspace: the step's `place`, else the inherited one, else
+/// `origin`.
 async fn step_place(step: &Step, chain: Option<&Chain>, origin: &Workspace) -> (String, String) {
     let inherited = chain.and_then(|chain| chain.inherited.as_deref());
-    // Its refusal is never shown — the durable address below is the answer — so the voice is moot.
+    // Its refusal is never shown — the durable address below is the answer.
     match place_of(step, inherited, Provenance::Named).await {
         Ok(Some(ws)) => (ws.path, ws.name),
         _ => match inherited_after(step, inherited.map(str::to_string)) {
@@ -754,7 +671,7 @@ async fn step_place(step: &Step, chain: Option<&Chain>, origin: &Workspace) -> (
     }
 }
 
-/// The one failure sentence a chain ends with: where in the chain it stopped, and why.
+/// The one failure sentence: where in the chain it stopped, and why.
 fn failure_message(position: &str, reason: &str) -> String {
     crate::prompt::substitute(
         &crate::prompt::load_prompt("chain_failure.md"),
@@ -762,9 +679,8 @@ fn failure_message(position: &str, reason: &str) -> String {
     )
 }
 
-/// End a chain with one step-numbered failure to its caller, in the envelope that step's own
-/// addressee uses today. A deliberate stop is the one ending that says nothing, and so is a chain
-/// whose caller asked for no delivery: its record carries the failure, and nothing is sent.
+/// End a chain with one step-numbered failure in the addressee's envelope; a stop or a caller that
+/// asked for no delivery says nothing.
 pub(crate) async fn fail(chain: &Chain, reason: &str) {
     if stopped(chain) {
         return;
@@ -777,9 +693,8 @@ pub(crate) async fn fail(chain: &Chain, reason: &str) {
     end_quietly(&chain.id).await;
 }
 
-/// End a chain whose work was stopped rather than failed — a step cut short by a workspace freeze.
-/// The one quiet ending besides the owner's own [`stop`]: the outcome is recorded so the chain does
-/// not read as running, its rows go, and the caller is told nothing, because nothing failed.
+/// End a chain whose work was stopped rather than failed: the outcome is recorded, the rows go, and
+/// the caller is told nothing.
 pub(crate) async fn stop_quietly(chain: &Chain) {
     crate::jobs::settle_record(
         &chain.id,
@@ -790,11 +705,8 @@ pub(crate) async fn stop_quietly(chain: &Chain) {
     end_quietly(&chain.id).await;
 }
 
-/// Abandon a chain step whose stored record cannot be read: nothing is ever handed on, and the
-/// caller gets the one failure wording — step-numbered when the record id still names the step.
-/// `step` is the address the step ran as, which decides the envelope; `record` is the id the value
-/// was read under, when it is known. Returns `false` for a value that is no unreadable chain step,
-/// so a caller can fall through to its ordinary path.
+/// Abandon a chain step whose record cannot be read: nothing is handed on and the caller gets the
+/// failure wording. `false` for a value that is no unreadable chain step.
 pub(crate) async fn abandon_unreadable(
     stored: &Stored,
     step: &Step,
@@ -804,8 +716,8 @@ pub(crate) async fn abandon_unreadable(
     if !stored.is_unreadable() {
         return false;
     }
-    // A round's row names the chain AND the step; a conversation's corrupt pointer names only the
-    // chain, and only when the value still says which.
+    // A round's row names the chain AND the step; a corrupt conversation pointer names only the
+    // chain.
     let named = record.and_then(crate::launch::record_parts);
     let chain_id = named
         .map(|(chain_id, _)| chain_id)
@@ -844,11 +756,9 @@ pub(crate) async fn abandon_unreadable(
     true
 }
 
-/// The one way a chain is torn down: its Running Agents group goes, every conversation of it is
-/// retired — so none resumes as an ordinary delegation whose answer would reach the owner — and its
-/// durable rows are dropped, so no step replays. Both halves run even when the first fails, and the
-/// first failure is the one returned. A chain that finishes normally is not torn down: its last step
-/// is consumed instead.
+/// Tear a chain down: its group goes, its conversations are retired so none resumes as an ordinary
+/// delegation, its rows dropped so no step replays. Both halves run; the first failure is returned.
+/// A chain that finishes normally is not torn down — its last step is consumed instead.
 async fn end(chain_id: &str) -> Result<()> {
     forget(chain_id);
     let retired = crate::jobs::retire_chain_sessions(chain_id)
@@ -874,11 +784,8 @@ async fn origin(chain: &Chain) -> Result<Workspace> {
         .ok_or_else(|| anyhow::anyhow!("the chain's folder '{}' no longer exists", chain.workspace))
 }
 
-/// Keep the chain visible in Running Agents for its whole life, including while a step waits in a
-/// conversation's queue: a run-lifetime marker on the chain's own group. It lives in a process
-/// global so it outlives the dispatch call, and is dropped when the chain ends or is stopped. The
-/// stop lock is held across the registration, so a dispatch racing a stop cannot re-create a group
-/// whose chain is already over.
+/// Keep the chain visible in Running Agents for its whole life, a queued step included: a marker on
+/// its group, in a global so it outlives the dispatch call, held under the stop lock.
 pub(crate) fn keep_visible(chain: &Chain) {
     let marks = STOPPED.lock().unwrap_poison();
     if marks.contains(&chain.id) {
@@ -898,16 +805,13 @@ pub(crate) fn keep_visible(chain: &Chain) {
         .insert(chain.id.clone(), guard);
 }
 
-/// The run-lifetime markers of the chains in flight, so the group stays visible between steps.
+/// The run-lifetime markers of the chains in flight.
 static CHAIN_VISIBLE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, crate::agent::registry::NonAgentCallGuard>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// The chains the owner stopped in this process. A stop drops the chain's records and retires its
-/// conversations, so a restart needs no mark; what still needs one is an envelope already sitting in
-/// a conversation's queue, which would otherwise run its whole turn and then report the chain's
-/// records as gone. A stop must stay stopped, so the mark has no deadline: it lives as long as the
-/// process, and a re-issued call for the same chain clears it.
+/// The chains the owner stopped in this process: only an already-queued envelope still needs the
+/// mark, so it has no deadline; a re-issue clears it.
 static STOPPED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
@@ -916,8 +820,8 @@ pub(crate) fn stopped(chain: &Chain) -> bool {
     STOPPED.lock().unwrap_poison().contains(&chain.id)
 }
 
-/// Record a deliberate stop, so a step still queued in a conversation is dropped when it comes up
-/// and the chain's group is never re-created. The mark has no deadline: a stop must stay stopped.
+/// Record a deliberate stop, so a queued step is dropped when it comes up. No deadline: a stop must
+/// stay stopped.
 fn mark_stopped(chain_id: &str) {
     STOPPED.lock().unwrap_poison().insert(chain_id.to_string());
 }
@@ -927,13 +831,10 @@ fn forget(chain_id: &str) {
     CHAIN_VISIBLE.lock().unwrap_poison().remove(chain_id);
 }
 
-/// Stop one chain: cancel the step running now, retire every conversation of it, drop its durable
-/// rows so no step replays, and deliver nothing further. A step still waiting in a conversation's
-/// queue is dropped when it comes up (see [`stopped`]). Another chain's step queued in the same
-/// conversation is untouched — the rows are found by the chain's own id, never by the conversation.
+/// Stop one chain: cancel the running step, retire its conversations, drop its rows so no step
+/// replays, deliver nothing. Another chain's step here is untouched ([`stopped`]).
 pub(crate) async fn stop(chain_id: &str) -> Result<()> {
-    // The mark keeps a step already queued from running, and keeps its group from coming back; the
-    // step running now is what still needs cancelling.
+    // The mark keeps a queued step from running; the step running now still needs cancelling.
     mark_stopped(chain_id);
     crate::agent::registry::AGENT_REGISTRY.cancel_by_parent_key(
         &crate::agent::registry::ParentKey::Chain(chain_id.to_string()),
@@ -978,7 +879,6 @@ mod tests {
         }
     }
 
-    /// The step, moved to the folder it names.
     fn named(mut step: Step, place: &str) -> Step {
         step.place = Some(place.to_string());
         step
@@ -1047,9 +947,8 @@ mod tests {
         );
     }
 
-    /// A field a stored record carries and this build does not know makes the whole record
-    /// unreadable, never silently reduced: a step that carried a schema must not come back as an
-    /// ordinary delegation returning prose.
+    /// An unknown field in a stored record makes the whole record unreadable: a schema step must
+    /// not come back as a delegation.
     #[test]
     fn an_unknown_field_makes_a_stored_record_unreadable() {
         let base = json!({
@@ -1121,8 +1020,7 @@ mod tests {
         );
     }
 
-    /// A schema that can be filled replaces the step's answer with the JSON document: the caller
-    /// receives JSON as the chain's final answer, and the prose is gone.
+    /// A fillable schema replaces the answer with the JSON document; the prose is gone.
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_schema_that_can_be_filled_replaces_the_answer() {
@@ -1175,8 +1073,8 @@ mod tests {
         crate::agent::message_router::unregister_agent(&admin);
     }
 
-    /// A step's answer goes straight on to the next step — never to the conversation that started
-    /// the chain — and the next step's durable record is written before it runs.
+    /// A step's answer goes on to the next step, never to the caller, and the next record is
+    /// written before it runs.
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn an_answer_goes_to_the_next_step_not_the_caller() {
@@ -1244,8 +1142,7 @@ mod tests {
         crate::agent::message_router::unregister_agent(&admin);
     }
 
-    /// The last step's answer comes back to the conversation the chain started in, in the envelope
-    /// that addressee already uses.
+    /// The last step's answer comes back in the envelope that addressee already uses.
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn the_last_answer_comes_back_to_the_conversation_that_started_it() {
@@ -1282,8 +1179,7 @@ mod tests {
         crate::agent::message_router::unregister_agent(&admin);
     }
 
-    /// A next step that cannot be dispatched (a role deleted since the chain was sent) fails the
-    /// chain, naming the step that could not run.
+    /// A next step that cannot be dispatched (a role deleted since) fails the chain.
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_step_that_cannot_be_dispatched_fails_the_chain() {
@@ -1356,8 +1252,8 @@ mod tests {
         );
         seed_step(&mine, &ws).await;
         seed_step(&theirs, &ws).await;
-        // A step still waiting in another conversation's queue has no `jobs` row yet — only its
-        // durable envelope. Stopping the chain must drop that too, and nothing of the other chain.
+        // A queued step has no `jobs` row yet — only its envelope. Stopping drops that too, and
+        // nothing of another chain.
         for chain in [&mine, &theirs] {
             let mut queued = chain.clone();
             queued.current = chain.next[0].clone();
@@ -1419,9 +1315,8 @@ mod tests {
         );
     }
 
-    /// A queued envelope is a step's record too: a chain whose only trace is the envelope waiting in
-    /// a conversation's queue is still in flight, and a role or branch step's conversation is a
-    /// record on its own.
+    /// A queued envelope is a record too: a chain whose only trace is the waiting envelope is still
+    /// in flight.
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_queued_envelope_or_a_conversation_keeps_a_chain_in_flight() {
@@ -1447,7 +1342,6 @@ mod tests {
             Some(false),
             "a chain nothing was written for is not in flight"
         );
-        // Only the queued envelope of step one exists.
         let job = crate::agent::message_router::AgentJob {
             content: "queued".to_string(),
             workspace_name: ws.name.clone(),
@@ -1492,8 +1386,6 @@ mod tests {
             Some(true),
             "a step's conversation is its record when it has no round of its own"
         );
-        // And it is what makes a replayed hand-off idempotent: the next step already has a record,
-        // so it is not dispatched a second time.
         assert_eq!(
             crate::jobs::chain_has_records(&chain.id, [2]).await,
             Some(true),
@@ -1504,9 +1396,8 @@ mod tests {
             .expect("retire the test's conversation");
     }
 
-    /// An unreadable chain ends once: the caller gets the one step-numbered failure, and every
-    /// conversation of the chain is retired so a sibling step's death cannot report the ending a
-    /// second time.
+    /// An unreadable chain ends once: the caller gets the failure and every conversation is
+    /// retired, so a sibling step's death cannot report it again.
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn an_unreadable_chain_ends_once_and_retires_its_conversations() {
@@ -1575,8 +1466,6 @@ mod tests {
         crate::agent::message_router::unregister_agent(&admin);
     }
 
-    /// A managed workspace over a real directory, stored the way production rows are: its
-    /// canonical path, named.
     async fn managed_workspace(dir: &str, name: &str) -> crate::Workspace {
         let path = crate::util::test::test_root().join(dir);
         std::fs::create_dir_all(&path).unwrap();
@@ -1586,7 +1475,6 @@ mod tests {
         crate::util::test::create_test_workspace(&canonical, name).await
     }
 
-    /// The folder the step running now works in, resolved the way [`dispatch`] resolves it.
     async fn worked_in(chain: &Chain) -> Option<Workspace> {
         place_of(
             &chain.current,
@@ -1597,8 +1485,8 @@ mod tests {
         .expect("the step's folder resolves")
     }
 
-    /// A chain stays in the folder it was moved to: a step that names none works in the folder the
-    /// nearest earlier step named, and the folder is handed on in the form that step takes.
+    /// A chain stays in the folder it was moved to: a step naming none works in the nearest earlier
+    /// named one.
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_step_that_names_no_folder_works_in_the_one_the_nearest_earlier_step_named() {
@@ -1610,7 +1498,6 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        // A worker takes the directory.
         let mut moved = chain(
             "folder_worker",
             "personal:admin",
@@ -1641,8 +1528,8 @@ mod tests {
         assert_eq!(ws.path, managed.path);
     }
 
-    /// A chain whose step would inherit a folder it cannot work in at all is refused whole, before
-    /// anything runs, naming the step, the folder and why that step cannot work there.
+    /// A chain whose step would inherit a folder it cannot work in is refused whole before anything
+    /// runs.
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn an_inherited_folder_a_step_cannot_work_in_refuses_the_chain_whole() {
@@ -1680,8 +1567,8 @@ mod tests {
         );
     }
 
-    /// A chain recorded before a step could hand its folder on still reads, and keeps today's
-    /// folders for the steps it has left: the folder it never recorded is not invented.
+    /// A chain recorded before a step could hand its folder on still reads, keeping today's folders
+    /// for the rest.
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_chain_recorded_before_a_step_handed_its_folder_on_keeps_todays_folders() {
@@ -1713,8 +1600,8 @@ mod tests {
         );
     }
 
-    /// Run [`start`] the way the COMMAND LINE does: the marker only [`crate::cli::instance`] sets,
-    /// with the owner's own identity and no agent session behind it.
+    /// Run [`start`] the way the command line does: [`crate::cli::instance`]'s marker, the owner's
+    /// identity, no agent session.
     async fn start_from_the_command_line(chain: &Chain, ws: &crate::Workspace) -> Result<String> {
         crate::agent::CURRENT_TOOL_COMMAND_LINE
             .scope(true, async {
@@ -1744,8 +1631,8 @@ mod tests {
             .expect("the record's own creation")
     }
 
-    /// A chain started from the command line opens the record its own id answers, before step one
-    /// leaves; a re-issue while it is in flight reports that same run and leaves the record alone.
+    /// A command-line chain opens the record its id answers before step one leaves; a re-issue in
+    /// flight reports that run.
     #[tokio::test]
     #[serial_test::serial(drain, handover_records)]
     async fn a_command_line_chain_opens_its_own_record() {
@@ -1829,8 +1716,8 @@ mod tests {
         );
     }
 
-    /// The final answer is the chain's outcome: `settle` completes the record with the answer, and
-    /// with the shape it came back in.
+    /// The final answer is the chain's outcome: `settle` completes the record with it, and the
+    /// shape it came back in.
     #[tokio::test]
     #[serial_test::serial(drain, handover_records)]
     async fn the_chains_final_answer_completes_its_record() {
@@ -1860,8 +1747,8 @@ mod tests {
         start_from_the_command_line(&chain, &ws)
             .await
             .expect("the chain starts");
-        // The final answer IS the step's conversation's last assistant message: the record names
-        // that conversation and reads the answer from it.
+        // The final answer IS the conversation's last assistant message, which the record names and
+        // reads it from.
         let conversation =
             crate::address::AgentAddress::worker_branch("recorded_final_one".to_owned()).id();
         crate::util::test::seed_session_row(
@@ -1898,9 +1785,8 @@ mod tests {
         crate::agent::message_router::unregister_agent(&admin);
     }
 
-    /// A step that would start on a frozen workspace ends its chain quietly: the owner asked for the
-    /// pause, so nothing failed — the record says stopped — and the caller learns the step never
-    /// started instead of waiting for an answer that cannot come.
+    /// A step that would start on a frozen workspace ends its chain quietly: the record says
+    /// stopped, and the caller learns the step never started.
     #[serial_test::serial]
     #[tokio::test]
     async fn a_step_on_a_frozen_workspace_ends_the_chain_stopped() {

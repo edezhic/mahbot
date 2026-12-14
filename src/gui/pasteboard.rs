@@ -1,19 +1,13 @@
-//! Clipboard attachments for the desktop chat composer.
-//!
-//! Iced's clipboard is text-only, so copied files and image data are read through NSPasteboard on
-//! macOS — the only way to the rest. Where no attachment can be read (another platform, or off the
-//! main thread) the composer states that plainly ([`UNSUPPORTED`]): an empty clipboard cannot be
-//! told apart from one this platform cannot read, so the notice names the capability. Dropped files
-//! keep working there through winit.
+//! Clipboard attachments for the desktop chat composer: Iced's clipboard is text-only, so copied
+//! files and images come through NSPasteboard on macOS; elsewhere the composer says so.
 
 use super::attachment::Attachment;
 
-/// Shown when this platform cannot read attachment content from the clipboard at all.
 pub(crate) const UNSUPPORTED: &str = "Reading copied files or images from the clipboard is not available on this platform. Drag the file onto the chat instead.";
 
 #[cfg(target_os = "macos")]
 pub(crate) fn can_read() -> bool {
-    // Read on the main thread only — the one place this app touches AppKit.
+    // Main thread only: the one place this app touches AppKit.
     objc2::MainThreadMarker::new().is_some()
 }
 
@@ -22,7 +16,6 @@ pub(crate) const fn can_read() -> bool {
     false
 }
 
-/// The clipboard's copied files, in paste order, and the names the size cap turned away.
 #[cfg(target_os = "macos")]
 pub(crate) fn read_files() -> (Vec<Attachment>, Vec<String>) {
     if !can_read() {
@@ -36,8 +29,7 @@ pub(crate) const fn read_files() -> (Vec<Attachment>, Vec<String>) {
     (Vec::new(), Vec::new())
 }
 
-/// The clipboard's image data as PNG: `None` when it holds none, and the warning for an image past
-/// the size cap.
+/// The clipboard's image as PNG, or the warning for one past the size cap.
 #[cfg(target_os = "macos")]
 pub(crate) fn read_image() -> Result<Option<Attachment>, String> {
     if !can_read() {
@@ -47,13 +39,11 @@ pub(crate) fn read_image() -> Result<Option<Attachment>, String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-#[expect(clippy::unnecessary_wraps)] // one signature; only the macOS arm refuses
+#[expect(clippy::unnecessary_wraps)] // one signature; only macOS refuses
 pub(crate) const fn read_image() -> Result<Option<Attachment>, String> {
     Ok(None)
 }
 
-/// Copied file URLs on the pasteboard, in paste order; [`super::attachment::intake`] decides about
-/// the rest.
 #[cfg(target_os = "macos")]
 fn files(pasteboard: &objc2_app_kit::NSPasteboard) -> (Vec<Attachment>, Vec<String>) {
     use objc2::ClassType;
@@ -63,14 +53,12 @@ fn files(pasteboard: &objc2_app_kit::NSPasteboard) -> (Vec<Attachment>, Vec<Stri
     use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSURL};
 
     let classes = NSArray::from_slice(&[NSURL::class()]);
-    // SAFETY: an NSNumber is an AnyObject; the dictionary only carries it as
-    // the reading option's value.
+    // SAFETY: an NSNumber is an AnyObject, carried here as the option's value.
     let only_files = unsafe { Retained::cast_unchecked::<AnyObject>(NSNumber::new_bool(true)) };
-    // SAFETY: the framework defines this type key before any pasteboard read.
+    // SAFETY: the framework defines this key before any pasteboard read.
     let only_file_urls_key = unsafe { NSPasteboardURLReadingFileURLsOnlyKey };
     let options = NSDictionary::from_retained_objects(&[only_file_urls_key], &[only_files]);
-    // SAFETY: the class array and the options dictionary match what the
-    // selector documents, and both outlive the call.
+    // SAFETY: both arguments match the selector's contract and outlive it.
     let Some(objects) =
         (unsafe { pasteboard.readObjectsForClasses_options(&classes, Some(&options)) })
     else {
@@ -84,14 +72,13 @@ fn files(pasteboard: &objc2_app_kit::NSPasteboard) -> (Vec<Attachment>, Vec<Stri
     super::attachment::intake(paths)
 }
 
-/// The clipboard's image, converted to PNG: the PNG flavour, then TIFF, then a pasteboard-backed
-/// `NSImage` — whichever the copying application offered.
+/// The clipboard's image as PNG, whichever flavour the copier offered.
 #[cfg(target_os = "macos")]
 fn image(pasteboard: &objc2_app_kit::NSPasteboard) -> Result<Option<Attachment>, String> {
     use objc2::AnyThread;
     use objc2_app_kit::{NSImage, NSPasteboardTypePNG, NSPasteboardTypeTIFF};
 
-    // SAFETY: the framework defines both type keys before any pasteboard read.
+    // SAFETY: both type keys exist before any pasteboard read.
     let (png_type, tiff_type) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
     let png = pasteboard
         .dataForType(png_type)
@@ -120,8 +107,7 @@ fn png_from_tiff(data: &objc2_foundation::NSData) -> Option<Vec<u8>> {
 
     let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), data)?;
     let properties = NSDictionary::new();
-    // SAFETY: the properties dictionary is empty, which the selector accepts as
-    // "no representation options".
+    // SAFETY: an empty properties dictionary is the selector's "no options".
     let png =
         unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties) }?;
     Some(png.to_vec())

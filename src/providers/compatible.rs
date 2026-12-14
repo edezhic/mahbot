@@ -1,6 +1,5 @@
-//! Generic OpenAI-compatible provider.
-//! Most LLM APIs follow the same `/v1/chat/completions` format.
-//! This module provides a single implementation that works for all of them.
+//! Generic OpenAI-compatible provider: one implementation for every API that speaks the
+//! `/v1/chat/completions` format.
 
 use crate::providers::reasoning;
 use crate::providers::{ScopedCallError, ensure_chat_completions_url, provider_routing_json};
@@ -28,17 +27,14 @@ pub(crate) struct OpenAiCompatibleProvider {
     credential: Option<String>,
 
     extra_headers: std::collections::HashMap<String, String>,
-    /// Cached HTTP client shared by warmup and scoped calls: NO total
-    /// request timeout — the 600 s idle timeout is the only bound for chats.
-    /// Initialized lazily on first `http_client()` call.
+    /// Shared client for warmup and scoped calls: no total request timeout — the 600 s idle timeout
+    /// is a chat's only bound.
     http_client: OnceLock<Client>,
 }
 
 impl OpenAiCompatibleProvider {
-    /// Total timeout for the warmup request ONLY. Chat requests have NO total
-    /// timeout — the 600 s idle timeout (crate::retry::DEFAULT_IDLE_TIMEOUT)
-    /// is their only bound; this constant exists so a warmup against an
-    /// unreachable endpoint cannot hang the warmup indefinitely.
+    /// Total timeout for warmup ONLY: a chat has none (600 s idle is its only bound), so an
+    /// unreachable endpoint cannot hang warmup forever.
     const WARMUP_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 
     #[must_use]
@@ -61,9 +57,8 @@ impl OpenAiCompatibleProvider {
         self
     }
 
-    /// Build the shared HTTP client: no total request timeout — the 600 s
-    /// idle timeout is the only bound for chats. 10 s connect timeout, the caller's fixed headers
-    /// and the product's own `User-Agent` as default headers.
+    /// Shared HTTP client: no total request timeout (600 s idle is a chat's only bound), 10 s
+    /// connect timeout, caller's headers and the product `User-Agent`.
     fn build_client(&self) -> Client {
         crate::util::http::install_crypto_provider();
         Client::builder()
@@ -73,9 +68,8 @@ impl OpenAiCompatibleProvider {
             .expect("Failed to build HTTP client — check TLS/network configuration")
     }
 
-    /// The headers every request from this client carries: the product's [`USER_AGENT`] and the
-    /// caller's fixed ones (the title and referrer OpenRouter reads). An unusable name or value in
-    /// the caller's set is skipped rather than failing the client.
+    /// Product [`USER_AGENT`] plus the caller's fixed headers (the title and referrer OpenRouter
+    /// reads); an unusable caller header is skipped, not fatal.
     ///
     /// [`USER_AGENT`]: crate::util::http::USER_AGENT
     fn default_headers(&self) -> HeaderMap {
@@ -96,8 +90,8 @@ impl OpenAiCompatibleProvider {
         headers
     }
 
-    /// Shared pool for warmup + scoped calls, no total timeout; warmup
-    /// bounds itself per-request via [`Self::WARMUP_TOTAL_TIMEOUT`].
+    /// Shared pool for warmup + scoped calls; warmup bounds itself per-request via
+    /// [`Self::WARMUP_TOTAL_TIMEOUT`].
     fn http_client(&self) -> &Client {
         self.http_client.get_or_init(|| self.build_client())
     }
@@ -122,15 +116,12 @@ struct ApiChatResponse {
     choices: Vec<Choice>,
     #[serde(default)]
     usage: Option<UsageInfo>,
-    /// Telemetry fields below are permissive (`opt_field`): a present-but-
-    /// wrong-typed value yields NULL instead of failing the envelope parse —
-    /// telemetry must never break the request path.
+    /// Telemetry fields are permissive (`opt_field`): a wrong-typed value yields NULL instead of
+    /// failing the envelope parse — telemetry never breaks the request path.
     #[serde(default, deserialize_with = "opt_field")]
     system_fingerprint: Option<String>,
-    /// Serving upstream provider — OpenRouter's top-level response field
-    /// (undocumented in the API reference; read by OpenRouter's own SDK) and
-    /// present on cache hits too, where `openrouter_metadata` is stripped. NULL
-    /// when the provider omits it.
+    /// Serving upstream provider: OpenRouter's top-level field (undocumented in the API reference)
+    /// that survives cache hits, where `openrouter_metadata` is stripped; NULL when omitted.
     #[serde(default, deserialize_with = "opt_field")]
     provider: Option<String>,
 }
@@ -144,25 +135,23 @@ struct UsageInfo {
     /// OpenRouter-normalized shape: `usage.prompt_tokens_details.cached_tokens`.
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
-    /// DeepSeek-native shape: `usage.prompt_cache_hit_tokens` /
-    /// `usage.prompt_cache_miss_tokens` (sum equals `prompt_tokens`).
+    /// DeepSeek shape: `usage.prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` (sum equals
+    /// `prompt_tokens`).
     #[serde(default)]
     prompt_cache_hit_tokens: Option<u64>,
     #[serde(default)]
     prompt_cache_miss_tokens: Option<u64>,
-    /// Billed cost from `usage.cost` — the invoice amount (OpenRouter-only).
+    /// Invoice amount from `usage.cost` (OpenRouter-only).
     #[serde(default, deserialize_with = "opt_field")]
     cost: Option<f64>,
-    /// Raw cost breakdown (OpenRouter only); any JSON value is accepted.
-    /// `opt_field`-protected: a pathological value (e.g. `1e999`, which
-    /// serde_json rejects as out of range) must not fail the envelope parse.
+    /// Raw cost breakdown (OpenRouter only); `opt_field`-protected so a pathological value (e.g.
+    /// `1e999`, out of range for serde_json) cannot fail the envelope parse.
     #[serde(default, deserialize_with = "opt_field")]
     cost_details: Option<serde_json::Value>,
 }
 
-/// Permissive deserializer for optional telemetry fields: a present value of
-/// the wrong type (provider shape drift) yields `None` instead of failing the
-/// whole envelope parse. Missing and `null` also yield `None`.
+/// Permissive deserializer for optional telemetry: a wrong type (shape drift), a missing field and
+/// `null` all yield `None`.
 #[allow(
     clippy::unnecessary_wraps,
     reason = "Result is the deserialize_with contract"
@@ -194,10 +183,9 @@ struct Choice {
 struct ResponseMessage {
     #[serde(default)]
     content: Option<String>,
-    /// Reasoning/thinking models (e.g. Qwen3, GLM-4) may return their output
-    /// in `reasoning_content` instead of `content`. Preserved on the response
-    /// for replay/display — never promoted into visible text (see
-    /// [`effective_content_optional`](Self::effective_content_optional)).
+    /// Reasoning/thinking models (e.g. Qwen3, GLM-4) may return their output in `reasoning_content`
+    /// instead of `content`. Preserved on the response for replay/display — never promoted into
+    /// visible text (see [`effective_content_optional`](Self::effective_content_optional)).
     #[serde(default)]
     reasoning_content: Option<String>,
     #[serde(default)]
@@ -209,15 +197,12 @@ struct ResponseMessage {
 }
 
 impl ResponseMessage {
-    /// Extract the model's visible text content, stripping `<think>...</think>`
-    /// blocks that some models (e.g. `MiniMax`) embed inline in `content`.
+    /// Visible text, with the ` thinking...</think>` blocks some models embed inline stripped.
     ///
-    /// There is NO reasoning fallback here: a reasoning-only response (empty
-    /// content, no tool calls) stays empty so the agent loop can classify the
-    /// class early and recover via bounded continuation (see
-    /// [`crate::agent::Agent::recover_reasoning_only_stop`]) instead of
-    /// surfacing chain-of-thought as the visible answer. Reasoning fields are
-    /// preserved separately on the response for replay and display.
+    /// No reasoning fallback: a reasoning-only response stays empty so the agent loop classifies it
+    /// early and recovers via bounded continuation
+    /// ([`crate::agent::Agent::recover_reasoning_only_stop`]) instead of surfacing
+    /// chain-of-thought; reasoning fields are kept separately for replay and display.
     fn effective_content_optional(&self) -> Option<String> {
         self.content
             .as_ref()
@@ -251,8 +236,7 @@ struct ApiToolCall {
     parameters: Option<serde_json::Value>,
 }
 
-/// Resolve tool-call name from `function.name` or top-level `name`.
-/// Returns the first non-empty name, or `None` if both are absent/empty.
+/// First non-empty of `function.name` and top-level `name`.
 #[must_use]
 fn resolve_tool_call_name(
     function_name: Option<&str>,
@@ -264,9 +248,8 @@ fn resolve_tool_call_name(
         .map(String::from)
 }
 
-/// Resolve tool-call arguments from `function.arguments`, top-level `arguments`,
-/// or the `parameters` field (DeepSeek compatibility where arguments arrive as an object).
-/// Returns the first non-empty arguments string, or `None` if all are absent/empty.
+/// First non-empty of `function.arguments`, top-level `arguments` and `parameters` (DeepSeek sends
+/// an object there).
 #[must_use]
 fn resolve_tool_call_arguments(
     function_arguments: Option<&str>,
@@ -279,12 +262,10 @@ fn resolve_tool_call_arguments(
     if let Some(args) = direct_arguments.filter(|a| !a.is_empty()) {
         return Some(args.to_string());
     }
-    // Compatibility: Some providers return parameters as object instead of string
     parameters.and_then(|params| serde_json::to_string(params).ok())
 }
 
 impl ApiToolCall {
-    /// Extract function name with fallback logic for various provider formats
     fn function_name(&self) -> Option<String> {
         resolve_tool_call_name(
             self.function.as_ref().and_then(|f| f.name.as_deref()),
@@ -292,7 +273,6 @@ impl ApiToolCall {
         )
     }
 
-    /// Extract arguments with fallback logic and type conversion
     fn function_arguments(&self) -> Option<String> {
         resolve_tool_call_arguments(
             self.function.as_ref().and_then(|f| f.arguments.as_deref()),
@@ -319,8 +299,8 @@ struct NativeMessage {
     tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<ApiToolCall>>,
-    /// Raw reasoning content from thinking models; pass-through for providers
-    /// that require it in assistant tool-call history messages.
+    /// Raw reasoning content from thinking models; pass-through for providers that require it in
+    /// assistant tool-call history messages.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -330,12 +310,10 @@ struct NativeMessage {
 }
 
 impl NativeMessage {
-    /// Rewrite every text channel this message can carry, so a model control token that reached
-    /// the session history — a reply, a tool result, replayed reasoning — never leaves the product.
-    ///
-    /// `ImageUrl` payloads are deliberately untouched: they are base64 data URIs, not text a model
-    /// can inject a token into. A tool call's `arguments` is a JSON *string*; the replacement is
-    /// plain ASCII, so rewriting inside it leaves the string valid JSON.
+    /// Rewrite every text channel this message carries, so a control token that reached the session
+    /// history — a reply, a tool result, replayed reasoning — never leaves the product. `ImageUrl`
+    /// payloads are untouched (base64 data URIs, not text a model injects into); a tool call's
+    /// `arguments` is a JSON *string*, and the plain-ASCII replacement keeps it valid JSON.
     fn neutralize(&mut self) {
         match &mut self.content {
             Some(MessageContent::Text(text)) => control_token::neutralize_in_place(text),
@@ -374,13 +352,11 @@ impl NativeMessage {
 }
 
 impl ChatCompletionRequest {
-    /// Neutralize every free-text channel in the outbound body: message content, tool-call
-    /// arguments, replayed reasoning, and the whole tool catalogue. The catalogue goes through
-    /// [`control_token::neutralize_json`] rather than a per-field walk, so a tool `description`
-    /// and every string in its `parameters` schema are covered even when the schema shape drifts.
-    ///
-    /// `model`, `tool_choice` and the flattened `extra` map are deliberately untouched: they are
-    /// config-derived identifiers and enum values, never text a model wrote.
+    /// Neutralize every free-text channel in the outbound body: content, tool-call arguments,
+    /// replayed reasoning and the whole tool catalogue — the last through
+    /// [`control_token::neutralize_json`], so a `description` and every string in its `parameters`
+    /// schema are covered even when the shape drifts. `model`, `tool_choice` and `extra` are
+    /// config-derived, never text a model wrote.
     #[must_use]
     fn neutralized(mut self) -> Self {
         for message in &mut self.messages {
@@ -395,25 +371,14 @@ impl ChatCompletionRequest {
     }
 }
 
-/// Parse `[IMAGE:…]` markers from content, returning cleaned text and extracted
-/// native image payloads.
+/// Parse `[IMAGE:…]` markers into cleaned text plus native image payloads.
 ///
-/// Uses the shared [`MEDIA_MARKER_RE`](crate::channels::MEDIA_MARKER_RE) to find markers.
-/// Only data-URI payloads that decode to a jpeg/png/webp raster are extracted
-/// (and stripped from the cleaned text) — those become [`MessagePart::ImageUrl`].
-/// The decode-validated
-/// [`is_native_data_uri`](crate::channels::contract::media_target::is_native_data_uri) gate is
-/// used directly rather than the shared
+/// Only data-URI payloads decoding to a jpeg/png/webp raster become [`MessagePart::ImageUrl`] and
+/// are stripped — gated by the decode-validated
+/// [`is_native_data_uri`](crate::channels::contract::media_target::is_native_data_uri), because
 /// [`classify_media_image_target`](crate::channels::contract::media_target::classify_media_image_target)
-/// because that classifier would read a local file during request serialization,
-/// whereas here an inline data-URI raster is the only accepted payload and a
-/// local path / remote-URL marker must stay as prose text.
-/// Remote-URL IMAGE markers are NOT extracted (the provider cannot reliably
-/// download them, so they are never sent as an image part); they stay as inert
-/// literal text in the cleaned output, exactly like non-native IMAGE markers
-/// (local paths, prose, placeholders). Fake/truncated data URIs, empty
-/// `[IMAGE:]`, and non‑IMAGE markers (e.g. `[AUDIO:…]`) are likewise left
-/// untouched in the cleaned text.
+/// would read a local file during serialization. Remote URLs, local paths, prose, fake or truncated
+/// data URIs and empty `[IMAGE:]` stay inert text.
 #[must_use]
 fn parse_image_markers(content: &str) -> (String, Vec<String>) {
     let mut refs: Vec<String> = Vec::new();
@@ -430,8 +395,7 @@ fn parse_image_markers(content: &str) -> (String, Vec<String>) {
                 // Native IMAGE payloads are stripped — they become image parts.
                 String::new()
             } else {
-                // Non-native IMAGE markers, and every AUDIO/VIDEO/FILE marker,
-                // stay verbatim.
+                // Non-native IMAGE markers, and every AUDIO/VIDEO/FILE marker, stay verbatim.
                 caps.get_match().as_str().to_string()
             }
         })
@@ -460,16 +424,9 @@ struct ImageUrlPart {
     url: String,
 }
 
-/// Convert a role+content pair into the appropriate [`MessageContent`] variant.
-///
-/// Only [`ChatRole::User`] content gets native image payloads (data URIs that
-/// decode to a real jpeg/png/webp raster) parsed into
-/// [`MessagePart::ImageUrl`] entries alongside the cleaned text; every other
-/// role is returned as [`MessageContent::Text`] verbatim. Remote http(s) IMAGE
-/// markers are never injected (they stay as literal text); prose/path markers
-/// and fake/truncated data URIs also stay in the text.
-///
-/// This conversion is the only place marker parsing lives.
+/// Convert a role+content pair into the right [`MessageContent`] variant: only a user turn gets
+/// native image payloads beside the cleaned text; every other role is [`MessageContent::Text`]
+/// verbatim. This conversion is the only place marker parsing lives.
 fn to_message_content(role: ChatRole, content: &str) -> MessageContent {
     if role != ChatRole::User {
         return MessageContent::Text(content.to_string());
@@ -527,10 +484,9 @@ impl OpenAiCompatibleProvider {
         messages
             .iter()
             .map(|message| {
-                // Shared fields extracted from a `DecodedNativeHistoryMessage` used
-                // to build provider-native message types.
-                // Tool calls are returned as `Vec<ToolCall>` so each provider can convert them
-                // to its own tool-call type.
+                // Shared fields extracted from a `DecodedNativeHistoryMessage` used to build
+                // provider-native message types. Tool calls are returned as `Vec<ToolCall>` so each
+                // provider can convert them to its own tool-call type.
                 let decoded = crate::session::decode_native_history_message(message);
                 let Some((role, content, tool_call_id, tool_calls, reasoning)) =
                     decoded.map(|msg| match msg {
@@ -596,11 +552,11 @@ impl OpenAiCompatibleProvider {
                 let content = match (&content, has_reasoning, has_tool_calls) {
                     (Some(s), _, _) => Some(MessageContent::Text(s.clone())),
                     (None, true, true) => Some(MessageContent::Null),
-                    // Backstop: a tool-call-less assistant turn must always
-                    // carry string content — an omitted field 400s on some providers.
+                    // Backstop: a tool-call-less assistant turn must always carry string content —
+                    // an omitted field 400s on some providers.
                     (None, _, false) => Some(MessageContent::Text(String::new())),
-                    // Tool-call frames keep today's wire shape (null with
-                    // reasoning, omitted without).
+                    // Tool-call frames keep today's wire shape (null with reasoning, omitted
+                    // without).
                     (None, false, true) => None,
                 };
                 NativeMessage {
@@ -617,7 +573,8 @@ impl OpenAiCompatibleProvider {
     }
 }
 
-/// Parse tool-call arguments JSON with repair fallback and fallback to empty object on parse failure.
+/// Parse tool-call arguments JSON with repair fallback and fallback to empty object on parse
+/// failure.
 #[must_use]
 fn parse_tool_call_arguments(name: &str, arguments: &str) -> serde_json::Value {
     serde_json::from_str(arguments).unwrap_or_else(|parse_err| {
@@ -639,10 +596,8 @@ fn parse_tool_call_arguments(name: &str, arguments: &str) -> serde_json::Value {
     })
 }
 
-/// Shared helper to build a [`ProviderToolCall`] from parsed API tool-call data.
-///
-/// Delegates argument parsing to [`parse_tool_call_arguments`], which handles
-/// JSON parsing with repair fallback, and generates a fallback ID when none is provided.
+/// Build a [`ProviderToolCall`] from parsed API data, delegating argument parsing and inventing an
+/// id when the provider sent none.
 #[must_use]
 fn make_provider_tool_call(id: Option<String>, name: String, arguments: &str) -> ProviderToolCall {
     let arguments = parse_tool_call_arguments(&name, arguments);
@@ -653,13 +608,8 @@ fn make_provider_tool_call(id: Option<String>, name: String, arguments: &str) ->
     }
 }
 
-/// Normalize provider-reported cache tokens into `(cached, miss)`.
-///
-/// OpenRouter reports only the hit side (`prompt_tokens_details.cached_tokens`;
-/// the miss side is computed as `prompt_tokens − cached`), while DeepSeek
-/// reports both sides natively (`prompt_cache_hit_tokens` /
-/// `prompt_cache_miss_tokens`). Native miss wins; otherwise the computed
-/// miss is used when both operands are known.
+/// Normalize provider cache tokens into `(cached, miss)`: OpenRouter reports only the hit side, the
+/// miss being `prompt_tokens − cached`; DeepSeek reports both and its native miss wins.
 #[must_use]
 fn normalize_cache_tokens(
     cached_tokens: Option<u64>,
@@ -676,8 +626,8 @@ fn normalize_cache_tokens(
 }
 
 impl OpenAiCompatibleProvider {
-    /// `finish_reason`, `upstream_provider`, `system_fingerprint` are three
-    /// consecutive `Option<String>`s — keep call sites in envelope order.
+    /// `finish_reason`, `upstream_provider`, `system_fingerprint` are three consecutive
+    /// `Option<String>`s — keep call sites in envelope order.
     fn parse_native_response(
         message: ResponseMessage,
         usage: Option<ProviderUsage>,
@@ -713,9 +663,9 @@ impl OpenAiCompatibleProvider {
         }
     }
 
-    /// Shared success tail of [`Provider::chat_scoped`]: usage mapping (incl.
-    /// provider-reported cache tokens), first-choice extraction,
-    /// native-response parsing, and the tool-turn debug log.
+    /// Shared success tail of [`Provider::chat_scoped`]: usage mapping (incl. provider-reported
+    /// cache tokens), first-choice extraction, native-response parsing, and the tool-turn debug
+    /// log.
     fn finalize_response(
         &self,
         model: &str,
@@ -768,15 +718,12 @@ impl OpenAiCompatibleProvider {
         Ok(result)
     }
 
-    /// Build the HTTP request for [`Provider::chat_scoped`].
-    /// This function itself is synchronous; the caller sends the request asynchronously.
-    ///
-    /// The request payload is fixed; timeout semantics live with the caller
-    /// (chat has no total timeout, warmup applies a per-request timeout).
+    /// Build the HTTP request for [`Provider::chat_scoped`] (synchronous; the caller sends it and
+    /// owns timeouts).
     ///
     /// Every text channel passes through [`ChatCompletionRequest::neutralized`] here — the single
-    /// outbound boundary. The substitution is deterministic and idempotent, so the retry ladder's
-    /// byte-identical-prefix / prompt-cache guarantee (see the [`crate::retry`] module docs) holds.
+    /// outbound boundary — and the substitution is deterministic and idempotent, so the retry
+    /// ladder's byte-identical prefix (see [`crate::retry`]) holds.
     fn build_http_request_with_client(
         &self,
         client: &Client,
@@ -787,25 +734,19 @@ impl OpenAiCompatibleProvider {
 
         let mut extra = serde_json::Map::new();
 
-        // OpenRouter provider preferences — OpenRouter-only:
-        // the block has no meaning outside OpenRouter, so it is never sent to
-        // custom endpoints. It carries exactly the one provider this call is pinned to, with
-        // fallbacks disabled, and is only assembled when one is set.
+        // OpenRouter provider preferences — OpenRouter-only: the block has no meaning outside
+        // OpenRouter, so it is never sent to custom endpoints. It carries exactly the one provider
+        // this call is pinned to, with fallbacks disabled, and is only assembled when one is set.
         if crate::config::is_default_endpoint(&self.base_url)
             && let Some(provider) = request.provider.as_deref().and_then(provider_routing_json)
         {
             extra.insert("provider".to_string(), provider);
         }
 
-        // Reasoning effort — model-family-aware for custom endpoints.
-        // The default OpenRouter endpoint stays byte-identical: the effort
-        // passes through unchanged. OpenRouter silently ignores parameters
-        // absent from a model's supported-parameters list (accepted but never
-        // forwarded), so a model without `reasoning_effort` support simply
-        // runs its own default — no per-model gating here, and requests can
-        // never break on it. Custom endpoints get the family's
-        // native field/value vocabulary (e.g. Ollama 400s on `xhigh`), so
-        // reasoning works by default on self-hosted servers too.
+        // Reasoning effort, family-aware for custom endpoints. The default endpoint stays
+        // byte-identical: OpenRouter ignores parameters a model does not list, so no per-model
+        // gating is needed and a request never breaks. Custom endpoints get the family's native
+        // field/value vocabulary (Ollama 400s on `xhigh`).
         match reasoning_fields_for_request(
             &self.base_url,
             &request.model,
@@ -839,10 +780,9 @@ impl OpenAiCompatibleProvider {
         self.attach_auth_header(builder)
     }
 
-    /// Attach `x-opencode-session` when the request goes to the OpenCode gateway, carrying the
-    /// conversation's stored identifier — the same value on every request of that conversation: the
-    /// first, each retry, and the summarisation of it. A request with no metadata at all carries no
-    /// header rather than an invented one.
+    /// Attach `x-opencode-session` for the OpenCode gateway, carrying the conversation's stored
+    /// identifier — the same value on the first request, every retry and the summarisation. No
+    /// metadata at all means no header, never an invented one.
     fn attach_session_header(
         &self,
         builder: RequestBuilder,
@@ -859,8 +799,8 @@ impl OpenAiCompatibleProvider {
         }
     }
 
-    /// Attach the `Authorization: Bearer` header if a credential is configured.
-    /// Returns the builder (with or without the header added) for chaining.
+    /// Attach the `Authorization: Bearer` header if a credential is configured. Returns the builder
+    /// (with or without the header added) for chaining.
     fn attach_auth_header(&self, mut builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(ref credential) = self.credential {
             builder = builder.header("Authorization", format!("Bearer {credential}"));
@@ -871,15 +811,12 @@ impl OpenAiCompatibleProvider {
 
 // The OpenCode gateway's session header
 
-/// The header the OpenCode gateway refuses a request without (HTTP 400, `MissingSessionID`). Its
-/// value keys the gateway's caching and routing, so it must stay the same for one conversation and
-/// differ between conversations.
+/// The header the gateway refuses a request without (HTTP 400, `MissingSessionID`); its value keys
+/// the gateway's caching and routing, so it stays fixed per conversation and differs between them.
 const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
-/// Whether an endpoint is the OpenCode gateway. Matched by host, never by path: the gateway's
-/// documentation names several path shapes for one service — the pay-as-you-go base
-/// (`/inference/openai/v1`), the Go base (`/inference/go/openai/v1`) and the older `/zen` paths —
-/// so a path match would leave the header off for a shape this build does not know.
+/// Whether an endpoint is the OpenCode gateway: matched by host, never by path, because one service
+/// has several documented path shapes (`/inference/openai/v1`, `/inference/go/openai/v1`, `/zen`).
 fn is_opencode_endpoint(endpoint: &str) -> bool {
     url::Url::parse(endpoint)
         .ok()
@@ -887,12 +824,9 @@ fn is_opencode_endpoint(endpoint: &str) -> bool {
         .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
 }
 
-/// The conversation identity as an outbound header value: the stored bytes, unchanged.
-///
-/// A header value carries every byte above 0x1F except 0x7F, so a stored identifier — a non-ASCII
-/// account name included — travels as itself. A control byte is the one thing a header cannot
-/// carry, and it is percent-encoded rather than dropped: a reversible transport encoding, so the
-/// identity on the wire is still the stored one.
+/// The conversation identity as a header value: the stored bytes unchanged, since a header carries
+/// every byte above 0x1F except 0x7F. A control byte is percent-encoded — a reversible transport
+/// encoding — rather than dropped.
 fn session_header_value(conversation: &str) -> HeaderValue {
     let mut value = Vec::with_capacity(conversation.len());
     for byte in conversation.bytes() {
@@ -907,8 +841,7 @@ fn session_header_value(conversation: &str) -> HeaderValue {
 
 // Model-family reasoning translation for custom endpoints
 
-/// Reasoning-field outcome for a chat-completions request after
-/// model-family translation.
+/// Reasoning-field outcome for a chat-completions request after model-family translation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReasoningFields {
     /// Send `reasoning_effort: <value>`.
@@ -919,16 +852,10 @@ enum ReasoningFields {
     Omit,
 }
 
-/// Pure, deterministic translation of a role's reasoning effort into the
-/// request fields a chat-completions endpoint accepts. Computed at
-/// request-build time so every retry attempt stays byte-identical.
-///
-/// - No effort (`None`/empty) → no reasoning fields, regardless of endpoint.
-/// - Default OpenRouter endpoint → the effort passes through unchanged
-///   (byte-identical behavior; OpenRouter normalizes the
-///   value per model).
-/// - Custom endpoint → [`translate_for_custom_endpoint`] applies the
-///   model family's native field/value vocabulary.
+/// Pure, deterministic translation of a role's reasoning effort into the fields a chat-completions
+/// endpoint accepts, computed at request-build time so every retry stays byte-identical. No effort
+/// → no fields; the default endpoint passes it through unchanged; a custom endpoint gets the family
+/// vocabulary.
 #[must_use]
 fn reasoning_fields_for_request(
     endpoint: &str,
@@ -944,48 +871,35 @@ fn reasoning_fields_for_request(
     translate_for_custom_endpoint(model, effort)
 }
 
-/// Per-model-family reasoning vocabulary for custom (non-OpenRouter)
-/// endpoints: OpenRouter normalizes `reasoning_effort` per model, but each
-/// self-hosted family has its own accepted values/field shapes (Ollama 400s
-/// on `xhigh`; MiMo and MiniMax have no effort parameter at all).
-///
-/// Detection is a bare case-insensitive substring match, first-match-wins in
-/// [`ReasoningFamily`] declaration order. NO version parsing: older siblings
-/// that contain a family name (minimax-m2.x, gemini-3.1, deepseek-v3.x,
-/// kimi-k2.x, glm-4.x, grok-4.5...) receive the latest-family vocabulary.
-/// "No support for old versions" means no guarantee and no version-specific
-/// code — NOT routing them to the fallback — so an older sibling may reject
-/// the emitted value (accepted, documented limitation).
+/// Per-family reasoning vocabulary for custom (non-OpenRouter) endpoints, which each accept their
+/// own field shapes and values (Ollama 400s on `xhigh`; MiMo and MiniMax have no effort parameter).
+/// Detection is a case-insensitive substring match, first match wins in [`ReasoningFamily`] order;
+/// no version parsing, so an older sibling (minimax-m2.x, gemini-3.1, …) gets the latest vocabulary
+/// and may reject it — an accepted limitation.
 #[must_use]
 fn translate_for_custom_endpoint(model: &str, effort: &str) -> ReasoningFields {
     let family = detect_family(model);
     match family {
-        // MiMo: no reasoning_effort parameter — enable thinking via the
-        // `thinking` object instead. The family's field shape dominates for
-        // ANY present effort value (incl. theoretical medium/low/minimal/none):
-        // there is no effort field to pass through on this family.
+        // MiMo: no reasoning_effort parameter — enable thinking via the `thinking` object instead.
+        // The family's field shape dominates for ANY present effort value (incl. theoretical
+        // medium/low/minimal/none): there is no effort field to pass through on this family.
         ReasoningFamily::Mimo => ReasoningFields::ThinkingEnabled,
-        // MiniMax M3: thinking is on by default on the OpenAI-compatible
-        // endpoint, and the family has no reasoning_effort field, so both the
-        // effort and the thinking object are omitted for every effort value.
+        // MiniMax M3: thinking is on by default on the OpenAI-compatible endpoint, and the family
+        // has no reasoning_effort field, so both the effort and the thinking object are omitted for
+        // every effort value.
         ReasoningFamily::MiniMax => ReasoningFields::Omit,
         _ => {
             let value = match (family, effort) {
-                // hy3 (Tencent): xhigh→high, high→low — the mapped value must
-                // be sent so reasoning is actually enabled/raised. Note:
-                // Tencent silently raises low→high whenever tools are present
-                // (i.e. on all mahbot agent calls), so the one-step-below-max
-                // intent is defeated on the hot path — harmless, still below max.
-                // gemini 3.7 Flash: xhigh→high, high→medium.
+                // hy3 (Tencent): xhigh→high, high→low. Tencent silently raises low→high whenever
+                // tools are present, so the one-step-below-max intent is defeated on the hot path —
+                // harmless. gemini 3.7 Flash: xhigh→high, high→medium.
                 (ReasoningFamily::Hy3 | ReasoningFamily::Gemini, "xhigh") => "high",
                 (ReasoningFamily::Hy3, "high") => "low",
                 (ReasoningFamily::Gemini, "high") => "medium",
-                // deepseek v4 / kimi k3 / glm 5.x: max is the top level.
-                // The fallback (any unknown family, incl. GPT models) shares
-                // this shape. Accepted residual risk: `max` 400s on
-                // OpenAI-native GPT-5.x and strict {low,medium,high}-only
-                // servers (vLLM/LM Studio) — Ollama accepts it, so the common
-                // self-hosted case is covered.
+                // deepseek v4 / kimi k3 / glm 5.x: max is the top level. The fallback (any unknown
+                // family, incl. GPT models) shares this shape. Accepted residual risk: `max` 400s
+                // on OpenAI-native GPT-5.x and strict {low,medium,high}-only servers (vLLM/LM
+                // Studio) — Ollama accepts it, so the common self-hosted case is covered.
                 (
                     ReasoningFamily::Deepseek
                     | ReasoningFamily::Kimi
@@ -993,9 +907,9 @@ fn translate_for_custom_endpoint(model: &str, effort: &str) -> ReasoningFields {
                     | ReasoningFamily::Fallback,
                     "xhigh",
                 ) => "max",
-                // muse-spark / grok already accept xhigh; every unmapped
-                // effort value (medium/low/minimal/none) passes through
-                // unchanged for the effort-bearing families.
+                // muse-spark / grok already accept xhigh; every unmapped effort value
+                // (medium/low/minimal/none) passes through unchanged for the effort-bearing
+                // families.
                 _ => effort,
             };
             ReasoningFields::Effort(value.to_string())
@@ -1003,10 +917,8 @@ fn translate_for_custom_endpoint(model: &str, effort: &str) -> ReasoningFields {
     }
 }
 
-/// Reasoning-effort vocabulary families. Declaration order is
-/// the family-detection order: a case-insensitive substring match on the
-/// model name, first-match-wins (deepseek, kimi, glm, hy3, muse-spark, grok,
-/// gemini, mimo, minimax), then the fallback.
+/// Reasoning-effort vocabulary families, in family-detection order: a case-insensitive substring
+/// match on the model name, first match wins, then the fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReasoningFamily {
     Deepseek,
@@ -1050,8 +962,8 @@ fn detect_family(model: &str) -> ReasoningFamily {
 enum BodyReadOutcome {
     /// Body fully read.
     Complete(Vec<u8>),
-    /// Read failed partway (transport / idle timeout / shutdown).
-    /// Carries the partial bytes plus a message for the error trail.
+    /// Read failed partway (transport / idle timeout / shutdown). Carries the partial bytes plus a
+    /// message for the error trail.
     Failed {
         partial: Vec<u8>,
         message: String,
@@ -1059,16 +971,9 @@ enum BodyReadOutcome {
     },
 }
 
-/// Read a response body chunk-by-chunk with an idle timeout that resets while
-/// data flows.
-///
-/// `idle_timeout` guards against a stalled connection mid-body — the
-/// truncation signature this hardening targets. The read is shutdown-abortable
-/// via [`crate::shutdown::race_shutdown`].
-///
-/// Every chunk wait is bounded by `idle_timeout`. A stalled chunk classifies as
-/// [`FailureClass::TruncatedEnvelope`] (retryable) — there is no total request
-/// timeout, so a body that keeps delivering bytes is never cut.
+/// Read a response body chunk-by-chunk with an idle timeout that resets while data flows, abortable
+/// via [`crate::shutdown::race_shutdown`]. A stalled chunk is [`FailureClass::TruncatedEnvelope`]
+/// (retryable); there is no total timeout, so a body that keeps delivering bytes is never cut.
 async fn read_body_idle(response: reqwest::Response, idle_timeout: Duration) -> BodyReadOutcome {
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
@@ -1109,13 +1014,9 @@ async fn read_body_idle(response: reqwest::Response, idle_timeout: Duration) -> 
     BodyReadOutcome::Complete(body)
 }
 
-/// Best-effort extraction of `finish_reason` from the response body.
-///
-/// The typed `ApiChatResponse` parse is tried first. The `serde_json::Value`
-/// fallback is a last resort: it may still read `/choices/0/finish_reason` when
-/// a *complete* body's typed parse failed, since one field the typed shape
-/// rejects does not invalidate the rest of the JSON. It cannot help a body cut
-/// mid-JSON — that is not valid JSON, so the value parse fails as well.
+/// Best-effort `finish_reason` from the body: the typed [`ApiChatResponse`] parse first, then a
+/// `serde_json::Value` read, which still works on a complete body the typed shape rejected but
+/// cannot help one cut mid-JSON.
 fn envelope_telemetry(body: &str) -> Option<String> {
     if let Ok(native) = serde_json::from_str::<ApiChatResponse>(body) {
         return native.choices.first().and_then(|c| c.finish_reason.clone());
@@ -1133,10 +1034,9 @@ fn envelope_telemetry(body: &str) -> Option<String> {
 #[async_trait]
 impl Provider for OpenAiCompatibleProvider {
     async fn warmup(&self) -> anyhow::Result<()> {
-        // Hit the chat completions URL with a GET to pre-warm the shared
-        // connection pool (TLS/HTTP2). Per-request 120 s bound so an
-        // unreachable endpoint cannot hang; the server will likely return
-        // 405 Method Not Allowed, which is fine.
+        // Hit the chat completions URL with a GET to pre-warm the shared connection pool
+        // (TLS/HTTP2). Per-request 120 s bound so an unreachable endpoint cannot hang; the server
+        // will likely return 405 Method Not Allowed, which is fine.
         let url = ensure_chat_completions_url(&self.base_url);
         let builder = self
             .http_client()
@@ -1146,10 +1046,9 @@ impl Provider for OpenAiCompatibleProvider {
         Ok(())
     }
 
-    /// Scoped single-attempt chat: one HTTP request, no
-    /// provider-internal retries, idle-timeout body reads; no total request
-    /// timeout — the 600 s idle timeout ([`crate::retry::DEFAULT_IDLE_TIMEOUT`])
-    /// is the only stall bound.
+    /// Scoped single-attempt chat: one HTTP request, no provider-internal retries, idle-timeout
+    /// body reads; no total request timeout — the 600 s idle timeout
+    /// ([`crate::retry::DEFAULT_IDLE_TIMEOUT`]) is the only stall bound.
     async fn chat_scoped(
         &self,
         request: ProviderChatRequest,
@@ -1158,9 +1057,8 @@ impl Provider for OpenAiCompatibleProvider {
         let model = request.model;
         let idle_timeout = crate::retry::DEFAULT_IDLE_TIMEOUT;
 
-        // Send — bounded by the idle timeout (TTFB)
-        // A pre-header server stall must not consume an unbounded amount of
-        // the retry budget on attempt 1 (burst-shaped recovery needs later
+        // Send — bounded by the idle timeout (TTFB) A pre-header server stall must not consume an
+        // unbounded amount of the retry budget on attempt 1 (burst-shaped recovery needs later
         // attempts), so the header wait is capped by `idle_timeout`.
         let send_fut = crate::shutdown::race_shutdown(req_builder.send());
         let response = match tokio::time::timeout(idle_timeout, send_fut).await {
@@ -1217,9 +1115,9 @@ impl Provider for OpenAiCompatibleProvider {
                 if let Some(err) = provider_error_call(self, &body_str, retry_after_ms) {
                     return Err(err);
                 }
-                // Content-length vs actual comparison: equal ⇒ the server
-                // finalized a short body; shorter ⇒ framing anomaly (truncated
-                // envelope — the same defect class as body-read errors).
+                // Content-length vs actual comparison: equal ⇒ the server finalized a short body;
+                // shorter ⇒ framing anomaly (truncated envelope — the same defect class as
+                // body-read errors).
                 let truncated = content_length.is_some_and(|cl| cl != actual_len as u64);
                 let class = if truncated {
                     FailureClass::TruncatedEnvelope
@@ -1269,8 +1167,8 @@ fn scoped_metadata_error(
 
 /// Build a [`ScopedCallError`] from an HTTP error response (non-2xx).
 ///
-/// Reads the error body with idle-timeout semantics so a stalled error-body
-/// read cannot hang the call, and classifies via the provider error classifier.
+/// Reads the error body with idle-timeout semantics so a stalled error-body read cannot hang the
+/// call, and classifies via the provider error classifier.
 async fn scoped_http_error(
     provider: &OpenAiCompatibleProvider,
     response: reqwest::Response,
@@ -1304,16 +1202,10 @@ async fn scoped_http_error(
     scoped_metadata_error(inner, class, &body, retry_after_ms)
 }
 
-/// Recognize a provider error object carried inside a 2xx response body.
-///
-/// OpenRouter documents that once the provider has sent response headers, every later failure is
-/// reported in the body with status 200 — e.g. `{"error":{"code":400,"message":"…"}}`. The typed
-/// [`ApiChatResponse`] parse fails on that shape (it requires `choices`), so without this check the
-/// failure becomes [`FailureClass::Parse`] and the retry ladder burns every attempt — roughly ten
-/// minutes plus billing — on a rejection that can never succeed.
-///
-/// `None` when the body is not JSON or carries no non-null top-level `error`, which keeps the
-/// existing truncation/parse/no-response classification for ordinary bodies.
+/// Recognize a provider error object inside a 2xx body: OpenRouter reports post-header failures
+/// with status 200 (`{"error":{...}}`), a shape the typed parse rejects — without this it becomes
+/// [`FailureClass::Parse`] and the retry ladder burns every attempt on a rejection that can never
+/// succeed. `None` when the body is not JSON or has no top-level `error`.
 #[must_use]
 fn provider_error_call(
     provider: &OpenAiCompatibleProvider,
@@ -1352,13 +1244,10 @@ mod tests {
     use crate::providers::test_request;
     use crate::util::test::tiny_png_data_uri;
 
-    /// Provider routing is OpenRouter-only: asserted on
-    /// the serialized request body at the builder choke point — the block is
-    /// sent for the default endpoint when a provider is pinned (exactly one,
-    /// with fallbacks disabled), suppressed entirely when it is not, and
-    /// suppressed for a custom endpoint,
-    /// while `reasoning_effort` is sent unchanged to the default endpoint and
-    /// translated per model family on custom endpoints.
+    /// Routing is OpenRouter-only, asserted on the serialized body at the builder choke point: the
+    /// block is sent for the default endpoint when a provider is pinned (exactly one, fallbacks
+    /// disabled), suppressed without one and for a custom endpoint; `reasoning_effort` goes
+    /// unchanged to the default endpoint and family-translated to a custom one.
     #[test]
     fn provider_routing_block_suppressed_for_custom_endpoint() {
         let mut request = test_request(vec![ChatMessage::user("hello")], None);
@@ -1394,9 +1283,8 @@ mod tests {
             "no provider block when no provider is pinned: {no_routing_body}"
         );
 
-        // Custom endpoint → routing block suppressed; reasoning_effort is
-        // translated for the custom endpoint's model family.
-        // The 'test' model matches no family → fallback → xhigh→max.
+        // Custom endpoint → routing block suppressed; reasoning_effort is translated for the custom
+        // endpoint's model family. The 'test' model matches no family → fallback → xhigh→max.
         let custom_provider =
             OpenAiCompatibleProvider::new("Custom endpoint", "http://localhost:8080/v1", None);
         let custom_body = serialized_body(&custom_provider, &request);
@@ -1713,9 +1601,9 @@ mod tests {
         assert!(chain.contains(control_token::PLACEHOLDER));
     }
 
-    /// A parsed response keeps the whole turn: the tool call's id and name ride
-    /// with the text and with the reasoning delta the model sent — the id is what
-    /// the tool result is returned against, so it can never be dropped.
+    /// A parsed response keeps the whole turn: the tool call's id and name ride with the text and
+    /// with the reasoning delta the model sent — the id is what the tool result is returned
+    /// against, so it can never be dropped.
     #[test]
     fn parse_native_response_keeps_the_id_the_text_and_the_reasoning() {
         let call = || ApiToolCall {
@@ -1788,11 +1676,9 @@ mod tests {
         assert_eq!(image_parts(&messages[0]), 0, "the oldest is the note");
     }
 
-    /// A user turn's `[IMAGE:<data uri>]` marker is the image itself: it becomes an
-    /// OpenAI image part with the prose around it as text, in any casing, and the
-    /// same turn converted for the native frame carries the same part. A marker
-    /// that holds no image stays text, and no role other than the user's is ever
-    /// turned into parts.
+    /// A user turn's image marker is the image itself: an image part with the prose around it as
+    /// text, in any casing, and the same turn in the native frame carries the same part. A marker
+    /// holding no image stays text, and no other role becomes parts.
     #[test]
     fn user_image_markers_become_image_parts() {
         let uri = tiny_png_data_uri();
@@ -1847,11 +1733,10 @@ mod tests {
         ));
     }
 
-    /// The usage and provenance fields are telemetry, never the answer: what the
-    /// provider sent — token counts, cached tokens, billed cost, the fingerprint and
-    /// the serving provider — is kept, and a field this product does not understand
-    /// (drifted type, or a number serde cannot hold) becomes NULL instead of failing
-    /// the envelope, because the retry on identical bytes would only fail again.
+    /// Usage and provenance are telemetry, never the answer: token counts, cached tokens, billed
+    /// cost, fingerprint and serving provider are kept, and a field this product does not
+    /// understand (drifted type, a number serde cannot hold) becomes NULL instead of failing the
+    /// envelope — the retry on identical bytes would only fail again.
     #[test]
     fn envelope_telemetry_never_fails_the_parse() {
         // A full OpenRouter envelope with billed cost, fingerprint and provider.
@@ -1894,9 +1779,8 @@ mod tests {
             Some(0.0008)
         );
 
-        // A cache hit strips `openrouter_metadata`, but the top-level `provider`
-        // survives — the eviction/backend-switch rows this telemetry exists to
-        // attribute must not be NULL.
+        // A cache hit strips `openrouter_metadata`, but the top-level `provider` survives — the
+        // eviction/backend-switch rows this telemetry exists to attribute must not be NULL.
         let json = r#"{
             "choices": [{"message": {"content": "cached answer"}}],
             "provider": "Friendli",
@@ -1920,8 +1804,8 @@ mod tests {
             "the cached-token details are read from the same place"
         );
 
-        // Provider shape drift (fingerprint as a number, cost as a string, provider
-        // as a number) yields NULL, not a parse failure.
+        // Provider shape drift (fingerprint as a number, cost as a string, provider as a number)
+        // yields NULL, not a parse failure.
         let json = r#"{
             "choices": [{"message": {"content": "Hello"}}],
             "provider": 42,
@@ -1942,8 +1826,8 @@ mod tests {
         assert!(resp.provider.is_none());
         assert!(resp.usage.is_none());
 
-        // `1e999` is an out-of-range number to serde_json: without the `opt_field`
-        // gate on cost_details it would fail the whole envelope.
+        // `1e999` is an out-of-range number to serde_json: without the `opt_field` gate on
+        // cost_details it would fail the whole envelope.
         let json = r#"{
             "choices": [{"message": {"content": "Hello"}}],
             "usage": {"cost_details": {"upstream_inference_prompt_cost": 1e999}}

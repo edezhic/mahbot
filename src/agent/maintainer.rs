@@ -1,7 +1,5 @@
-//! Maintainer — autonomous periodic codebase investigation agent.
-//!
-//! The Maintainer scans workspaces for refactoring opportunities and creates planning tickets on
-//! the board. It does NOT make direct code changes.
+//! Maintainer — autonomous periodic codebase investigation agent: it scans workspaces for
+//! refactoring opportunities and files planning tickets, never changing code.
 
 use chrono::{DateTime, Utc};
 use std::fmt::Write;
@@ -15,35 +13,29 @@ use crate::WorkspaceStatus;
 use crate::agent::run_default_agent;
 use crate::db;
 
-/// Maximum number of tickets allowed in Analysis + Planning + Queued before the maintainer pauses
-/// ticket creation.
+/// Pre-dev tickets past which the maintainer stops filing.
 const MAX_PRE_DEV_TICKETS: i64 = 5;
 
-/// Char budget for the persisted recommendations JSON blob — a pathological extraction is
-/// truncated/dropped at save time, never at injection time.
+/// Char budget for the persisted blob: cut at save time, never at injection time.
 const MAINTAINER_RECOMMENDATIONS_BUDGET_BYTES: usize = 2048;
-/// Recommendations older than this are stale: not injected, cleared at dispatch.
+/// Older recommendations are not injected, and are cleared at dispatch.
 const MAINTAINER_RECOMMENDATIONS_MAX_AGE_DAYS: i64 = 7;
 
-/// Structured extraction from the post-run LLM call — recommendations only.
 #[derive(serde::Deserialize)]
 struct MaintainerRecommendationsExtraction {
     #[serde(default)]
     recommendations: Vec<String>,
 }
 
-/// Persisted blob: the bounded recommendations plus an RFC 3339 generation time.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredMaintainerRecommendations {
     recommendations: Vec<String>,
     generated_at: String,
 }
 
-/// Whether a workspace gets a maintainer run this cycle. The maintainer reads the tree and files
-/// tickets, so it holds nothing and waits for nothing: a run beside an editor is safe, and a pass
-/// over the folder does not hold it either, so a workspace being re-analysed is maintained. A
-/// freeze still stops it, and one whose first discovery has not run, or has failed, has nothing to
-/// maintain yet.
+/// Whether a workspace gets a run this cycle. The maintainer only reads the tree and files tickets,
+/// holding nothing, so a run beside an editor or a re-analysis is safe. A freeze stops it, and one
+/// whose first discovery has not run or failed has nothing to maintain.
 fn should_run_maintainer(ws: &Workspace) -> bool {
     if !ws.maintenance_enabled {
         return false;
@@ -64,51 +56,21 @@ fn should_run_maintainer(ws: &Workspace) -> bool {
 
 /// Run the maintainer background loop.
 ///
-/// Runs a Maintainer agent per workspace with the investigation prompt. The agent id is
-/// deterministic (`maintainer_{ws}`) so runs are resumable: a content-bearing session means an
-/// interrupted run, which is resumed with an empty message and `resume = true` (bypassing the
-/// debounce gate — it is not a new run). On success the created tickets are the durable outcome and
-/// the session is deleted so the next cycle starts fresh; `maintainer_last_run_at` is updated only
-/// on success. On failure or cancellation the session is kept so the next cycle naturally resumes —
-/// unlike the pre-resume behavior, a failed run is retried on the very next 1-minute cycle (resume
-/// bypasses the debounce gate), which is accepted: repeated insta-deaths are a bug to fix at root
-/// cause, not to paper over.
+/// One agent per workspace under the deterministic id `maintainer_{ws}`, so runs are resumable: a
+/// content-bearing session is an interrupted run, resumed with an empty message and `resume =
+/// true`, which bypasses the debounce gate. On success the tickets are the durable outcome and the
+/// session is deleted; `maintainer_last_run_at` moves only then. A failed run keeps its session, so
+/// the next cycle retries it.
 ///
-/// ## Cross-round recommendations
+/// A fail-open extraction after success stores a replace-only `maintainer_recommendations` blob for
+/// the next fresh run. One detached task per workspace, so a run waiting for its analyses holds
+/// only its own workspace; agent ids are disjoint, so concurrency is safe.
 ///
-/// On success a fail-open extraction runs over the completed session (before the session is
-/// deleted, so the full transcript — including a resumed run's accumulated history — is available)
-/// and stores a replace-only `maintainer_recommendations` blob for the next fresh run. Fresh starts
-/// prepend a short advisory block from the previous round's list; resume runs already carry that
-/// block in their session. The whole path is strictly best-effort — any failure leaves the task
-/// text unchanged and never affects the run's success.
-///
-/// ## Concurrency
-///
-/// Workspaces are processed **concurrently**: each cycle spawns one detached task per workspace,
-/// matching the pattern used by `poll_round`, so a run that waits for its analyses holds only its
-/// own workspace. Each workspace's agent run is independent (disjoint agent IDs, no shared mutable
-/// state between runs) so concurrency is safe.
-///
-/// ## Behavioural notes
-///
-/// * **Pipeline throttle**: `is_maintainer_pipeline_full` runs concurrently for
-///   all workspaces, so one workspace's pre-dev count can be stale relative to
-///   another's — acceptable since the maintainer is best-effort. Each count is
-///   a single statement over the three pre-dev phases, so a ticket moving
-///   between them is never counted twice.
-/// * **Double-dispatch guard**: a registry check per task — a live run for the same deterministic
-///   id is never re-dispatched, which is what keeps a run waiting for its analyses from being
-///   started a second time by the next cycle.
-/// * **Shutdown**: all matching workspaces are spawned in a single batch even
-///   if shutdown fires during dispatch; each task independently checks
-///   cancellation before the LLM call. The original sequential loop's
-///   immediate-break-on-cancellation is replaced by a cooperative per-task
-///   check, which is consistent with the rest of the codebase (neither
-///   `poll_round` nor `process_single_workspace` check cancellation mid-batch). Mid-execution
-///   cancellation within a running agent is handled by the global `CancellationToken` inside
-///   `Agent::work`. The tasks are detached — the loop does not await them — so a shutdown may end
-///   one before it returns; the run's durable rows make that safe, and the next start resumes it.
+/// * **Pipeline throttle**: one statement over the three pre-dev phases, so a ticket moving between
+///   them is never counted twice.
+/// * **Double-dispatch guard**: a live run for the deterministic id is never re-dispatched.
+/// * **Shutdown**: detached tasks may be ended by a shutdown; the durable rows make the next start
+///   resume them, and each task checks cancellation before the LLM call.
 pub async fn run_maintainer_loop() {
     let interval = Duration::from_mins(1);
 
@@ -130,12 +92,11 @@ pub async fn run_maintainer_loop() {
             continue;
         }
 
-        // Load prompt once before spawning (each spawned task gets its own clone).
+        // Loaded once; each spawned task gets a clone.
         let prompt = crate::prompt::load_prompt("maintain.md");
 
-        // One detached task per workspace: a run that waits for its analyses holds only its own
-        // workspace, never the next cycle. A live run for the same deterministic id is skipped by
-        // the registry guard, and a panicking run is reported without taking the loop down.
+        // One detached task per workspace: a waiting run never holds the next cycle, and a panic is
+        // reported without taking the loop down.
         for ws in workspaces.into_iter().filter(should_run_maintainer) {
             let prompt = prompt.clone();
             tokio::spawn(async move {
@@ -150,30 +111,27 @@ pub async fn run_maintainer_loop() {
     }
 }
 
-/// One workspace's maintenance run: resume an interrupted one, dispatch a fresh one, and settle
-/// the session only once the run — including any analysis it waits for — is over.
+/// One workspace's run: resume or dispatch, settling the session once the run — analyses included —
+/// is over.
 async fn maintain_workspace(ws: Workspace, prompt: String) {
     let agent_id = crate::address::AgentAddress::maintainer(ws.name.clone()).id();
 
-    // Defensive double-dispatch guard: never re-dispatch a live run for the same
-    // deterministic ID.
+    // Never re-dispatch a live run for the same deterministic id.
     if crate::agent::registry::AGENT_REGISTRY.contains(&agent_id) {
         return;
     }
 
-    // Resume decision: a session with content is an interrupted run to continue —
-    // resume bypasses the debounce gate (it is not a new run).
+    // A session with content is an interrupted run; resume bypasses the debounce gate.
     let resume = crate::session::store().has_content(&agent_id).await;
     if !resume && should_skip_maintainer_debounce(&ws) {
         return;
     }
 
-    // Async pre-check (DB query) — cannot live in a sync .filter closure.
     if is_maintainer_pipeline_full(&ws).await {
         return;
     }
 
-    // Early cancellation check before expensive LLM call.
+    // Check cancellation before the expensive LLM call.
     if crate::shutdown::shutdown_token().is_cancelled() {
         return;
     }
@@ -199,14 +157,10 @@ async fn maintain_workspace(ws: Workspace, prompt: String) {
     if let Some(_response) = response {
         info!(workspace = %ws.name, "Maintainer: run complete");
 
-        // Post-run recommendation extraction — BEFORE session cleanup so the full
-        // accumulated transcript (including a resumed run's) is available. Strictly
-        // fail-open: any failure leaves the previous blob untouched.
+        // Extract BEFORE session cleanup, so a resumed run's whole transcript is available.
         extract_and_store_recommendations(&mut agent, &ws).await;
 
-        // The created tickets are the durable outcome, not the transcript — delete
-        // the session so the next run starts fresh (does not rely on TTL cleanup),
-        // then record the last-run timestamp.
+        // The tickets are the durable outcome: delete the session, then record the timestamp.
         if let Err(e) = crate::session::store().delete(&agent_id).await {
             warn!(workspace = %ws.name, error = %e, "Maintainer: failed to delete completed session");
         }
@@ -217,21 +171,16 @@ async fn maintain_workspace(ws: Workspace, prompt: String) {
             warn!(workspace = %ws.name, error = %e, "Maintainer: failed to update last-run timestamp");
         }
     } else {
-        // Error or cancellation — keep the session so the next cycle naturally
-        // resumes; do NOT update last_run_at.
+        // Error or cancellation: keep the session so the next cycle resumes; no timestamp.
         info!(workspace = %ws.name, "Maintainer: run failed or cancelled — session kept for resume, last_run_at unchanged");
     }
 
-    // Backlog tickets are discovered by the poll loop (BacklogAnalysis), not via
-    // explicit notification — no Manager notification needed here.
+    // Backlog tickets are discovered by the poll loop's BacklogAnalysis; no notification here.
 }
 
-/// Post-run extraction: one short-budget structured LLM call over the completed session, producing
-/// recommendations for the next fresh maintainer round. Strictly fail-open — any failure is logged
-/// and skipped; the previously stored blob stays untouched and the run's success is unaffected.
-/// Runs BEFORE session cleanup so the full accumulated transcript (including a resumed run's) is
-/// available. An empty extraction still saves an empty blob (replace-only semantics: the next run
-/// simply gets no block).
+/// One short-budget structured call over the completed session, producing the next round's
+/// recommendations. Fail-open: a failure is logged, the stored blob untouched. An empty extraction
+/// saves an empty blob, so the next run gets no block.
 async fn extract_and_store_recommendations(agent: &mut Agent, ws: &Workspace) {
     let prompt = crate::prompt::load_prompt("extraction/maintainer.md");
     let extracted = match agent
@@ -253,7 +202,7 @@ async fn extract_and_store_recommendations(agent: &mut Agent, ws: &Workspace) {
         }
     };
 
-    // Replace-only semantics: even an empty extraction clears the previous blob.
+    // Even an empty extraction clears the previous blob.
     let stored = StoredMaintainerRecommendations {
         recommendations: cap_recommendations(extracted.recommendations),
         generated_at: db::now(),
@@ -270,9 +219,8 @@ async fn extract_and_store_recommendations(agent: &mut Agent, ws: &Workspace) {
     }
 }
 
-/// Bound the persisted recommendations to [`MAINTAINER_RECOMMENDATIONS_BUDGET_BYTES`]: trim/drop
-/// empty items, then keep whole items only while the serialized blob fits the budget (a lone
-/// oversized item is dropped, not split).
+/// Bound the recommendations to [`MAINTAINER_RECOMMENDATIONS_BUDGET_BYTES`]: drop empty items, keep
+/// whole items while the blob fits — an oversized item is dropped, not split.
 #[must_use]
 fn cap_recommendations(recs: Vec<String>) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
@@ -292,11 +240,9 @@ fn cap_recommendations(recs: Vec<String>) -> Vec<String> {
     kept
 }
 
-/// Read the previous round's recommendations and return the fresh-start initial message: an
-/// advisory `<maintainer-recommendations>` block prepended to `task_text`, or `task_text` unchanged
-/// when there is nothing injectable (absent/corrupt blob, or a blob older than
-/// [`MAINTAINER_RECOMMENDATIONS_MAX_AGE_DAYS`] — stale blobs are cleared best-effort). Resume runs
-/// never come through here; their session already contains the block from the original start.
+/// The fresh-start message: an advisory `<maintainer-recommendations>` block before `task_text`, or
+/// `task_text` alone when nothing is injectable (absent, corrupt or stale blob — the stale one
+/// cleared best-effort). Resume runs already carry the block.
 #[must_use]
 async fn prepend_recommendations(task_text: &str, ws_name: &str) -> String {
     let blob = match crate::workspace::store()
@@ -401,12 +347,9 @@ fn format_age(elapsed: chrono::Duration) -> String {
     }
 }
 
-/// Returns `true` if the maintainer should skip this workspace due to the fixed debounce gate.
-///
-/// Checks whether enough time has passed since the last maintainer run by parsing
-/// `maintainer_last_run_at`, computing elapsed time relative to the
-/// [`Workspace::MAINTAINER_DEBOUNCE_MINS`] interval. On parse errors (stale data) or when
-/// `last_run_at` is `None` (first run), returns `false` to allow the run (fail-open).
+/// Whether the fixed debounce gate skips this workspace: less than
+/// [`Workspace::MAINTAINER_DEBOUNCE_MINS`] since `maintainer_last_run_at`. Unparseable or absent
+/// values let the run through (fail-open).
 fn should_skip_maintainer_debounce(ws: &Workspace) -> bool {
     let now = Utc::now();
     if let Some(ref last_str) = ws.maintainer_last_run_at {
@@ -430,12 +373,9 @@ fn should_skip_maintainer_debounce(ws: &Workspace) -> bool {
     false
 }
 
-/// Returns `true` if the maintainer should skip because the pre-dev pipeline (Analysis + Planning +
-/// Queued) has reached `MAX_PRE_DEV_TICKETS`.
-///
-/// One statement over all three phases: separate per-phase counts are not one snapshot, so a ticket
-/// transitioning between them could be counted twice. Fails open — an unavailable board or a failed
-/// count lets the run through.
+/// Whether the pre-dev pipeline (Analysis + Planning + Queued) has reached `MAX_PRE_DEV_TICKETS`.
+/// One statement over all three phases: separate counts are not one snapshot, so a ticket
+/// transitioning between them could be counted twice. Fails open.
 async fn is_maintainer_pipeline_full(ws: &Workspace) -> bool {
     let Some(board) = crate::pipeline::board::BOARD.get() else {
         return false;
@@ -471,8 +411,6 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
-    /// A run already live for a workspace's deterministic id is never dispatched a second time:
-    /// a run waiting for its analyses holds its own workspace, and the next cycle leaves it alone.
     #[tokio::test]
     #[serial_test::serial(provider)]
     async fn a_live_maintainer_run_is_not_dispatched_twice() {
@@ -506,9 +444,8 @@ mod tests {
         crate::agent::registry::AGENT_REGISTRY.deregister(&agent_id, generation);
     }
 
-    /// The recommendation cap: every item within the budget survives untouched, a set that
-    /// overflows it is cut where the budget ends, and an item too large to fit on its own is
-    /// dropped.
+    /// Items within the budget survive, an overflowing set is cut where the budget ends, and an
+    /// oversized item is dropped.
     #[test]
     fn cap_recommendations_cases() {
         let recs = vec!["a".to_string(), "bb".to_string(), "ccc".to_string()];

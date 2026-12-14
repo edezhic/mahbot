@@ -1,7 +1,5 @@
-//! Session persistence — Turso-backed store + native history decoding.
-//!
-//! Also hosts the lock-free live transcript snapshot ([`transcript`]) the Running Agents GUI
-//! reads to show a running agent's in-memory conversation including the unpersisted tail.
+//! Session persistence — Turso-backed store + native history decoding, plus the live transcript
+//! snapshot ([`transcript`]) the GUI reads (unpersisted tail included).
 
 mod activity;
 mod compaction_dump;
@@ -23,36 +21,26 @@ use crate::{ChatMessage, ChatRole, Reasoning, ToolCall, ToolResultPayload};
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
-// The summarization LLM call lives in `crate::Agent::summarize` so its parameters (model,
-// reasoning_effort, tools, pinned provider) stay byte-identical to the work loop's.
+// Summarization lives in `crate::Agent::summarize` so its parameters match the work loop's.
 
-/// Token threshold (REAL provider-reported input + output of the last successful agent call,
-/// persisted in `session_metadata.token_length`) that triggers summarization. `None` — never
-/// recorded (new/pre-migration sessions; no backfill) or cleared by the last compaction — disables
-/// this trigger only; [`SUMMARIZATION_IMAGE_COUNT`] still applies. 200k is a conservative default
-/// across the 250K–1M windows models ship with.
+/// Token threshold for summarization: provider-reported input + output of the last call
+/// (`session_metadata.token_length`). `None` disables this trigger only. 200,000 fits the 250K–1M
+/// windows models ship with.
 pub(crate) const SUMMARIZATION_THRESHOLD: u64 = 200_000;
 
-/// Image-accumulation trigger: DISTINCT `data:image/*` markers in user messages. `>=` (unlike the
-/// strict token threshold) because images are a hard floor on context quality regardless of how a
-/// provider tokenizes them.
+/// Image-accumulation trigger: DISTINCT `data:image/*` markers in user messages, `>=` because
+/// images are a hard floor on context quality however they are tokenized.
 ///
-/// Request cap ([`image_cap`]): the pictures ONE REQUEST may carry, counted by OCCURRENCE — a
-/// provider refuses a request past its own undocumented limit, so this bounds what is sent, not
-/// what the conversation keeps. 20 sits well below the only limit ever observed (30).
-///
-/// Both count a prefix-gate superset of the markers promoted to provider vision parts: never
-/// undercounts, but a malformed payload may count. An editor of one predicate must check the other.
+/// Request cap ([`image_cap`]): pictures ONE REQUEST may carry, by OCCURRENCE — 20 is well below
+/// the only limit ever observed (30). Both count a prefix-gate superset, so never undercount.
 pub(crate) const SUMMARIZATION_IMAGE_COUNT: usize = 20;
 
-/// Latest user messages / assistant answers kept per side after compaction.
+/// Latest user / assistant messages kept per side after compaction.
 const RETENTION_PER_SIDE: usize = 3;
 
-/// Tool calls of a native assistant history frame — the calls-only view of
-/// [`decode_native_history_message`]. `Some([])` (present-but-empty payload) stays distinct from
-/// `None` (not an assistant frame, decode failure, no payload). Callers span retention-window
-/// selection, dead-session dangling-tail detection, tool-result settling and history telemetry, so
-/// a semantic change here reaches all of them.
+/// Tool calls of a native assistant history frame, from [`decode_native_history_message`].
+/// `Some([])` (present-but-empty) differs from `None` (not a frame, decode failure); retention,
+/// dangling-tail detection and settling read it.
 pub(crate) fn decoded_tool_calls(msg: &ChatMessage) -> Option<Vec<ToolCall>> {
     match decode_native_history_message(msg) {
         Some(DecodedNativeHistoryMessage::Assistant { tool_calls, .. }) => tool_calls,
@@ -60,15 +48,13 @@ pub(crate) fn decoded_tool_calls(msg: &ChatMessage) -> Option<Vec<ToolCall>> {
     }
 }
 
-/// Tool-call payload frames are tool traffic — never counted toward the retention window.
-/// Mirrors the app-wide history-rendering discriminator ([`decode_native_history_message`]).
+/// Tool-call frames are tool traffic — never counted toward the retention window.
 fn is_tool_call_frame(msg: &ChatMessage) -> bool {
     decoded_tool_calls(msg).is_some()
 }
 
-/// Native assistant tool-call frame carrying at least one call — the dangling-tail signal for the
-/// dead-session poller: a frame that is the session TAIL has no following result rows, so
-/// non-empty calls mean unresolved calls ([`Session::pending_tool_frame`]).
+/// Native assistant tool-call frame with at least one call — the dead-session poller's
+/// dangling-tail signal.
 fn is_dangling_tool_call_frame(role: ChatRole, content: &str) -> bool {
     decoded_tool_calls(&ChatMessage {
         role,
@@ -77,11 +63,10 @@ fn is_dangling_tool_call_frame(role: ChatRole, content: &str) -> bool {
     .is_some_and(|calls| !calls.is_empty())
 }
 
-/// Latest [`RETENTION_PER_SIDE`] user messages and assistant answers from `history`, merged
-/// chronologically, plus everything from `keep_from` on — the index the in-flight turn starts at,
-/// so nothing a multi-message turn carries is summarised away before it is read (pass
-/// `history.len()` when idle). Tool frames and results are excluded from both sides; the newest
-/// user message is always among them, so callers must not re-append it.
+/// Latest [`RETENTION_PER_SIDE`] user and assistant messages, merged chronologically, plus
+/// everything from `keep_from` on — where the in-flight turn starts, so nothing it carries is
+/// summarised before it is read. The newest user message is always included, so callers must not
+/// re-append it.
 #[must_use]
 fn select_retention_window(history: &[ChatMessage], keep_from: usize) -> Vec<ChatMessage> {
     let mut users: Vec<(usize, &ChatMessage)> = Vec::new();
@@ -114,9 +99,8 @@ pub(crate) fn render_timestamp() -> String {
     format!("{} ({})", now.format("%Y-%m-%d %H:%M:%S"), now.format("%Z"))
 }
 
-/// Build a user message with a `<timestamp>` block appended. `round_ts` (pre-rendered via
-/// [`render_timestamp`]) pins one value per round so parallel members share a byte-identical first
-/// message; `None` stamps now (mid-round injected content).
+/// Build a user message with a `<timestamp>` block. `round_ts` pins one value per round so parallel
+/// members share a byte-identical first message; `None` stamps now.
 #[must_use]
 pub(crate) fn user_msg_with_ts(content: &str, round_ts: Option<&str>) -> ChatMessage {
     let ts = round_ts.map_or_else(render_timestamp, str::to_string);
@@ -135,12 +119,10 @@ crate::columns! {
     }
 }
 
-// Session list metadata (10-column SELECT). Counts come from the denormalized metadata column —
-// NOT a JOIN over `sessions`: the list re-reads on every runtime tick while the Sessions page is
-// open and from the dead-session poller, and scanning the message table per refresh was the
-// largest repeated query in the system. Maintained in the same transaction as message writes
-// (`insert_messages_in_transaction`), never backfilled — pre-metadata sessions default to 0.
-// Schema: `db/migrations.rs`.
+// Session list metadata (10-column SELECT). Counts come from the denormalized metadata column, NOT
+// a JOIN over `sessions`: the list re-reads on every runtime tick. Maintained in the same
+// transaction as message writes (`insert_messages_in_transaction`), never backfilled —
+// pre-metadata sessions default to 0.
 crate::columns! {
     SESSION_LIST_COLUMNS [SL] {
         AGENT_ID          => "sm.agent_id",
@@ -161,16 +143,14 @@ pub(crate) struct SessionMetadata {
     pub agent_id: String,
     pub last_activity: DateTime<Utc>,
     pub message_count: usize,
-    /// Real provider-reported session length (input + output tokens of the last successful agent
-    /// call), if ever recorded. Older sessions are intentionally never backfilled — `None` renders
-    /// no token value.
+    /// Real provider-reported session length (input + output of the last call); never backfilled.
     pub token_length: Option<u64>,
-    /// Session context columns (see `SessionContext`); `None` for transient/background sessions.
+    /// Session context columns; `None` for transient/background sessions.
     pub role: Option<String>,
     pub user_name: Option<String>,
     pub workspace_name: Option<String>,
-    /// The custom role this session belongs to; `None` for a worker branch (whose branch name is
-    /// in `custom_identifier`).
+    /// The custom role this session belongs to; `None` for a worker branch, whose branch name is in
+    /// `custom_identifier`.
     pub custom_role: Option<String>,
     /// The named branch this continuable session continues, when named — a custom role's
     /// identifier, or a worker branch's name.
@@ -179,36 +159,29 @@ pub(crate) struct SessionMetadata {
     pub launch_stopped: bool,
 }
 
-/// Context stored alongside a session so the dead-session recovery poller can reconstruct an
-/// [`AgentJob`](crate::agent::message_router::AgentJob) without parsing the agent ID string.
-/// Written on every non-empty turn for all roles
-/// ([`Session::append_turn_message`](crate::session::Session::append_turn_message)).
-/// `session_metadata.role` stores the **agent role** (`"engineer"`, `"analyst"`, `"reviewer"`),
-/// semantically distinct from `sessions.role`'s **message role** — same column name, different
-/// tables.
+/// Context stored alongside a session so the dead-session recovery poller can rebuild an
+/// [`AgentJob`](crate::agent::message_router::AgentJob) without parsing the agent ID. Written on
+/// every non-empty turn for all roles.
+/// `session_metadata.role` is the **agent role**, not `sessions.role`'s **message role**.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionContext {
     pub channel: String,
     pub user_name: String,
     pub workspace_name: String,
-    /// Agent role (e.g. `"engineer"`, `"analyst"`, `"reviewer"`).
+    /// Agent role (`"engineer"`, …).
     pub role: String,
-    /// The custom role this session belongs to; `None` for a worker branch.
+    /// The custom role this session belongs to, as stored — `None` for a worker branch.
     pub custom_role: Option<String>,
-    /// The named branch this continuable session continues, when named — a custom role's
-    /// identifier, or a worker branch's name.
+    /// The branch name a continuation of this session resumes: a custom role's identifier or a
+    /// worker branch's name.
     pub custom_identifier: Option<String>,
-    /// The conversation that asked for this branch's launch, when one did — the asking custom
-    /// role's branch and the folder its turn ran in, so a worker branch's report returns there
-    /// ([`crate::Launch::reply_to`]). `None` for owner- or automation-started launches, and for
-    /// rows predating the `reply_to` column.
+    /// The conversation that asked for this branch's launch: its branch and folder, so a worker
+    /// branch's report returns there ([`crate::Launch::reply_to`]).
     pub reply_to: Option<crate::agent::message_router::Asker>,
-    /// The chain this branch is a step of, when it is one: the recovered turn hands its answer on
-    /// exactly as the interrupted one would have. An unreadable record abandons the branch instead
-    /// of running it as an ordinary delegation.
+    /// The chain this branch is a step of: the recovered turn hands its answer on as the
+    /// interrupted one would have.
     pub chain: crate::launch::Stored,
-    /// The schema this branch's answer must come back as, when its caller asked for one: a
-    /// recovered turn transforms the answer exactly as the interrupted one would have.
+    /// The schema this branch's answer must come back as.
     pub extract: Option<crate::extract::Extract>,
 }
 
@@ -242,19 +215,16 @@ fn session_metadata_from_row(
     })
 }
 
-/// Row insert shared by the append and settle paths — the only two writers of `sessions` rows.
+/// Row insert shared by the append and settle paths.
 const INSERT_SESSION_ROW: &str =
     "INSERT INTO sessions (agent_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4)";
 
-/// The session metadata a message batch writes in the SAME transaction as its rows: the describing
-/// columns (only a batch that also sets them — a session's first turn) and the leading context
-/// block's length (only the batch that wrote the block).
+/// The session metadata a message batch writes in the SAME transaction as its rows.
 #[derive(Clone, Copy, Default)]
 struct BatchMetadata<'a> {
     context: Option<(&'a str, &'a str, &'a str, &'a str)>,
     block_len: Option<usize>,
-    /// Clear the recorded provider length in this same transaction — the compaction rewrite, see
-    /// [`SessionStore::replace_messages`].
+    /// Clear the recorded provider length in this same transaction.
     clear_token_length: bool,
 }
 
@@ -273,8 +243,7 @@ impl<'a> BatchMetadata<'a> {
         }
     }
 
-    /// The length of the leading context block this same batch wrote — `Some` only for the batch
-    /// that wrote the block.
+    /// The length of the leading context block this same batch wrote.
     const fn block_len(self, len: Option<usize>) -> Self {
         Self {
             block_len: len,
@@ -283,13 +252,11 @@ impl<'a> BatchMetadata<'a> {
     }
 }
 
-/// Insert messages into `sessions` and upsert `session_metadata` within an existing transaction
-/// (shared by [`SessionStore::append_messages`]).
-///
+/// Insert messages into `sessions` and upsert `session_metadata` in an existing transaction.
 /// `meta.context` set means the describing columns are written atomically with the messages,
 /// closing the atomicity gap of separate context writes. `replace` picks the count semantics:
-/// `false` increments by the batch, `true` SETs it — a shared increment would double-count the
-/// compaction path, whose old rows are gone before the insert.
+/// `false` increments by the batch, `true` SETs it — an increment would double-count the
+/// compaction path.
 async fn insert_messages_in_transaction(
     tx: &TxGuard<'_>,
     agent_id: &str,
@@ -310,16 +277,13 @@ async fn insert_messages_in_transaction(
         )
         .await?;
     }
-    // Message count = the number of `sessions` rows for this agent (system prompts, tool-call
-    // frames and tool results all count — one row per message, matching the historical COUNT
-    // semantics). The batch's pictures land in the SAME statement: the row must be created with
-    // both counts, because an increment on a NULL `image_count` would keep it unknown forever.
+    // Message count = the number of `sessions` rows for this agent. The batch's pictures land in
+    // the SAME statement: a row created without them keeps `image_count` NULL forever.
     let count = i64::try_from(messages.len()).context("message batch exceeds i64")?;
     let images = i64::try_from(image_cap::count(messages)).context("image count exceeds i64")?;
     match meta.context {
         Some((channel, user_name, workspace_name, role)) => {
-            // `created_at` stamps the session_metadata row only on creation; the update branch
-            // below must never touch it.
+            // `created_at` stamps the row only on creation; the update branch must never touch it.
             let created_at = now.clone();
             let message_clause = counter_clause(MetadataColumn::MessageCount, 3, replace);
             let image_clause = counter_clause(MetadataColumn::ImageCount, 4, replace);
@@ -361,8 +325,7 @@ async fn insert_messages_in_transaction(
         }
         None => upsert_counts(tx, agent_id, count, images, &now, replace).await?,
     }
-    // A batch that wrote the leading context block records its length in the SAME transaction, so
-    // a failed write can never leave a recorded length that disagrees with the block.
+    // A batch that wrote the leading context block records its length in the SAME transaction.
     if let Some(len) = meta.block_len {
         let len = i64::try_from(len).context("context block length exceeds i64")?;
         set_metadata_value_in_tx(
@@ -373,18 +336,15 @@ async fn insert_messages_in_transaction(
         )
         .await?;
     }
-    // A compaction rewrite clears the recorded provider length in the SAME transaction: the value
-    // described the history this batch replaces, and one left behind would re-fire compaction on
-    // the next turn.
+    // A compaction rewrite clears the recorded provider length in the SAME transaction: a leftover
+    // would re-fire compaction.
     if meta.clear_token_length {
         set_metadata_value_in_tx(tx, agent_id, MetadataColumn::TokenLength, Value::Null).await?;
     }
     Ok(())
 }
 
-/// One `session_metadata` counter's SET fragment: `replace=true` overwrites (the old rows were
-/// already deleted, so a shared increment would double-count), `replace=false` adds. `param` is the
-/// bound value's index.
+/// One `session_metadata` counter's SET fragment: `replace` overwrites instead of adding.
 fn counter_clause(column: MetadataColumn, param: usize, replace: bool) -> String {
     let col = column.as_str();
     if replace {
@@ -394,8 +354,7 @@ fn counter_clause(column: MetadataColumn, param: usize, replace: bool) -> String
     }
 }
 
-/// Upsert one `session_metadata` column inside a caller-owned transaction. `created_at` is stamped
-/// only on row creation (never on an existing row).
+/// Upsert one `session_metadata` column in a caller-owned transaction; `created_at` is INSERT-only.
 async fn set_metadata_value_in_tx(
     tx: &TxGuard<'_>,
     agent_id: &str,
@@ -419,10 +378,8 @@ async fn set_metadata_value_in_tx(
 }
 
 /// Upsert both `session_metadata` counts in a caller-owned transaction: `last_activity` is stamped,
-/// each column is added on append/settle (`replace=false`) or overwritten on the rewrite path
-/// (`replace=true`). `created_at` is INSERT-only. Both counts are written together because the row
-/// creation must carry them: a NULL `image_count` stays NULL under an increment, so a row created by
-/// a message-only write would never learn its pictures.
+/// each column added on append/settle or overwritten on rewrite. Both together, because a row
+/// created without `image_count` keeps it NULL under an increment.
 async fn upsert_counts(
     tx: &TxGuard<'_>,
     agent_id: &str,
@@ -448,8 +405,7 @@ async fn upsert_counts(
     Ok(())
 }
 
-/// Execute a `query_map`, logging warnings on failure and skipping unparseable rows. Returns an
-/// empty [`Vec`] on query error. `agent_id` is a structured tracing field; `None` suppresses it.
+/// Execute a `query_map`, warning on failure and skipping unparseable rows; empty [`Vec`] on error.
 async fn query_map_collect<T, E>(
     conn: &db::Connection,
     sql: &str,
@@ -480,8 +436,7 @@ where
         .collect()
 }
 
-/// The session-list SQL with an optional `WHERE` fragment — shared by the infallible and checked
-/// session-list readers.
+/// The session-list SQL with an optional `WHERE` fragment, shared by both list readers.
 fn sessions_list_sql(where_clause: &str) -> String {
     format!(
         "SELECT {SESSION_LIST_COLUMNS} \
@@ -491,8 +446,7 @@ fn sessions_list_sql(where_clause: &str) -> String {
     )
 }
 
-/// The session-transcript SQL for one agent, oldest first — shared by [`SessionStore::load`] and
-/// [`SessionStore::load_checked`], so the two read contracts cannot diverge.
+/// The session-transcript SQL for one agent, oldest first — shared by both reads.
 fn session_messages_sql() -> String {
     format!("SELECT {SESSION_MESSAGE_COLUMNS} FROM sessions WHERE agent_id = ?1 ORDER BY id ASC")
 }
@@ -513,8 +467,7 @@ fn session_metadata_row(row: &Row) -> Result<SessionMetadata> {
     )
 }
 
-/// Decode one [`SESSION_MESSAGE_COLUMNS`] row into a [`ChatMessage`] — shared by the infallible
-/// [`SessionStore::load`] and strict [`SessionStore::load_checked`] reads.
+/// Decode one [`SESSION_MESSAGE_COLUMNS`] row into a [`ChatMessage`] — shared by both reads.
 fn session_message_from_row(row: &Row) -> Result<ChatMessage> {
     Ok(ChatMessage {
         role: row
@@ -525,8 +478,7 @@ fn session_message_from_row(row: &Row) -> Result<ChatMessage> {
     })
 }
 
-/// A `session_metadata` column the read/write helpers may target; the closed enum makes the
-/// `format!` interpolation compile-time safe.
+/// A `session_metadata` column the helpers may target; the closed enum keeps `format!` safe.
 #[derive(Clone, Copy)]
 enum MetadataColumn {
     ActiveModels,
@@ -566,9 +518,7 @@ impl MetadataColumn {
     }
 }
 
-/// One row of the final post-frame sequence returned by
-/// [`SessionStore::settle_tool_results`] — freshly settled results, follow-up rows and previously
-/// captured rows in their final order; the caller replays it verbatim into memory.
+/// One row of the final post-frame sequence; the caller replays it verbatim into memory.
 #[derive(Debug, Clone)]
 pub(crate) struct SettledRow {
     pub role: String,
@@ -576,14 +526,10 @@ pub(crate) struct SettledRow {
     pub created_at: String,
 }
 
-/// Build the final post-frame session-row sequence for a settle. The last tool-call frame's tool
-/// results must appear in FRAME CALL ORDER (provider validity), so: captured tool rows are keyed
-/// by decoded `tool_call_id`; for each frame call id in order take the new result else the captured
-/// row; then append the `follow_up` rows (synthetic user image messages).
-/// The frame-order interleaving is the contract. The only production caller runs before
-/// `append_turn_message`, so the dangling frame is always the session tail and captured rows are
-/// only frame sibling tool rows — each is either consumed above or dropped by the post-frame
-/// rewrite.
+/// Build the final post-frame session-row sequence for a settle: results must appear in FRAME CALL
+/// ORDER (provider validity), so captured rows are keyed by `tool_call_id`, each frame call id
+/// takes the new result else the captured row, then the `follow_up` rows. The only production
+/// caller runs before `append_turn_message`, so the dangling frame is always the session tail.
 fn build_settle_sequence(
     captured: &[SettledRow],
     frame_calls: &[crate::ToolCall],
@@ -645,11 +591,8 @@ impl SessionStore {
         .await
     }
 
-    /// Strict [`Self::load`]: a query error or the first undecodable row is returned as an `Err`.
-    /// Used by the Sessions transcript, which must render a failed read as an error rather than as
-    /// an empty transcript. The trade is deliberate and total: one undecodable row replaces the
-    /// whole read, so the readable rows are not shown either — skipping it would render a
-    /// transcript that silently omits what the store holds.
+    /// Strict [`Self::load`]: a query error or the first undecodable row is an `Err`, because the
+    /// Sessions transcript must render a failed read as a failure.
     pub(crate) async fn load_checked(&self, agent_id: &str) -> Result<Vec<ChatMessage>> {
         self.conn
             .query_map_strict(
@@ -660,9 +603,8 @@ impl SessionStore {
             .await
     }
 
-    /// Session-non-emptiness check (resume dispatch rule): true when the agent has at least one
-    /// non-empty message row. Avoids materializing the full history just to test `.is_empty()` —
-    /// the engineer's accumulated session can exceed 200k tokens.
+    /// Resume dispatch rule: true when the agent has a non-empty message row; avoids materializing
+    /// a history past 200k tokens.
     pub(crate) async fn has_content(&self, agent_id: &str) -> bool {
         self.conn
             .query_optional(
@@ -676,10 +618,8 @@ impl SessionStore {
             .is_some()
     }
 
-    /// `created_at` of the session's last assistant message row — the dangling tool-call frame
-    /// whenever one exists, since the frame is persisted BEFORE its calls run (emission-time
-    /// durability) and the agent cannot emit another assistant message past an unsettled frame.
-    /// `None` when the session has no assistant row at all.
+    /// `created_at` of the last assistant message row — the dangling tool-call frame whenever one
+    /// exists, since a frame is persisted BEFORE its calls run. `None` with no assistant row.
     pub(crate) async fn last_assistant_created_at(&self, agent_id: &str) -> Result<Option<String>> {
         self.conn
             .query_optional(
@@ -717,8 +657,7 @@ impl SessionStore {
             .await
     }
 
-    /// Like [`batch_append`], but writes `meta` in the same transaction as the message insert,
-    /// eliminating the atomicity gap between the rows and their session metadata.
+    /// Like [`batch_append`], but writes `meta` in the same transaction as the messages.
     async fn batch_append_with_context(
         &self,
         agent_id: &str,
@@ -729,11 +668,7 @@ impl SessionStore {
     }
 
     /// Rewrite the whole history, recording the leading context block's length in the same
-    /// transaction when this rewrite wrote the block
-    /// ([`crate::session::Session::refresh_context_block`]).
-    /// `clear_token_length` is set by the compaction rewrite
-    /// ([`crate::session::Session::apply_summary`]): the recorded length went with the history it
-    /// described.
+    /// transaction when this rewrite wrote the block. `clear_token_length` is set by compaction.
     async fn replace_messages(
         &self,
         agent_id: &str,
@@ -755,17 +690,9 @@ impl SessionStore {
     }
 
     /// Rewrite the content of the history row at `index` — the durable half of the history repairs
-    /// ([`crate::session::image_strip`], [`crate::session::control_token_strip`]). A single-row
-    /// positional UPDATE: `history[..persisted_len]` mirrors the rows contiguously in `id` order, so
-    /// an index into that prefix addresses the same row here and in memory. The prefix guard lives
-    /// in [`crate::session::Session::rewrite_message`].
-    ///
-    /// Errors when no row sits at `index` (0 rows affected), so a caller that believes it addressed
-    /// one learns the write did not land.
-    ///
-    /// The positional addressing inherits `truncate_from`'s precedent: it is exact only while no
-    /// concurrent truncation lands between detection and this UPDATE — a GUI `truncate_from` would
-    /// shift the row at `index` and this rewrite would land on its neighbour.
+    /// ([`crate::session::image_strip`], [`crate::session::control_token_strip`]). Positional,
+    /// because `history[..persisted_len]` mirrors the rows contiguously in `id` order. Errors when
+    /// no row sits at `index`; exact only while no concurrent `truncate_from` lands.
     pub(crate) async fn rewrite_message_at(
         &self,
         agent_id: &str,
@@ -789,8 +716,8 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Test-only thin wrapper: begin a transaction, run the tx-core settle, commit. Production uses
-    /// [`Self::settle_tool_results_tx`] inside the agent's atomic settle+terminalize transaction.
+    /// Test-only wrapper: begin a transaction, run the tx-core settle, commit. Production uses
+    /// [`Self::settle_tool_results_tx`].
     #[cfg(test)]
     pub(crate) async fn settle_tool_results(
         &self,
@@ -806,16 +733,11 @@ impl SessionStore {
         Ok(rows)
     }
 
-    /// Settle (re-)persisted tool results directly after the session's last tool-call frame, in one
-    /// transaction: rows following that frame are captured and deleted, the new results are
-    /// inserted at the frame boundary in frame call order (preserving captured sibling tool rows),
-    /// then the follow-up rows. `message_count` is bumped by `results.len() + follow_up.len()` —
-    /// exact only because a call with a committed result is never pending, so no captured sibling
-    /// is superseded; a double-settle would drift the count and is out of contract. Returns the
-    /// final post-frame sequence so the caller can mirror it in memory; a no-op (warn + empty) when
-    /// no tool-call frame exists. The frame-locate SELECTs run on the SAME tx as the
-    /// delete/rebuild, so a crash or concurrent writer can never observe a half-settled frame. The
-    /// caller owns `commit`/`rollback`.
+    /// Settle (re-)persisted tool results after the session's last tool-call frame, in one
+    /// transaction: rows following the frame are captured and deleted, the new results inserted at
+    /// the frame boundary in frame call order, then the follow-up rows. `message_count` grows by
+    /// `results.len() + follow_up.len()`, exact only because a committed call is never pending.
+    /// Returns the post-frame sequence to mirror in memory.
     pub(crate) async fn settle_tool_results_tx(
         &self,
         tx: &TxGuard<'_>,
@@ -823,11 +745,8 @@ impl SessionStore {
         results: &[(String, String)],
         follow_up: &[ChatMessage],
     ) -> Result<Vec<SettledRow>> {
-        // Frame location: scan assistant rows carrying the tool-call marker newest-first and pick
-        // the FIRST that structurally decodes as a tool-call frame — a later assistant text row may
-        // merely contain the substring. Tool results carry "tool_call_id", never "tool_calls", so
-        // the role filter already excludes them. Content is fetched in the same scan so the frame's
-        // ordered calls decode without a second SELECT.
+        // Scan assistant rows carrying the tool-call marker newest-first and pick the FIRST that
+        // structurally decodes as a frame; content comes in the same scan.
         let candidates: Vec<(i64, String)> = tx
             .query(
                 "SELECT id, content FROM sessions \
@@ -863,8 +782,7 @@ impl SessionStore {
         };
 
         let captured: Vec<SettledRow> = tx
-            // Raw column indices: `created_at` has no COL_SM_* constant (it is not part of
-            // SESSION_MESSAGE_COLUMNS), so the mapping cannot use the shared column list.
+            // Raw indices: `created_at` is not part of SESSION_MESSAGE_COLUMNS.
             .query_map_strict(
                 "SELECT role, content, created_at FROM sessions WHERE agent_id = ?1 AND id > ?2 ORDER BY id",
                 params![agent_id, frame_row_id],
@@ -879,8 +797,7 @@ impl SessionStore {
             .await
             .context("capture rows after tool-call frame")?;
 
-        // Delete the rows that follow the frame (the frame itself stays); the sequence below
-        // replaces them.
+        // Delete the rows after the frame (the frame stays); the sequence below replaces them.
         tx.execute(
             "DELETE FROM sessions WHERE agent_id = ?1 AND id > ?2",
             params![agent_id, frame_row_id],
@@ -904,11 +821,8 @@ impl SessionStore {
             .context("insert settled session row")?;
         }
 
-        // Counts: the captured rows were deleted and re-inserted (net zero); the new results and
-        // follow-up rows add exactly `results.len() + follow_up.len()` messages, and only the
-        // follow-up rows (synthetic user image messages) add pictures. A captured row the sequence
-        // cannot place leaves the picture count high — the safe direction, since a high count only
-        // costs the walk.
+        // Counts: captured rows net to zero; results and follow-ups add their lengths; only
+        // follow-ups add pictures.
         let count = i64::try_from(results.len() + follow_up.len())
             .context("settle result count exceeds i64")?;
         let images = i64::try_from(image_cap::count(follow_up))
@@ -922,12 +836,10 @@ impl SessionStore {
 
     pub(crate) async fn delete(&self, agent_id: &str) -> Result<bool> {
         // Every deletion path (`/clear`, the Sessions page, the maintainer's self-cleanup, a
-        // discarded pipeline session) goes through here, so this is where a launch folder's search
-        // engine is released (`workspace_index::release_path_named_engine`), where the computer
-        // tool's session ends (`tools::computer::end_session`), and where the conversation's
-        // in-memory memories — announced failures, unreadable facts — are forgotten with its rows.
-        // Read the recorded folder before the rows go; the engine is released only for a real
-        // removal.
+        // discarded pipeline session) goes through here, so a launch folder's search engine is
+        // released and the computer tool's session ended here, and where the conversation's
+        // in-memory memories (announced failures, unreadable facts) are forgotten with its rows.
+        // Read the recorded folder first.
         let workspace = self.session_workspace_name(agent_id).await;
         let tx = self.conn.begin_tx().await?;
         let deleted = tx
@@ -953,15 +865,12 @@ impl SessionStore {
         Ok(deleted > 0)
     }
 
-    /// Delete the `index`-th message row (0-based in `id` order — the order [`Self::load_checked`]
-    /// returns) and every later row: the Sessions page's manual truncate. The cut is inclusive; an
-    /// index past the end deletes nothing.
+    /// Delete the `index`-th message row (0-based in `id` order) and every later row: the Sessions
+    /// page's manual truncate. Inclusive; an index past the end deletes nothing.
     ///
-    /// Deliberately unguarded — no coordination with a running agent. Accepted: a cut can leave an
-    /// in-flight round committing tool results without their frame row, and a tail the dead-session
-    /// poller treats as resumable (`last_activity` is untouched on purpose). `token_length` is left
-    /// stale — a recount is not free and summarizing early is intended; the picture count is left
-    /// unknown for the same reason, re-established from the loaded history on the next use.
+    /// Deliberately unguarded: a cut can leave an in-flight round committing tool results without
+    /// their frame row, and a tail the poller treats as resumable. `token_length` and the picture
+    /// count are left stale, re-established on next use.
     pub(crate) async fn truncate_from(&self, agent_id: &str, index: usize) -> Result<usize> {
         let offset = i64::try_from(index).context("truncate index exceeds i64")?;
         let tx = self.conn.begin_tx().await?;
@@ -980,8 +889,7 @@ impl SessionStore {
                 params![agent_id, removed],
             )
             .await?;
-            // Back to "never counted": the deleted rows may have carried pictures, and NULL makes
-            // the next use establish the value from what the history actually holds.
+            // Back to "never counted": NULL makes the next use re-establish the value.
             tx.execute(
                 "UPDATE session_metadata SET image_count = NULL WHERE agent_id = ?1",
                 params![agent_id],
@@ -993,9 +901,7 @@ impl SessionStore {
         Ok(removed)
     }
 
-    /// The full session list, infallible by contract: whatever could be read is returned (a query
-    /// error yields an empty list). Test-only — every production reader needs a failed read to be
-    /// visible and uses [`Self::list_sessions_with_metadata_checked`] instead.
+    /// The full session list, infallible by contract. Test-only.
     #[cfg(test)]
     pub(crate) async fn list_sessions_with_metadata(&self) -> Vec<SessionMetadata> {
         query_map_collect(
@@ -1009,10 +915,7 @@ impl SessionStore {
         .await
     }
 
-    /// The strict full session list: a query error or the first undecodable row is returned as an
-    /// `Err`, because the Sessions page must render a failed read as a failure. The trade is
-    /// deliberate and total: one undecodable row replaces the whole read rather than silently
-    /// shortening the list.
+    /// The strict full session list: a query error or the first undecodable row is an `Err`.
     pub(crate) async fn list_sessions_with_metadata_checked(&self) -> Result<Vec<SessionMetadata>> {
         self.conn
             .query_map_strict(&sessions_list_sql(""), (), session_metadata_row)
@@ -1021,11 +924,9 @@ impl SessionStore {
 
     /// Like [`Self::list_sessions_with_metadata_checked`], but excludes sessions whose `agent_id`
     /// starts with any of the given prefixes (`"manager_"`, `"ticket_"`, …) via parameterised
-    /// `NOT LIKE ?N` placeholders — no string interpolation into SQL.
-    ///
-    /// A session that is a chain step is always listed: its conversation is the step's only durable
-    /// record, and a one-off role's transient `rolerun_` conversation would otherwise lose its chain
-    /// entirely.
+    /// `NOT LIKE ?N` placeholders — no string interpolation into SQL. A chain-step session is
+    /// always listed: its conversation is the step's only durable record, and a one-off role's
+    /// transient `rolerun_` conversation would otherwise lose its chain entirely.
     ///
     /// Strict, unlike the plain list: the dead-session poller prunes its records against this list,
     /// so a failed read must not look like "no sessions".
@@ -1058,9 +959,7 @@ impl SessionStore {
             .await
     }
 
-    /// Lightweight query: role and raw content of the session's last message row (`None` for an
-    /// empty session). Powers content-aware tail classification (the dead-session poller's
-    /// dangling-frame check).
+    /// Role and raw content of the last message row, for the dangling-frame check.
     pub(crate) async fn get_last_message_tail(&self, agent_id: &str) -> Option<(ChatRole, String)> {
         let rows = self
             .conn
@@ -1080,8 +979,6 @@ impl SessionStore {
         })
     }
 
-    /// Stored session context, or `None` when the session has no metadata or the context columns
-    /// are null.
     async fn get_session_context(&self, agent_id: &str) -> Option<SessionContext> {
         let rows = self
             .conn
@@ -1121,8 +1018,8 @@ impl SessionStore {
         })
     }
 
-    /// Upsert one `session_metadata` column for `agent_id`; `last_activity` is stamped only when
-    /// the row is first created (the TTL key), never on an existing row.
+    /// Upsert one `session_metadata` column; `last_activity` is stamped only when the row is
+    /// created.
     async fn set_metadata_value(
         &self,
         agent_id: &str,
@@ -1135,10 +1032,8 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Run one `agent_id`-keyed read keeping the three-way contract — `None` is a missing row,
-    /// `Some(None)` a row without the value, `Some(Some(_))` a value — and fail open: a read error
-    /// is logged with `warn_context` and reads as `None`, so a caller that establishes missing
-    /// state retries it rather than acting on a half-read value.
+    /// One `agent_id`-keyed read with the three-way contract — `None` a missing row, `Some(None)` a
+    /// row without the value — failing open: a read error reads as `None`.
     async fn read_optional_row<X>(
         &self,
         sql: &str,
@@ -1158,8 +1053,8 @@ impl SessionStore {
         }
     }
 
-    /// Read one `session_metadata` column via `map`. `None` if the row is missing, the column is
-    /// NULL, or the read fails (logged via `warn_context`).
+    /// Read one `session_metadata` column via `map`; `None` on a missing row, NULL, or a failed
+    /// read.
     async fn get_metadata_value<X>(
         &self,
         agent_id: &str,
@@ -1179,16 +1074,13 @@ impl SessionStore {
             .flatten()
     }
 
-    /// Persist the `<active-models-opts>` snapshot (rendered model ids) for mid-session change
-    /// detection; `None` clears the baseline (no block rendered — fail-open). Upserts so a missing
-    /// metadata row still records the baseline.
+    /// Persist the `<active-models-opts>` snapshot for mid-session change detection.
     async fn set_active_models(&self, agent_id: &str, snapshot: Option<&str>) -> Result<()> {
         self.set_metadata_value(agent_id, MetadataColumn::ActiveModels, snapshot.into())
             .await
     }
 
-    /// Read the last persisted `<active-models-opts>` snapshot. `None` when no baseline exists (no
-    /// block rendered, or a session started before this feature).
+    /// Read the last persisted `<active-models-opts>` snapshot; `None` when no baseline exists.
     async fn get_active_models(&self, agent_id: &str) -> Option<String> {
         self.get_metadata_value(
             agent_id,
@@ -1199,12 +1091,10 @@ impl SessionStore {
         .await
     }
 
-    /// The provider this conversation holds, with the model it was chosen for. `None` when none was
-    /// recorded yet (never selected, or a session predating the columns).
+    /// The provider this conversation holds, with the model it was chosen for.
     ///
-    /// Both columns are read by ONE query because the pair is the unit: a row carrying one of them
-    /// is not a choice, and half of it must not be handed to a selection that would then treat a
-    /// stale provider as current. Fail open like the single-column readers — a read error reads as
+    /// Both columns are read by ONE query because the pair is the unit: half of it must not reach a
+    /// selection that would treat a stale provider as current. Fail open: a read error reads as
     /// "no provider", which selects again on this run.
     pub(crate) async fn get_provider(
         &self,
@@ -1227,13 +1117,9 @@ impl SessionStore {
     }
 
     /// Record (or clear, with `None`) the conversation's provider, returning whether the write
-    /// matched a `session_metadata` row — `false` means it landed nowhere, so the caller keeps its
-    /// in-memory value unrecorded and writes again once the session has a row.
-    ///
-    /// Deliberately an UPDATE and never an upsert: an upsert would create a `session_metadata` row
-    /// for a session that has no history yet (and resurrect one `/clear` removed), which the
-    /// Sessions list would then decode as a conversation. [`crate::session::Session::init`]'s
-    /// `image_count` note carries the same reasoning.
+    /// matched a `session_metadata` row — `false` means the caller writes again once the session
+    /// has one. Deliberately an UPDATE, never an upsert, which would create a row for a session
+    /// with no history yet and read as a conversation.
     pub(crate) async fn set_provider(
         &self,
         agent_id: &str,
@@ -1257,16 +1143,13 @@ impl SessionStore {
         Ok(matched > 0)
     }
 
-    /// Record the user-activity state the admin Assistant was last shown, so the next message
-    /// reports a change against what was actually seen. Upserts, like the snapshot above.
+    /// Record the user-activity state the admin Assistant was last shown.
     pub(crate) async fn set_user_activity(&self, agent_id: &str, location: &str) -> Result<()> {
         self.set_metadata_value(agent_id, MetadataColumn::UserActivity, location.into())
             .await
     }
 
-    /// The user-activity state the admin Assistant was last shown; `None` when none is recorded yet
-    /// (nothing shown, a read error, or no session row) — the next known state is then set silently
-    /// instead of being reported.
+    /// The user-activity state the admin Assistant was last shown; `None` when none is recorded.
     pub(crate) async fn user_activity(&self, agent_id: &str) -> Option<String> {
         self.get_metadata_value(
             agent_id,
@@ -1277,14 +1160,13 @@ impl SessionStore {
         .await
     }
 
-    /// Persist the personal-workspace change baseline (JSON: relative path →
-    /// size/mtime/content-digest) for the Assistant's session.
+    /// Persist the personal-workspace change baseline (relative path → size/mtime/digest) for the
+    /// Assistant's session.
     ///
-    /// The baseline lives in its own table, a child of the session's `session_metadata` row
-    /// (`ON DELETE CASCADE`), so a bookkeeping update of that row no longer rewrites it. The update
-    /// branch runs first, the insert only when the session has no baseline yet; the engine rejects
-    /// the insert when the session row is gone (a `/clear` landing between the refresh's read and
-    /// this write), so a deleted session's identifier can never be handed a stale baseline.
+    /// It lives in its own table, a child of the session's `session_metadata` row (`ON DELETE
+    /// CASCADE`), so a bookkeeping update of that row no longer rewrites it. Update first, insert
+    /// only when there is no baseline yet, and the engine rejects an insert whose session row is
+    /// gone.
     pub(crate) async fn update_personal_changes(&self, agent_id: &str, state: &str) -> Result<()> {
         let tx = self.conn.begin_tx().await?;
         tx.upsert_row(
@@ -1299,15 +1181,10 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Read the personal-workspace change baseline (JSON: relative path →
-    /// size/mtime/content-digest).
+    /// Read the personal-workspace change baseline (relative path → size/mtime/digest).
     ///
-    /// `None` means there is no session row at all — nothing could be recorded for it, so a refresh
-    /// must not walk the folder. `Some(None)` is a session row without a baseline yet (a new
-    /// session, or one whose baseline the `/clear` race never wrote) and `Some(Some(…))` a stored
-    /// one; both mean "no block to render", and the join is anchored on the session's own row
-    /// precisely so the two stay distinguishable. A read error reads as `None` after a warning,
-    /// failing the block open.
+    /// `None` means no session row at all, so a refresh must not walk the folder. `Some(None)` is a
+    /// row without a baseline yet and `Some(Some(…))` a stored one; both mean "no block to render".
     pub(crate) async fn personal_changes_baseline(&self, agent_id: &str) -> Option<Option<String>> {
         self.read_optional_row(
             "SELECT spc.baseline FROM session_metadata sm \
@@ -1320,23 +1197,20 @@ impl SessionStore {
         .await
     }
 
-    /// Persist the real provider-reported session length (input + output tokens of the last
-    /// successful agent call). `None` clears the value — the column stays empty for sessions that
-    /// never recorded usage (approved no-backfill semantics). Upserts so a missing metadata row
-    /// still records the length.
+    /// Persist the real provider-reported session length; `None` clears it. Never backfilled.
+    /// Upserts so a missing metadata row still records it.
     pub(crate) async fn set_token_length(
         &self,
         agent_id: &str,
         token_length: Option<u64>,
     ) -> Result<()> {
-        // turso binds integers as i64 — token counts are far below i64::MAX.
+        // turso binds integers as i64.
         let bound: Option<i64> = token_length.map(i64::try_from).transpose()?;
         self.set_metadata_value(agent_id, MetadataColumn::TokenLength, bound.into())
             .await
     }
 
-    /// Read the last persisted provider-reported session length. `None` when the session never
-    /// recorded a usage-bearing call (no backfill) or the value was explicitly cleared.
+    /// The last persisted provider-reported session length.
     async fn get_token_length(&self, agent_id: &str) -> Option<u64> {
         self.get_metadata_value(
             agent_id,
@@ -1350,16 +1224,15 @@ impl SessionStore {
         .await
     }
 
-    /// Record the pictures the session's history holds (absolute, see [`crate::session::image_cap`]).
+    /// Record the pictures the session's history holds (absolute).
     async fn set_image_count(&self, agent_id: &str, count: usize) -> Result<()> {
-        // turso binds integers as i64 — a history's picture count is far below i64::MAX.
+        // turso binds integers as i64.
         let bound = i64::try_from(count).context("image count exceeds i64")?;
         self.set_metadata_value(agent_id, MetadataColumn::ImageCount, bound.into())
             .await
     }
 
-    /// The pictures the session's persisted history holds; `None` when the session predates the
-    /// count and has not been used since.
+    /// The pictures the session's persisted history holds; `None` when it predates the count.
     async fn get_image_count(&self, agent_id: &str) -> Option<usize> {
         self.get_metadata_value(
             agent_id,
@@ -1373,9 +1246,8 @@ impl SessionStore {
         .await
     }
 
-    /// Persist the sleep-ended marker (`"1"`) or clear it (`"0"`) for a session that ended its turn
-    /// via the `sleep` tool. The dead-session recovery poller reads it to exclude intentional
-    /// turn-ends.
+    /// Persist the sleep-ended marker (`"1"`) or clear it (`"0"`); the dead-session poller excludes
+    /// such turn-ends.
     pub(crate) async fn set_sleep_ended(&self, agent_id: &str, ended: bool) -> Result<()> {
         let flag = if ended { "1" } else { "0" };
         self.set_metadata_value(
@@ -1398,17 +1270,14 @@ impl SessionStore {
         .is_some_and(|flag| flag == "1")
     }
 
-    /// Record this session's branch kind and address — a custom role's name plus the named branch
-    /// it continues, or a worker branch's `None` role name plus its branch name — the conversation
-    /// that asked for it, and the chain step it is running, so the session can be resumed as the
-    /// same branch without parsing the agent ID. All four columns are written in ONE upsert on every
-    /// appending turn of a branch session, so a single failed write cannot leave the branch without
-    /// a recorded role.
+    /// Record this session's branch kind and address — a custom role's name plus the branch it
+    /// continues, or a worker branch's `None` role plus its branch name — the conversation that
+    /// asked for it, and the chain step it runs, so the session resumes as the same branch without
+    /// parsing the agent ID. All four columns go in ONE upsert on every turn, so a single failed
+    /// write cannot leave the branch without a recorded role.
     ///
-    /// `reply_to` is the asking conversation this launch's work reports back to
-    /// ([`crate::Launch::reply_to`]); stored as JSON, `None` as NULL. `extract` is the schema the
-    /// launch's answer must come back as ([`crate::Launch::extract`]), so a turn resumed after a
-    /// restart still knows what was asked of it.
+    /// `reply_to` ([`crate::Launch::reply_to`]) is stored as JSON, `extract`
+    /// ([`crate::Launch::extract`]) as the answer's schema.
     pub(crate) async fn set_branch(
         &self,
         agent_id: &str,
@@ -1473,16 +1342,13 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Clear the schema a turn asked its answer to be shaped into. The step is over once its answer
-    /// is delivered, so the recorded state must not shape a later turn or a recovery that asked for
-    /// none.
+    /// Clear the schema a turn asked its answer to be shaped into: the step is over.
     pub(crate) async fn clear_extract(&self, agent_id: &str) -> Result<()> {
         self.set_metadata_value(agent_id, MetadataColumn::Extract, Value::Null)
             .await
     }
 
-    /// Persist the launch-stopped marker (`"1"`) or clear it (`"0"`) for a branch session whose
-    /// launch was stopped before it produced anything.
+    /// Persist the launch-stopped marker (`"1"`) or clear it (`"0"`).
     pub(crate) async fn set_launch_stopped(&self, agent_id: &str, stopped: bool) -> Result<()> {
         let flag = if stopped { "1" } else { "0" };
         self.set_metadata_value(
@@ -1493,10 +1359,7 @@ impl SessionStore {
         .await
     }
 
-    /// Record (or clear) the chain step a conversation is running. It is the step's durable record
-    /// when the step has no round of its own — a custom role's or a worker branch's — so a restart
-    /// resumes the step WITH its chain instead of delivering an intermediate answer as an ordinary
-    /// delegation. Stored as JSON, `None` as NULL.
+    /// Record (or clear) the chain step a conversation is running. Stored as JSON.
     pub(crate) async fn set_chain(
         &self,
         agent_id: &str,
@@ -1511,10 +1374,8 @@ impl SessionStore {
             .await
     }
 
-    /// Whether a conversation still exists: its session row is there. A launcher whose conversation
-    /// was purged (a one-off run after its TTL) has nowhere to receive a reply. A read fault is an
-    /// error, never "gone": a caller that would delete durable work on absence must tell the two
-    /// apart.
+    /// Whether a conversation still exists. A read fault is an error, never "gone" — a caller that
+    /// would delete durable work on absence must tell them apart.
     pub(crate) async fn session_exists(&self, agent_id: &str) -> anyhow::Result<bool> {
         let row = self
             .conn
@@ -1539,9 +1400,8 @@ impl SessionStore {
         .is_some_and(|flag| flag == "1")
     }
 
-    /// The workspace address recorded for a session, if any — used to release a stopped branch's
-    /// launch-folder engine. Best-effort: a failed read returns `None` (the engine stays
-    /// registered).
+    /// The workspace address recorded for a session, if any; best-effort, a failed read returns
+    /// `None`.
     pub(crate) async fn session_workspace_name(&self, agent_id: &str) -> Option<String> {
         self.get_metadata_value(
             agent_id,
@@ -1552,10 +1412,8 @@ impl SessionStore {
         .await
     }
 
-    /// The leading context block length recorded for a launch session, if any — what was WRITTEN
-    /// when the block was cached. `None` when the session predates the column; a failed read or a
-    /// negative/garbage value also yields `None` (the caller falls back to the pre-pinning
-    /// re-render).
+    /// The leading context block length recorded for a launch session — what was WRITTEN when the
+    /// block was cached.
     pub(crate) async fn context_block_len(&self, agent_id: &str) -> Option<usize> {
         self.get_metadata_value(
             agent_id,
@@ -1567,8 +1425,7 @@ impl SessionStore {
         .and_then(|len| usize::try_from(len).ok())
     }
 
-    /// The branch list of one custom role: every session whose metadata records `custom_role =
-    /// name`. Used by [`crate::custom_role::delete`] to stop them all.
+    /// The branch list of one custom role.
     pub(crate) async fn custom_role_sessions(&self, name: &str) -> Result<Vec<String>> {
         let rows = self
             .conn
@@ -1585,21 +1442,18 @@ impl SessionStore {
     }
 }
 
-/// Inactivity window of a transient session: one silent for longer than this is removed by
-/// [`cleanup_old_transient_sessions`] on the next pass.
-///
-/// The clock is `session_metadata.last_activity`, bumped by message traffic only, so metadata-only
-/// work does not extend a session's life. Deliberately independent of the neighbouring windows —
-/// the stale-job purge keeps [`crate::jobs::PURGE_CUTOFF_HOURS`] and the log store its own.
+/// Inactivity window of a transient session: one silent for longer is removed on the next pass. The
+/// clock is `session_metadata.last_activity`, bumped by message traffic only. Deliberately
+/// independent of the neighbouring windows — the stale-job purge keeps
+/// [`crate::jobs::PURGE_CUTOFF_HOURS`] and the log store its own.
 const TRANSIENT_SESSION_TTL_HOURS: i64 = 2;
 
-/// Delete all transient (background-only) sessions inactive for longer than
-/// [`TRANSIENT_SESSION_TTL_HOURS`]. Returns the number of deleted metadata rows.
+/// Delete transient (background-only) sessions inactive past [`TRANSIENT_SESSION_TTL_HOURS`],
+/// returning the number of deleted metadata rows; both tables go in one transaction, and the purged
+/// rows' launch folders are released with them.
 ///
-/// Both `sessions` and `session_metadata` are cleaned up in a single transaction, and the purged
-/// rows' launch folders are released with them — this is where a one-off custom-role run's search
-/// engine dies ([`crate::workspace_index::release_path_named_engine`]). This purge is the other
-/// path that ends a conversation without `delete`, so it forgets the announced markers too.
+/// The predicate below is safety-critical and shared by both DELETEs: a session referenced by any
+/// `agents` row is never purged — that table is the protection marker.
 pub async fn cleanup_old_transient_sessions() -> Result<u64> {
     let cutoff = (Utc::now() - ChronoDuration::hours(TRANSIENT_SESSION_TTL_HOURS)).to_rfc3339();
     let session_store = store();
@@ -1618,20 +1472,14 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
             .iter()
             .map(|prefix| Value::Text(format!("{prefix}%"))),
     );
-    // A session with a live agent is never purged, whatever its traffic: a stage or maintainer
-    // waiting for its analysis keeps the session the result is delivered into.
+    // A session with a live agent is never purged: a stage or maintainer waiting for its analysis
+    // keeps it.
     let (live_in, live_params) = crate::agent::registry::AgentRegistry::live_agent_in("agent_id");
     let live_predicate = live_in.map_or_else(String::new, |p| format!(" AND NOT ({p})"));
     build_params.extend(live_params);
 
-    // Safety-critical predicate shared by both DELETEs. The agents table IS the protection marker:
-    // a session referenced by any agents row is never purged. For ticket-phase jobs that protection
-    // ends when the phase purge removes the job row; a launched non-phase job's protection ends when
-    // the job ends, and a settled record's when its retention deletes the record row. A live agent
-    // protects its session the same way, whatever its traffic: a run waiting for its analysis holds
-    // the session its result is delivered into. So does the durable work itself — a round still
-    // running or a result not yet consumed names the session it belongs to, which is what keeps a
-    // wait suspended by a pause or a restart (the maintainer has no roster row) alive.
+    // Both tables go in one transaction, and the purged rows' launch folders are released with
+    // them: the purge ends a conversation without `delete`, so it forgets the announced markers.
     let safety_predicate = format!(
         "last_activity < ? AND {prefix_patterns} \
          AND agent_id NOT IN (SELECT agent_id FROM agents){live_predicate} \
@@ -1641,10 +1489,8 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
            WHERE target_agent_id IS NOT NULL)"
     );
 
-    // The launch folders of the rows about to go: a one-off custom-role run's engine is held for
-    // the run and referenced by nothing else (`workspace_index::release_path_named_engine`), and
-    // this bulk purge is the one path that ends such a session without going through `delete`.
-    // The agent id travels with it so the conversation's announcement memory is forgotten too.
+    // The launch folders of the rows about to go: a one-off custom-role run's engine is referenced
+    // by nothing else, and this bulk purge ends such a session without `delete`.
     let purged: Vec<(String, Option<String>)> = tx
         .query(
             &format!(
@@ -1679,8 +1525,6 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
 
     tx.commit().await?;
 
-    // After the commit: the purged sessions are gone, so the launch folders they named are no
-    // longer referenced by anything, and their conversations are new again.
     for (agent_id, workspace) in purged {
         crate::agent::message_router::forget_announced_media_failures(&agent_id);
         crate::session::unreadable::forget(&agent_id);
@@ -1692,15 +1536,10 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
     Ok(deleted)
 }
 
-/// Normalize a routed user identity, enforcing the never-empty-user invariant.
-///
-/// Returns the seeded `admin` name for an empty input, otherwise the input
-/// unchanged. `context` labels the calling layer in the [`tracing::warn!`]
-/// canary so a malformed `admin` fallback is traceable. This is the single
-/// source of the `admin` fallback, shared by the ID chokepoint
-/// ([`crate::address::AgentAddress::Direct`]) and the delivery-payload layers
-/// ([`crate::agent::message_router::route_user_message`],
-/// [`crate::agent::message_router::deliver_unregistered_user_response`]).
+/// Normalize a routed user identity, enforcing the never-empty-user invariant: the seeded `admin`
+/// name for an empty input, otherwise the input unchanged. `context` labels the caller in the warn
+/// canary. This is the single source of the `admin` fallback, shared by the ID chokepoint
+/// ([`crate::address::AgentAddress::Direct`]) and the delivery-payload layers.
 pub(crate) fn normalize_user_name<'a>(user_name: &'a str, context: &str) -> &'a str {
     if user_name.is_empty() {
         tracing::warn!(
@@ -1713,11 +1552,8 @@ pub(crate) fn normalize_user_name<'a>(user_name: &'a str, context: &str) -> &'a 
     }
 }
 
-/// Clear the session for a user/role/workspace, returning the confirmation message. Fail-closed:
-/// the session's unfinished sync jobs are abandoned FIRST, and a failed abandon aborts the clear so
-/// the caller can surface the error — deleting the rows anyway would orphan the jobs with no caller
-/// session left to resume them. Internal cleanup paths (maintainer self-cleanup, the transient TTL
-/// bulk DELETE) deliberately skip the abandon.
+/// Clear the session for a user/role/workspace. Fail-closed: unfinished sync jobs are abandoned
+/// FIRST and a failed abandon aborts the clear, which would otherwise orphan them.
 pub async fn clear_session(user_name: &str, role: &str, ws_name: &str) -> anyhow::Result<String> {
     let agent_id = crate::address::AgentAddress::routed(user_name, role, ws_name).id();
     crate::jobs::abandon_session_jobs(&agent_id).await?;
@@ -1726,13 +1562,10 @@ pub async fn clear_session(user_name: &str, role: &str, ws_name: &str) -> anyhow
 }
 
 /// Whether a custom role's `name` may not be used: it IS a built-in agent-address namespace word,
-/// or it begins that namespace's address family (the prefix including its `_`), so the role's id
-/// ([`crate::address::AgentAddress::CustomRole`]) cannot read as a built-in one.
-///
-/// The `_` is part of an address, not the SQL `LIKE` wildcard the user-name escaper
-/// ([`crate::address::safe_user_segment`]) must defend against: `ticket`, `role` and the
-/// `ticket_*` / `role_*` families are refused, while `ticketx`, `rolex` and `roleplay` shadow
-/// nothing.
+/// or begins its address family (prefix including the `_`), so the role's id cannot read as a
+/// built-in one. The `_` is part of an address, not the SQL `LIKE` wildcard the user-name escaper
+/// defends against: `ticket`, `role` and the `ticket_*` / `role_*` families are refused, while
+/// `ticketx`, `rolex` and `roleplay` shadow nothing.
 #[must_use]
 pub(crate) fn custom_role_name_is_reserved(name: &str) -> bool {
     reserved_custom_role_prefixes().any(|prefix| {
@@ -1742,9 +1575,8 @@ pub(crate) fn custom_role_name_is_reserved(name: &str) -> bool {
     })
 }
 
-/// Every agent-id prefix a custom role name must not shadow, with its `_` — the set
-/// [`custom_role_name_is_reserved`] tests and the one its refusal names. Deduped: `rolerun_` is
-/// both a transient prefix and a custom-role one.
+/// Every agent-id prefix a custom role name must not shadow, with its `_`. Deduped: `rolerun_` is
+/// both a transient and a custom-role prefix.
 pub(crate) fn reserved_custom_role_prefixes() -> impl Iterator<Item = &'static str> {
     let mut seen = std::collections::BTreeSet::new();
     crate::address::non_user_facing_agent_id_prefixes()
@@ -1767,9 +1599,8 @@ mod tests {
     }
 
     /// Build a freshly-initialized [`Session`] with the fixed test arguments (Assistant role, no
-    /// ticket, "gui"/"tester" channel/user, no round_ts). `msg` may be empty (recovery-retry
-    /// semantics) or a real user turn, appended via `append_turn_message` after `init` — the split
-    /// mirrors `Agent::work`.
+    /// ticket, "gui"/"tester", no round_ts). `msg` may be empty (recovery-retry semantics) or a
+    /// real user turn.
     async fn session_with_init(agent_id: &str, msg: &str, ws: &crate::Workspace) -> Session {
         let mut session = Session::default();
         session.init(agent_id).await.unwrap();
@@ -1790,9 +1621,8 @@ mod tests {
         session
     }
 
-    /// The checked readers back the person-facing GUI: a query/decode failure must be an `Err`
-    /// (rendered as a failure) while the infallible readers keep their degrade-and-skip contract
-    /// for non-GUI callers.
+    /// The checked readers back the GUI: a query/decode failure must be an `Err`; the infallible
+    /// readers degrade and skip.
     #[tokio::test]
     async fn checked_readers_propagate_undecodable_rows() {
         crate::util::test::init_test_stores().await;
@@ -1802,15 +1632,12 @@ mod tests {
             .await
             .unwrap();
 
-        // Happy paths: both checked readers return the same data as the infallible ones.
         let checked = store().load_checked(&k).await.unwrap();
         assert_eq!(checked.len(), 1);
         assert_eq!(checked[0].content, "hello");
         let listed = store().list_sessions_with_metadata_checked().await.unwrap();
         assert!(listed.iter().any(|s| s.agent_id == k));
 
-        // A row with an unknown role is undecodable: the strict reader surfaces it, the infallible
-        // reader skips just that row.
         store()
             .conn
             .execute(
@@ -1835,8 +1662,8 @@ mod tests {
     async fn clear_session_abandons_owned_sync_jobs() {
         crate::util::test::init_test_stores().await;
         let conn = &crate::session::store().conn;
-        // clear_session resolves the pin internally from user/role/workspace, so
-        // the sync job must be owned by that resolved agent id.
+        // clear_session resolves the pin internally, so the sync job must be owned by that agent
+        // id.
         let agent_id =
             crate::address::AgentAddress::routed("clear_user", "engineer", "clear_ws").id();
 
@@ -1872,21 +1699,15 @@ mod tests {
         );
     }
 
-    // Denormalized message_count consistency
-    //
-    // The Sessions page list reads counts from `session_metadata.message_count`
-    // instead of scanning the `sessions` table. The counter must match the
-    // historical COUNT(s.id) definition exactly — one row per message (system
-    // prompts, tool-call frames, and tool results all count) — across the
-    // append, replace, TTL-cleanup, and delete write paths.
+    // Denormalized message_count consistency: the list reads counts from
+    // `session_metadata.message_count`, which must match COUNT(s.id) exactly across every write
+    // path.
 
     #[tokio::test]
     #[serial_test::serial(transient_purge)]
     async fn message_count_ttl_cleanup_and_delete_remove_counts_with_sessions() {
         crate::util::test::init_test_stores().await;
 
-        // Delete path (e.g. `/new`): messages and metadata go in one transaction — the count
-        // vanishes with them, nothing to drift.
         let transient = format!("ticket_{}", unique_key());
         store()
             .batch_append_with_context(
@@ -1910,8 +1731,6 @@ mod tests {
             "deleted session (and its count) must leave the list"
         );
 
-        // TTL cleanup: a stale transient session is removed entirely — its count cannot linger
-        // because the metadata row goes in the same transaction as the messages.
         let stale = format!("ticket_{}", unique_key());
         store()
             .batch_append_with_context(
@@ -1928,8 +1747,7 @@ mod tests {
             )
             .await
             .unwrap();
-        // Backdate past the TTL window — the literal is deliberate, so a window widened back to
-        // the old eight hours fails here.
+        // Backdate past the TTL window — the literal is deliberate, so a widened window fails here.
         let past = (chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
         store()
             .conn
@@ -1940,8 +1758,6 @@ mod tests {
             .await
             .unwrap();
 
-        // A transient session still inside the window must survive: the reaper removes what is
-        // older than the window, not whatever is transient.
         let fresh = format!("ticket_{}", unique_key());
         store()
             .batch_append_with_context(
@@ -1965,12 +1781,9 @@ mod tests {
         );
     }
 
-    /// A transient session with durable work of its own is never purged, however old its traffic: a
-    /// wait suspended by a pause or a restart has no live agent, and the maintainer has no roster
-    /// row — the round or the result it is waiting for is what keeps its session alive.
+    /// A transient session with durable work of its own is never purged, however old its traffic.
     /// The three purge tests share one key: a purge scans the whole store, so one running while a
-    /// sibling is still writing the row that protects its session deletes it out from under the
-    /// sibling's assertion.
+    /// sibling writes its protecting row deletes it out from under the assertion.
     #[tokio::test]
     #[serial_test::serial(transient_purge)]
     async fn a_suspended_waits_transient_session_survives_the_ttl_purge() {
@@ -1996,7 +1809,6 @@ mod tests {
             .await
             .unwrap();
         }
-        // One waits for a round still running, the other for a result it has not consumed.
         for (job_id, target) in [
             ("ttl_suspended_round", &with_round),
             ("ttl_queued_round", &with_result),
@@ -2045,7 +1857,6 @@ mod tests {
             remaining.iter().any(|s| s.agent_id == with_result),
             "a session with an undelivered result is kept"
         );
-        // This test's own rows: a later purge in the shared store must not see them.
         conn.execute(
             "DELETE FROM jobs WHERE id IN ('ttl_suspended_round', 'ttl_queued_round')",
             crate::db::params![],
@@ -2062,8 +1873,8 @@ mod tests {
 
     /// A provider write must never create the metadata row: an upsert would give an empty session a
     /// conversation the Sessions list decodes (and resurrect one `/clear` removed). An unmatched
-    /// write therefore advances nothing, so the next model call retries it once the first append
-    /// has created the row.
+    /// write advances nothing, so the next model call retries it once the first append has created
+    /// the row.
     #[tokio::test]
     async fn an_unmatched_provider_write_records_nothing_and_is_retried() {
         crate::util::test::init_test_stores().await;
@@ -2102,9 +1913,8 @@ mod tests {
         );
     }
 
-    /// The schema a branch's answer must come back as rides the conversation, so a turn resumed
-    /// after a restart still knows what was asked of it. A branch's FIRST write records it too: the
-    /// conversation has no row yet, and the schema must land with everything else in that one write.
+    /// The schema a branch's answer must come back as rides the conversation, so a resumed turn
+    /// knows what was asked.
     #[tokio::test]
     async fn a_branch_records_the_schema_its_answer_must_come_back_as() {
         let (store, _dir) = crate::open_test_store!(crate::session::SessionStore, "session");
@@ -2113,7 +1923,6 @@ mod tests {
             r#"{"type":"object","properties":{"summary":{"type":"string"}}}"#,
         )
         .expect("the schema is accepted");
-        // The branch's own first write, before any message: this is the row's creation.
         store
             .set_branch(&agent_id, None, Some("night"), None, None, Some(&extract))
             .await
@@ -2133,7 +1942,6 @@ mod tests {
             "a row created by this write carries the schema"
         );
 
-        // The branch runs, and the schema is still there for the resume that reads it back.
         store
             .batch_append_with_context(
                 &agent_id,
@@ -2169,8 +1977,6 @@ mod tests {
     async fn finalize_appends_only_new_assistant_answer() {
         crate::util::test::init_test_stores().await;
         let k = unique_key();
-        // Persisted history ending with an assistant answer (e.g. a compacted session whose
-        // retained window ends with one).
         store()
             .batch_append(
                 &k,
@@ -2186,7 +1992,7 @@ mod tests {
         let mut session = session_with_init(&k, "", &ws).await;
 
         // No new assistant output this turn → the persisted trailing answer must not be
-        // re-appended; the empty-tail no-op is reported.
+        // re-appended.
         assert_eq!(
             session.finalize(&k).await.unwrap(),
             SessionFlush::NoUnpersistedTail
@@ -2200,10 +2006,8 @@ mod tests {
         assert_eq!(msgs[3].content, "a2");
     }
 
-    /// A failed incoming-message persist queues the gap; the next successful persist (tool round)
-    /// flushes it ahead of its own batch — no loss, no duplicate frames — and an aborted turn (no
-    /// final answer) still flushes it at the turn end, so delivered comments survive in the DB for
-    /// a recovery retry.
+    /// A failed incoming-message persist queues the gap; the next successful persist flushes it
+    /// ahead of its own batch, and an aborted turn still flushes it at the end.
     #[tokio::test]
     async fn failed_drain_gap_flushed_by_later_persist() {
         crate::util::test::init_test_stores().await;
@@ -2224,7 +2028,6 @@ mod tests {
 
         session.push_messages_unpersisted(&[ChatMessage::user("C1")]);
 
-        // Tool round: the gap must be flushed in the same transaction.
         session
             .persist_messages(
                 &k,
@@ -2254,8 +2057,6 @@ mod tests {
             ]
         );
 
-        // The same gap on a turn that ends without a final answer: the turn-end flush still lands
-        // it.
         let aborted = unique_key();
         store()
             .batch_append(
@@ -2291,8 +2092,8 @@ pub(crate) enum DecodedNativeHistoryMessage {
     },
 }
 
-/// Decode a `ChatMessage` whose `content` is a JSON-wrapped native message. `None` when the
-/// message does not look like a native/session-persisted one.
+/// Decode a `ChatMessage` whose `content` is a JSON-wrapped native message; `None` when it does not
+/// look like a native/session-persisted one.
 pub(crate) fn decode_native_history_message(
     message: &ChatMessage,
 ) -> Option<DecodedNativeHistoryMessage> {

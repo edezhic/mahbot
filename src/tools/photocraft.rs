@@ -1,28 +1,12 @@
 //! The `photocraft` tool: an image in, the engine's own commands applied, a new file out.
 //!
-//! The vendor program, its managed copy and the layer that drives it live in [`crate::photocraft`];
-//! this module owns only the model-facing surface — one flat schema, the four actions the command
-//! line also exposes, and the argument parsing in front of that layer.
-//!
-//! It holds no [`super::path::PathAccess`] and re-imposes no boundary on a path. Its only checks are
-//! about whether a path is usable: an input must exist, a `run` output is claimed by creating it —
-//! so an existing one is refused, never replaced — and a `batch` output folder must be new or empty
-//! and no other call may be writing into it. Nothing the user already has is overwritten.
-//!
-//! A `run` opens one document, or creates a canvas from nothing when the caller gives `canvas`
-//! instead of `input`; a fresh output of either keeps the input's own format, and a canvas — having
-//! no input format — is PNG.
-//!
-//! A refused request leaves no file behind. A `run` that fails removes the file it claimed: one
-//! document that never became a result. A `batch` that fails partway keeps the files it already wrote
-//! and says how many — twelve results out of twenty are the caller's work, not debris — and the
-//! output folder it created goes only when nothing was written into it. A batch the vendor ran to its
-//! end with failures is the report plus a PARTIAL answer, so a command-line caller exits non-zero on
-//! what it still receives; only a run that never finished is a failure. A folder another call claimed
-//! first is that call's and is never touched.
-//!
-//! Advertised even with no copy of the program in place: it is installed on first use, so an absent
-//! copy is the normal state and must not hide the tool the way a dead backend hides its own.
+//! The vendor program and the layer driving it live in [`crate::photocraft`]; this module owns only
+//! the model-facing surface. It imposes no path boundary, but an input must exist, a `run` output
+//! is claimed by creating it and a `batch` folder must be new or empty, so nothing the user has is
+//! overwritten; a refused request leaves no file behind, while a `batch` that fails partway keeps
+//! what it wrote. A `run` opens one document, or creates a canvas from nothing when the caller
+//! gives `canvas` instead of `input` — a canvas has no input format, so it is PNG. Advertised even
+//! with no copy of the program in place: it installs on first use.
 
 use std::path::{Path, PathBuf};
 
@@ -37,14 +21,9 @@ use crate::{Tool, Workspace};
 /// The actions the schema declares and the dispatch serves.
 const ALL: [&str; 4] = ["commands", "inspect", "run", "batch"];
 
-/// The formats a fresh `run` output keeps: every extension the vendor's own capability table names
-/// for a format it can WRITE — its raster set (PNG, JPEG, TIFF, WebP, GIF, BMP, TGA, ICO, Netpbm,
-/// DDS, QOI, OpenEXR, Radiance HDR, FITS, DPX, JPEG XL, Cineon, Amiga IFF) plus the layered and
-/// document formats — so a PSD or a PSB stays layered instead of being flattened into PNG and a rare
-/// export is not silently turned into a PNG either. Every other input becomes a PNG: the ones the
-/// vendor imports but cannot write (HEIC, Krita, Affinity, Paint.NET, camera raw, PCX, XPM, DICOM),
-/// the one its release build leaves out entirely (AVIF: neither read nor written), and a name with no
-/// extension at all — so a fresh output never names a destination the save fails on.
+/// The formats a fresh `run` output keeps: every extension the vendor can WRITE — so a PSD or PSB
+/// stays layered instead of being flattened — and PNG for everything else, so a fresh output never
+/// names a destination the save fails on.
 const WRITABLE_OUTPUT_EXTENSIONS: [&str; 41] = [
     "png", "apng", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "dib", "tga", "icb", "vda",
     "vst", "ico", "pnm", "pbm", "pgm", "ppm", "pam", "pfm", "dds", "qoi", "exr", "hdr", "fits",
@@ -128,9 +107,7 @@ impl Tool for PhotocraftTool {
         Ok(self.dispatch(ws, args).await?.text)
     }
 
-    /// A command-line caller reads the same answer and, for a batch the vendor failed files on, the
-    /// shortfall flag that makes its exit non-zero: the files it wrote are the caller's work, so the
-    /// report still arrives whole.
+    /// A command-line caller reads the same answer, plus the shortfall flag for its exit code.
     async fn execute_answer(
         &self,
         ws: &Workspace,
@@ -150,8 +127,7 @@ fn one_of() -> String {
 }
 
 impl PhotocraftTool {
-    /// The one dispatch both the agent's `execute` and the command line's `execute_answer` read: only
-    /// a batch can be a partial answer.
+    /// The one dispatch both entry points read: only a batch can be partial.
     async fn dispatch(
         &self,
         ws: &Workspace,
@@ -187,12 +163,11 @@ impl PhotocraftTool {
         }
     }
 
-    /// `run` — open one document or create a canvas from nothing, apply the chain in order, save into
-    /// a new file.
+    /// `run` — open one document or create a canvas, apply the chain, save into a new file.
     async fn run(&self, ws: &Workspace, args: &serde_json::Value) -> anyhow::Result<String> {
-        // The chain first: a malformed one is refused before anything on disk is claimed.
+        // The chain first: a malformed one is refused before anything is claimed.
         let chain = parse_chain(args)?;
-        // A document to open, or the vendor's own new-document parameters: exactly one of the two.
+        // A document to open, or the vendor's new-document parameters: exactly one.
         let canvas = canvas_arg(args)?;
         let input = match (super::get_opt_named_str(args, "input")?, canvas.is_some()) {
             (Some(input), false) => Some(existing(ws, input, Kind::File).await?),
@@ -222,16 +197,13 @@ impl PhotocraftTool {
             {
                 Ok(answer) => answer,
                 Err(error) => {
-                    // The name this call claimed must not be left behind empty or half-written, as if
-                    // it were the result.
+                    // The claimed name must not be left behind empty or half-written.
                     let _ = tokio::fs::remove_file(&output).await;
                     return Err(error);
                 }
             };
         let marker = self.format_media_result(&output);
-        // The vendor answers with one compact JSON line per step. The marker is appended after the
-        // answer, so the answer's own cut leaves room for it — a long chain loses whole steps, with a
-        // count, rather than half of one.
+        // The vendor answers one JSON line per step; the marker is appended after the answer.
         let answer = crate::photocraft::capped_lines(
             &answer,
             crate::photocraft::MAX_ANSWER_BYTES.saturating_sub(marker.len() + 1),
@@ -266,8 +238,7 @@ impl PhotocraftTool {
             })
             .transpose()?;
         let tiff_layers = super::get_bool(args, "tiff_layers", false)?;
-        // Last of all, because it creates the folder: a request refused above must leave nothing
-        // behind. The claim comes back with it and is held for the whole batch.
+        // Last, because it creates the folder: a request refused above leaves nothing behind.
         let (output, created, _claim) = batch_output(ws, output).await?;
         match crate::photocraft::batch(&chain, &input, &output, format, quality, tiff_layers).await
         {
@@ -277,9 +248,7 @@ impl PhotocraftTool {
     }
 }
 
-/// A `batch` must change something: a chain with no steps is a folder-wide conversion when a
-/// `format` names the extension to write, and a plain copy of every file under a new name when
-/// nothing does.
+/// A `batch` must change something: no steps is a conversion when `format` names the extension.
 fn batch_has_work(chain: &[Step], format: Option<&str>) -> anyhow::Result<()> {
     anyhow::ensure!(
         !chain.is_empty() || format.is_some(),
@@ -290,8 +259,8 @@ fn batch_has_work(chain: &[Step], format: Option<&str>) -> anyhow::Result<()> {
 }
 
 /// The `canvas` argument: the vendor's own parameters for a document created from nothing, absent
-/// when the caller opens a file instead. An empty object is refused, because the vendor's `--new`
-/// needs a canvas to size and a nameless one is a mistake rather than a default.
+/// when the caller opens a file instead. An empty object is refused: `--new` needs a canvas to
+/// size, so a nameless one is a mistake rather than a default.
 fn canvas_arg(args: &serde_json::Value) -> anyhow::Result<Option<serde_json::Value>> {
     const SHAPE: &str = r#"{"width": 800, "height": 600}"#;
     match args.get("canvas") {
@@ -308,7 +277,7 @@ fn canvas_arg(args: &serde_json::Value) -> anyhow::Result<Option<serde_json::Val
     }
 }
 
-/// A required argument that must name something: absent, null and empty are all refused, the last
+/// A required argument that must name something: absent, null and empty are refused, the last
 /// because read as absent it would silently change what the call asks for.
 fn named<'a>(args: &'a serde_json::Value, key: &str, hint: &str) -> anyhow::Result<&'a str> {
     super::get_opt_named_str(args, key)?.ok_or_else(|| required(key, hint))
@@ -319,16 +288,12 @@ fn required(key: &str, hint: &str) -> anyhow::Error {
     anyhow::anyhow!("usage: missing required argument \"{key}\" — hint: {hint}")
 }
 
-/// Resolve a caller path the way every tool resolves one — `~/` against the user's home, an
-/// absolute path as it is, a relative one against the workspace root — with
-/// [`PathAccess::Unrestricted`] holding no boundary on where it may point.
+/// Resolve a caller path as every tool does, with no boundary.
 fn resolve_path(ws: &Workspace, requested: &str) -> anyhow::Result<PathBuf> {
     super::path::resolve_tool_path_with_base(requested, ws.as_path(), PathAccess::Unrestricted)
 }
 
-/// Claim a caller-named output by creating it: the claim IS the existence check, so an existing
-/// file is never replaced and two callers cannot both win the same name. The vendor writes the
-/// document into the file it finds at that path.
+/// Claim a caller-named output by creating it: the claim IS the existence check.
 async fn claim(path: &Path) -> anyhow::Result<()> {
     match tokio::fs::OpenOptions::new()
         .write(true)
@@ -360,7 +325,7 @@ impl Kind {
         }
     }
 
-    /// What the path had to be, for the refusal of one that is something else.
+    /// What the path had to be, for a refusal.
     const fn needs(self) -> &'static str {
         match self {
             Self::File => "it is not a regular file — hint: name the document itself, not a folder",
@@ -377,8 +342,7 @@ impl Kind {
     }
 }
 
-/// An input path that must exist and be what the action needs: the document `run`/`inspect` open,
-/// or the folder `batch` processes.
+/// An input path that must exist and be what the action needs.
 async fn existing(ws: &Workspace, requested: &str, kind: Kind) -> anyhow::Result<PathBuf> {
     let path = resolve_path(ws, requested)?;
     let meta = tokio::fs::metadata(&path).await.map_err(|error| {
@@ -397,12 +361,8 @@ async fn existing(ws: &Workspace, requested: &str, kind: Kind) -> anyhow::Result
     Ok(path)
 }
 
-/// A `batch` output folder: created when absent, used when empty, refused when it holds anything —
-/// that is what keeps every produced file from landing on one already there. It is made first, since
-/// creating it is what settles which call owns an absent name, and then claimed by its canonical
-/// path, so two concurrent batches cannot share one however it is spelled. A claim refused leaves the
-/// other call's folder alone. The flag says whether this call created it, which is what a failed
-/// batch may remove when it wrote nothing.
+/// A `batch` output folder: created when absent, used when empty, refused when it holds anything;
+/// made first, then claimed by canonical path.
 async fn batch_output(
     ws: &Workspace,
     requested: &str,
@@ -413,7 +373,7 @@ async fn batch_output(
     Ok((path, created, claim))
 }
 
-/// Make sure the `batch` output folder is there and empty, and answer whether this call created it.
+/// Make sure the `batch` folder is there and empty; answers whether this call created it.
 async fn prepare_batch_output(path: &Path) -> anyhow::Result<bool> {
     match tokio::fs::metadata(path).await {
         Ok(meta) => {
@@ -444,8 +404,8 @@ async fn prepare_batch_output(path: &Path) -> anyhow::Result<bool> {
             }
             match tokio::fs::create_dir(path).await {
                 Ok(()) => Ok(true),
-                // Another call claimed the same name between the check and the create: the folder is
-                // that call's, and this one must not write into it.
+                // Another call claimed the name between the check and the create: it is that
+                // call's.
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!(
                     "cannot create {}: another call claimed it first — hint: choose a new folder",
                     path.display()
@@ -461,9 +421,7 @@ async fn prepare_batch_output(path: &Path) -> anyhow::Result<bool> {
     }
 }
 
-/// The batch folders this process is writing into. The vendor names each produced file after its
-/// input, so two batches sharing a folder overwrite each other's results — and an existing empty
-/// folder cannot be claimed by creating it, so the claim is kept here, where every batch runs.
+/// The batch folders this process writes into: two batches sharing one would overwrite each other.
 static CLAIMED_FOLDERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
@@ -472,9 +430,9 @@ static CLAIMED_FOLDERS: std::sync::LazyLock<std::sync::Mutex<std::collections::H
 struct FolderClaim(PathBuf);
 
 impl FolderClaim {
-    /// Claim `dir` for this call, or refuse it as one another call is writing into. The folder is there
-    /// by now, so its canonical path is the key: every spelling of it is one claim. A folder that cannot
-    /// be resolved falls back to the path as spelled — a narrower claim, never a wrong one.
+    /// Claim `dir` for this call, or refuse it as another's; the canonical path is the key, so
+    /// every spelling is one claim, and a folder that cannot be resolved falls back to the path as
+    /// spelled — a narrower claim, never a wrong one.
     async fn take(dir: &Path) -> anyhow::Result<Self> {
         let key = tokio::fs::canonicalize(dir)
             .await
@@ -495,11 +453,7 @@ impl Drop for FolderClaim {
     }
 }
 
-/// What a failed `batch` answers. The files it already wrote are the caller's work, so they stay and
-/// the answer says how many there are; the folder goes only when this call created it and nothing was
-/// written into it. Counted and stated exactly as the successful answer states it, and never claiming
-/// the batch ran: a failure before the vendor started — a copy that could not be installed, a recipe
-/// that could not be written — leaves no file either.
+/// What a failed `batch` answers: the files it wrote stay and are counted.
 async fn partway(error: anyhow::Error, output: &Path, created: bool) -> anyhow::Error {
     let written = crate::photocraft::files_written(output).await;
     if written.count == 0 && written.whole {
@@ -514,14 +468,9 @@ async fn partway(error: anyhow::Error, output: &Path, created: bool) -> anyhow::
     )
 }
 
-/// A fresh `run` output in the caller's output directory: the input's own extension, so a layered
-/// document stays in its own format instead of being flattened into PNG by default — `png` when the
-/// input has none, names a format the list does not keep, or when there is no input at all because
-/// the canvas was created from nothing.
-///
-/// The name is CLAIMED by creating it, not checked and then handed over: two concurrent runs cannot
-/// pick the same name, and nothing already there is replaced. The vendor writes the document into
-/// the file it finds at that path.
+/// A fresh `run` output: the input's own extension, `png` when it has none, names a format the list
+/// does not keep, or when the canvas was created from nothing; the name is CLAIMED by creating it,
+/// so two concurrent runs cannot pick the same name and nothing already there is replaced.
 async fn fresh_output(ws: &Workspace, input: Option<&Path>) -> anyhow::Result<PathBuf> {
     let dir = super::output_directory(ws, super::GENERATED_DIR);
     tokio::fs::create_dir_all(&dir)
@@ -542,8 +491,7 @@ async fn fresh_output(ws: &Workspace, input: Option<&Path>) -> anyhow::Result<Pa
 /// The shape of one chain step, spelled once for every refusal that has to show one.
 const STEP_SHAPE: &str = r#"{"command": "<id>", "params": {...}}"#;
 
-/// The chain an argument carries: an array of [`STEP_SHAPE`], an absent or null value being an
-/// empty chain.
+/// The chain an argument carries: an array of [`STEP_SHAPE`], absent or null being empty.
 fn parse_chain(args: &serde_json::Value) -> anyhow::Result<Vec<Step>> {
     let Some(chain) = args.get("chain") else {
         return Ok(Vec::new());
@@ -557,8 +505,7 @@ fn parse_chain(args: &serde_json::Value) -> anyhow::Result<Vec<Step>> {
     steps.iter().map(parse_step).collect()
 }
 
-/// One chain step: a non-empty string `command`, and an optional object `params` (a null one is
-/// absent).
+/// One chain step: a non-empty string `command`, and an optional object `params`.
 fn parse_step(step: &serde_json::Value) -> anyhow::Result<Step> {
     let Some(object) = step.as_object() else {
         anyhow::bail!("usage: each `chain` step must be an object — hint: {STEP_SHAPE}");
@@ -723,7 +670,7 @@ mod tests {
         assert_eq!(created, absent);
         assert!(created.is_dir());
         assert!(made, "a folder this call created is reported as such");
-        // The claim travels with the folder, so it is held for as long as the batch writes into it.
+        // The claim travels with the folder, held for as long as the batch writes.
         let busy = batch_output(&ws, absent.to_str().unwrap())
             .await
             .expect_err("a folder this call is writing into is refused");
@@ -731,8 +678,7 @@ mod tests {
             busy.to_string().contains("another call is writing into it"),
             "{busy}"
         );
-        // The refused call leaves the folder alone: it is the call holding the claim that writes into
-        // it, so nothing of theirs may be removed.
+        // The refused call leaves the folder alone: only the claim holder writes into it.
         assert!(absent.is_dir(), "a refused claim removes nothing");
         drop(claim);
 
@@ -754,8 +700,7 @@ mod tests {
             .expect_err("a non-empty folder is refused");
         assert!(error.to_string().contains("not empty"), "{error}");
 
-        // A folder whose own parents are absent too: the parents are made, the folder itself is
-        // created — the one step two concurrent calls can race on, and the loser is refused.
+        // A folder whose parents are absent too: the one step two calls can race on.
         let nested = dir.path().join("a/b/out");
         let (made_dir, made, _claim) = batch_output(&ws, nested.to_str().unwrap())
             .await
@@ -767,8 +712,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_batch_keeps_what_it_wrote_and_removes_an_empty_folder_it_made() {
         let (dir, _ws) = workspace();
-        // Nothing written, and the folder was this call's own: it goes. The answer never claims the
-        // batch ran, because a failure before the vendor started leaves no file either.
+        // Nothing written and the folder was this call's own: it goes.
         let fresh = dir.path().join("fresh");
         std::fs::create_dir_all(&fresh).unwrap();
         let answer = partway(
@@ -782,7 +726,7 @@ mod tests {
         assert!(!text.contains("the batch failed"), "{text}");
         assert!(!fresh.exists(), "an empty folder this call made is removed");
 
-        // Twelve of twenty written: the work stays, and the answer says how much of it there is.
+        // Twelve of twenty written: the work stays, and the answer says how much.
         let part = dir.path().join("part");
         std::fs::create_dir_all(&part).unwrap();
         for name in ["a.png", "b.png", "c.png"] {

@@ -1,20 +1,14 @@
 //! Turso-backed log storage.
 //!
-//! Each log entry is inserted asynchronously via a background channel task; a
-//! broadcast channel feeds live entries to the Iced dashboard.
+//! Entries are inserted asynchronously by a background channel task; a broadcast channel feeds live
+//! entries to the Iced dashboard.
 //!
 //! # Row scope
 //!
-//! A row's *scope* — the agent, that agent's role, the workspace and the ticket — is a
-//! column of the row, never a field of the record: [`parse_tracing_json`] promotes every
-//! spelling of those values out of the record and its span chain and drops the record's
-//! own copy, so a value lives in the scope or in `fields`, never both. A record with no
-//! such context (a process-level line, a failure record written without a workspace on
-//! purpose) carries none, and nothing is invented for it.
-//!
-//! `workspace` is the workspace's own name — `personal:<user>` for an account's folder —
-//! never an absolute path. Write-time only: rows written before the rule keep what they
-//! hold, and age out with retention except the warnings, which are never pruned.
+//! A row's *scope* — the agent, its role, the workspace and the ticket — is a column, never a field
+//! of the record: [`parse_tracing_json`] promotes those values out of the record and its span chain
+//! and drops the record's own copy. `workspace` is the workspace's own name — `personal:<user>` for
+//! an account's folder — never a path; warnings are never pruned.
 
 use crate::db;
 use crate::util::UnwrapPoison;
@@ -52,7 +46,6 @@ pub struct LogEntry {
     pub ticket: String,
 }
 
-// Column definitions for `logs` SELECT queries.
 crate::columns! {
     LOGS_COLUMNS [LOGS] {
         TIMESTAMP   => "timestamp",
@@ -68,8 +61,7 @@ crate::columns! {
 }
 
 impl LogEntry {
-    /// Whether this row matches the Logs page's search text, over the same parts as
-    /// [`SEARCH_PARTS`]. An empty query matches every row.
+    /// Whether this row matches the Logs page's search text.
     #[must_use]
     pub fn matches_search(&self, query: &str) -> bool {
         let query = query.to_lowercase();
@@ -80,31 +72,17 @@ impl LogEntry {
     }
 }
 
-/// Turso-backed log store.
-///
-/// NOTE: opened manually inside [`init_tracing()`] rather than through `define_store!`, because
-/// bootstrapping order needs logs available before the other stores. See [`LOG_STORE`].
+/// Turso-backed log store, opened manually in [`init_tracing()`] because boot needs logs first.
 #[derive(Clone, Debug)]
 pub struct LogStore {
     pub(crate) conn: crate::db::Connection,
 }
 
-/// Global log store, set during [`init_tracing()`].
-///
-/// It does NOT have an `init_global()` like other stores, and must not get one: a store file is
-/// opened once per process, because closing ANY descriptor for it drops every record lock the
-/// process holds (see [`crate::db::wal_guard`]). One `Database` may serve many connections —
-/// which is how the core store's readers work — but a second *open* of the file must never
-/// happen. This store keeps no reader connections of its own and serves its writes on its own
-/// writing connection: the tracing writer's batches, the telemetry drain's records
-/// ([`crate::telemetry`]), the retention pass, the views the Logs page runs, and the periodic
-/// round's maintenance one ([`crate::db::Maintenance`]). [`init_tracing()`] also returns the
-/// store to its caller, and it travels on to the dashboard, so both share one connection.
+/// Global log store, set during [`init_tracing()`]. It has no `init_global()` and must not get one:
+/// a store file is opened once per process, since closing ANY descriptor drops its record locks.
 pub static LOG_STORE: OnceCell<LogStore> = OnceCell::const_new();
 
-/// One greppable shell call's grep-engine decision, persisted to the dedicated `grep_telemetry`
-/// table (self-contained — no `tool_calls.id` correlation). The caller builds it from the serve
-/// outcomes and the runtime facts; every platform's grep engine reports.
+/// One greppable shell call's grep-engine decision, in the self-contained `grep_telemetry` table.
 #[derive(Debug)]
 pub(crate) struct GrepTelemetryRow {
     pub command: String,
@@ -125,25 +103,20 @@ pub(crate) struct GrepTelemetryRow {
     pub recorded_at: String,
 }
 
-/// The facts of one event that outlived the call that produced it — the process a command or a
-/// chrome-use call left running — recorded by [`record_stray_event`] as ONE row of its own. A
-/// chrome-use call that started itself needs none: it fails, and its failure text is its record.
+/// One event that outlived its call — a process a command or chrome-use call left running — as one
+/// row.
 pub(crate) struct StrayEvent<'a> {
     /// The surface that reported it ([`STRAY_SOURCE_SHELL`], [`STRAY_SOURCE_CHROME_TOOL`]).
     pub source: &'a str,
-    /// What outlived the call, stated plainly — the row's `message`. Metadata only: no raw
-    /// command lines, no page content, no credentials.
+    /// What outlived the call, as the row's `message`: metadata only, no command lines.
     pub message: &'a str,
-    /// The stop recipe for what was left running, carried verbatim into `fields` as `detail` —
-    /// even where the call's own note offers none, because the mode's guard keeps it out there.
+    /// The stop recipe, carried verbatim into `fields` as `detail`.
     pub recipe: &'a str,
-    /// What must be addressed to stop it (a leftover's process group root, or the chrome-use
-    /// session whose helper was left behind); empty when unknown.
+    /// What must be addressed to stop it (a process group root, or the session); empty if unknown.
     pub scope: &'a str,
     /// The physical chrome-use session driven; empty for the shell.
     pub session: &'a str,
-    /// The workspace the call ran in — empty only where the surface has none. A path is
-    /// accepted: [`record_stray_event`] normalizes it to the workspace's name.
+    /// The workspace the call ran in; a path is normalised to the workspace's name.
     pub workspace: &'a str,
     /// How long the recorded call took, when the surface measured it.
     pub duration_ms: Option<i64>,
@@ -154,9 +127,9 @@ pub(crate) const STRAY_SOURCE_SHELL: &str = "shell";
 pub(crate) const STRAY_SOURCE_CHROME_TOOL: &str = "chrome-tool";
 
 impl LogStore {
-    /// Open (or create) the log database at `root/db/logs.db`. `pub(crate)` so tests elsewhere
-    /// can create a real store ([`crate::open_test_store!`]). An existing store must be usable
-    /// ([`crate::db::open_store`] refuses otherwise); a missing file is a first launch.
+    /// Open (or create) the log database at `root/db/logs.db`; `pub(crate)` for tests. An existing
+    /// store must be usable ([`crate::db::open_store`] refuses otherwise); a missing file is a
+    /// first launch.
     pub(crate) async fn open(root: &Path) -> anyhow::Result<Self> {
         let conn = crate::db::open_store(root, "logs", "").await?;
         // The catalog owns the logs schema; a catalog failure is a hard boot failure.
@@ -164,10 +137,8 @@ impl LogStore {
         Ok(Self { conn })
     }
 
-    /// Insert a batch of log entries in a single transaction: a per-entry commit would fsync the
-    /// WAL once each, which dominates the insert cost. On failure the whole batch is dropped —
-    /// log entries are diagnostics, not durable state. A caller that cannot lose a row inserts
-    /// here directly instead.
+    /// Insert a batch in one transaction: a per-entry commit would fsync the WAL once each. A
+    /// failed batch is dropped — log entries are diagnostics.
     pub(crate) async fn insert_batch(&self, entries: &[LogEntry]) -> anyhow::Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -184,8 +155,7 @@ impl LogStore {
         Ok(())
     }
 
-    /// [`insert_batch`]'s statements, run in a transaction the caller already holds — so a caller
-    /// can commit its own bookkeeping atomically with the rows.
+    /// [`insert_batch`]'s statements in a transaction the caller already holds.
     pub(crate) async fn insert_batch_in(
         tx: &crate::db::TxGuard<'_>,
         entries: &[LogEntry],
@@ -212,15 +182,11 @@ impl LogStore {
         Ok(())
     }
 
-    /// Delete stored log records in one Logs view's scope, returning the number of rows deleted.
-    /// `level_filter` uses [`LogQuery::level`] syntax; `None` means every level (All Logs).
-    ///
-    /// The predicate comes from the same [`build_where_clause`] as the listing query and holds
-    /// the level filter alone: the search text is deliberately never part of it, because the
-    /// button empties the whole view rather than the searched subset. A queued warning row at a
-    /// level this scope covers goes with it ([`crate::telemetry::wipe`]). The tracing writer's
-    /// batched lines and [`write_warn_row`] are not queued, so a line produced around the wipe
-    /// can still land after it.
+    /// Delete stored records in one Logs view's scope, returning the number of rows deleted.
+    /// `level_filter` uses [`LogQuery::level`] syntax, `None` meaning every level. The predicate
+    /// holds the level filter alone — the search text is never part of it, since the button empties
+    /// the whole view rather than the searched subset. A line the tracing writer produced around
+    /// the wipe can still land after it.
     pub(crate) async fn clear_logs(&self, level_filter: Option<&str>) -> anyhow::Result<u64> {
         let filters = LogQuery {
             level: level_filter.map(str::to_owned),
@@ -246,9 +212,7 @@ impl LogStore {
         .await
     }
 
-    /// Whether any row carrying `message` holds `reason` in its `reason` field. The rows
-    /// carrying one message are one per distinct reason, so they are read and parsed here
-    /// rather than matched in SQL against the JSON they store.
+    /// Whether any row carrying `message` holds `reason`; the rows are parsed here, not in SQL.
     pub(crate) async fn has_reason(&self, message: &str, reason: &str) -> anyhow::Result<bool> {
         fn reason_of(fields: &str) -> Option<String> {
             serde_json::from_str::<serde_json::Value>(fields)
@@ -274,9 +238,7 @@ impl LogStore {
         Ok(false)
     }
 
-    /// Query log entries with optional filters. Search is a plain substring match over the
-    /// row's readable parts — module, message, workspace, ticket ([`build_where_clause`]).
-    /// Returns `(entries, total_count)`, the count matching the same filters.
+    /// Query entries with optional filters; search is a substring match over the readable parts.
     pub async fn query(&self, filters: &LogQuery) -> anyhow::Result<(Vec<LogEntry>, usize)> {
         let (where_sql, values) = build_where_clause(filters);
 
@@ -315,8 +277,7 @@ impl LogStore {
         Ok((entries, total))
     }
 
-    /// Persist one greppable shell call's grep-engine decision. Metadata only; the telemetry
-    /// drain task is the caller and drops the row on a failure.
+    /// Persist one grep-engine decision; the drain calls this and drops the row on failure.
     pub(crate) async fn record_grep_telemetry(&self, row: &GrepTelemetryRow) -> anyhow::Result<()> {
         self.conn
             .execute(
@@ -347,11 +308,9 @@ impl LogStore {
     }
 }
 
-/// Record one event that outlived its call as ONE row of its own: a `WARN` row, which the
-/// Issues view shows and retention keeps, and which the tracing writer never carries because
-/// that writer batches lines. The row says what happened and carries the recipe that stops it.
-/// Filed through [`record_warn_row`], so a process with no logs store (the `mahbot chrome` CLI
-/// dispatches before [`init_tracing`] runs) records nothing.
+/// Record one event that outlived its call as ONE `WARN` row, which the Issues view keeps and
+/// retention never reaps. Filed through [`record_warn_row`], so a process with no logs store — the
+/// `mahbot chrome` CLI dispatches before [`init_tracing`] runs — records nothing.
 pub(crate) fn record_stray_event(event: &StrayEvent<'_>) {
     record_warn_row(
         event.source,
@@ -366,13 +325,10 @@ pub(crate) fn record_stray_event(event: &StrayEvent<'_>) {
     );
 }
 
-/// File ONE durable `WARN` row of its own in the Issues view, straight through the telemetry
-/// queue — never the batching tracing writer — for a fact that must outlive the call that
-/// produced it. `fields` is the row's own object and `workspace` a path or a name, normalised
-/// here. The row is attributed to the calling agent here
+/// File ONE durable `WARN` row of its own in the Issues view, through the telemetry queue, never
+/// the batching tracing writer. The row is attributed to the calling agent here
 /// ([`crate::agent::tool_record_attribution`]), never by the caller. Never deduped, unlike
-/// [`record_issue_once`]: each call is one occurrence, and counting them is what the row is for.
-/// Fail-open: a process with no logs store files nothing.
+/// [`record_issue_once`]: each call is one occurrence. A process with no logs store files nothing.
 pub(crate) fn record_warn_row(
     target: &str,
     message: &str,
@@ -402,16 +358,13 @@ pub(crate) enum IssueWrite {
     Written,
     /// The store already held the fact: nothing was written now.
     AlreadyRecorded,
-    /// No row carries the fact: this process has no logs store ([`LOG_STORE`] unset), or the
-    /// write was attempted and failed.
+    /// No row carries the fact: no logs store, or the write was attempted and failed.
     NotRecorded,
 }
 
-/// Write one durable `WARN` row straight to the logs store — never through the tracing writer,
-/// which batches lines and may drop them. `WARN` is what the Issues view shows and retention
-/// keeps, so this is where a fact the product must not lose outlives the process;
-/// [`record_issue_once`] is its one caller. Returns `Ok(())` when this call put the row in the
-/// store, `Err` with the store's own error text when the write was attempted and failed.
+/// Write one durable `WARN` row straight to the logs store, never through the tracing writer.
+/// `Ok(())` when this call put the row in the store, `Err` with the store's own error text when the
+/// write was attempted and failed.
 async fn write_warn_row(store: &LogStore, entry: LogEntry) -> Result<(), String> {
     let entry = LogEntry {
         timestamp: crate::db::now(),
@@ -424,19 +377,10 @@ async fn write_warn_row(store: &LogStore, entry: LogEntry) -> Result<(), String>
         .map_err(|e| e.to_string())
 }
 
-/// Record one durable row for the product's own Issues view, at most once for a
-/// `(message, reason)` pair: written straight to the store at `WARN`, which the Issues view
-/// shows and retention never reaps, so a repeat is a duplicate rather than news. A store read
-/// that fails records anyway and says so at `WARN`. Fail-open: a process with no store gets
-/// [`IssueWrite::NotRecorded`].
-///
-/// `fields` is the row's `fields` object; `reason` is written into it here, so the dedupe key
-/// and the stored row can never disagree. The row has no tool attribution (empty agent and
-/// workspace): it comes from a background task, not a tool call.
-///
-/// Reports what became of the fact ([`IssueWrite`]). On a failed write this warns with the
-/// store's own error text — a warning about the store, not about what was lost — and a caller
-/// whose process exits immediately after adds its own line naming the fact.
+/// Record one durable row for the product's own Issues view, at most once per `(message, reason)`
+/// pair, at `WARN`: the Issues view shows it and retention never reaps it. `reason` is written into
+/// `fields` here, so the dedupe key and the stored row cannot disagree; a process with no store
+/// gets [`IssueWrite::NotRecorded`].
 pub(crate) async fn record_issue_once(
     message: &str,
     reason: &str,
@@ -455,8 +399,7 @@ pub(crate) async fn record_issue_once(
             "could not read whether this issue was already recorded — recording it again"
         ),
     }
-    // `reason` goes into the row's own `fields` here, so the dedupe key ([`LogStore::has_reason`])
-    // and the stored row can never disagree.
+    // `reason` goes into the row's `fields` here, so the dedupe key and the row cannot disagree.
     let mut fields = fields;
     if let Some(object) = fields.as_object_mut() {
         object.insert(
@@ -493,7 +436,7 @@ pub struct LogQuery {
     pub offset: Option<usize>,
 }
 
-/// The level names a [`LogQuery::level`] filter holds, parsed as the listing query parses them.
+/// The level names a [`LogQuery::level`] filter holds.
 fn level_names(level_filter: &str) -> Vec<String> {
     level_filter
         .split(',')
@@ -503,17 +446,15 @@ fn level_names(level_filter: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether a row at `level` is inside a clear scope — the Rust side of the `level IN (…)`
-/// [`build_where_clause`] writes. An empty scope is every level (All Logs).
+/// Whether a row at `level` is inside a clear scope.
 fn level_in_scope(levels: &[String], level: &str) -> bool {
     levels.is_empty() || levels.iter().any(|covered| covered == level)
 }
 
-/// One part of the Logs page's search: the column it is stored in, and where the entry holds it.
+/// One part of the Logs page's search: its column, and where the entry holds it.
 type SearchPart = (&'static str, fn(&LogEntry) -> &str);
 
-/// The row's parts the search covers: module and message, plus the two scope values —
-/// workspace and ticket. Both halves of the search read this list.
+/// The row's parts the search covers: module, message, workspace and ticket.
 const SEARCH_PARTS: [SearchPart; 4] = [
     ("target", |entry| &entry.target),
     ("message", |entry| &entry.message),
@@ -521,8 +462,7 @@ const SEARCH_PARTS: [SearchPart; 4] = [
     ("ticket", |entry| &entry.ticket),
 ];
 
-/// A `LIKE` pattern matching `text` literally anywhere inside a column: `%`, `_` and the escape
-/// character itself are escaped, so a wildcard typed into the box is that character.
+/// A `LIKE` pattern matching `text` literally, wildcards escaped.
 fn like_contains(text: &str) -> String {
     let mut pattern = String::with_capacity(text.len() + 2);
     pattern.push('%');
@@ -536,8 +476,7 @@ fn like_contains(text: &str) -> String {
     pattern
 }
 
-/// Build WHERE clause and bind values from `LogQuery` filters.
-/// Returns `(WHERE ...`, `[values]`) — an empty string when no filters are set.
+/// Build WHERE clause and bind values from `LogQuery`.
 fn build_where_clause(filters: &LogQuery) -> (String, Vec<Value>) {
     let mut conditions: Vec<String> = Vec::new();
     let mut values: Vec<Value> = Vec::new();
@@ -617,38 +556,23 @@ fn log_entry_from_row(row: &Row) -> anyhow::Result<LogEntry> {
     })
 }
 
-/// The default filter, applied as a LAYER filter on the JSON log layer — see [`log_layers`] for
-/// why it must not be a global subscriber filter. `tantivy` reports through the standard `log`
-/// interface, so its directive only matches records that arrive over the bridge
-/// [`install_log_bridge`] installs.
+/// The default filter, applied as a LAYER filter on the JSON log layer — see [`log_layers`] for why
+/// it must not be a global subscriber filter. `tantivy` reports through `log`, so its directive
+/// only matches records over the bridge [`install_log_bridge`] installs.
 ///
-/// `fff` mutes the file-search library the tools and the editor search with — every module of
-/// the family, since EnvFilter matches a target as a raw prefix. It must stay `off` with no
-/// narrower directive: the most specific directive wins, so `fff_search::grep=error` would
-/// re-open that module. A level cut is not enough — the pre-existing `fff_search=error` let the
-/// library's in-memory file table, once full after a burst of new files, write 24 473 identical
-/// ERROR rows in under two seconds, which buried every real problem in the owner's view. The
-/// product's own record for that condition is the edit tool's notice that a written file could
-/// not be indexed (target `mahbot::tools::edit`), and it is unaffected.
+/// `fff` mutes the file-search library, every module of the family: EnvFilter matches a target as a
+/// raw prefix and the most specific directive wins, so it stays `off` with no narrower one — a
+/// level cut is not enough, as `fff_search=error` once wrote 24 473 identical ERROR rows in two
+/// seconds.
 ///
-/// `pdf_extract` warns once per page on a font table whose glyphs and Unicode disagree, so a
-/// single document produces hundreds of near-identical records: it is held to ERROR.
-///
-/// `usvg`/`resvg` complain per input about one caller's file rather than anything the product
-/// did; their quieter levels are off entirely and a real refusal reaches the caller as that
-/// tool's own answer.
-///
-/// `iced`'s warning channel reports recoverable progress (a published message, an invalidated
-/// widget) that the product's own handlers never produce: every layout invalidation sits on an
-/// input event and there is no repaint loop. It is held to ERROR too, and one directive covers
-/// every `iced_*` crate.
+/// `pdf_extract`, `usvg`/`resvg` and `iced` are held to ERROR: each warns per input about a
+/// caller's file or about progress the product never produces.
 pub(crate) const DEFAULT_LOG_FILTER: &str =
     "info,turso_core=warn,tantivy=warn,fff=off,pdf_extract=error,usvg=off,resvg=off,iced=error";
 
-/// The production layer stack: the JSON log layer, with the log filter applied PER LAYER, plus
-/// the engine-cause capture layer ([`crate::db::checkpoint_cause`]). The filter must be a layer
-/// filter and never the subscriber's: installed globally it would drop the engine's DEBUG
-/// checkpoint-failure event. Extracted from [`init_tracing`] so a test can install the real stack.
+/// The production layer stack: the JSON log layer, with the log filter applied PER LAYER, plus the
+/// engine-cause capture layer ([`crate::db::checkpoint_cause`]), which a global filter would
+/// starve.
 pub(crate) fn log_layers<W>(
     writer: W,
     env_filter: EnvFilter,
@@ -670,13 +594,10 @@ where
         )
 }
 
-/// Install the `log` → `tracing` bridge: the libraries this product depends on report through
-/// the standard `log` interface, and without this bridge their records never reach the store. A
-/// failed install is a boot failure, because silently losing every dependency's records is the
-/// regression the bridge exists to prevent.
-///
-/// `level` must be the log layer's own filter level ([`log_bridge_level`]) — never
-/// [`LevelFilter::current`], which the engine-cause capture layer raises to DEBUG process-wide.
+/// Install the `log` → `tracing` bridge: the dependencies report through `log`, and without it
+/// their records never reach the store. A failed install is a boot failure: silently losing every
+/// dependency's records is the regression the bridge exists to prevent. `level` must be the log
+/// layer's own filter level, never [`LevelFilter::current`].
 fn install_log_bridge(level: LevelFilter) -> anyhow::Result<()> {
     use tracing_log::AsLog;
 
@@ -686,23 +607,20 @@ fn install_log_bridge(level: LevelFilter) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("failed to install the log→tracing bridge: {e}"))
 }
 
-/// The level the `log` bridge gates on: the log layer's own filter level, read before the filter
-/// moves into [`log_layers`]. A filter with no level hint leaves the bridge at `TRACE`: the
-/// layers still decide what is written.
+/// The level the `log` bridge gates on: the log layer's own filter level. A filter with no level
+/// hint leaves the bridge at `TRACE`; the layers still decide what is written.
 fn log_bridge_level(env_filter: &EnvFilter) -> LevelFilter {
     env_filter.max_level_hint().unwrap_or(LevelFilter::TRACE)
 }
 
-/// Initialize tracing: JSON to the Turso store only (no terminal output). Returns the
-/// [`LogStore`] for querying and a broadcast sender for live streaming to the dashboard.
+/// Initialize tracing: JSON to the Turso store only.
 pub async fn init_tracing(
     storage_root: &Path,
 ) -> anyhow::Result<(Arc<LogStore>, tokio::sync::broadcast::Sender<String>)> {
     let store = match LogStore::open(storage_root).await {
         Ok(store) => store,
         Err(e) => {
-            // The pre-tracing diagnostics were already handed to stderr; the logs-store replay
-            // can never run, so the buffer is dropped.
+            // The pre-tracing diagnostics already went to stderr; the replay can never run.
             crate::boot::clear_boot_diagnostics();
             return Err(e);
         }
@@ -710,8 +628,7 @@ pub async fn init_tracing(
     LOG_STORE
         .set(store.clone())
         .map_err(|_| anyhow::anyhow!("LOG_STORE already initialized"))?;
-    // The telemetry queue and its drain task start with the store they write to: a record
-    // produced before this is dropped without being counted ([`crate::telemetry`]).
+    // The telemetry queue and its drain start with the store they write to.
     crate::telemetry::start();
     let log_store = Arc::new(store);
     let (log_tx, log_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -763,24 +680,18 @@ impl MakeWriter<'_> for LogWriter {
     }
 }
 
-/// Maximum number of log entries accumulated before a forced DB flush: one flush inserts at
-/// most this many rows in a single transaction.
+/// Most entries accumulated before a forced flush.
 const LOG_BATCH_MAX: usize = 50;
 
-/// Maximum age of an accumulated batch before a timer flush, so the insert path stays fresh
-/// under low log volume while the live broadcast stays per-message.
+/// Maximum age of a batch before a timer flush.
 const LOG_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Spawn a background task that receives JSON log lines and writes them to Turso and broadcasts
-/// them to the dashboard. Only the DB-insert path batches ([`LOG_BATCH_MAX`]-sized, or on the
-/// timer); the GUI broadcast stays per-message.
+/// Spawn the task that receives JSON log lines, writes them to Turso and broadcasts them to the
+/// dashboard; only the DB-insert path batches ([`LOG_BATCH_MAX`]-sized or on the timer).
 ///
-/// A storage-layer panic (e.g. the shared-WAL frame-index invariant violation) must not silently
-/// freeze persistence: the flush is panic-absorbed with a bounded number of restarts and
-/// backoff, recorded on the visible failure surface, and past the bound the writer stops
-/// flushing with a terminal banner instead of spinning on a broken connection. During backoff
-/// the writer is not polling, so lines accumulate in the unbounded channel — bounded by the
-/// backoff schedule. In the stopped state it keeps draining (broadcast + drop).
+/// A storage-layer panic is absorbed with bounded restarts and backoff, recorded on the visible
+/// failure surface, then the writer stops with a terminal banner instead of spinning on a broken
+/// connection. In the stopped state it keeps draining (broadcast + drop).
 fn spawn_log_writer(
     store: Arc<LogStore>,
     rx: UnboundedReceiver<String>,
@@ -790,9 +701,7 @@ fn spawn_log_writer(
     *FLUSH_REQUESTS.lock().unwrap_poison() = Some(flush);
 }
 
-/// [`spawn_log_writer`] with an explicit flush interval — tests inject a very long or very
-/// short one to exercise the batch-cap and timer paths without racing the production timer. The
-/// returned sender is the writer's flush handover ([`flush_writer`]).
+/// [`spawn_log_writer`] with an explicit flush interval, for tests; the sender is the handover.
 fn spawn_log_writer_with_interval(
     store: Arc<LogStore>,
     mut rx: UnboundedReceiver<String>,
@@ -805,8 +714,8 @@ fn spawn_log_writer_with_interval(
         let mut batch: Vec<LogEntry> = Vec::new();
         let mut flush_timer = tokio::time::interval(flush_interval);
         flush_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The first interval tick fires immediately — consume it so the timer only fires after
-        // the first full interval.
+        // The first interval tick fires immediately — consume it so the timer waits a full
+        // interval.
         flush_timer.tick().await;
 
         let mut flush_requests_open = true;
@@ -820,8 +729,8 @@ fn spawn_log_writer_with_interval(
                         continue;
                     };
                     // Everything sent before the handover is already in the channel, and a
-                    // `select!` arm may be served before the lines beside it: take them all
-                    // first, so the caller is told "written" only when the store holds them.
+                    // `select!` arm may be served before the lines beside it: take it all, so
+                    // "written" means the store holds it.
                     while let Ok(line) = rx.try_recv() {
                         absorb_line(&mut batch, &broadcast, &line);
                         if batch.len() >= LOG_BATCH_MAX {
@@ -858,8 +767,7 @@ fn spawn_log_writer_with_interval(
     flush_tx
 }
 
-/// Take one line into the batch, broadcasting it first: the dashboard sees a line before the store
-/// holds it, and a stopped writer keeps draining and broadcasting but drops the entry.
+/// Take one line into the batch, broadcasting it first.
 fn absorb_line(
     batch: &mut Vec<LogEntry>,
     broadcast: &tokio::sync::broadcast::Sender<String>,
@@ -879,10 +787,8 @@ fn absorb_line(
     }
 }
 
-/// Flush the accumulated batch, absorbing storage-layer panics: a panic here means a broken
-/// connection, so it is recorded on the failure surface, the batch is dropped and the writer
-/// backs off. After [`LOG_WRITER_MAX_CONSECUTIVE_PANICS`] it enters the terminal stopped state;
-/// a successful flush resets the counter.
+/// Flush the batch, absorbing storage-layer panics: a broken connection is recorded on the failure
+/// surface, the batch dropped and the writer backed off past [`LOG_WRITER_MAX_CONSECUTIVE_PANICS`].
 async fn absorb_flush(store: &LogStore, batch: &mut Vec<LogEntry>) {
     let result = AssertUnwindSafe(flush_log_batch(store, batch))
         .catch_unwind()
@@ -908,11 +814,9 @@ async fn absorb_flush(store: &LogStore, batch: &mut Vec<LogEntry>) {
     }
 }
 
-/// Insert all accumulated entries in one transaction and clear the batch. On persistent failure
-/// the batch is still cleared — log entries are diagnostics. Failures are **not** swallowed:
-/// they are recorded on the [`log_write_error_info`] surface (the GUI Logs page banner) and
-/// reported to stderr at a bounded rate. No `tracing!` call is made from here — the writer task
-/// consumes the tracing channel, so tracing from inside it would recurse.
+/// Insert the batch in one transaction and clear it; on persistent failure it is still cleared.
+/// Failures are **not** swallowed: they go to [`log_write_error_info`] and stderr, and no
+/// `tracing!` call is made here — the writer consumes that channel.
 async fn flush_log_batch(store: &LogStore, batch: &mut Vec<LogEntry>) {
     if batch.is_empty() {
         return;
@@ -938,25 +842,20 @@ async fn flush_log_batch(store: &LogStore, batch: &mut Vec<LogEntry>) {
     batch.clear();
 }
 
-/// Maximum number of insert attempts (including the first) for one log batch. Retrying is safe:
-/// the batch is only dropped after all attempts fail.
+/// Insert attempts (including the first) for one batch; it is dropped only after all fail.
 const LOG_INSERT_MAX_ATTEMPTS: usize = 3;
 
-/// Backoff between log-batch insert retry attempts.
 const LOG_INSERT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Minimum interval between stderr warnings about log-write failures.
 const LOG_WRITE_STDERR_WARN_INTERVAL_MS: u64 = 60_000;
 
-/// Consecutive storage-panic restarts before the writer stops flushing permanently: retrying
-/// past this bound would spin forever on a connection that keeps panicking.
+/// Consecutive storage-panic restarts before the writer stops; past it, retrying would spin.
 const LOG_WRITER_MAX_CONSECUTIVE_PANICS: u32 = 5;
 
 /// Base backoff after a storage panic (doubles per consecutive panic, capped).
 const LOG_WRITER_PANIC_BACKOFF_MS: u64 = 500;
 
-/// Consecutive-panic restart state machine for the log writer. Pure and unit-testable; the
-/// global writer state ([`LOG_WRITE_LAST_ERROR`]) mirrors it.
+/// Consecutive-panic restart state machine for the writer; [`LOG_WRITE_LAST_ERROR`] mirrors it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LogWriterPanicState {
     /// Consecutive storage-panic restarts in progress (0 when the last flush succeeded).
@@ -976,8 +875,7 @@ impl LogWriterPanicState {
         self.consecutive_panics
     }
 
-    /// Reset the consecutive-panic counter after a successful flush. The terminal stopped state
-    /// is sticky: a stopped writer never flushes again.
+    /// Reset the counter after a successful flush; the terminal stopped state is sticky.
     fn reset(&mut self) {
         self.consecutive_panics = 0;
     }
@@ -986,20 +884,16 @@ impl LogWriterPanicState {
 /// Snapshot of the log-writer failure surface, for display and tests.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct LogWriteErrorInfo {
-    /// Total failures recorded since startup — batch insert failures, writer panics, and panics
-    /// out of one telemetry record's own write.
+    /// Total failures since startup — insert failures, writer panics, telemetry-record panics.
     pub count: u64,
-    /// Rows the telemetry queue dropped because it was full ([`crate::telemetry`]), counted
-    /// apart from write failures: a healthy store can also drop for want of room.
+    /// Rows the telemetry queue dropped for want of room, apart from write failures.
     pub dropped: u64,
-    /// RFC 3339 timestamp of the most recent failure.
     pub last_timestamp: Option<String>,
     pub last_message: Option<String>,
     pub panic_state: LogWriterPanicState,
 }
 
-/// Most recent log-batch insert failure observed by the writer task. Count, timestamp and
-/// message live behind one mutex so readers never observe a torn pair.
+/// Most recent insert failure: count, time and message behind one mutex, never a torn pair.
 static LOG_WRITE_LAST_ERROR: std::sync::Mutex<LogWriteErrorInfo> =
     std::sync::Mutex::new(LogWriteErrorInfo {
         count: 0,
@@ -1012,10 +906,9 @@ static LOG_WRITE_LAST_ERROR: std::sync::Mutex<LogWriteErrorInfo> =
         },
     });
 
-/// Rate-limited stderr reporting for this surface. stderr is not routed through tracing, so
-/// this cannot recurse into the writer task, and it is best-effort delivery — which is why
-/// [`log_write_error_info`] is the surface a user can always read. One reporter per kind of
-/// line: a burst of one kind must not hide the other.
+/// Rate-limited stderr reporting for this surface; stderr is not routed through tracing. One
+/// reporter per kind of line, so a burst of one kind cannot hide the other; stderr delivery is
+/// best-effort, which is why [`log_write_error_info`] is the surface a user can always read.
 struct StderrReporter {
     last_ms: AtomicU64,
 }
@@ -1027,8 +920,7 @@ impl StderrReporter {
         }
     }
 
-    /// Print the line `line` builds unless this reporter's last one went out within
-    /// [`LOG_WRITE_STDERR_WARN_INTERVAL_MS`]. Built only when it will be printed.
+    /// Print `line`'s output unless the last one went out within the warn interval.
     fn emit(&self, line: impl FnOnce() -> String) {
         let now_ms = crate::util::unix_millis();
         if now_ms.saturating_sub(self.last_ms.load(Ordering::SeqCst))
@@ -1044,12 +936,10 @@ static LOG_WRITE_STDERR: StderrReporter = StderrReporter::new();
 
 static TELEMETRY_DROP_STDERR: StderrReporter = StderrReporter::new();
 
-/// Rows the telemetry queue dropped that no line has reported yet. The producing path only
-/// adds here; the drain task prints ([`report_telemetry_drops`]).
+/// Telemetry rows dropped that no line has reported yet; the producing path only adds.
 static TELEMETRY_DROPS_UNREPORTED: AtomicU64 = AtomicU64::new(0);
 
-/// Read the log-writer failure surface — the sanctioned one, which the GUI Logs page renders a
-/// banner from. Safe to call from anywhere, including inside the writer task.
+/// Read the log-writer failure surface the Logs page renders a banner from.
 #[must_use]
 pub(crate) fn log_write_error_info() -> LogWriteErrorInfo {
     LOG_WRITE_LAST_ERROR.lock().unwrap_poison().clone()
@@ -1063,27 +953,23 @@ fn record_log_write_failure(error: Option<anyhow::Error>) {
     record_log_write_failure_impl(&message, LogFailureKind::Insert);
 }
 
-/// Record a storage-layer panic absorbed by the writer. Returns the updated consecutive-panic
-/// count. The terminal stopped state additionally gets an unconditional banner from the caller.
+/// Record a storage-layer panic absorbed by the writer; returns the consecutive count.
 fn record_log_writer_panic(message: &str) -> u32 {
     record_log_write_failure_impl(message, LogFailureKind::WriterPanic)
 }
 
-/// Record a storage-layer panic absorbed by the telemetry drain task's own write of one record
-/// ([`crate::telemetry`]). A broken connection must not take the drain task with it: the record
-/// is dropped like any failed write and the next one is still attempted.
+/// Record a panic absorbed by the telemetry drain's own write: the record is dropped, the next
+/// tried.
 pub(crate) fn record_telemetry_write_panic(message: &str) {
     record_log_write_failure_impl(message, LogFailureKind::RecordPanic);
 }
 
-/// Which failure kind is being recorded — drives the stderr label and whether the
-/// storage-panic restart counter is bumped.
+/// Which failure kind is being recorded — the stderr label and whether the counter bumps.
 #[derive(Clone, Copy)]
 enum LogFailureKind {
     Insert,
     WriterPanic,
-    /// A panic out of one telemetry record's own write — the drain task's, so it leaves the
-    /// restart counter alone.
+    /// A panic out of one telemetry record's own write — the drain's, so the counter is untouched.
     RecordPanic,
 }
 
@@ -1101,19 +987,13 @@ impl LogFailureKind {
     }
 }
 
-/// Record rows the telemetry queue dropped because it was full ([`crate::telemetry`]).
-///
-/// Not a write failure and deliberately not counted as one: the store may be perfectly healthy
-/// while a burst has nowhere to go, so the two numbers are kept apart and reported through the
-/// same surface — the GUI Logs page banner and the line [`report_telemetry_drops`] prints.
+/// Record rows the telemetry queue dropped: not a write failure, as a healthy store can also drop.
 pub(crate) fn record_telemetry_drop(rows: u64) {
     LOG_WRITE_LAST_ERROR.lock().unwrap_poison().dropped += rows;
     TELEMETRY_DROPS_UNREPORTED.fetch_add(rows, Ordering::Relaxed);
 }
 
-/// Print the line about the drops the producing path only counted — the drain task's job, so no
-/// thread doing the work writes to stderr about its own bookkeeping. A report the limiter
-/// suppresses is still in the counter.
+/// Print the line about drops the producing path only counted — the drain task's job.
 pub(crate) fn report_telemetry_drops() {
     let rows = TELEMETRY_DROPS_UNREPORTED.swap(0, Ordering::Relaxed);
     if rows == 0 {
@@ -1124,8 +1004,7 @@ pub(crate) fn report_telemetry_drops() {
         .emit(|| format!("telemetry queue full: {rows} row(s) dropped, {total} in total"));
 }
 
-/// Shared failure-recording core: bumps the counter, stamps timestamp and message, optionally
-/// records a storage-panic restart, and emits a rate-limited stderr warning.
+/// Shared failure-recording core: bumps the counter, stamps time and message, warns on stderr.
 fn record_log_write_failure_impl(message: &str, kind: LogFailureKind) -> u32 {
     let (count, consecutive) = {
         let mut guard = LOG_WRITE_LAST_ERROR.lock().unwrap_poison();
@@ -1143,8 +1022,7 @@ fn record_log_write_failure_impl(message: &str, kind: LogFailureKind) -> u32 {
     consecutive
 }
 
-/// Reset the consecutive-panic counter after a successful flush. A stopped writer never flushes
-/// again, so only the counter is cleared.
+/// Reset the counter after a successful flush; a stopped writer never flushes again.
 fn reset_log_writer_panic_state() {
     let mut guard = LOG_WRITE_LAST_ERROR.lock().unwrap_poison();
     guard.panic_state.reset();
@@ -1155,17 +1033,11 @@ static FLUSH_REQUESTS: std::sync::Mutex<
     Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
 > = std::sync::Mutex::new(None);
 
-/// How long a flush on the way out may take. A writer stuck on a broken store must not hold the
-/// exit; what it holds is a diagnostic line, not the product's state.
+/// How long a flush on the way out may take: a stuck writer must not hold the exit.
 const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Write every log line produced so far, returning once the store holds them.
-///
-/// Called on the way out (`main::shutdown_service`): the writer batches on a timer, so without
-/// this the last lines of a run — the drain's own — go with the runtime that owned the writer. It
-/// reaches only a writer whose runtime is still alive: a run whose interface owned that runtime
-/// (the windowed path) has already lost it by the time the teardown runs, and the call is a no-op
-/// there.
+/// Write every log line produced so far, returning once the store holds them; called on the way out
+/// (`main::shutdown_service`), where the writer's timer would otherwise strand the last lines.
 pub async fn flush_log_writer() {
     let Some(tx) = FLUSH_REQUESTS.lock().unwrap_poison().clone() else {
         return;
@@ -1189,8 +1061,7 @@ fn log_writer_stopped() -> bool {
         .writer_stopped
 }
 
-/// Backoff after the `n`-th consecutive storage panic: 500ms, 1s, 2s, … capped at 30s. The terminal
-/// bound ends the sequence before the cap engages today; the cap guards a future bound increase.
+/// Backoff after the `n`-th panic: 500ms, 1s, 2s, … capped at 30s.
 fn log_writer_panic_backoff(consecutive: u32) -> std::time::Duration {
     let shift = consecutive.saturating_sub(1).min(6);
     let ms = LOG_WRITER_PANIC_BACKOFF_MS.saturating_mul(1 << shift);
@@ -1201,8 +1072,7 @@ fn get_str_or_empty(val: &serde_json::Value, key: &str) -> String {
     json::get_opt_str(val, key).unwrap_or("").to_string()
 }
 
-/// Parse a tracing-subscriber JSON line into a `LogEntry`, promoting the row's scope out of the
-/// record and its span chain.
+/// Parse a tracing-subscriber JSON line into a `LogEntry`, promoting the row's scope out of both.
 fn parse_tracing_json(line: &str) -> Option<LogEntry> {
     let val: serde_json::Value = serde_json::from_str(line).ok()?;
 
@@ -1242,15 +1112,13 @@ fn parse_tracing_json(line: &str) -> Option<LogEntry> {
     })
 }
 
-/// The field names each scope value may be carried under, most specific first: a record's own
-/// copy of any of them is the value the row's column carries.
+/// The field names each scope value may be carried under, most specific first.
 const AGENT_ID_KEYS: &[&str] = &["agent_id"];
 const AGENT_ROLE_KEYS: &[&str] = &["role", "agent_role"];
 const WORKSPACE_KEYS: &[&str] = &["workspace", "workspace_name", "workspace_path"];
 const TICKET_KEYS: &[&str] = &["ticket", "ticket_id"];
 
-/// A row's scope: the agent, its role, the workspace and the ticket — the values the row
-/// carries itself and the Logs page shows as its context.
+/// A row's scope: the agent, its role, the workspace and the ticket.
 #[derive(Default)]
 struct LogScope {
     agent_id: String,
@@ -1286,10 +1154,8 @@ fn first_value<'a>(source: &'a serde_json::Value, keys: &[&str]) -> Option<&'a s
         .find_map(|key| json::get_opt_str(source, key).filter(|value| !value.is_empty()))
 }
 
-/// Promote the row's scope out of the record's own fields and its span chain: the record's own
-/// fields win where present, then the spans innermost outwards, so the agent that is running
-/// wins over the context it runs in and each value is taken from the first source that carries
-/// it. `tracing-subscriber`'s JSON formatter writes both `span` and `spans` (root to leaf).
+/// Promote the row's scope out of the record's fields and its span chain, innermost span first; the
+/// JSON formatter writes both `span` and `spans` (root to leaf).
 fn extract_scope(val: &serde_json::Value) -> LogScope {
     let spans = val
         .get("spans")
@@ -1306,16 +1172,14 @@ fn extract_scope(val: &serde_json::Value) -> LogScope {
     scope
 }
 
-/// Whether `key` is one of the names a scope value is carried under — such a key is never a
-/// field of the record.
+/// Whether `key` is one of the names a scope value is carried under — never a field of the record.
 fn is_scope_key(key: &str) -> bool {
     [AGENT_ID_KEYS, AGENT_ROLE_KEYS, WORKSPACE_KEYS, TICKET_KEYS]
         .iter()
         .any(|keys| keys.contains(&key))
 }
 
-/// Drop the record's own copy of every scope value: the row carries it now, and a scope value
-/// is never also a field of the same record.
+/// Drop the record's own copy of every scope value: the row carries it now, never both.
 fn strip_scope_fields(fields: &mut serde_json::Map<String, serde_json::Value>) {
     fields.retain(|key, _| !is_scope_key(key));
 }
@@ -1349,8 +1213,7 @@ mod tests {
         store.insert_batch(entries).await.unwrap();
     }
 
-    /// Open a healthy store in a fresh temp dir, seed one entry, and checkpoint so all pages
-    /// land in the main DB file, then close it. Returns the dir, which must be held.
+    /// Open a healthy store in a fresh temp dir, seed one entry, checkpoint, then close.
     async fn seeded_closed_store() -> tempfile::TempDir {
         let tmp = tempfile::TempDir::new().expect("temp dir for test");
         {
@@ -1377,8 +1240,7 @@ mod tests {
         tmp
     }
 
-    /// The last lines of a run are the drain's own, and the writer batches on a timer: the handover
-    /// writes them before the runtime that owns the writer goes.
+    /// The last lines of a run are the drain's own and the writer batches on a timer.
     #[tokio::test]
     #[serial_test::serial(log_surface)] // the writer's stopped flag is a process-global
     async fn a_flush_handover_writes_the_batch_the_timer_has_not_reached() {
@@ -1396,17 +1258,16 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        // No wait: the handover is asked for while the line is still unread in the channel, which
-        // is the race — the flush must take it rather than answer over it. The timer cannot fire
-        // for a minute.
+        // No wait: the handover is asked for while the line is still unread in the channel — the
+        // flush must take it rather than answer over it; the timer cannot fire for a minute.
         flush_writer(&flush).await;
         let (entries, total) = store.query(&LogQuery::default()).await.unwrap();
         assert_eq!(total, 1);
         assert_eq!(entries[0].message, "last line");
     }
 
-    /// The writer's panic-restart bound: past it the writer enters the terminal stopped state
-    /// (banner), and a successful flush resets the counter.
+    /// The writer's panic-restart bound: past it the writer stops (banner); a flush resets the
+    /// count.
     #[test]
     fn test_log_writer_panic_state_machine() {
         let mut state = LogWriterPanicState::default();
@@ -1427,11 +1288,10 @@ mod tests {
         );
     }
 
-    /// Boot-time refusal: a logs store whose main DB file is corrupt is never quarantined or
-    /// recreated — `LogStore::open` errors with a `StoreRefusal` naming its integrity check and
-    /// leaves the file byte for byte as it was. The trigger here is the marker a failed runtime
-    /// integrity check leaves beside the store; a fully migrated store must still owe and run the
-    /// scan rather than be blocked by an earlier gate.
+    /// Boot-time refusal: a corrupt logs store is never quarantined or recreated. `LogStore::open`
+    /// errors with a `StoreRefusal` naming its integrity check and leaves the file as it was; a
+    /// fully migrated store still owes and runs the scan rather than being blocked by an earlier
+    /// gate.
     #[tokio::test]
     async fn test_log_store_open_refuses_corrupt_store() {
         let tmp = seeded_closed_store().await;
@@ -1467,14 +1327,8 @@ mod tests {
         crate::db::test_support::assert_not_quarantined(&root.join("db"), "a refused logs store");
     }
 
-    /// A record written through the standard third-party `log` interface reaches the log layer
-    /// under its real target, through the production stack and bridge, and the line the layer
-    /// wrote is a row the store's own parser accepts.
-    ///
-    /// The bridge installs a process-global `log` logger (which is why the production
-    /// [`install_log_bridge`] treats an existing one as a failure), while the stack goes on this
-    /// thread's dispatcher. The real `EnvFilter` is in the stack, so the assertion on the target
-    /// also pins the `tracing-log` feature: without it the layer stores the literal target `log`.
+    /// A record over the standard `log` interface reaches the log layer under its real target; the
+    /// bridge's global logger is why [`install_log_bridge`] refuses an existing one.
     #[test]
     fn dependency_log_records_reach_the_log_store() {
         const MESSAGE: &str = "a dependency record through the standard logging interface";
@@ -1512,10 +1366,7 @@ mod tests {
         );
     }
 
-    /// The line the layer really writes carries the row's scope: a record inside the agent's span
-    /// chain parses with the agent, role, workspace and ticket, and the record's own copy of
-    /// those values is not repeated as a field. A record with no agent invents none of them, and
-    /// a workspace stated as a path becomes the name it stands for.
+    /// The line the layer writes carries the row's scope: agent, role, workspace and ticket.
     #[test]
     fn a_record_inside_the_agent_span_carries_the_rows_scope() {
         const WRITING: &str = "writing code";
@@ -1581,9 +1432,8 @@ mod tests {
         assert_eq!(stage.fields, serde_json::json!({ "passed": 3 }));
     }
 
-    /// The level cut [`DEFAULT_LOG_FILTER`] applies to the PDF text layer: that dependency's
-    /// warnings are dropped before the store, its errors still reach it. A document conversion
-    /// cannot be driven hermetically, so the layer's view of the dependency is what is asserted.
+    /// The level cut [`DEFAULT_LOG_FILTER`] applies to the PDF text layer: warnings dropped, errors
+    /// kept.
     #[test]
     fn the_default_filter_holds_the_pdf_dependency_to_error() {
         const TARGET: &str = "pdf_extract";

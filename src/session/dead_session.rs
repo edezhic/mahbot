@@ -1,39 +1,20 @@
-//! Dead-session recovery poller: periodically check all direct user-agent sessions for silent
-//! failure and re-trigger the agent by routing a recovery job through the message router.
+//! Dead-session recovery poller: check direct user-agent sessions for silent failure and re-trigger
+//! the agent by routing a recovery job through the message router.
 //!
-//! Three states are treated as dead: an **unanswered user message** (user sent one, no agent
-//! responded, none running); an **unfinished turn** whose last persisted message is a tool result
-//! (the run was cut before its final reply — recovery re-runs from the history it already has); and
-//! a **dangling tool-call frame**, persisted at emission time, whose calls have no results (the
-//! recovery re-run's `complete_pending_tool_calls` step settles them deterministically before the
-//! next LLM call).
+//! Three states are dead: an **unanswered user message**, an **unfinished turn** whose last message
+//! is a tool result, and a **dangling tool-call frame** whose calls have no results (the re-run's
+//! `complete_pending_tool_calls` settles them before the next LLM call).
 //!
-//! Recovery is checked once a minute for `STARTUP_WINDOW` after start — when a restart matters —
-//! and every `POLL_INTERVAL` afterwards, since an agent lost under a running process is rare. A
-//! candidate is recovered only once its last message is at least `STALE_GRACE_PERIOD` old, so an
-//! interrupted turn resumes ~two minutes after it was cut.
+//! Recovery runs once a minute for `STARTUP_WINDOW` after start, then every `POLL_INTERVAL`, and
+//! only for a candidate whose last message is at least `STALE_GRACE_PERIOD` old. The poller skips
+//! `manager_*` and every prefix in [`crate::address::TRANSIENT_AGENT_ID_PREFIXES`]; a custom role's
+//! continuable `role_*` branch IS recovered.
 //!
-//! The poller skips `manager_*` (Manager has its own lifecycle) plus every prefix in
-//! [`crate::address::TRANSIENT_AGENT_ID_PREFIXES`] — the union returned by
-//! [`crate::address::non_user_facing_agent_id_prefixes`]; a custom role's continuable `role_*`
-//! branch IS recovered. Only direct user-agent sessions (`{user}_{ws}_{role}`, or the deduped
-//! `{user}_personal:{role}`) and custom roles' continuable branches are eligible.
-//!
-//! Retry safety: every recovery attempt counts toward the per-session retry cap regardless of
-//! whether routing succeeded, because the consumer loop gives no success feedback — the agent runs
-//! asynchronously, so routing success is not recovery success. A persistently failing agent hits
-//! `MAX_RETRIES` after roughly six hours of adaptive backoff (first wait ~20 min, ~40 min per
-//! subsequent attempt) and is given up; a session becoming healthy is detected on the next poll
-//! cycle, when the last message is an assistant reply.
-//!
-//! Deterministic failures: a provider refusal ([`crate::retry::FailureClass::is_deterministic`] —
-//! invalid request, content rejection, guardrail) fails the same way over the same bytes, so
-//! restarting the agent on an unchanged history can only produce the same refusal. `run_agent`
-//! records the signature of the history tail at failure time
-//! ([`record_deterministic_failure`]); while the tail still matches, the poller skips the session
-//! WITHOUT consuming retry budget — it is not a transient outage, so backoff and the cap are the
-//! wrong instrument. Any new message changes the tail, drops the record, and makes the session a
-//! candidate again; a session deleted outright has its record pruned on the next cycle.
+//! Every attempt counts toward the per-session cap whether or not routing succeeded, because the
+//! consumer loop gives no success feedback. A deterministic provider refusal fails the same way
+//! over the same bytes, so `run_agent` records the tail's signature
+//! ([`record_deterministic_failure`]) and the poller skips that session WITHOUT consuming budget
+//! until a new message changes the tail.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -60,22 +41,19 @@ const STARTUP_WINDOW: Duration = Duration::from_mins(5);
 /// Maximum consecutive recovery attempts before giving up on a session.
 const MAX_RETRIES: u8 = 10;
 
-/// Base backoff in minutes, doubled on each consecutive failure and capped at
-/// `MAX_BACKOFF_MINUTES` — the effective minimum delay between attempts (the `or_insert` default
-/// already starts doubled).
+/// Base backoff in minutes, doubled per consecutive failure and capped at `MAX_BACKOFF_MINUTES`.
 const BASE_BACKOFF_MINUTES: i64 = 10;
 
 const MAX_BACKOFF_MINUTES: i64 = 40;
 
-/// Grace period: only attempt recovery if the session's last candidate message (user message,
-/// terminal tool frame, or dangling tool-call frame) is at least this old, so agents still spawning
-/// or loading are not raced.
+/// Grace period: recover only if the session's last candidate message is at least this old, so
+/// agents still spawning are not raced.
 const STALE_GRACE_PERIOD: Duration = Duration::from_mins(2);
 
 struct RetryState {
     attempt_count: u8,
-    /// When the last recovery attempt was routed; `None` for an entry that only carries a
-    /// deterministic-failure record, which has no attempt and so no backoff.
+    /// When the last attempt was routed; `None` for an entry carrying only a deterministic-failure
+    /// record.
     last_attempt_at: Option<DateTime<Utc>>,
     backoff_minutes: i64,
     /// Signature of the history tail at the last deterministic (refusal) failure, if any.
@@ -93,14 +71,8 @@ impl RetryState {
     }
 }
 
-/// Per-session recovery bookkeeping, in memory only — a restart drops the tracker, which is
-/// consistent with treating every session as fresh (the retry counter starts at zero).
-///
-/// An entry appears on the first attempt (`record_attempt`) or on a deterministic failure
-/// (`record_deterministic_failure`), is removed by `cleanup()` when the session self-heals — the
-/// cap counts *consecutive* failures per episode — and persists once `MAX_RETRIES` is exhausted, so
-/// `should_retry` stays `false` for the rest of the daemon's life. The signature is a
-/// [`std::collections::hash_map::DefaultHasher`] digest, so cross-process stability is irrelevant.
+/// Per-session recovery bookkeeping, in memory only: a restart treats every session as fresh. An
+/// entry goes when the session self-heals and persists once `MAX_RETRIES` is exhausted.
 struct DeadSessionTracker {
     inner: Mutex<HashMap<String, RetryState>>,
 }
@@ -140,19 +112,14 @@ impl DeadSessionTracker {
         state.backoff_minutes = (state.backoff_minutes * 2).min(MAX_BACKOFF_MINUTES);
     }
 
-    /// Remove the tracking entry for a session that no longer needs recovery — called on the
-    /// self-heal paths (a completed assistant reply, or a turn ended by the `sleep` tool), on
-    /// stale-entry cleanup and on permanent abandon (missing session context, invalid role). The
-    /// cap counts *consecutive* failures per episode, so a session that fails, recovers or is
-    /// abandoned, then fails again gets a fresh budget. Safe for untracked sessions (no-op).
+    /// Remove the tracking entry for a session that no longer needs recovery — the self-heal paths,
+    /// stale cleanup and permanent abandon. The cap counts *consecutive* failures.
     fn cleanup(&self, agent_id: &str) {
         self.inner.lock().unwrap_poison().remove(agent_id);
     }
 
-    /// Remember the history tail `agent_id` failed on, when the failure class was deterministic.
-    /// A no-op for a missing tail (nothing to compare later, and a session that never recorded a
-    /// message cannot be re-sent) and for a non-user-facing agent id: the poller never restarts
-    /// those, so recording them would only grow the map with entries no reader consults.
+    /// Remember the history tail `agent_id` failed on, when the failure was deterministic. A no-op
+    /// for a missing tail and for a non-user-facing id.
     pub(crate) fn record_deterministic_failure(&self, agent_id: &str, last: Option<&ChatMessage>) {
         let Some(last) = last else {
             return;
@@ -168,9 +135,8 @@ impl DeadSessionTracker {
             .deterministic_signature = Some(history_signature(last.role, &last.content));
     }
 
-    /// Whether a recorded deterministic failure already covers this exact history tail — the
-    /// poller's skip rule. `false` when nothing was recorded (or the record was dropped): the
-    /// session is a candidate again.
+    /// Whether a recorded deterministic failure already covers this exact tail — the poller's skip
+    /// rule. `false` when nothing was recorded.
     fn unchanged_since_deterministic_failure(
         &self,
         agent_id: &str,
@@ -185,8 +151,7 @@ impl DeadSessionTracker {
             .is_some_and(|signature| signature == history_signature(last_role, tail_content))
     }
 
-    /// Drop the record — the history changed, so the next attempt is a different request. An entry
-    /// that holds nothing but the record goes with it.
+    /// Drop the record — the history changed, so the next attempt is a different request.
     fn forget_deterministic_failure(&self, agent_id: &str) {
         let mut map = self.inner.lock().unwrap_poison();
         if let Some(state) = map.get_mut(agent_id) {
@@ -197,9 +162,8 @@ impl DeadSessionTracker {
         }
     }
 
-    /// Drop records whose session no longer exists — a session deleted outright never returns to
-    /// drop its own. `live` is every eligible session this poll cycle; an entry that carries no
-    /// record (a live session's retry budget, exhausted or not) is left alone.
+    /// Drop records whose session no longer exists: a session deleted outright never returns to
+    /// drop its own. `live` is every eligible session this cycle.
     fn prune_deterministic_failures(&self, live: &HashSet<&str>) {
         self.inner.lock().unwrap_poison().retain(|agent_id, state| {
             state.deterministic_signature.is_none() || live.contains(agent_id.as_str())
@@ -210,14 +174,13 @@ impl DeadSessionTracker {
 static DEAD_SESSION_TRACKER: std::sync::LazyLock<DeadSessionTracker> =
     std::sync::LazyLock::new(DeadSessionTracker::new);
 
-/// [`DeadSessionTracker::record_deterministic_failure`] for the agent runner, which holds no
-/// tracker handle.
+/// [`DeadSessionTracker::record_deterministic_failure`] for the agent runner.
 pub(crate) fn record_deterministic_failure(agent_id: &str, last: Option<&ChatMessage>) {
     DEAD_SESSION_TRACKER.record_deterministic_failure(agent_id, last);
 }
 
-/// The signature of one history message: its role and content. Deliberately not the whole
-/// history — the tail is what a recovery re-sends last, and any appended message changes it.
+/// The signature of one history message: its role and content. Not the whole history — the tail is
+/// what a recovery re-sends last.
 fn history_signature(role: ChatRole, content: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     // `Hash` for `str` writes the bytes plus a terminator, so role and content cannot run into each
@@ -227,19 +190,14 @@ fn history_signature(role: ChatRole, content: &str) -> u64 {
     hasher.finish()
 }
 
-/// Whether the poller's SQL filter excludes this id: a workspace Manager, or any transient kind —
-/// asked of the one addressing type. The SQL filter above is the case-insensitive `LIKE` match;
-/// this is the same question of the exact spelling every stored id has.
+/// Whether the poller's SQL filter excludes this id: a workspace Manager, or a transient kind.
 fn is_non_user_facing(agent_id: &str) -> bool {
     crate::address::AgentAddress::parse(agent_id)
         .is_some_and(|address| address.is_non_user_facing())
 }
 
-/// Run the dead-session recovery poller loop: once a minute for the first `STARTUP_WINDOW`, then
-/// every `POLL_INTERVAL`. The first cycle is a minute in, never immediate —
-/// `spawn_background_tasks` starts this task before `init_message_pipeline`, so an immediate scan
-/// could route a recovery into a half-built pipeline. Cooperative shutdown via
-/// [`crate::shutdown::sleep_or_shutdown_or_drain`], single-failure isolation via `tracing::warn!`.
+/// Run the recovery poller. The first cycle is a minute in, never immediate — this task starts
+/// before `init_message_pipeline`, so a scan could route a recovery into a half-built pipeline.
 pub async fn run_dead_session_recovery_loop() {
     let started = Instant::now();
     loop {
@@ -258,17 +216,10 @@ pub async fn run_dead_session_recovery_loop() {
 }
 
 /// Classify a session by its last persisted message role (and, for an `Assistant` tail, its raw
-/// content): is it a dead-session recovery candidate?
-///
-/// Candidates: a `User` tail (the user sent a message and the agent never answered); a `Tool` tail
-/// (a tool result was committed but the run was cut before the final reply — resuming is safe
-/// because the codebase has no user-facing cancel path, so this cannot mean "cancelled"); and an
-/// `Assistant` tail that is a dangling emission-time tool-call frame (`last_content` = the tail
-/// row's raw content), whose non-empty calls mean unresolved — exactly what
-/// `complete_pending_tool_calls` settles.
-///
-/// Healthy: an `Assistant` tail with any other content (the turn completed) and a `System` tail (no
-/// in-flight turn). `last_content` is only consulted for the `Assistant` arm.
+/// content). Candidates: a `User` tail (never answered); a `Tool` tail (a result was committed but
+/// the run was cut before the reply — safe to resume, since there is no user-facing cancel path, so
+/// it cannot mean cancelled); and an `Assistant` tail that is a dangling tool-call frame. Healthy:
+/// any other `Assistant` content, and a `System` tail.
 fn is_recovery_candidate(last_role: ChatRole, last_content: &str) -> bool {
     match last_role {
         ChatRole::User | ChatRole::Tool => true,
@@ -277,15 +228,12 @@ fn is_recovery_candidate(last_role: ChatRole, last_content: &str) -> bool {
     }
 }
 
-/// Check all sessions for dead direct user-agent sessions and route recovery jobs where needed.
+/// Check all sessions for dead direct user-agent sessions and route recovery jobs.
 async fn recover_dead_sessions() -> anyhow::Result<()> {
     let now = Utc::now();
 
-    // SQL-side filtering keeps excluded sessions (manager_ and every transient prefix
-    // prefix) from being loaded; the per-session `get_last_message_tail` reads below are
-    // lightweight (indexed `ORDER BY id DESC LIMIT 1`) and run only for eligible sessions. A custom
-    // role's continuable `role_` branch is deliberately not excluded, and a chain step is always
-    // listed — a one-off role's `rolerun_` conversation is its step's whole durable record.
+    // SQL-side filtering keeps excluded sessions from being loaded. A chain step is always listed —
+    // a one-off role's `rolerun_` conversation is its step's durable record.
     let sessions = crate::session::store()
         .list_sessions_with_metadata_excluding(
             &crate::address::non_user_facing_agent_id_prefixes().collect::<Vec<&str>>(),
@@ -304,15 +252,12 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
         };
         if !is_recovery_candidate(last_role, &tail_content) {
             // An assistant reply that is not a dangling frame, or a system message, means the turn
-            // is complete — the agent already responded. Clean up the retry-tracking entry so a
-            // future failure starts with a fresh budget (consecutive-failure-per-episode), and drop
-            // any deterministic-failure record: the session self-healed.
+            // completed: clean up the retry entry and the failure record.
             DEAD_SESSION_TRACKER.cleanup(agent_id);
             continue;
         }
-        // A deterministic (refusal) failure over the SAME tail would be refused again byte for
-        // byte, so skip it without touching the budget; any new message changes the tail, which is
-        // a different request and worth one attempt (and drops the record below).
+        // A deterministic failure over the SAME tail would be refused again byte for byte: skip it
+        // without touching the budget.
         if DEAD_SESSION_TRACKER.unchanged_since_deterministic_failure(
             agent_id,
             last_role,
@@ -341,36 +286,28 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
         }
 
         if crate::session::store().get_sleep_ended(agent_id).await {
-            // The agent ended its turn via the `sleep` tool: that tail is an intentional stop while
-            // waiting for input, not a crash — never recover it. Unmarked tool tails (real
-            // crash/drain cuts) keep recovering. The session has self-healed, so reset any stale
-            // retry budget from an earlier episode.
+            // The agent ended its turn via `sleep`: an intentional stop while waiting for input,
+            // not a crash — never recover it, and reset any stale retry budget.
             DEAD_SESSION_TRACKER.cleanup(agent_id);
             continue;
         }
 
-        // A branch launch stopped before it produced anything must never be auto-restarted. It does
-        // NOT consume retry budget: clean up any stale tracker entry and skip, and a later fresh
-        // launch re-enables recovery by clearing the mark (see `Agent::work`).
+        // A branch launch stopped before it produced anything must never be auto-restarted, and
+        // does not consume budget: a later fresh launch clears the mark.
         if session.launch_stopped {
             DEAD_SESSION_TRACKER.cleanup(agent_id);
             continue;
         }
 
         if !DEAD_SESSION_TRACKER.should_retry(agent_id) {
-            // Either the session exhausted its retries (the entry persists
-            // in the tracker permanently, blocking future attempts) or the
-            // adaptive backoff hasn't elapsed yet (will be rechecked on the
-            // next poll cycle).  Either way — silently skip.
+            // Retries exhausted (the entry persists for good) or the backoff has not elapsed: skip
+            // silently.
             continue;
         }
 
-        // Recover!
-        //
-        // Phase 1: retrieve session context and validate it.  Permanent
-        // data issues (missing context, invalid role) are non-recoverable —
-        // clean up the tracker entry and move on without consuming the
-        // retry budget.
+        // Recover: retrieve the session context and validate it. Permanent data issues (missing
+        // context, invalid role) are non-recoverable — clean up and move on without consuming
+        // budget.
         let Some(ctx) = crate::session::store().get_session_context(agent_id).await else {
             DEAD_SESSION_TRACKER.cleanup(agent_id);
             tracing::warn!(
@@ -392,19 +329,14 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
             continue;
         };
 
-        // The freeze reaches every writer in the workspace: a paused workspace's recovery waits for
-        // the unpause, which is what re-drives the work. The Manager's own triage is the one
-        // exemption — its notice is what explains the pause.
+        // A paused workspace is a strict freeze: recovery waits for the unpause. The Manager's own
+        // triage is the one exemption.
         if role != Role::Manager && paused_workspace_blocks(&ctx).await {
             continue;
         }
 
-        // Phase 2: route the recovery job (fire-and-forget mpsc send).
-        // Failures in Phase 1 (missing context, invalid role) are NOT
-        // counted — they are permanent data issues that will never
-        // resolve with retries. A `false` return means the branch is
-        // permanently un-recoverable (its custom-role record is gone): drop
-        // the tracker entry rather than consuming retry budget on it.
+        // Phase 2: route the recovery job. `false` means the branch is permanently un-recoverable
+        // (its role record is gone): drop the tracker entry.
         if attempt_recovery(agent_id, &ctx, role).await {
             DEAD_SESSION_TRACKER.record_attempt(agent_id);
         } else {
@@ -422,10 +354,8 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The pause guard: a paused workspace is a strict freeze, so auto-resuming interrupted work the
-/// owner explicitly paused must not happen (unpausing re-drives via the puller / the next user
-/// prompt). Every writer in the workspace is covered — a ticket-less custom-role or worker branch
-/// included — and the caller exempts only the Manager. A failed workspace lookup skips the cycle.
+/// The pause guard: a paused workspace is a strict freeze, so interrupted work is never
+/// auto-resumed (unpausing re-drives it). The caller exempts only the Manager.
 async fn paused_workspace_blocks(ctx: &SessionContext) -> bool {
     match crate::workspace::get_by_name(&ctx.workspace_name).await {
         Ok(Some(ws)) if ws.paused => {
@@ -450,11 +380,8 @@ async fn paused_workspace_blocks(ctx: &SessionContext) -> bool {
 /// Caller must have already called
 /// [`get_session_context`](super::SessionStore::get_session_context).
 async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> bool {
-    // Execution-time invariant: pinned roles (Assistant) never
-    // run outside the user's personal workspace, even on recovery. A pinned
-    // role with an empty user has no personal identity — a permanent data
-    // condition, like the other permanent-data refusals below: refuse the
-    // retry for good.
+    // Execution-time invariant: pinned roles (Assistant) never run outside the user's personal
+    // workspace, even on recovery; a pinned role with an empty user is a permanent data condition.
     let Some(workspace_name) =
         crate::users::enforce_personal_pinning(role, &ctx.workspace_name, &ctx.user_name)
     else {
@@ -478,15 +405,9 @@ async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> b
         RecoveredLaunch::Retry => return true,
     };
 
-    // Recovery retry: uses `RecoveryRetry` kind with empty content so the
-    // agent runs against the EXISTING session history (which already contains
-    // the user's original message).  No boilerplate message is injected, and
-    // no emoji error feedback is sent on retry failures — the emoji fires
-    // only once on the original failure.
-    //
-    // A handover the caller asked to have delivered nowhere keeps that choice across the retry, so
-    // no restart path delivers what the caller refused. A read fault proves nothing about that
-    // choice: the retry waits rather than risk delivering.
+    // Recovery retry: `RecoveryRetry` with empty content, so the agent runs against the existing
+    // history — no boilerplate message, no emoji feedback. A handover the caller asked to deliver
+    // nowhere keeps that choice; a read fault proves nothing about it, so the retry waits.
     let suppressed = match crate::jobs::suppressed_for_conversation(agent_id).await {
         Ok(suppressed) => suppressed,
         Err(e) => {
@@ -514,9 +435,8 @@ async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> b
         channel: ctx.channel.clone(),
         kind: MessageKind::RecoveryRetry,
         role,
-        // reply_target is not available from session metadata — the recovery response is persisted
-        // to chat_history and broadcast via the GUI channel, but may not reach unregistered
-        // chat users. An accepted limitation.
+        // `reply_target` is not in session metadata: the recovery response is persisted to
+        // chat_history and broadcast to the GUI, but may not reach unregistered chat users.
         reply_target: None,
         pending_job_id: None,
         pause_notice_id: None,
@@ -535,10 +455,9 @@ async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> b
     true
 }
 
-/// The launch a recovered branch continues, or why there is none.
 enum RecoveredLaunch {
-    /// The launch to route, `None` for a built-in role that needs none. Boxed because a launch
-    /// carries a [`serde_json::Value`], whose own size is a dependency's to decide.
+    /// The launch to route, `None` for a built-in role. Boxed because a launch carries a
+    /// [`serde_json::Value`].
     Launch(Option<Box<crate::Launch>>),
     /// Nothing to run, ever: a deleted role or a conversation that lost its role name.
     Refuse,
@@ -547,10 +466,7 @@ enum RecoveredLaunch {
 }
 
 /// Rebuild a recovered branch's launch from its conversation's record. A custom-role branch is
-/// resumable only while its record still exists: the record owns the authorial prompt and the tool
-/// subset, so a deleted role leaves nothing to run — and a chain step that cannot run ends its chain
-/// loudly rather than leaving the caller waiting for an answer that never comes. A worker branch
-/// carries no record: its branch name is enough.
+/// resumable only while its record exists; a chain step that cannot run ends its chain loudly.
 async fn recovered_launch(
     agent_id: &str,
     ctx: &SessionContext,
@@ -577,8 +493,7 @@ async fn recovered_launch(
                 prompt: record.prompt,
                 tools: record.tools,
                 agent_id: agent_id.to_string(),
-                // The conversation that asked for this role's answer, so it returns there instead
-                // of the owner's Assistant (an absent/NULL column leaves it `None`).
+                // The conversation that asked for this role's answer, so it returns there.
                 reply_to: ctx.reply_to.clone().map(Box::new),
                 chain: chain.cloned().map(Box::new),
                 extract: ctx.extract.clone(),
@@ -620,9 +535,7 @@ async fn recovered_launch(
             prompt: String::new(),
             tools: Vec::new(),
             agent_id: agent_id.to_string(),
-            // The conversation that asked for this branch's work, so its report returns there
-            // instead of the admin's Assistant (an absent/NULL column leaves it `None`, as for
-            // every existing session).
+            // The conversation that asked for this branch's work, so its report returns there.
             reply_to: ctx.reply_to.clone().map(Box::new),
             chain: chain.cloned().map(Box::new),
             extract: ctx.extract.clone(),
@@ -631,7 +544,6 @@ async fn recovered_launch(
     RecoveredLaunch::Launch(None)
 }
 
-/// Whether a recovered conversation continues its chain step.
 enum ChainStep {
     /// It resumes as this chain's step — `None` for a conversation that is no chain step at all.
     Resume(Option<Box<crate::launch::Chain>>),
@@ -640,11 +552,7 @@ enum ChainStep {
 }
 
 /// Decide from the conversation's own chain record. A chain step resumes WITH its chain, so its
-/// answer is handed on instead of reaching the owner — and the pointer on the conversation is the
-/// step's whole durable record, which is what lets a role or worker-branch step survive a restart
-/// whose boot replay reclaimed its queued envelope. A step the owner stopped must not run again,
-/// and a record that cannot be read hands nothing on at all: the caller is told, and the
-/// conversation retired.
+/// answer is handed on instead of reaching the owner. A step the owner stopped must not run again.
 async fn recovered_chain(agent_id: &str, ctx: &SessionContext) -> ChainStep {
     match &ctx.chain {
         crate::launch::Stored::Ordinary => ChainStep::Resume(None),
@@ -679,9 +587,8 @@ async fn recovered_chain(agent_id: &str, ctx: &SessionContext) -> ChainStep {
     }
 }
 
-/// Take one conversation out of its chain step for good: the deliberate-stop mark keeps automatic
-/// recovery away from the dangling turn, and the pointer goes so a later launch there is an
-/// ordinary branch again.
+/// Take one conversation out of its chain step for good: the deliberate-stop mark keeps recovery
+/// away, and the pointer goes.
 async fn retire_chain_step(agent_id: &str) {
     if let Err(e) = crate::jobs::retire_chain_session(agent_id).await {
         tracing::warn!(
@@ -703,9 +610,8 @@ mod tests {
     use super::super::BatchMetadata;
     use super::*;
 
-    /// A handover the caller asked to have delivered nowhere keeps that choice across dead-session
-    /// recovery: the retried turn delivers nothing either, so no restart path hands the caller a
-    /// result it refused.
+    /// A handover the caller asked to deliver nowhere keeps that choice across recovery: the
+    /// retried turn delivers nothing either.
     #[tokio::test]
     #[serial_test::serial(handover_records)]
     async fn a_suppressed_handover_stays_suppressed_through_recovery() {
@@ -760,8 +666,7 @@ mod tests {
             .expect("clean up this test's record");
     }
 
-    /// A step of a chain the owner stopped is never resumed: the poller leaves the conversation
-    /// alone instead of rebuilding an ordinary delegation whose answer would reach the owner.
+    /// A step of a chain the owner stopped is never resumed.
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_stopped_chain_step_is_never_resumed() {
@@ -821,10 +726,8 @@ mod tests {
         crate::agent::message_router::unregister_agent(&branch);
     }
 
-    /// A deterministic (refusal) failure over the history tail the poller still sees is skipped
-    /// without consuming retry budget — restarting would re-send the bytes the provider already
-    /// refused. Any new message changes the tail, which makes the session a candidate again; a
-    /// non-user-facing id and a missing tail record nothing at all.
+    /// A deterministic failure over the tail the poller still sees is skipped without consuming
+    /// budget; a new message makes the session a candidate again.
     #[test]
     // Serialized with the poller tests: `recover_dead_sessions` prunes records whose session the
     // test DB does not list, and this test's ids are not in it.
@@ -851,8 +754,6 @@ mod tests {
             ),
             "the same tail must be skipped"
         );
-        // Skipping consumes NO retry budget: only the signature is recorded, so a later real
-        // recovery still starts with the full budget.
         assert!(DEAD_SESSION_TRACKER.should_retry(agent_id));
         assert_eq!(
             DEAD_SESSION_TRACKER
@@ -865,7 +766,6 @@ mod tests {
             "the skip must not record a recovery attempt"
         );
 
-        // A new message (or a different role) is a different request: recovered as today.
         assert!(
             !DEAD_SESSION_TRACKER.unchanged_since_deterministic_failure(
                 agent_id,
@@ -883,7 +783,6 @@ mod tests {
             "the role is part of the signature"
         );
 
-        // The poller drops the record once it moves past it.
         DEAD_SESSION_TRACKER.forget_deterministic_failure(agent_id);
         assert!(!DEAD_SESSION_TRACKER.unchanged_since_deterministic_failure(
             agent_id,
@@ -891,8 +790,6 @@ mod tests {
             &tail.content
         ));
 
-        // A non-user-facing id is never restarted by the poller, so recording it would only grow
-        // the map with an entry no reader consults.
         for excluded in ["manager_test_det", "analyze_test_det", "ticket_test_det"] {
             record_deterministic_failure(excluded, Some(&tail));
             assert!(
@@ -904,7 +801,6 @@ mod tests {
                 "{excluded} must not be recorded"
             );
         }
-        // No tail at failure time: nothing to compare a later tail against.
         record_deterministic_failure("test_deterministic_no_tail", None);
         assert!(!DEAD_SESSION_TRACKER.unchanged_since_deterministic_failure(
             "test_deterministic_no_tail",
@@ -913,22 +809,14 @@ mod tests {
         ));
     }
 
-    // Four tests share the process-global test DB, retry tracker and agent registry, and all
-    // but `a_suppressed_handover_stays_suppressed_through_recovery` also depend on the drain flag,
-    // so each carries the serial_test keys for the globals it touches (`provider` for the fake
-    // provider, `drain` for the shutdown drain flag).
+    // Four tests share the process-global test DB, retry tracker and agent registry; each carries
+    // the serial keys for the globals it touches.
 
-    /// Seed a direct session whose tail is a dangling emission-time worker tool-call frame plus
-    /// the caller-owned launched durable job, checkpointed as if a prior run completed the worker
-    /// round; returns the `job_id`. Shared scaffolding for the e2e/live/paused recovery tests: it
-    /// persists the frame and context, backdates `last_activity` past the grace period, drives the
-    /// sync `send` worker dispatch under a drain (leaving the job `launched` with the call
-    /// result-less), then checkpoints the roster outcome as the durable resume input.
+    /// Seed a direct session whose tail is a dangling emission-time worker tool-call frame plus the
+    /// caller-owned launched job; returns the `job_id`.
     async fn seed_dangling_durable_session(agent_id: &str, ws: &crate::Workspace) -> String {
         let conn = &crate::session::store().conn;
 
-        // Emission-time frame: the caller's session durably records the worker
-        // call BEFORE the drain-cut execution leaves its result absent.
         let frame = crate::providers::reasoning::assistant_replay_payload(
             Some(""),
             &[crate::ToolCall {
@@ -952,7 +840,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Backdate the session so the recovery grace period passes.
         let past = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
         conn.execute(
             "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
@@ -961,8 +848,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Drive the sync worker dispatch under the caller's task-local pin with
-        // an active drain: it leaves the durable job launched (DrainCut).
         let _drain = crate::util::test::DrainGuard::begin();
         let res = crate::agent::CURRENT_TOOL_AGENT_ID
             .scope(Some(agent_id.to_string()), async {
@@ -978,7 +863,6 @@ mod tests {
             "CallSuspended carrier expected: {err:#}"
         );
 
-        // The frame row is persisted, NO tool-result row, job launched caller-owned.
         let jobs = conn
             .query(
                 &format!(
@@ -1015,8 +899,6 @@ mod tests {
             "frame persisted with NO tool-result row: {roles:?}"
         );
 
-        // Simulate the durable checkpoint: the worker slot reconstructed as Done with its
-        // outcome, so the resume is LLM-free.
         let roster = crate::jobs::list_agents_for_job(conn, &job_id)
             .await
             .unwrap();
@@ -1034,16 +916,11 @@ mod tests {
         job_id
     }
 
-    /// Full poller e2e: a dangling emission-time worker frame (drain-cut mid-tool-round) is
-    /// classified as a recovery candidate, the recovery re-run routes a RecoveryRetry, the
-    /// consumer's universal `complete_pending_tool_calls` resumes the durable job LLM-free, and
-    /// only then does the recovery round call the model once — asserted to exactly one
-    /// fingerprint.
+    /// Full poller e2e: a dangling worker frame is classified as a candidate, the re-run routes a
+    /// RecoveryRetry, `complete_pending_tool_calls` resumes the job LLM-free, and only then does
+    /// the round call the model — exactly once.
     #[tokio::test]
     #[serial_test::serial(provider, drain)] // serializes the process-global fake provider (providers::PROVIDER) + shutdown drain flag
-    // Joins the `provider` group (its serial key guards the global fake provider, `drain` the
-    // shutdown drain flag) so two per-test runtimes never drive the shared global stores
-    // concurrently.
     async fn recovery_resumes_dangling_durable_job_end_to_end() {
         let fake = std::sync::Arc::new(
             crate::util::test::FakeProvider::new()
@@ -1051,9 +928,6 @@ mod tests {
         );
         let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
         crate::util::test::init_management_test_stores().await;
-        // The router's consumer-loop path (typing setup / unregistered delivery) needs the
-        // channel registry; a default (empty) one is enough — no telegram channel exists
-        // and the recovery response is persisted without a transport.
         let _ = crate::channels::CHANNEL_REGISTRY.set(crate::channels::ChannelRegistry::default());
         let ws = crate::util::test::create_test_workspace(
             "/tmp/dead_session_e2e_ws",
@@ -1067,8 +941,6 @@ mod tests {
         // Recover: classify the dangling-frame session, route a RecoveryRetry.
         recover_dead_sessions().await.unwrap();
 
-        // Poll until the resumed job is terminalized AND the session tail is
-        // the recovery-round assistant reply.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             let jobs = conn
@@ -1096,9 +968,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 
-        // Final: tool result sits right before the reply, carrying the original
-        // call id and the checkpointed outcome; EXACTLY one model call (the
-        // durable resume sub-phase was LLM-free); no pending envelope remains.
         let last2 = conn
             .query(
                 "SELECT role, content FROM sessions WHERE agent_id = ?1 ORDER BY id DESC LIMIT 2",
@@ -1140,8 +1009,8 @@ mod tests {
         assert!(pending_jobs.is_empty(), "no envelope pending after resume");
     }
 
-    /// A live (registered) agent blocks recovery at the registry gate: the dangling durable job is
-    /// NOT resumed and no attempt is recorded, so the session is still eligible on a later cycle.
+    /// A live agent blocks recovery at the registry gate: the job is NOT resumed and no attempt is
+    /// recorded.
     #[tokio::test]
     #[serial_test::serial(provider, drain)] // serializes the process-global fake provider (providers::PROVIDER) + shutdown drain flag
     async fn live_running_session_is_not_recovered() {
@@ -1165,8 +1034,6 @@ mod tests {
 
         recover_dead_sessions().await.unwrap();
 
-        // The live agent blocked Condition 2 before Phase 2: no resume, no
-        // attempt recorded.
         let jobs = conn
             .query(
                 "SELECT status FROM jobs WHERE id = ?1",
@@ -1183,10 +1050,6 @@ mod tests {
 
         AGENT_REGISTRY.deregister(&agent_id, generation);
 
-        // Clean up the seeded dangling session + launched job so a LATER
-        // `recover_dead_sessions` (e.g. the paused test, serialized after us
-        // by the serial key) does not route a recovery for this leftover
-        // candidate and consume the shared fake provider mid-flight.
         conn.execute(
             "DELETE FROM sessions WHERE agent_id = ?1",
             crate::db::params![agent_id.clone()],

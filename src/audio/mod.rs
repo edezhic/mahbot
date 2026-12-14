@@ -1,18 +1,14 @@
 //! Audio: the microphone, the voice command pipeline, wake-word detection and the machine's audio
 //! output.
 //!
-//! Capture goes through the platform's own host API (`cpal`: CoreAudio, WASAPI, ALSA), so the
+//! Capture goes through the platform's host API (`cpal`: CoreAudio, WASAPI, ALSA), so the
 //! microphone and the pipeline that turns a recording into a composer message are on every
-//! platform. Recognition and spoken replies are not part of this subsystem: both live in
-//! [`crate::speech`].
+//! platform; recognition and spoken replies live in [`crate::speech`].
 //!
-//! The wake word ([`wake_word`]) is on every platform too: it feeds VAD-gated windows to the
-//! inference crate's listener and acts on the decision, and its recording cues ([`cue`]) play
-//! through the shared output device.
-//!
-//! The output device ([`output`]) is one shared sink for everything the product plays; a device
-//! that goes away is reported by the stream itself and re-opened by [`run_output_recovery`], so
-//! neither spoken replies nor the cues stay dead until a restart.
+//! The wake word ([`wake_word`]) feeds VAD-gated windows to the inference crate's listener; its
+//! cues ([`cue`]) play through the shared output device ([`output`]), one sink for everything the
+//! product plays. A device that goes away is reported by the stream and re-opened by
+//! [`run_output_recovery`], so neither replies nor cues stay dead until a restart.
 
 pub(crate) mod cue;
 pub(crate) mod output;
@@ -25,28 +21,18 @@ pub use output::run_output_recovery;
 
 use std::time::Duration;
 
-/// The audio subsystem's one-second tick: the voice pipeline's loop and both re-open ladders run on
-/// it.
 pub(crate) const TICK: Duration = Duration::from_secs(1);
 
-/// What the settings page says about a host with no audio stack at all: the speech row's status,
-/// and — as a clause after "inert —" — the reason its switch cannot act.
 const NO_AUDIO_ON_HOST: &str = "No audio on this host";
 
-/// That sentence for a host with no audio library, or `None` when the host has one: the one rule
-/// every surface asks, so the wording and its precondition cannot drift apart. Nothing else counts
-/// as "no audio here": a pipeline that is merely not running yet reads the stored state when it
-/// starts, and a device that is gone is re-opened by the product itself — reporting either would be
-/// stale before it is read.
+/// The sentence for a host with no audio library, `None` when it has one: the one rule every
+/// surface asks, so wording and precondition cannot drift.
 pub(crate) fn no_audio_on_host() -> Option<&'static str> {
     (!library_available()).then_some(NO_AUDIO_ON_HOST)
 }
 
-/// Whether a stream error means no audio can be delivered any more: the device went away, the host
-/// behind it did, or the stream was invalidated and must be rebuilt. Everything else keeps the
-/// stream — an overrun recovers, a busy device recovers, and [`cpal::ErrorKind::DeviceChanged`] says
-/// the default route changed and the stream was rerouted in place, so plugging in headphones must
-/// not tear it down.
+/// The device went away, the host behind it did, or the stream was invalidated and must be rebuilt.
+/// An overrun and a busy device recover, and `DeviceChanged` is a reroute in place.
 #[must_use]
 pub(crate) fn is_device_loss(kind: cpal::ErrorKind) -> bool {
     matches!(
@@ -57,19 +43,14 @@ pub(crate) fn is_device_loss(kind: cpal::ErrorKind) -> bool {
     )
 }
 
-/// The audio library's soname on Linux — the one the shim (`vendor/alsa-sys-dlopen`) resolves
-/// every `snd_*` call through. The literal exists once per side because the shim is a separate
-/// crate the published package replaces with the registry one; the two literals must not drift.
+/// The shim (`vendor/alsa-sys-dlopen`) resolves every `snd_*` call through it; the literal exists
+/// once per side because the shim is a separate crate the published package replaces.
 #[cfg(target_os = "linux")]
 const ALSA_SONAME: &[u8] = b"libasound.so.2\0";
 
-/// Whether the platform's audio library is loadable on this host.
-///
-/// On Linux the library is looked up on first use, never at start — the product must run on a
-/// server that has no audio stack at all — and a host without it reports voice unavailable. Every
-/// other platform's audio stack is part of the system. This is the one answer the product gives:
-/// the ALSA shim's wrappers resolve the same soname and report nothing of their own, so a host
-/// that passes this probe cannot have every call fall back.
+/// On Linux it is looked up on first use, never at start — the product must run on a server with no
+/// audio stack. The shim's wrappers resolve the same soname, so a host that passes cannot have
+/// every call fall back.
 #[must_use]
 pub fn library_available() -> bool {
     #[cfg(target_os = "linux")]
@@ -77,8 +58,6 @@ pub fn library_available() -> bool {
         use std::sync::OnceLock;
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| {
-            // Nothing calls `dlclose`, so the handle stays open for the life of the process — the
-            // shim's wrappers need the library loaded, and one reference is the whole cost.
             let handle = unsafe {
                 libc::dlopen(
                     ALSA_SONAME.as_ptr().cast(),
@@ -100,10 +79,8 @@ pub(crate) const LIBRARY_UNAVAILABLE: &str = concat!(
     "machine."
 );
 
-/// Open the speech output device at start when the owner has speech output on: for an owner who
-/// only speaks, this is the one thing that opens it, and a phrase is refused until it is. No model
-/// is touched — both engines load on first use — and a failed open is the recovery loop's to retry.
-/// A host with no audio library at all says so once here.
+/// For an owner who only speaks, this is the one thing that opens it. No model is touched (both
+/// engines load on first use); a failed open is the recovery loop's to retry.
 pub fn open_speech_output_if_enabled() {
     if !library_available() {
         tracing::info!("{LIBRARY_UNAVAILABLE}");
@@ -114,10 +91,8 @@ pub fn open_speech_output_if_enabled() {
     }
 }
 
-/// The retired per-user model tree, deleted once: the old encoder, its weights, the cache file
-/// beside them and the orphan embedding model. Nothing reads that folder now — recognition and
-/// synthesis use the machine-wide root ([`crate::speech::models`]) — and its weights are
-/// gigabytes. A failure is said plainly: the tree is dead weight, not a reason to refuse anything.
+/// Nothing reads it now — recognition and synthesis use [`crate::speech::models`] — and its weights
+/// are gigabytes. A failure is said plainly: dead weight, not a reason to refuse anything.
 pub(crate) fn remove_retired_models() {
     let Some(root) = crate::config::CONFIG.try_storage_root() else {
         return;
@@ -139,10 +114,8 @@ mod tests {
     use sha2::Digest as _;
     use std::collections::BTreeSet;
 
-    /// Only a stream that can no longer deliver audio is a loss, on the microphone and on the
-    /// output alike. `DeviceChanged` is a reroute the audio layer performs in place — the platform
-    /// where unplugging headphones must change nothing — and an overrun or a momentarily busy device
-    /// recovers by itself.
+    /// Only a stream that can no longer deliver audio is a loss: `DeviceChanged` is a reroute in
+    /// place, and an overrun or a busy device recovers by itself.
     #[test]
     fn only_a_dead_stream_is_a_loss() {
         for kind in [
@@ -165,8 +138,6 @@ mod tests {
         }
     }
 
-    /// The shim's two sources: the frozen bindings and the header macros beside them. `None` for the
-    /// published package, which replaces the shim with the registry crate.
     fn shim() -> Option<(String, String)> {
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/alsa-sys-dlopen/src");
@@ -176,15 +147,9 @@ mod tests {
         ))
     }
 
-    /// The surface the audio crate compiles against carries every name that crate asks for. It is
-    /// frozen, so this is what a regeneration has to keep true: a surface wrapped from a header
-    /// older than the crate expects compiles the shim and fails in the crate that consumes it,
-    /// which no build of the shim can see.
-    ///
-    /// The names come from the audio crate's own source in the cargo registry, so the check runs
-    /// where that source is on disk and skips where the machine keeps it elsewhere.
-    /// `scripts/linux-cross-check.sh` is the proof that does not depend on the layout: it compiles
-    /// the crate against the surface for both Linux targets.
+    /// A surface wrapped from an older header compiles the shim and fails in the crate that
+    /// consumes it. The names come from the crate's source in the cargo registry, so the check
+    /// skips elsewhere; `scripts/linux-cross-check.sh` proves it without the layout.
     #[test]
     fn the_frozen_surface_carries_every_name_the_audio_crate_uses() {
         let Some((generated, lib)) = shim() else {
@@ -197,9 +162,8 @@ mod tests {
             !used.is_empty(),
             "the `alsa` sources on this machine name no surface symbol: the walk read them wrong"
         );
-        // A walk that read almost nothing would compare almost nothing: these five names sit in
-        // different modules (pcm, ctl, seq, io and the header macros), so finding them shows the
-        // walk reaches real code.
+        // Five names from different modules (pcm, ctl, seq, io, the header macros), so finding them
+        // shows the walk reaches real code.
         for anchor in [
             "snd_pcm_open",
             "snd_ctl_open",
@@ -222,11 +186,9 @@ mod tests {
         );
     }
 
-    /// The committed surface is an artefact: a formatter run inside the vendored crate, or a hand
-    /// edit, would change it without the recipe and take its byte-for-byte property with it. The pin
-    /// is this constant — `regenerate.sh` writes the bytes, not the pin, so a legitimate bump moves
-    /// this value in the same change — and `.gitattributes` keeps those bytes the same on a checkout
-    /// that would otherwise rewrite the file's line endings.
+    /// A formatter run inside the vendored crate, or a hand edit, would take its byte-for-byte
+    /// property away. The pin is this constant, and `.gitattributes` keeps those bytes stable on a
+    /// checkout.
     #[test]
     fn the_frozen_surface_is_the_one_the_recipe_writes() {
         let Some((generated, _)) = shim() else {
@@ -240,13 +202,9 @@ mod tests {
         );
     }
 
-    /// The surface carries no function the layer cannot reach: a function is reachable only by being
-    /// named, so one the layer's sources never spell is a binding nothing can invoke — the other half
-    /// of the completeness check above, which only says the surface is a superset of what the layer
-    /// needs. "Named" is that check's walk, so a name the layer only re-exports counts as reachable,
-    /// exactly as it does for the transform. Functions are the only items checked here because they
-    /// are the only ones reached by name; a type or a constant is reached through the signature of
-    /// something kept, which the digest above and the recipe below cover instead.
+    /// A function is reachable only by being named, so one the layer never spells is a binding
+    /// nothing can invoke — the other half of the completeness check above. Types and constants are
+    /// reached through the signature of something kept.
     #[test]
     fn the_surface_carries_no_function_the_audio_crate_cannot_reach() {
         let Some((generated, _)) = shim() else {
@@ -276,14 +234,9 @@ mod tests {
         );
     }
 
-    /// The recipe is the authority for the committed bytes, so it has to reproduce them: a transform
-    /// that drifted from the file it produced would have the next dependency bump regenerate
-    /// something else. Skipped where `rustc` or the two pinned inputs are not on this machine: both
-    /// inputs live outside the crate, and cargo never fetches the published `alsa-sys` at all — this
-    /// repository patches it out — so a fresh clone skips here and the digest above is what still
-    /// holds. `vendor/alsa-sys-dlopen/regenerate.sh` is the same proof by hand, anywhere the inputs
-    /// are; the two lines below mirror its invocation — same inputs, same edition — so a third input
-    /// is a third edit there and here.
+    /// The recipe is the authority for the committed bytes, so it has to reproduce them. Skipped
+    /// where `rustc` or the two pinned inputs are absent: cargo never fetches the published
+    /// `alsa-sys` — this repository patches it out. The two lines below mirror `regenerate.sh`.
     #[test]
     fn the_recipe_reproduces_the_frozen_surface() {
         let Some((generated, _)) = shim() else {
@@ -299,9 +252,8 @@ mod tests {
         let recipe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("vendor/alsa-sys-dlopen/regenerate.rs");
         let compiled = std::process::Command::new("rustc")
-            // `regenerate.sh` compiles the same recipe with `-O`; the optimization level cannot
-            // change the bytes a text transform writes, and without it the recipe compiles in a
-            // third of the time.
+            // The level cannot change the bytes a text transform writes, and without it the recipe
+            // compiles in a third of the time.
             .args(["--edition", "2021", "-o"])
             .arg(&transform)
             .arg(&recipe)
@@ -332,10 +284,8 @@ mod tests {
         );
     }
 
-    /// The audio crate's source, as found in the cargo registry: the version `Cargo.lock` resolves,
-    /// whose source is on disk wherever that crate was compiled. Only the files directly under
-    /// `src` — the `direct` directory holds the crate's own copy of the ioctl structures, so the
-    /// names in it are the crate's own, not the surface's.
+    /// The crate's source as found in the cargo registry. Only files directly under `src`: `direct`
+    /// holds the crate's own ioctl structures, not the surface.
     fn audio_crate_sources() -> Vec<String> {
         let Some(directory) = audio_crate_source_dir() else {
             return Vec::new();
@@ -351,21 +301,18 @@ mod tests {
             .collect()
     }
 
-    /// The `src` directory of the `alsa` crate this build compiles, as the cargo registry holds it —
-    /// the keep-set the recipe reads.
+    /// The `alsa` crate's `src` directory in the cargo registry — the keep-set the recipe reads.
     fn audio_crate_source_dir() -> Option<std::path::PathBuf> {
         let directory = registry_crate("alsa")?.join("src");
         directory.is_dir().then_some(directory)
     }
 
-    /// The published `alsa-sys` bindings the recipe reads, where the registry still holds the crate
-    /// this repository patches out — cargo never builds it, so it may never have been fetched.
+    /// The published `alsa-sys` bindings the recipe reads — a crate cargo never builds or fetches.
     fn published_bindings() -> Option<std::path::PathBuf> {
         let bindings = registry_crate("alsa-sys")?.join("src/generated.rs");
         bindings.is_file().then_some(bindings)
     }
 
-    /// One crate's directory in the cargo registry, matched on the version `Cargo.lock` resolves.
     fn registry_crate(package: &str) -> Option<std::path::PathBuf> {
         let name = format!("{package}-{}", locked_version(package)?);
         let cargo_home = match std::env::var_os("CARGO_HOME") {
@@ -386,10 +333,7 @@ mod tests {
         None
     }
 
-    /// Every name the audio crate's sources spell, or `None` where its source is not on this machine:
-    /// a vendored checkout, a directory registry or an offline mirror keeps it somewhere this cannot
-    /// guess, so a miss says nothing about the surface. `scripts/linux-cross-check.sh` is the proof
-    /// that does not depend on the layout.
+    /// `None` where the source is elsewhere, so a miss says nothing about the surface.
     fn spelled() -> Option<BTreeSet<String>> {
         let sources = audio_crate_sources();
         if sources.is_empty() {
@@ -402,8 +346,8 @@ mod tests {
         Some(names)
     }
 
-    /// The version `Cargo.lock` resolves for one package, so the check reads the crate the build
-    /// actually compiles rather than whichever copy the registry cache happens to hold.
+    /// The version `Cargo.lock` resolves, so the check reads the crate the build compiles rather
+    /// than a cached copy.
     fn locked_version(package: &str) -> Option<String> {
         let lock = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock"),
@@ -419,8 +363,8 @@ mod tests {
         None
     }
 
-    /// The surface's own names in the shape the bindings emit them, so `snd_pcm` is not read as
-    /// present because `snd_pcm_t` is.
+    /// The surface's own names in the shape the bindings emit, so `snd_pcm` is not read as present
+    /// because `snd_pcm_t` is.
     fn defines(surface: &str, name: &str) -> bool {
         [
             format!("fn {name}("),
@@ -433,14 +377,9 @@ mod tests {
         .any(|shape| surface.contains(shape.as_str()))
     }
 
-    /// Every name one `alsa` source takes from the frozen surface: the `snd_*` and `SND_*`
-    /// identifiers it spells, plus the ones it names only through its `alsa` alias for `alsa_sys` —
-    /// `__va_list_tag` is the only name without that prefix. The surface declares no modules, so
-    /// every `alsa::`-qualified name in code is a surface item; the crate's module paths
-    /// (`alsa::pcm`) live in its doc comments, which are stripped below.
-    ///
-    /// Comments are stripped because they talk about names the surface deliberately does not carry —
-    /// `alsa` says so itself, beside the flag it builds by hand.
+    /// The `snd_*` and `SND_*` identifiers it spells, plus those named through its `alsa` alias for
+    /// `alsa_sys`. The surface declares no modules, so every `alsa::`-qualified name is a surface
+    /// item; the crate's own module paths live in doc comments, stripped below.
     fn names_in(source: &str) -> BTreeSet<String> {
         let code = without_comments(source);
         let mut names = BTreeSet::new();
@@ -471,18 +410,13 @@ mod tests {
         names
     }
 
-    /// One source file with its comments and string literals removed: `//` to the end of the line,
-    /// `/* */`, and `"…"` whole. Both are dropped rather than read, because a `snd_*` name in either
-    /// is prose: `alsa` labels its own errors `from_const("snd_hctl_elem_id_get_name", …)` beside the
-    /// call it actually makes, and its comments name functions the surface deliberately lacks.
+    /// `//` to end of line, `/* */` and `"…"` whole: a `snd_*` name in either is prose — `alsa`
+    /// labels its own errors `from_const("snd_…", …)` beside the call it makes.
     ///
     /// This reads the shapes `alsa`'s sources are written in, not Rust: no raw string with a quote
-    /// inside it, no char literal holding one, no nested block comment. A source that had one would
-    /// be mis-read silently, which is why the assumption is written down here beside the code that
-    /// makes it rather than left implicit.
-    ///
-    /// `vendor/alsa-sys-dlopen/regenerate.rs` carries the same scan — it is the recipe's keep-set —
-    /// and the two cannot share code, so a change here is a change there.
+    /// inside, no char literal holding one, no nested block comment — a source with one would be
+    /// mis-read silently. `vendor/alsa-sys-dlopen/regenerate.rs` carries the same scan and the two
+    /// cannot share code, so a change here is a change there.
     fn without_comments(source: &str) -> String {
         let chars: Vec<char> = source.chars().collect();
         let mut code = String::with_capacity(source.len());

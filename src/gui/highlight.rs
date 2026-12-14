@@ -1,18 +1,8 @@
 //! Tree-sitter syntax highlighting for diff code lines and the code editor.
 //!
-//! Per-language highlight queries classify token spans into categories (keyword, string, comment,
-//! type, function, number, operator).
-//!
-//! Diff view: files are parsed in their entirety — the caller reads the old version (via
-//! `git show HEAD:<path>`) and the new one (from disk), then passes the complete source to
-//! [`parse_file_highlights`], which distributes tree-sitter captures across lines. That preserves
-//! the multi-line context of block comments, docstrings and multi-line strings.
-//!
-//! Editor: [`parse_highlights`] classifies a single in-memory buffer the same way.
-//!
-//! The extension-to-grammar table lives here ([`GRAMMARS`]): the editor is its only reader, and a
-//! new language is one row there plus a [`HighlightLanguage`] variant and its
-//! `language_and_query` arm.
+//! Files are parsed whole and captures distributed across lines, so multi-line context survives;
+//! the editor parses one in-memory buffer the same way. [`GRAMMARS`] is the extension table: a new
+//! language is one row there plus a [`HighlightLanguage`] variant and its `language_and_query` arm.
 
 use iced::Color;
 use std::collections::HashMap;
@@ -37,17 +27,14 @@ use tree_sitter_toml_ng::HIGHLIGHTS_QUERY as TOML_HIGHLIGHTS_QUERY;
 use super::text_rendering::MAX_HIGHLIGHT_SIZE;
 use super::theme;
 
-// MARKDOWN_INLINE_QUERY is not part of this array: the inline grammar is a separate
-// tree-sitter language (MD_INLINE_LANG), not the block grammar of `HighlightLanguage::Markdown`.
+// The inline grammar is a separate tree-sitter language (MD_INLINE_LANG), not the block one.
 static MARKDOWN_INLINE_QUERY: OnceLock<Option<Query>> = OnceLock::new();
 
-/// Per-language highlight query cache, indexed by the `#[repr(usize)]` discriminant of
-/// [`HighlightLanguage`], initialised lazily via [`cached_query`].
+/// Per-language query cache, indexed by the `#[repr(usize)]` discriminant of [`HighlightLanguage`].
 static QUERIES: [OnceLock<Option<Query>>; HighlightLanguage::COUNT] =
     [const { OnceLock::new() }; HighlightLanguage::COUNT];
 
-/// Get (or compile) the highlight query for a language. `None` if the query is invalid (it
-/// should not be, with baked-in queries).
+/// The language's query, compiled once; `None` if it is invalid.
 fn cached_query(lang: HighlightLanguage) -> Option<&'static Query> {
     let cell = &QUERIES[lang as usize];
     cell.get_or_init(|| {
@@ -64,10 +51,7 @@ pub struct HighlightSpan {
     pub highlight_class: HighlightClass,
 }
 
-/// Per-line highlight spans for a complete parsed file.
-///
-/// `spans[n]` gives the highlight spans for line `n` (0-based).
-/// Byte offsets in each span are relative to the start of that line.
+/// Per-line spans for a parsed file: `spans[n]` covers line `n`, offsets relative to its start.
 #[derive(Debug, Clone)]
 pub struct FileHighlights {
     pub spans: Vec<Vec<HighlightSpan>>,
@@ -110,7 +94,7 @@ impl HighlightClass {
     }
 }
 
-/// Parse file highlights with a fresh tree-sitter parser, unless the language has none.
+/// Parse with a fresh parser, unless the language has none.
 #[must_use]
 pub(crate) fn parse_highlights(content: &str, lang: HighlightLanguage) -> Option<FileHighlights> {
     if content.len() > MAX_HIGHLIGHT_SIZE {
@@ -145,8 +129,7 @@ pub(crate) fn parse_file_highlights(
     build_highlights_from_tree(&tree, source, query_obj)
 }
 
-/// Parse a Markdown source file using the dual-grammar approach: the block grammar for the
-/// document, the inline grammar for its inline content.
+/// Markdown: the block grammar for the document, the inline grammar for its inline content.
 #[must_use]
 fn parse_markdown_highlights(source: &str) -> FileHighlights {
     let mut markdown_parser = MarkdownParser::default();
@@ -389,26 +372,17 @@ fn capture_class(capture_name: &str) -> HighlightClass {
         | "punctuation.bracket"
         | "punctuation.delimiter"
         | "punctuation.special" => HighlightClass::Operator,
-        // Variables, parameters, spell-check — no special highlighting
         "variable" | "variable.builtin" | "variable.parameter" | "parameter" | "spell" => {
             HighlightClass::Text
         }
-        // Headings — use Type for distinctive color
         "text.title" => HighlightClass::Type,
-        // Code blocks / literal text — use String style
         "text.literal" => HighlightClass::String,
-        // URIs — use Function style (like clickable links)
         "text.uri" => HighlightClass::Function,
-        // Link labels / references — plain text
         "text.reference" => HighlightClass::Text,
-        // text.emphasis and text.strong only come from the inline query —
-        // not the block query. The inline query is applied per-inline-tree
-        // (paragraph, heading content, list item content, etc.).
+        // Emphasis and strong come only from the inline query, applied per inline tree.
         "text.emphasis" => HighlightClass::Function, // pink (italic)
         "text.strong" => HighlightClass::Keyword,    // orange (bold)
-        // string.escape covers both backslash_escape and hard_line_break from
-        // the inline grammar. We intentionally leave it as Text (plain) so
-        // that hard_line_break rendering is not affected.
+        // Left plain so hard_line_break rendering is not affected.
         "string.escape" => HighlightClass::Text,
         _ => HighlightClass::Text,
     }
@@ -435,10 +409,8 @@ pub enum HighlightLanguage {
     Markdown,
 }
 
-/// One extension and the grammar it opens, in the order a listing names them.
 type Grammar = (&'static str, fn() -> Language);
 
-/// The canonical extension-to-grammar mapping, one row per extension.
 const GRAMMARS: &[Grammar] = &[
     ("rs", || tree_sitter_rust::LANGUAGE.into()),
     ("js", || tree_sitter_javascript::LANGUAGE.into()),
@@ -467,13 +439,11 @@ const GRAMMARS: &[Grammar] = &[
     ("markdown", || tree_sitter_md::LANGUAGE.into()),
 ];
 
-/// Every extension the editor highlights, in [`GRAMMARS`]' order.
 #[cfg(test)]
 fn supported_extensions() -> impl Iterator<Item = &'static str> {
     GRAMMARS.iter().map(|(ext, _)| *ext)
 }
 
-/// The grammar an extension opens, or `None` when the editor has none for it.
 fn tree_sitter_language_for_extension(ext: &str) -> Option<Language> {
     GRAMMARS
         .iter()
@@ -481,18 +451,12 @@ fn tree_sitter_language_for_extension(ext: &str) -> Option<Language> {
         .map(|(_, language)| language())
 }
 
-/// Lazy reverse-lookup map: tree-sitter [`Language`] → [`HighlightLanguage`].
-///
-/// Each grammar `Language` value is a process-lifetime singleton (pointer
-/// identity), so the map is stable for the lifetime of the process.
+/// tree-sitter [`Language`] → [`HighlightLanguage`]; each `Language` is a process-lifetime
+/// singleton (pointer identity), so the map is stable.
 static LANGUAGE_TO_HIGHLIGHT: OnceLock<HashMap<Language, HighlightLanguage>> = OnceLock::new();
 
 impl HighlightLanguage {
-    /// Determine language from a file extension.
-    ///
-    /// Reads the extension's grammar out of [`GRAMMARS`], then looks up the returned tree-sitter
-    /// [`Language`] in the reverse-lookup map to obtain the corresponding
-    /// [`HighlightLanguage`] variant.
+    /// The language an extension names, through [`GRAMMARS`] and the reverse map.
     #[must_use]
     pub fn from_extension(ext: &str) -> Option<Self> {
         let lang = tree_sitter_language_for_extension(ext)?;
@@ -510,12 +474,7 @@ impl HighlightLanguage {
             .and_then(HighlightLanguage::from_extension)
     }
 
-    /// Populate [`LANGUAGE_TO_HIGHLIGHT`] with the inverse of
-    /// [`language_and_query`].
-    ///
-    /// Because this iterates over all [`HighlightLanguage`] variants and calls
-    /// [`language_and_query`] for each, the map is automatically maintained
-    /// when a new language is added — no manual insert calls needed.
+    /// The inverse of [`language_and_query`] over every variant, so a new language needs no insert.
     #[must_use]
     fn build_language_map() -> HashMap<Language, HighlightLanguage> {
         let mut map = HashMap::new();
@@ -526,11 +485,8 @@ impl HighlightLanguage {
         map
     }
 
-    /// Return the tree-sitter Language and highlight query string for this language.
-    ///
-    /// For Markdown, returns the **block** grammar — inline Markdown uses
-    /// a separate grammar (see [`MD_INLINE_LANG`] and
-    /// [`MD_HIGHLIGHT_QUERY_INLINE`]).
+    /// The tree-sitter language and query; Markdown gets the **block** grammar ([`MD_INLINE_LANG`]
+    /// is inline).
     fn language_and_query(self) -> (Language, &'static str) {
         match self {
             HighlightLanguage::Rust => (tree_sitter_rust::LANGUAGE.into(), RUST_HIGHLIGHT_QUERY),
@@ -567,9 +523,8 @@ impl HighlightLanguage {
     }
 }
 
-// Highlight queries
-// These queries use tree-sitter's pattern syntax to capture tokens.
-// Each capture name maps to a HighlightClass via capture_class().
+// Highlight queries: tree-sitter pattern syntax; each capture name maps to a class in
+// capture_class().
 
 const RUST_HIGHLIGHT_QUERY: &str = r#"
 ;; Keywords

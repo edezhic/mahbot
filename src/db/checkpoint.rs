@@ -1,131 +1,49 @@
 //! WAL checkpointing for all Turso database stores.
-//! The daemon runs in turso's default single-process mode (no `multiprocess_wal`): one process
-//! holds the sole writer connection, and each store file has one `Database` every connection of
-//! that store comes from — the core store reads on a few of its own reader connections (see
-//! [`crate::db::Connection`]), the log store on its single connection, and a periodic round adds
-//! the store's maintenance connection ([`crate::db::Maintenance`]) while it runs. Checkpoints are
-//! hygiene, not durability: commits are durable at COMMIT (fsync'd WAL frames), and a checkpoint
-//! only compacts those frames into the main file, reclaims WAL space and resets the shared frame
-//! index.
 //!
-//! TRUNCATE at exit leaves the journal reclaimed — this engine truncates the `-wal` to zero bytes,
-//! not to a header — for a clean store handoff. It is avoided under live writers because resetting
-//! the shared WAL frame index while a writer is live is the corruption vector; the periodic loop
-//! uses PASSIVE below the 32 MiB cap instead. Known turso reopen defect: a crash mid-transaction
-//! can leave un-published frame-index entries that abort the next append ("shared WAL frame ids
-//! must increase monotonically") — a defect in turso's WAL reopen, not a loss of committed data.
+//! Turso runs single-process (no `multiprocess_wal`): one process holds the sole writer, and every
+//! connection of a store comes from that store's one `Database`. Checkpoints are hygiene, not
+//! durability — commits are fsync-durable at COMMIT; a checkpoint only folds frames into the main
+//! file, reclaims WAL space and resets the shared frame index.
 //!
-//! The canonical entry points are [`checkpoint_all_databases`] — TRUNCATE, for exit-time paths;
-//! self-update restart is single-writer, agents cancelled and shutdown signalled first, and browser
-//! sessions are not closed on the way out (see `chrome::cli_sessions`) — and
-//! [`periodic_checkpoint_and_verify`] — PASSIVE below the WAL-size cap, TRUNCATE above, plus an
-//! independent per-store integrity verification. Both release the store's readers before the round:
-//! a reading position cannot then be in the truncate's way, and a reader still in flight can only
-//! make the attempt answer blocked, a warn and never a filed failure.
+//! TRUNCATE at exit leaves the journal reclaimed for a clean handoff (this engine truncates the
+//! `-wal` to zero bytes, not to a header), safe because the exit path is single-writer (agents
+//! cancelled, shutdown signalled first, browser sessions left open — `chrome::cli_sessions`).
+//! It is avoided under live writers: resetting the shared frame index while a writer is live is the
+//! corruption vector, so the periodic loop uses PASSIVE below the 32 MiB cap. Known turso reopen
+//! defect: a crash mid-transaction can leave un-published frame-index entries that abort the next
+//! append — turso's reopen, not a loss of committed data.
 //!
-//! A compaction the engine could not run — blocked by another connection's reading position, or
-//! genuinely failed in its pager — comes back as one wordless row the parse refuses; the engine's
-//! captured reason tells the two apart ([`crate::db::checkpoint_cause`]). A blocked attempt is
-//! never a failure: it is retried, and a store blocked through the budget keeps serving with its
-//! journal unfolded. Live readers and writers make that answer more frequent — a held position or a
-//! writer's own statement defers the reclaiming checkpoint — which is accepted: the journal may
-//! grow while long work is open, and the protection is unchanged.
-//!
-//! A periodic round makes up to [`CHECKPOINT_ATTEMPTS`] attempts — the original plus one retry per
-//! entry in the growing [`CHECKPOINT_RETRY_PAUSES`] schedule — for EVERY store, with or without a
-//! search index; the engine's answer decides it arm by arm ([`periodic_checkpoint_inner`]), while
-//! the exit-time round keeps its single attempt and never recovers or drains ([`exit_checkpoint`]).
+//! Entry points: [`checkpoint_all_databases`] (TRUNCATE, exit-time paths only) and
+//! [`periodic_checkpoint_and_verify`] (PASSIVE below the cap, TRUNCATE above, plus an independent
+//! per-store `quick_check`). Both release the store's readers first, so a reader still in flight
+//! can only make the attempt answer blocked — a warn, never a filed failure. A compaction the
+//! engine could not run comes back as one wordless row the parse refuses; the captured reason
+//! ([`crate::db::checkpoint_cause`]) tells blocked from broken, and blocked is retried.
 //!
 //! # A failing round never stops the service by itself
 //!
-//! A genuine failure no completion follows opens (or extends) a per-store *failure window*: the run
-//! of consecutive failing rounds it has lasted, with its cumulative attempts and opening cause.
-//! Only a window that spanned both floors — [`CHECKPOINT_FAILURE_MIN_ROUNDS`] rounds AND
-//! [`CHECKPOINT_FAILURE_WINDOW`] of elapsed time — decides the stop, and then once, filing those
-//! facts. The window is in-memory and bounded, and its retry pause races the daemon's shutdown
-//! ([`crate::shutdown::sleep_or_shutdown_or_drain`]), so a round the drain cuts short decides
-//! nothing and the draining store can leave a sibling's open window unfiled. A round that keeps
-//! failing spends the whole retry schedule before it decides — the accepted cost.
+//! A periodic round makes up to [`CHECKPOINT_ATTEMPTS`] attempts (the original plus one retry per
+//! [`CHECKPOINT_RETRY_PAUSES`] entry); the exit-time round keeps its single attempt and never
+//! recovers or drains ([`exit_checkpoint`]). A genuine failure no completion follows opens (or
+//! extends) a per-store *failure window*, and only a window spanning both floors —
+//! [`CHECKPOINT_FAILURE_MIN_ROUNDS`] rounds AND [`CHECKPOINT_FAILURE_WINDOW`] of elapsed time —
+//! decides the stop, and then once.
 //!
-//! A round reports itself once, never per attempt: a genuine failure's per-attempt lines are DEBUG
-//! only, and a failing round keeps one warning carrying its first failure as the cause, while a
-//! round the shutdown cuts short keeps the cut-short warning, its only trace; the exit round's
-//! single attempt keeps its own warning. A completion is DEBUG only too: a failure a later attempt
-//! cures is the routine heal the retries exist for, so a transient hiccup that heals leaves no
-//! record — its accepted price.
-//!
-//! The only cure is a completed checkpoint, closing the window wherever it happens — first attempt,
-//! retry, or a later round. A round ending without a genuine failure closes it too: a blocked or
-//! partially folded round is neither cure nor failure, and counting it as failing would let
-//! non-consecutive failures stop the service. The recorded cost is the mirror case — a store
-//! interleaving genuine failures with blocked attempts closes its window every time and keeps
-//! serving undecided, busy-ness keeping its long-standing exemption.
-//!
-//! Two consequences are deliberate. The classification and stop rule are unchanged, so a persistent
-//! refusal still exhausts the window and stops the service: a retry policy cannot tell a transient
-//! engine refusal from a persistent one except by observing whether a later attempt succeeds, and
-//! the terminal block states that limit in as many words. And no cause and no store is carved out:
-//! EVERY genuine cause — ENOSPC, an I/O error, a removed volume — is served out for the whole
-//! window before the stop, which the window delays, never weakens.
-//!
-//! The round's only recovery step runs after a first attempt that failed or answered busy —
-//! whatever held that attempt back can be what lets a retry complete: the ticket-title FTS index is
-//! detect+repaired (see [`crate::db::repair_ticket_title_fts_runtime`]) before the second attempt,
-//! and the round is not decided by it.
-//!
-//! A reclaiming checkpoint the pre-shrink gate refuses is not one of those attempts: the refusal
-//! ends the round, since the gate would refuse another probe — what a refusal is and is not is
-//! [`crate::db::shrink_gate`]'s to state. A refusal never stops the service by itself: a round in
-//! which nothing else ran keeps serving and closes any open window, while a genuine failure from an
-//! earlier attempt of the same round still counts it failing.
-//!
-//! # Where the round's upkeep runs, and what could not move
-//!
-//! Compaction and integrity verification run on the maintenance connection, not the writing
-//! connection, so no ordinary read or write waits for that connection's mutex behind them; a store
-//! that cannot give the round one issues both on its writing connection, so none is left unupkept.
-//! The one hold the round still takes is an above-cap reclaim: the engine serializes its TRUNCATE
-//! against live writers, so a write issued in that window waits on the engine's writer lock and is
-//! retried by the connection's busy handler, and the journal stays above its shrink threshold while
-//! long work is open. The search-index repair is reached exactly after a first attempt that failed
-//! or answered blocked, so under load its detection — a full `quick_check` scan on the writing
-//! connection — is reached more often.
-//!
-//! What could not move: the runtime search-index repair, because no other operation may be in
-//! flight while the index is dropped and recreated
-//! ([`crate::db::repair_ticket_title_fts_runtime`]); and the exit/self-update round, whose
-//! checkpoint stays on the writing connection as the process goes away. Its TRUNCATE is not alone
-//! even so: a periodic round's statement runs in a DETACHED task and `spawn_cancellable` drops only
-//! the loop future, so one already issued can still be in flight and answer blocked — bounded and
-//! harmless (blocked → warn, and the replacement daemon replays the journal, committing nothing on
-//! its own). The pre-shrink gate's probe cannot stay on the writing connection either: its
-//! protection is exactly that the store's own answer and the shrink it decides come from ONE
-//! connection, so it travels with the checkpoint it gates.
-//!
-//! Both rounds and the periodic integrity check record durably: an exit-round checkpoint failure
-//! (which cannot drain or recover) is its own block, and a failing periodic `quick_check` records a
-//! block once per store per process — every further failing round only warns with the running
-//! count, so a persistent condition cannot append a block every 10 minutes. The checkpoint block
-//! follows that shape for the same reason: every failing round short of the terminal one would
-//! otherwise file a block 10 minutes apart.
+//! A round reports itself once: per-attempt lines and completions are DEBUG, and the round keeps
+//! one warning carrying its first failure as the cause. The only cure is a completed checkpoint; a
+//! round ending without a genuine failure closes the window too, since counting a blocked or
+//! partially folded round as failing would let non-consecutive failures stop the service.
 //!
 //! # Reclaiming checkpoints are gated before they run
 //!
-//! Every reclaiming checkpoint this module issues — the exit round's attempt, the periodic round's
-//! first attempt and each retry — goes through [`checkpoint_attempt`], which runs the pre-shrink
-//! gate first; [`crate::db::shrink_gate`] owns what it checks and accepts. The boot rebuild site
-//! gates itself, and `Connection::checkpoint_ungated()` is the raw engine call that must not carry
-//! a reclaiming checkpoint outside the gate.
-//!
-//! # The engine's real cause is kept
-//!
-//! [`crate::db::wal_checkpoint`] arms a per-call sink so the engine's own reason for a failed
-//! checkpoint travels with the error — see [`crate::db::checkpoint_cause`] for how it is obtained
-//! and what it costs. The arm keeps a blocked attempt from being read as a failure wherever the
-//! checkpoint runs, the maintenance connection included. A failing round's warning and the durable
-//! record render the error's whole chain; the DEBUG lines print its outermost message only. That
-//! reason is also what tells a blocked attempt, never counted towards a stop, from a genuine pager
-//! error ([`crate::db::checkpoint_cause::is_blocked_checkpoint`]).
+//! Every reclaiming checkpoint goes through [`checkpoint_attempt`], which runs the pre-shrink gate
+//! first ([`crate::db::shrink_gate`] owns what it checks); the boot rebuild site gates itself, and
+//! `Connection::checkpoint_ungated()` is the raw engine call that must not carry a reclaiming
+//! checkpoint outside the gate. The gate's probe travels with the checkpoint it gates: its
+//! protection is that the store's answer and the shrink it decides come from ONE connection.
+//! [`crate::db::wal_checkpoint`] arms a per-call sink so the engine's own reason travels with the
+//! error and tells a blocked attempt, never counted towards a stop, from a genuine pager error
+//! ([`crate::db::checkpoint_cause::is_blocked_checkpoint`]).
 
 use futures_util::future::{FutureExt, join_all};
 use std::collections::HashMap;
@@ -143,28 +61,22 @@ use crate::db::{
 };
 use crate::util::UnwrapPoison;
 
-/// Cap on a store's on-disk `-wal` size (bytes) for the periodic mode. Below it the loop runs
-/// non-truncating (PASSIVE) checkpoints; a TRUNCATE runs only above, bounding WAL growth while
-/// keeping the frame-index reset (the live-writer corruption vector) rare instead of 10-minutely.
+/// Cap on a store's `-wal` size for the periodic mode: below it PASSIVE, above it TRUNCATE, which
+/// keeps the frame-index reset (the corruption vector) rare rather than 10-minutely.
 const WAL_CHECKPOINT_CAP_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Default minimum free disk space (bytes) below which TRUNCATE checkpoints are skipped (only
-/// PASSIVE runs). `MAHBOT_CHECKPOINT_MIN_FREE_BYTES` overrides it, `0` disables the gate; ENOSPC is
-/// never corruption, it is an actionable signal, not evidence about the store.
+/// Minimum free space (bytes) below which TRUNCATE is skipped and only PASSIVE runs.
+/// `MAHBOT_CHECKPOINT_MIN_FREE_BYTES` overrides it, `0` disables the gate; ENOSPC is never
+/// corruption.
 const DEFAULT_CHECKPOINT_MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Total attempts a periodic round makes for a store before it decides: the original plus one retry
-/// per entry in [`CHECKPOINT_RETRY_PAUSES`] (whose length is this count less one).
+/// Attempts a periodic round makes for a store: the original plus one retry per
+/// [`CHECKPOINT_RETRY_PAUSES`] entry (whose length is this count less one).
 const CHECKPOINT_ATTEMPTS: usize = 6;
 
-/// The real pause before each retry of a periodic round, in attempt order: the entry at index `i`
-/// spaces the retry after attempt `i + 1`, so the schedule's length *is* the round's retry count,
-/// one fewer than [`CHECKPOINT_ATTEMPTS`]. The spacing grows to a 60 s ceiling — 1, 5, 15, 30, 60
-/// s, ~111 s for the whole round — because the failures it spaces are the engine's own transient
-/// refusals, which clear by themselves; a retry against unchanged in-memory engine state is worth
-/// only its spacing. It is a fixed, hard bound, never an unbounded wait, so the waiting can never
-/// hang a round (an attempt's own duration is bounded as little as before); the span it adds to the
-/// 10-minute cadence is the price.
+/// Pause before each retry, in attempt order: index `i` spaces the retry after attempt `i + 1`, so
+/// the schedule's length *is* the retry count. The 60 s ceiling spaces the engine's transient
+/// refusals; a fixed bound, so waiting cannot hang a round.
 const CHECKPOINT_RETRY_PAUSES: [Duration; CHECKPOINT_ATTEMPTS - 1] = [
     Duration::from_secs(1),
     Duration::from_secs(5),
@@ -173,18 +85,16 @@ const CHECKPOINT_RETRY_PAUSES: [Duration; CHECKPOINT_ATTEMPTS - 1] = [
     Duration::from_secs(60),
 ];
 
-/// Consecutive failing rounds a store's failure window must span before a genuine failure may
-/// decide the stop — one failing round never stops a healthy service.
+/// Consecutive failing rounds a window must span before a genuine failure may decide the stop — one
+/// failing round never stops a healthy service.
 const CHECKPOINT_FAILURE_MIN_ROUNDS: u64 = 2;
 
-/// Span, since a window's first failure, the window must cover before a genuine failure may decide
-/// the stop: the "several minutes" the rule asks for, next to the round count. At the 10-minute
-/// cadence [`CHECKPOINT_FAILURE_MIN_ROUNDS`] alone spans more, so the floor binds only back-to-back
-/// rounds, which no production path runs.
+/// Span since a window's first failure it must cover before a genuine failure may decide the stop:
+/// at the 10-minute cadence the round floor alone spans more, so this binds only back-to-back
+/// rounds.
 const CHECKPOINT_FAILURE_WINDOW: Duration = Duration::from_secs(120);
 
-/// The `record` field's value when the durable block could not be filed: the whole block already
-/// went to stderr (see [`failure_record::record`]).
+/// The `record` field's value when the durable block could not be filed: the block went to stderr.
 const BLOCK_ON_STDERR: &str = "(could not be filed — block on stderr)";
 
 fn checkpoint_min_free_bytes() -> u64 {
@@ -198,8 +108,8 @@ fn available_free_bytes(path: &Path) -> u64 {
     crate::util::disk::free_and_capacity(path).map_or(0, |(free, _)| free)
 }
 
-/// True when the store's disk has enough free space for a TRUNCATE checkpoint. Below the threshold
-/// only PASSIVE checkpoints run; the condition is logged (an actionable signal, never corruption).
+/// True when the store's disk has enough free space for a TRUNCATE; below it only PASSIVE runs and
+/// the condition is logged (never corruption).
 fn truncate_allowed(root: &Path) -> bool {
     let min = checkpoint_min_free_bytes();
     if min == 0 {
@@ -220,7 +130,7 @@ fn truncate_allowed(root: &Path) -> bool {
 #[derive(Debug, Clone, Copy)]
 enum CheckpointPolicy {
     /// TRUNCATE every checkpoint (exit-time paths; the round releases the store's readers first,
-    /// and a reader in flight can only make the attempt answer blocked → warn, not corruption).
+    /// and a reader in flight only makes the attempt answer blocked → warn).
     Truncate,
     PassiveCapped(u64),
 }
@@ -231,14 +141,9 @@ impl CheckpointPolicy {
     }
 }
 
-/// Iterate all stores via [`crate::db::iter_checkpoint_stores`] and run an async operation on each
-/// initialised store in parallel — the shared pattern behind both public entry points (via
-/// [`checkpoint_stores`]); a store with no connection yet is silently skipped. The closure gets
-/// `(&'static str, &'static Connection)` — the store name and its canonical connection — and
-/// returns a future that completes the operation and logs the result. Each per-store operation is
-/// wrapped in `catch_unwind` (per store, not around the whole loop), which on Tokio worker threads
-/// covers the storage-layer panics that unwind through a poll, so one store cannot abort the
-/// others.
+/// Run an async operation on every initialised store in parallel via
+/// [`crate::db::iter_checkpoint_stores`], `catch_unwind` per store so one store's panic cannot
+/// abort the others; a store with no connection yet is silently skipped.
 async fn for_each_store<F, Fut>(op: F)
 where
     F: Fn(&'static str, &'static crate::db::Connection) -> Fut,
@@ -262,32 +167,24 @@ where
     join_all(futs).await;
 }
 
-/// Checkpoint all Turso database stores before hard process termination: `std::process::exit(0)`
-/// bypasses destructors, so WAL connections are never properly closed. Runs TRUNCATE checkpoints,
-/// leaving the journal reclaimed for a clean handoff — why TRUNCATE is safe here and avoided by the
-/// periodic loop is the module invariant above — downgraded to PASSIVE below the ENOSPC gate
-/// (`truncate_allowed`). Stores never initialised are skipped; a panicking store operation is
-/// isolated to that store (see [`for_each_store`]); an exit-round failure is filed durably
-/// ([`record_store_failure`]) because the exit path can neither recover nor drain. The store list
-/// is [`crate::db::iter_checkpoint_stores`]; periodic checkpointing is
-/// [`periodic_checkpoint_and_verify`].
+/// Checkpoint all stores before hard process termination: `std::process::exit(0)` bypasses
+/// destructors, so WAL connections are never closed. TRUNCATE for a clean handoff, PASSIVE below
+/// the ENOSPC gate — why TRUNCATE is safe here and avoided by the periodic loop is the module
+/// invariant above; a failure is filed durably, since the exit path can neither recover nor drain.
 pub async fn checkpoint_all_databases() {
     checkpoint_stores(CheckpointRound::Exit).await;
 }
 
-/// One 10-minute hygiene round: the periodic inspection — WAL checkpoint and an independent
-/// `quick_check` per store. PASSIVE below the WAL-size cap, TRUNCATE above it: TRUNCATE resets the
-/// shared WAL frame index (the live-writer corruption vector) and is the only thing that shrinks
-/// the WAL file (turso's own auto-checkpoint is PASSIVE-only). A round's attempts, the runtime FTS
-/// repair after a failed or busy first attempt, and the genuine-failure-only stop are
-/// [`periodic_checkpoint_inner`]'s.
+/// One 10-minute hygiene round: WAL checkpoint and an independent `quick_check` per store. PASSIVE
+/// below the WAL-size cap, TRUNCATE above — the only thing that shrinks the WAL file. A first
+/// attempt that failed or answered busy is followed by the runtime FTS repair
+/// ([`periodic_checkpoint_inner`]).
 pub async fn periodic_checkpoint_and_verify() {
     checkpoint_stores(CheckpointRound::Periodic).await;
 }
 
-/// Discriminates the two [`checkpoint_stores`] rounds: Periodic implies integrity verification and
-/// the retry/recovery rule [`periodic_checkpoint_inner`] owns; Exit is the TRUNCATE exit-time path
-/// and must never trigger recovery/shutdown (the process is already exiting).
+/// Discriminates the two [`checkpoint_stores`] rounds: Periodic adds integrity verification and the
+/// retry/recovery rule; Exit must never recover or shut down.
 #[derive(Clone, Copy)]
 enum CheckpointRound {
     /// Exit-time round: TRUNCATE; a failure is recorded durably, never recovered.
@@ -306,23 +203,20 @@ async fn checkpoint_stores(round: CheckpointRound) {
     for_each_store(|name, conn| {
         let root = root.clone();
         async move {
-            // There is no external writer in single-process mode, so there is no coordination
-            // identity to re-check and no structural-corruption class decides here: the checkpoint
-            // is attempted and its failure logged like any other, the pre-shrink gate being the
-            // only condition that withholds a reclaiming attempt. The only consumer of an
-            // inspection is the periodic round's TRUNCATE-vs-PASSIVE cap (WAL size), which must be
-            // STAT-ONLY (wal_guard's lock rule); the exit round needs no inspection at all.
+            // Single-process mode: no external writer, so no coordination identity to re-check and
+            // no structural-corruption class decides here — the attempt is made and its failure
+            // logged, the pre-shrink gate being the only thing that withholds a reclaiming
+            // checkpoint. The TRUNCATE-vs-PASSIVE cap is the only inspection consumer: STAT-ONLY,
+            // per wal_guard's lock rule.
             let truncate = match policy {
-                // Exit-time TRUNCATE (self-update handoff / shutdown): the ENOSPC gate applies here
-                // too, since a TRUNCATE that runs out of space mid-way is worse than the passive
-                // compaction it skips. The handoff contract (release flock, spawn the replacement)
-                // is unchanged; only the reclaimed-journal handoff is dropped — a hygiene nicety,
-                // not a durability requirement (committed frames are fsync-durable at COMMIT).
+                // Exit-time TRUNCATE: the ENOSPC gate applies here too, a TRUNCATE running out of
+                // space mid-way being worse than the passive compaction it skips. Only the
+                // reclaimed-journal handoff is dropped, not the handoff contract.
                 CheckpointPolicy::Truncate => truncate_gate,
                 CheckpointPolicy::PassiveCapped(cap) => {
-                    // PASSIVE while the WAL is absent/unmeasurable (an unresolvable root) or below
-                    // the cap; TRUNCATE only above it. `truncate_gate` adds the free-space check
-                    // for resolvable roots, moot when the inspection yields nothing.
+                    // PASSIVE while the WAL is absent or unmeasurable (an unresolvable root) or
+                    // below the cap; TRUNCATE only above it. `truncate_gate` adds the free-space
+                    // check for resolvable roots.
                     root.as_deref()
                         .map(|r| {
                             let db_path = crate::db::store_db_path(r, name);
@@ -345,25 +239,20 @@ async fn checkpoint_stores(round: CheckpointRound) {
     .await;
 }
 
-/// The periodic round's integrity verification, independent of the checkpoint. No in-place action:
-/// a round must not repair under live readers, so runtime-detected btree/index desync is recorded
-/// durably and the store marked as owing a scan ([`record_integrity_failure`]) — the next start
-/// runs that scan before its readers exist and clears the marker (see
-/// [`crate::db::open_present_store`]), which is where the repair happens. The known FTS
-/// count-mismatch false positive is filtered by the `quick_check` row scan.
+/// The periodic round's integrity verification, independent of the checkpoint. A round must not
+/// repair under live readers, so desync is recorded durably and the store marked as owing a scan
+/// ([`record_integrity_failure`]) the next start runs before its readers exist.
 async fn verify_integrity(name: &'static str, conn: &impl OwnConnection, root: Option<&Path>) {
     // The filtered problem list, not `quick_check()`: a condition the boot path leaves report-only
-    // is tolerated here too, and only a check that cannot run or names actionable damage is
-    // recorded.
+    // is tolerated here too; only a check that cannot run or names actionable damage is recorded.
     match conn.quick_check_problems().await {
         Ok(problems) if problems.is_empty() => {
             debug!(db = %name, "Database integrity check passed");
         }
         Ok(problems) if crate::db::is_tolerated_integrity_report(&problems) => {
-            // A tolerated finding is neither filed nor a stop — but it must not be silent either.
-            // `warn` deliberately: the signature may be a corruption report the boot path has not
-            // learned yet, so it stays visible at a level operators watch, below a filed failure's
-            // error.
+            // A tolerated finding is neither filed nor a stop, but must not be silent: the
+            // signature may be corruption the boot path has not learned yet, so `warn` keeps it
+            // visible.
             warn!(
                 db = %name,
                 problems = %problems.join("; "),
@@ -384,13 +273,12 @@ async fn verify_integrity(name: &'static str, conn: &impl OwnConnection, root: O
 
 enum Attempted {
     Ran(anyhow::Result<CheckpointOutcome>),
-    /// The pre-shrink gate refused the reclaiming checkpoint: none was issued (the gate said so
-    /// loudly).
+    /// The pre-shrink gate refused the reclaiming checkpoint: none was issued.
     ShrinkRefused,
 }
 
 /// One checkpoint attempt, panic-guarded: a panic is a failed attempt, never something that escapes
-/// the round and leaves the service running on a store it has proven it cannot write.
+/// the round and leaves the service running on a store it cannot write.
 async fn guarded_checkpoint(
     attempt: impl Future<Output = anyhow::Result<CheckpointOutcome>>,
 ) -> anyhow::Result<CheckpointOutcome> {
@@ -403,10 +291,9 @@ async fn guarded_checkpoint(
     }
 }
 
-/// One checkpoint attempt: the pre-shrink gate first when the attempt is reclaiming (see
-/// [`crate::db::shrink_gate`]), then the engine's own call through the panic guard. Both rounds
-/// issue every reclaiming checkpoint here, so a retry is gated exactly like the first attempt (the
-/// boot repair site gates itself).
+/// One checkpoint attempt: the pre-shrink gate first when the attempt is reclaiming
+/// ([`crate::db::shrink_gate`]), then the engine's call through the panic guard — so a retry is
+/// gated like the first attempt.
 async fn checkpoint_attempt(
     name: &'static str,
     conn: &impl OwnConnection,
@@ -419,19 +306,10 @@ async fn checkpoint_attempt(
     Attempted::Ran(guarded_checkpoint(conn.checkpoint(truncate)).await)
 }
 
-/// The exit/self-update round's one attempt: one outcome, no retry, no drain, plus the step
-/// releasing the store's readers first. A failure is filed durably — the process is going away, so
-/// the record is the only place it can surface.
-///
-/// The readers go first (the writing connection is a handle that is never dropped, hence the
-/// deliberate step): a reader still holding a position would make the reclaiming checkpoint answer
-/// blocked, and one that does not fall idle in time is left to the runtime, the attempt answering
-/// blocked — the warn this round reports, never a failure
-/// ([`crate::db::checkpoint_cause::is_blocked_checkpoint`]).
-///
-/// The attempt is panic-guarded like the periodic round's ([`checkpoint_attempt`]), so a panic
-/// becomes this round's error and reaches the durable record rather than only `for_each_store`'s
-/// panic line.
+/// The exit/self-update round's one attempt: no retry, no drain, the store's readers released first
+/// (the writing connection is never dropped, and a held position would answer blocked — this
+/// round's warn, never a failure). A failure is filed durably. Panic-guarded like the periodic
+/// round's, so a panic becomes this round's error and reaches that record.
 async fn exit_checkpoint(
     name: &'static str,
     conn: &Connection,
@@ -461,8 +339,7 @@ async fn exit_checkpoint(
         Attempted::Ran(Err(e)) if checkpoint_cause::is_blocked_checkpoint(&e) => {
             // A blocked attempt: the engine's wordless row (busy, no frame counts) is refused by
             // the parse, so a compaction that could not run arrives as this error and the captured
-            // reason says it was blocked rather than broken. A warn, no record: the exit round has
-            // one attempt.
+            // reason says it was blocked. A warn, no record.
             warn!(error = %e, db = %name, "Checkpoint blocked — WAL left uncheckpointed");
         }
         Attempted::Ran(Err(e)) => {
@@ -479,9 +356,8 @@ async fn exit_checkpoint(
     }
 }
 
-/// One store's periodic round: its upkeep runs on the store's own maintenance connection where the
-/// store can give one, so ordinary work does not wait behind it. A store that cannot is still
-/// upkept, on the writing connection (see the module header on what could not move).
+/// One store's periodic round: upkeep runs on the store's maintenance connection where there is
+/// one, so ordinary work does not wait behind it; otherwise on the writing connection.
 async fn periodic_store_round(
     name: &'static str,
     conn: &Connection,
@@ -514,10 +390,8 @@ async fn periodic_round(
 }
 
 /// The periodic round: the attempt loop over the engine's real checkpoint plus the failure-window
-/// bookkeeping. `writer` is the writing connection, which owns the window's key and the runtime
-/// search-index repair ([`periodic_checkpoint_inner`]); `upkeep` is the connection the compaction
-/// and verification run on (see the module header); `root` is the storage root the report is
-/// written under.
+/// bookkeeping. `writer` owns the window's key and the runtime FTS repair; `upkeep` is where
+/// compaction and verification run.
 async fn periodic_checkpoint(
     name: &'static str,
     writer: &Connection,
@@ -538,8 +412,7 @@ async fn periodic_checkpoint(
 }
 
 /// What has accumulated for one store since the failure that opened its window: the run of
-/// consecutive failing rounds a genuine failure is decided on (see the module header). Closed by a
-/// round that cures or ends without a genuine failure.
+/// consecutive failing rounds a genuine failure is decided on.
 #[derive(Clone)]
 struct FailureWindow {
     rounds: u64,
@@ -576,7 +449,7 @@ impl FailureWindow {
 }
 
 /// Open failure windows, keyed by the failing store's own db path: unique per store file, so two
-/// stores — or two tests' temp stores sharing store names — never share a window.
+/// stores (or two tests' temp stores sharing names) never share a window.
 static FAILURE_WINDOWS: LazyLock<Mutex<HashMap<PathBuf, FailureWindow>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -584,14 +457,12 @@ fn failure_window_key(conn: &Connection) -> PathBuf {
     conn.db_path().to_path_buf()
 }
 
-/// Count one failing round for `key` and decide it in the same step, under one lock: the round
-/// returns the window's state and whether it is exhausted, so no window is decided while another
-/// round extends it. An exhausted window is spent and not put back, so its block is filed once.
-/// `key` is by value because it goes back into the map unless the window is exhausted; `since` and
+/// Count one failing round for `key` and decide it under one lock, so no window is decided while
+/// another round extends it. An exhausted window is spent, not put back, so its block is filed
+/// once. `key` is by value because it goes back unless the window is spent; `since` and
 /// `first_failure` are the round's own first failure, kept only when this round opens the window;
 /// `span` is the round's span floor, so a test can compress it. Deciding and filing are outside the
-/// lock, which only lets two rounds of one store race there — the daemon runs one round per store
-/// at a time.
+/// lock, which only lets two rounds of one store race there — one round per store runs at a time.
 fn extend_failure_window(
     key: PathBuf,
     attempts: u64,
@@ -615,10 +486,9 @@ fn extend_failure_window(
 }
 
 /// Drop the store's window when a round it was open for ends without a genuine failure, warning
-/// with the cumulative facts it accumulated: a closed window is the whole trace a failure that did
-/// not last leaves (only an exhausted window files a durable block). Borrows the key, unlike
-/// [`extend_failure_window`]: a round that closes never puts a window back. A round a completion
-/// cured closes its window through [`cure_failure_window`] instead, at DEBUG.
+/// with the cumulative facts: a closed window is the whole trace such a failure leaves. Borrows the
+/// key, unlike [`extend_failure_window`]. A round a completion cured closes its window through
+/// [`cure_failure_window`] instead, at DEBUG.
 fn close_failure_window(name: &'static str, key: &Path, reason: &'static str) {
     let Some(window) = FAILURE_WINDOWS.lock().unwrap_poison().remove(key) else {
         return;
@@ -633,11 +503,9 @@ fn close_failure_window(name: &'static str, key: &Path, reason: &'static str) {
     );
 }
 
-/// A completed checkpoint is the cure: drop the store's window if one is open. A completion that
-/// followed a genuine failure — this round's or an earlier round's — is the routine heal the
-/// retries exist for, so it is recorded at DEBUG, the level the per-attempt failures it cures are
-/// recorded at; a plain healthy completion with nothing to cure is left entirely to the round's own
-/// DEBUG line.
+/// A completed checkpoint is the cure: drop the store's window if one is open. A completion after a
+/// genuine failure is the routine heal the retries exist for, recorded at DEBUG like the failures
+/// it cures.
 fn cure_failure_window(name: &'static str, key: &Path, round_failures: usize) {
     let Some(window) = FAILURE_WINDOWS.lock().unwrap_poison().remove(key) else {
         if round_failures > 0 {
@@ -655,24 +523,12 @@ fn cure_failure_window(name: &'static str, key: &Path, round_failures: usize) {
     );
 }
 
-/// The periodic round's decision table: its arms own what each engine answer means and
-/// [`crate::db::shrink_gate`] owns what a refusal is.
-///
-/// `attempt` is a parameter because a genuinely failing engine checkpoint cannot be provoked in
-/// this process — one serialised writing connection per store, and no fault injection into the
-/// engine ([`crate::db::failure_record`]) — so the table takes each engine answer directly:
-/// [`periodic_checkpoint`] is the single caller and always passes the gate + engine attempt. It,
-/// and the two timing parameters — `retry_pauses`, the real pauses before the retries, and `span`,
-/// how long a store's failure window must have been open — are the round's only seam: the tests
-/// compress both, production passes the two constants. Nothing outside this module can reach it,
-/// and its arms are the failure window's whole rule.
-///
-/// `conn` is the writing connection — the store's own, which owns the failure window's key and must
-/// run the runtime search-index repair — and `upkeep` is the connection the round's own upkeep runs
-/// on (see [`periodic_checkpoint`]), which is the one the terminal report's integrity probe is
-/// taken through.
-/// The attempt future is `Send` because the periodic round runs inside the process's spawned task
-/// set.
+/// The periodic round's decision table: its arms own what each engine answer means, and
+/// [`crate::db::shrink_gate`] owns what a refusal is. `attempt` is a parameter because a genuinely
+/// failing engine checkpoint cannot be provoked here; `conn` is the writing connection, which owns
+/// the window's key and must run the FTS repair, while `upkeep` is the connection the round's own
+/// upkeep runs on, where the terminal report's integrity probe is taken. `retry_pauses` and `span`
+/// are the round's only seam: the tests compress both, production passes the constants.
 #[expect(clippy::too_many_lines)] // one arm per engine answer, each owning its own window step, reads as one flow
 async fn periodic_checkpoint_inner<'a, Fut>(
     name: &'static str,
@@ -696,7 +552,7 @@ async fn periodic_checkpoint_inner<'a, Fut>(
         match attempt().await {
             // A refusal is never an attempt: the gate recorded it and nothing was issued. It never
             // stops the service by itself, so with no genuine failure the round ends here and
-            // closes the window — a round without a failure must not be counted as a failing one.
+            // closes the window.
             Attempted::ShrinkRefused => {
                 if failures.is_empty() {
                     close_failure_window(
@@ -708,9 +564,7 @@ async fn periodic_checkpoint_inner<'a, Fut>(
                 }
                 break;
             }
-            // A completed checkpoint keeps the service serving, on any attempt and in any round:
-            // this completion — never the repair's outcome — is what cures a failure, wherever it
-            // was recorded.
+            // A completion, never the repair's outcome, is what cures a failure.
             Attempted::Ran(Ok(o)) if o.is_complete() => {
                 debug!(
                     db = %name,
@@ -721,12 +575,9 @@ async fn periodic_checkpoint_inner<'a, Fut>(
                 cure_failure_window(name, &key, failures.len());
                 return;
             }
-            // Not a completion, so a partially folded journal: normal — a reader (this process's
-            // own reads included) capped how far the fold could go. The round does nothing: no
-            // retry, no record, just an INFO line (the level the log store retains) — and with no
-            // genuine failure pending it ends the round, closing any window an earlier round
-            // opened. After a genuine failure the retries still run. An attempt the engine could
-            // not run at all arrives as the error below, its row carrying no frame counts to parse.
+            // Not a completion but a partially folded journal: normal — a reader capped the fold.
+            // No retry, no record, just an INFO line; with no genuine failure pending it ends the
+            // round, closing any window.
             Attempted::Ran(Ok(o)) => {
                 info!(
                     db = %name,
@@ -740,15 +591,13 @@ async fn periodic_checkpoint_inner<'a, Fut>(
                 }
             }
             // A blocked attempt: retried like any failure, told from a genuine pager error by the
-            // reason it carries (see [`crate::db::checkpoint_cause`]). A store blocked through the
-            // budget keeps serving with its journal unfolded — the accepted trade for never
-            // stopping on busy-ness — so its WAL keeps growing until it unblocks.
+            // reason it carries. A store blocked through the budget keeps serving with its journal
+            // unfolded.
             Attempted::Ran(Err(e)) if checkpoint_cause::is_blocked_checkpoint(&e) => {
                 info!(attempt = attempt_no, error = %e, db = %name, "Checkpoint blocked — retrying");
             }
             // A genuine failure: kept for the report, retried after the pause, and — once the
-            // window is exhausted — the reason the service stops. DEBUG: the round reports itself
-            // once.
+            // window is exhausted — the stop. DEBUG: the round reports itself once.
             Attempted::Ran(Err(e)) => {
                 debug!(
                     attempt = attempt_no,
@@ -761,22 +610,15 @@ async fn periodic_checkpoint_inner<'a, Fut>(
             }
         }
         attempts_made += 1;
-        // The runtime FTS repair runs after a first attempt that failed or was answered busy; its
-        // outcome is reported, never used to decide. A reader holding a position answers a TRUNCATE
-        // checkpoint busy (the long-standing rule, unchanged), so more rounds reach this repair
-        // than before readers existed — and each pays the repair's own reads on the writing
-        // connection (a filtered quick_check scan plus a MATCH probe). Accepted rather than hidden:
-        // a blocked round is exactly the round this recovery step is for.
+        // The runtime FTS repair runs after a first attempt that failed or answered busy; its
+        // outcome is reported, never used to decide. A held reader position answers a TRUNCATE
+        // busy, so more rounds reach this repair.
         if attempt_no == 1 {
             repair = Some(crate::db::repair_ticket_title_fts_runtime(conn).await);
         }
         // Every path here leads to a retry (a completion and a lone partial fold return, a refusal
-        // breaks), spaced in real time by the next schedule entry — never back to back against
-        // unchanged in-memory engine state; the schedule's length is the retry count, so the last
-        // attempt has no pause. The pause races the daemon's shutdown, so a round the shutdown or
-        // drain cuts short decides nothing: the window is left as it was, and this round's failures
-        // reach no window at all, a drain meaning the process is on its way out while a window is a
-        // claim about one that keeps serving.
+        // breaks), spaced by the next schedule entry. The pause races the shutdown, so a round the
+        // drain cuts short decides nothing: the window is left as it was.
         if let Some(pause) = retry_pauses.get(attempt_no - 1).copied()
             && !crate::shutdown::sleep_or_shutdown_or_drain(pause).await
         {
@@ -792,8 +634,8 @@ async fn periodic_checkpoint_inner<'a, Fut>(
             return;
         }
     }
-    // The budget ran out with nothing but blocked/partial answers (a lone one returns above): not a
-    // failure, nothing recorded — the next round tries again, and any open window closes here.
+    // The budget ran out on blocked/partial answers alone: not a failure, nothing recorded, and any
+    // open window closes here.
     if failures.is_empty() {
         info!(db = %name, "Checkpoint round ended without a completion — continuing");
         close_failure_window(name, &key, "round ended without a failure or a completion");
@@ -811,9 +653,7 @@ async fn periodic_checkpoint_inner<'a, Fut>(
         span,
     );
     // Not yet terminal: one failing round never stops a healthy service. This warning is the whole
-    // record such a round leaves, carrying its first failure as the cause — the one the window is
-    // dated from and the terminal block renders. The durable block is filed once, when the window
-    // is exhausted and the stop decided.
+    // record such a round leaves, carrying its first failure as the cause.
     if !exhausted {
         warn!(
             db = %name,
@@ -826,10 +666,9 @@ async fn periodic_checkpoint_inner<'a, Fut>(
         );
         return;
     }
-    // The window is exhausted: this is the stop. The report is written (synchronously) before the
+    // The window is exhausted: this is the stop. The report is written synchronously before the
     // drain, and the repair outcome has no say in it. Nothing restarts the process and the app
-    // shows no reason of its own, so this record and the log line below are the only trace. Filed
-    // once per condition ([`failure_record::record`]).
+    // shows no reason of its own, so this record and the log line below are the only trace.
     let report = build_failure_report(name, &failures, repair.as_ref(), &window, upkeep).await;
     let pointer = failure_record::recorded_pointer(
         "checkpoint failure",
@@ -863,10 +702,8 @@ fn store_failure_report(
 }
 
 /// Add the store's db path and its stat-only artifact state — the `-wal` size from
-/// [`crate::db::wal_guard::stat_size`], never a header read: wal_guard's lock rule puts one out of
-/// reach in a process that holds the store; a failing stat is reported as not obtainable, the
-/// spelling the pre-shrink gate's block uses. `db_path` is the file the failing connection has open
-/// ([`Connection::db_path`]), so the record names the very file whose state it reports.
+/// [`crate::db::wal_guard::stat_size`], never a header read (wal_guard's lock rule), a failing stat
+/// reported as not obtainable.
 fn with_store_file_state(report: FailureReport, db_path: &Path) -> FailureReport {
     let wal_bytes = crate::db::wal_guard::stat_size(&crate::db::wal_path(db_path)).ok();
     report
@@ -889,11 +726,10 @@ fn record_store_failure(
 static INTEGRITY_FAILURE_ROUNDS: RoundCounter = RoundCounter::new();
 
 /// Record a failed periodic integrity check: the first failing round of a store files a
-/// [`FailureKind::RuntimeIntegrityFailure`] block, every further round only warns; no drain and no
-/// other behaviour change, filed once per condition ([`failure_record::record`]). The same call
-/// marks the store as owing a scan ([`crate::db::wal_guard::note_integrity_scan_owed`]): the round
-/// must not repair under live readers, so the next start repairs before its readers exist (see
-/// `crate::db::open_present_store`).
+/// [`FailureKind::RuntimeIntegrityFailure`] block, every further round only warns; no drain, no
+/// other behaviour change, filed once per condition. The same call marks the store as owing a
+/// scan: the round must not repair under live readers, so the next start repairs before its readers
+/// exist.
 fn record_integrity_failure(
     name: &'static str,
     db_path: &Path,
@@ -922,19 +758,11 @@ fn record_integrity_failure(
     crate::db::wal_guard::note_integrity_scan_owed(db_path);
 }
 
-/// Multi-line failure report for the genuine-failure terminal path. The engine's own reason travels
-/// with each attempt's error when it reported one (attached by [`crate::db::wal_checkpoint`] via
-/// [`crate::db::checkpoint_cause`]), so the report needs no fold-in. Every diagnostic is
-/// best-effort — a failing OR panicking probe must never prevent the report or its write: the
-/// `quick_check` probe is panic-guarded so a turso panic cannot escape to the outer
-/// `for_each_store` `catch_unwind` (which would skip the drain and leave the service running on a
-/// persistently failing checkpoint). The artifact state comes from the stat-only
-/// [`crate::db::wal_guard::stat_size`] (wal_guard's lock rule: no header read), so it reports the
-/// `-wal` size — or the shared not-obtainable line when that stat fails — and deliberately no
-/// corruption class, which the lock rule puts out of reach; the `quick_check` section carries the
-/// integrity detail. `upkeep` is the connection the round's upkeep runs on — the terminal path is
-/// still the round, so its probe is taken there too, off the writing connection (see
-/// [`periodic_checkpoint`]).
+/// Multi-line failure report for the genuine-failure terminal path. Every diagnostic is
+/// best-effort: a failing OR panicking probe must never prevent the report or its write, so the
+/// `quick_check` probe is panic-guarded — a turso panic escaping to the outer `for_each_store`
+/// `catch_unwind` would skip the drain. The artifact state is a stat-only `-wal` size, with
+/// deliberately no corruption class; `upkeep` is where the round's integrity probe is taken.
 async fn build_failure_report(
     name: &'static str,
     failures: &[(usize, anyhow::Error)],
@@ -942,11 +770,10 @@ async fn build_failure_report(
     window: &FailureWindow,
     upkeep: &impl OwnConnection,
 ) -> FailureReport {
-    // The checkpoint error is the report's reason, rendered as its own long-standing `checkpoint
-    // error:` line rather than a `reason:` line; each further attempt's error follows as its own
-    // `attempt N error:` line, N being the attempt that produced it (busy-only or partially folding
-    // attempts leave a gap, deliberately). That first line is the round's FIRST genuine failure and
-    // keeps its shape: an attempt answered busy before it leaves no line to carry a number.
+    // The checkpoint error is the report's reason, as its long-standing `checkpoint error:` line
+    // rather than a `reason:` line; each further attempt's error follows as `attempt N error:`, N
+    // being the attempt that produced it, so busy-only or partially folding attempts leave a gap,
+    // deliberately.
     let mut report = FailureReport::new(FailureKind::CheckpointFailure)
         .store(name)
         .environment(
@@ -955,7 +782,7 @@ async fn build_failure_report(
                 .any(|(_, e)| crate::db::is_actionable_signal(e)),
         );
     // Built only after the attempts loop ended with a genuine failure recorded, the repair having
-    // run by then — so both are present by construction, not defensively.
+    // run by then — so both are present by construction.
     let (_, first) = failures
         .first()
         .expect("a failure report is built only after a failed attempt");
@@ -965,10 +792,7 @@ async fn build_failure_report(
         report = report.extra(format!("attempt {attempt_no} error: {e:#}"));
     }
     // The window's own cause and cumulative facts: this block is the only record of the earlier
-    // failing rounds (they warn only), and what tells a reader whether the failure was transient or
-    // persistent. The opening cause is carried only when it differs from this round's — usually the
-    // same chain, a duplicate buying nothing. The retry policy's stated limit belongs with the
-    // facts.
+    // failing rounds (they warn only). The opening cause is carried only when it differs.
     if window.first_failure != cause {
         report = report.extra(format!(
             "window first failure error: {}",
@@ -1025,8 +849,8 @@ mod tests {
         conn
     }
 
-    /// The retry pauses the round's tests use: none, so retries are instant and the production
-    /// schedule ([`CHECKPOINT_RETRY_PAUSES`]) is never waited out.
+    /// The retry pauses the tests use: none, so retries are instant and the production schedule is
+    /// never waited out.
     const TEST_PAUSES: [Duration; CHECKPOINT_ATTEMPTS - 1] =
         [Duration::ZERO; CHECKPOINT_ATTEMPTS - 1];
 
@@ -1059,11 +883,9 @@ mod tests {
         .await
     }
 
-    /// Run `rounds` periodic rounds, each attempt answered by `answer(attempt_no)` — how every test
-    /// that varies the answer per attempt drives its rounds — and return the attempts made. The
-    /// rounds use the writing connection as upkeep too, what a round does when the store cannot
-    /// give a second one ([`checkpoint_stores`]), because what they drive is the decision table,
-    /// not that connection.
+    /// Run `rounds` periodic rounds, each attempt answered by `answer(attempt_no)`, and return the
+    /// attempts made. The rounds use the writing connection as upkeep too, as a round does when the
+    /// store cannot give a second one.
     async fn rounds_with_answers<A, Fut>(
         name: &'static str,
         conn: &Connection,
@@ -1091,8 +913,7 @@ mod tests {
     }
 
     /// An exit-round checkpoint failure is recorded durably — the exit path can neither recover nor
-    /// drain, so that block is its only surface — with the stat-only artifact state, and the
-    /// environment note when the cause is an external condition.
+    /// drain, so that block is its only surface — with the stat-only artifact state.
     #[tokio::test]
     async fn exit_checkpoint_failure_is_recorded() {
         let (tmp, conn) = temp_store("core").await;
@@ -1140,8 +961,8 @@ mod tests {
             crate::db::wal_guard::integrity_scan_owed(conn.db_path()),
             "a recorded runtime integrity failure must mark the store as owing a scan"
         );
-        // Counted by line, not by text: a suppressed-count event repeats the condition's own
-        // lines in its body, so a text count would see one block twice.
+        // Counted by line, not by text: a suppressed-count event repeats the condition's own lines
+        // in its body, so a text count would see one block twice.
         assert_eq!(
             body.lines()
                 .filter(|line| line.starts_with("MahBot runtime integrity failure"))
@@ -1330,16 +1151,14 @@ mod tests {
         crate::shutdown::drain_clear();
     }
 
-    /// A refused shrink is neither a failure nor an attempt: the round makes exactly one attempt (a
-    /// refusal is not retried) and never reaches the failure/stop machinery. The store's bytes,
-    /// verdict and lock are the end-to-end evidence, which drive this same round.
+    /// A refused shrink is neither a failure nor an attempt: the round makes exactly one attempt
+    /// and never reaches the failure/stop machinery.
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn a_refused_shrink_is_not_a_failure_and_not_an_attempt() {
         crate::shutdown::drain_clear();
         // The gate files its refusal block on the first refusal for a store file in this process
-        // (the count is process-global but keyed by the file); this test's temp dir makes the file
-        // unique.
+        // (process-global count, keyed by file); this test's temp dir makes the file unique.
         let name = "refused_shrink_probe";
         let tmp = tempfile::TempDir::new().unwrap();
         let db_path = crate::db::store_db_path(tmp.path(), name);
@@ -1606,13 +1425,9 @@ mod tests {
     }
 
     /// The gate's destructive state A — an empty main file with a non-empty journal — never reaches
-    /// a reclaiming round on this engine. A machine finding such a store refuses to start: the boot
-    /// pre-flight classifies the shape before the store is opened (asserted here). Opening it
-    /// anyway, which only a test can do, makes the engine discard the orphan journal as it resolves
-    /// the empty main file (turso 0.8.0 leaves the main file at 0 bytes and empties the journal it
-    /// cannot apply), so a round finds nothing to destroy and files nothing. The gate's rule for
-    /// the state is pinned by its answer-table tests; the two states the engine *does* present run
-    /// end to end below.
+    /// a reclaiming round on this engine: the boot pre-flight classifies the shape before the store
+    /// is opened (asserted here), and opening it anyway, which only a test can do, makes the engine
+    /// discard the orphan journal.
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn empty_main_file_with_a_journal_is_refused_at_boot_and_never_reaches_a_round() {

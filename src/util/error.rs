@@ -1,35 +1,24 @@
-//! Structured error type preserving HTTP metadata from HTTP API calls.
-//!
-//! Wraps the details so downstream classification can extract typed fields (status code,
-//! response body) instead of string-parsing a formatted message.
-//!
-//! Construct at the HTTP boundary — where a `reqwest::Response` is available — so the typed data
-//! is captured before stringification at the `anyhow::Result` boundary.
+//! Structured error preserving HTTP metadata from HTTP API calls, so classification reads typed
+//! fields rather than parsing a message. Construct it at the HTTP boundary, where a
+//! `reqwest::Response` is at hand, before stringification into `anyhow::Result`.
 
 use std::fmt;
 use std::time::Duration;
 
-/// Structured error preserving HTTP metadata from API calls.
-///
-/// [`HttpError::status`] and [`HttpError::body`] are available to classifiers via
-/// `err.downcast_ref::<HttpError>()`. Errors from third-party or non-HTTP sources arrive without
-/// this wrapper and are classified as retryable by default. Build one through [`HttpError::new`] /
-/// [`HttpError::from_response`] so the body is masked (see [`crate::util::control_token`]).
+/// [`HttpError::status`] and [`HttpError::body`] reach classifiers via `err.downcast_ref`; other
+/// sources arrive unwrapped and classify as retryable. Build one through [`HttpError::new`] /
+/// [`HttpError::from_response`], which mask the body (see [`crate::util::control_token`]).
 #[derive(Debug)]
 pub struct HttpError {
     pub status: u16,
     pub body: String,
-    /// Provider or operation name for display purposes.
     pub context: String,
 }
 
 impl HttpError {
-    /// Build one from an already-read status and body, masking model control tokens.
-    ///
-    /// The body is a provider's error envelope, and it is handed back into the caller's context
-    /// (agent failure text, `llm_failures` trail, ticket comment) — so the mask happens once, here,
-    /// for every path that builds an `HttpError`. A token in a body must not re-infect the session
-    /// that reads it.
+    /// Build one from an already-read status and body, masking model control tokens: the body
+    /// reaches the caller's context, and a token in it must not re-infect the session that reads
+    /// it.
     #[must_use]
     pub fn new(status: u16, body: String, context: impl Into<String>) -> Self {
         Self {
@@ -39,8 +28,7 @@ impl HttpError {
         }
     }
 
-    /// Build a [`HttpError`] from a `reqwest::Response`, consuming it and extracting status and
-    /// body.
+    /// Build a [`HttpError`] from a `reqwest::Response`, consuming it.
     pub async fn from_response(response: reqwest::Response, context: impl Into<String>) -> Self {
         let context: String = context.into();
         let status = response.status().as_u16();
@@ -69,7 +57,7 @@ impl fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
-/// Extract the `Retry-After` header value in milliseconds, if present.
+/// The `Retry-After` header value in milliseconds, if present.
 pub(crate) fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers
         .get(reqwest::header::RETRY_AFTER)
@@ -77,8 +65,7 @@ pub(crate) fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option
         .and_then(parse_retry_after_value)
 }
 
-/// Parse a `Retry-After` header value into milliseconds, in either the delta-seconds or the
-/// HTTP-date form.
+/// Parse a `Retry-After` value, delta-seconds or HTTP-date, into milliseconds.
 fn parse_retry_after_value(value: &str) -> Option<u64> {
     let num_str: String = value
         .trim()
@@ -101,8 +88,6 @@ fn parse_retry_after_value(value: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    /// A refusal body is handed back into the caller's context, so a control token inside it is
-    /// masked at construction — the one place every `HttpError` passes through.
     #[test]
     fn a_built_http_error_masks_control_tokens_in_its_body() {
         let err = HttpError::new(

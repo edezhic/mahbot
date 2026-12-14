@@ -1,59 +1,36 @@
-//! Provider selection for the OpenRouter benchmark: cost estimation + the selection rules
-//! (health gate, outlier filter, top-n, padding).
+//! Provider selection for the OpenRouter benchmark: cost estimation and the selection rules.
 //!
-//! Pure math — no I/O. Every function is unit-tested against synthetic inputs; the caller
-//! (dry-run orchestration) feeds live discovery data in.
-//!
-//! # Selection rules
-//!
-//! 1. **Healthy** = status `"0"` AND `context_length >= min_context` (default 128 000; `None`
-//!    context is excluded as unknown) AND not a `:free` variant AND (allowlist absent OR tag
-//!    allowlisted).
-//! 2. An allowlist restricts the candidate pool to its tags first; allowlisted endpoints that are
-//!    unhealthy are still padding candidates, but only when the allowlist itself has fewer than 3
-//!    healthy endpoints.
-//! 3. Excluded endpoints record the FIRST applicable reason in priority order: `NotInAllowlist` >
-//!    `FreeVariant` > `ContextTooSmall`/`ContextUnknown` > `Status(raw)`.
-//! 4. Healthy set H is filtered by cost outlier: est > 3×median is dropped (`Outlier`) unless
-//!    dropping would leave fewer than 3 — then the cheapest dropped outliers are re-admitted.
-//! 5. Target count `n = min(20, max(3, ceil(0.8 × H.len())))` — the [`MAX_SELECTED_ENDPOINTS`]
-//!    ceiling caps a large pool (48 healthy → 20, not 39). An explicit provider allowlist is
-//!    exempt from the ceiling (a thirty-entry allowlist selects twenty-four). The cheapest n of
-//!    the filtered pool are selected. When `H.len() < 3` all of H is selected and padded with
-//!    the cheapest excluded candidates to exactly 3 (`Padding`). When an allowlist restricts to
-//!    exactly 1–2 endpoints those are benchmarked as-is and NO padding happens. The per-provider
-//!    spend guard `cap × 2 / max(1, selected)` follows the selection.
-//! 6. `ceil(0.8H) <= H` for H >= 3 makes "never more than the healthy count" automatic.
-//! 7. The plan builder orders selected providers by est cost ascending.
+//! Healthy = status `"0"`, `context_length >= min_context` (`None` is unknown, excluded), not
+//! `:free`, and allowlisted when an allowlist is given; the FIRST applicable exclusion reason is
+//! recorded (`NotInAllowlist` > `FreeVariant` > `ContextTooSmall`/`ContextUnknown` > `Status`). An
+//! allowlist narrows the pool to its tags, and its unhealthy endpoints pad only when fewer than 3
+//! of its endpoints are healthy. Est > 3×median is an `Outlier` unless that leaves fewer than 3,
+//! then the cheapest outliers are re-admitted. The target is `n = min(20, max(3, ceil(0.8 ×
+//! H.len())))`, the ceiling exempting an explicit allowlist; the cheapest n are selected, `H.len()
+//! < 3` selects all of H padded to 3 (`Padding`), and a 1–2 endpoint allowlist is benchmarked
+//! as-is. Guard: `cap × 2 / max(1, selected)`. The plan builder orders selected providers by est
+//! cost ascending.
 
 use std::fmt;
 
 use super::discovery::{EndpointInfo, Pricing, parse_price};
 
-/// Fraction of total tokens served from the prompt cache (98/1/1 usage mix).
 pub(crate) const USAGE_MIX_CACHED: f64 = 0.98;
-/// Fraction of total tokens billed as uncached prompt input.
 pub(crate) const USAGE_MIX_INPUT: f64 = 0.01;
-/// Fraction of total tokens billed as completion output.
 pub(crate) const USAGE_MIX_OUTPUT: f64 = 0.01;
 
-/// Hard ceiling on the number of endpoints one run benchmarks. Most discovered endpoints are
-/// therefore never attempted, which is what the report's per-row `selected` flag disambiguates:
-/// "never selected" and "selected but failed" both read `not measured`. An explicit provider
-/// allowlist is exempt.
+/// Hard ceiling on the endpoints one run benchmarks; the report's per-row `selected` flag
+/// disambiguates "never selected" from "selected but failed". An explicit allowlist is exempt.
 pub(crate) const MAX_SELECTED_ENDPOINTS: usize = 20;
 
-/// Blended per-token price for one provider: `cached_share×cache_read + input_share×prompt +
-/// output_share×completion`. The ONE place the usage blend is computed: [`estimate_cost`] applies
-/// it to a token volume, and [`usage_mix_json`] publishes the same constants, so the artifact can
-/// never disagree with the math.
+/// Blended per-token price: the ONE place the blend is computed, and [`usage_mix_json`] publishes
+/// the same constants so the artifact cannot disagree with the math.
 #[must_use]
 pub(crate) fn blended_price_per_token(cache_read: f64, prompt: f64, completion: f64) -> f64 {
     USAGE_MIX_CACHED * cache_read + USAGE_MIX_INPUT * prompt + USAGE_MIX_OUTPUT * completion
 }
 
-/// The usage mix as a self-describing JSON object, taken from the same constants the cost math
-/// uses.
+/// The usage mix as JSON, from the cost math's own constants.
 #[must_use]
 pub(crate) fn usage_mix_json() -> serde_json::Value {
     serde_json::json!({
@@ -63,9 +40,8 @@ pub(crate) fn usage_mix_json() -> serde_json::Value {
     })
 }
 
-/// The input price a cached prompt token is billed at — the advertised cache-read price, or the
-/// full prompt price where none is advertised — and whether that fallback stood in. The ONE place
-/// the rule is decided: [`estimate_cost`] flags the fallback, the report's static price does not.
+/// The price a cached prompt token is billed at, or the full prompt price where none is advertised,
+/// and whether that fallback stood in.
 #[must_use]
 pub(crate) fn cache_read_price(pricing: &Pricing, prompt: f64) -> (f64, bool) {
     match pricing.input_cache_read.as_deref().and_then(parse_price) {
@@ -74,11 +50,9 @@ pub(crate) fn cache_read_price(pricing: &Pricing, prompt: f64) -> (f64, bool) {
     }
 }
 
-/// Blended per-provider cost estimate for a whole benchmark run: the blended price is
-/// [`blended_price_per_token`], with per-request fees added once per request. A provider
-/// advertising no `input_cache_read` price is billed at the full prompt price and says so in
-/// `flags`. Missing price fields contribute 0. No discount factor is applied anywhere — the
-/// listed prices are already net of any advertised discount.
+/// Blended cost for a whole run: [`blended_price_per_token`] over the token volume plus per-request
+/// fees. A provider with no `input_cache_read` price is billed at the prompt price and says so in
+/// `flags`. No discount factor — listed prices are already net.
 #[must_use]
 // usize→f64 is exact for request counts far below 2^53; cost math needs floats.
 #[expect(clippy::cast_precision_loss)]
@@ -109,29 +83,20 @@ pub(crate) fn estimate_cost(
     blended * total_tokens + request * requests as f64
 }
 
-/// One candidate endpoint for selection, with its estimated run cost. `select_providers`
-/// derives health authoritatively from `endpoint` + `min_context` + `allowlist`.
+/// One candidate endpoint with its estimated run cost.
 pub(crate) struct SelectionInput {
     pub endpoint: EndpointInfo,
     pub est_cost: f64,
 }
 
-/// Why a candidate was excluded from (or padded into) the selection.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ExclusionReason {
-    /// Raw status string was not `"0"`.
     Status(String),
-    /// `:free` variant tag.
     FreeVariant,
-    /// Context window below `min_context`.
     ContextTooSmall(i64),
-    /// No context length advertised.
     ContextUnknown,
-    /// Tag not in the allowlist.
     NotInAllowlist,
-    /// Cost above 3× the healthy median (dropped).
     Outlier(f64),
-    /// Healthy but beyond the target count.
     NotSelected(f64),
     /// Unhealthy but padded in to reach the count (expected to fail).
     Padding,
@@ -159,8 +124,7 @@ pub(crate) struct SelectionDecision {
 }
 
 impl SelectionDecision {
-    /// Human-readable reason for the plan/report: the exclusion reason, else "selected"/"not
-    /// selected".
+    /// The exclusion reason, else `selected`/`not selected`.
     #[must_use]
     pub(crate) fn reason_text(&self) -> String {
         match (&self.reason, self.selected) {
@@ -170,8 +134,7 @@ impl SelectionDecision {
         }
     }
 
-    /// True iff the endpoint passed the health gate, independent of the cost rules: selected with
-    /// no reason, or dropped by `NotSelected`/`Outlier`.
+    /// True iff the endpoint passed the health gate, ignoring the cost rules.
     #[must_use]
     pub(crate) fn is_healthy(&self) -> bool {
         matches!(
@@ -181,21 +144,19 @@ impl SelectionDecision {
     }
 }
 
-/// True iff the raw OpenRouter endpoint status is the healthy `"0"`. The refined bands (`-1`
-/// unknown, `-2` verify-live, `-3` fallback-only, `-5`/`-10` exclude) are none of them healthy.
+/// True iff the raw status is the healthy `"0"`; every refined band (`-1` unknown, `-2`
+/// verify-live, `-3` fallback-only, `-5`/`-10` exclude) is unhealthy.
 #[must_use]
 pub(crate) fn is_healthy_status(s: Option<&str>) -> bool {
     s == Some("0")
 }
 
-/// True iff the endpoint tag is a `:free` variant.
 #[must_use]
 fn is_free_variant(tag: &str) -> bool {
     tag.ends_with(":free")
 }
 
-/// Classify one endpoint against the health gate and produce the FIRST applicable exclusion
-/// reason. Returns `(healthy, reason)`; `healthy` is `reason.is_none()`.
+/// Classify one endpoint, recording the FIRST applicable exclusion reason.
 #[must_use]
 fn classify_endpoint(
     endpoint: &EndpointInfo,
@@ -220,11 +181,8 @@ fn classify_endpoint(
     (reason.is_none(), reason)
 }
 
-/// Select benchmark providers per the selection rules (see module docs): one
-/// [`SelectionDecision`] per input, in parallel. `allowlist` restricts the candidate pool to the
-/// tags it names, so an allowlist naming no tag selects nothing; an empty `--providers` never
-/// reaches here as `Some` ([`BenchOptions::parse`] turns it into `None`), which is what keeps it
-/// from switching the ceiling off.
+/// One [`SelectionDecision`] per input, in parallel. An empty `--providers` arrives as `None`
+/// ([`BenchOptions::parse`]), so it cannot switch the ceiling off.
 #[must_use]
 pub(crate) fn select_providers(
     input: &[SelectionInput],
@@ -233,13 +191,11 @@ pub(crate) fn select_providers(
 ) -> Vec<SelectionDecision> {
     let candidates = candidate_indices(input, allowlist);
 
-    // An allowlist with exactly 1–2 endpoints: benchmark exactly those, no padding beyond it —
-    // user intent wins over the count rule.
+    // 1–2 allowlisted endpoints: benchmark exactly those.
     if allowlist.is_some() && !candidates.is_empty() && candidates.len() <= 2 {
         let mut decisions = base_decisions(input, min_context, allowlist);
         for &idx in &candidates {
-            // Keep the natural reason (e.g. "status -10") so the report can show "selected
-            // despite <reason>" — the run measures them anyway.
+            // Keep the natural reason for the report.
             decisions[idx].selected = true;
         }
         return decisions;
@@ -247,7 +203,7 @@ pub(crate) fn select_providers(
 
     let mut decisions = base_decisions(input, min_context, allowlist);
 
-    // Healthy set H over the candidate pool (rule 1).
+    // Healthy set H.
     let mut healthy: Vec<usize> = candidates
         .iter()
         .copied()
@@ -258,13 +214,13 @@ pub(crate) fn select_providers(
         return decisions; // zero healthy → zero selected (no padding)
     }
 
-    // Rule 5 tail: H < 3 → select all of H, pad with the cheapest excluded to exactly 3.
+    // H < 3 → select all of H, pad with the cheapest excluded to exactly 3.
     if healthy.len() < 3 {
         pad_to_three(&mut decisions, &candidates, input);
         return decisions;
     }
 
-    // Rule 4: cost outliers (est > 3×median), with re-admission to >= 3.
+    // Cost outliers (est > 3×median), re-admitting to >= 3.
     healthy.sort_by(|&a, &b| input[a].est_cost.total_cmp(&input[b].est_cost));
     let median = median_of(&healthy, input);
     let outliers: Vec<usize> = healthy
@@ -278,7 +234,7 @@ pub(crate) fn select_providers(
         .filter(|&idx| input[idx].est_cost <= 3.0 * median)
         .collect();
     if pool.len() < 3 {
-        // Re-admit the cheapest dropped outliers until the pool is >= 3.
+        // Re-admit the cheapest outliers until the pool reaches 3.
         let mut by_cost = outliers.clone();
         by_cost.sort_by(|&a, &b| input[a].est_cost.total_cmp(&input[b].est_cost));
         for idx in by_cost {
@@ -289,7 +245,6 @@ pub(crate) fn select_providers(
         }
     }
 
-    // Rule 5: the cheapest n of the filtered pool.
     let n = selection_target(healthy.len(), allowlist.is_none());
     for &idx in pool.iter().take(n) {
         decisions[idx] = SelectionDecision {
@@ -317,8 +272,7 @@ pub(crate) fn select_providers(
     decisions
 }
 
-/// Rule 2: candidate pool = allowlisted tags, else every endpoint. The output stays parallel to
-/// `input`, so candidates carry their input index.
+/// Candidate pool: allowlisted tags, else every endpoint; parallel to `input`.
 fn candidate_indices(input: &[SelectionInput], allowlist: Option<&[String]>) -> Vec<usize> {
     match allowlist {
         Some(tags) => input
@@ -331,7 +285,6 @@ fn candidate_indices(input: &[SelectionInput], allowlist: Option<&[String]>) -> 
     }
 }
 
-/// Initial per-endpoint classification: nothing selected, reason from the health gate.
 fn base_decisions(
     input: &[SelectionInput],
     min_context: i64,
@@ -349,7 +302,7 @@ fn base_decisions(
         .collect()
 }
 
-/// Rule 5 tail: select all healthy candidates, then pad with the cheapest excluded to exactly 3
+/// Select all healthy candidates, then pad with the cheapest excluded to 3
 /// ([`ExclusionReason::Padding`] — expected to fail, but measured).
 fn pad_to_three(
     decisions: &mut [SelectionDecision],
@@ -378,9 +331,7 @@ fn pad_to_three(
     }
 }
 
-/// Target selection count: `max(3, ceil(0.8 × healthy))`, never more than the healthy count for
-/// H >= 3. `cap_applies` clamps it to [`MAX_SELECTED_ENDPOINTS`] — an explicit provider allowlist
-/// turns the clamp off, so the user's list decides. H == 0 → 0 is special-cased separately.
+/// `max(3, ceil(0.8 × healthy))`, clamped to [`MAX_SELECTED_ENDPOINTS`] when `cap_applies`.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -396,17 +347,14 @@ fn selection_target(healthy_count: usize, cap_applies: bool) -> usize {
     }
 }
 
-/// Effective selection target: 0 when nothing is healthy, the match count for a short (1-2
-/// matched) allowlist, else the count rule — clamped to [`MAX_SELECTED_ENDPOINTS`] only when no
-/// allowlist was given (`allowlist_matches.is_none()`), matching [`select_providers`].
+/// 0 when nothing is healthy, the match count for a 1–2 match allowlist, else the count rule.
 #[must_use]
 pub(crate) fn effective_target_count(
     healthy_count: usize,
     allowlist_matches: Option<usize>,
 ) -> usize {
     match allowlist_matches {
-        // A 1-2 match allowlist is benchmarked as-is, healthy or not, so the count rule (and its
-        // zero-healthy arm) does not apply to it.
+        // A 1–2 match allowlist is benchmarked as-is, healthy or not.
         Some(m) if m > 0 && m <= 2 => m,
         _ if healthy_count == 0 => 0,
         None => selection_target(healthy_count, true),
@@ -414,7 +362,7 @@ pub(crate) fn effective_target_count(
     }
 }
 
-/// Median of est costs over the given input indices (the average of the two middle values).
+/// Median of est costs (the average of the two middle values).
 fn median_of(indices: &[usize], input: &[SelectionInput]) -> f64 {
     let mut costs: Vec<f64> = indices.iter().map(|&i| input[i].est_cost).collect();
     costs.sort_by(f64::total_cmp);
@@ -426,9 +374,7 @@ fn median_of(indices: &[usize], input: &[SelectionInput]) -> f64 {
     }
 }
 
-/// Total estimated cost of the selected providers and the per-provider spend guard:
-/// `cap × 2 / max(1, selected_count)`. The ×2 headroom lets a couple of padded providers
-/// overshoot individually without burning the whole cap.
+/// Total cost of the selected providers and the guard `cap × 2 / max(1, selected)`.
 #[must_use]
 // usize→f64 is exact for counts far below 2^53; the guard is a cost ratio.
 #[expect(clippy::cast_precision_loss)]
@@ -453,7 +399,6 @@ mod tests {
     use super::*;
     use crate::bench_openrouter::discovery::Pricing;
 
-    /// Build a minimal endpoint with the given tag/context/status.
     fn ep(tag: &str, context: i64, status: &str) -> EndpointInfo {
         ep_ctx(tag, Some(context), status)
     }
@@ -483,8 +428,6 @@ mod tests {
         }
     }
 
-    /// The 98/1/1 mix at scale: one billion tokens with the three prices, no per-request fee.
-    /// The artifact's usage-mix object carries the same three constants.
     #[test]
     fn estimate_cost_uses_the_98_1_1_mix() {
         let priced = Pricing {
@@ -505,16 +448,13 @@ mod tests {
         assert_eq!(mix["output"], 0.01);
     }
 
-    /// The gate and cost rules through `select_providers`: an outlier is dropped while the rest are
-    /// selected, a short healthy set is padded to three, and context-excluded endpoints stay out.
+    /// An outlier is dropped, a short healthy set padded to three.
     #[test]
     fn selection_exclusions_and_padding() {
         struct Case {
             name: &'static str,
             inputs: Vec<SelectionInput>,
-            /// Index → the reason recorded for it.
             reasons: &'static [(usize, Option<ExclusionReason>)],
-            /// The indices the case must select, in order.
             selected: &'static [usize],
         }
         let mut outlier_inputs = Vec::new();
@@ -526,7 +466,7 @@ mod tests {
             Case {
                 name: "outlier dropped",
                 inputs: outlier_inputs,
-                // target = max(3, ceil(0.8×8)) = 7; the outlier (>3×median) is dropped.
+                // target = max(3, ceil(0.8×8)) = 7; the outlier is dropped.
                 reasons: &[(7, Some(ExclusionReason::Outlier(100.0)))],
                 selected: &[0, 1, 2, 3, 4, 5, 6],
             },
@@ -550,7 +490,7 @@ mod tests {
                     input(ep("ok3", 200_000, "0"), 3.0),
                     input(ep("ok4", 200_000, "0"), 4.0),
                 ],
-                // n = max(3, ceil(0.8×4)) = 4 → all 4 healthy selected.
+                // n = max(3, ceil(0.8×4)) = 4 → all four healthy selected.
                 reasons: &[
                     (0, Some(ExclusionReason::ContextTooSmall(32_000))),
                     (1, Some(ExclusionReason::ContextUnknown)),
@@ -577,8 +517,7 @@ mod tests {
         }
     }
 
-    /// The twenty-endpoint ceiling: a large healthy pool is clamped, a small one is not, and an
-    /// explicit allowlist keeps its own count.
+    /// The ceiling clamps a large healthy pool, but not a 30-entry allowlist.
     #[test]
     fn selection_ceiling_caps_the_pool() {
         let healthy_pool = |n: usize| -> Vec<SelectionInput> {
@@ -604,9 +543,7 @@ mod tests {
         assert_eq!(selected(&healthy_pool(25), None), 20);
         // 5 healthy → 4, no cap in play.
         assert_eq!(selected(&healthy_pool(5), None), 4);
-        // An allowlist that names no tag matches nothing. `--providers ""` never reaches the
-        // selection as `Some` (parse turns it into `None`), so it cannot exempt a run from the
-        // ceiling either.
+        // An allowlist naming no tag matches nothing.
         assert_eq!(selected(&healthy_pool(48), Some(&[])), 0);
 
         // A thirty-entry allowlist of healthy endpoints keeps the count rule: 0.8×30 = 24.
@@ -615,8 +552,7 @@ mod tests {
         assert_eq!(selected(&pool, Some(&allowlist)), 24);
     }
 
-    /// The planned spend: the estimate sums every selected provider (padded ones included) and
-    /// the guard is `cap × 2 / selected`.
+    /// The estimate sums every selected provider, padded included.
     #[test]
     fn plan_cost_sums_selected_and_computes_guard() {
         let inputs = vec![

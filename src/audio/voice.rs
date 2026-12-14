@@ -1,21 +1,12 @@
-//! Voice Assistant — the microphone, the voice command pipeline and wake-word detection.
+//! Voice Assistant — microphone, voice-command pipeline and wake-word detection.
 //!
-//! Every platform has the microphone (cpal) and the pipeline that turns a recording into a
-//! composer message: a press starts it, the press (or the ten-minute cap) ends it, and the
-//! recording goes to the recogniser in [`crate::speech`], which is where transcription lives now.
-//!
-//! The wake word is on every platform too: Earshot VAD → the trailing [`WINDOW_SAMPLES`] (0.76 s)
-//! of VAD-gated speech → two consecutive windows embedded in one pass by the inference crate's
-//! listener → the engine's rolling decision → command recording → the same recognition → the
-//! composer message. It follows its own stored switch; the pipeline runs unconditionally as a boot
-//! background task, with no agent loop.
-//!
-//! One scoring step covers one window per [`SCORE_STRIDE_SAMPLES`] (2560 ≈ 160 ms) of speech; two
-//! windows are batched per encoder pass, which resolves a fire up to one stride later. The raw
-//! ring is capped at [`AUDIO_BUFFER_MAX`] (~2.0 s) and dropped on a fire, and a fire counts only
-//! near the start of its speech segment ([`wake::WAKE_WORD_MAX_SEGMENT_STEPS`]). Enrollment
-//! embeds ~10 utterances one clip at a time; the engine builds the prototype and calibration and
-//! the record persists under `wake_word_templates` in schema 3, older records being refused.
+//! Wake word: Earshot VAD → the trailing [`WINDOW_SAMPLES`] (0.76 s) of speech → two windows
+//! embedded per encoder pass → the engine's rolling decision → command recording → recognition. A
+//! press starts a recording and the press (or the ten-minute cap) ends it. One scoring step covers
+//! one window per [`SCORE_STRIDE_SAMPLES`] (2560 ≈ 160 ms), so a fire resolves up to one stride
+//! late; it counts only near its segment's start, and the raw ring ([`AUDIO_BUFFER_MAX`], ~2.0 s)
+//! is dropped on a fire. Enrolment embeds ~10 utterances and persists under `wake_word_templates`
+//! in schema 3.
 
 use crate::audio::cue::{self, Cue};
 use crate::audio::output;
@@ -38,66 +29,48 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, error, info, warn};
 
-/// Target sample rate: 16 kHz mono.
+/// 16 kHz mono.
 const SAMPLE_RATE: u32 = 16_000;
 
-/// Convert a sample count to milliseconds (truncating integer division —
-/// callers rely on exact threshold semantics).
+/// Truncating; callers rely on exact threshold semantics.
 #[must_use]
 fn samples_to_ms(len: usize, rate: u32) -> u64 {
     (len as u64 * 1000) / u64::from(rate)
 }
 
-/// Frame size for VAD / quality frames (512 samples = 32ms at 16kHz).
+/// Frame size for VAD / quality frames: 512 samples = 32 ms at 16 kHz.
 const FRAME_LENGTH: usize = 512;
 
-/// Hop between VAD frames (256 samples at 16 kHz): the VAD iteration stride and silence tracking.
-/// The inference crate's mel frontend strides its own 160 samples (10 ms) — [`HOP_LENGTH`] does
-/// not affect mel frame spacing.
+/// VAD stride; the mel frontend strides its own 160 samples (10 ms), so mel spacing is unaffected.
 const HOP_LENGTH: usize = 256;
 
 const MAX_RECORD_SECS: usize = 600;
 
-/// Minimum silence duration before stopping a wake-word command recording.
 const COMMAND_SILENCE_DURATION: Duration = Duration::from_millis(1500);
 
-/// Silence threshold in samples, derived from [`COMMAND_SILENCE_DURATION`] × sample rate so it
-/// cannot silently drift if either changes.
+/// Derived from [`COMMAND_SILENCE_DURATION`] so the two cannot drift.
 const SILENCE_THRESHOLD_SAMPLES: usize =
     (COMMAND_SILENCE_DURATION.as_millis() as usize * SAMPLE_RATE as usize) / 1000;
 
-/// Enrollment/segmentation silence threshold (~304ms = 19 hops × 256 samples), aligned to
-/// [`SEGMENT_TIMEOUT_HOPS`] so training and inference find the same utterance boundaries.
-/// [`SILENCE_THRESHOLD_SAMPLES`] stays the command-recording one, where 1.5s suits phrasing.
+/// ~304 ms, aligned to [`SEGMENT_TIMEOUT_HOPS`] so training and inference find the same boundaries.
 const ENROLLMENT_SILENCE_THRESHOLD_SAMPLES: usize = SEGMENT_TIMEOUT_HOPS * HOP_LENGTH;
 
-/// Silence threshold (200ms) before the "Keep silent to confirm…" hint — wider than one frame
-/// (16ms) so the UI transitions even under scheduling jitter.
+/// 200 ms before the "Keep silent to confirm…" hint — wider than one frame so jitter cannot stall
+/// the UI.
 const SILENCE_UI_GATE_SAMPLES: usize = 200 * SAMPLE_RATE as usize / 1000;
 
-/// Capacity of the microphone channel feeding the pipeline: 32 chunks × 512 samples ≈ 1 s.  A
-/// full channel drops chunks at
-/// [`try_send`](tokio::sync::mpsc::Sender::try_send) while the pipeline is blocked (a wake-word
-/// pass in [`handle_wake_word_detection`]), so memory stays bounded.
-///
-/// The policy is drop-newest: buffered audio lags ~1 s but stays temporally contiguous, so VAD,
-/// windowing and scoring still see consistent segments.  A wake word arriving entirely inside the
-/// dropped span is missed, and the user simply repeats it.
+/// 32 chunks × 512 samples ≈ 1 s. Drop-newest when full: memory stays bounded and buffered audio
+/// contiguous for VAD and scoring; a wake word inside the dropped span is missed and repeated.
 const MIC_CHANNEL_CAPACITY: usize = 32;
 
-/// Non-VAD audio before the enrollment "speak louder" warning (~5s); see the frame threshold
-/// derived from it below.
 const ENROLLMENT_NO_SPEECH_DURATION: Duration = Duration::from_secs(5);
 
-/// The same window in frames, each iteration consuming [`HOP_LENGTH`] new samples, so the
-/// threshold survives frame or hop changes.
 const ENROLLMENT_NO_SPEECH_TIMEOUT_FRAMES: usize =
     (ENROLLMENT_NO_SPEECH_DURATION.as_millis() as usize * SAMPLE_RATE as usize)
         / (HOP_LENGTH * 1000);
 
-/// Consecutive VAD-negative hops before a detection segment boundary fires (~300 ms at 16 ms/hop).
-/// The boundary resets the rolling score window and adaptive threshold, so scores cannot
-/// accumulate across separate utterances.
+/// VAD-negative hops (~300 ms) before a segment boundary fires, which resets the score window and
+/// adaptive threshold so scores cannot cross utterances.
 const SEGMENT_TIMEOUT_HOPS: usize = 19;
 
 const NUM_ENROLLMENT_SAMPLES: usize = 10;
@@ -106,30 +79,21 @@ const MIN_NEGATIVE_AUDIO_LEN: usize = SAMPLE_RATE as usize / 2;
 
 const MAX_NEGATIVE_AUDIO_CHUNKS: usize = 100;
 
-/// Maximum automatic retry cycles after a model load failure. One cycle is a full
-/// load-or-download chain (the model set's own fetch retry loop), and the self-healing path stays
-/// inside this budget so a persistently failing download cannot loop forever (retry → Failed →
-/// 30 s → retry → …). Past it the pipeline stops auto-retrying: the user presses the GUI retry
-/// button ([`VoiceCommand::RetryModelLoading`], which bypasses the budget) or restarts.
+/// Automatic retry cycles after a load failure — one cycle is a full load-or-download chain; past
+/// it only the GUI retry or a restart.
 const MAX_AUTO_MODEL_RETRY_CYCLES: u32 = 3;
 
-/// Target VAD-positive speech seconds for Phase 3 owner-negative collection: enough real audio
-/// for calibration data and anti-prototypes while keeping the per-user phase short.
 const NEGATIVES_TARGET_SECONDS: usize = 15;
 
-/// Memory cap for owner-negative chunks (~22.5 s of 16 kHz f32 audio).
-/// Auto-derived from [`NEGATIVES_TARGET_SECONDS`] (× 1.5 headroom).
+/// ~22.5 s of audio: [`NEGATIVES_TARGET_SECONDS`] plus 1.5× headroom.
 const MAX_OWNER_NEGATIVE_SAMPLES: usize = SAMPLE_RATE as usize * NEGATIVES_TARGET_SECONDS * 3 / 2;
 
-/// Wall-clock timeout for Phase 3 owner-negative collection.
 const PHASE3_TIMEOUT_SECS: u64 = 120;
 
 const ENROLLMENT_QUALITY_CLIPPING_THRESHOLD: f32 = 0.999;
 
-/// Minimum acceptable enrollment utterance duration in milliseconds.
 pub(crate) const ENROLLMENT_QUALITY_DURATION_MIN_MS: u64 = 400;
 
-/// Maximum acceptable enrollment utterance duration in milliseconds.
 pub(crate) const ENROLLMENT_QUALITY_DURATION_MAX_MS: u64 = 2000;
 
 const ENROLLMENT_QUALITY_SELF_TEST_MIN_FRACTION: f32 = 0.8;
@@ -141,42 +105,30 @@ const ENROLLMENT_PROMPTS: &[(&str, usize)] = &[
     ("Say it with your normal morning voice", 2),
 ];
 
-/// Cap for the raw audio ring (~2.0 s): one [`WINDOW_SAMPLES`] window plus up to eight scoring
-/// strides, so the VAD loop always has recent audio to consume while older samples drain. Only the
-/// VAD reads it — the detection→recording handoff drops it wholesale.
+/// ~2.0 s: one window plus eight scoring strides. Only the VAD reads it.
 const AUDIO_BUFFER_MAX: usize = WINDOW_SAMPLES + 8 * SCORE_STRIDE_SAMPLES;
 
-/// Audio discarded at the start of a wake-word recording: the start cue ([`Cue::Start`], ~70 ms,
-/// which the still-open microphone captures) and the opening of the command, at the price of that
-/// opening. The trigger phrase is kept out by dropping the pre-fire ring at the handoff, not by
-/// this window; the batched detection delay needs no extra room because it elapses before the
-/// recording starts. Fixed product behaviour — there is no switch.
+/// Discarded at the start of a wake-word recording: the [`Cue::Start`] cue (~70 ms) and the
+/// command's opening. The trigger phrase is kept out by dropping the pre-fire ring.
 const POST_FIRE_DISCARD_SAMPLES: usize = 200 * SAMPLE_RATE as usize / 1000;
 
-/// VAD speech threshold, unified for both enrollment and streaming detection.
 const VAD_THRESHOLD: f32 = 0.5;
 
-/// Consecutive VAD-positive frames before `utterance_had_speech` during enrollment: 1, matching
-/// streaming detection, which starts accumulating at its first positive frame.
+/// Consecutive VAD-positive frames before speech counts: 1, as in streaming detection.
 const ENROLLMENT_VAD_CONSECUTIVE_REQUIRED: usize = 1;
 
-/// Global Earshot detector.  Behind a mutex because `predict_f32` takes ~5-6 µs, so contention is
-/// negligible; its internal state (768-sample ring buffer, pre-emphasis filter, 3-frame feature
-/// context) must stay in sync with the stream.  Created once in [`init_global`].
+/// Global Earshot detector. Behind a mutex (`predict_f32` takes ~5-6 µs); its ring, pre-emphasis
+/// and feature context must stay in sync with the stream.
 static VAD_DETECTOR: OnceLock<std::sync::Mutex<earshot::Detector>> = OnceLock::new();
 
-/// Whether the wake word should be running: the two conditions [`handle_start_listening`] checks —
-/// the pipeline's switch on (which carries an unusable enrolment's forced-off) and a stored
-/// enrolment the engine can score — as one answer for callers that do not need to report which one
-/// failed. The idle release keeps the listening tier resident only while this is true, and the
-/// wake-word cues want the output device only while it is.
+/// Whether the wake word should run: the switch is on and a stored enrolment is scorable. The idle
+/// release keeps the listening tier only while this is true.
 #[must_use]
 pub(crate) fn wake_word_enabled() -> bool {
     is_enabled() && !enrollment_unusable()
 }
 
-/// What the wake word and an enrolment need from the listening tier. The tier is the wake word's
-/// and an enrolment's own; nothing else holds it.
+/// What the wake word and an enrolment need from the listening tier, which nothing else holds.
 #[must_use]
 pub fn listening_tier() -> ListeningTier {
     if enrollment_in_progress() {
@@ -188,8 +140,8 @@ pub fn listening_tier() -> ListeningTier {
     }
 }
 
-/// Whether an enrolment is embedding through the listening tier right now: such a tier is never
-/// taken from under it, not even for the process-wide clear.
+/// An enrolment is embedding right now: such a tier is never taken from under it, not even by the
+/// process-wide clear.
 fn enrollment_in_progress() -> bool {
     matches!(
         get_status(),
@@ -200,8 +152,8 @@ fn enrollment_in_progress() -> bool {
     )
 }
 
-/// Whether an enrolment was requested while the recogniser was loading: it starts as soon as the
-/// engine is ready, so the tier is needed even before the first enrolment status is written.
+/// An enrolment was requested while the recogniser was loading: it starts as soon as the engine is
+/// ready.
 fn enrollment_start_pending() -> bool {
     voice_state()
         .read()
@@ -216,13 +168,10 @@ fn set_enrollment_start_pending(pending: bool) {
         .enrollment_start_pending = pending;
 }
 
-/// Resolve the voice status from the listening tier's state — pure, shared by the pipeline
-/// startup block and its periodic wake-up so the two can never drift: failed →
-/// [`VoiceStatus::ModelError`] (the retry surface; the next start tries again); ready →
-/// [`VoiceStatus::Listening`] when voice is enabled, [`VoiceStatus::Disabled`] when not; loading →
-/// [`VoiceStatus::LoadingModels`] (the wake-up keeps polling until the load settles);
-/// uninitialised or released → [`VoiceStatus::Disabled`], since the tier is a first-use load,
-/// released only when nothing needs it.
+/// Pure and shared by the pipeline startup and its periodic wake-up so the two cannot drift: failed
+/// → [`VoiceStatus::ModelError`] (the retry surface), ready → Listening or Disabled by the switch,
+/// loading → [`VoiceStatus::LoadingModels`], uninitialised or released → Disabled — the tier is a
+/// first-use load.
 fn resolved_model_status(state: ModelState, voice_enabled: bool) -> VoiceStatus {
     match state {
         ModelState::Failed => VoiceStatus::ModelError,
@@ -232,10 +181,8 @@ fn resolved_model_status(state: ModelState, voice_enabled: bool) -> VoiceStatus 
     }
 }
 
-/// Status resolved from the live recogniser state machine. A model failure outranks the
-/// re-enrolment message — the retry surface must stay reachable — and an enrolment the engine
-/// cannot score outranks every other model state: the owner has to enrol again before listening
-/// can start.
+/// Status from the live recogniser. A model failure outranks the re-enrolment message (the retry
+/// surface must stay reachable); an unscoreable enrolment outranks every other state.
 fn current_model_status() -> VoiceStatus {
     if crate::speech::is_listening_failed() {
         return VoiceStatus::ModelError;
@@ -246,8 +193,7 @@ fn current_model_status() -> VoiceStatus {
     resolved_model_status(crate::speech::listening_state(), is_enabled())
 }
 
-/// Demand the full engine for a recording that will be transcribed: the load overlaps the
-/// recording, so the end of it does not wait on a cold engine.
+/// Demand the full engine early, so the load overlaps the recording.
 fn demand_transcriber() {
     crate::speech::spawn_transcriber_init();
 }
@@ -260,17 +206,15 @@ pub enum VoiceStatus {
     Listening,
     /// A recording the wake word started: it ends itself on silence, and the composer ends it too.
     RecordingWakeWord,
-    /// A recording started from the composer mic button: same mechanism, no silence end, and
-    /// wake-word listening paused while it runs.
+    /// A recording started from the composer mic button: same mechanism, no silence end, wake-word
+    /// listening paused.
     RecordingButton,
     Transcribing,
     MicPermissionDenied,
-    /// The microphone went away while voice was in use.  Voice stops (no recording left hanging, no
-    /// enrollment surviving) and the device is re-opened by the pipeline's own ladder as soon as one
-    /// is usable again — the owner's switch stays on and needs no action.
+    /// The microphone went away while voice was in use. Voice stops and the ladder re-opens the
+    /// device once one is usable; the owner's switch stays on.
     MicDisconnected,
-    /// Enrolled, waiting for the next sample (`sample` of `total`, `duration_ms` of the last
-    /// utterance, per-utterance `quality`).
+    /// Enrolled, waiting for the next sample (`sample` of `total`).
     Enrolling {
         sample: usize,
         total: usize,
@@ -285,24 +229,23 @@ pub enum VoiceStatus {
         sample: usize,
         total: usize,
     },
-    /// Collecting owner-general speech as negatives (Phase 3): `accumulated_secs` of VAD-positive
-    /// speech towards `target_secs`, `wall_clock_elapsed` since the phase started.
+    /// Collecting owner-general speech as negatives (Phase 3): `accumulated_secs` towards
+    /// `target_secs`, plus `wall_clock_elapsed`.
     EnrollingNegatives {
         accumulated_secs: usize,
         target_secs: usize,
         wall_clock_elapsed: u64,
     },
     Enrolled,
-    /// The stored enrolment is from the old encoder and the engine cannot score it. The toggle is
-    /// off and stays off until a new enrolment succeeds.
+    /// The stored enrolment is from the old encoder and cannot be scored: the toggle is off until a
+    /// new enrolment succeeds.
     ReenrollRequired,
     Error(String),
 }
 
 impl VoiceStatus {
-    /// Whether the pipeline owns the microphone for a recording or a transcription, so the
-    /// composer's mic button cannot offer a start that would be refused. (A recording the composer
-    /// owns renders its own dot, not the button.)
+    /// The pipeline owns the microphone, so the composer's mic button cannot offer a start that
+    /// would be refused.
     #[must_use]
     pub fn mic_busy(&self) -> bool {
         matches!(
@@ -346,9 +289,8 @@ pub struct UtteranceQuality {
     pub level: QualityLevel,
     pub clipping_detected: bool,
     pub duration_ms: u64,
-    /// Estimated SNR in dB: 20*log10(speech_rms / noise_rms) when a pre-speech noise RMS exists
-    /// (unbounded, typically 10–50 dB in quiet rooms), else 0–40 dB from the energy-based fallback,
-    /// or NaN for an utterance too short to estimate.
+    /// Estimated SNR in dB: 20*log10(speech_rms / noise_rms) when a pre-speech noise RMS exists,
+    /// else 0–40 dB from the energy fallback, or NaN for an utterance too short to estimate.
     pub snr_db: f32,
 }
 
@@ -359,35 +301,24 @@ static VOICE_PIPELINE: OnceLock<RwLock<VoicePipelineState>> = OnceLock::new();
 struct VoicePipelineState {
     enabled: bool,
     status: VoiceStatus,
-    /// An enrolment was requested while the recogniser was still loading: the pipeline starts it
-    /// as soon as the engine is ready. The listening tier is needed while this is set, so a clear
-    /// can never strand the enrolment it is waiting for.
     enrollment_start_pending: bool,
-    /// The enrolled prototype + calibration (schema 3). `None` before a successful enrollment.
+    /// The enrolled prototype + calibration (schema 3).
     enrollment: Option<WakeWordEnrollment>,
-    /// The stored enrolment came from the old encoder and the engine cannot score it: the toggle
-    /// is off and listening refuses until a new enrolment succeeds.
     enrollment_unusable: bool,
-    /// Per-utterance L2-normalized window embeddings collected during enrollment (one entry per
-    /// accepted utterance).
+    /// L2-normalized embeddings collected during enrollment, one per accepted utterance.
     enrollment_embeddings: Vec<Vec<f32>>,
-    /// Ambient non-wake-word chunks (pre-enrollment noise and inter-utterance silence), encoded at
-    /// finalization into real negative examples.
+    /// Ambient non-wake-word chunks, encoded at finalization into negative examples.
     negative_audio_chunks: Vec<Vec<f32>>,
-    /// Owner-negative chunks from Phase 3 (~15 s of VAD-positive general speech), embedded at
-    /// finalization; preserved across Full/Soft resets, cleared on Cancel.
+    /// Phase 3 owner-negative chunks, embedded at finalization; kept across Full/Soft resets,
+    /// cleared on Cancel.
     owner_negative_chunks: Vec<Vec<f32>>,
-    /// Whether Phase 2 finished (all [`NUM_ENROLLMENT_SAMPLES`] utterances in): the main loop reads
-    /// it to start the Phase 2→3 transition. Cleared on Cancel.
+    /// Whether Phase 2 finished: the main loop reads it for the Phase 2→3 transition.
     utterances_collected: bool,
-    /// Accepted utterances so far, read by the UI counter and the finalization trigger.
     enrolled_utterance_count: usize,
     cmd_tx: Option<mpsc::UnboundedSender<VoiceCommand>>,
 }
 
 impl VoicePipelineState {
-    /// Clear the enrollment accumulators (embeddings + counter); called on [`ResetLevel::Cancel`]
-    /// and by tests.
     fn reset_enrollment(&mut self) {
         self.enrollment_embeddings.clear();
         self.negative_audio_chunks.clear();
@@ -397,8 +328,8 @@ impl VoicePipelineState {
     }
 
     /// The status a stopped pipeline rests in: a refused enrolment outranks the switch, so the
-    /// re-enrolment message survives every stop. `when_enabled` is what an enabled pipeline shows
-    /// (listening, or a lost microphone); an off switch shows [`VoiceStatus::Disabled`].
+    /// re-enrolment message survives every stop. `when_enabled` is what an enabled pipeline shows:
+    /// listening, or a lost microphone.
     fn resting_status(&self, when_enabled: VoiceStatus) -> VoiceStatus {
         if self.enrollment_unusable {
             VoiceStatus::ReenrollRequired
@@ -419,10 +350,9 @@ pub enum VoiceCommand {
     RetryModelLoading,
     /// Start a recording from the composer mic button, pausing wake-word listening meanwhile.
     StartRecording,
-    /// Stop the recording in progress — whichever way it started — and transcribe it; the
-    /// transcript is published on [`RECORDING`] for the composer to send with its own content.
+    /// Stop the recording — whichever way it started — and transcribe it; the transcript is
+    /// published on [`RECORDING`].
     StopRecordingSend,
-    /// Stop the recording in progress and discard the captured audio.
     StopRecordingDiscard,
 }
 
@@ -458,55 +388,46 @@ pub fn get_status() -> VoiceStatus {
     voice_state().read().unwrap_poison().status.clone()
 }
 
-/// How the recording in progress started: one mechanism and one message either way, differing only
-/// in how it can end.
+/// How the recording in progress started: one mechanism either way, differing only in how it can
+/// end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordingOrigin {
-    /// Started from the composer mic button; only the composer controls end it.
     Button,
-    /// Started by the wake word; it also ends itself on silence.
     WakeWord,
 }
 
-/// Progress of a recording, delivered to the composer: whichever way it started, the composer
-/// owns the message it becomes, from the start until this resolves it.
+/// Progress of a recording, delivered to the composer, which owns the message it becomes.
 #[derive(Debug, Clone)]
 pub enum RecordingEvent {
     /// A wake-word recording began: the field belongs to the message it will become. A button
-    /// recording needs no event — the press opens the window itself. The composer drops a recording
-    /// that starts while an earlier message is committed: the two never share one window.
+    /// recording needs no event. The composer drops a recording that starts while an earlier
+    /// message is committed.
     Started,
-    /// Recording stopped, transcription starting: the composer takes the field content now, and the
-    /// message is in flight until the transcript joins it.
+    /// Recording stopped, transcription starting: the composer takes the field content now.
     Stopped,
-    /// The transcript, already carrying the spoken marker.
     Transcript(String),
     NoSpeech,
-    /// The recording produced no message; the notice says why and a composer holding a committed
-    /// message gives the field back.
+    /// The recording produced no message; the notice says why and a committed message's field comes
+    /// back.
     Failed(&'static str),
-    /// Nothing was recorded (no microphone, transcription unavailable): the composer window closes
-    /// and a message a press already committed goes out with the field's own content, the caller
-    /// having reported the reason.
+    /// Nothing was recorded (no microphone, transcription unavailable): the composer window closes.
     NotStarted,
 }
 
-/// Broadcast of recording progress, warmed from `main` before the iced app runs (like the other GUI
-/// senders): an uninitialized sender would end the composer subscription on its first poll.
+/// Broadcast of recording progress, warmed from `main` before the iced app runs: an uninitialized
+/// sender would end the composer subscription on its first poll.
 pub(crate) static RECORDING: OnceLock<broadcast::Sender<RecordingEvent>> = OnceLock::new();
 
 pub(crate) fn init_recording_tx() {
     RECORDING.get_or_init(|| broadcast::channel(16).0);
 }
 
-/// Publish recording progress; a no-op when the channel is not initialised (tests, headless).
 fn publish_recording(event: RecordingEvent) {
     if let Some(tx) = RECORDING.get() {
         let _ = tx.send(event);
     }
 }
 
-/// Broadcast a composer-facing notice in the admin conversation, as the pipeline failures do.
 pub(crate) async fn broadcast_notice(message: &str) {
     let user_name = crate::users::ADMIN_USER_NAME;
     let ws = crate::users::resolve_workspace_for_user_name(user_name).await;
@@ -523,10 +444,8 @@ pub(crate) async fn broadcast_notice(message: &str) {
     .await;
 }
 
-/// Notice for [`VoiceStatus::MicPermissionDenied`]: the fix is on the user side.
 const MIC_PERMISSION_NOTICE: &str = "Microphone permission denied — enable mic access to record";
 
-/// Notice when a recording held no speech and the field had nothing to send either.
 pub(crate) const NO_SPEECH_NOTICE: &str = "*Voice: no speech detected — recording discarded*";
 
 /// Notice when a transcript cannot be sent because its message never went out: the words exist
@@ -537,14 +456,12 @@ pub(crate) const VOICE_UNSENT_NOTICE: &str =
 pub(crate) const TRANSCRIPTION_FAILED_NOTICE: &str =
     "*Voice: transcription failed — the voice part was not sent and cannot be restored*";
 
-/// Window in which at most one voice notice of a class reaches the conversation. Each side keeps
-/// its own memory of the last one and they share this interval, so a rapid repeat cannot become a
-/// stream.
+/// Window in which at most one voice notice of a class reaches the conversation; both sides keep
+/// their own last one and share it, so a rapid repeat cannot become a stream.
 pub(crate) const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Best-effort reason a recording cannot start (None = allowed), mirroring the field guards in
-/// [`PipelineCtx::handle_start_button_recording`] for the GUI pre-flight toast; the pipeline stays
-/// authoritative and this can drift on transient transitions.
+/// [`PipelineCtx::handle_start_button_recording`]; the pipeline stays authoritative.
 #[must_use]
 pub fn recording_blocked_reason() -> Option<&'static str> {
     match get_status() {
@@ -556,8 +473,7 @@ pub fn recording_blocked_reason() -> Option<&'static str> {
         | VoiceStatus::WaitingForSilenceDuringEnrollment { .. }
         | VoiceStatus::EnrollingNegatives { .. } => Some("Voice enrollment is in progress"),
         VoiceStatus::MicPermissionDenied => Some(MIC_PERMISSION_NOTICE),
-        // MicDisconnected is not blocked: the pipeline re-opens the device by itself, and a
-        // recording-only press tries it now.
+        // MicDisconnected is not blocked: the pipeline re-opens the device by itself.
         _ => None,
     }
 }
@@ -590,8 +506,8 @@ fn set_resting_status(when_enabled: VoiceStatus) {
     set_status_and_notify(&mut state, status);
 }
 
-/// Write a new status, broadcasting [`RuntimeEvent::VoiceStatus`] only on a real change: enrollment
-/// variants update per sample and would otherwise emit continuously.
+/// Broadcast [`RuntimeEvent::VoiceStatus`] only on a real change: enrollment variants update per
+/// sample.
 fn set_status_and_notify(state: &mut VoicePipelineState, status: VoiceStatus) {
     if state.status != status {
         state.status = status;
@@ -610,8 +526,7 @@ fn set_enrollment(enrollment: WakeWordEnrollment) {
     state.enrollment_unusable = false;
 }
 
-/// Whether the stored enrolment is from the old encoder and cannot be scored: the toggle is off
-/// and listening refuses until the owner enrols again.
+/// Whether the stored enrolment is from the old encoder and cannot be scored.
 #[must_use]
 pub(crate) fn enrollment_unusable() -> bool {
     VOICE_PIPELINE
@@ -619,7 +534,6 @@ pub(crate) fn enrollment_unusable() -> bool {
         .is_some_and(|state| state.read().unwrap_poison().enrollment_unusable)
 }
 
-/// Mark the stored enrolment unusable and switch the wake toggle off.
 fn retire_enrollment() {
     let mut state = voice_state().write().unwrap_poison();
     state.enrollment = None;
@@ -628,8 +542,8 @@ fn retire_enrollment() {
     set_status_and_notify(&mut state, VoiceStatus::ReenrollRequired);
 }
 
-/// Queue a command, returning whether a pipeline is running to take it.  A no-op before the
-/// pipeline initialises — the GUI controls exist earlier and a press must not panic.
+/// Queue a command, returning whether a pipeline is running to take it. A no-op before the pipeline
+/// initialises.
 pub fn send_command(cmd: VoiceCommand) -> bool {
     let Some(state) = VOICE_PIPELINE.get() else {
         warn!("Voice pipeline not initialized — dropping command {cmd:?}");
@@ -642,8 +556,6 @@ pub fn send_command(cmd: VoiceCommand) -> bool {
     tx.send(cmd).is_ok()
 }
 
-/// Test seam: stand in for a running pipeline command receiver, so [`send_command`] reports its
-/// commands taken.
 #[cfg(test)]
 pub(crate) fn install_test_command_receiver() -> mpsc::UnboundedReceiver<VoiceCommand> {
     let _ = init_global();
@@ -652,11 +564,9 @@ pub(crate) fn install_test_command_receiver() -> mpsc::UnboundedReceiver<VoiceCo
     rx
 }
 
-/// Inner VAD check on an explicit detector with a configurable threshold —
-/// [`is_speech_with_threshold`] passes the shared detector with [`VAD_THRESHOLD`],
-/// [`enrollment_is_speech`] a context-local one so a mode transition cannot contaminate the
-/// enrollment decision. Every 256-sample chunk goes through the detector, even once speech is
-/// found, to keep its ring buffer and pre-emphasis state in sync with the stream.
+/// Inner VAD check on an explicit detector: [`is_speech_with_threshold`] passes the shared one with
+/// [`VAD_THRESHOLD`], [`enrollment_is_speech`] a context-local one so a mode transition cannot
+/// contaminate the decision.
 fn is_speech_with_detector(
     samples: &[f32],
     detector: &mut earshot::Detector,
@@ -668,9 +578,8 @@ fn is_speech_with_detector(
 
     let mut any_speech = false;
 
-    // Clamp samples to [-1, 1] before the detector: speech playback the microphone picks up
-    // and capture itself can overflow slightly, which trips earshot debug_assert! in debug
-    // builds.
+    // Clamp to [-1, 1] before the detector: playback and capture can overflow slightly, which trips
+    // earshot's debug_assert!.
     let clamp_frame = |frame: &[f32]| -> [f32; 256] {
         let mut clamped = [0.0f32; 256];
         for (i, &s) in frame.iter().enumerate() {
@@ -679,17 +588,16 @@ fn is_speech_with_detector(
         clamped
     };
 
-    // Process each complete 256-sample frame (Earshot requires exactly 256 at 16 kHz). Callers pass
-    // one [`HOP_LENGTH`] hop; longer slices are chunked so the detector sliding window stays in
-    // sync.
+    // Process each complete 256-sample frame (Earshot requires exactly 256 at 16 kHz); longer
+    // slices are chunked so the sliding window stays in sync.
     for chunk in samples.as_chunks::<256>().0 {
         if detector.predict_f32(&clamp_frame(chunk)) >= threshold {
             any_speech = true;
         }
     }
 
-    // Trailing partial frame (<256 samples): pad with silence rather than discard the tail of a
-    // short burst. Earshot rejects silence-padded frames as non-speech, so padding is safe.
+    // Trailing partial frame: pad with silence rather than drop the tail of a short burst. Earshot
+    // rejects silence-padded frames as non-speech.
     let remainder = samples.len() % 256;
     if remainder > 0 {
         let mut padded = [0.0f32; 256];
@@ -705,15 +613,12 @@ fn is_speech_with_detector(
     any_speech
 }
 
-/// VAD check at a configurable threshold: locks the global [`VAD_DETECTOR`].
 fn is_speech_with_threshold(samples: &[f32], threshold: f32) -> bool {
     let detector = VAD_DETECTOR.get_or_init(|| std::sync::Mutex::new(earshot::Detector::default()));
     let mut detector = detector.lock().unwrap_poison();
     is_speech_with_detector(samples, &mut detector, threshold)
 }
 
-/// Enrollment/negatives VAD decision: prefer the context-local detector so a mode transition
-/// cannot contaminate it; fall back to the global one when enrollment VAD is not initialised.
 fn enrollment_is_speech(
     enrollment_vad: &mut Option<earshot::Detector>,
     threshold: f32,
@@ -725,8 +630,8 @@ fn enrollment_is_speech(
     }
 }
 
-/// Reset the detector internal state (ring buffer, feature context) when the audio source changes,
-/// so stale context cannot contaminate a new stream.
+/// Reset the detector's internal state when the audio source changes, so stale context cannot
+/// contaminate a new stream.
 fn reset_vad() {
     if let Some(detector) = VAD_DETECTOR.get()
         && let Ok(mut d) = detector.lock()
@@ -735,22 +640,19 @@ fn reset_vad() {
     }
 }
 
-/// Why the microphone would not open. A device that is missing is retried by the pipeline; a
-/// refusal of access is not — only the owner can grant it.
+/// Why the microphone would not open. A missing device is retried; a refusal of access is not.
 struct MicOpenError {
-    /// The kind the OS reported; `None` when the host had no device to offer at all.
+    /// The kind the OS reported; `None` when the host had no device.
     kind: Option<cpal::ErrorKind>,
     err: anyhow::Error,
 }
 
 impl MicOpenError {
-    /// The host offered no input device: one may come back.
     fn missing(err: anyhow::Error) -> Self {
         Self { kind: None, err }
     }
 
-    /// A `cpal` failure, tagged with the step that failed: the loss is logged once, so that one
-    /// line has to say whether the config read, the stream build or `play()` was the step.
+    /// A `cpal` failure, tagged with the step that failed: the loss is logged once.
     fn from_cpal(step: &'static str, err: cpal::Error) -> Self {
         Self {
             kind: Some(err.kind()),
@@ -759,23 +661,16 @@ impl MicOpenError {
     }
 
     /// Whether the OS refused access to a device that is there — the one failure a retry cannot
-    /// change, because only the owner can grant it. cpal's unified kind is the actual-failure
-    /// signal, and every backend that can tell a refusal from absence reports it: ALSA and
-    /// PulseAudio map their access errors onto it, as does CoreAudio's `Unauthorized`, which is
-    /// what a macOS privacy refusal returns.
+    /// change. cpal's unified kind is the signal: ALSA and PulseAudio map their access errors onto
+    /// it, as does CoreAudio's `Unauthorized`.
     ///
-    /// CoreAudio reports its transient open failures (`NoConnection`, `FailedInitialization`, a
-    /// unit timeout) as `DeviceNotAvailable`, so that kind must never read as a refusal: latching
-    /// "permission denied" on a device that would have come back is the defect the re-open ladder
-    /// exists to fix. WASAPI has no mapping for a privacy refusal and reports `BackendError`; it
-    /// takes the retrying path, which recovers once access is granted. A denial a backend hides
-    /// behind a silent stream carries no error at all, so no kind can classify it.
+    /// CoreAudio reports transient open failures as `DeviceNotAvailable`, so that kind must never
+    /// read as a refusal — latching "permission denied" on a device that would come back is the
+    /// defect the ladder exists to fix.
     fn refused(&self) -> bool {
         matches!(self.kind, Some(cpal::ErrorKind::PermissionDenied))
     }
 
-    /// The row's wording for the failure: a refusal is its own state, a missing device is the
-    /// ladder's.
     fn status(&self) -> VoiceStatus {
         if self.refused() {
             VoiceStatus::MicPermissionDenied
@@ -791,9 +686,8 @@ impl std::fmt::Display for MicOpenError {
     }
 }
 
-/// Convert raw samples to mono f32 and send them to the pipeline in one pass, avoiding the
-/// intermediate `Vec<f32>` that convert-then-mono would allocate — this runs at audio interrupt
-/// frequency.  `T = f32` with the identity closure is the F32 path, handled identically.
+/// Convert raw samples to mono f32 and send them in one pass, avoiding the `Vec<f32>`
+/// convert-then-mono would allocate — this runs at audio interrupt frequency.
 fn convert_and_send_audio_to_pipeline<T, F>(
     tx: &mpsc::Sender<Vec<f32>>,
     data: &[T],
@@ -815,13 +709,11 @@ fn convert_and_send_audio_to_pipeline<T, F>(
     } else {
         super::util::resample_audio(&mono, sample_rate, SAMPLE_RATE)
     };
-    // Drop-newest when the bounded channel is full (see [`MIC_CHANNEL_CAPACITY`]).
     let _ = tx.try_send(resampled);
 }
 
-/// Error callback: report the error, and when no audio can be delivered any more report that on
-/// the stream's loss channel, which the pipeline answers by re-opening the device. The stream owns
-/// the channel (see [`Microphone`]), so a late report from a replaced stream dies with it.
+/// Error callback: report the error, and once no audio can be delivered report it on the loss
+/// channel, which the pipeline answers by re-opening the device.
 fn mic_error(err: &cpal::Error, lost_tx: &mpsc::UnboundedSender<()>) {
     error!("Microphone stream error: {err}");
     if crate::audio::is_device_loss(err.kind()) {
@@ -854,9 +746,8 @@ where
     )
 }
 
-/// An open microphone: the sample stream, the `cpal::Stream` driving it, and that stream loss
-/// reports — created, held and dropped together, so a loss report can only describe the microphone
-/// the pipeline currently owns.
+/// An open microphone: the sample stream, the `cpal::Stream` driving it, and its loss reports —
+/// created, held and dropped together.
 struct Microphone {
     rx: mpsc::Receiver<Vec<f32>>,
     lost_rx: mpsc::UnboundedReceiver<()>,
@@ -869,9 +760,8 @@ struct Microphone {
 }
 
 impl Microphone {
-    /// A microphone with no device behind it, for the pipeline's own paths: the stream is the only
-    /// part that needs hardware. Dropping the senders makes [`Self::next`] report it gone, which is
-    /// what a stream that never started looks like.
+    /// A microphone with no device behind it, for the pipeline's own paths: dropping the senders
+    /// makes [`Self::next`] report it gone.
     #[cfg(test)]
     fn fake() -> Self {
         let (_tx, rx) = mpsc::channel(1);
@@ -884,11 +774,10 @@ impl Microphone {
     }
 
     /// Await the next chunk of mono 16 kHz samples; `None` means the stream can no longer deliver
-    /// audio — its error callback reported the device gone, or it ended without saying why.
+    /// audio.
     async fn next(&mut self) -> Option<Vec<f32>> {
         tokio::select! {
             chunk = self.rx.recv() => chunk,
-            // `None` (the callback is gone) means the stream cannot report at all — same dead mic.
             _ = self.lost_rx.recv() => None,
         }
     }
@@ -951,9 +840,7 @@ fn start_microphone() -> Result<Microphone, MicOpenError> {
             sample_rate,
             |&s| (f32::from(s) / f32::from(u16::MAX)) * 2.0 - 1.0,
         ),
-        // The wider integer and double formats a host may default to — ALSA in particular
-        // offers I32 on some devices, and a device this build cannot convert is a microphone
-        // the owner cannot use.
+        // Wider formats a host may default to (ALSA offers I32); unconvertible = unusable mic.
         cpal::SampleFormat::I32 => build_int_stream::<i32, _>(
             &device,
             &stream_config,
@@ -981,8 +868,6 @@ fn start_microphone() -> Result<Microphone, MicOpenError> {
             sample_rate,
             |&s| s as f32,
         ),
-        // A device whose default format this build cannot convert is retried like any other
-        // failure: the default device (or its rate) may be exactly what changes.
         _ => Err(cpal::Error::with_message(
             cpal::ErrorKind::UnsupportedConfig,
             format!("Unsupported sample format: {:?}", config.sample_format()),
@@ -1006,8 +891,7 @@ fn start_microphone() -> Result<Microphone, MicOpenError> {
 }
 
 /// One recording into words: the samples the pipeline holds, read by the recogniser as they are —
-/// no temp file, no re-decode. The bound is the recogniser's own, shared with the enrichment path,
-/// so a recording up to the ten-minute cap cannot time out here.
+/// no temp file, no re-decode. The recogniser's own bound is shared with enrichment.
 async fn transcribe_audio(samples: &[f32]) -> Result<String> {
     crate::speech::transcribe_samples(
         samples.to_vec(),
@@ -1017,10 +901,8 @@ async fn transcribe_audio(samples: &[f32]) -> Result<String> {
     .await
 }
 
-/// Per-utterance quality score (0.0–1.0) from the raw audio, weighting duration (50%, in
-/// [400ms, 2000ms]), clipping (25%, penalised on any sample at i16::MAX) and SNR (25%).  SNR uses
-/// `noise_rms` — the real pre-speech floor captured from the raw ring — when present, else the
-/// energy-based heuristic.
+/// Per-utterance quality (0.0–1.0): duration (50%, in [400ms, 2000ms]), clipping (25%, penalised on
+/// any sample at i16::MAX) and SNR (25%, from `noise_rms` when present).
 #[expect(clippy::cast_precision_loss)]
 fn compute_utterance_quality(samples: &[f32], noise_rms: Option<f32>) -> UtteranceQuality {
     let duration_ms = samples_to_ms(samples.len(), SAMPLE_RATE);
@@ -1029,8 +911,8 @@ fn compute_utterance_quality(samples: &[f32], noise_rms: Option<f32>) -> Utteran
         .iter()
         .any(|&s| s.abs() >= ENROLLMENT_QUALITY_CLIPPING_THRESHOLD);
 
-    // With a real pre-speech noise RMS, the SNR is 20*log10(speech_rms / noise_rms); otherwise the
-    // energy-based heuristic measures speech dynamic range rather than true SNR.
+    // With a real pre-speech noise RMS the SNR is 20*log10(speech_rms / noise_rms); otherwise the
+    // heuristic measures dynamic range.
     let snr_db = if let Some(noise_rms) = noise_rms {
         let speech_rms = super::util::compute_rms(samples);
         if noise_rms > 1e-10 && speech_rms > noise_rms {
@@ -1042,8 +924,6 @@ fn compute_utterance_quality(samples: &[f32], noise_rms: Option<f32>) -> Utteran
         estimate_snr_energy(samples)
     };
 
-    // During collection, quality is duration + clipping + SNR.  Duration: 0.0 too short, 0.3 too
-    // long, ramping 0.6→1.0 in range.
     let duration_score = if duration_ms < ENROLLMENT_QUALITY_DURATION_MIN_MS {
         0.0
     } else if duration_ms > ENROLLMENT_QUALITY_DURATION_MAX_MS {
@@ -1055,12 +935,9 @@ fn compute_utterance_quality(samples: &[f32], noise_rms: Option<f32>) -> Utteran
 
     let clipping_score = if clipping_detected { 0.0 } else { 1.0 };
 
-    // SNR score: 0.0 at 0 dB, 1.0 at 20+ dB (with smooth ramp).
     let snr_score = if snr_db.is_finite() {
         (snr_db / 20.0).clamp(0.0, 1.0)
     } else {
-        // A failed SNR estimate (e.g. all silence) gets a moderate score — do not penalise the
-        // caller for an estimation limit.
         0.5
     };
 
@@ -1076,8 +953,7 @@ fn compute_utterance_quality(samples: &[f32], noise_rms: Option<f32>) -> Utteran
 }
 
 /// Energy-based SNR, no neural model: frames the audio into 512-sample windows, takes the top 40%
-/// RMS frames as speech and the bottom 40% as noise (the middle 20% is transition), and returns
-/// the ratio in dB clamped to [0, 40] to avoid extremes from synthetic signals.
+/// RMS frames as speech and the bottom 40% as noise, ratio in dB clamped to [0, 40].
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -1122,7 +998,6 @@ fn estimate_snr_energy(samples: &[f32]) -> f32 {
     snr.clamp(0.0, 40.0)
 }
 
-/// Guidance for the utterance at this 0-based index.
 #[must_use]
 pub fn enrollment_prompt_for_sample(sample: usize) -> &'static str {
     let mut cumulative = 0;
@@ -1135,19 +1010,15 @@ pub fn enrollment_prompt_for_sample(sample: usize) -> &'static str {
     "Say the wake word clearly"
 }
 
-/// Segmentation parameters for [`segment_utterances_by_vad`]: the four module constants that are
-/// identical at every call site, bundled so the signature has 3 parameters instead of 8.
 struct VadSegmentationConfig {
     frame_length: usize,
     hop_length: usize,
+    /// VAD-positive frames in a row that confirm sustained speech; at 1 the first one confirms,
+    /// like streaming detection.
     consecutive_required: usize,
-    /// Silence before an utterance ends ([`ENROLLMENT_SILENCE_THRESHOLD_SAMPLES`] ≈ 304 ms, aligned
-    /// to the streaming segment timeout).
     silence_threshold_samples: usize,
 }
 
-/// Default config for [`segment_utterances_by_vad`]: no context padding (matching streaming) and
-/// the [`ENROLLMENT_SILENCE_THRESHOLD_SAMPLES`] threshold aligned to [`SEGMENT_TIMEOUT_HOPS`].
 const DEFAULT_VAD_SEGMENTATION_CONFIG: VadSegmentationConfig = VadSegmentationConfig {
     frame_length: FRAME_LENGTH,
     hop_length: HOP_LENGTH,
@@ -1156,12 +1027,10 @@ const DEFAULT_VAD_SEGMENTATION_CONFIG: VadSegmentationConfig = VadSegmentationCo
 };
 
 /// Segment raw audio into utterances from per-frame VAD decisions, with the boundary algorithm of
-/// the enrollment streaming handler ([`handle_enrollment_audio`]). Pure with respect to VAD state —
-/// it never touches [`VAD_DETECTOR`]; the caller supplies one decision per `config.hop_length`
-/// frame. `config.consecutive_required` consecutive VAD-positive frames confirm sustained speech,
-/// then `config.silence_threshold_samples` of VAD-negative audio ends the utterance, which is
-/// emitted with internal state reset. No context padding, so segmentation matches streaming; the
-/// result is raw audio segments (**not** VAD-subsampled) in detection order.
+/// the enrollment streaming handler. Pure with respect to VAD state — it never touches
+/// [`VAD_DETECTOR`]; the caller supplies one decision per `config.hop_length` frame. The result is
+/// raw audio segments (**not** VAD-subsampled), with no context padding so segmentation matches
+/// streaming.
 fn segment_utterances_by_vad(
     raw_audio: &[f32],
     vad_decisions: &[bool],
@@ -1236,82 +1105,57 @@ fn segment_utterances_by_vad(
 
 enum StartAttempt {
     Started,
-    /// A recording was already running and owns the composer field: nothing is reported, so its
-    /// message is not closed by this press.
+    /// A recording was already running and owns the composer field: its message is not closed by
+    /// this press.
     AlreadyRecording,
-    /// Nothing is recording. The notice, when there is one, says why.
     Refused(Option<&'static str>),
 }
 
-/// The wake word's own pipeline state: the VAD capture, enrollment and the Phase 3 negative
-/// collection, plus the detector that owns the engine-side streaming wiring.
+/// The wake word's own pipeline state: VAD capture, enrollment, Phase 3 collection and the
+/// engine-side detector.
 struct Wake {
-    /// Wake-word recording: samples still to drop from the front before any reaches recognition
-    /// ([`POST_FIRE_DISCARD_SAMPLES`]); armed by the detection handoff.
     post_fire_discard_samples: usize,
-    /// Whether the retained part of the current wake-word recording held speech, by the same
-    /// per-chunk VAD detection uses. A recording with none delivers nothing.
+    /// Whether the retained part of the recording held speech; a recording with none delivers
+    /// nothing.
     recording_had_speech: bool,
     frame_vad: Vec<bool>,
     frame_raw_audio: Vec<f32>,
-    /// Utterances already emitted by [`segment_utterances_by_vad`]: reset across sessions, kept
-    /// within one so the function can run over the whole buffer each call.
+    /// Utterances already emitted by [`segment_utterances_by_vad`], kept across calls within a
+    /// session.
     emitted_utterances: usize,
     utterance_had_speech: bool,
-    /// Enrollment silence duration in samples (sample-based, so load cannot drift it).
     utterance_silence_samples: usize,
-    /// Consecutive non-VAD frames during enrollment, for the "speak louder" warning.
     enrollment_no_speech_frame_count: usize,
-    /// Consecutive VAD-positive frames for sustained-speech confirmation — accumulation starts at
-    /// the first one ([`ENROLLMENT_VAD_CONSECUTIVE_REQUIRED`] = 1), like streaming detection.
     vad_positives_in_a_row: usize,
-    /// VAD threshold for the current mode, unified to [`VAD_THRESHOLD`].
     vad_threshold: f32,
-    /// Earshot detector for enrollment mode. The global [`VAD_DETECTOR`] keeps continuous
-    /// noise-floor and ring-buffer state across the live stream, so enrollment uses its own
-    /// instance to prevent mode-transition contamination: `None` outside enrollment, set to
-    /// `Some(earshot::Detector::default())` from start to end or cancel.
+    /// Earshot detector for enrollment mode, so a mode transition cannot contaminate the global
+    /// [`VAD_DETECTOR`]: `None` outside enrollment.
     enrollment_vad: Option<earshot::Detector>,
-    /// Raw audio ring for wake-word detection, capped at [`AUDIO_BUFFER_MAX`] and walked by the VAD
-    /// loop via [`Wake::vad_cursor`].
     audio_buffer: Vec<f32>,
-    /// Samples at the FRONT of [`Wake::audio_buffer`] already consumed: the loop advances this
-    /// cursor instead of draining, so the ring keeps the whole trailing window even after every
-    /// frame was checked.
+    /// Samples at the front of [`Wake::audio_buffer`] already consumed: the loop advances this
+    /// cursor instead of draining, so the trailing window survives.
     vad_cursor: usize,
-    /// Consecutive VAD-negative hops since the last positive frame; at [`SEGMENT_TIMEOUT_HOPS`]
-    /// (~300 ms) the per-segment detection state resets.
     segment_silence_hops: usize,
-    /// The live detector for the active enrolment: the gated window, the paired encoder passes,
-    /// the rolling score, the adaptive threshold, the segment clock and the cooldown. `None`
-    /// before an enrolment the engine can score.
+    /// The live detector for the active enrolment: gated window, paired encoder passes, rolling
+    /// score, adaptive threshold, segment clock and cooldown.
     detector: Option<WakeDetector>,
-    /// Completed enrollment utterances awaiting the main loop, which pops one per tick and runs
-    /// [`handle_enrollment_sample`].  A queue rather than a single `Option`, so several utterances
-    /// completing within one mic frame are all preserved.
+    /// Completed utterances awaiting the main loop, one per tick. A queue, so several completing
+    /// within one mic frame are all kept.
     enrollment_pending: VecDeque<Vec<f32>>,
-    /// Pre-speech noise RMS captured at the first sustained speech, from the raw audio ring so the
-    /// SNR reflects the true room floor; consumed and reset to `None` by
-    /// [`handle_enrollment_sample`].
+    /// Pre-speech noise RMS from the raw ring, so the SNR reflects the true room floor; reset to
+    /// `None` by [`handle_enrollment_sample`].
     noise_rms_estimate: Option<f32>,
-    /// Phase 3 audio buffer, kept apart from the Phase 2 `audio_buffer` so they cannot interfere.
+    /// Phase 3 audio, kept apart from the Phase 2 `audio_buffer` so they cannot interfere.
     phase3_audio_buf: Vec<f32>,
-    /// Phase 3 silence tracking, on [`ENROLLMENT_SILENCE_THRESHOLD_SAMPLES`] like enrollment
-    /// utterance end, to detect chunk boundaries.
     phase3_silence_samples: usize,
-    /// VAD-positive speech samples in Phase 3: every VAD-positive hop contributes exactly
-    /// [`HOP_LENGTH`], once (see [`Wake::phase3_processed`]).  At
-    /// `SAMPLE_RATE * NEGATIVES_TARGET_SECONDS` the phase completes and finalization starts.
+    /// VAD-positive speech samples in Phase 3: every positive hop contributes exactly
+    /// [`HOP_LENGTH`], once.
     negatives_speech_samples: usize,
-    /// Watermark into [`Wake::phase3_audio_buf`]: samples already fed to the VAD, which resumes
-    /// here on the next chunk so each hop reaches the stateful detector exactly once. Without it an
-    /// un-drained buffer re-processes and re-counts every prior frame per chunk — the quadratic
-    /// counter defect.
+    /// Watermark into [`Wake::phase3_audio_buf`]: samples already fed to the VAD, so each hop
+    /// reaches the detector exactly once — without it an un-drained buffer re-counts every prior
+    /// frame per chunk.
     phase3_processed: usize,
-    /// Wall-clock start of Phase 3, for the [`PHASE3_TIMEOUT_SECS`] finalize-anyway timeout.
     phase3_start_time: Option<Instant>,
-    /// Non-VAD audio during enrollment (pre-speech ambient noise, inter-utterance silence), saved
-    /// as a negative example at speech onset.
     negative_audio_buf: Vec<f32>,
 }
 
@@ -1344,7 +1188,6 @@ impl Wake {
         }
     }
 
-    /// Build the detector for the active enrolment, if the engine can score one.
     fn rebuild_detector(&mut self) {
         self.detector = get_enrollment()
             .filter(WakeWordEnrollment::usable)
@@ -1352,12 +1195,11 @@ impl Wake {
     }
 }
 
-/// The microphone's first re-open after a loss, and every later one while it stays away; the
-/// ladder's promise is in [`crate::audio::reopen`].
+/// The microphone's first re-open after a loss, and every later one while it stays away; see
+/// [`crate::audio::reopen`].
 const MIC_RETRY_FIRST: Duration = Duration::from_secs(2);
 const MIC_RETRY_INTERVAL: Duration = Duration::from_secs(4);
 
-/// What a test's queued microphone open answers.
 #[cfg(test)]
 type MicOpenAnswer = Box<dyn FnOnce() -> Result<Microphone, MicOpenError>>;
 
@@ -1365,45 +1207,31 @@ type MicOpenAnswer = Box<dyn FnOnce() -> Result<Microphone, MicOpenError>>;
 struct PipelineCtx {
     mic: Option<Microphone>,
     is_listening: bool,
-    /// The re-open ladder of a lost microphone; armed, it also owns the status row, which then
-    /// belongs to the loss rather than to the model state.
+    /// The re-open ladder; armed, it also owns the status row, which belongs to the loss rather
+    /// than the model state.
     mic_ladder: Reopen,
-    /// Test-only: what the next microphone open answers instead of touching a device.
     #[cfg(test)]
     mic_open: Option<MicOpenAnswer>,
-    /// The recording in progress: the mic button and the wake word share one mechanism, differing
-    /// only in how it can end.
     recording: Option<RecordingOrigin>,
-    /// Whether wake-word listening resumes when the current recording ends — set when the wake-word
-    /// mic was running, or the switch is on, so a recording never leaves voice stopped while the
-    /// switch shows it on.
+    /// Whether wake-word listening resumes when the current recording ends, so a recording never
+    /// leaves voice stopped while the switch shows it on.
     resume_listening_after_recording: bool,
     command_buffer: Vec<f32>,
-    /// Silence by audio sample count, not wall-clock, so load and processing delays cannot skew the
-    /// cutoff.
+    /// Silence by sample count, not wall-clock, so load cannot skew the cutoff.
     silence_sample_count: usize,
     wake: Wake,
     enrollment_mode: bool,
     auto_start_pending: bool,
-    /// Last automatic retry time, debouncing the retry path against the 1-second tick while a
-    /// loader sits in [`ModelState::Failed`].
     last_model_retry: Option<Instant>,
-    /// Actively collecting owner-negative general speech (Phase 3); set by
-    /// `transition_to_phase3()` once the ten wake-word utterances are done.
     collecting_negatives: bool,
-    /// Timestamp until which Error→Listening is suppressed, set after transcription failures.
     refractory_until: Option<Instant>,
     last_voice_notice_time: Option<Instant>,
-    /// Remaining automatic retry cycles ([`MAX_AUTO_MODEL_RETRY_CYCLES`]), consumed only when the
-    /// self-healing path retries; the explicit GUI retry bypasses the budget.
     auto_model_retries_left: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResetLevel {
     Full,
-    /// The wake word's lighter reset: keeps the VAD continuity and the cooldown a detection
-    /// handoff must not lose.
     Soft,
     Cancel,
 }
@@ -1431,8 +1259,8 @@ impl PipelineCtx {
         }
     }
 
-    /// Full reset while preserving [`auto_start_pending`], which the reset clears but a pending
-    /// wake-word auto-start must survive the recording-only-mic lifecycle.
+    /// Full reset preserving [`auto_start_pending`], which the reset clears but a pending
+    /// auto-start must survive.
     fn full_reset_preserving_auto_start(&mut self) {
         let auto_start = self.auto_start_pending;
         self.reset_pipeline_state(ResetLevel::Full);
@@ -1441,10 +1269,7 @@ impl PipelineCtx {
 
     /// Take what a wake-word recording captured and end it: the audio and whether anything was
     /// said. Every stop path goes through here so the order cannot be lost — the silence flag is
-    /// read before the end clears it, the buffer is taken before the reset drops it. Soft drops the
-    /// recording and detection buffers while preserving VAD continuity, `vad_threshold` and the
-    /// cooldown timestamp, so the trigger cannot immediately re-fire. The caller owns the status
-    /// (Listening after a normal end, Enrolling after an aborted recording).
+    /// read before the end clears it, the buffer is taken before the reset drops it.
     fn take_wake_recording(&mut self) -> (Vec<f32>, bool) {
         let had_speech = self.wake.recording_had_speech;
         let cmd_buf = std::mem::take(&mut self.command_buffer);
@@ -1453,42 +1278,34 @@ impl PipelineCtx {
         (cmd_buf, had_speech)
     }
 
-    /// Drop a wake-word recording's buffers while keeping VAD continuity, and play the end cue its
-    /// stop owes.
     fn end_wake_state(&mut self) {
         self.reset_pipeline_state(ResetLevel::Soft);
         cue::play(Cue::End);
     }
 
-    /// End an enrollment attempt — completed, cancelled, failed in finalization, or cut short by a
-    /// lost microphone. Cancel is the only level that clears the global accumulators, and it also
-    /// clears `collecting_negatives`: those are what the Phase 2→3 and 3→4 gates read. The VAD is
-    /// left alone, so its noise-floor estimate carries into detection; the caller owns the status.
+    /// End an enrollment attempt. Cancel is the only level that clears the global accumulators, and
+    /// it also clears `collecting_negatives`, which the Phase 2→3 and 3→4 gates read.
     fn end_enrollment_attempt(&mut self) {
         self.reset_pipeline_state(ResetLevel::Cancel);
         self.enrollment_mode = false;
     }
 
-    /// Parameterised reset. It only clears state and never publishes an outcome — a caller ending a
-    /// recording reports that itself ([`Self::abandon_recording`]) in wording matching what
-    /// happened. Audio buffers, counters, enrollment state and the Phase 3 fields clear at every
-    /// level, and the enrollment VAD is dropped so modes cannot contaminate each other. Soft keeps
-    /// the VAD state, `vad_threshold`, the detector's adaptive state and cooldown,
-    /// `auto_start_pending`, the running recording and `resume_listening_after_recording`; Full
-    /// clears the cooldown and `auto_start_pending` and drops the recording, and both Full and
-    /// Cancel reset the VAD and the detector's adaptive state. Cancel also clears the global
-    /// enrollment accumulators. `reset_vad()` runs on Full only. `refractory_until`, the notice and
-    /// retry stamps, `mic`, `is_listening` and `enrollment_mode` are never touched.
+    /// Parameterised reset: clears state and never publishes an outcome — the caller reports that
+    /// itself ([`Self::abandon_recording`]). Every level clears the audio buffers, counters,
+    /// enrollment state and Phase 3 fields, and drops the enrollment VAD so modes cannot
+    /// contaminate each other. Soft keeps the VAD state, `vad_threshold`, the detector's adaptive
+    /// state and cooldown, `auto_start_pending`, the running recording and
+    /// `resume_listening_after_recording`; Full also clears the cooldown and `auto_start_pending`
+    /// and drops the recording; Cancel also clears the global enrollment accumulators.
+    /// `refractory_until`, the notice and retry stamps, `mic`, `is_listening` and `enrollment_mode`
+    /// are never touched.
     fn reset_pipeline_state(&mut self, level: ResetLevel) {
         self.command_buffer.clear();
         self.silence_sample_count = 0;
         self.collecting_negatives = false;
-        // The wake word's buffers, counters and detection state are its own half of the reset.
         self.reset_wake_word_state(level);
     }
 
-    /// The wake word's half of [`Self::reset_pipeline_state`]: audio rings, detection and
-    /// enrollment state, and the Phase 3 fields, at the level the caller asked for.
     fn reset_wake_word_state(&mut self, level: ResetLevel) {
         self.wake.audio_buffer.clear();
         self.wake.vad_cursor = 0;
@@ -1517,8 +1334,8 @@ impl PipelineCtx {
         self.wake.enrollment_vad = None;
 
         match level {
-            // Soft keeps the adaptive state and the cooldown; it clears the rolling-window state so
-            // stale scores cannot cross utterances (Soft runs on the detection→recording handoff).
+            // Soft keeps the adaptive state and the cooldown; it clears the rolling window so stale
+            // scores cannot cross utterances.
             ResetLevel::Soft => {
                 if let Some(detector) = &mut self.wake.detector {
                     detector.soft_reset();
@@ -1545,10 +1362,8 @@ impl PipelineCtx {
     }
 
     /// Check the refractory period and return to [`VoiceStatus::Listening`] once it has elapsed;
-    /// called once per main-loop iteration. After a transcription failure the 3-second period
-    /// prevents immediate re-triggering. No transition while a recording runs (a concurrent error
-    /// path already started one) or when the pipeline stopped listening (the microphone is gone,
-    /// and the Error came from elsewhere).
+    /// called once per main-loop iteration. No transition while a recording runs or when the
+    /// pipeline stopped listening.
     fn check_refractory_period(&mut self) {
         if let Some(refractory_until) = self.refractory_until
             && Instant::now() >= refractory_until
@@ -1563,7 +1378,6 @@ impl PipelineCtx {
         }
     }
 
-    /// Whether [`NOTICE_INTERVAL`] has elapsed since `last` (true when nothing was sent yet).
     fn should_send_rate_limited(last: Option<Instant>) -> bool {
         last.is_none_or(|t| t.elapsed() >= NOTICE_INTERVAL)
     }
@@ -1572,8 +1386,6 @@ impl PipelineCtx {
         Self::should_send_rate_limited(self.last_voice_notice_time)
     }
 
-    /// Broadcast a rate-limited notice: the pipeline's own report for a recording that could not
-    /// start.
     async fn broadcast_voice_notice(&mut self, msg: &str) {
         if !self.should_send_voice_notice() {
             return;
@@ -1582,8 +1394,8 @@ impl PipelineCtx {
         broadcast_notice(msg).await;
     }
 
-    /// Demand the listening tier — a start is what loads it, so nothing else preloads it — and show
-    /// the load in the row, unless a lost microphone owns the row.
+    /// Demand the listening tier — a start is what loads it — and show the load in the row, unless
+    /// a lost microphone owns it.
     fn demand_encoder(&self) {
         crate::speech::spawn_listening_init();
         if !self.mic_recovery_armed() && crate::speech::is_listening_loading() {
@@ -1592,22 +1404,22 @@ impl PipelineCtx {
     }
 
     fn handle_start_listening(&mut self) {
-        // While the composer's own recording runs, defer wake-word listening until it ends (mutual
-        // exclusion); the resume flag makes `end_button_recording` start listening afterwards.
+        // While the composer's own recording runs, defer wake-word listening until it ends; the
+        // resume flag starts it afterwards.
         if self.recording == Some(RecordingOrigin::Button) {
             self.resume_listening_after_recording = true;
             info!("Voice pipeline: start_listening deferred until the recording ends");
             return;
         }
         // Defense in depth: voice may have been disabled between sending and processing the
-        // command, as the guard in handle_start_enrollment.
+        // command.
         if !is_enabled() {
             self.auto_start_pending = false;
             warn!("Ignoring start_listening — voice assistant is disabled");
             return;
         }
         // An enrolment from the old encoder cannot be scored: the toggle is off, and turning it on
-        // goes back to the re-enrolment message instead of opening the microphone.
+        // goes back to the re-enrolment message.
         if enrollment_unusable() {
             self.auto_start_pending = false;
             set_enabled(false);
@@ -1615,9 +1427,8 @@ impl PipelineCtx {
         }
         if !crate::speech::is_listening_loaded() {
             // The listening tier is still loading — mark pending so check_auto_start retries when
-            // it is ready. A previously failed load (ModelError trap) is retried immediately, so
-            // the user need not restart the app. Nothing preloads the tier, so a start is also what
-            // demands it — including a tier that was released for being idle.
+            // it is ready. A failed load is retried immediately, and nothing preloads the tier, so
+            // a start is also what demands it.
             self.demand_encoder();
             if crate::speech::is_listening_failed() {
                 warn!("The recogniser previously failed — triggering retry...");
@@ -1634,11 +1445,9 @@ impl PipelineCtx {
         }
     }
 
-    /// Open the microphone for a session (wake-word listening or enrolment). A recording cannot
-    /// coexist with a session, so it is reported lost first (`notice` says why); then the
-    /// per-stream state and the old stream go before the new one opens — one input at a time — and
-    /// the cue device warms while nothing is recorded. The caller writes the status; on failure
-    /// [`Self::mic_open_failed`] owns the ladder.
+    /// Open the microphone for a session. A recording cannot coexist with one, so it is reported
+    /// lost first; then the old stream goes before the new one opens. The caller writes the status;
+    /// on failure [`Self::mic_open_failed`] owns the ladder.
     fn open_session_microphone(&mut self, notice: &'static str) -> Result<(), MicOpenError> {
         self.abandon_recording(notice);
         self.reset_pipeline_state(ResetLevel::Full);
@@ -1646,14 +1455,12 @@ impl PipelineCtx {
         let mic = self.open_microphone()?;
         self.adopt_microphone(mic);
         self.is_listening = true;
-        // A cold cue open on the detection path would delay the start cue past the opening
-        // the recording discards, leaking it into recognized audio.
+        // A cold cue open on the detection path would delay the start cue past the opening the
+        // recording discards, leaking it into recognized audio.
         output::warm_up();
         Ok(())
     }
 
-    /// Open the default input device — or, under test, answer with the queued result, so the
-    /// pipeline's own paths can be driven without hardware.
     #[cfg_attr(
         not(test),
         expect(clippy::unused_self, reason = "the receiver holds the test seam")
@@ -1666,15 +1473,11 @@ impl PipelineCtx {
         start_microphone()
     }
 
-    /// Take a freshly opened device as the pipeline's own: whatever the ladder was waiting for has
-    /// arrived.
     fn adopt_microphone(&mut self, mic: Microphone) {
         self.mic = Some(mic);
         self.mic_ladder.clear();
     }
 
-    /// Open the session microphone and write its outcome: listening, or the failure's own row,
-    /// with the ladder taking over from there. The caller's own log line says which start this was.
     fn open_listening(&mut self, notice: &'static str) -> bool {
         match self.open_session_microphone(notice) {
             Ok(()) => {
@@ -1689,10 +1492,9 @@ impl PipelineCtx {
         }
     }
 
-    /// Record a microphone that would not open: a refusal ends the ladder and keeps its own
-    /// wording, anything else arms or advances the ladder. The caller writes the returned status —
-    /// an automatic re-open must never overwrite the resting status the switch left behind, while
-    /// an enrolment the owner asked for reports its own failure.
+    /// Record a microphone that would not open: a refusal ends the ladder, anything else arms or
+    /// advances it. An automatic re-open must never overwrite the resting status the switch left
+    /// behind.
     fn mic_open_failed(&mut self, err: &MicOpenError) -> VoiceStatus {
         if err.refused() {
             // Only the owner can grant access: a retry would only repeat the answer.
@@ -1704,8 +1506,7 @@ impl PipelineCtx {
         err.status()
     }
 
-    /// Record a microphone that is gone: the ladder re-opens it while the switch is on. The log
-    /// carries the transition — lost, recovered — never the attempts that keep failing.
+    /// Record a lost microphone; only the transition is logged, never the failing attempts.
     fn note_microphone_lost(&mut self, reason: impl std::fmt::Display) {
         if self.mic_ladder.armed() {
             self.mic_ladder.note_lost();
@@ -1722,9 +1523,8 @@ impl PipelineCtx {
         self.mic_ladder.armed()
     }
 
-    /// Whether the ladder may re-open the device now: it is armed and due, nothing else owns the
-    /// microphone, and the wake word's tier is loaded — the re-open exists to feed the wake word,
-    /// so a load still in flight postpones it instead of failing it.
+    /// Whether the ladder may re-open the device now: armed and due, nothing else owns the
+    /// microphone, and the wake word's tier is loaded.
     fn mic_recovery_ready(&self) -> bool {
         self.mic_ladder.due()
             && !self.is_listening
@@ -1735,7 +1535,7 @@ impl PipelineCtx {
     }
 
     /// Re-open the microphone once the ladder is due. The switch is the owner's: off means nothing
-    /// retries, whatever the ladder still holds.
+    /// retries.
     fn check_mic_recovery(&mut self) {
         if !is_enabled() {
             self.mic_ladder.clear();
@@ -1750,17 +1550,13 @@ impl PipelineCtx {
     }
 
     /// Tear down the open microphone and the per-stream pipeline state. The caller owns the
-    /// resulting status: [`VoiceStatus::Disabled`] on an explicit stop or a loss with the switch
-    /// off, [`VoiceStatus::MicDisconnected`] when the device disappeared while voice was on. An
-    /// in-progress recording is reported to the composer as lost, with `notice` saying why.
+    /// resulting status; an in-progress recording is reported lost, with `notice` saying why.
     fn teardown_microphone(&mut self, notice: &'static str) {
-        // The recording is abandoned here, wake-word one included: its end cue and state clear
-        // belong to the helper, which is a no-op when nothing records.
+        // The recording is abandoned here, wake-word one included.
         self.abandon_recording(notice);
-        // Full reset: the mic stream is torn down, so the old VAD state no longer represents the
-        // next acoustic environment. Global enrollment accumulators are deliberately
-        // preserved here — toggle-off/on keeps mid-enrollment progress — so a caller that must end
-        // an attempt cancels it explicitly.
+        // Full reset: the old VAD state no longer represents the next acoustic environment. Global
+        // enrollment accumulators are deliberately preserved — toggle-off/on keeps mid-enrollment
+        // progress.
         self.reset_pipeline_state(ResetLevel::Full);
         self.is_listening = false;
         self.enrollment_mode = false;
@@ -1771,22 +1567,18 @@ impl PipelineCtx {
     /// Stop the microphone — the wake word's — and tear down pipeline state.
     fn handle_stop_listening(&mut self) {
         set_enrollment_start_pending(false);
-        // The switch is off: nothing re-opens the device from here on.
         self.mic_ladder.clear();
         self.teardown_microphone("*Voice: recording discarded — voice assistant turned off*");
         set_resting_status(VoiceStatus::Disabled);
         info!("Voice pipeline: stopped listening");
     }
 
-    /// Handle the microphone becoming unavailable (unplugged, host gone, stream invalidated),
-    /// reported by the stream itself. Everything it was doing ends: an in-progress recording —
-    /// wake-word one, end cue included — is discarded, and an enrollment attempt is abandoned with
-    /// everything it collected dropped, so its gates cannot complete it later. The ladder then
-    /// re-opens the device while the switch is on.
+    /// Handle the microphone becoming unavailable: an in-progress recording is discarded, an
+    /// enrollment attempt abandoned with everything it collected dropped, and the ladder re-opens
+    /// the device while the switch is on.
     fn handle_microphone_lost(&mut self) {
         // A loss during an enrolment attempt is the device's problem, so it is reported as such
-        // rather than hidden behind the refusal resting state; the re-enrol button stays available
-        // either way.
+        // rather than hidden behind the refusal state.
         let enrolling = self.enrollment_mode;
         set_enrollment_start_pending(false);
         self.end_enrollment_attempt();
@@ -1800,11 +1592,10 @@ impl PipelineCtx {
     }
 
     /// Start an enrollment, aborting the recording it cannot coexist with. The recogniser is
-    /// demanded here when it is not loaded yet — the re-enrolment path has the wake toggle off, so
-    /// no listening start has asked for it — and the enrollment begins as soon as it is ready.
+    /// demanded here when not loaded yet — the re-enrolment path has the toggle off.
     fn handle_start_enrollment(&mut self) {
-        // A listening session already implies a loaded listening tier; only the re-enrolment path
-        // (toggle off, no listening session) has to demand and wait for it.
+        // Only the re-enrolment path (toggle off, no listening session) has to demand and wait for
+        // the tier.
         if !crate::speech::is_listening_loaded() && !self.is_listening {
             set_enrollment_start_pending(true);
             self.demand_encoder();
@@ -1816,20 +1607,17 @@ impl PipelineCtx {
         set_enrollment_start_pending(false);
     }
 
-    /// The enrollment itself, once the recogniser is ready.
     fn begin_enrollment(&mut self) {
         // The re-enrolment path has no listening session: open the microphone for the enrollment
-        // alone, and the end of the attempt closes it again while the toggle is off. A listening
-        // session already owns the microphone, so only the recording it cannot coexist with is
-        // abandoned there: the router gives enrollment priority, so that buffer would starve (its
-        // auto-send cap never fires) and later resume as garbage. Abandoning it also ends a
-        // wake-word recording cue.
+        // alone. A listening session already owns it, so only the recording it cannot coexist with
+        // is abandoned — the router gives enrollment priority, so that buffer would starve and
+        // later resume as garbage.
         if !self.is_listening {
             if let Err(e) =
                 self.open_session_microphone("*Voice: recording discarded — enrollment started*")
             {
                 // An enrolment is the owner's own action, so its failure is reported even with the
-                // switch off — the re-enrolment path runs with it off.
+                // switch off.
                 set_status(self.mic_open_failed(&e));
                 return;
             }
@@ -1837,9 +1625,8 @@ impl PipelineCtx {
             warn!("Aborting the recording — enrollment started");
         }
 
-        // Resume existing progress if there is any (an interrupted session keeps its global
-        // embeddings). Starting fresh clears stale buffers at Cancel level, preserving VAD
-        // continuity — same mic stream, same acoustic environment.
+        // Resume existing progress if there is any; starting fresh clears stale buffers at Cancel
+        // level, preserving VAD continuity.
         let existing_utterances = voice_state()
             .read()
             .unwrap_poison()
@@ -1855,10 +1642,8 @@ impl PipelineCtx {
         }
 
         self.enrollment_mode = true;
-        // A separate VAD detector for this session, so modes cannot contaminate each other.
         self.wake.enrollment_vad = Some(earshot::Detector::default());
-        // `vad_threshold` is intentionally not changed: it stays [`VAD_THRESHOLD`] (0.5) in both
-        // modes.
+        // `vad_threshold` stays [`VAD_THRESHOLD`] (0.5) in both modes.
         set_status(VoiceStatus::Enrolling {
             sample: existing_utterances,
             total: NUM_ENROLLMENT_SAMPLES,
@@ -1885,14 +1670,13 @@ impl PipelineCtx {
         info!("Voice pipeline: enrollment cancelled");
     }
 
-    /// Tear the microphone down without owning the status: the caller decides what the owner sees.
     fn stop_microphone(&mut self) {
         self.teardown_microphone("*Voice: recording discarded — enrollment ended*");
     }
 
-    /// Phase 2 → Phase 3, when `utterances_collected` and not yet `collecting_negatives`.  The VAD
-    /// threshold is already unified, so nothing switches; stale pending utterances are drained, the
-    /// negative buffer and silence counters cleared, and the Phase 3 flags set.
+    /// Phase 2 → Phase 3, when `utterances_collected` and not yet `collecting_negatives`: drain
+    /// stale pending utterances, clear the negative buffer and silence counters, set the Phase 3
+    /// flags.
     fn transition_to_phase3(&mut self) {
         if !self.wake.enrollment_pending.is_empty() {
             warn!(
@@ -1929,25 +1713,18 @@ impl PipelineCtx {
     }
 
     /// Start a recording from the composer mic button. The composer opened its message window on
-    /// the press, so a start that does not take closes it again — the field is never held by a
-    /// recording that does not exist. Wake-word detection pauses for the recording (audio routes to
-    /// [`handle_button_recording_audio`]) and resumes as `resume_listening_after_recording`
-    /// decides. None of it needs the wake-word assistant: the microphone starts on demand and the
-    /// recogniser is not a prerequisite (it loads on use), so a press is recorded even as its first
-    /// load begins. Returns the notice when the on-demand mic could not start, `None` otherwise.
+    /// the press, so a start that does not take closes it again. Returns the notice when the mic
+    /// could not start.
     fn handle_start_button_recording(&mut self) -> Option<&'static str> {
         match self.try_start_button_recording() {
             StartAttempt::Started | StartAttempt::AlreadyRecording => None,
             StartAttempt::Refused(notice) => {
-                // The composer opened its message window on the press; a start that did not take
-                // closes it, or the field waits for a message that never comes.
                 publish_recording(RecordingEvent::NotStarted);
                 notice
             }
         }
     }
 
-    /// [`Self::handle_start_button_recording`] without the composer hand-off.
     fn try_start_button_recording(&mut self) -> StartAttempt {
         if self.recording.is_some() {
             // A running recording owns the composer field: this press leaves that window alone.
@@ -1959,10 +1736,8 @@ impl PipelineCtx {
             return StartAttempt::Refused(None);
         }
         // A recogniser that failed to load is the one case a recording cannot end well: start the
-        // load again and say that. The full engine is what transcribes the recording, so its state
-        // is the one that matters here — the listening tier's is the wake word's. The refusal
-        // itself carries the reason; the footer is left to the wake word's status, which recovers
-        // on its own.
+        // load again and say that. The full engine transcribes the recording, so its state is the
+        // one that matters here.
         if crate::speech::is_transcriber_failed() {
             warn!("Cannot start a voice recording — the local speech model failed to load");
             crate::speech::retry_transcription();
@@ -1970,9 +1745,8 @@ impl PipelineCtx {
                 "Voice unavailable — the local speech model failed to load; retrying it",
             ));
         }
-        // Recording needs no recogniser — transcription loads it on use and waits (see
-        // `speech::transcribe_samples`) — so asking for it here is what lets the load overlap the
-        // recording instead of answering the first press with a wait.
+        // Recording needs no recogniser — transcription loads it on use — so asking for it here
+        // lets the load overlap the recording.
         demand_transcriber();
 
         if self.mic.is_none() {
@@ -1981,8 +1755,7 @@ impl PipelineCtx {
                 Ok(mic) => self.adopt_microphone(mic),
                 Err(e) => {
                     // Say why the microphone is unavailable; with the mic still gone the attempt
-                    // leaves that state standing rather than doing nothing. The row is the
-                    // resting one, so the switch going off mid-open is not overridden here.
+                    // leaves that state standing.
                     let notice = if e.refused() {
                         MIC_PERMISSION_NOTICE
                     } else {
@@ -1994,9 +1767,8 @@ impl PipelineCtx {
             }
         }
 
-        // Resume wake-word listening after the recording whenever the switch is on — not only when
-        // the wake-word mic was already running, since the mic may have been opened just for this
-        // recording
+        // Resume wake-word listening afterwards whenever the switch is on — not only when the
+        // wake-word mic was already running.
         self.resume_listening_after_recording = self.is_listening || is_enabled();
         self.recording = Some(RecordingOrigin::Button);
         self.command_buffer.clear();
@@ -2006,12 +1778,10 @@ impl PipelineCtx {
         StartAttempt::Started
     }
 
-    /// Stop the recording in progress — whichever way it started — and either
-    /// send what it holds or discard it.
+    /// Stop the recording in progress and either send what it holds or discard it.
     async fn handle_stop_recording(&mut self, send: bool) {
         match self.recording {
-            // Every way a recording ends publishes its outcome, so a stop with
-            // nothing to stop has nothing left to answer.
+            // Every way a recording ends publishes its outcome.
             None => debug!("StopRecording with no recording in progress"),
             Some(RecordingOrigin::Button) => {
                 let cmd_buf = std::mem::take(&mut self.command_buffer);
@@ -2019,7 +1789,6 @@ impl PipelineCtx {
                 if send {
                     self.finish_button_recording(cmd_buf).await;
                 } else {
-                    // The user's own discard: the composer closed its window on the same press.
                     self.end_button_recording();
                 }
             }
@@ -2028,8 +1797,6 @@ impl PipelineCtx {
                 if send {
                     self.finish_wake_recording(cmd_buf, had_speech).await;
                 } else {
-                    // The user's own discard, exactly like the silence end that found nothing to
-                    // send.
                     set_status(VoiceStatus::Listening);
                 }
             }
@@ -2049,11 +1816,9 @@ impl PipelineCtx {
         }
     }
 
-    /// Transcribe a completed button recording, hand its outcome to the composer (which owns the
-    /// message), then restore wake-word listening.
+    /// Transcribe a completed button recording, hand its outcome to the composer, then restore
+    /// wake-word listening.
     async fn finish_button_recording(&mut self, cmd_buf: Vec<f32>) {
-        // The composer takes the field content now, so the message is in flight from the moment
-        // recording stops — whether the user pressed send or the cap stopped it.
         publish_recording(RecordingEvent::Stopped);
         set_status(VoiceStatus::Transcribing);
         if cmd_buf.is_empty() {
@@ -2066,7 +1831,7 @@ impl PipelineCtx {
     }
 
     /// Transcribe a finished recording and publish its outcome; `false` when transcription failed
-    /// (the failure is already published), the caller deciding what the status does.
+    /// (already published).
     async fn publish_transcript(&mut self, cmd_buf: Vec<f32>) -> bool {
         match transcribe_audio(&cmd_buf).await {
             Ok(transcribed) if !transcribed.trim().is_empty() => {
@@ -2088,11 +1853,10 @@ impl PipelineCtx {
         }
     }
 
-    /// Finish a wake-word recording that ended itself (silence, the cap) or was ended from the
-    /// composer: its transcript joins the field, which the composer sends as one message.
+    /// Finish a wake-word recording that ended itself or was ended from the composer: its
+    /// transcript joins the field.
     async fn finish_wake_recording(&mut self, cmd_buf: Vec<f32>, had_speech: bool) {
-        // Nothing was said, so nothing joins the field: publishing that leaves the composer window,
-        // its text and attachments exactly as they were.
+        // Nothing was said, so nothing joins the field: the composer window stays as it was.
         if !had_speech || cmd_buf.is_empty() {
             debug!(
                 "No speech in wake-word recording — dropping {} samples",
@@ -2109,25 +1873,22 @@ impl PipelineCtx {
             set_status(VoiceStatus::Listening);
         } else {
             set_status(VoiceStatus::Error("Transcription failed".to_string()));
-            // Enforce a 3-second refractory period before returning to Listening — non-blocking,
-            // checked by the main loop instead of the old 2-second sleep.
+            // Enforce a 3-second refractory period before returning to Listening — checked by the
+            // main loop, non-blocking.
             self.refractory_until = Some(Instant::now() + Duration::from_secs(3));
         }
     }
 
     /// End the recording in progress without producing a message — a teardown, an enrollment
-    /// starting, wake-word listening starting on a recording-only mic, shutdown — and tell the
-    /// composer, so a field it committed comes back instead of waiting for a message that never
-    /// arrives. `notice` says why, in the words the user sees; returns whether a recording was
-    /// running.
+    /// starting, shutdown — and tell the composer, so a committed field comes back. `notice` says
+    /// why, in the words the user sees.
     fn abandon_recording(&mut self, notice: &'static str) -> bool {
         let Some(origin) = self.recording.take() else {
             return false;
         };
-        // A discarded recording never resumes listening.
         self.resume_listening_after_recording = false;
-        // A wake-word recording ends like any other: its buffers go and its end cue plays. A button
-        // recording owes no cue — the press that started it never got one.
+        // A wake-word recording ends like any other: buffers go and its end cue plays. A button
+        // recording owes no cue.
         match origin {
             RecordingOrigin::WakeWord => self.end_wake_state(),
             RecordingOrigin::Button => {
@@ -2143,26 +1904,23 @@ impl PipelineCtx {
     /// `resume_listening_after_recording` says so, else tear down the recording-only mic.
     fn end_button_recording(&mut self) {
         self.recording = None;
-        // Only the wake word resumes a microphone by itself: with no wake session the request is
-        // consumed and the recording-only mic is torn down below.
+        // Only the wake word resumes a microphone by itself; with no wake session the request is
+        // consumed.
         if self.resume_listening_after_recording {
             self.resume_listening_after_recording = false;
             {
                 if self.is_listening {
-                    // Wake-word mic still running: clear recording buffers, keep VAD continuity,
-                    // back to listening.
                     self.reset_pipeline_state(ResetLevel::Soft);
                     set_status(VoiceStatus::Listening);
                 } else {
                     // Voice was toggled ON during the recording. If the wake-word mic cannot start
-                    // now (models still loading), handle_start_listening re-arms auto_start_pending
-                    // and check_auto_start retries; tear the recording-only mic down rather than
+                    // now, a retry is re-armed; tear the recording-only mic down rather than
                     // leaving a zombie stream.
                     self.handle_start_listening();
                     if !self.is_listening {
                         self.mic = None;
                         // Keep a mic-failure status set by handle_start_listening, so the user sees
-                        // WHY voice did not resume.
+                        // why voice did not resume.
                         if !matches!(
                             get_status(),
                             VoiceStatus::MicPermissionDenied | VoiceStatus::MicDisconnected
@@ -2175,8 +1933,8 @@ impl PipelineCtx {
                 return;
             }
         }
-        // Recording-only mic: tear it down, preserving auto_start_pending (cleared by the Full
-        // reset) so a wake-word assistant still loading models auto-starts afterwards.
+        // Recording-only mic: tear it down, preserving auto_start_pending so a loading wake-word
+        // assistant auto-starts afterwards.
         self.full_reset_preserving_auto_start();
         self.is_listening = false;
         self.mic = None;
@@ -2185,11 +1943,8 @@ impl PipelineCtx {
     }
 
     /// The periodic model-status check. A load failure surfaces [`VoiceStatus::ModelError`] from
-    /// any status (a load started by the Settings toggle must not be hidden while voice is off),
-    /// and [`VoiceStatus::LoadingModels`] resolves to its resting state through the same
-    /// [`resolved_model_status`] the startup block uses, so the footer can never hang on
-    /// "Loading…". A lost microphone keeps its own row: neither state may claim the device is back
-    /// or hide that it is gone.
+    /// any status, and [`VoiceStatus::LoadingModels`] resolves through the same
+    /// [`resolved_model_status`] the startup block uses. A lost microphone keeps its own row.
     fn resolve_model_status_tick(&self) {
         if self.mic_recovery_armed() {
             return;
@@ -2208,7 +1963,7 @@ impl PipelineCtx {
     }
 
     /// Retry loading the models, at most once every 30 seconds, so the periodic 1-second wake-up
-    /// cannot start a retry storm. `true` when the retry ran.
+    /// cannot start a retry storm.
     fn try_retry_models(&mut self) -> bool {
         let cooldown = Duration::from_secs(30);
         if self
@@ -2219,18 +1974,14 @@ impl PipelineCtx {
         }
         crate::speech::retry_listening();
         self.last_model_retry = Some(Instant::now());
-        // A lost microphone keeps its own row: the load is retried without rewriting the status.
         if !self.mic_recovery_armed() {
             set_status(VoiceStatus::LoadingModels);
         }
         true
     }
 
-    /// Self-healing retry, bounded so a persistently failing download cannot loop forever. Unlike
-    /// the user-initiated paths ([`handle_start_listening`], [`VoiceCommand::RetryModelLoading`])
-    /// this runs on every pipeline iteration without user involvement; it consumes the
-    /// [`MAX_AUTO_MODEL_RETRY_CYCLES`] budget and stops once exhausted, further recovery needing
-    /// the GUI retry button or a restart.
+    /// Self-healing retry, bounded so a persistently failing download cannot loop forever; it
+    /// consumes the [`MAX_AUTO_MODEL_RETRY_CYCLES`] budget and stops once exhausted.
     fn try_retry_models_auto(&mut self) {
         if self.auto_model_retries_left == 0 {
             return;
@@ -2248,17 +1999,13 @@ impl PipelineCtx {
     }
 
     fn check_auto_start(&mut self) {
-        // One-shot auto-start, only while `auto_start_pending` (set at pipeline creation, or by
-        // handle_start_listening when models were not ready); cleared after the first attempt, so
-        // the pending start fires once. Failed-state recovery has two paths:
-        // handle_start_listening() retries immediately on an explicit start, and the post-select
-        // block in run_voice_pipeline retries every iteration, debounced to 30 s. Once the
-        // listening tier is Ready this picks it up through the pending flag, and past
-        // `Uninit`/`Released` the demand is a cheap no-op.
+        // One-shot auto-start while `auto_start_pending` (set at pipeline creation, or by
+        // handle_start_listening when models were not ready); cleared after the first attempt.
+        // Failed-state recovery has two other paths: an explicit start retries immediately, and the
+        // post-select block in run_voice_pipeline retries every iteration, debounced to 30 s.
         //
-        // A listening session keeps its tier too: one released for being idle (or a load that
-        // failed) is requested again here, so the wake word can never score against nothing. A
-        // lost microphone's ladder needs it for the same reason: its re-open waits for the tier.
+        // A listening session keeps its tier too: one released for being idle (or by a load that
+        // failed) is requested again here, so the wake word can never score against nothing.
         if (self.auto_start_pending || self.is_listening || self.mic_recovery_armed())
             && !crate::speech::is_listening_loaded()
         {
@@ -2276,8 +2023,7 @@ impl PipelineCtx {
 }
 
 /// Leave [`VoiceStatus::Enrolled`] for `target` 1.5 s after a successful finalization, so the
-/// confirmation is visible first; respects the global shutdown token so it cannot write stale state
-/// after exit.
+/// confirmation is visible first; respects the shutdown token.
 fn schedule_after_enrolled(target: VoiceStatus) {
     tokio::spawn(async move {
         let shutdown_token = crate::shutdown::shutdown_token();
@@ -2308,10 +2054,9 @@ async fn extract_negative_embeddings(chunks: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
         })
 }
 
-/// Finalize enrollment — the engine's prototype and calibration, the self-test, the schema-3
-/// record — after Phase 3 completes or times out. `true` on success; on failure the cause is
-/// logged, `false` returned, and the caller ends the attempt via
-/// [`PipelineCtx::end_enrollment_attempt`].
+/// Finalize enrollment — the engine's prototype and calibration, the self-test, the schema-3 record
+/// — after Phase 3 completes or times out. `true` on success; on failure the caller ends the
+/// attempt.
 async fn finalize_enrollment_pipeline() -> bool {
     if !crate::speech::is_listening_loaded() {
         warn!("finalize_enrollment_pipeline: models not ready");
@@ -2327,7 +2072,6 @@ async fn finalize_enrollment_pipeline() -> bool {
         )
     };
 
-    // Consistency gate → the L2-normalized prototype the calibration is measured against.
     let prototype = match wake_word::consistency_check(&utterance_embeddings) {
         Ok(proto) => proto,
         Err(msg) => {
@@ -2337,8 +2081,8 @@ async fn finalize_enrollment_pipeline() -> bool {
         }
     };
 
-    // The two negative sources are the Phase 3 owner speech and the ambient non-wake-word chunks;
-    // both are embedded one clip at a time through the one listener.
+    // The two negative sources: Phase 3 owner speech and the ambient non-wake-word chunks, both
+    // embedded one clip at a time.
     let mut negative_chunks = owner_negative_chunks;
     negative_chunks.extend(negative_audio_chunks);
     let negative_embeddings = extract_negative_embeddings(negative_chunks).await;
@@ -2354,7 +2098,7 @@ async fn finalize_enrollment_pipeline() -> bool {
     }
 
     let calibration = wake::calibrate_negatives(&prototype, &negative_embeddings);
-    // Keep the original creation timestamp (re-enrollment does not reset it); `trained_at` is now.
+    // Keep the original creation timestamp; `trained_at` is now.
     let created_at = get_enrollment()
         .filter(|e| !e.created_at.is_empty())
         .map_or_else(db::now, |e| e.created_at.clone());
@@ -2370,7 +2114,6 @@ async fn finalize_enrollment_pipeline() -> bool {
         return false;
     };
 
-    // Cancel guard: check before persisting.
     if crate::shutdown::shutdown_token().is_cancelled() {
         warn!(
             "finalize_enrollment_pipeline: cancelled during finalization, \
@@ -2418,8 +2161,7 @@ async fn finalize_enrollment_pipeline() -> bool {
 #[expect(clippy::too_many_lines)]
 pub async fn run_voice_pipeline() {
     // The service runs on a host with no audio stack at all; the library is loaded on first use,
-    // and here that use has a plain answer. Voice reports itself unavailable and the rest of the
-    // service is untouched.
+    // and voice reports itself unavailable.
     if !crate::audio::library_available() {
         warn!("{}", crate::audio::LIBRARY_UNAVAILABLE);
         let mut state = voice_state().write().unwrap_poison();
@@ -2441,7 +2183,7 @@ pub async fn run_voice_pipeline() {
     }
 
     // Load the persisted enrollment (schema 3). A record from the old encoder is refused, never
-    // migrated: the toggle switches itself off and the owner enrols again.
+    // migrated: the toggle switches itself off.
     if let Some(json) = CONFIG.wake_word_templates() {
         match serde_json::from_str::<WakeWordEnrollment>(&json) {
             Ok(record) if record.usable() => {
@@ -2464,20 +2206,18 @@ pub async fn run_voice_pipeline() {
         }
     }
 
-    // The status resolves from the recogniser's state via [`resolved_model_status`], re-resolved by
-    // the periodic wake-up so the UI cannot hang on LoadingModels.
+    // The status resolves from the recogniser's state, re-resolved by the periodic wake-up so the
+    // UI cannot hang.
     set_status(current_model_status());
 
     let mut ctx = PipelineCtx::new();
     ctx.wake.rebuild_detector();
-    // A wake-word auto-start is the wake word's own: it waits for the recogniser. An unusable
-    // enrolment never auto-starts.
+    // A wake-word auto-start waits for the recogniser; an unusable enrolment never auto-starts.
     if ctx.auto_start_pending && !enrollment_unusable() {
         set_enabled(true);
         info!("Voice assistant enabled in config — will auto-start when models are ready");
     }
 
-    // Auto-start now if models are loaded, instead of waiting for the first select! timeout.
     ctx.check_auto_start();
 
     loop {
@@ -2497,14 +2237,12 @@ pub async fn run_voice_pipeline() {
                     Some(VoiceCommand::StartEnrollment) => ctx.handle_start_enrollment(),
                     Some(VoiceCommand::CancelEnrollment) => ctx.handle_cancel_enrollment(),
                     Some(VoiceCommand::RetryModelLoading) => {
-                        // Explicit retry from GUI — bypass debounce.
                         crate::speech::retry_listening();
                         ctx.last_model_retry = Some(Instant::now());
                         set_status(VoiceStatus::LoadingModels);
                     }
                     Some(VoiceCommand::StartRecording) => {
                         if let Some(msg) = ctx.handle_start_button_recording() {
-                            // On-demand mic failed — surface it to the user.
                             ctx.broadcast_voice_notice(msg).await;
                         }
                     }
@@ -2526,22 +2264,21 @@ pub async fn run_voice_pipeline() {
                 }
             } => {
                 let Some(samples) = event else {
-                    // The device is gone: the handler ends everything the microphone was doing
-                    // (recording discarded, enrollment dropped) and stops claiming to listen.
+                    // The device is gone: the handler ends everything the microphone was doing and
+                    // stops claiming to listen.
                     ctx.handle_microphone_lost();
                     continue;
                 };
 
-                // The echo gate: while a spoken phrase plays, skip ALL processing for the chunk,
-                // so the product's own speech cannot contaminate the VAD ring buffer, the window
-                // embeddings, scoring, enrollment or the recording. The gate stays raised for the
-                // reverb tail (`crate::audio::output::SPEAKING_TAIL`).
+                // The echo gate: while a spoken phrase plays, skip ALL processing for the chunk, so
+                // the product's own speech cannot contaminate the VAD ring, embeddings, scoring or
+                // recording.
                 if crate::audio::output::is_speaking() {
                     continue;
                 }
 
-                // Samples flow RAW to the mode dispatch: there is no preprocessing, and enrollment
-                // SNR uses the raw floor.
+                // Samples flow RAW to the mode dispatch: no preprocessing, and enrollment SNR uses
+                // the raw floor.
                 {
                     if ctx.collecting_negatives {
                         handle_negative_collection_audio(&samples, &mut ctx);
@@ -2554,11 +2291,9 @@ pub async fn run_voice_pipeline() {
                     } else if ctx.recording == Some(RecordingOrigin::Button) {
                         ctx.handle_button_recording_audio(&samples).await;
                     } else if ctx.recording.is_some() {
-                        // A wake-word recording ends itself on silence.
                         handle_recording_audio(samples, &mut ctx).await;
                     } else {
                         handle_wake_word_detection(&samples, &mut ctx);
-                        // A fire starts a recording: acknowledge it with the start cue.
                         if ctx.recording.is_some() {
                             cue::play(Cue::Start);
                         }
@@ -2566,30 +2301,22 @@ pub async fn run_voice_pipeline() {
                 }
             }
 
-            // Periodic wake-up, so auto-recovery fires when a loader finishes loading or turns
-            // Ready/Failed after the initial `select!` entry (check_auto_start runs post-select,
-            // not here).
+            // Periodic wake-up, so auto-recovery fires when a loader finishes (check_auto_start
+            // runs post-select, not here).
             () = tokio::time::sleep(crate::audio::TICK) => ctx.resolve_model_status_tick(),
 
         }
 
         // Periodic auto-recovery: in Failed state, retry loading (at most every 30s, bounded to
-        // [`MAX_AUTO_MODEL_RETRY_CYCLES`] so a failing download cannot loop forever). It runs
-        // regardless of auto_start_pending, so the error state heals even when voice is toggled
-        // manually.
+        // [`MAX_AUTO_MODEL_RETRY_CYCLES`]), regardless of auto_start_pending.
         if crate::speech::is_listening_failed() {
             ctx.try_retry_models_auto();
         }
 
-        // The wake word's own phases: owner-negative collection after the tenth
-        // utterance, then finalization on target speech time or the wall-clock timeout.
         run_enrollment_phases(&mut ctx).await;
 
-        // Error → Listening once the refractory period elapses, checked non-blocking in the main
-        // loop.
         ctx.check_refractory_period();
 
-        // Auto-start when models become ready (async load case).
         ctx.check_auto_start();
 
         // A lost microphone re-opens on its own ladder, after the tier it needs is demanded above.
@@ -2599,11 +2326,9 @@ pub async fn run_voice_pipeline() {
     info!("Voice pipeline exited");
 }
 
-/// The wake word's own phases of the pipeline loop: the Phase 2→3 transition once the tenth
-/// utterance is in, the Phase 3 collection and finalization, and one completed enrollment utterance
-/// per tick through the listener.
+/// The wake word's phases of the pipeline loop: the Phase 2→3 transition, the Phase 3 collection
+/// and finalization, and one completed utterance per tick through the listener.
 async fn run_enrollment_phases(ctx: &mut PipelineCtx) {
-    // An enrollment requested while the recogniser was loading starts now.
     if enrollment_start_pending() && crate::speech::is_listening_loaded() {
         // Cleared after the attempt begins, so the tier stays needed through the enrolment's own
         // status write.
@@ -2611,13 +2336,11 @@ async fn run_enrollment_phases(ctx: &mut PipelineCtx) {
         set_enrollment_start_pending(false);
     }
 
-    // After all 10 utterances, transition automatically to owner-negative collection.
     let utterances_collected = voice_state().read().unwrap_poison().utterances_collected;
     if utterances_collected && !ctx.collecting_negatives {
         ctx.transition_to_phase3();
     }
 
-    // On target speech time (or the wall-clock timeout): finalize residual audio, build, clean up.
     if ctx.collecting_negatives {
         let target_samples = SAMPLE_RATE as usize * NEGATIVES_TARGET_SECONDS;
         let target_met = ctx.wake.negatives_speech_samples >= target_samples;
@@ -2627,7 +2350,6 @@ async fn run_enrollment_phases(ctx: &mut PipelineCtx) {
             .is_some_and(|t| t.elapsed() >= Duration::from_secs(PHASE3_TIMEOUT_SECS));
 
         if target_met || timed_out {
-            // Finalize any residual audio in phase3_audio_buf.
             if !ctx.wake.phase3_audio_buf.is_empty() {
                 push_owner_negative_chunk(
                     std::mem::take(&mut ctx.wake.phase3_audio_buf),
@@ -2655,7 +2377,7 @@ async fn run_enrollment_phases(ctx: &mut PipelineCtx) {
             );
 
             // Build and persist the enrollment. The detector is rebuilt from whatever record is
-            // active: a successful build, or the previous one when this attempt failed.
+            // active.
             let success = finalize_enrollment_pipeline().await;
             ctx.wake.rebuild_detector();
 
@@ -2666,7 +2388,7 @@ async fn run_enrollment_phases(ctx: &mut PipelineCtx) {
                     schedule_after_enrolled(VoiceStatus::Listening);
                 } else {
                     // Re-enrolment ran with the toggle off: the microphone was opened for it alone
-                    // and is closed again, leaving the toggle ready to be turned on.
+                    // and is closed again.
                     ctx.stop_microphone();
                     set_status(VoiceStatus::Enrolled);
                     schedule_after_enrolled(VoiceStatus::Disabled);
@@ -2694,9 +2416,7 @@ async fn run_enrollment_phases(ctx: &mut PipelineCtx) {
     }
 
     // Process pending enrollment utterances, accumulated inline to avoid a race with the command
-    // channel; a `VecDeque` keeps every utterance when several complete within one mic frame (one
-    // popped per tick). The embedding pass uses `spawn_blocking`. Phase 2 only — Phase 3 handles
-    // its audio independently.
+    // channel; one popped per tick. The embedding pass uses `spawn_blocking`. Phase 2 only.
     if !utterances_collected && let Some(samples) = ctx.wake.enrollment_pending.pop_front() {
         let noise_rms = ctx.wake.noise_rms_estimate.take();
         handle_enrollment_sample(samples, noise_rms).await;
@@ -2704,7 +2424,7 @@ async fn run_enrollment_phases(ctx: &mut PipelineCtx) {
 }
 
 /// Write a string config field and warn when `set_string_field` does not recognise the key — the
-/// macro's `stringify!` arms have drifted from the call site.
+/// macro's `stringify!` arms have drifted.
 fn set_config_string(field: &'static str, value: &str) -> bool {
     if CONFIG.set_string_field(field, value) {
         return true;
@@ -2716,10 +2436,9 @@ fn set_config_string(field: &'static str, value: &str) -> bool {
     false
 }
 
-/// Persist an enrollment to the config DB and update the in-memory CONFIG, so GUI snapshot readers
-/// and a pipeline restart see it — the per-field persist paths never write `wake_word_templates`.
-/// Failures are logged; `true` only when both the DB write and the CONFIG update succeeded, since
-/// the only caller ends the attempt on `false` and leaves the enrollment in memory for the session.
+/// Persist an enrollment to the config DB and update the in-memory CONFIG, so snapshot readers and
+/// a pipeline restart see it — the per-field persist paths never write `wake_word_templates`.
+/// `true` only when both writes succeeded.
 async fn persist_enrollment(enrollment: &WakeWordEnrollment) -> bool {
     let Ok(json) = serde_json::to_string(enrollment) else {
         warn!("Failed to serialize wake word enrollment for persistence");
@@ -2733,21 +2452,15 @@ async fn persist_enrollment(enrollment: &WakeWordEnrollment) -> bool {
     set_config_string(CONFIG_KEY_WAKE_WORD_TEMPLATES, &json)
 }
 
-/// Audio during wake-word command recording (post-detection). The opening
-/// [`POST_FIRE_DISCARD_SAMPLES`] are dropped, so recognition starts after the trigger — the
-/// pre-fire ring was dropped wholesale at the handoff, so only the phrase still being spoken when
-/// the recording starts can reach it.
-/// The rest accumulates into `command_buffer`, silence tracked by sample count (not wall-clock, so
-/// load cannot skew the cutoff), and the recording stops after [`SILENCE_THRESHOLD_SAMPLES`] of
-/// silence or the [`MAX_RECORD_SECS`] cap, then transcribes and publishes. A recording whose
-/// retained audio holds no speech delivers nothing at all; a button recording never reaches this
-/// gate.
+/// Audio during wake-word command recording. The opening [`POST_FIRE_DISCARD_SAMPLES`] are dropped,
+/// so recognition starts after the trigger; the rest accumulates into `command_buffer`, silence
+/// tracked by sample count (not wall-clock, so load cannot skew the cutoff), until
+/// [`SILENCE_THRESHOLD_SAMPLES`] of silence or the [`MAX_RECORD_SECS`] cap.
 #[expect(clippy::cast_precision_loss)]
 async fn handle_recording_audio(samples: Vec<f32>, ctx: &mut PipelineCtx) {
-    // Discard the armed opening before keeping anything — but still feed it to the VAD: the
-    // detector is stateful and tracks the live stream, so skipping it would leave the trigger
-    // phrase in its context and make the first retained frames read as speech, wrongly satisfying
-    // the no-speech gate.
+    // Discard the armed opening, but still feed it to the VAD: the detector is stateful, and
+    // skipping it would leave the trigger phrase in its context and make the first retained frames
+    // read as speech.
     let discarded = ctx.wake.post_fire_discard_samples.min(samples.len());
     ctx.wake.post_fire_discard_samples -= discarded;
     if discarded > 0 {
@@ -2765,7 +2478,6 @@ async fn handle_recording_audio(samples: Vec<f32>, ctx: &mut PipelineCtx) {
         ctx.silence_sample_count = 0;
         ctx.wake.recording_had_speech = true;
     } else {
-        // Accumulate silence by raw chunk size: each call gets a variable-size chunk from the mic.
         ctx.silence_sample_count += samples.len();
     }
 
@@ -2783,16 +2495,13 @@ async fn handle_recording_audio(samples: Vec<f32>, ctx: &mut PipelineCtx) {
             }
         );
 
-        // The recording has ended — acknowledge that whatever follows (silence, the cap, a failed
-        // transcription) — and clear its state, so the outcome below owns no reset.
         let (cmd_buf, had_speech) = ctx.take_wake_recording();
         ctx.finish_wake_recording(cmd_buf, had_speech).await;
     }
 }
 
-/// Reject an enrollment utterance shorter than 400ms: that drops noise blips and coughs while
-/// accepting any real wake word. The floor is wall-clock duration, since the engine produces
-/// exactly one window embedding per utterance and 400 ms is well below the ~1s a wake word needs.
+/// Reject an enrollment utterance shorter than 400 ms: that drops noise blips and coughs while
+/// accepting any real wake word.
 fn check_enrollment_utterance_length(duration_ms: u64) -> Result<(), String> {
     if duration_ms < ENROLLMENT_QUALITY_DURATION_MIN_MS {
         Err(format!(
@@ -2804,8 +2513,7 @@ fn check_enrollment_utterance_length(duration_ms: u64) -> Result<(), String> {
 }
 
 /// Embed a completed enrollment utterance and store its window embedding. Encoded once — the
-/// prototype-cosine pipeline needs no PCM augmentation; utterances under 400 ms are rejected and
-/// the enrollment status is updated with per-utterance quality.
+/// prototype-cosine pipeline needs no PCM augmentation.
 #[expect(clippy::cast_precision_loss)]
 async fn handle_enrollment_sample(samples: Vec<f32>, noise_rms: Option<f32>) {
     if !crate::speech::is_listening_loaded() {
@@ -2851,8 +2559,6 @@ async fn handle_enrollment_sample(samples: Vec<f32>, noise_rms: Option<f32>) {
     );
 
     if utterance_count >= NUM_ENROLLMENT_SAMPLES {
-        // All 10 collected: signal Phase 2 completion so the main loop starts owner-negative
-        // collection.
         voice_state().write().unwrap_poison().utterances_collected = true;
     } else {
         set_status(VoiceStatus::Enrolling {
@@ -2865,7 +2571,7 @@ async fn handle_enrollment_sample(samples: Vec<f32>, noise_rms: Option<f32>) {
 }
 
 /// One wake-word encoder pass: two consecutive windows share it, and a lone window at a segment
-/// close is embedded on its own. CPU-bound, so it runs inside [`crate::util::with_block_in_place`].
+/// close is embedded on its own.
 fn embed_windows(windows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
     crate::util::with_block_in_place(|| match windows {
         [one] => crate::speech::embed_clip(one).map(|embedding| vec![embedding]),
@@ -2874,19 +2580,15 @@ fn embed_windows(windows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
     })
 }
 
-/// Handle a chunk of raw mic audio during wake-word detection. Within [`wake_word::WAKE_WORD_COOLDOWN`]
-/// of a detection, audio only accumulates into the raw ring ([`AUDIO_BUFFER_MAX`]). Each
-/// [`HOP_LENGTH`] hop then goes to the global Earshot VAD, which counts per-segment silence; at
-/// [`SEGMENT_TIMEOUT_HOPS`] the segment closes and its queued window is scored before the state is
-/// cleared. A window is queued every [`SCORE_STRIDE_SAMPLES`] of speech, and two
-/// consecutive windows are embedded in one pass; a fire counts only within the first
-/// [`wake::WAKE_WORD_MAX_SEGMENT_STEPS`] windows of its segment. On detection the raw ring is
-/// dropped wholesale — it holds the trigger phrase plus the stride a paired pass waited for — and
-/// the recording discards its own opening ([`POST_FIRE_DISCARD_SAMPLES`]).
+/// Handle a chunk of raw mic audio during detection. Within [`wake_word::WAKE_WORD_COOLDOWN`] of a
+/// detection, audio only accumulates into the raw ring. Each [`HOP_LENGTH`] hop goes to the VAD,
+/// which counts per-segment silence; at [`SEGMENT_TIMEOUT_HOPS`] the segment closes and its queued
+/// window is scored. A window is queued every [`SCORE_STRIDE_SAMPLES`] of speech and two are
+/// embedded per pass; a fire counts only within the first [`wake::WAKE_WORD_MAX_SEGMENT_STEPS`]
+/// windows. On detection the raw ring is dropped wholesale.
 fn handle_wake_word_detection(samples: &[f32], ctx: &mut PipelineCtx) {
-    // Cooldown: skip ALL processing for the chunk, so a rapid consecutive false trigger cannot
-    // follow. Audio still accumulates into `audio_buffer` (capped), so the pipeline has data the
-    // moment the cooldown expires.
+    // Cooldown: skip ALL processing for the chunk, so a rapid false trigger cannot follow. Audio
+    // still accumulates (capped).
     if ctx
         .wake
         .detector
@@ -2902,12 +2604,9 @@ fn handle_wake_word_detection(samples: &[f32], ctx: &mut PipelineCtx) {
     ctx.wake.vad_cursor = ctx.wake.vad_cursor.saturating_sub(excess);
 
     // Iterate [`HOP_LENGTH`] frames over the UNCONSUMED audio (from `vad_cursor`), feeding each
-    // frame's NEW hop to the global VAD: the 512-sample frame overlaps the previous by 256, and
-    // feeding the full frame would double-feed and corrupt Earshot's ring buffer. The ring is NOT
-    // drained: `vad_cursor` marks the consumed prefix and the overlap tail (up to
-    // [`FRAME_LENGTH`] - [`HOP_LENGTH`]) must survive into the next call.
+    // frame's NEW hop to the global VAD: the full 512-sample frame would double-feed and corrupt
+    // Earshot's ring. The ring is NOT drained — the overlap tail must survive into the next call.
     let mut speech_seen = false;
-    // Seeded with the count from previous calls, so the VAD-negative hop counter stays continuous.
     let mut hop_count = ctx.wake.segment_silence_hops;
     while ctx.wake.vad_cursor + FRAME_LENGTH <= ctx.wake.audio_buffer.len() {
         let frame = &ctx.wake.audio_buffer[ctx.wake.vad_cursor..ctx.wake.vad_cursor + FRAME_LENGTH];
@@ -2932,8 +2631,8 @@ fn handle_wake_word_detection(samples: &[f32], ctx: &mut PipelineCtx) {
         };
         if hop_count >= SEGMENT_TIMEOUT_HOPS {
             wake.segment_silence_hops = 0;
-            // Everything queued was produced in the segment that is closing, so it is scored in
-            // that state before the rolling window and the adaptive state are cleared.
+            // Everything queued was produced in the closing segment, so it is scored in that state
+            // before the rolling window and adaptive state are cleared.
             detection = detector.close_segment(embed_windows);
             wake.audio_buffer.clear();
             wake.vad_cursor = 0;
@@ -2959,37 +2658,26 @@ fn handle_wake_word_detection(samples: &[f32], ctx: &mut PipelineCtx) {
         ctx.recording = Some(RecordingOrigin::WakeWord);
         publish_recording(RecordingEvent::Started);
         set_status(VoiceStatus::RecordingWakeWord);
-        // The command will be transcribed, so the full engine starts loading now, while the
-        // person is still speaking: the end of the recording then does not wait on a cold load.
         demand_transcriber();
-        // Detection→recording handoff: the ring is dropped wholesale, not seeded into the
-        // recording — it holds the trigger phrase and, because a paired pass resolves up to one
-        // stride late, that stride too; the command must start after the phrase. A Soft reset
-        // clears the detection state (ring, gated window, queued windows, rolling scores) while
-        // preserving VAD continuity, the adaptive state and the cooldown; the recording then
-        // discards its own opening.
+        // Detection→recording handoff: the ring is dropped wholesale, not seeded into the recording
+        // — it holds the trigger phrase and, since a paired pass resolves up to one stride late,
+        // that stride too.
         ctx.reset_pipeline_state(ResetLevel::Soft);
         ctx.wake.post_fire_discard_samples = POST_FIRE_DISCARD_SAMPLES;
     }
 }
 
-/// Handle audio during enrollment: accumulate VAD decisions and raw audio into `frame_vad` /
-/// `frame_raw_audio`, then run [`segment_utterances_by_vad`] over the accumulated buffer and queue
-/// newly completed utterances in `enrollment_pending` for the main loop (one per tick, so no
-/// command-channel race and nothing dropped when several complete within one mic frame). The frame
-/// loop keeps inline state only for side effects: noise RMS capture, negative audio collection and
-/// UI status. Non-VAD frames before the first speech and between utterances accumulate into
-/// `negative_audio_buf` and are saved as a chunk at the first sustained speech, giving real
-/// (non-synthetic) negatives to calibrate on. Only VAD-positive frames become utterances, mirroring
-/// the detection pipeline, and utterance end follows [`ENROLLMENT_SILENCE_THRESHOLD_SAMPLES`]
-/// (~304ms), matching the detection-side segment timeout. No speech for ~5 s raises the "speak
-/// louder" warning; the status otherwise tracks the phase.
+/// Handle audio during enrollment: accumulate VAD decisions and raw audio, then run
+/// [`segment_utterances_by_vad`] and queue newly completed utterances in `enrollment_pending` for
+/// the main loop. Non-VAD frames before the first speech and between utterances accumulate into
+/// `negative_audio_buf` as real negatives. No speech for ~5 s raises the "speak louder" warning.
 #[expect(clippy::too_many_lines)] // `ctx.wake.` pushes the frame loop past the line cap
 fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize, total: usize) {
     ctx.wake.audio_buffer.extend_from_slice(samples);
 
-    // Store the ORIGINAL mic samples (not sub-sampled, not framed), so [`segment_utterances_by_vad`]
-    // can read frames at hop stride aligned with `ctx.wake.frame_vad` at full 16 kHz.
+    // Store the ORIGINAL mic samples (not sub-sampled, not framed), so
+    // [`segment_utterances_by_vad`] can read frames at hop stride aligned with
+    // `ctx.wake.frame_vad`.
     ctx.wake.frame_raw_audio.extend_from_slice(samples);
 
     let len = ctx.wake.audio_buffer.len();
@@ -2998,7 +2686,7 @@ fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize
         let frame = &ctx.wake.audio_buffer[consumed..consumed + FRAME_LENGTH];
 
         // Feed only the NEW hop, not the full 512-sample frame, so Earshot's internal state is not
-        // double-fed; prefer the context-local detector, falling back to the global one.
+        // double-fed.
         let is_speech = enrollment_is_speech(
             &mut ctx.wake.enrollment_vad,
             ctx.wake.vad_threshold,
@@ -3008,21 +2696,17 @@ fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize
 
         if is_speech {
             ctx.wake.vad_positives_in_a_row += 1;
-            // Reset the no-speech warning counter on any VAD-positive frame.
             ctx.wake.enrollment_no_speech_frame_count = 0;
 
             if ctx.wake.vad_positives_in_a_row >= ENROLLMENT_VAD_CONSECUTIVE_REQUIRED {
-                // Sustained speech confirmed: gate the real-time side effects that must run inside
-                // the frame loop — noise RMS capture, negative audio collection, UI status.
-                // Boundary detection belongs to [`segment_utterances_by_vad`].
+                // Sustained speech confirmed: run the real-time side effects inside the frame loop
+                // — noise RMS capture, negative audio collection, UI status.
 
                 let was_waiting_for_silence = ctx.wake.utterance_silence_samples > 0;
 
                 // First transition from silence to sustained speech: capture the ambient noise RMS
-                // from the raw ring (no AGC in this pipeline, so that is the true room floor).
+                // (no AGC, so that is the true room floor).
                 let already_had_speech = ctx.wake.utterance_had_speech;
-                // Same transition: save the accumulated non-wake-word audio (pre-enrollment
-                // ambience or inter-utterance silence) as a potential negative calibration example.
                 if !already_had_speech {
                     if ctx.wake.negative_audio_buf.len() >= MIN_NEGATIVE_AUDIO_LEN {
                         let mut state = voice_state().write().unwrap_poison();
@@ -3046,7 +2730,6 @@ fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize
                     let pre_speech_end =
                         ctx.wake.audio_buffer.len().saturating_sub(speech_boundary);
                     if pre_speech_end > 0 {
-                        // Shared RMS helper.
                         let rms =
                             super::util::compute_rms(&ctx.wake.audio_buffer[..pre_speech_end]);
                         ctx.wake.noise_rms_estimate = Some(rms);
@@ -3054,30 +2737,24 @@ fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize
                 }
 
                 if !already_had_speech || was_waiting_for_silence {
-                    // Silence → speech, or speech resumed inside 1.5 s: show "Listening…".
                     set_status(VoiceStatus::ListeningDuringEnrollment { sample, total });
                 }
                 ctx.wake.utterance_had_speech = true;
                 ctx.wake.utterance_silence_samples = 0;
             } else if ctx.wake.utterance_had_speech {
-                // One VAD-positive frame after sustained speech: just reset silence, which rides
-                // over brief VAD gaps in continuous speech (unvoiced stops).
+                // One VAD-positive frame after sustained speech: reset silence, which rides over
+                // brief VAD gaps in continuous speech.
                 ctx.wake.utterance_silence_samples = 0;
             }
         } else {
-            // VAD-negative: reset consecutive counter.
             ctx.wake.vad_positives_in_a_row = 0;
 
             if ctx.wake.utterance_had_speech {
-                // After speech: track silence by sample count (not wall-clock, so load cannot skew
-                // the cutoff).
                 ctx.wake.utterance_silence_samples += HOP_LENGTH;
 
-                // Inline silence reset, partly duplicating the extracted function boundary logic,
-                // so post-utterance silence in the same chunk still accumulates into
-                // `negative_audio_buf`. It snapshots before resetting, so the status gate reads the
-                // pre-reset value — at zero it would spuriously show "waiting for silence" for one
-                // frame.
+                // Inline silence reset, partly duplicating the extracted boundary logic, so
+                // post-utterance silence in the same chunk still accumulates into
+                // `negative_audio_buf`.
                 let silence_ui_check = ctx.wake.utterance_silence_samples;
 
                 if ctx.wake.utterance_silence_samples >= ENROLLMENT_SILENCE_THRESHOLD_SAMPLES {
@@ -3093,17 +2770,13 @@ fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize
                     set_status(VoiceStatus::WaitingForSilenceDuringEnrollment { sample, total });
                 }
             } else {
-                // Accumulate non-VAD audio for negatives (pre-enrollment noise, inter-utterance
-                // silence), each frame contributing [`HOP_LENGTH`] new samples.
                 ctx.wake
                     .negative_audio_buf
                     .extend_from_slice(&frame[..HOP_LENGTH]);
 
                 // Pre-speech silence: count consecutive non-VAD frames and, at
-                // [`ENROLLMENT_NO_SPEECH_TIMEOUT_FRAMES`] (~5 s), warn so the user speaks louder or
-                // moves closer.
+                // [`ENROLLMENT_NO_SPEECH_TIMEOUT_FRAMES`], warn so the user speaks louder.
                 ctx.wake.enrollment_no_speech_frame_count += 1;
-                // Warn after the derived frame threshold.
                 if ctx.wake.enrollment_no_speech_frame_count >= ENROLLMENT_NO_SPEECH_TIMEOUT_FRAMES
                 {
                     set_status(VoiceStatus::Error(
@@ -3118,14 +2791,12 @@ fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize
         consumed += HOP_LENGTH;
     }
 
-    // Single O(remaining) drain instead of O(remaining) per frame iteration.
     if consumed > 0 {
         ctx.wake.audio_buffer.drain(..consumed);
     }
 
-    // Hand the full accumulated audio and VAD decisions to the same boundary algorithm as the
-    // inline logic; `emitted_utterances` counts what was already processed, so newly completed ones
-    // are those with index >= it.
+    // Hand the accumulated audio and VAD decisions to the same boundary algorithm;
+    // `emitted_utterances` counts what was already processed.
     if !ctx.wake.frame_vad.is_empty() {
         let utterances = segment_utterances_by_vad(
             &ctx.wake.frame_raw_audio,
@@ -3137,8 +2808,6 @@ fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize
             let new_idx = ctx.wake.emitted_utterances;
             ctx.wake.emitted_utterances += 1;
 
-            // Queue it in `enrollment_pending` for the main loop, keeping every utterance when
-            // several complete within one mic frame.
             let utterance = utterances[new_idx].clone();
             ctx.wake.enrollment_pending.push_back(utterance);
 
@@ -3146,14 +2815,13 @@ fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize
             ctx.wake.utterance_silence_samples = 0;
             ctx.wake.vad_positives_in_a_row = 0;
             ctx.wake.enrollment_no_speech_frame_count = 0;
-            // `noise_rms_estimate` is intentionally not reset here: the main loop consumes it
-            // later.
+            // `noise_rms_estimate` is not reset here: the main loop consumes it later.
         }
     }
 }
 
-/// Append an owner-negative chunk under the [`MAX_OWNER_NEGATIVE_SAMPLES`] cap (dropping with a
-/// warning); `label` distinguishes the final residual buffer from speech segments in that warning.
+/// Append an owner-negative chunk under the cap (dropping with a warning); `label` distinguishes
+/// the residual buffer from speech segments.
 fn push_owner_negative_chunk(chunk: Vec<f32>, label: &str) {
     let mut state = voice_state().write().unwrap_poison();
     let total_samples: usize = state
@@ -3173,36 +2841,24 @@ fn push_owner_negative_chunk(chunk: Vec<f32>, label: &str) {
     }
 }
 
-/// Outcome of one [`process_phase3_frames`] pass: the accumulation state carried across mic chunks
-/// plus the segments finalized in the pass.
+/// Outcome of one [`process_phase3_frames`] pass: the state carried across mic chunks plus the
+/// segments finalized.
 struct Phase3Progress {
-    /// Samples at the head of the buffer already fed to the VAD (next unprocessed frame start).
     processed: usize,
     /// VAD-negative samples since the last positive frame or chunk boundary.
     silence_samples: usize,
     negatives_speech_samples: usize,
-    /// Segments finalized this pass (whole segments, never hop slivers); the caller decides where
-    /// they land.
     completed_chunks: Vec<Vec<f32>>,
 }
 
-/// Pure Phase-3 frame processing over caller-supplied VAD decisions, mirroring the
-/// [`segment_utterances_by_vad`] pattern: all state is threaded explicitly and the decision per hop
-/// is injected, so tests drive segmentation deterministically instead of relying on the stateful
-/// Earshot detector over synthetic audio.
+/// Pure Phase-3 frame processing over caller-supplied VAD decisions, mirroring
+/// [`segment_utterances_by_vad`]: state is threaded explicitly and the decision per hop is
+/// injected, so tests drive segmentation deterministically.
 ///
-/// Frames start at the `processed` watermark, not the buffer head, so each hop reaches the VAD —
-/// and the speech counter — exactly once across mic chunks. The old code restarted at the head
-/// every call and drained only at a chunk boundary, so during continuous speech every chunk
-/// re-counted the whole buffer (quadratic counter → Phase 3 completed after ~2–4 real seconds). The
-/// counter must stay a monotone 1:1 record of real audio: after the drain/watermark adjustment it
-/// neither re-counts nor under-counts (which would silently fall back to the 120 s timeout path).
-///
-/// The drain is gated on a closed segment: while no boundary has fired (`segment_start == 0`)
-/// nothing is drained, so the open segment and its unprocessed VAD-window overlap survive across
-/// chunks; when one fires, the segment is pushed and the drain removes everything up to it, and the
-/// silence-run reset keeps later pushes aligned. `buf` is the caller-extended audio buffer, drained
-/// in place.
+/// Frames start at the `processed` watermark, not the buffer head, so each hop reaches the VAD and
+/// the speech counter exactly once across mic chunks — the counter must stay a monotone 1:1 record
+/// of real audio, or Phase 3 falls back to the 120 s timeout path. The drain is gated on a closed
+/// segment, so an open one and its unprocessed VAD-window overlap survive across chunks.
 fn process_phase3_frames(
     buf: &mut Vec<f32>,
     processed: usize,
@@ -3230,18 +2886,16 @@ fn process_phase3_frames(
             silence_samples = 0;
         } else {
             silence_samples += HOP_LENGTH;
-            // Chunk boundary: silence past [`ENROLLMENT_SILENCE_THRESHOLD_SAMPLES`] (~304ms,
-            // aligned to streaming) after sustained speech finalizes the current segment as a
-            // chunk.
+            // Chunk boundary: silence past [`ENROLLMENT_SILENCE_THRESHOLD_SAMPLES`] after sustained
+            // speech finalizes the current segment.
             if silence_samples >= ENROLLMENT_SILENCE_THRESHOLD_SAMPLES {
                 let chunk_end = consumed.saturating_sub(silence_samples);
                 if chunk_end > segment_start {
                     completed_chunks.push(buf[segment_start..chunk_end].to_vec());
                 }
-                // Advance past the silence boundary so the next segment starts after this silence.
                 segment_start = consumed;
-                // Reset the silence run at each boundary, or it keeps growing, `chunk_end` drifts
-                // below `segment_start` and the next push is delayed and misaligned.
+                // Reset the silence run at each boundary, or `chunk_end` drifts below
+                // `segment_start` and the next push is misaligned.
                 silence_samples = 0;
             }
         }
@@ -3250,9 +2904,8 @@ fn process_phase3_frames(
     }
 
     // Drain everything before `segment_start`, keeping the unfinalized segment and the unprocessed
-    // VAD-window overlap. What is drained was already pushed as a chunk or is pure lead-in; this
-    // also closes the drain window, so the next call enters with `segment_start = 0` at the new
-    // buffer head.
+    // VAD-window overlap; this closes the drain window, so the next call enters with `segment_start
+    // = 0`.
     if segment_start > 0 {
         buf.drain(..segment_start);
         consumed -= segment_start;
@@ -3266,16 +2919,11 @@ fn process_phase3_frames(
     }
 }
 
-/// Process incoming audio for Phase 3: extend [`Wake::phase3_audio_buf`] with the mic chunk,
-/// then run [`process_phase3_frames`], feeding each hop to the Phase-3 VAD exactly once (stateful
-/// Earshot when available, else the global fallback). Its buffers are independent of
-/// `negative_audio_buf` and `utterance_silence_samples`; it does not accumulate `frame_raw_audio` /
-/// `frame_vad` (only `segment_utterances_by_vad` consumes those) and does not reset
-/// `enrollment_no_speech_frame_count` (no no-speech warnings in Phase 3). Boundaries use
-/// [`ENROLLMENT_SILENCE_THRESHOLD_SAMPLES`], and finished chunks land in
-/// `voice_state().owner_negative_chunks` via [`push_owner_negative_chunk`] (which enforces the
-/// memory cap) so they survive mic resets. `negatives_speech_samples` advances by this call
-/// VAD-positive frames.
+/// Process incoming audio for Phase 3: extend [`Wake::phase3_audio_buf`] and run
+/// [`process_phase3_frames`], feeding each hop to the Phase-3 VAD exactly once. Finished chunks
+/// land in `voice_state().owner_negative_chunks` via [`push_owner_negative_chunk`], where they
+/// survive a mic reset. It touches none of the enrollment path's state — no `frame_vad` or
+/// `frame_raw_audio`, and no no-speech warning counter.
 fn handle_negative_collection_audio(samples: &[f32], ctx: &mut PipelineCtx) {
     ctx.wake.phase3_audio_buf.extend_from_slice(samples);
     let progress = process_phase3_frames(
@@ -3298,19 +2946,14 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    // The StartRecording/StopRecording interactions that need no real
-    // microphone: reject guards, the resume/teardown transitions in
-    // [`PipelineCtx::end_button_recording`], and the outcomes the composer sees.
+    // The StartRecording/StopRecording interactions that need no real microphone: reject guards,
+    // the resume/teardown transitions, and the outcomes the composer sees.
 
-    /// Both guards that close the record button: a recording already running
-    /// (its window owns the composer) and an enrollment that owns the mic.
     #[test]
     #[serial_test::serial(voice)]
     fn a_start_press_never_displaces_a_running_recording_or_an_enrollment() {
         let _ = init_global();
 
-        // A recording is in progress: refused, and the running recording is
-        // left exactly as it was.
         let mut ctx = PipelineCtx::new();
         ctx.recording = Some(RecordingOrigin::Button);
         set_status(VoiceStatus::RecordingButton);
@@ -3321,7 +2964,6 @@ mod tests {
         assert!(!ctx.resume_listening_after_recording);
         assert!(matches!(get_status(), VoiceStatus::RecordingButton));
 
-        // Enrollment owns the mic: refused without touching global state.
         let mut ctx = PipelineCtx::new();
         ctx.enrollment_mode = true;
         set_status(VoiceStatus::Listening);
@@ -3332,9 +2974,8 @@ mod tests {
         assert!(matches!(get_status(), VoiceStatus::Listening));
     }
 
-    /// A loss abandons the attempt completely — nothing may be built or stored
-    /// from it later — arms the re-open ladder while the switch is on, and leaves the switch
-    /// itself alone.
+    /// A loss abandons the attempt completely, arms the re-open ladder while the switch is on, and
+    /// leaves the switch alone.
     #[test]
     #[serial_test::serial(voice)]
     fn microphone_loss_abandons_the_attempt_and_arms_the_ladder() {
@@ -3362,8 +3003,6 @@ mod tests {
 
         ctx.handle_microphone_lost();
 
-        // The attempt is gone, accumulators included: a later tick cannot
-        // finish it, and a fresh Enroll starts from scratch.
         assert!(!ctx.enrollment_mode);
         assert!(!ctx.collecting_negatives);
         assert_eq!(ctx.wake.negatives_speech_samples, 0);
@@ -3374,26 +3013,21 @@ mod tests {
         assert!(!state.utterances_collected);
         drop(state);
 
-        // Voice stopped with the honest status, and the user's switch is untouched.
         assert!(!ctx.is_listening);
         assert!(!ctx.auto_start_pending);
         assert!(matches!(get_status(), VoiceStatus::MicDisconnected));
         assert!(is_enabled(), "the wake-word switch is the user's setting");
-        // The device is re-opened by the pipeline itself from here on.
         assert!(
             ctx.mic_recovery_armed(),
             "the ladder takes over the re-open"
         );
 
-        // A genuinely fresh attempt: nothing of the failed start is left that
-        // could block it — the GUI pre-flight included, so the record button
-        // really tries again instead of refusing.
         assert_eq!(recording_blocked_reason(), None);
         assert!(ctx.mic.is_none());
         assert!(ctx.recording.is_none());
 
-        // With voice switched off there is nothing claiming to listen, so the
-        // resting state after a loss is Disabled and the buffer is dropped.
+        // With voice off there is nothing claiming to listen, so the resting state after a loss is
+        // Disabled.
         set_enabled(false);
         let mut ctx = PipelineCtx::new();
         ctx.is_listening = true;
@@ -3409,7 +3043,6 @@ mod tests {
         assert!(!ctx.mic_recovery_armed(), "an off switch retries nothing");
     }
 
-    /// A `cpal` failure of `kind`, as a microphone open reports it.
     fn cpal_failure(kind: cpal::ErrorKind) -> MicOpenError {
         MicOpenError::from_cpal(
             "failed to build the microphone input stream",
@@ -3445,16 +3078,15 @@ mod tests {
         }
 
         // CoreAudio reports its transient open failures as a device that cannot be reached, so only
-        // cpal's own refusal kind may stop the ladder: latching "permission denied" on a device
-        // that would have come back is the defect the ladder exists to fix.
+        // cpal's own refusal kind may stop the ladder.
         assert_eq!(
             cpal_failure(cpal::ErrorKind::DeviceNotAvailable).status(),
             VoiceStatus::MicDisconnected
         );
     }
 
-    /// The listening tier's lifecycle state pinned for a test's duration: the pipeline's own
-    /// decisions read it, and no test loads a real model.
+    /// The listening tier's lifecycle state pinned for a test's duration: no test loads a real
+    /// model.
     struct ListeningTier(crate::util::model_state::ModelState);
 
     impl ListeningTier {
@@ -3472,7 +3104,7 @@ mod tests {
     }
 
     /// The behaviour the ladder exists for: the device is re-opened by itself and the row leaves
-    /// "Microphone disconnected" without anyone touching the switch.
+    /// "Microphone disconnected".
     #[test]
     #[serial_test::serial(voice)]
     fn the_ladder_reopens_the_microphone_and_leaves_the_disconnected_row() {
@@ -3527,12 +3159,11 @@ mod tests {
         ctx.mic_ladder.note_lost();
         assert!(!ctx.mic_recovery_ready(), "a fresh ladder is not due yet");
 
-        // A failed attempt pushes the next one out by the steady interval.
         ctx.note_microphone_lost("the attempt failed");
         assert!(!ctx.mic_recovery_ready());
     }
 
-    /// The switch is the owner's: off stops the ladder outright, so nothing re-opens behind it.
+    /// The switch is the owner's: off stops the ladder outright.
     #[test]
     #[serial_test::serial(voice)]
     fn an_off_switch_stops_the_reopen_ladder() {
@@ -3552,7 +3183,7 @@ mod tests {
     }
 
     /// The switch is the owner's even mid-open: an outcome that lands after it went off must not
-    /// write over the off row — neither a failure ("disconnected") nor a success ("listening").
+    /// write over the off row.
     #[test]
     #[serial_test::serial(voice)]
     fn a_switch_off_during_the_open_outranks_its_outcome() {
@@ -3586,8 +3217,6 @@ mod tests {
         );
     }
 
-    /// A lost microphone keeps its own row through a model-status change: neither "listening" nor
-    /// "model error" may claim the device is back or hide that it is gone.
     #[test]
     #[serial_test::serial(voice)]
     fn a_lost_microphone_keeps_its_row_through_a_model_status_tick() {
@@ -3602,7 +3231,6 @@ mod tests {
             "a load in flight resolves to its resting state"
         );
 
-        // The same tick with the ladder armed leaves the row alone.
         set_status(VoiceStatus::LoadingModels);
         ctx.mic_ladder = Reopen::new(MIC_RETRY_FIRST, MIC_RETRY_INTERVAL);
         ctx.mic_ladder.note_lost();
@@ -3622,8 +3250,7 @@ mod tests {
         ctx.resume_listening_after_recording = true;
         set_status(VoiceStatus::RecordingButton);
 
-        // Enrollment owns the mic now: the recording is aborted and
-        // its buffer discarded so it cannot resume as garbage later.
+        // Enrollment owns the mic now: the recording is aborted and its buffer discarded.
         ctx.handle_start_enrollment();
         assert!(ctx.recording.is_none());
         assert!(!ctx.resume_listening_after_recording);
@@ -3632,7 +3259,7 @@ mod tests {
     }
 
     /// A refused enrolment: the toggle switches itself off, the status asks for a new enrolment,
-    /// and turning listening on again does not open the microphone.
+    /// and turning listening on does not open the microphone.
     #[test]
     #[serial_test::serial(voice)]
     fn an_unusable_enrolment_switches_the_toggle_off_and_refuses_listening() {
@@ -3643,7 +3270,6 @@ mod tests {
         assert!(enrollment_unusable());
         assert!(matches!(get_status(), VoiceStatus::ReenrollRequired));
 
-        // Turning it on goes back to the same message instead of listening.
         set_enabled(true);
         let mut ctx = PipelineCtx::new();
         ctx.handle_start_listening();
@@ -3652,7 +3278,6 @@ mod tests {
         assert!(ctx.mic.is_none());
         assert!(matches!(get_status(), VoiceStatus::ReenrollRequired));
 
-        // Leave the process-global state as the test found it.
         let mut state = voice_state().write().unwrap_poison();
         state.enrollment = saved;
         state.enrollment_unusable = false;
@@ -3660,8 +3285,8 @@ mod tests {
         set_status_and_notify(&mut state, VoiceStatus::Disabled);
     }
 
-    /// A wake-word recording that caught no speech resolves the composer's window
-    /// without taking the field: nothing was said, so nothing joins it.
+    /// A wake-word recording that caught no speech resolves the composer's window without taking
+    /// the field.
     #[tokio::test]
     #[serial_test::serial(voice)]
     async fn a_silent_wake_recording_leaves_the_field_alone() {
@@ -3680,9 +3305,8 @@ mod tests {
         assert!(matches!(get_status(), VoiceStatus::Listening));
     }
 
-    /// The composer's cross, at both origins: the recording is dropped and the
-    /// composer reports nothing on its own — it closed its window on the same
-    /// press. A button recording takes the recording-only mic with it.
+    /// The composer's cross, at both origins: the recording is dropped and the composer reports
+    /// nothing on its own. A button recording takes the recording-only mic with it.
     #[tokio::test]
     #[serial_test::serial(voice)]
     async fn a_discarded_recording_clears_its_buffer_and_reports_nothing() {
@@ -3715,15 +3339,12 @@ mod tests {
         assert!(matches!(get_status(), VoiceStatus::Disabled));
     }
 
-    // The pure [`resolved_model_status`] helper is the single source of truth
-    // for the startup block AND the periodic wake-up — the wake-up bug that
-    // stranded the footer on "Loading…" was an asymmetry between the two.
-    // No serial marker needed: the helper reads no global state.
+    // The pure [`resolved_model_status`] helper is the single source of truth for the startup block
+    // AND the periodic wake-up — an asymmetry between the two stranded the footer on "Loading…".
 
-    /// One rule over every state and both toggle positions: a failed load is
-    /// reported as such (and retried by the next start), a load in flight is
-    /// waited on, an unstarted recogniser is not reported, and Ready resolves by
-    /// the user's switch.
+    /// One rule over every state and both toggle positions: a failed load is reported as such, a
+    /// load in flight is waited on, an unstarted recogniser is not reported, and Ready resolves by
+    /// the switch.
     #[test]
     fn resolved_model_status_follows_the_load_and_the_switch() {
         for enabled in [true, false] {
@@ -3753,32 +3374,19 @@ mod tests {
             resolved_model_status(ModelState::Ready, true),
             VoiceStatus::Listening
         ));
-        // The LoadingModels hang fix: the footer indicator must clear once
-        // loading finishes with the switch off.
+        // The footer indicator must clear once loading finishes with the switch off.
         assert!(matches!(
             resolved_model_status(ModelState::Ready, false),
             VoiceStatus::Disabled
         ));
         // A released tier is not a footer state: with the switch on it is dropped only for the
-        // process-wide clear, which requests it again at once.
+        // process-wide clear.
         assert!(matches!(
             resolved_model_status(ModelState::Released, true),
             VoiceStatus::Disabled
         ));
     }
 
-    // These test the 10-second voice-notice rate limit via the canonical
-    // [`PipelineCtx::should_send_voice_notice`] method.  No serial marker
-    // needed — these only read from [`PipelineCtx`] fields without touching
-    // global voice state.
-
-    // These test the three ResetLevel variants against a PipelineCtx with
-    // non-default field values.  The group is serialized on the voice key
-    // because the tests seed/assert the process-global enrollment accumulators
-    // and Full resets the shared VAD detector.
-
-    /// Helper: build a PipelineCtx with non-default values in all mutable
-    /// fields that reset_pipeline_state may touch.
     fn ctx_with_populated_buffers() -> PipelineCtx {
         let mut ctx = PipelineCtx::new();
         ctx.wake.audio_buffer = vec![0.5; 100];
@@ -3809,8 +3417,6 @@ mod tests {
         ctx
     }
 
-    /// Assert that all audio accumulators and enrollment-state fields are
-    /// cleared — the common post-reset invariant shared by all level variants.
     fn assert_buffers_cleared(ctx: &PipelineCtx) {
         assert!(ctx.wake.audio_buffer.is_empty());
         assert!(ctx.command_buffer.is_empty());
@@ -3867,8 +3473,6 @@ mod tests {
         let _ = init_global();
         let mut ctx = ctx_with_populated_buffers();
 
-        // Pre-populate global enrollment state so we can verify Soft keeps it
-        // and Cancel clears it.
         let saved_embeddings = vec![vec![0.5; 1024]];
         let saved_chunks = vec![vec![0.5; 100]];
         {
@@ -3885,19 +3489,15 @@ mod tests {
 
         assert_buffers_cleared(&ctx);
 
-        // Soft preserves these.
         assert_eq!(ctx.wake.vad_threshold, saved_threshold);
         assert_eq!(ctx.auto_start_pending, saved_auto_start);
         assert_eq!(ctx.recording, saved_recording);
 
-        // Global enrollment accumulators preserved.
         let state = voice_state().read().unwrap_poison();
         assert_eq!(state.enrollment_embeddings, saved_embeddings);
         assert_eq!(state.negative_audio_chunks, saved_chunks);
         drop(state);
 
-        // Cancel clears vad_threshold and the global accumulators, while the
-        // handler-managed flags still survive.
         let mut ctx = ctx_with_populated_buffers();
         ctx.reset_pipeline_state(ResetLevel::Cancel);
 

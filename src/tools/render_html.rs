@@ -1,21 +1,16 @@
 //! Capturing an HTML page as a picture, through the product's connected browser.
 //!
-//! A `file://` URL is outside the product's URL policy and Chrome needs a manual
-//! per-extension toggle for local files, so a local page is served over a temporary
-//! read-only loopback server that lives only while the capture runs. The server's root is the
-//! page's OWN folder, so nothing above it is ever handed out; it serves one file per request
-//! through the same read gate an ordinary read goes through, and its addresses are unguessable
-//! to other local processes: a long random path token, plus the cookie it sets on the page so a
-//! root-relative reference carries the token too. A wrong `Host` is refused.
+//! A `file://` URL is outside the product's URL policy and Chrome needs a manual per-extension
+//! toggle for local files, so a local page is served over a temporary read-only loopback server
+//! that lives only while the capture runs: its root is the page's OWN folder, it serves one file
+//! per request through the same read gate an ordinary read goes through, and its addresses are
+//! unguessable — a random path token plus a cookie for root-relative references. A wrong `Host` is
+//! refused.
 //!
-//! The capture runs through the interactive tool's own dispatch
-//! ([`ChromeTool::dispatch_call`]). A render action takes a chrome-use session of its own and
-//! stops it; a read's address picture uses the run's own tab instead, which the run releases
-//! with everything else it opened. The page is captured at a fixed 1280 px viewport at ratio 1,
-//! clipped to the page's own box, and the browser fits that to the product's long-side cap: one
-//! image of the whole page, at a size this process can decode whole. Every browser step shares
-//! one budget; an owned session is stopped on every path that can run its cleanup, and the
-//! server's port is released even when the capture is cut off.
+//! The capture runs through the interactive tool's dispatch, at a fixed 1280 px viewport clipped to
+//! the page's box; every browser step shares one budget. A render action takes a chrome-use session
+//! of its own and stops it, while a read's address picture uses the run's own tab, which the run
+//! releases with everything else it opened.
 
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -36,28 +31,20 @@ use crate::tools::path::PathAccess;
 #[cfg(test)]
 use crate::util::UnwrapPoison;
 
-/// Captured at device pixel ratio 1: a fixed page size is what makes the same page render the
-/// same on every machine.
+/// Captured at device pixel ratio 1: a fixed page size renders the same on every machine.
 const VIEWPORT_WIDTH: u32 = 1280;
 const VIEWPORT_HEIGHT: u32 = 900;
 const DEVICE_SCALE: u32 = 1;
 
-/// One bound over every browser step. The readiness gate and the teardown (the session stop)
-/// sit outside it: each has the product's own bound, and a stop must still run when the steps
-/// were cut off. A page not settled by then is refused as such, not reported as opened.
+/// One bound over every browser step; the readiness gate and the teardown have their own.
 const CAPTURE_BUDGET: Duration = Duration::from_secs(150);
 
-/// How long one best-effort settle wait (network idle, webfonts) may take before the picture is
-/// taken anyway.
 const SETTLE_BOUND: Duration = Duration::from_secs(6);
 
-/// How long the server's authorization cookie may live in the owner's profile.
 const COOKIE_MAX_AGE_SECS: u64 = 300;
 
-/// Capture an HTML document as a picture. `root` and `document` are canonical, the document
-/// inside the root, and the root is the document's OWN folder: the server hands out nothing
-/// outside it. `name` is the caller's own spelling, quoted in every refusal, and `workspace` is
-/// what a leftover browser helper is attributed to.
+/// Capture an HTML document as a picture; `root` is its OWN folder, and `name` is quoted in every
+/// refusal.
 pub(super) async fn render_file(
     root: &Path,
     document: &Path,
@@ -68,20 +55,16 @@ pub(super) async fn render_file(
     let mut server = PageServer::start(root, document, access, name)?;
     let page_url = server.page_url().to_string();
     let outcome = capture(&page_url, name, workspace, Some(&mut server), None).await;
-    // The server lives only for the capture: however it ended, the port is released before
-    // the caller returns.
     server.stop();
     outcome
 }
 
-/// Capture an http(s) address as a picture, with no page server, in a session of its own that is
-/// stopped afterwards.
+/// Capture an http(s) address as a picture, in a session of its own that is stopped afterwards.
 pub(super) async fn render_url(url: &str, name: &str, workspace: &str) -> anyhow::Result<Vec<u8>> {
     capture(url, name, workspace, None, None).await
 }
 
-/// Capture an http(s) address in a session the caller already owns — the run's own tab. The
-/// session is left running: the run releases it with everything else it opened.
+/// Capture an http(s) address in a session the caller owns: it is left running.
 pub(super) async fn render_url_in_session(
     session: &str,
     url: &str,
@@ -91,8 +74,7 @@ pub(super) async fn render_url_in_session(
     capture(url, name, workspace, None, Some(session)).await
 }
 
-/// The steps' outcome, with the budget's expiry turned into the tool's own refusal — the
-/// page's settling has [`SETTLE_BOUND`] and is not this.
+/// The steps' outcome, the budget's expiry turned into the tool's own refusal.
 fn budgeted(
     outcome: Result<anyhow::Result<Vec<u8>>, tokio::time::error::Elapsed>,
     name: &str,
@@ -106,9 +88,8 @@ fn budgeted(
     }
 }
 
-/// Readiness, the session, the steps, and teardown. `server`, when present, must stop before the
-/// session stop, which may take its own minute. `borrowed` names a session the caller owns (the
-/// run's own tab): it is used but never stopped.
+/// Readiness, the session, the steps and teardown. `server`, when present, must stop before the
+/// session stop, which may take its own minute; `borrowed` names a session used but never stopped.
 async fn capture(
     page_url: &str,
     name: &str,
@@ -120,8 +101,7 @@ async fn capture(
     if let Some(hook) = capture_stand_in() {
         return hook(page_url);
     }
-    // Resolved before the gate so a definitively missing helper keeps the product's own install
-    // path: the gate's text is audience-neutral, and the rasteriser points at it.
+    // Resolved before the gate so a definitively missing helper keeps the product's install path.
     let cli = super::chrome_daemon::cli_path().ok_or_else(|| {
         anyhow::anyhow!(
             "cannot render {name}: the browser helper is not installed. {}",
@@ -135,8 +115,7 @@ async fn capture(
         Some(session) => RenderSession::borrowed(cli, session.to_string()),
         None => RenderSession::new(cli, render_session_name()),
     };
-    // Only the steps are inside the budget: a refusal at any of them still reaches the teardown,
-    // and a stop that runs past the budget is not cut off.
+    // Only the steps are inside the budget: a refusal still reaches the teardown.
     let picture = budgeted(
         tokio::time::timeout(CAPTURE_BUDGET, async {
             open_page(&session, page_url, name, workspace).await?;
@@ -147,7 +126,6 @@ async fn capture(
         .await,
         name,
     );
-    // The server is only needed while the browser is looking at the page.
     if let Some(server) = server.as_mut() {
         server.stop();
     }
@@ -155,9 +133,7 @@ async fn capture(
     picture
 }
 
-/// The `mahbot-chrome-ephemeral-` prefix is load-bearing: it is what the product's orphan sweep
-/// reclaims, so a render killed outright leaves a tab the product closes rather than one nothing
-/// ever will.
+/// The `mahbot-chrome-ephemeral-` prefix is load-bearing: the orphan sweep reclaims what it names.
 fn render_session_name() -> String {
     format!(
         "{}render-{:016x}",
@@ -166,8 +142,7 @@ fn render_session_name() -> String {
     )
 }
 
-/// Load `page_url` in a tab of this render's own, at the fixed viewport, and refuse when the
-/// navigation did not commit to the page.
+/// Load `page_url` in a tab of this render's own and refuse when the navigation did not commit.
 async fn open_page(
     session: &RenderSession,
     page_url: &str,
@@ -191,18 +166,14 @@ async fn open_page(
     ];
     step(cli, session_name, &viewport, name, workspace).await?;
     let opened = step(cli, session_name, &["open", page_url], name, workspace).await?;
-    // The page may have been opened into a fresh tab, so size it again.
     step(cli, session_name, &viewport, name, workspace).await?;
-    // What the navigation committed to: a blank tab never loaded the page, and an error page is
-    // Chrome's own report of why it could not (the reading the interactive `chrome` tool makes
-    // of its `open`).
+    // A blank tab never loaded the page; an error page is Chrome's own report of why it could not.
     match crate::chrome::navigation_failure(&opened) {
         Some(crate::chrome::NavigationFailure::Blank) => anyhow::bail!(
             "cannot render {name}: the browser never loaded the page — the tab stayed on a blank \
              page"
         ),
         Some(crate::chrome::NavigationFailure::ErrorPage) => {
-            // Best-effort: the probe names the net error when one renders.
             let code = step(
                 cli,
                 session_name,
@@ -220,10 +191,8 @@ async fn open_page(
         }
         None => {}
     }
-    // Best-effort settle: the page's own resources finish loading first. Bounded product-side,
-    // so a page that never goes idle costs seconds rather than the whole budget.
+    // Best-effort settle, bounded product-side, so a page that never goes idle costs seconds.
     best_effort_step(cli, session_name, &["wait", "--load", "networkidle"], name).await;
-    // Best-effort too: a page whose webfonts never settle is still worth capturing.
     best_effort_step(
         cli,
         session_name,
@@ -234,15 +203,12 @@ async fn open_page(
     Ok(())
 }
 
-/// The page's own size in CSS pixels — the box the capture is clipped to, so the picture is the
-/// page and nothing the browser drew around it.
+/// The page's own size in CSS pixels: the box the capture is clipped to.
 async fn page_box(
     session: &RenderSession,
     name: &str,
     workspace: &str,
 ) -> anyhow::Result<(u32, u32)> {
-    // The scrolling document's own size: the viewport for a shorter page, the whole content for
-    // a taller one.
     const PAGE_BOX_JS: &str = "JSON.stringify({w: Math.max(document.documentElement.scrollWidth, \
         document.body ? document.body.scrollWidth : 0), h: \
         Math.max(document.documentElement.scrollHeight, document.body ? \
@@ -274,9 +240,9 @@ async fn page_box(
     }
 }
 
-/// Best effort, never the render's failure, bounded by [`SETTLE_BOUND`] through the shared
-/// product probe ([`super::chrome_daemon::run_cli_bounded_at`]) — chrome-use's `--fn` form
-/// ignores a forwarded `--timeout`, so the product's bound is what ends it.
+/// Best effort, never the render's failure, bounded by [`SETTLE_BOUND`] through the shared product
+/// probe — chrome-use's `--fn` form ignores a forwarded `--timeout`, so the product's bound is what
+/// ends it.
 async fn best_effort_step(cli: &Path, session: &str, args: &[&str], name: &str) {
     match super::chrome_daemon::run_cli_bounded_at(cli, args, Some(session), SETTLE_BOUND).await {
         CliRun::Output(_) => {}
@@ -287,9 +253,7 @@ async fn best_effort_step(cli: &Path, session: &str, args: &[&str], name: &str) 
     }
 }
 
-/// The whole page in one image, written by the browser to a temp file this call owns. The clip
-/// is the page's own box, and the cap makes the browser fit it to the product's long-side limit,
-/// so this process can decode it whole.
+/// The whole page in one image, written to a temp file this call owns.
 async fn screenshot(
     session: &RenderSession,
     page: (u32, u32),
@@ -319,8 +283,7 @@ async fn screenshot(
         workspace,
     )
     .await;
-    // The file is the capture: a truncated envelope must not lose a good picture, and a reported
-    // capture with no picture is no capture at all.
+    // The file is the capture: a reported capture with no picture is no capture at all.
     match (shot, std::fs::read(&path).ok()) {
         (_, Some(bytes)) => Ok(bytes),
         (Err(error), None) => Err(error),
@@ -330,9 +293,7 @@ async fn screenshot(
     }
 }
 
-/// One chrome-use step in this render's session, through the interactive tool's dispatch: it
-/// runs to the action clocks and may use chrome-use's relay self-heal, and a self-launched
-/// browser, a cut-off answer and a leftover helper are read the way the `chrome` tool reads them.
+/// One chrome-use step, read the way the `chrome` tool reads it.
 async fn step(
     cli: &Path,
     session: &str,
@@ -352,16 +313,12 @@ async fn step(
     .await
     .map_err(|error| anyhow::anyhow!("cannot render {name}: {error:#}"))?;
     if output.leftover_pipes {
-        // A helper holding this call's output is the same fact the interactive tool records; the
-        // call itself succeeded.
         ChromeTool::record_leftover(session, workspace, started.elapsed());
     }
     Ok(output.output)
 }
 
-/// Stopped exactly once: the explicit stop is the product's verified stop
-/// ([`session_stop_outcome`]), and the drop path is the cancellation safety net (a detached
-/// best-effort stop) so a cut future cannot leave it behind.
+/// Stopped exactly once; the drop path is the cancellation safety net.
 struct RenderSession {
     cli: PathBuf,
     name: String,
@@ -377,8 +334,7 @@ impl RenderSession {
         }
     }
 
-    /// A session the caller owns — the run's own tab — which this capture uses but must not stop.
-    /// The flag starts set, so both the explicit stop and the drop path no-op.
+    /// A session the caller owns, used but not stopped; the flag starts set so both paths no-op.
     fn borrowed(cli: PathBuf, name: String) -> Self {
         Self {
             cli,
@@ -408,8 +364,8 @@ impl Drop for RenderSession {
     }
 }
 
-/// Stop through the product's own recovery stop: the answer says whether the stop was
-/// confirmed, so a session in an unknown state is reported rather than assumed gone.
+/// Stop through the product's own recovery stop: the answer says whether the stop was confirmed, so
+/// a session in an unknown state is reported rather than assumed gone.
 async fn stop_session(cli: &Path, name: &str) {
     let recovery =
         super::chrome_daemon::session_stop_outcome(cli, name, SESSION_STOP_TIMEOUT).await;
@@ -431,9 +387,7 @@ impl Drop for TempCapture {
     }
 }
 
-/// Checked to decode whole: a file cut off mid-image is a broken picture, not a capture. The
-/// browser already fitted it to the long-side cap, so the decode is bounded and runs on a
-/// blocking thread.
+/// Checked to decode whole: a file cut off mid-image is a broken picture.
 async fn verified_picture(bytes: Vec<u8>, name: &str) -> anyhow::Result<Vec<u8>> {
     match tokio::task::spawn_blocking(move || (image::load_from_memory(&bytes).is_ok(), bytes))
         .await
@@ -445,8 +399,7 @@ async fn verified_picture(bytes: Vec<u8>, name: &str) -> anyhow::Result<Vec<u8>>
     }
 }
 
-/// What the server hands out: `root` is the boundary — the page's own folder — in the one
-/// spelling the read gate answers in, and `document` the file the capture navigates to.
+/// What the server hands out: `root` is the boundary, `document` the file to navigate to.
 struct ServerContext {
     root: PathBuf,
     document: PathBuf,
@@ -466,9 +419,7 @@ struct PageServer {
 }
 
 impl PageServer {
-    /// Both canonical and already reduced to the read gate's spelling, so the boundary, the
-    /// document's relative path and every resolved request are read in one spelling (`\?\…` on
-    /// Windows would not agree with the stripped target the gate resolves).
+    /// Both canonical and already in the read gate's spelling, so every request agrees.
     fn start(root: &Path, document: &Path, access: PathAccess, name: &str) -> anyhow::Result<Self> {
         let token = format!(
             "{:032x}{:032x}",
@@ -509,9 +460,7 @@ impl PageServer {
         &self.page_url
     }
 
-    /// Release the listening socket. Idempotent: the accept loop polls, so this returns within one
-    /// poll; a connection already accepted runs on its own thread to its own read or write bound
-    /// and holds no listener.
+    /// Release the listening socket; idempotent, since the accept loop polls.
     fn stop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
@@ -522,21 +471,18 @@ impl PageServer {
 
 impl Drop for PageServer {
     fn drop(&mut self) {
-        // Cancellation must not block on the accept thread; the explicit `stop` guarantees the
-        // port is released before the caller returns.
+        // Cancellation must not block on the accept thread.
         self.stopped.store(true, Ordering::Relaxed);
     }
 }
 
-/// Every accepted connection on a thread of its own: the browser opens several at once and may
-/// park an idle preconnect, so a stylesheet must not wait behind another socket. Only the accept
-/// loop is joined on stop.
+/// Every accepted connection on a thread of its own, since the browser parks idle preconnects and a
+/// stylesheet must not wait behind another socket. Only the accept loop is joined on stop.
 fn accept_loop(listener: &TcpListener, context: &Arc<ServerContext>, stopped: &AtomicBool) {
     while !stopped.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let context = Arc::clone(context);
-                // A connection that cannot get a thread is just not served.
                 let _ = std::thread::Builder::new().spawn(move || {
                     handle_connection(&mut stream, &context);
                 });
@@ -544,8 +490,7 @@ fn accept_loop(listener: &TcpListener, context: &Arc<ServerContext>, stopped: &A
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            // A transient accept failure (a descriptor limit, say) is not the capture's end: the
-            // page may still be served once it clears.
+            // A transient accept failure is not the capture's end.
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -561,8 +506,7 @@ fn handle_connection(stream: &mut TcpStream, context: &ServerContext) {
     let _ = stream.write_all(&handle_request(&request, context));
 }
 
-/// One parsed request: the method, the target, and the two headers the authorization rules read.
-/// Bodies are not read — the one accepted method carries none.
+/// One parsed request: the method, the target, and the two authorization headers.
 struct Request {
     method: String,
     target: String,
@@ -631,8 +575,8 @@ fn handle_request(request: &Request, context: &ServerContext) -> Vec<u8> {
     let Some(mut components) = request_components(&request.target) else {
         return error_response(404, "Not Found");
     };
-    // The document's address carries the token as its first segment; a root-relative reference,
-    // authorized by the cookie, does not.
+    // The document's address carries the token as its first segment; a root-relative reference does
+    // not.
     if components
         .first()
         .is_some_and(|first| *first == context.token)
@@ -651,8 +595,7 @@ fn handle_request(request: &Request, context: &ServerContext) -> Vec<u8> {
     else {
         return error_response(404, "Not Found");
     };
-    // The hard boundary: a canonical target outside the workspace — a symlink that leaves it, a
-    // `..` that survived the component check — is not served.
+    // The hard boundary: a canonical target outside the workspace is not served.
     if !crate::util::is_within(&canonical, &context.root) {
         return error_response(404, "Not Found");
     }
@@ -664,8 +607,7 @@ fn handle_request(request: &Request, context: &ServerContext) -> Vec<u8> {
     let Ok(bytes) = std::fs::read(&resolved) else {
         return error_response(404, "Not Found");
     };
-    // The document is a page whatever its extension says: a file classified as HTML by its bytes
-    // may be named `.txt`. Only the document sets the cookie; subresources carry it from there.
+    // The document is a page whatever its extension says; only it sets the cookie.
     let document = resolved == context.document;
     let content_type = if document {
         "text/html; charset=utf-8"
@@ -680,9 +622,7 @@ fn handle_request(request: &Request, context: &ServerContext) -> Vec<u8> {
     )
 }
 
-/// The file components the target names under the root, decoded once: `None` when it is not a
-/// plain relative file path — no path at all, an empty, `.` or `..` component, or a segment that
-/// decodes to a separator.
+/// The file components under the root, decoded once; `None` when not a plain relative file path.
 fn request_components(target: &str) -> Option<Vec<String>> {
     let url = url::Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
     url.path_segments()?
@@ -699,9 +639,8 @@ fn request_components(target: &str) -> Option<Vec<String>> {
         .collect()
 }
 
-/// Whether the request carries the render's token: in its path, or in the cookie the document
-/// response set. The cookie authorizes a page's root-relative references, which resolve to the
-/// origin root and cannot carry the path token.
+/// Whether the request carries the render's token: in its path, or in the cookie, which authorizes
+/// root-relative references.
 fn authorized(request: &Request, token: &str) -> bool {
     if request.target.starts_with(&format!("/{token}/")) {
         return true;
@@ -760,8 +699,7 @@ fn error_response(code: u16, reason: &str) -> Vec<u8> {
     response
 }
 
-/// The page address: the token, then the document's path relative to the root, every segment
-/// percent-encoded.
+/// The page address: the token, then the document's path, every segment percent-encoded.
 fn build_page_url(document: &Path, root: &Path, addr: SocketAddr, token: &str) -> String {
     let relative = document.strip_prefix(root).unwrap_or(document);
     let mut url = url::Url::parse(&format!("http://127.0.0.1:{}", addr.port()))
@@ -780,8 +718,7 @@ fn build_page_url(document: &Path, root: &Path, addr: SocketAddr, token: &str) -
     url.to_string()
 }
 
-/// By extension: the kinds a page needs to render as it looks — styles, scripts, images, fonts
-/// and text. Anything else is opaque bytes.
+/// By extension: styles, scripts, images, fonts and text; anything else is opaque bytes.
 fn content_type_for(path: &Path) -> &'static str {
     match path
         .extension()
@@ -808,15 +745,14 @@ fn content_type_for(path: &Path) -> &'static str {
     }
 }
 
-/// A test stand-in for the browser: set by tests so no capture touches a real browser. Clone the
-/// hook out before invoking it, so the lock is never held across the render.
+/// A test stand-in for the browser; clone the hook out before invoking it.
 #[cfg(test)]
 type CaptureHook = Arc<dyn Fn(&str) -> anyhow::Result<Vec<u8>> + Send + Sync>;
 
 #[cfg(test)]
 static CAPTURE_STAND_IN: Mutex<Option<CaptureHook>> = Mutex::new(None);
 
-/// Clears the stand-in on drop. Every test installing one holds the `html_capture` serial key.
+/// Clears the stand-in on drop; every test installing one holds the `html_capture` key.
 #[cfg(test)]
 pub(super) struct CaptureStandIn;
 
@@ -852,8 +788,7 @@ mod tests {
         PageServer::start(&root, &document, PathAccess::Workspace, "page").unwrap()
     }
 
-    /// One request over a fresh connection, answered to EOF: status, headers (lower-cased names),
-    /// and body.
+    /// One request over a fresh connection, answered to EOF: status, headers and body.
     fn request(addr: SocketAddr, raw: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.write_all(raw.as_bytes()).unwrap();
@@ -999,9 +934,7 @@ mod tests {
         let addr = server.addr;
 
         server.stop();
-        // The port is a machine-wide resource: a server another test starts may take it the instant
-        // this one releases it, so a bind that fails is retried rather than read as our own leak. A
-        // server that never released the socket holds it for the whole deadline.
+        // The port is machine-wide: a failed bind is retried rather than read as our own leak.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while let Err(e) = TcpListener::bind(addr) {
             assert!(

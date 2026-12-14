@@ -1,8 +1,5 @@
-//! Git diff parsing — unified diff output into structured data.
-//!
-//! Handles `git diff HEAD --no-color --find-renames` or `git show -m`; untracked / new file
-//! content is assembled into synthetic entries. The git subprocess wrappers live in
-//! [`crate::git::commands`].
+//! Git diff parsing — unified diff output into structured data, with untracked content assembled
+//! into synthetic entries. The subprocess wrappers live in [`crate::git::commands`].
 
 use tracing::warn;
 
@@ -10,32 +7,23 @@ use crate::util::unquote_c_style;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffFileStatus {
-    /// File exists on both sides (modified or unchanged).
     Modified,
-    /// New file added to git (from `--- /dev/null`).
     Added,
-    /// File deleted from git (from `+++ /dev/null`).
     Deleted,
-    /// File renamed (from `rename from`/`rename to`).
     Renamed,
-    /// Untracked/new file, assembled from raw content by `make_untracked_diff_file`.
     Untracked,
 }
 
-/// Whether the diff file has parseable content, or a placeholder reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffContent {
     Parseable,
-    /// File is binary (detected by git).
     Binary,
-    /// File is too large to diff (size in bytes).
     TooLarge(u64),
 }
 
 #[derive(Debug, Clone)]
 pub struct DiffFile {
     pub path: String,
-    /// Previous path when git detects a rename.
     pub old_path: Option<String>,
     pub hunks: Vec<DiffHunk>,
     pub status: DiffFileStatus,
@@ -43,8 +31,7 @@ pub struct DiffFile {
 }
 
 impl DiffFile {
-    /// Create a new `DiffFile` with the given path, hunks, and status. Defaults: `old_path: None`,
-    /// `content: DiffContent::Parseable`.
+    /// A new [`DiffFile`]; defaults `old_path: None` and `content: Parseable`.
     #[must_use]
     pub fn new(path: String, hunks: Vec<DiffHunk>, status: DiffFileStatus) -> Self {
         Self {
@@ -56,7 +43,6 @@ impl DiffFile {
         }
     }
 
-    /// Create a placeholder entry for binary or too-large untracked files.
     #[must_use]
     pub const fn placeholder(path: String, content: DiffContent) -> Self {
         Self {
@@ -67,7 +53,6 @@ impl DiffFile {
             content,
         }
     }
-    /// Binary and too-large files have no parseable content lines — headers only.
     #[must_use]
     pub(crate) fn has_parseable_content(&self) -> bool {
         matches!(self.content, DiffContent::Parseable)
@@ -145,8 +130,7 @@ impl DiffParser {
         }
     }
 
-    /// `rename from`: parse the old path and set the status to `Renamed`; a malformed line
-    /// leaves it `Modified` (the default).
+    /// `rename from`: set `Renamed`; a malformed line leaves it `Modified`.
     fn handle_rename_from(&mut self, line: &str) {
         let Some(f) = self.current_file.as_mut() else {
             return;
@@ -170,8 +154,7 @@ impl DiffParser {
         f.old_path = Some(old_path);
     }
 
-    /// Hunk header (`@@ -old,count +new,count @@`): flush the previous hunk, parse the header
-    /// and start a new hunk with fresh counters.
+    /// `@@ -old,count +new,count @@`: flush the previous hunk and start one with fresh counters.
     fn handle_hunk_header(&mut self, line: &str) {
         self.flush_hunk();
         let (old_start, new_start) = parse_hunk_header(line);
@@ -183,8 +166,7 @@ impl DiffParser {
         });
     }
 
-    /// A content line within a hunk: classify as Added/Removed/Context, track line numbers,
-    /// push to the hunk. Non-content lines are filtered by the caller.
+    /// Classify as Added/Removed/Context and track line numbers.
     fn handle_diff_content_line(&mut self, line: &str) {
         // No active hunk: this line falls outside any diff hunk — skip.
         let Some(hunk) = self.current_hunk.as_mut() else {
@@ -242,8 +224,7 @@ impl DiffParser {
             || line.starts_with("\\ ")
         // e.g. "\ No newline at end of file"
         {
-            // Safe to skip: `diff --git` already captured the b-path, and `rename from`
-            // already set the status.
+            // Safe to skip: `diff --git` captured the b-path and `rename from` set the status.
         } else if line.starts_with("--- ") || line.starts_with("+++ ") {
             if let Some(ref mut f) = self.current_file {
                 if line.starts_with("--- /dev/null") {
@@ -301,43 +282,30 @@ pub fn make_untracked_diff_file(path: &str, content: &str) -> DiffFile {
 
 /// Parse the `b/` path from a `diff --git a/… b/…` line.
 ///
-/// Git's `core.quotepath` (on by default) C-quotes paths with trigger characters (`"`, `\`,
-/// control chars <0x20, bytes ≥0x80); spaces (0x20) do NOT trigger quoting. Two formats exist:
+/// `core.quotepath` (on by default) C-quotes paths with trigger characters (`"`, `\`, control
+/// chars, bytes ≥0x80); spaces do not. Either side may be quoted on its own, and a quoted side
+/// carries the `b/` prefix INSIDE the quotes, so a naive `find(" b/")` fails.
 ///
-/// - **Fully-quoted** (both sides trigger chars): each side gets its own quote pair,
-///   `diff --git "a/file\"name.rs" "b/file\"name.rs"` — the `b/` prefix is INSIDE the
-///   quotes, so a naive `find(" b/")` fails.
-/// - **Asymmetrical** (possible for renames where only one path has trigger chars):
-///   `diff --git "a/file\"x.rs" b/normal.rs` or `diff --git a/normal.rs "b/file\"x.rs"`.
-///
-/// Returns `None` if the line is malformed, an escape sequence is invalid, or the `b/` prefix
-/// is missing. Deliberately not handled: `---`/`+++` lines (only checked for `/dev/null` to
-/// detect added/deleted files — extracting paths from them would be a bug), `rename to` (the
-/// `diff --git` b-path is authoritative), and combined diff (`diff --combined`/`--cc`), which
-/// `git show -m` never produces.
+/// `None` when the line is malformed, an escape is invalid, or the `b/` prefix is missing.
+/// Deliberately not handled: `---`/`+++` (only `/dev/null` matters), `rename to` (the b-path is
+/// authoritative), and combined diffs, which `git show -m` never produces.
 fn parse_diff_git_line(line: &str) -> Option<String> {
     let rest = line.strip_prefix("diff --git ")?;
     let b_part = find_b_part(rest)?;
     extract_b_path(b_part)
 }
 
-/// Locate the b-part (second token) in the remainder of a `diff --git` line.
-///
-/// The a-part may be double-quoted and contain escaped quotes/spaces, so splitting on the first
-/// space is unreliable; the b-part may itself be quoted. Search for the boundary marker (` b/`
-/// for an unquoted b-part, ` "b/` for a quoted one).
+/// Locate the b-part: splitting on the first space is unreliable, so search for ` b/` or ` "b/`.
 fn find_b_part(rest: &str) -> Option<&str> {
     let bytes = rest.as_bytes();
 
     if bytes.first() == Some(&b'"') {
-        // Quoted a-part: scan for the closing unescaped quote, then skip whitespace to reach
-        // the b-part.
+        // Quoted a-part: scan for the closing unescaped quote, then skip whitespace.
         let mut i: usize = 1;
         while i < bytes.len() {
             if bytes[i] == b'\\' {
-                // Git's C-quoting uses single-char escapes (\t, \n, \\, \") or multi-byte
-                // octal escapes; skipping 2 bytes (backslash + next byte) suffices, because the
-                // remaining octal digits cannot match `\` or `"`.
+                // Single-char or octal escapes: a 2-byte skip suffices, because the remaining
+                // octal digits cannot match `\` or `"`.
                 i += 2;
             } else if bytes[i] == b'"' {
                 i += 1; // skip closing quote
@@ -354,8 +322,7 @@ fn find_b_part(rest: &str) -> Option<&str> {
         }
         Some(&rest[i..])
     } else {
-        // Unquoted a-part, whose path may contain spaces (they don't trigger C-style
-        // quoting). The b-part can be quoted (`"b/…"`) or not; try the quoted separator first.
+        // Unquoted a-part, whose path may hold spaces; try the quoted separator first.
         if let Some(idx) = rest.find(" \"b/") {
             Some(&rest[idx + 1..])
         } else {
@@ -364,8 +331,7 @@ fn find_b_part(rest: &str) -> Option<&str> {
     }
 }
 
-/// Extract the unescaped path from the b-part token: `b/path`, or `"b/path\"with\"escapes"`
-/// with the prefix inside the quotes.
+/// Extract the unescaped path from the b-part token.
 fn extract_b_path(b_part: &str) -> Option<String> {
     let path = unquote_c_style(b_part)?;
     Some(path.strip_prefix("b/")?.to_string())
@@ -377,31 +343,17 @@ fn parse_range_token(part: &str, prefix: char) -> Option<usize> {
     remainder.split(',').next()?.parse::<usize>().ok()
 }
 
-/// Parse a hunk header: `@@ -old_start,old_count +new_start,new_count @@ [context]`.
-///
-/// Returns `(old_start, new_start)`, defaulting to `1` for malformed or missing ranges.
-///
-/// # Correctness
-///
-/// Trailing-context tokens can look like range prefixes: `->` in a Rust signature starts with
-/// `-`, and `a + b` yields a `+b` token. Both appear after the closing `@@`, where the parser
-/// stops on the first `@`, so they are never inspected — and [`parse_range_token`] returns
-/// `None` for any non-numeric remainder anyway.
+/// `@@ -old_start,old_count +new_start,new_count @@ [context]`, as `(old_start, new_start)`,
+/// defaulting to `1` for malformed or missing ranges. Trailing context — a Rust `->`, an `a + b` —
+/// follows the closing `@@`, where the parser stops.
 fn parse_hunk_header(header: &str) -> (usize, usize) {
-    // Example inputs:
-    //   @@ -10,7 +10,9 @@ fn main() {
-    //   @@ -1 +2 @@ fn main()
-    //   @@ -0,0 +1,3 @@
-    //   @@ -10,7 +10,9 @@ fn process() -> Result<()>
-
     let after_open = header.trim_start_matches('@');
 
     let mut old_start = 1;
     let mut new_start = 1;
 
     for part in after_open.split_whitespace() {
-        // Stop at the closing @@ delimiter — remaining tokens are context and must not
-        // influence line numbers.
+        // Stop at the closing `@@`: remaining tokens are context.
         if part.starts_with('@') {
             break;
         }
@@ -426,15 +378,11 @@ mod tests {
 
     #[test]
     fn test_parse_diff_git_line() {
-        // Cases: (diff_line, expected_b_path). None-returning cases are not covered — all
-        // existing tests exercise only Some-returning paths.
         let cases: &[(&str, Option<&str>)] = &[
-            // Unquoted path.
             (
                 "diff --git a/src/main.rs b/src/main.rs",
                 Some("src/main.rs"),
             ),
-            // Fully quoted: both sides have trigger chars.
             (
                 r#"diff --git "a/file\"name.rs" "b/file\"name.rs""#,
                 Some("file\"name.rs"),
@@ -447,12 +395,10 @@ mod tests {
                 r#"diff --git "a/file\tname.rs" "b/file\tname.rs""#,
                 Some("file\tname.rs"),
             ),
-            // Multiple trigger chars: tab, double-quote, backslash.
             (
                 r#"diff --git "a/file\t\"quote\"\\n.rs" "b/file\t\"quote\"\\n.rs""#,
                 Some("file\t\"quote\"\\n.rs"),
             ),
-            // Asymmetrical: only one side quoted.
             (
                 r#"diff --git "a/file\"x.rs" b/normal.rs"#,
                 Some("normal.rs"),
@@ -461,9 +407,7 @@ mod tests {
                 r#"diff --git a/normal.rs "b/file\"x.rs""#,
                 Some("file\"x.rs"),
             ),
-            // Multi-byte octal escape (git's `\377` = byte 0xFF): `find_b_part`'s 2-byte skip
-            // (`i += 2`) handles 4-byte octal escapes — `\3` is skipped, the remaining `77`
-            // process as ordinary non-delimiter bytes.
+            // Multi-byte octal escape (`\377`): the 2-byte skip handles a 4-byte one.
             (
                 r#"diff --git "a/file\377name.rs" "b/file\377name.rs""#,
                 Some("file\u{FFFD}name.rs"), // 0xFF → replacement character
@@ -483,7 +427,6 @@ mod tests {
     fn test_rename_from_cases() {
         // Cases: (name, diff, expected_old_path, expected_path).
         let cases: &[(&str, &str, Option<&str>, &str)] = &[
-            // Unquoted rename — no special characters.
             (
                 "unquoted",
                 r"diff --git a/old.rs b/new.rs
@@ -494,7 +437,6 @@ rename to new.rs
                 Some("old.rs"),
                 "new.rs",
             ),
-            // Quoted with escape sequences (double-quote in filename).
             (
                 "quoted_with_escapes",
                 r#"diff --git "a/old\"name.rs" "b/new\"name.rs"
@@ -505,7 +447,6 @@ rename to "new\"name.rs"
                 Some("old\"name.rs"),
                 "new\"name.rs",
             ),
-            // Tab character triggers quoting.
             (
                 "quoted_tab_in_name",
                 r#"diff --git "a/old\tname.rs" "b/new\tname.rs"
@@ -516,7 +457,6 @@ rename to "new\tname.rs"
                 Some("old\tname.rs"),
                 "new\tname.rs",
             ),
-            // Spaces without quoting — no trigger characters.
             (
                 "no_trigger_chars",
                 r"diff --git a/old name.rs b/new name.rs
@@ -550,8 +490,7 @@ rename to new name.rs
 
     #[test]
     fn test_rename_from_malformed_c_style_escape() {
-        // Malformed C-style escape (\x is unrecognized) makes unquote_c_style return None, so
-        // the file keeps the default Modified status.
+        // A malformed escape makes `unquote_c_style` return None, so the status stays `Modified`.
         let diff = r#"diff --git "a/old.rs" "b/new.rs"
 similarity index 100%
 rename from "old\xname.rs"
@@ -566,9 +505,7 @@ rename to "new.rs"
 
     #[test]
     fn test_no_newline_annotation_skipped_and_counters_correct() {
-        // A trailing `\ No newline at end of file` annotation is metadata and must NOT
-        // increment line counters — otherwise highlight lookups would be off-by-one for all
-        // subsequent hunks.
+        // A `\ No newline at end of file` annotation must NOT increment line counters.
         let diff = r"diff --git a/foo.rs b/foo.rs
 index abc123..def456 100644
 --- a/foo.rs

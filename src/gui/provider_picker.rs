@@ -1,11 +1,9 @@
 //! The provider picker: the whole-window first step of a fresh install.
 //!
 //! The dashboard opens on it whenever no provider is configured (see
-//! [`crate::config::provider_configured`]) and shows nothing else until a choice is stored — no
-//! footer, no page, no shortcut. Three options in one fixed order: OpenRouter (the
-//! recommended one), OpenCode, and a custom endpoint; selecting one reveals only its own fields.
-//! A confirmed choice is stored by [`crate::onboarding::apply_provider_choice`] and the picker
-//! closes, which is where the onboarding's second step — the Assistant's greeting — starts.
+//! [`crate::config::provider_configured`]) and shows nothing else until a choice is stored. Three
+//! options in one fixed order: OpenRouter (recommended), OpenCode, a custom endpoint; selecting one
+//! reveals only its own fields.
 
 use super::common::SingleLineEditorState;
 use super::editor_widget::EditorAction;
@@ -15,7 +13,7 @@ use iced::{Alignment, Element, Length, Task};
 use iced_fonts::lucide;
 use strum::EnumCount;
 
-/// The picker's instruction copy, rendered as markdown so its links open in the browser.
+/// Markdown, so its links open in the browser.
 const OPENROUTER_NOTE: &str =
     "Copy a key from [your OpenRouter keys](https://openrouter.ai/keys) and paste it here.";
 const OPENCODE_NOTE: &str = "Copy a key from the [OpenCode console](https://opencode.ai/console/account) and paste it \
@@ -23,7 +21,6 @@ const OPENCODE_NOTE: &str = "Copy a key from the [OpenCode console](https://open
 const OPENCODE_REGION_NOTE: &str = "DeepSeek is served only after the global region is switched on in the console's settings — \
      [this page](https://opencode.ai/docs/console/go) describes it. Without it, use GLM.";
 
-/// Which of the three providers the picker shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     OpenRouter,
@@ -31,8 +28,7 @@ pub enum Choice {
     Custom,
 }
 
-/// One editable field, so an editor action and a reveal toggle name their target. Its declaration
-/// position is its index into [`State::fields`].
+/// Its position is its index into [`State::fields`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumCount)]
 pub enum Field {
     OpenRouterKey,
@@ -43,7 +39,6 @@ pub enum Field {
 }
 
 impl Field {
-    /// The editor's id, and whether its text is masked.
     fn slot(self) -> (&'static str, bool) {
         match self {
             Self::OpenRouterKey => ("provider-picker:openrouter-key", true),
@@ -73,31 +68,27 @@ pub enum Message {
     ToggleReveal(Field),
     DeepSeek(bool),
     Confirm,
-    /// A stored choice's answer: a failure leaves the picker open with what went wrong.
+    /// A store's answer; a failure leaves the picker open.
     Confirmed(Result<(), String>),
-    /// A link in one of the notes; intercepted by the dashboard, which opens it in the browser.
+    /// A link in a note; the dashboard opens it in the browser.
     LinkClicked(String),
-    /// A press on the picker's heading: the dashboard turns it into the window drag it owns.
+    /// A heading press; the dashboard turns it into a window drag.
     DragWindow,
 }
 
 pub struct State {
     choice: Choice,
-    /// The editable fields, indexed by [`Field`].
     fields: [SingleLineEditorState; Field::COUNT],
-    /// Checked picks DeepSeek (which needs the console's global region) over GLM.
+    /// Checked picks DeepSeek (needs the console's global region).
     opencode_deepseek: bool,
-    /// The instruction paragraphs, parsed once: their links are markdown.
     openrouter_note: Vec<markdown::Item>,
     opencode_note: Vec<markdown::Item>,
     opencode_region_note: Vec<markdown::Item>,
-    /// The masked field currently shown in plain text.
     revealed: Option<Field>,
     phase: Phase,
 }
 
-/// Where the picker is in its one save: the form stays editable until Confirm, and a refused store
-/// leaves it open with what went wrong.
+/// Editable until Confirm; a refused store leaves it open.
 #[derive(Debug, PartialEq, Eq)]
 enum Phase {
     Editing,
@@ -121,8 +112,7 @@ impl State {
         }
     }
 
-    /// The choice as it stands, or `None` while a field it requires is empty — the confirm
-    /// button's only enabled state.
+    /// The choice as it stands, or `None` while a required field is empty.
     fn choice(&self) -> Option<crate::onboarding::ProviderChoice> {
         match self.choice {
             Choice::OpenRouter => {
@@ -148,20 +138,17 @@ impl State {
         self.fields[field as usize].text()
     }
 
-    /// Whether the choice was stored and the dashboard should close the picker.
     #[must_use]
     pub fn is_done(&self) -> bool {
         self.phase == Phase::Done
     }
 
-    /// Whether a store is in flight: the gate must not read the configuration while a choice is
-    /// half-mirrored into it.
+    /// Whether a store is in flight: the gate must not read a half-mirrored config.
     #[must_use]
     pub fn is_saving(&self) -> bool {
         self.phase == Phase::Saving
     }
 
-    /// An edit answers the refusal that was on screen.
     fn clear_refusal(&mut self) {
         if matches!(self.phase, Phase::Failed(_)) {
             self.phase = Phase::Editing;
@@ -227,8 +214,6 @@ impl State {
                 };
                 Task::none()
             }
-            // Both are dashboard concerns, handled before this point: a link opens in the browser
-            // (see `Message::as_link_url`), a heading press drags the window.
             Message::LinkClicked(_) | Message::DragWindow => Task::none(),
         }
     }
@@ -238,8 +223,8 @@ impl State {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        // The heading is the window's drag handle: a whole-surface drag area would take a press
-        // inside a field for a move instead of a caret.
+        // The heading is the drag handle: a whole-surface drag area would turn a press in a field
+        // into a move.
         let heading = column![
             text("Choose your model provider")
                 .size(theme::TEXT_24)
@@ -274,8 +259,7 @@ impl State {
             .push(Space::new().height(theme::SPACE_4))
             .push(self.confirm());
 
-        // A 720px reading column, centered and scrollable: the window's minimum height is shorter
-        // than the three options.
+        // A 720px reading column: the minimum window height fits less than the three options.
         let column = container(body)
             .width(Length::Fill)
             .max_width(720.0)
@@ -289,7 +273,6 @@ impl State {
         .into()
     }
 
-    /// One option: a selectable header, its summary, and — once selected — its fields.
     fn card<'a>(
         &'a self,
         choice: Choice,
@@ -441,7 +424,7 @@ impl State {
         .into()
     }
 
-    /// One field's editor: a masked one for a credential, a plain one otherwise.
+    /// Masked for a credential, plain otherwise.
     fn editor<'a>(&'a self, field: Field, placeholder: &'a str) -> Element<'a, Message> {
         let buffer = &self.fields[field as usize].buffer;
         if field.masked() {
@@ -483,7 +466,6 @@ impl State {
     }
 }
 
-/// One instruction paragraph; a link in it opens in the browser.
 fn note(items: &[markdown::Item]) -> Element<'_, Message> {
     super::selectable::markdown::view(items, theme::markdown_settings()).map(Message::LinkClicked)
 }
@@ -496,10 +478,8 @@ mod tests {
         state.field_mut(field).set_text(text);
     }
 
-    /// The confirm control is enabled exactly when the selected option's required fields are
-    /// filled: the key for the two keyed providers, and the URL and the model for a custom
-    /// endpoint — whose key stays optional, so a keyless local server is still a supported
-    /// install.
+    /// Enabled exactly when the selected option's required fields are filled; a custom key stays
+    /// optional.
     #[test]
     fn confirming_needs_the_selected_option_s_required_fields() {
         let mut state = State::new();
@@ -560,8 +540,7 @@ mod tests {
         );
     }
 
-    /// A refused store keeps the picker up with what went wrong; only a stored choice closes it,
-    /// and an edit answers the refusal.
+    /// A refused store keeps the picker up; only a stored choice closes it.
     #[test]
     fn a_failed_store_keeps_the_picker_open() {
         let mut state = State::new();
@@ -587,9 +566,7 @@ mod tests {
         assert_eq!(state.phase, Phase::Done);
     }
 
-    /// Nothing changes while a save is in flight: the answer names the choice it stored, so a
-    /// selection made meanwhile is dropped rather than closing the picker on a choice it never
-    /// stored.
+    /// Nothing changes while a save is in flight: the answer names the choice it stored.
     #[test]
     fn a_save_in_flight_freezes_the_form() {
         let mut state = State::new();

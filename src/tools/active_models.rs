@@ -1,12 +1,8 @@
-//! Rendering of the `<active-models-opts>` block from the live image/video model
-//! catalogs, plus the persisted snapshot used for mid-session change detection.
+//! Rendering of the `<active-models-opts>` block from the live image/video catalogs, plus the
+//! persisted snapshot used for mid-session change detection.
 //!
-//! The block is injected into Assistant sessions at session start and re-emitted after
-//! compaction, rendering only the models the account holds a tool for; only typed catalog fields
-//! are rendered — never raw model name/description strings. Static per-model editing nuances render
-//! whenever the active video model matches, independently of catalog availability; the remaining
-//! sections are omitted (fail-open) when their catalog is unavailable and the static tool schema
-//! applies.
+//! Only typed catalog fields render, never raw model strings. An unavailable catalog omits only its
+//! own section (fail-open, static schema applies); video editing nuances render regardless.
 
 use std::fmt::Write;
 
@@ -15,12 +11,8 @@ use crate::tools::custom::AccountTools;
 use crate::tools::media_catalog::image::{self, ImageModelInfo, ParameterConstraint};
 use crate::tools::media_catalog::video::{self, VideoModelInfo};
 
-/// Snapshot of the model ids rendered in the current block, persisted to
-/// `session_metadata.active_models` and compared against live config reads on each user
-/// message. A field is `Some` only when that model's section actually rendered, so a
-/// section absent from the block has no baseline and a later switch of it never fires a
-/// change-info. Model ids only — a provider-endpoint switch under the same id is invisible
-/// until the next compaction re-renders the block (accepted per ticket scope).
+/// The model ids rendered in the block, persisted to `session_metadata.active_models`: a field is
+/// `Some` only when that section rendered, so a missing section never fires a change-info.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct ModelSnapshot {
     pub(crate) image: Option<String>,
@@ -28,8 +20,7 @@ pub(crate) struct ModelSnapshot {
 }
 
 impl ModelSnapshot {
-    /// The account's active models, for the sides it holds a tool for: a model the account cannot
-    /// use has no baseline, so a change of it is never announced.
+    /// The account's active models, for the sides it holds a tool for; the rest have no baseline.
     pub(crate) async fn from_user(user_name: &str, account: &AccountTools) -> Self {
         Self {
             image: if account.holds(ModelKind::Image.tool()) {
@@ -50,7 +41,6 @@ impl ModelSnapshot {
         serde_json::json!({ "image": self.image, "video": self.video }).to_string()
     }
 
-    /// `None` for an absent or malformed value — no baseline to compare against.
     #[must_use]
     pub(crate) fn from_json(s: &str) -> Option<Self> {
         let v: serde_json::Value = serde_json::from_str(s).ok()?;
@@ -92,13 +82,11 @@ impl ModelKind {
     }
 }
 
-/// Render the full block for `user_name`'s active models, or `None` when no section
-/// renders. Image and video render independently — an unavailable catalog suppresses only
-/// its own section, and static editing nuances still render without a catalog entry. The
-/// image side renders only when the account holds `image_gen` (or is the admin), the video side
-/// only for `video_gen`, so a model the account cannot use never enters the block. The
-/// returned snapshot records exactly which ids were rendered; the persisted baseline must
-/// never be re-derived from the live per-user resolution.
+/// Render the full block for `user_name`, or `None` when no section renders. The image side renders
+/// only when the account holds `image_gen`, the video side only for `video_gen`, so a model the
+/// account cannot use never enters the block; an unavailable catalog suppresses only its own
+/// section. The returned snapshot records exactly which ids were rendered; the persisted baseline
+/// must never be re-derived from the live resolution.
 pub(crate) async fn render_block(
     user_name: &str,
     account: &AccountTools,
@@ -131,19 +119,15 @@ pub(crate) async fn render_block(
     ))
 }
 
-/// One model's section, or `None` when the model is absent from the catalog, the catalog is
-/// unavailable, or it declares no renderable envelope and has no static nuances (a
-/// header-only section would be noise).
+/// One model's section, or `None` when nothing renderable is known about it.
 async fn render_side(kind: ModelKind, model: Option<&str>) -> Option<(String, String)> {
     let model = model?;
     let section = render_section(kind, model).await?;
     Some((model.to_string(), section))
 }
 
-/// The capability section for one model, used by the session-start block and the
-/// mid-session change-info. `None` when the model is absent, the catalog is unavailable and
-/// it has no static nuances — callers then fall back to a change-only line. The catalog
-/// fetch is timeout-bounded (see [`crate::util::catalog_cache`]).
+/// The capability section for one model, used by the block and the change-info. The catalog fetch
+/// is timeout-bounded (see [`crate::util::catalog_cache`]).
 pub(crate) async fn render_section(kind: ModelKind, model: &str) -> Option<String> {
     match kind {
         ModelKind::Image => {
@@ -153,8 +137,7 @@ pub(crate) async fn render_section(kind: ModelKind, model: &str) -> Option<Strin
                 .and_then(|info| render_image_section(model, info))
         }
         ModelKind::Video => {
-            // Static per-model editing nuances render even without a catalog (fail-open must
-            // not drop nuance text on a model switch).
+            // Static nuances render even without a catalog (fail-open).
             let catalog = video::get_catalog().await;
             let info = catalog.as_ref().and_then(|c| c.find(model));
             render_video_section(model, info)
@@ -162,9 +145,8 @@ pub(crate) async fn render_section(kind: ModelKind, model: &str) -> Option<Strin
     }
 }
 
-/// Catalog `supported_parameters` keys → `image_gen` schema names. Only mapped parameters
-/// render: the tool silently discards unknown keys, so listing a raw catalog key would
-/// mislead the LLM into passing an unactionable argument.
+/// Catalog `supported_parameters` keys → `image_gen` schema names: the tool silently discards
+/// unknown keys, so a raw catalog key would mislead the LLM into an unactionable argument.
 fn tool_param_name(catalog_key: &str) -> Option<&'static str> {
     match catalog_key {
         "resolution" | "size" => Some("size"),
@@ -174,9 +156,8 @@ fn tool_param_name(catalog_key: &str) -> Option<&'static str> {
     }
 }
 
-/// The declared image parameters, mapped to `image_gen` parameter names. `None` when the
-/// model declares no renderable envelope (only unmapped parameters). Rendering is derived
-/// from the buffer: the header is the whole prefix written before any field.
+/// The declared image parameters, mapped to `image_gen` names; `None` when none maps. The header is
+/// the prefix written before any field, so rendering is derived from the buffer.
 fn render_image_section(model: &str, info: &ImageModelInfo) -> Option<String> {
     let mut out = format!("Image model: {model}\n");
     let header = out.len();
@@ -194,8 +175,7 @@ fn render_image_section(model: &str, info: &ImageModelInfo) -> Option<String> {
                 let _ = writeln!(out, "- {name}: {}", join_capped(values, MAX_LIST_VALUES));
             }
             ParameterConstraint::Range { max } => {
-                // A model may declare more reference images than the provider accepts:
-                // the advertised maximum is clamped to the ceiling.
+                // A model may declare more reference images than the provider accepts: clamp.
                 let max = if name == "images" {
                     super::effective_reference_max(*max)
                 } else {
@@ -212,11 +192,9 @@ fn render_image_section(model: &str, info: &ImageModelInfo) -> Option<String> {
     (out.len() > header).then_some(out)
 }
 
-/// The declared video capabilities (typed fields, named as the `video_gen` schema) plus the
-/// static per-model editing nuances. `None` when the model declares no capability fields
-/// and no nuance data. Rendering is derived from the buffer: the header is the whole prefix
-/// written before any field, so a helper collapsing the repeated `- label: …` lines must
-/// write to the buffer and return nothing, never a flag.
+/// The declared video capabilities (named as the `video_gen` schema) plus static editing nuances;
+/// `None` when there is neither. A helper collapsing repeated `- label: …` lines must write to the
+/// buffer, never return a flag.
 fn render_video_section(model: &str, info: Option<&VideoModelInfo>) -> Option<String> {
     let mut out = format!("Video model: {model}\n");
     let header = out.len();
@@ -286,9 +264,6 @@ mod tests {
         assert!(ModelSnapshot::from_json("{\"image\":\"only\"}").is_some());
     }
 
-    /// The snapshot covers exactly the sides the account holds a tool for: an ungranted guest has
-    /// no baseline for either side, so its block never renders — and a later switch of a model it
-    /// cannot use has nothing to fire a change line from.
     #[tokio::test]
     async fn a_snapshot_covers_only_the_sides_the_account_holds() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;

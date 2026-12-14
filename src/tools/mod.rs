@@ -24,7 +24,6 @@ pub(crate) mod hyperframes;
 pub(crate) mod image_gen;
 pub(crate) mod implement;
 pub(crate) mod listing;
-// The processes belonging to one garbage artifact, for the Sanitation role.
 pub(crate) mod mahbot_config;
 pub(crate) mod mahbot_debug;
 pub mod media_catalog;
@@ -41,10 +40,8 @@ pub(crate) mod render_html;
 pub(crate) mod stray_processes;
 // The name-keyed table of every tool a grant can build.
 pub mod registry;
-// A guest assistant's report of a capability its user needed and the toolset lacks.
 pub(crate) mod report_gap;
 pub(crate) mod research;
-// One short phrase spoken aloud by the admin's Assistant.
 pub(crate) mod say;
 pub(crate) mod search;
 pub(crate) mod search_archived_tickets;
@@ -61,28 +58,22 @@ pub(crate) mod web_search;
 pub(crate) mod workspace;
 
 /// Maximum size for edit and search operations and the dashboard editor (10 MB), and the read
-/// tool's cap for any read that is not a document container (a container it accepts up to
-/// `FILE_MAX_BYTES`, 50 MB). Guards against OOM when agents or the GUI attempt very large files.
+/// tool's cap for a non-container read (a container it accepts up to `FILE_MAX_BYTES`, 50 MB).
+/// Guards against OOM.
 pub(crate) const MAX_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024;
 
-/// Maximum size for a single reference image in bytes. The 2 MB figure is a client-side sanity
-/// budget, not a documented OpenRouter number; base64 adds ~33% overhead, so raw image data is
-/// capped at 1.5 MB to stay well under. Over-cap references are compressed by the loader. Note: the
-/// aggregate body budget re-encodes even under-cap references when the serialized request exceeds
-/// it.
+/// Maximum size for a single reference image: a client-side sanity budget, not a documented
+/// OpenRouter number. Base64 adds ~33%, so raw data is capped at 1.5 MB.
 const MAX_REFERENCE_IMAGE_BYTES: u64 = 1_500_000;
 
 /// Aggregate budget for the serialized generation request body: the per-image cap does not bound
-/// the total, so references are compressed further until the body fits. A client-side sanity
-/// budget.
+/// the total, so references are compressed until the body fits.
 const MAX_REQUEST_BODY_BYTES: usize = 2_000_000;
 
-/// The provider's documented maximum number of reference images in one request (`input_references`
-/// allows 16). The live model catalog advertises more for some models, so this also clamps the
-/// catalog's declared maximum, and it is the cap when the catalog is unavailable.
+/// The provider's documented maximum number of reference images in one request (16). The catalog
+/// advertises more, so this also clamps its declared maximum.
 pub(crate) const MAX_REFERENCE_IMAGES_PER_REQUEST: usize = 16;
 
-/// The effective reference-image maximum: the catalog's declared value, never above the ceiling.
 #[expect(clippy::cast_possible_wrap)] // small compile-time cap
 #[must_use]
 pub(crate) fn effective_reference_max(catalog_max: i64) -> i64 {
@@ -90,10 +81,9 @@ pub(crate) fn effective_reference_max(catalog_max: i64) -> i64 {
 }
 
 /// Cap on the values one catalog list renders with, so a future catalog cannot bloat every
-/// Assistant turn — in the `<active-models-opts>` block and in a refusal message alike.
+/// Assistant turn.
 pub(crate) const MAX_LIST_VALUES: usize = 16;
 
-/// Join catalog values, capping the rendered list at `cap`.
 pub(crate) fn join_capped(values: &[String], cap: usize) -> String {
     if values.len() <= cap {
         values.join(", ")
@@ -102,9 +92,8 @@ pub(crate) fn join_capped(values: &[String], cap: usize) -> String {
     }
 }
 
-/// Compact durations: a contiguous set of values renders as "min-max", otherwise as a capped comma
-/// list. Duplicates are collapsed before the contiguity check so `[5,6,6,8]` never renders as "5-8"
-/// (7 would be advertised as supported).
+/// Compact durations: a contiguous set renders as "min-max", otherwise as a capped comma list.
+/// Duplicates are collapsed before the contiguity check, so `[5,6,6,8]` never renders as "5-8".
 #[expect(clippy::cast_possible_wrap)]
 pub(crate) fn format_durations(durations: &[i64]) -> String {
     if let [single] = durations {
@@ -122,20 +111,16 @@ pub(crate) fn format_durations(durations: &[i64]) -> String {
     join_capped(&values, MAX_LIST_VALUES)
 }
 
-/// Argument aliases for file path parameters: `"file"` and `"filename"` are remapped to `"path"` by
-/// [`normalize_tool_arguments`] — but not for the document and computer tools, which refuse a stray
-/// key.
+/// Argument aliases for file path parameters: `"file"` and `"filename"` are remapped to `"path"` —
+/// but not for the document and computer tools, which refuse a stray key.
 const PATH_ALIAS_KEYS: &[&str] = &["file", "filename"];
 
-/// Check a file's size against `limit`, naming `label` in the error; the shared gate for reads.
 fn check_size_within(meta: &std::fs::Metadata, limit: u64, label: &str) -> anyhow::Result<()> {
     if meta.len() > limit {
         anyhow::bail!("{label}: {} bytes (limit: {limit} bytes)", meta.len());
     }
     Ok(())
 }
-
-// The OpenRouter `input_references` array (image_url entries) — the single source of that shape.
 
 fn reference_json(references: &[crate::util::ReferenceImage]) -> serde_json::Value {
     serde_json::json!(
@@ -152,8 +137,8 @@ fn reference_json(references: &[crate::util::ReferenceImage]) -> serde_json::Val
 const INPUT_REFERENCES_KEY: &str = "input_references";
 
 /// Ensure the final serialized body fits `max_body_bytes` by compressing references one step at a
-/// time, largest first and falling through to the next-largest when a ladder is exhausted: the
-/// per-image cap does not bound the total (N refs × cap). The array is re-synced after each step.
+/// time, largest first: the per-image cap does not bound the total (N refs × cap). The array is
+/// re-synced after each step.
 pub(crate) fn fit_request_body_budget(
     body: &mut serde_json::Value,
     references: &mut [crate::util::ReferenceImage],
@@ -255,13 +240,12 @@ pub(crate) fn get_dispatch_message(args: &serde_json::Value) -> anyhow::Result<&
     Ok(message)
 }
 
-/// Record one corrected argument at debug level, so a reshaped call stays explainable and costs
-/// ordinary operation nothing. The note describes the reshaping only, never the payload text.
+/// Record one corrected argument at debug level, so a reshaped call stays explainable. The note
+/// describes the reshaping only, never the payload text.
 pub(crate) fn log_normalization_note(tool: &str, note: &str) {
     tracing::debug!(tool, note, "tool arguments were normalized");
 }
 
-/// Append a bracketed note as its own paragraph, trimming the text's trailing whitespace first.
 pub(crate) fn with_note(text: &str, note: &str) -> String {
     let mut out = text.trim_end().to_string();
     if !out.is_empty() {
@@ -271,8 +255,8 @@ pub(crate) fn with_note(text: &str, note: &str) -> String {
     out
 }
 
-/// Refuse a choice-argument value the holder does not offer, naming what it does. A model can emit
-/// a value the declaration never listed, so the choice axes validate rather than merely unadvertise.
+/// Refuse a choice-argument value the holder does not offer, naming what it does: a model can emit
+/// a value the declaration never listed.
 pub(crate) fn refuse_choice(argument: &str, value: &str, allowed: &[&str]) -> anyhow::Error {
     anyhow::anyhow!(
         "usage: `{argument}` must be one of {} — got \"{value}\"",
@@ -281,7 +265,7 @@ pub(crate) fn refuse_choice(argument: &str, value: &str, allowed: &[&str]) -> an
 }
 
 /// Resolve a choice argument against the holder's kinds, in interface order (narrowest first). An
-/// absent or null value takes the narrowest; anything unnamed is refused, never silently narrowed.
+/// absent value takes the narrowest; anything unnamed is refused, never silently narrowed.
 pub(crate) fn chosen_kind<T: Copy + PartialEq>(
     args: &serde_json::Value,
     argument: &str,
@@ -307,7 +291,7 @@ pub(crate) fn chosen_kind<T: Copy + PartialEq>(
 
 /// Build a JSON schema for tool parameters: `properties` in the standard object envelope, with
 /// `"required"` added only for a non-empty slice. Tools with non-standard top-level keys should not
-/// use this directly, though they may use it for inner entries.
+/// use it directly.
 #[must_use]
 pub(crate) fn tool_params_schema(
     properties: &serde_json::Value,
@@ -323,25 +307,14 @@ pub(crate) fn tool_params_schema(
     schema
 }
 
-/// The hint [`refuse_unknown_fields`] gives for a tool that keeps its own `reference` action.
 pub(crate) const REFERENCE_ACTION_HINT: &str =
     "the `reference` action of this tool lists every action and field it accepts";
 
-/// Refuse an argument the tool's own schema does not declare, naming the guessed field.
-///
-/// A guessed field name is a mistake worth naming rather than ignoring: the call would otherwise
-/// silently do less than it asked for. `null` is exempt, because a provider may pad omitted
-/// arguments with nulls. The schema is the only list of what a tool accepts, so this cannot
-/// drift from it. `hint` says where the accepted fields are listed — not every tool has a
-/// `reference` action to point at.
-///
-/// The names are the whole of this check: a tool whose calls need the action envelope resolved
-/// ([`crate::tools::automations::refuse_unusable_arguments`]) is checked there, once, rather than
-/// by a second reading of the same schema here.
-///
-/// # Errors
-///
-/// The call names a field the schema's `properties` does not declare and gives it a non-null value.
+/// Refuse an argument the tool's own schema does not declare, naming the guessed field: a guessed
+/// field would otherwise silently do less than the call asked for. `null` is exempt (a provider may
+/// pad omitted arguments). The schema is the only list of what a tool accepts, so this cannot drift
+/// from it, and `hint` says where the accepted fields are listed — not every tool has a `reference`
+/// action. A tool whose calls need the action envelope resolved is checked there, once.
 pub(crate) fn refuse_unknown_fields(
     schema: &serde_json::Value,
     args: &serde_json::Value,
@@ -362,23 +335,14 @@ pub(crate) fn refuse_unknown_fields(
     Ok(())
 }
 
-/// The call a multi-action tool reads, from any of the spellings it documents: a call naming its
-/// action as a string may put that action's own fields beside it — the flat shape every such tool
-/// documents — or under the action's own key, and the nested `{"action": {"name": {…}}}` spelling
-/// means the same call. All three become the flat call.
+/// The call a multi-action tool reads, from any of the spellings it documents: the action as a
+/// string with its fields beside it, under the action's own key, or nested as `{"action": {"name":
+/// {…}}}`.
 ///
 /// The one statement of those spellings: [`crate::Tool::normalized_arguments`]'s default and
-/// `document`'s own normalizer both resolve a call through it, so a tool that dispatches through it
-/// reads the very call the arming check reads. A tool whose dispatch also reads spellings *beyond*
-/// these — `chrome`'s bare URL, stringified JSON, CDATA — is read conservatively by that check: it
-/// can under-refuse such a call, never refuse one the tool would run. It refuses only what no tool
-/// reads — an `action` object that does not name exactly one action, one whose arguments are not an
-/// object, and an `action` that is neither a string nor such an object. A *string* action is left as
-/// it is, because the tool is the one that knows whether its own name is there.
-///
-/// # Errors
-///
-/// The call spells `action` in a shape no tool reads.
+/// `document`'s normalizer both resolve through it. A tool whose dispatch reads further spellings
+/// is read conservatively: it can under-refuse, never refuse a call the tool would run. A *string*
+/// action is left as it is, because the tool is the one that knows whether its own name is there.
 pub(crate) fn flatten_action(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
     let Some(object) = args.as_object() else {
         return Ok(args.clone());
@@ -410,8 +374,8 @@ pub(crate) fn flatten_action(args: &serde_json::Value) -> anyhow::Result<serde_j
     Ok(serde_json::Value::Object(flat))
 }
 
-/// The action an `action` object names and the arguments it carries: exactly one entry, because a
-/// call naming two actions is not a call any tool reads.
+/// The action an `action` object names and the arguments it carries: exactly one entry, since a
+/// call naming two actions is read by no tool.
 pub(crate) fn one_action(
     inner: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<(&str, &serde_json::Value)> {
@@ -419,8 +383,8 @@ pub(crate) fn one_action(
     Some((action.as_str(), fields))
 }
 
-/// Build one `oneOf` action entry: the name wrapped in the object envelope with
-/// `"additionalProperties": false` that the chrome and computer action schemas use.
+/// Build one `oneOf` action entry: the name in the object envelope with `"additionalProperties":
+/// false` that the chrome and computer action schemas use.
 #[must_use]
 pub(crate) fn action_entry_schema(
     name: &str,
@@ -452,16 +416,13 @@ const TOOL_FAILURE_ARGS_PREVIEW_BYTES: usize = 1_000;
 /// [`format_tool_failure_feedback`] — see [`tool_failure_reason`].
 const TOOL_FAILURE_REASON_PREFIX: &str = "Error executing ";
 
-/// The wrapper a fault is reported in, so a tool and the wrapper carrying its text agree on one
-/// shape.
 #[must_use]
 pub(crate) fn tool_failure_reason(tool_name: &str, fault: &str) -> String {
     format!("{TOOL_FAILURE_REASON_PREFIX}{tool_name}: {fault}")
 }
 
 /// The room a fault may NOT take inside the delivered result: the wrapper plus everything the
-/// formatter spends — the marker, the labels, a tool name of `tool_name_len` bytes, the capped
-/// preview.
+/// formatter spends — the marker, the labels, the tool name, the capped preview.
 pub(crate) const fn tool_failure_envelope_bytes(tool_name_len: usize) -> usize {
     TOOL_FAILURE_REASON_PREFIX.len()
         + tool_name_len
@@ -488,8 +449,6 @@ pub(crate) fn format_tool_failure_feedback(
     )
 }
 
-/// The canonical `internal` error for a mahbot-side fault the model cannot recover from: no
-/// argument change or retry can fix it — a user or engineer must investigate the service.
 #[must_use]
 pub(crate) fn internal_fault(cause: &str) -> anyhow::Error {
     anyhow::anyhow!(
@@ -500,8 +459,8 @@ pub(crate) fn internal_fault(cause: &str) -> anyhow::Error {
 }
 
 /// Run one durable round's future and catch a panic in it, logging it against `label` and returning
-/// its message so the caller decides what a panicked round leaves behind. A panicking round never
-/// takes the instance with it: `panic = "unwind"` is load-bearing here.
+/// its message. A panicking round never takes the instance with it: `panic = "unwind"` is
+/// load-bearing.
 pub(crate) async fn caught_round<T>(
     label: &str,
     round: impl std::future::Future<Output = T>,
@@ -529,8 +488,7 @@ impl Drop for ExecEngineGuard<'_> {
 }
 
 /// Carrier for a tool call whose durable work was drain-cut. NEVER persisted: the frame already
-/// recorded the call, so the result is simply absent and the resume step re-runs it. Carried as an
-/// `anyhow::Error` out of a sync dispatch so the caller can mark the outcome `suspended`.
+/// recorded the call, so the resume step re-runs it.
 #[derive(Debug)]
 pub(crate) struct CallSuspended;
 
@@ -554,7 +512,6 @@ pub(crate) struct CoreJobArgs<'a> {
     pub caller_role: crate::Role,
     pub user_name: &'a str,
     pub channel: &'a str,
-    /// The fresh-spawn row record — the resume discriminator: `Some` spawns, `None` resumes.
     pub spawn: Option<SpawnRecord<'a>>,
     /// Caller session pin persisted at fresh spawn so the resume-completion step can find
     /// caller-owned launched jobs. Always `None` on resume — the row already carries it.
@@ -563,63 +520,51 @@ pub(crate) struct CoreJobArgs<'a> {
     /// on.
     pub fail_on_checkpoint_error: bool,
     /// The chain this round is a step of, when it is one — written onto the `jobs` row so a restart
-    /// resumes the same chain, and read back on resume. It is also the round's Running Agents
-    /// group: a chain step runs outside any agent turn, so there is no caller to inherit one from.
+    /// resumes the same chain. It is also the round's Running Agents group.
     pub chain: Option<&'a crate::launch::Chain>,
-    /// The schema this round's answer must come back as, when its caller asked for one — written
-    /// onto the `jobs` row at spawn, so a restart still knows what was asked of it and runs the
-    /// transformation again (fail-open: a replay can still forward the answer unchanged). Only a
-    /// spawning call carries it; a resume reads it back from the row.
+    /// The schema this round's answer must come back as, when the caller asked for one — written
+    /// onto the `jobs` row at spawn so a restart can transform again (fail-open: a replay forwards
+    /// the answer unchanged).
     pub extract: Option<&'a crate::extract::Extract>,
 }
 
 /// The jobs-row fields a fresh dispatch writes — read ONLY when the call actually spawns, so a
-/// resume can never hand the chosen directory's name to the delivery key.
+/// resume never hands the chosen directory's name to the delivery key.
 pub(crate) struct SpawnRecord<'a> {
-    /// The CALLER's own workspace name: the durable delivery/routing key
-    /// (`jobs.workspace_name`). Never the chosen directory.
+    /// The CALLER's own workspace name: the durable delivery key, never the chosen directory.
     pub delivery_name: &'a str,
-    /// The chosen directory the round executes in, when the caller asked for one (including its
-    /// own), so the reply names the directory really used and a restart resumes into the same
-    /// identity.
+    /// The directory the round runs in when the caller named one; a restart resumes into it.
     pub exec_dir: Option<&'a str>,
     /// The CALLER's custom-role launch, persisted as `jobs.custom_launch` so a boot resume rebuilds
-    /// the envelope addressed to the custom branch. The WHOLE launch travels: a resumed turn opens
-    /// its branch from it, so the prompt and tool subset are as load-bearing as the branch address.
+    /// the envelope. The WHOLE launch travels.
     pub custom_launch: Option<&'a crate::Launch>,
-    /// The caller asked that the round's result be delivered nowhere. Only a fresh dispatch carries
-    /// it — a resume reads it back off the row it resumes.
+    /// The caller asked for no delivery; a fresh dispatch sets it, a resume reads it off the row.
     pub suppressed: bool,
 }
 
-/// The single outcome form of the durable sync cores: `Terminal` wraps a produced result,
-/// `DrainCut` means the round was cut by drain/shutdown — the job stays `launched` for resume and
-/// nothing is routed — and `Cancelled` means the round observed its cancel signal and stopped.
+/// The single outcome form of the durable sync cores: `Terminal` wraps a result, `DrainCut` means
+/// drain/shutdown (the job stays `launched` for resume), `Cancelled` means the round saw its cancel
+/// signal.
 pub(crate) enum SyncCoreOutcome {
     Terminal(Result<String, anyhow::Error>),
     DrainCut,
-    /// The round observed its cancel signal: nothing is produced, and its rows are the cancel
-    /// path's.
     Cancelled,
 }
 
 /// A durable round's answer — what the conversation it is wrapped for receives. The record needs no
-/// copy of it: the answer is the conversation's own last message, and its shape is derived when a
-/// caller reads the record back.
+/// copy: the answer is the conversation's own last message.
 pub(crate) struct Delivered {
     pub answer: String,
 }
 
 impl Delivered {
-    /// The answer alone — what the conversation receives, with the record keeping the shape.
     fn into_answer(self) -> String {
         self.answer
     }
 }
 
-/// The durable round cores, behind one interface so the async dispatch, the resume-completion
-/// loop and the per-tool wrappers share one body. Only `Worker` is dispatched fresh — `analyze`
-/// is dispatched by its own tool and only ever re-entered here as a resume.
+/// The durable round cores, behind one interface so the async dispatch, the resume-completion loop
+/// and the per-tool wrappers share one body. Only `Worker` is dispatched fresh.
 #[derive(Copy, Clone)]
 pub(crate) enum SyncDurableCore {
     Analyze,
@@ -642,9 +587,8 @@ impl SyncDurableCore {
         }
     }
 
-    /// The role the round itself runs as — the model its answer's transformation runs on, never
-    /// the caller's role. Only a worker round can carry a schema today, so an analyze round never
-    /// reaches a transformation; its arm keeps the mapping total.
+    /// The role the round itself runs as — the model its answer's transformation runs on, never the
+    /// caller's role. Its arm keeps the mapping total.
     #[must_use]
     fn role(self) -> crate::Role {
         match self {
@@ -654,19 +598,13 @@ impl SyncDurableCore {
     }
 
     /// Resolve a dangling tool call to the core that settles it, from the tool plus its choice
-    /// argument — never by matching a stored round kind. A call that asked for another kind, an
-    /// unknown value, a non-string or an unknown (or retired) tool name resolves to `None` and is
-    /// re-executed instead.
-    ///
-    /// `analyze` never resolves: its rounds are all asynchronous, and a call left dangling by a
-    /// crash was never acknowledged, so it is settled with a note instead of dispatching again
-    /// (see [`crate::agent`]'s resume-completion step).
+    /// argument — never by matching a stored round kind; anything else resolves to `None` and is
+    /// re-executed instead. `analyze` never resolves: a call left dangling by a crash was never
+    /// acknowledged, so it is settled with a note instead of dispatching again.
     #[must_use]
     pub(crate) fn from_call(name: &str, args: &serde_json::Value) -> Option<Self> {
-        // A chain call is never settled as an ordinary round: binding its first step would
-        // deliver an intermediate answer to the caller and drop the rest of the chain. The call
-        // is re-executed instead, and its chain id is derived from the call, so that re-execution
-        // resumes the chain it already started rather than starting a second one.
+        // A chain call is never settled as an ordinary round: binding its first step would deliver
+        // an intermediate answer and drop the rest. It is re-executed instead.
         if args
             .get(crate::tools::send::FOR_ARG)
             .is_some_and(|value| !value.is_null())
@@ -687,7 +625,6 @@ impl SyncDurableCore {
         Some(core)
     }
 
-    /// Run the durable core — both per-tool bodies return [`SyncCoreOutcome`] directly.
     pub(crate) async fn run(
         self,
         ws: &crate::Workspace,
@@ -702,10 +639,8 @@ impl SyncDurableCore {
         }
     }
 
-    /// Abandon this dispatch's own row after the call already failed: the failure IS the result, so
-    /// the model repeats the call and a leftover row would only be bindable by a later, unrelated
-    /// call of the same core. Never an alias: the call is repeated, not reconnected. A drain-cut
-    /// keeps the row.
+    /// Abandon this dispatch's own row after the call already failed: the failure IS the result. A
+    /// drain-cut keeps the row.
     async fn abandon_failed_dispatch(conn: &crate::db::Connection, job_id: &str, label: &str) {
         if let Err(e) = crate::jobs::terminalize_job(conn, job_id).await {
             tracing::warn!(
@@ -716,7 +651,6 @@ impl SyncDurableCore {
         }
     }
 
-    /// The cancel-signal guard for the one core the cancel action can stop, `None` for the rest.
     fn cancel_guard(self, job_id: &str) -> Option<crate::stop::RunGuard> {
         match self {
             Self::Analyze => Some(crate::stop::register(job_id)),
@@ -724,8 +658,6 @@ impl SyncDurableCore {
         }
     }
 
-    /// Whether the cancel signal fired — the delivery path's last look before the result is handed
-    /// over.
     fn stopped_by_cancel(self, job_id: &str) -> bool {
         if !crate::stop::cancelled(job_id) {
             return false;
@@ -734,9 +666,8 @@ impl SyncDurableCore {
         true
     }
 
-    /// Shared sync dispatch: read the task-locals, generate a fresh job id, run the core as a fresh
-    /// spawn (it writes the jobs row), then terminalize or surface [`CallSuspended`] on a
-    /// drain-cut. Every outcome but a drain-cut abandons the row with the call's own result.
+    /// Shared sync dispatch: read the task-locals, generate a job id, run the core as a fresh spawn
+    /// (it writes the jobs row), then terminalize or surface [`CallSuspended`] on a drain-cut.
     pub(crate) async fn run_sync_dispatch(
         self,
         ws: &crate::Workspace,
@@ -749,8 +680,6 @@ impl SyncDurableCore {
         let user_name = crate::agent::tool_user_name();
         let channel = crate::agent::tool_channel();
         let conn = &crate::session::store().conn;
-
-        // Never binds to prior jobs: a call re-issued after a settled resume spawns fresh.
 
         let job_id = crate::generate_id();
         let custom = crate::agent::tool_delegation_launch();
@@ -794,19 +723,15 @@ impl SyncDurableCore {
                 );
                 Err(anyhow::Error::new(crate::tools::CallSuspended))
             }
-            // Unreachable: only the async entry points register a cancel signal, and whatever
-            // cancels a round removes its own rows, so there is nothing to clean up here.
             SyncCoreOutcome::Cancelled => Err(crate::tools::internal_fault(
                 "a sync round observed a cancel signal it never registered",
             )),
         }
     }
 
-    /// Shared sync resume: run the resume preamble, then the core as a resume (`spawn: None` — it
-    /// reuses the stored roster and outcomes and inserts no row), mapping the outcome to
-    /// [`crate::jobs::SyncResumeOutcome`]. `sync_resume` selects checkpoint-error propagation: a
-    /// live sync resume passes `true` (fail the round), the async boot-resume rounds `false` (warn
-    /// and go on).
+    /// Shared sync resume: run the resume preamble, then the core as a resume (`spawn: None`),
+    /// mapping the outcome to [`crate::jobs::SyncResumeOutcome`]. A live resume passes `true` (fail
+    /// the round), the boot-resume `false`.
     pub(crate) async fn resume_sync_core(
         self,
         ws: &crate::Workspace,
@@ -830,18 +755,14 @@ impl SyncDurableCore {
                 return Ok(crate::jobs::SyncResumeOutcome::Gone);
             }
             // An unreadable row is an infra failure, not an abandon: fail the round so the
-            // caller-driven path never surfaces an "explicitly abandoned" note for a live job (the
-            // next cycle retries).
+            // caller-driven path never surfaces an "explicitly abandoned" note for a live job.
             crate::jobs::ResumePreamble::Unreadable(e) => {
                 return Err(e.context(format!("{label} resume: job row unreadable")));
             }
         };
-        // A chain step resumes with its chain: the row is the authority, never the (absent)
-        // caller's task-locals.
         let chain = caller.chain.step().cloned();
         // A chain step whose record can no longer be read must not deliver as an ordinary
-        // delegation — its answer would reach the caller mid-chain. Nothing can be handed on, so
-        // the round is abandoned (its row goes with the chain's) without delivery.
+        // delegation — its answer would reach the caller mid-chain, so the round is abandoned.
         if crate::tools::chain::abandon_unreadable(
             &caller.chain,
             &crate::launch::Step::worker(),
@@ -875,13 +796,10 @@ impl SyncDurableCore {
                     job = %job_id,
                     "{label} resume drain-cut — outcome checkpointed, job stays for next boot",
                 );
-                // The record stays `running` on purpose: the job stays `launched`, and the boot
-                // resume completes it.
                 Ok(crate::jobs::SyncResumeOutcome::DrainCut)
             }
             // A cancel landed during this resume: the round stopped and its rows are the cancel
-            // action's, so there is nothing to deliver and no record to settle — a worker round
-            // never registers a cancel signal, and an analyze round opens no record.
+            // action's, so there is nothing to deliver.
             Ok(SyncCoreOutcome::Cancelled) => Ok(crate::jobs::SyncResumeOutcome::Gone),
             Err(e) => Err(e),
         }
@@ -895,9 +813,9 @@ impl SyncDurableCore {
         }
     }
 
-    /// Build the async result envelope for this core's round results. The analyze envelope keeps
-    /// the caller-generated `job_id` as its first body line so the result is correlatable with the
-    /// ack placeholder; the worker's is the `<worker-report>` with the folder the worker worked in.
+    /// Build the async result envelope: the analyze one keeps the caller-generated `job_id` as its
+    /// first body line so the result correlates with the ack; the worker's is the
+    /// `<worker-report>`.
     #[must_use]
     pub(crate) fn build_async_message(
         self,
@@ -919,12 +837,9 @@ impl SyncDurableCore {
     }
 
     /// Durable async dispatch (SPAWN → run → CHECKPOINT → COMPLETE): run the core as a fresh spawn
-    /// with no session pin, then terminalize into the durable envelope under the caller-generated
-    /// `job_id`, which `execute()` creates BEFORE the spawn so ack and delivery share one id.
-    /// Returns `None` when the round was cut by drain/shutdown (the job stays `launched` for boot
-    /// resume; nothing is routed) or observed a cancel (the cancel action owns its rows).
-    /// `delivery` is the caller's own workspace, `place` the directory the round executes in,
-    /// `custom` the calling custom role's launch.
+    /// with no session pin, then terminalize under the caller-generated `job_id`, created BEFORE
+    /// the spawn so ack and delivery share one id. `None` when cut by drain/shutdown or cancelled.
+    /// `delivery` is the caller's own workspace, `place` the directory the round executes in.
     #[expect(clippy::too_many_arguments)] // one round's whole dispatch
     pub(crate) async fn dispatch_durable(
         self,
@@ -966,7 +881,7 @@ impl SyncDurableCore {
         {
             Ok(SyncCoreOutcome::DrainCut) => {
                 // Drain-cut: the outcomes are checkpointed — leave the job `launched` for boot
-                // resume. A spurious envelope here would discard them.
+                // resume. A spurious envelope would discard them.
                 tracing::info!(
                     job = %job_id,
                     "{} round cut short by drain — job stays launched for boot resume",
@@ -976,8 +891,8 @@ impl SyncDurableCore {
             }
             Ok(SyncCoreOutcome::Cancelled) => {
                 // Cancelled: the cancel action answered the caller and owns the rows, so nothing is
-                // completed, routed or removed — the row write itself is gated in-tx against the
-                // cancel signal. Unlike the drain-cut arm, the synthetic `dir-…` engine goes.
+                // completed, routed or removed. Unlike the drain-cut arm, the synthetic `dir-…`
+                // engine goes.
                 tracing::info!(
                     job = %job_id,
                     "{} round stopped by cancel — not completed, not routed",
@@ -997,8 +912,6 @@ impl SyncDurableCore {
         if let Some(place) = place {
             crate::tools::delegation::release_exec_engine(place);
         }
-        // A workspace freeze cut the round short: stopped, not failed. The row stays `launched` for
-        // the unpause re-drive, and the caller is told nothing.
         if let Err(e) = &result
             && crate::launch::is_paused(e)
         {
@@ -1009,8 +922,6 @@ impl SyncDurableCore {
             );
             return None;
         }
-        // The schema the caller asked for replaces the answer with JSON; a transformation that
-        // fails forwards the whole answer unchanged.
         let result = self
             .deliverable(job_id, &delivery.name, extract, result)
             .await
@@ -1035,9 +946,7 @@ impl SyncDurableCore {
 
     /// The answer a durable round delivers, and the shape it came back in: its JSON form when the
     /// caller asked for a schema, else the round's own result. A failed transformation forwards the
-    /// whole answer, so the round's work is never lost and the round is never re-run. The
-    /// transformation runs where the round ran — on the model and provider recorded for its
-    /// conversation, read only when a schema asks for it.
+    /// whole answer, so the round's work is never lost and the round is never re-run.
     async fn deliverable(
         self,
         job_id: &str,
@@ -1066,13 +975,9 @@ impl SyncDurableCore {
         })
     }
 
-    /// Boot-resume a durable round: resolve the execution workspace (the recorded directory when
-    /// there is one, else the caller's own), run the core as a resume through
-    /// [`Self::resume_sync_core`], then terminalize into a durable envelope and route it to the
-    /// ORIGINAL caller (role/user/channel persisted at spawn), never the Manager; `delivery` stays
-    /// the caller's own. A panicking round is caught and reported through the same arm as a round
-    /// that produced no outcome. Drain aborts quietly (the row stays for the next boot); a cancel
-    /// discards the round's own result.
+    /// Boot-resume a durable round: resolve the execution workspace, run the core as a resume, then
+    /// terminalize and route to the ORIGINAL caller — never the Manager. A panicking round is
+    /// reported; drain aborts quietly, a cancel discards the result.
     #[expect(clippy::too_many_lines)] // one round's whole resume: run, settle, deliver
     pub(crate) async fn resume_durable_round(
         self,
@@ -1081,28 +986,22 @@ impl SyncDurableCore {
         exec_dir: Option<&str>,
     ) {
         let label = self.label();
-        // A resume registers its cancel signal too: its rows exist, so ownership is the row's.
         let _cancel_guard = self.cancel_guard(job_id);
         // A cancel can land between the boot scan and the registration above; its mark reaches that
-        // registration, so the signal is already fired here — return without running the round.
+        // registration, so the signal is already fired.
         if self.stopped_by_cancel(job_id) {
             return;
         }
-        // The round's own future is caught: a panic in it is a round that produced no outcome, and
-        // it is reported as one rather than left as a launched row nobody is told about.
         let resumed = caught_round(&format!("{label} resume"), async {
             match exec_dir {
                 None => self.resume_sync_core(delivery, job_id, false).await,
                 Some(dir) => match crate::tools::delegation::workspace_at_dir(dir).await {
                     Ok(exec) => {
                         // Released however this ends: a directory's engine is registered for the
-                        // process lifetime, which a panic must not leave behind. Whatever needs it
-                        // next re-creates it on demand.
+                        // process lifetime, which a panic must not leave behind.
                         let _engine = ExecEngineGuard(&exec);
                         self.resume_sync_core(&exec, job_id, false).await
                     }
-                    // The recorded directory is gone: the round ends through the resume-failure arm
-                    // below.
                     Err(e) => Err(e),
                 },
             }
@@ -1114,16 +1013,14 @@ impl SyncDurableCore {
                 let custom = caller.custom_launch.as_deref().cloned();
                 (caller_role, caller, custom, result)
             }
-            // Drain-cut mid-resume: abort quietly — the core logs the reason, and the row is left
-            // `launched` on purpose, for the boot resume that completes it. The row is gone (an
-            // explicit abandon, or a cancel that removed it while this resume ran): nothing will
-            // answer this handover, and its record went with the row. Neither is a verdict.
+            // Drain-cut mid-resume: abort quietly — the row is left `launched` for the boot resume.
+            // A row gone (an explicit abandon, or a cancel) has nothing to answer. Neither is a
+            // verdict.
             Ok(crate::jobs::SyncResumeOutcome::DrainCut | crate::jobs::SyncResumeOutcome::Gone) => {
                 return;
             }
             // Resume infra failure, an unusable recorded directory, or a panicked round: deliver an
-            // error envelope to the ORIGINAL caller, like any round-level failure (the row is still
-            // there to re-load it from).
+            // error envelope to the ORIGINAL caller.
             Err(e) => {
                 let (caller, caller_role) = match crate::jobs::resume_job_preamble_discrete(
                     &crate::session::store().conn,
@@ -1137,16 +1034,15 @@ impl SyncDurableCore {
                         (caller, caller_role)
                     }
                     // A row gone under this resume has no caller to report to and no record to
-                    // settle; a drain keeps the row for the boot resume, and an unreadable one is
-                    // retried by the next cycle. Neither is a verdict.
+                    // settle; a drain keeps it, an unreadable one is retried.
                     crate::jobs::ResumePreamble::Gone
                     | crate::jobs::ResumePreamble::DrainCut
                     | crate::jobs::ResumePreamble::Unreadable(_) => return,
                 };
                 let custom = caller.custom_launch.as_deref().cloned();
                 // A chain step whose record can no longer be read is abandoned here too: a gone
-                // recorded directory reaches this arm without `resume_sync_core` ever reading the
-                // preamble, so this is the only check that path gets.
+                // recorded directory reaches this arm without `resume_sync_core` reading the
+                // preamble.
                 if crate::tools::chain::abandon_unreadable(
                     &caller.chain,
                     &crate::launch::Step::worker(),
@@ -1157,8 +1053,6 @@ impl SyncDurableCore {
                 {
                     return;
                 }
-                // A chain step that could not resume fails the chain — it never becomes an
-                // ordinary delegation whose answer goes back to the caller.
                 if let Some(chain) = caller.chain.step() {
                     crate::tools::chain::fail(chain, &e.to_string()).await;
                     return;
@@ -1177,8 +1071,6 @@ impl SyncDurableCore {
                     caller.suppressed,
                 )
                 .await;
-                // Last look before the route, mirroring `spawn_dispatch`: a cancel landing
-                // during this resume discards its result.
                 if self.stopped_by_cancel(job_id) {
                     return;
                 }
@@ -1198,10 +1090,7 @@ impl SyncDurableCore {
         }
         // A chain step's answer goes on to the next step, or comes back as the chain's final
         // answer. The hand-off consumes this round's row, so a replay finds the next step instead
-        // of delivering the answer to the caller; a round that produced none names its own reason.
-        // A round a workspace freeze cut short was stopped, not failed, so it ends the chain
-        // quietly. The step's transformation runs where the round ran, so its conversation is read
-        // — before the row goes — only when the step carries a schema.
+        // of delivering the answer to the caller.
         if let Some(chain) = caller.chain.step() {
             if let Err(e) = &result
                 && crate::launch::is_paused(e)
@@ -1224,14 +1113,11 @@ impl SyncDurableCore {
             crate::tools::chain::settle(chain, conversation.as_deref(), answer, &reason).await;
             return;
         }
-        // The schema the caller asked for replaces the answer with JSON; a transformation that
-        // fails forwards the whole answer unchanged.
         let delivered = self
             .deliverable(job_id, &delivery.name, caller.extract.as_ref(), result)
             .await;
-        // A workspace freeze cut the round short: it was stopped, not failed. The row stays
-        // `launched` and the caller is told nothing — the unpause re-drive resumes exactly this
-        // round ([`crate::jobs::resumable_for_workspace`]).
+        // A workspace freeze cut the round short: stopped, not failed. The row stays `launched` for
+        // the unpause re-drive.
         if let Err(e) = &delivered
             && crate::launch::is_paused(e)
         {
@@ -1257,8 +1143,8 @@ impl SyncDurableCore {
             caller.suppressed,
         )
         .await;
-        // A cancel landed while this resume ran: its result is never delivered —
-        // the last look before the route, mirroring `spawn_dispatch`.
+        // A cancel landed while this resume ran: its result is never delivered — the last look
+        // before the route, mirroring `spawn_dispatch`.
         if self.stopped_by_cancel(job_id) {
             return;
         }
@@ -1287,14 +1173,10 @@ impl SyncDurableCore {
 
     /// Async dispatch entry of `send`'s worker addressee: read the caller identity from the
     /// `CURRENT_TOOL_*` task-locals, spawn the core's durable dispatch in the background, catch its
-    /// panics, and route the resulting envelope to the caller's agent channel. The `job_id` comes
-    /// from `execute()` before this spawn, so ack and delivery share one id. In order:
-    /// `tokio::spawn` + `catch_unwind`, so a panic can never leave the caller waiting (that path
-    /// rebuilds an error envelope); the dispatch builds the success envelope itself and it is
-    /// routed as-is; `Ok(None)` (drain-cut or cancel) routes nothing; the `aborting()` guard skips
-    /// routing into a consumer that stopped pulling; the cancel signal is consulted right before
-    /// the route. `src/tools/research.rs` deliberately does not share this scaffold (it omits the
-    /// pre-route guard).
+    /// panics, and route the envelope to the caller's agent channel. `Ok(None)` (drain-cut or
+    /// cancel) routes nothing; the cancel signal is consulted right before the route, and the
+    /// `aborting()` guard skips routing into a consumer that stopped pulling.
+    /// `src/tools/research.rs` deliberately does not share this scaffold.
     pub(crate) fn spawn_dispatch(
         self,
         delivery: &crate::Workspace,
@@ -1338,13 +1220,13 @@ impl SyncDurableCore {
                     return;
                 }
                 Err(panic) => {
-                    // The round is over (as a panic): drop the synthetic
-                    // `dir-…` engine it may have created before the envelope.
+                    // The round is over (as a panic): drop the synthetic `dir-…` engine it may have
+                    // created before the envelope.
                     if let Some(exec) = place.as_ref() {
                         crate::tools::delegation::release_exec_engine(exec);
                     }
-                    // A custom-role round owns a custom branch address: derive
-                    // the envelope's role the same way `dispatch_durable` does.
+                    // A custom-role round owns a custom branch address: derive the envelope's role
+                    // the same way `dispatch_durable` does.
                     let role = caller_role.for_launch(custom.as_ref());
                     AgentJob {
                         content: self.build_async_message(
@@ -1381,17 +1263,15 @@ impl SyncDurableCore {
     }
 }
 
-/// Wrap a sub-agent/tool result in the async `<tag>` envelope. The `job_id` is the first body line
-/// so the result is correlatable with the ack placeholder, and a `Directory:` line follows when the
-/// round ran in a chosen directory. Failures carry an explicit marker instead of an empty result.
+/// Wrap a sub-agent/tool result in the async `<tag>` envelope: the `job_id` is the first body line
+/// so it correlates with the ack, and a `Directory:` line follows when the round ran in a chosen
+/// directory.
 pub(crate) fn build_async_result_envelope(
     job_id: &str,
     result: &anyhow::Result<String>,
     tag: &str,
     exec_dir: Option<&str>,
 ) -> String {
-    // A managed workspace's stored path carries a trailing separator; the
-    // reply names the directory in its bare spelling either way.
     let dir_line = exec_dir.map_or_else(String::new, |dir| {
         format!(
             "\n\nDirectory: {}",
@@ -1407,9 +1287,8 @@ pub(crate) fn build_async_result_envelope(
     }
 }
 
-/// The conversation a durable round ran in: its single roster row's agent id. Read before the job's
-/// rows go, because the transformation runs where the round ran. `None` when the roster is already
-/// gone — a terminal failure, which has no answer to transform.
+/// The conversation a durable round ran in: its single roster row's agent id, read before the job's
+/// rows go. `None` when the roster is already gone.
 async fn round_conversation(job_id: &str) -> Option<String> {
     crate::jobs::list_agents_for_job(&crate::session::store().conn, job_id)
         .await
@@ -1418,8 +1297,6 @@ async fn round_conversation(job_id: &str) -> Option<String> {
         .map(|row| row.agent_id.clone())
 }
 
-/// A worker's report text — the round's own text, or an explicit failure marker
-/// so a failed round is never silently dropped.
 fn worker_report_text(result: &anyhow::Result<String>) -> String {
     match result {
         Ok(text) => text.clone(),
@@ -1430,8 +1307,8 @@ fn worker_report_text(result: &anyhow::Result<String>) -> String {
     }
 }
 
-/// Render a branch report: the `<worker-report>` envelope every worker answer uses, with the
-/// folder it happened in and, for a named branch, its `branch` attribute.
+/// Render a branch report: the `<worker-report>` envelope every worker answer uses, with the folder
+/// it happened in and, for a named branch, its `branch` attribute.
 pub(crate) fn build_worker_envelope(folder: &str, branch: Option<&str>, message: &str) -> String {
     crate::prompt::substitute(
         &crate::prompt::load_prompt("worker_report.md"),
@@ -1446,17 +1323,15 @@ pub(crate) fn build_worker_envelope(folder: &str, branch: Option<&str>, message:
     )
 }
 
-/// The `branch="id"` attribute a report envelope carries for a named branch, empty otherwise.
 pub(crate) fn branch_attr(identifier: Option<&str>) -> String {
     identifier.map_or_else(String::new, |id| {
         format!(" branch=\"{}\"", envelope_attr(id))
     })
 }
 
-/// An attribute value interpolated into an envelope. The value is usually a folder path the model
-/// chose, so ONLY the three characters that could end the attribute or forge an envelope are
-/// replaced: escaping `&` or `'` too would distort an ordinary name (an `o'brien` would name a
-/// folder that does not exist).
+/// An attribute value interpolated into an envelope: ONLY the three characters that could end the
+/// attribute or forge an envelope are replaced — escaping `&` or `'` would distort an ordinary
+/// name.
 pub(crate) fn envelope_attr(value: &str) -> String {
     value
         .replace('"', "&quot;")
@@ -1464,19 +1339,13 @@ pub(crate) fn envelope_attr(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// A tool call's textual result together with the images it produced — what
-/// [`crate::Tool::execute_with_payloads`] returns.
 #[derive(Debug, Default)]
 pub struct ToolOutput {
     pub text: String,
-    /// Images produced by this call, injected by the agent loop as native
-    /// image parts after the round's tool-result block.
+    /// Images this call produced; the loop injects them as native parts after the result block.
     pub image_payloads: Vec<ImagePayload>,
     /// Whether `text` is real content the model must keep, rather than a claim ABOUT the images
-    /// this call produced: with content, image annotations are APPENDED and any `[IMAGE:path]`
-    /// marker is literal text; without it, the annotations REPLACE `text` and a marker may become
-    /// an injected image. `true` for the read tool's converted document, the computer tool and the
-    /// picture tool's batch report.
+    /// this call produced: with content, annotations are APPENDED; without it, they REPLACE `text`.
     pub text_is_content: bool,
     /// Whether `text` must reach the model whole: a media read is a timeline, not lines, and the
     /// text budget would cut it mid-clip. The call knows its answer is a timeline; the tool's
@@ -1486,8 +1355,6 @@ pub struct ToolOutput {
 
 /// Pair a textual result with the image payload of [`Tool::image_payload`] — the tail of the
 /// default `execute_with_payloads`, shared with the read tool's override so the two cannot drift.
-/// The text is flagged as a claim about the image whether or not a payload comes back: the read
-/// tool names the file it read. Tools whose text IS the result bypass this helper.
 pub(crate) async fn with_image_payload<T: Tool + ?Sized>(
     tool: &T,
     text: String,
@@ -1502,10 +1369,8 @@ pub(crate) async fn with_image_payload<T: Tool + ?Sized>(
     }
 }
 
-/// The pictures a text's absolute `[IMAGE:path]` markers name, decoded the one way the product
-/// attaches a picture — at most `limit`, and failing open per marker: a path that is missing or is
-/// not a raster yields no payload, and the marker still stands in the text. The one derivation both
-/// the agent loop's fallback and a tool that produces its own markers use.
+/// The pictures a text's absolute `[IMAGE:path]` markers name, failing open per marker: a missing
+/// or non-raster path yields no payload, and the marker still stands.
 pub(crate) async fn image_payloads_from_markers(text: &str, limit: usize) -> Vec<ImagePayload> {
     // Cheap guard: skip the scan for a text carrying no image marker at all.
     if !crate::channels::has_media_marker(text, crate::channels::MediaMarkerKind::Image) {
@@ -1541,8 +1406,7 @@ pub(crate) async fn image_payloads_from_markers(text: &str, limit: usize) -> Vec
 /// one is decoded and re-encoded.
 const MAX_ANSWER_IMAGES: usize = 8;
 
-/// A tool answer whose text IS the result, with the pictures its markers name attached beside it:
-/// the pointer to a spilled file and the picture reach the model in the same answer.
+/// A tool answer whose text IS the result, with the pictures its markers name attached beside it.
 pub(crate) async fn content_with_markers(text: String) -> ToolOutput {
     ToolOutput {
         image_payloads: image_payloads_from_markers(&text, MAX_ANSWER_IMAGES).await,
@@ -1569,26 +1433,16 @@ pub(crate) struct ToolExecutionOutcome {
     pub ends_turn: bool,
 }
 
-/// Discriminates the tool that produced an [`ImagePayload`], so the loop labels the injected image
-/// with the right opening phrase without knowing which tool produced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImagePayloadSource {
     Read,
-    /// Tool-produced image (image_gen, a rasterized page, an extracted document), or one derived
-    /// from a marker.
     Generated,
-    /// Screenshot captured by the chrome tool, injected as a native image for the agent's own
-    /// analysis.
     Chrome,
-    /// Screen capture from the computer tool, injected as a native image for the agent's own
-    /// analysis.
     Computer,
-    /// A video's timeline as pictures of four frames each.
     Grid,
 }
 
 impl ImagePayloadSource {
-    /// Opening phrase of the injected-image annotation, e.g. "Read image file" for a raster read.
     #[must_use]
     pub(crate) fn opener(self) -> &'static str {
         match self {
@@ -1602,37 +1456,23 @@ impl ImagePayloadSource {
 }
 
 /// Per-call image payload: read from disk, generated or captured by a tool, or derived by the loop
-/// from a real `[IMAGE:path]` marker in a successful output. The loop injects `[IMAGE:{data_uri}]`
-/// as a synthetic persisted User-role message after the round. `picture_size` is the figure the
-/// annotation states for the picture; `copy_size` describes the JPEG the model is given.
+/// from a real `[IMAGE:path]` marker. The loop injects `[IMAGE:{data_uri}]` as a synthetic
+/// persisted User-role message after the round.
 #[derive(Debug, Clone)]
 pub struct ImagePayload {
-    /// Canonical path of the image, surfaced in the annotation and the debug log. The dedup key is
-    /// `data_uri`.
     pub path: String,
-    /// Bounded JPEG data-URI (`data:image/jpeg;base64,...`).
     pub data_uri: String,
     /// The size the naming sentence states: the file's own pixels (post-EXIF), or — for a payload
     /// that is not a picture of that file (a video's frame grid) — the payload's own.
     pub picture_size: (u32, u32),
-    /// The attached copy's pixels (post-EXIF/post-resize); when it is smaller than `picture_size`
-    /// the annotation states it separately as the model's copy.
     pub copy_size: (u32, u32),
     pub format: String,
-    /// `Some` when the read resolved a typo'd path to a unique filename match; kept in the
-    /// annotation.
     pub recovery_note: Option<String>,
-    /// An extra line the annotation carries, for a tool-specific fact that must reach the assistant
-    /// with the image itself.
+    /// An extra line the annotation carries: a fact that must reach the assistant with the image.
     pub note: Option<String>,
-    /// Tool that produced the image, selecting the annotation opener
-    /// ("Read image file", "Generated image file", "Chrome screenshot").
     pub source: ImagePayloadSource,
 }
 
-/// Prefix `body` with a read's typo-recovery note — the one place `[Recovered path: ...]` is put in
-/// front of an answer, so a text read, a raster annotation and a document answer word it
-/// identically.
 #[must_use]
 pub(crate) fn with_recovery_note(note: Option<&str>, body: String) -> String {
     match note {
@@ -1642,15 +1482,14 @@ pub(crate) fn with_recovery_note(note: Option<&str>, body: String) -> String {
 }
 
 impl ImagePayload {
-    /// Tool-result annotation for a FRESH attachment (injected as a new synthetic user message).
     #[must_use]
     pub(crate) fn attached_annotation(&self) -> String {
         self.annotation("Image content attached to the conversation as a native image.")
     }
 
     /// Tool-result annotation for a DEDUPED repeat read: the image is in the conversation already
-    /// and is not attached again. It deliberately claims no presence in the request — the picture
-    /// cap may have retired it.
+    /// and is not attached again. It claims no presence in the request — the picture cap may have
+    /// retired it.
     #[must_use]
     pub(crate) fn already_attached_annotation(&self) -> String {
         self.annotation(
@@ -1660,11 +1499,7 @@ impl ImagePayload {
     }
 
     /// Render the annotation shared by both variants: `{opener} {path} ({w}x{h}, {format}).
-    /// {sentence}`, then — when the attached copy is smaller — the copy's own size as a separate
-    /// fact, then the tool's own `note`, with the read's recovery note as a prefix.
-    ///
-    /// The naming sentence states the picture's own size, because that is what the user receives;
-    /// the copy the model is given is a different figure and is never mixed into it.
+    /// {sentence}`, then the copy's own size when smaller, then the tool's `note`.
     #[must_use]
     fn annotation(&self, sentence: &str) -> String {
         let (width, height) = self.picture_size;
@@ -1685,8 +1520,7 @@ impl ImagePayload {
     }
 
     /// Build an [`ImagePayload`] from a post-decode [`crate::util::CompressedImageMeta`] and the
-    /// caller's resolved path, recovery note and producing tool: the infallible tail after the
-    /// fallible decode. The tool-specific `note` is left `None` for the caller to set.
+    /// caller's path, recovery note and tool: the infallible tail after the fallible decode.
     #[must_use]
     pub(crate) fn from_compressed_meta(
         path: &std::path::Path,
@@ -1712,8 +1546,8 @@ impl ImagePayload {
     }
 }
 
-/// Normalize a tool call name and arguments, repairing common agent mistakes. Stats and dispatch
-/// should use the result so recovered calls are attributed to the real tool.
+/// Normalize a tool call name and arguments, repairing common agent mistakes; stats and dispatch
+/// use the result so recovered calls are attributed to the real tool.
 #[must_use]
 pub(crate) fn normalize_tool_call(
     name: &str,
@@ -1730,9 +1564,8 @@ pub(crate) fn normalize_tool_call(
     (normalized_name, args)
 }
 
-/// Map known tool-name aliases to their canonical names — the single source of truth, shared by
-/// [`normalize_tool_call`] and [`find_tool`]. The `"glob"` alias resolves to `"search"` regardless
-/// of arguments; the parallel `mode:"files"` injection happens in [`normalize_tool_call`].
+/// Map known tool-name aliases to their canonical names — shared by [`normalize_tool_call`] and
+/// [`find_tool`]. The `"glob"` alias resolves to `"search"` regardless of arguments.
 pub(crate) fn normalize_tool_name(name: &str) -> &str {
     match name {
         "bash" | "run_terminal_cmd" => "shell",
@@ -1752,7 +1585,7 @@ fn normalize_tool_arguments(name: &str, args: &mut serde_json::Value) {
 
     // Apply path aliases for every tool call; a tool that does not take a "path" ignores the extra
     // key — except the document and computer tools, whose contract refuses every argument an action
-    // does not take, so an alias stays as written and the refusal names that spelling.
+    // does not take.
     if name != "document" && name != "computer" {
         for &alias in PATH_ALIAS_KEYS {
             remap_arg_key(obj, alias, "path");
@@ -1788,8 +1621,7 @@ fn remap_arg_key(obj: &mut serde_json::Map<String, serde_json::Value>, from: &st
 
 /// A tool's answer to one operation, with the flag a frontend that must treat a partly carried-out
 /// operation as a failure reads: the agent path reads only `text`, the command line reads `partial`
-/// too and exits non-zero. `partial` is the tool's own honest report, never inferred from the
-/// wording.
+/// too.
 pub struct ToolAnswer {
     pub text: String,
     pub partial: bool,
@@ -1812,9 +1644,9 @@ impl ToolAnswer {
 }
 
 /// Look up a tool by name, resolving aliases via [`normalize_tool_name`]. The slice is the set
-/// [`crate::agent::role_tools_and_specs`] assembled — registry entries through
-/// [`registry::build`], the run-scoped tools (`chrome`, `reference`, `read`, a held `custom`)
-/// composed in place — so a registered tool is dispatched here without a second table.
+/// [`crate::agent::role_tools_and_specs`] assembled — registry entries through [`registry::build`]
+/// plus the run-scoped `chrome`, `reference`, `read` and a held `custom` — so a registered tool is
+/// dispatched here without a second table.
 #[must_use]
 pub(crate) fn find_tool<'a>(tools: &'a [Box<dyn Tool>], name: &str) -> Option<&'a dyn Tool> {
     let normalized = normalize_tool_name(name);
@@ -1824,24 +1656,17 @@ pub(crate) fn find_tool<'a>(tools: &'a [Box<dyn Tool>], name: &str) -> Option<&'
         .map(Box::as_ref)
 }
 
-/// The workspace's own output subdirectory — the fallback for every caller but a
-/// command-line call, which names its destination.
 pub(crate) const GENERATED_DIR: &str = "generated";
 
-/// The directory a produced file must land in: the command line's destination, else the workspace's
-/// own.
 pub(crate) fn output_directory(ws: &Workspace, fallback: &str) -> PathBuf {
     crate::agent::tool_output_dir().unwrap_or_else(|| ws.as_path().join(fallback))
 }
 
 /// Canonicalize a local media path and confine it to the caller's own workspace — the shared rule
-/// for the video tool's local inputs and the generation tools' reference images. Any image or video
-/// the caller keeps in its workspace is a valid reference, wherever the caller filed it; the areas
-/// the product keeps to itself ([`path::closed_area`]) are refused. The confinement is the AGENTS'
-/// rule: the command line is the owner, whose shell already reaches any file, so it is skipped
-/// there. The file must exist, be regular and be canonicalized for every caller: what is given is
-/// read with no timeout, so a pipe would hold the daemon and its flight guard forever, and nothing
-/// is opened or sniffed to decide it. A relative input resolves against the workspace root.
+/// for the video tool's local inputs and the generation tools' reference images. Areas the product
+/// keeps to itself ([`path::closed_area`]) are refused; the command line, being the owner, is
+/// skipped. The file must exist, be regular and be canonicalized: a pipe would hold the daemon
+/// forever.
 pub(crate) async fn resolve_local_media_path(
     input: &str,
     ws: &Workspace,
@@ -1854,8 +1679,8 @@ pub(crate) async fn resolve_local_media_path(
     } else {
         root.join(spelled)
     };
-    // The plain spelling, not the platform's verbatim form: this value is read by
-    // the callers and echoed into the refusal text the agent sees.
+    // The plain spelling, not the platform's verbatim form: this value is read by the callers and
+    // echoed into the refusal text the agent sees.
     let canonical = crate::util::strip_verbatim_prefix(
         &tokio::fs::canonicalize(&candidate)
             .await
@@ -1871,8 +1696,8 @@ pub(crate) async fn resolve_local_media_path(
             canonical.display()
         );
     }
-    // The owner's own shell reaches any local file already, so the command line
-    // is held to the file checks above and nothing more.
+    // The owner's own shell reaches any local file already, so the command line is held to the file
+    // checks above and nothing more.
     if crate::agent::tool_command_line() {
         return Ok(canonical);
     }
@@ -1905,13 +1730,12 @@ pub(crate) async fn resolve_local_media_path(
     Ok(canonical)
 }
 
-/// Save generated media bytes into the caller's output directory ([`output_directory`]), naming the
-/// file `{prefix}_{timestamp}.{ext}` and reserving a free name so nothing is overwritten; returns
-/// the path of a COMPLETE file. Bytes are content-sniffed and stripped (`util::provenance`) on the
-/// way out, so the one written file is what the GUI preview, the chat delivery and the model
-/// payload consume. Security: deliberately bypasses path security — the output directory is
-/// tool-owned or already vetted by the command line. Never use it for user-uploaded or arbitrary
-/// content.
+/// Save generated media bytes into the caller's output directory, naming the file
+/// `{prefix}_{timestamp}.{ext}` and reserving a free name; returns the path of a COMPLETE file.
+/// Bytes are content-sniffed and stripped (`util::provenance`) on the way out, so the one written
+/// file is what the GUI preview, the chat delivery and the model payload consume.
+/// Security: bypasses path security — the directory is tool-owned or vetted by the command line;
+/// never for user-uploaded or arbitrary content.
 async fn save_generated_file(
     ws: &Workspace,
     bytes: &[u8],
@@ -1944,8 +1768,7 @@ async fn save_generated_file(
     })?;
 
     if matches!(stripped, Cow::Owned(_)) {
-        // Debug: one record per generated image — the strip running is the normal
-        // case, not a finding the log store or the issues view needs.
+        // Debug: one record per generated image — the strip running is the normal case.
         tracing::debug!(
             path = %output_path.display(),
             "Stripped AI-provenance metadata from a generated image artifact"
@@ -1957,16 +1780,13 @@ async fn save_generated_file(
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TimelinePictures {
-    /// As the images the agent loop attaches, after the text.
     Attached,
-    /// Not at all: the command line's own run takes the text alone, so it neither encodes the
-    /// pictures nor claims them.
     TextOnly,
 }
 
 /// The payload a video's frame grid reaches the model as: the grid's own data URI and size, with
-/// the annotation naming the frames it holds. Shared by the video tool's timeline and the read
-/// tool's media arm, so the mapping every grid shows the model cannot drift between them.
+/// the annotation naming the frames it holds. Shared by the video tool and the read tool's media
+/// arm.
 pub(crate) fn grid_payload(
     path: &std::path::Path,
     picture: crate::media::Picture,
@@ -1981,9 +1801,6 @@ pub(crate) fn grid_payload(
     ImagePayload {
         path: path.display().to_string(),
         data_uri: picture.data_uri,
-        // The payload is a grid of the video's frames, not a picture of the file: the grid's own
-        // size is what the annotation states, and the copy is that same grid, so no copy clause
-        // is owed.
         picture_size: picture.size,
         copy_size: picture.size,
         format: "JPEG".to_string(),
@@ -1994,8 +1811,7 @@ pub(crate) fn grid_payload(
 }
 
 /// A reading as a video tool shows it: the timeline and, when the pictures are attached, one
-/// payload apiece whose annotation names the frames it holds — so the mapping reaches the model
-/// with the image itself, and a picture the loop dedups still says which frames it holds.
+/// payload apiece whose annotation names the frames it holds.
 pub(crate) async fn timeline_output(
     reading: crate::media::Reading,
     pictures: TimelinePictures,
@@ -2030,25 +1846,21 @@ pub(crate) async fn video_output(
     ToolOutput {
         text: format!("{prefix}\n\n{text}"),
         image_payloads,
-        // The prefix and the timeline are the result; the pictures are attached as payloads after
-        // them.
         text_is_content: true,
-        // Every caller keeps its whole answer through `preserve_full_output`.
         ..ToolOutput::default()
     }
 }
 
-/// Wall-clock deadline for an async-video job (1 hour).
 const VIDEO_JOB_TIMEOUT: Duration = Duration::from_hours(1);
 
 /// Polling interval between video job status checks (30 s).
 const VIDEO_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Kind-dependent labels for an OpenRouter async-video job: an edit is named apart from a fresh
-/// generation, so every message says which one was asked for.
+/// generation.
 struct VideoJobLabels {
-    /// "Video generation" / "Video edit" — submission/poll HTTP contexts,
-    /// tracing, "failed" and timeout bails.
+    /// "Video generation" / "Video edit" — submission/poll HTTP contexts, tracing, "failed" and
+    /// timeout bails.
     label: &'static str,
     /// "generation" / "editing" — the 402 credits bail.
     gerund: &'static str,
@@ -2071,7 +1883,7 @@ impl VideoJobLabels {
 
 /// Submit an OpenRouter async-video job (exactly one POST — no retry: each submission is billable
 /// and the endpoint has no idempotency key), poll to the 1-hour deadline, download the result and
-/// validate it is a real MP4. Returns the bytes; callers save the file and format the media marker.
+/// validate it is a real MP4.
 #[expect(clippy::too_many_lines)] // one generation's whole lifecycle: submit, poll, download
 async fn fetch_async_video(
     api_base: &str,
@@ -2132,8 +1944,8 @@ async fn fetch_async_video(
             break;
         }
 
-        // Race the poll against the remaining window so a slow poll request
-        // cannot push the total wait past the hour.
+        // Race the poll against the remaining window so a slow poll request cannot push the total
+        // wait past the hour.
         let remaining = deadline.saturating_duration_since(Instant::now());
         let poll_body = match tokio::time::timeout(
             remaining,
@@ -2188,8 +2000,7 @@ async fn fetch_async_video(
     };
 
     // The result URL requires the bearer key despite the "unsigned" name. The per-request timeout
-    // is the remaining job window, so large files on slow connections are not cut short by the
-    // 2-minute client cap.
+    // is the remaining job window.
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         anyhow::bail!(
@@ -2201,8 +2012,8 @@ async fn fetch_async_video(
         crate::util::http::get_bytes_from_provider(&download_url, labels.download, remaining)
             .await?;
 
-    // Validate the payload is a real MP4 (no Content-Length on the response;
-    // an error page would slip through otherwise).
+    // Validate the payload is a real MP4 (no Content-Length on the response; an error page would
+    // slip through otherwise).
     if video_bytes.len() <= 100_000 || &video_bytes[4..8] != b"ftyp" {
         anyhow::bail!(
             "{} returned an invalid file ({} bytes, no ftyp header)",
@@ -2221,9 +2032,6 @@ mod tests {
     use crate::Tool;
     use tempfile::TempDir;
 
-    /// The guard reads the schema's `properties` and refuses a guessed field by naming the
-    /// reference, leaves `null` padding alone, and refuses everything when the schema declares no
-    /// field to compare against.
     #[test]
     fn a_guessed_field_is_refused_by_name() {
         let flat = tool_params_schema(
@@ -2277,8 +2085,6 @@ mod tests {
     fn failure_feedback_bounds_the_argument_preview_it_shows() {
         let tool = "image_gen";
         let fault = "Image generation failed: no configured image model served the request.";
-        // A multi-byte argument far longer than the preview's cap: the preview is cut and marked,
-        // and the whole result stays inside the budget it is delivered in.
         let args = serde_json::json!({ "prompt": "生成".repeat(600) });
         let args_str = args.to_string();
         assert!(args_str.len() > TOOL_FAILURE_ARGS_PREVIEW_BYTES);
@@ -2312,16 +2118,10 @@ mod tests {
         assert_eq!(crate::util::truncate_tool_output(&feedback), feedback);
     }
 
-    /// A produced picture larger than the model-facing cap states the file's own size in the
-    /// naming sentence and the copy's size as a separate, labelled fact — the two figures are
-    /// never confusable.
     #[tokio::test]
     async fn a_downscaled_copy_is_labelled_apart_from_the_file_size() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("big.png");
-        // The file's long side is one pixel past the attachment cap and its short side one pixel
-        // under it: the copy lands on the cap and is smaller than the file, which is all the
-        // assertions below read — a larger file only makes the downscale cost more.
         let (width, height) = (1_023, 1_025);
         tokio::fs::write(&path, crate::util::test::solid_png(width, height))
             .await
@@ -2375,8 +2175,8 @@ mod tests {
         );
     }
 
-    /// A picture at or below the cap is attached whole, so it owes no copy clause — the file's
-    /// size is the whole story.
+    /// A picture at or below the cap is attached whole, so it owes no copy clause — the file's size
+    /// is the whole story.
     #[tokio::test]
     async fn a_picture_within_the_cap_owes_no_copy_clause() {
         let dir = TempDir::new().unwrap();
@@ -2405,9 +2205,6 @@ mod tests {
 
     #[test]
     fn all_media_tools_implement_media_marker() {
-        // The tools whose marker the default `format_media_result` builds. `photocraft` and
-        // `document` pick their marker per output format and override that method; `document`
-        // still declares the file marker it mostly answers with.
         let tools: [(&str, Box<dyn Tool>); 4] = [
             ("ImageGenTool", Box::new(ImageGenTool)),
             ("VideoGenTool", Box::new(VideoGenTool)),
@@ -2447,11 +2244,6 @@ mod tests {
             );
         }
     }
-
-    // The command line's branch of the rule: the owner IS the machine's own user, so the file the
-    // caller named is taken wherever it is — while every other caller keeps the workspace
-    // confinement, and the regular-file rule holds for both so the branch cannot be widened into a
-    // hang.
 
     #[tokio::test]
     async fn resolve_local_media_path_takes_any_file_for_a_command_line_call() {
@@ -2495,8 +2287,6 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // A pipe with no writer would hold the reading tool — and the operation's flight guard
-            // — forever, so it is refused for BOTH callers, the command line's branch included.
             let fifo = tmp.path().join("generated/pipe.mp4");
             let path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes())
                 .expect("a path without a NUL");
@@ -2517,9 +2307,6 @@ mod tests {
         }
     }
 
-    /// The shared rule for the video tool's local inputs and the generation tools' reference images:
-    /// any file inside the caller's own workspace is a reference, wherever the caller filed it, and
-    /// the workspace's closed areas and everything outside it are refused.
     #[tokio::test]
     async fn resolve_local_media_path_confines_to_the_callers_workspace() {
         let tmp = TempDir::new().expect("tempdir");
@@ -2573,9 +2360,6 @@ mod tests {
         );
     }
 
-    /// A workspace freeze cuts a durable worker round short: nothing went wrong, so no failure
-    /// envelope reaches the caller, and the row stays `launched` — which is what the unpause
-    /// re-drive picks up.
     #[tokio::test]
     #[serial_test::serial(provider, drain, handover_records)]
     async fn a_frozen_durable_round_stays_launched_for_the_unpause_re_drive() {
@@ -2586,8 +2370,6 @@ mod tests {
         crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        // The first call is held so the freeze lands while the round is in flight; the tool-call
-        // answer sends the loop back to its round top, where the pause is seen.
         let gate = Arc::new(tokio::sync::Notify::new());
         let fake = Arc::new(
             crate::util::test::FakeProvider::new()

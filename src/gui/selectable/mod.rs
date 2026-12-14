@@ -1,15 +1,12 @@
 //! Read-only selectable rich text — the widget every GUI reading surface renders through.
 //!
-//! A highlight rectangle is a visual run's own line box (`line_top` / `line_height`) with its
-//! x-range from cosmic-text's `LayoutRun::highlight`, so the paint follows the real per-visual-line
-//! layout rather than a uniform pitch, and shortcuts match the physical key, so a non-Latin layout
-//! copies and selects all the same. Selection ends are byte offsets, never grapheme counts, so what
-//! is painted and what is copied are the same range.
+//! A highlight is a visual run's own line box and `LayoutRun::highlight` range, so the paint
+//! follows the real layout; shortcuts match the physical key, so any layout copies; selection ends
+//! are byte offsets, so paint and copy are one range.
 //!
 //! A press and drag selects by character, a double click a word and a triple click a line. The
 //! keyboard follows an editor's caret map: Shift with an arrow, Home or End extends the selection
-//! (Command to the line or document edge, the jump modifier a word or a line), Escape clears it,
-//! and Cmd+C / Cmd+A copy and select-all, whichever layout produced the key.
+//! (the jump modifier a word or a line), Escape clears it, and Cmd+C / Cmd+A copy and select all.
 
 pub(crate) mod markdown;
 
@@ -33,8 +30,7 @@ use super::theme;
 use super::widgets::{CLICK_DRAG_MAX_DISTANCE, DOUBLE_CLICK_WINDOW};
 use crate::util::is_word_char;
 
-/// The colours of a [`Selectable`]: the text colour (inherited from the renderer when `None`) and
-/// the selection highlight.
+/// The text colour (`None` inherits it) and the selection highlight.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Style {
     pub color: Option<Color>,
@@ -152,9 +148,7 @@ impl Selection {
         self.select_range(SelectionEnd::new(line, start), SelectionEnd::new(line, end));
     }
 
-    /// The selected text: per-line byte slices with line endings between. An end that cuts a
-    /// character of several code points in half is moved out to the whole character, exactly as
-    /// [`State::selection_quads`] paints it — copy and highlight read one span.
+    /// The selected text, per-line; an end inside a multi-code-point character moves out to it.
     fn text(&self, paragraph: &Paragraph) -> String {
         let lines = &paragraph.buffer().lines;
         let mut value = String::new();
@@ -193,9 +187,7 @@ fn clamp_char_boundary(text: &str, index: usize) -> usize {
     text.floor_char_boundary(index.min(text.len()))
 }
 
-/// The character of several code points — an emoji, a combining mark — that `index` falls inside,
-/// as its byte span. Both the paint and the copy move a selection end out to that span, so neither
-/// cuts one.
+/// The multi-code-point character `index` falls inside, as its byte span.
 fn character_span(run: &LayoutRun<'_>, index: usize) -> Option<(usize, usize)> {
     let index = clamp_char_boundary(run.text, index);
     run.glyphs
@@ -222,8 +214,7 @@ fn char_class(c: char) -> u8 {
     }
 }
 
-/// The byte range of the run at `index`: the class of the character there, or of the one before it
-/// when the caret sits just past a run, so a press at the end of a word still selects that word.
+/// The byte range of the run at `index`, or of the run before it when the caret sits just past one.
 fn word_bounds(text: &str, index: usize) -> (usize, usize) {
     let index = clamp_char_boundary(text, index);
     let seed = text[index..]
@@ -255,9 +246,8 @@ fn word_bounds(text: &str, index: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// The selectable the user last pressed in. iced dispatches a key press to every widget in the
-/// tree, so without this one Cmd+A would select every block on the page and the following Cmd+C
-/// would copy whichever came last.
+/// The selectable last pressed in: without it Cmd+A would select every block and Cmd+C copy the
+/// last.
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -321,8 +311,7 @@ enum Shortcut {
     SelectAll,
 }
 
-/// The shortcut a key press stands for, matched on the **latin** character so a Cyrillic (or any
-/// other) layout still copies.
+/// The shortcut a key press stands for, matched on the **latin** character.
 fn shortcut(
     key: &keyboard::Key,
     physical_key: key::Physical,
@@ -353,9 +342,7 @@ where
     on_link_click: Option<Box<dyn Fn(Link) -> Message + 'a>>,
 }
 
-/// Build a [`Selectable`] from rich-text spans: a slice, or anything that hands
-/// one over (`Arc<[Span]>` from the markdown parser, a `Vec`, an array). The
-/// spans are borrowed for the widget's life, never copied per frame.
+/// Build a [`Selectable`] from rich-text spans, borrowed for the widget's life.
 pub(crate) fn rich_text<'a, Link, Message, Theme, Renderer>(
     spans: impl AsRef<[Span<'a, Link, Renderer::Font>]> + 'a,
 ) -> Selectable<'a, Link, Message, Theme, Renderer>
@@ -427,8 +414,7 @@ where
 
 struct State<Link> {
     id: u64,
-    /// The spans the paragraph was laid out from; `Paragraph::compare` cannot
-    /// see content changes, so this decides when to rebuild it.
+    /// `Paragraph::compare` cannot see content changes: this decides a rebuild.
     spans: Vec<Span<'static, Link, Font>>,
     paragraph: Paragraph,
     span_pressed: Option<usize>,
@@ -588,12 +574,8 @@ fn word_edge(end: SelectionEnd, anchor: SelectionEnd, paragraph: &Paragraph) -> 
     SelectionEnd::new(end.line, if end > anchor { stop } else { start })
 }
 
-/// Where a Shift+key press moves the selection end to, following an editor's
-/// caret map: Command selects to the line (or the document) edge, the jump
-/// modifier a word or a line, and otherwise one character or one logical line.
-/// `goal` keeps the offset a vertical move began at, so a shorter line on the
-/// way does not pull the following ones back with it; the module doc above
-/// names the keys.
+/// Where Shift+key moves the end: Command to the line or document edge, the jump modifier a word or
+/// a line, else a character or a line. `goal` keeps a vertical move's starting offset.
 fn extended_to(
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
@@ -616,8 +598,7 @@ fn extended_to(
         } else {
             (end.line + 1).min(lines.len().saturating_sub(1))
         };
-        // The column can fall inside a character of a shorter line, so the
-        // caret lands on the nearest boundary at or before it.
+        // The column can fall inside a shorter line's character: land before it.
         let column = *goal.get_or_insert(end.index);
         let text = lines.get(line).map_or("", BufferLine::text);
         return Some(SelectionEnd::new(line, clamp_char_boundary(text, column)));
@@ -710,8 +691,7 @@ where
             if state.spans != spans {
                 state.paragraph = Paragraph::with_spans(with_spans());
                 state.spans = spans.iter().cloned().map(Span::to_static).collect();
-                // The offsets belong to the old text; a replacement message
-                // must not inherit them.
+                // The offsets belong to the old text: a replacement must not inherit them.
                 state.selection = Selection::default();
                 state.dragging = None;
                 state.goal = None;
@@ -839,9 +819,7 @@ where
         );
     }
 
-    // The event arms share one piece of interlocking state (the drag, the last
-    // click and the pressed span); splitting them would only scatter the
-    // transitions that connect them.
+    // The arms share one piece of interlocking state (drag, last click, pressed span).
     #[expect(
         clippy::too_many_lines,
         reason = "one event dispatch table over the widget's interlocking input state"
@@ -988,8 +966,7 @@ where
                         shell.capture_event();
                     }
                     _ if matches!(key.as_ref(), keyboard::Key::Named(key::Named::Escape)) => {
-                        // Escape drops what was dragged over, so a following
-                        // copy finds nothing.
+                        // Escape drops the drag, so a copy finds nothing.
                         if !state.selection.is_empty() || state.dragging.is_some() {
                             state.dragging = None;
                             state.selection = Selection::default();

@@ -1,61 +1,40 @@
 //! The command-line surface's own session record: which sessions `mahbot chrome` created, when each
 //! was last used, and which are marked as kept.
 //!
-//! chrome-use keeps no lifetime of its own for a named session, and its `session list` reports only
-//! the sessions whose daemon is still alive (the product pins that daemon's idle exit at five
-//! minutes). This record is what the surface needs for both: a small JSON file at the storage root,
-//! written by the calls that use a session and read by every sweep.
+//! chrome-use keeps no lifetime for a named session and lists only live daemons, so this JSON file
+//! at the storage root supplies both.
 //!
 //! ## The lifetime
 //!
-//! A session this CLI creates — named or throwaway — lives [`LIFETIME_MINUTES`] minutes after its
-//! last use, and a later call with the same name restarts that clock. When the lifetime runs out
-//! the session is closed with `session stop`, which closes the tabs it CREATED and leaves the ones
-//! it adopted. Three triggers enforce it: every CLI invocation sweeps first (so it works where no
-//! service process runs), the chrome watchdog sweeps at its upkeep tick, and chrome-use is handed
-//! the same number as its own group-cleanup backstop ([`backstop_ms`],
-//! `AGENT_BROWSER_GROUP_CLEANUP_MS`; the helper defers that sweep while the project's other browser
-//! work is live — a known limitation, not worked around).
+//! A session this CLI creates lives [`LIFETIME_MINUTES`] minutes after its last use; a later call
+//! with the same name restarts the clock. When it runs out the session is closed with `session
+//! stop`, which closes the tabs it CREATED and leaves the adopted ones. Three triggers: every CLI
+//! invocation sweeps first, the chrome watchdog sweeps at its upkeep tick, and chrome-use gets the
+//! same number as its group-cleanup backstop ([`backstop_ms`], `AGENT_BROWSER_GROUP_CLEANUP_MS`,
+//! deferred by the helper while other browser work is live).
 //!
-//! A session is never closed while a call is using it, and that is the call's own statement rather
-//! than an arithmetic argument: a call adds a mark naming its process when it starts ([`note_use`])
-//! and removes it when it ends ([`note_end`]), and no sweep closes a session that carries a live
-//! mark. A mark is live only while the process that set it is still there and its own deadline has
-//! not passed, so a call that crashed or was killed outright cannot pin a session: its mark is
-//! stale, and the ordinary lifetime closes the session from its last use.
+//! No sweep closes a session a call is using: the call adds a mark naming its process
+//! ([`note_use`]) and removes it ([`note_end`]). A mark is live only while its process exists and
+//! its deadline has not passed, so a crashed call cannot pin a session.
 //!
 //! ## The keep mark
 //!
-//! `--keep` marks a session as having no lifetime. Only the call that CREATES the session can set
-//! it: a session that already exists without it cannot gain it later, because its lifetime was
-//! already the contract. The mark is sticky (later calls without the flag do not clear it), every
-//! sweep skips it, and only an explicit `mahbot chrome session stop` ends it. Its existence test
-//! has two halves: this record (a session recorded without the mark refuses it), and chrome-use's
-//! own list (a session running with no record here — created before this record existed, or after
-//! it was lost — is refused the mark too). chrome-use's list sees live daemons only, so a session
-//! whose daemon already exited counts as freshly created: there is no daemon left for `0` to reach,
-//! and whether chrome-use's group sweep ever touches its leftovers is outside this product's reach.
+//! `--keep` gives a session no lifetime, and only the call that CREATES it can set the mark. It is
+//! sticky, every sweep skips it, and only `mahbot chrome session stop` ends it. A session is
+//! refused the mark when neither this record nor chrome-use's live-daemon list has it.
 //!
 //! ## One lock, held across a close
 //!
-//! Concurrent CLI processes and the service share the record, so every read and write goes through
-//! one whole-file lock ([`Ledger`]), held off the async worker wherever there is one — another
-//! process can hold it for the length of its own close, and in the service that wait must not stall
-//! a worker. The expiry sweep keeps the lock across the `session stop` it runs, so a call that
-//! arrives for that session waits out the close instead of interleaving with it. A caller for any
-//! other session waits as well, but that is the one long hold (one bounded stop per pass), after
-//! which it records its use against whatever the close left. A close the helper does not confirm is
-//! retried on the next pass up to [`CLOSE_ATTEMPT_LIMIT`] — then the record is dropped rather than
-//! ask a browser side that stays down, on every tick, forever. A close that never reached the
-//! helper (no binary to run) asked nothing and is not counted: that record waits for the helper to
-//! return, since there is no browser side to close anything meanwhile.
-//! Fail-open: no storage root, or an unreadable/unparsable file, is an empty record — the CLI still
-//! works, it just cannot time anything out. That is the opposite of `util::lock`'s probes,
-//! deliberately: those gate opening the live stores and must never read "the probe could not tell"
-//! as "free", while this file only decides when a session's tabs are closed, so a broken record
-//! must not take the CLI down with it. It also takes its whole-file lock blocking (std's
-//! [`File::lock`]), which [`crate::util::lock`] does not offer — its probe is non-blocking by
-//! design.
+//! Every read and write goes through one whole-file lock ([`Ledger`]), held off the async worker
+//! where there is one, and the expiry sweep keeps it across its `session stop` so a call for that
+//! session waits out the close. An unconfirmed close is retried up to [`CLOSE_ATTEMPT_LIMIT`], then
+//! the record is dropped rather than ask a browser side that stays down forever. A close that never
+//! reached the helper (no binary to run) asked nothing and is not counted: its record waits for the
+//! helper to return.
+//!
+//! Fail-open: no storage root, or an unreadable file, is an empty record — deliberately the
+//! opposite of `util::lock`'s probes, which gate the live stores. It takes the lock blocking (std's
+//! [`File::lock`]), which [`crate::util::lock`] does not offer.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -65,20 +44,17 @@ use tracing::{debug, info, warn};
 use crate::chrome::lock_json::LockedJson;
 use crate::tools::chrome_daemon::SessionRecovery;
 
-/// How long a session this CLI created lives after its last use.
+/// Lifetime of a session this CLI created, after its last use.
 pub(crate) const LIFETIME_MINUTES: u64 = 10;
 
 const LIFETIME_MS: u64 = LIFETIME_MINUTES * 60_000;
 
-/// How long a call's in-flight mark is honoured whatever the process table says: the backstop for a
-/// pid the system has handed to another process. A call that outlives it (its own `--timeout` is
-/// the caller's business, not this record's) loses the mark, and the ordinary lifetime applies
-/// again — the pre-mark behaviour, not a regression.
+/// How long a mark is honoured whatever the process table says: the backstop for a pid the system
+/// handed to another process.
 const IN_FLIGHT_TTL_MS: u64 = 60 * 60 * 1000;
 
-/// Consecutive closes the helper left unconfirmed before the record is dropped. The sweep runs at
-/// the service's upkeep tick and on every CLI call, so a browser side that is really gone settles
-/// within a few passes instead of being asked forever.
+/// Unconfirmed closes before the record is dropped; the sweep runs often enough that a gone browser
+/// side settles within a few passes.
 const CLOSE_ATTEMPT_LIMIT: u32 = 5;
 
 const SESSIONS_FILE_NAME: &str = "chrome-cli-sessions.json";
@@ -89,17 +65,15 @@ struct SessionRecord {
     last_used_ms: u64,
     #[serde(default)]
     kept: bool,
-    /// Consecutive closes the helper did not confirm; every use resets it.
     #[serde(default)]
     unconfirmed_closes: u32,
-    /// The calls using this session right now: what keeps every sweep away from it. One mark per
-    /// process, so two concurrent calls on one name cannot clear each other's.
+    /// The calls using this session now: one mark per process, so two concurrent calls on one name
+    /// cannot clear each other's.
     #[serde(default)]
     in_flight: Vec<InFlight>,
 }
 
-/// A call in progress, as its record carries it: the process running it, and the moment after which
-/// the mark is stale whatever the process table says.
+/// A call in progress: its process and when the mark goes stale.
 #[derive(Debug, Serialize, Deserialize)]
 struct InFlight {
     pid: u32,
@@ -114,9 +88,7 @@ impl InFlight {
         }
     }
 
-    /// Whether the call that set this mark can still be running: its process is there and its own
-    /// deadline has not passed. Either answer "no" makes the mark stale, so a crashed or killed
-    /// call never pins a session.
+    /// Whether the call can still be running: its process exists and its deadline has not passed.
     fn is_live(&self, now: u64) -> bool {
         now < self.until_ms && crate::util::process_alive(self.pid)
     }
@@ -133,18 +105,15 @@ pub(crate) struct SessionRow {
 pub(crate) struct UseOutcome {
     pub(crate) created: bool,
     pub(crate) marked: bool,
-    /// The session carries the mark after this call.
+    /// The session carries the mark afterwards.
     pub(crate) kept: bool,
 }
 
 struct Ledger(LockedJson<Records>);
 
 impl Ledger {
-    /// Take the record under its whole-file lock. The lock is deliberately held across a close
-    /// another process is running (see the module doc), so this is one of the few blocking waits
-    /// longer than the sub-millisecond scope [`crate::util::with_block_in_place`] is written for:
-    /// the helper moves the wait off the async worker, so a service tick waits here without
-    /// stalling the runtime.
+    /// Take the record under its whole-file lock, deliberately held across another process's close
+    /// — a wait the helper moves off the async worker.
     fn open() -> Option<Self> {
         LockedJson::open(SESSIONS_FILE_NAME, LOCK_FILE_NAME).map(Self)
     }
@@ -153,7 +122,7 @@ impl Ledger {
         self.0.persist();
     }
 
-    /// Take the record out of the lock, for a caller that consumes it (a listing).
+    /// The record, for a caller that consumes it.
     fn into_records(self) -> Records {
         self.0.value
     }
@@ -182,8 +151,7 @@ pub(crate) fn display_name(full: &str) -> &str {
         .unwrap_or(full)
 }
 
-/// The one refusal line for a keep request on a session that already exists without the mark
-/// (recorded, or live in chrome-use with no record).
+/// The refusal line for a keep request on a session without the mark.
 pub(crate) fn mark_refusal(name: &str) -> String {
     let name = display_name(name);
     format!(
@@ -234,17 +202,15 @@ fn due_for_close(records: &Records, now: u64) -> Option<String> {
     records
         .iter()
         .filter(|(_, record)| !record.kept)
-        // A call using the session says so; the mark is the only reason needed, and a mark whose
-        // call is gone is no reason at all.
+        // A live mark is the only reason needed.
         .filter(|(_, record)| !record.in_flight.iter().any(|mark| mark.is_live(now)))
         .filter(|(_, record)| now.saturating_sub(record.last_used_ms) >= LIFETIME_MS)
         .min_by_key(|(_, record)| record.last_used_ms)
         .map(|(name, _)| name.clone())
 }
 
-/// Refuse a keep request the record already rules out, without changing anything. `Ok(true)` when
-/// the record already holds this session (the call is not the one that creates it); only meaningful
-/// for a keep request.
+/// Refuse a keep request the record rules out, changing nothing; `Ok(true)` when it holds the
+/// session.
 pub(crate) fn check_keep(name: &str, keep: bool) -> Result<bool, String> {
     if !keep {
         return Ok(false);
@@ -277,8 +243,7 @@ pub(crate) fn note_use(name: &str, keep: bool) -> Result<UseOutcome, String> {
     Ok(outcome)
 }
 
-/// This call is done with the session: its own mark goes, and the lifetime's clock restarts from
-/// here — a session is idle from the end of the call that used it, not from its start.
+/// The call is done: its mark goes and the lifetime's clock restarts from here.
 pub(crate) fn note_end(name: &str) {
     let Some(mut ledger) = Ledger::open() else {
         return;
@@ -296,9 +261,7 @@ pub(crate) fn note_end(name: &str) {
     ledger.persist();
 }
 
-/// `session status` counts as a later call with the same name: restart a recorded session's
-/// lifetime and, from that one look, say whether it carries the mark. `None` when the record does
-/// not hold the session — a diagnostic does not record one.
+/// `session status` counts as a later call: restart the lifetime and say whether the mark is set.
 pub(crate) fn touch(name: &str) -> Option<bool> {
     let mut ledger = Ledger::open()?;
     let kept = {
@@ -325,8 +288,7 @@ pub(crate) fn forget(name: &str) {
     }
 }
 
-/// The recorded sessions, by name — the name a person reads ([`display_name`]), never the record's
-/// own key.
+/// The recorded sessions by the name a person reads ([`display_name`]).
 pub(crate) fn list() -> Vec<SessionRow> {
     let now = crate::util::unix_millis();
     Ledger::open().map_or_else(Vec::new, |ledger| {
@@ -342,17 +304,14 @@ pub(crate) fn list() -> Vec<SessionRow> {
     })
 }
 
-/// Close the one session whose lifetime ran out, if any: the oldest non-kept record at least
-/// [`LIFETIME_MS`] old. A close the helper does not confirm keeps the record for the next pass, and
-/// drops it after [`CLOSE_ATTEMPT_LIMIT`] of them; a close that never reached the helper was not
-/// asked at all, so the record simply waits for it to return.
+/// Close the oldest non-kept session at least [`LIFETIME_MS`] old. An unconfirmed close keeps the
+/// record for the next pass and drops it after [`CLOSE_ATTEMPT_LIMIT`].
 pub(crate) async fn sweep_expired() {
     let Some(mut ledger) = Ledger::open() else {
         return;
     };
     let now = crate::util::unix_millis();
-    // A mark left by a call that is gone (crashed, killed outright, or past its own deadline) is no
-    // evidence of anything: dropping it keeps a dead pid out of the record.
+    // A mark left by a call that is gone is no evidence of anything: drop it.
     let mut changed = prune_stale_marks(&mut ledger, now);
     let Some(name) = due_for_close(&ledger, now) else {
         if changed {
@@ -377,8 +336,7 @@ pub(crate) async fn sweep_expired() {
             changed = true;
             if given_up {
                 ledger.remove(&name);
-                // The record is gone, so the session is: a pin with no session to serve would
-                // otherwise outlive it in the launch target.
+                // The record is gone, so the session is: drop the pin with it.
                 crate::chrome::profile::forget(&name);
                 warn!(
                     session = %name,
@@ -397,9 +355,8 @@ pub(crate) async fn sweep_expired() {
     }
 }
 
-/// Drop every mark whose call is no longer there. `due_for_close` already ignores them, so this
-/// changes no outcome — it only keeps a dead pid from riding the record until the session is
-/// closed. `true` when something went.
+/// Drop every mark whose call is gone; `due_for_close` ignores them already, so no outcome changes.
+/// `true` when something went.
 fn prune_stale_marks(records: &mut Records, now: u64) -> bool {
     let mut pruned = false;
     for record in records.values_mut() {
@@ -423,7 +380,6 @@ mod tests {
         }
     }
 
-    /// A call's mark is set by the call that creates the session and guards it while it runs.
     #[test]
     fn a_call_mark_is_set_at_creation_and_guards_the_session_while_it_runs() {
         {
@@ -438,7 +394,7 @@ mod tests {
                 "case {case}: a live mark keeps the session, however old it is"
             );
 
-            // A mark past its own deadline is stale whatever the process table says.
+            // Past its own deadline, a mark is stale whatever the process table says.
             let mut expired = record(0, false);
             expired.in_flight = vec![InFlight {
                 pid: std::process::id(),

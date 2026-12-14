@@ -1,19 +1,15 @@
 //! Shared LLM grouping/synthesis core for pipeline joint-verdict and analyze consolidation.
-//! One LLM pass groups id-referenced items (pipeline issues; analyze claims) into thematic groups.
-//! Every item gets a stable numeric id assigned once per operation across the whole input; the LLM
-//! refers to items by id only, and the system resolves id → (agent, text) via [`ItemTable`] for
-//! rendering. The LLM never produces counts: brackets `[n/N]` and the DISPUTED marker are computed
-//! here from distinct cited agent ids — pure arithmetic.
 //!
-//! Validation is strictly structural: ids in range, no duplicate placement, set
-//! completeness (every item appears exactly once across placed ∪ pinned ∪ remainder), and
-//! a contradiction guardrail (contradiction:true requires ≥2 distinct cited agents).
-//! Text-based membership checks are gone everywhere — a wrong-but-valid id is accepted by
-//! design, since semantic judgment is the LLM's; the gate only catches structural lies.
+//! One LLM pass groups id-referenced items: ids are assigned once per operation, the model refers
+//! to them by id only, and [`ItemTable`] resolves id → (agent, text) for rendering. The model never
+//! produces counts — brackets `[n/N]` and the DISPUTED marker are computed here from distinct cited
+//! agent ids.
 //!
-//! The single retry mode is the progress-preserving repair ([`run_grouping_repair`]):
-//! accepted groups freeze, repair rounds propose deltas for the remainder only, and
-//! termination deterministically places every remaining item in the ungrouped section.
+//! Validation is strictly structural — ids in range, no duplicate placement, set completeness,
+//! contradiction only with ≥2 distinct cited agents — so a wrong-but-valid id is accepted by
+//! design. The one retry mode is the progress-preserving repair ([`run_grouping_repair`]): accepted
+//! groups freeze, repair rounds propose deltas for the remainder only, and termination places every
+//! remaining item in the ungrouped section.
 
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -23,26 +19,18 @@ use std::time::Instant;
 use crate::retry::{FailureClass, RetryFailureRecord, RetryLoop, RetryPolicy};
 use crate::{ChatRequest, ChatRequestMeta, Workspace};
 
-/// One member of a group: a flat global item id (matching the `{id}: {text}` input numbering),
-/// resolved to (agent, text) by the operation's [`ItemTable`], never by the model.
-///
-/// A member is a REPRESENTATIVE for one distinct fact: the first raised id is `id`, the duplicate
-/// same-fact ids go in [`Self::collapsed_ids`]. Collapsed ids are placed by the group but never
-/// rendered as members of their own.
+/// One member of a group: a flat global item id (the `{id}: {text}` input numbering), resolved to
+/// (agent, text) by the operation's [`ItemTable`], never by the model. The id raised first is `id`;
+/// the duplicate same-fact ids go in `collapsed_ids`, placed but never rendered.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GroupingMember {
-    /// Flat global item id, 0-based across all sources combined.
     pub id: usize,
-    /// Duplicate same-fact ids collapsed under this representative.
     #[serde(default)]
     pub collapsed_ids: Vec<usize>,
 }
 
 impl GroupingMember {
-    /// The representative id followed by every collapsed id, in order — the full set of
-    /// ids this member places. Order matters: the representative comes first (its text is
-    /// preferred for display).
     pub(crate) fn ids(&self) -> impl Iterator<Item = usize> + '_ {
         std::iter::once(self.id).chain(self.collapsed_ids.iter().copied())
     }
@@ -58,8 +46,8 @@ pub(crate) struct GroupingGroup {
     pub members: Vec<GroupingMember>,
 }
 
-/// The full grouping output: summary prose, groups, and an explicit ungrouped list (a
-/// valid, visible destination — silent dropout is rejected).
+/// The full grouping output: summary prose, groups, and an explicit ungrouped list (silent dropout
+/// is rejected).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GroupingOutput {
@@ -69,9 +57,8 @@ pub(crate) struct GroupingOutput {
     pub ungrouped: Vec<GroupingMember>,
 }
 
-/// A repair-round proposal: only new groups for REMAINING items, an explicit ungrouped
-/// list (completeness, never final), optional contradiction references from remainder items
-/// to frozen groups, and an optional summary (accepted only when none was yet).
+/// A repair-round proposal: new groups for REMAINING items only, an explicit ungrouped list,
+/// optional contradiction references and an optional summary (accepted only when none was yet).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GroupingDelta {
@@ -85,22 +72,18 @@ struct GroupingDelta {
     pub references: Vec<GroupingReference>,
 }
 
-/// A remainder item contradicting a frozen group: renders with DISPUTED and a
-/// code-computed cross-reference to it — the frozen group never changes. The group index is
-/// stable because frozen groups are append-only.
+/// A remainder item contradicting a frozen group: renders with DISPUTED and a code-computed
+/// cross-reference to it. The frozen group never changes, and its index is stable.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GroupingReference {
-    /// Index into the frozen-groups list (0-based, matching the prompt skeletons).
     pub group: usize,
-    /// The remainder item flagging the contradiction.
     pub member: GroupingMember,
 }
 
-/// Outcome of the repair-mode grouping pass (pipeline synthesis + analyze consolidation).
 pub(crate) enum RepairOutcome {
-    /// Frozen groups + first-accepted summary + a code-computed ungrouped remainder.
-    /// `references` attach DISPUTED cross-references from remainder items to frozen groups.
+    /// Frozen groups + first-accepted summary + a code-computed ungrouped remainder, plus the
+    /// DISPUTED references.
     Repaired {
         output: GroupingOutput,
         references: Vec<GroupingReference>,
@@ -108,15 +91,11 @@ pub(crate) enum RepairOutcome {
     Fallback,
 }
 
-/// Global flat id → (agent, item index) for one grouping operation. Ids are assigned once
-/// per operation across the whole input, in (agent, item) order; the model refers to items
-/// by id only.
+/// Global flat id → (agent, item index) for one grouping operation, in (agent, item) order.
 ///
-/// A wrong-but-valid id is accepted by design: validation is structural only, and the LLM's
-/// semantic judgment is the only correctness gate. Never re-add text-equality membership
-/// checks — they only create a false sense of safety.
+/// A wrong-but-valid id is accepted by design: validation is structural only. Never re-add
+/// text-equality membership checks — they only create a false sense of safety.
 pub(crate) struct ItemTable<'a> {
-    /// id → (agent index, item index within that agent's list).
     rows: Vec<(usize, usize)>,
     items_by_agent: &'a [Vec<String>],
 }
@@ -141,7 +120,6 @@ impl<'a> ItemTable<'a> {
         self.rows.len()
     }
 
-    /// Resolve an id to its (agent, text) — `None` when out of range.
     #[must_use]
     pub(crate) fn resolve(&self, id: usize) -> Option<(usize, &str)> {
         let (agent, item) = *self.rows.get(id)?;
@@ -149,22 +127,19 @@ impl<'a> ItemTable<'a> {
         Some((agent, text))
     }
 
-    /// Resolve an id to its (agent, per-agent item index) — `None` when out of range.
     #[must_use]
     pub(crate) fn resolve_index(&self, id: usize) -> Option<(usize, usize)> {
         self.rows.get(id).copied()
     }
 
-    /// Agent index of an id — `None` when out of range.
     #[must_use]
     fn agent(&self, id: usize) -> Option<usize> {
         self.rows.get(id).map(|r| r.0)
     }
 }
 
-/// Distinct cited agent ids of a group, sorted (out-of-range ids are ignored — validation
-/// rejects them before rendering). Collapsed ids count too, so the bracket reflects every
-/// agent behind a representative.
+/// Distinct cited agent ids of a group, sorted. Collapsed ids count too, so the bracket reflects
+/// every agent behind a representative.
 #[must_use]
 pub(crate) fn distinct_agents(group: &GroupingGroup, table: &ItemTable<'_>) -> Vec<usize> {
     let mut agents: Vec<usize> = group
@@ -177,8 +152,7 @@ pub(crate) fn distinct_agents(group: &GroupingGroup, table: &ItemTable<'_>) -> V
     agents
 }
 
-/// `[n/N]`, with ` · DISPUTED` appended only for a genuine contradiction (which validation
-/// guarantees implies ≥2 distinct cited agents). Solo `[1/N]` renders without it.
+/// `[n/N]`, with ` · DISPUTED` appended only for a genuine contradiction.
 #[must_use]
 pub(crate) fn bracket_label(n: usize, n_valid: usize, disputed: bool) -> String {
     if disputed {
@@ -188,7 +162,6 @@ pub(crate) fn bracket_label(n: usize, n_valid: usize, disputed: bool) -> String 
     }
 }
 
-/// Render one member line attributed to its source: `Agent N: text`.
 #[must_use]
 pub(crate) fn render_member_line(member: &GroupingMember, table: &ItemTable<'_>) -> String {
     match table.resolve(member.id) {
@@ -197,8 +170,6 @@ pub(crate) fn render_member_line(member: &GroupingMember, table: &ItemTable<'_>)
     }
 }
 
-/// `Agent N:\n- id: text` input material for the grouping pass — global flat ids across all
-/// agents, matching the schema's `id` field.
 #[must_use]
 pub(crate) fn numbered_items_material(items_by_agent: &[Vec<String>]) -> String {
     let mut material = String::new();
@@ -216,8 +187,6 @@ pub(crate) fn numbered_items_material(items_by_agent: &[Vec<String>]) -> String 
     material
 }
 
-/// The ungrouped remainder section: header plus one member line each with the code-computed
-/// DISPUTED suffix. Every remaining item lands here exactly once.
 #[must_use]
 pub(crate) fn render_ungrouped_section(
     output: &GroupingOutput,
@@ -245,18 +214,15 @@ pub(crate) fn render_ungrouped_section(
 }
 
 struct RepairState<'a> {
-    /// Global flat id table for this operation (id → agent, text).
     table: ItemTable<'a>,
     /// Accepted (frozen) groups in order — indices are stable references.
     frozen_groups: Vec<GroupingGroup>,
-    /// Ids of frozen-group members — placement bookkeeping.
     placed: HashSet<usize>,
     /// Accepted contradiction references (remainder item id → frozen group idx).
     references: Vec<GroupingReference>,
-    /// Ids pinned to the remainder by an accepted reference — they can never be placed in
-    /// a group, so the DISPUTED render stays visible and `accepted_refs` never goes stale.
+    /// Ids pinned to the remainder by an accepted reference — never placed in a group, so the
+    /// DISPUTED render stays visible.
     pinned: HashSet<usize>,
-    /// First accepted summary (never revised).
     summary: Option<String>,
 }
 
@@ -272,7 +238,6 @@ impl<'a> RepairState<'a> {
         }
     }
 
-    /// Deterministic remainder: every non-placed item id in global order.
     #[must_use]
     fn remainder(&self) -> Vec<usize> {
         (0..self.table.len())
@@ -280,15 +245,12 @@ impl<'a> RepairState<'a> {
             .collect()
     }
 
-    /// True when every non-placed item is pinned by an accepted reference — nothing left to
-    /// place, so the run terminates without a redundant empty round.
     #[must_use]
     fn complete(&self) -> bool {
         (0..self.table.len()).all(|id| self.placed.contains(&id) || self.pinned.contains(&id))
     }
 }
 
-/// One round's proposal, parsed from the full schema (round 1) or the repair-delta one.
 struct RoundInput {
     pub summary: Option<String>,
     pub groups: Vec<GroupingGroup>,
@@ -298,18 +260,15 @@ struct RoundInput {
 
 #[derive(Default)]
 struct RoundOutcome {
-    /// Round-level rejection (incomplete coverage) — nothing froze this round.
     pub round_rejection: Option<String>,
-    /// Per-group/per-entry rejections fed to the next round, each with its typed cause (no
-    /// substring classification of message wording).
+    /// Per-group/per-entry rejections fed to the next round, each with its typed cause.
     pub rejections: Vec<(FailureClass, String)>,
     pub froze: usize,
     pub accepted_refs: usize,
     pub accepted_summary: bool,
 }
 
-/// Id-range check for one member. Text membership is deliberately NOT checked — ids are the
-/// only references (see [`ItemTable`]).
+/// Id-range check for one member. Text membership is deliberately NOT checked.
 fn member_range_error(member: &GroupingMember, table: &ItemTable<'_>) -> Option<String> {
     (member.id >= table.len()).then(|| format!("unknown item id {}", member.id))
 }
@@ -319,9 +278,8 @@ fn reject(outcome: &mut RoundOutcome, cause: FailureClass, msg: String) {
 }
 
 /// Global completeness on the RAW proposal (silent dropout rejects the round), then the summary
-/// (first accepted wins), then per-group acceptance (id range, no already-placed member), then
-/// ungrouped entries and contradiction references. Rejected groups are dropped with reasons;
-/// accepted ones freeze immediately. Structural only — see [`ItemTable`].
+/// (first accepted wins), then per-group acceptance, then ungrouped entries and references.
+/// Structural only — see [`ItemTable`].
 #[expect(clippy::too_many_lines)]
 fn process_round(input: RoundInput, state: &mut RepairState<'_>) -> RoundOutcome {
     let RoundInput {
@@ -332,15 +290,14 @@ fn process_round(input: RoundInput, state: &mut RepairState<'_>) -> RoundOutcome
     } = input;
     let mut outcome = RoundOutcome::default();
 
-    // Round-level completeness on the RAW proposal: every unfrozen item id must appear in a
-    // proposed group or the ungrouped list.
+    // Round-level completeness on the RAW proposal: every unfrozen id must appear in a group or the
+    // ungrouped list.
     let mut raw: HashSet<usize> = HashSet::new();
     for g in &groups {
         raw.extend(g.members.iter().flat_map(GroupingMember::ids));
     }
     raw.extend(ungrouped.iter().map(|m| m.id));
     for id in 0..state.table.len() {
-        // Placed and pinned items need not be re-proposed this round.
         if state.placed.contains(&id) || state.pinned.contains(&id) {
             continue;
         }
@@ -352,7 +309,7 @@ fn process_round(input: RoundInput, state: &mut RepairState<'_>) -> RoundOutcome
         }
     }
 
-    // Summary: first accepted is final; repair rounds may supply one only when none was.
+    // Summary: first accepted is final.
     if state.summary.is_none() {
         if let Some(s) = summary.as_deref().filter(|s| !s.trim().is_empty()) {
             state.summary = Some(s.trim().to_string());
@@ -366,8 +323,8 @@ fn process_round(input: RoundInput, state: &mut RepairState<'_>) -> RoundOutcome
         }
     }
 
-    // Per-group acceptance, first placement winning within the round. The telemetry cause is
-    // first-wins, so a multi-defect group never loses its primary cause.
+    // Per-group acceptance, first placement winning within the round; the telemetry cause is
+    // first-wins.
     for (i, group) in groups.into_iter().enumerate() {
         let mut reasons: Vec<String> = Vec::new();
         let mut cause: Option<FailureClass> = None;
@@ -383,9 +340,8 @@ fn process_round(input: RoundInput, state: &mut RepairState<'_>) -> RoundOutcome
             reasons.push("contradiction without ≥2 distinct cited agents".to_string());
             cause.get_or_insert(FailureClass::ContradictionAgents);
         }
-        // Intra-group duplicate ids are rejected (a member is placed once per round;
-        // already-placed/pinned ones are rejected below). A member's collapsed_ids are
-        // validated too: in range, unpinned, unplaced, and no duplicate of another group id.
+        // Intra-group duplicate ids are rejected, and a member's collapsed_ids must be in range,
+        // unpinned, unplaced, and unique within the group.
         let mut seen: HashSet<usize> = HashSet::new();
         for member in &group.members {
             if !seen.insert(member.id) {
@@ -428,18 +384,16 @@ fn process_round(input: RoundInput, state: &mut RepairState<'_>) -> RoundOutcome
         } else {
             reject(
                 &mut outcome,
-                // Never None: the pre-member guards above set a cause directly, and every
-                // member/collapsed-id rejection is followed by a
-                // `get_or_insert(FailureClass::Membership)`.
+                // Never None: the pre-member guards set a cause directly, and every member
+                // rejection follows with a Membership insert.
                 cause.unwrap(),
                 format!("group {i}: {}", reasons.join("; ")),
             );
         }
     }
 
-    // Ungrouped entries: per-member id-range validation, invalid ones dropped with reasons
-    // (completeness was already satisfied); an already-placed entry is dropped silently — the
-    // placement wins.
+    // Ungrouped entries: per-member id-range validation; an already-placed entry is dropped
+    // silently.
     for (i, member) in ungrouped.into_iter().enumerate() {
         if let Some(msg) = member_range_error(&member, &state.table) {
             reject(
@@ -450,7 +404,6 @@ fn process_round(input: RoundInput, state: &mut RepairState<'_>) -> RoundOutcome
         }
     }
 
-    // Contradiction references to frozen groups.
     for (i, reference) in references.into_iter().enumerate() {
         if reference.group >= state.frozen_groups.len() {
             reject(
@@ -510,24 +463,19 @@ fn process_round(input: RoundInput, state: &mut RepairState<'_>) -> RoundOutcome
     outcome
 }
 
-/// How the previous round ended, so the next repair section is honest: a transport failure or parse
-/// error never claims the response was rejected, a fully-accepted round never claims a rejection.
+/// How the previous round ended, so the next repair section is honest.
 #[derive(Clone, Copy, Debug)]
 enum PrevRound {
-    /// The previous call did not complete (transport failure).
     Transport,
-    /// The previous response could not be parsed.
     Parse,
-    /// The previous round parsed and processed.
     Processed {
-        /// Whether the round accepted anything (groups, a reference, the first summary) —
-        /// distinguishes "partially accepted" from "rejected".
+        /// Whether the round accepted anything — distinguishes "partially accepted" from
+        /// "rejected".
         accepted: bool,
     },
 }
 
-/// In-Rust fallback framings, indexed by the [`PrevRound`] selection order below. Used only
-/// when `synthesis/repair_framing.md` is missing or truncated (warn and keep the literal).
+/// In-Rust fallback framings, indexed by the [`PrevRound`] selection order below.
 const REPAIR_FRAMING_FALLBACK: [&str; 5] = [
     "The previous call did not complete (transport failure) — please respond now with the repair delta.",
     "Your previous response could not be parsed — please respond now with the repair delta.",
@@ -536,12 +484,9 @@ const REPAIR_FRAMING_FALLBACK: [&str; 5] = [
     "Your previous response was partially accepted; rejected proposals are listed below.",
 ];
 
-/// The framing sentence for `prev`, selected by index from `synthesis/repair_framing.md`
-/// (section order is a contract — see the asset's trailing comment; reordering silently
-/// misselects). The lookup is bounded to the framing sections, so the trailing comment is
-/// never selectable. Degrades with a warning, never a panic: an unmatched variant yields an
-/// empty framing. A new variant must extend the match arm, the asset and
-/// [`REPAIR_FRAMING_FALLBACK`], whose strings must mirror the asset section for section.
+/// The framing sentence for `prev`, selected by index from `synthesis/repair_framing.md` (section
+/// order is a contract — reordering silently misselects). Degrades with a warning, never a panic. A
+/// new variant must extend the match arm, the asset and [`REPAIR_FRAMING_FALLBACK`].
 fn repair_framing(prev: PrevRound, rejections: &[String]) -> String {
     let idx = match prev {
         PrevRound::Transport => 0,
@@ -575,9 +520,9 @@ fn repair_framing(prev: PrevRound, rejections: &[String]) -> String {
         })
 }
 
-/// Append the repair-round instructions (delta schema, frozen skeletons, remainder list,
-/// previous-round feedback) to the last user message. Append-only: the message prefix stays
-/// byte-identical across rounds, preserving the KV prefix.
+/// Append the repair-round instructions (delta schema, frozen skeletons, remainder list, previous
+/// round's feedback) to the last user message. Append-only: the prefix stays byte-identical across
+/// rounds, preserving the KV cache.
 fn append_repair_instructions(
     request: &mut ChatRequest,
     round: u32,
@@ -586,10 +531,8 @@ fn append_repair_instructions(
     prev: PrevRound,
 ) {
     let framing = repair_framing(prev, rejections);
-    // Section bodies align with the template's newline structure: the rejections slot keeps
-    // its conditional leading separator (a static one would leave a stray blank line when
-    // empty); the frozen and remainder slots carry only writeln list lines, whose trailing
-    // newline plus the template's following newline supply the blank line between blocks
+    // Section bodies align with the template's newline structure: the rejections slot keeps its
+    // conditional leading separator, and the list slots supply the blank line between blocks
     // (byte-identical assembly, pinned by the tests).
     let mut rejections_section = String::new();
     if !rejections.is_empty() {
@@ -652,24 +595,16 @@ fn append_repair_instructions(
     }
 }
 
-/// Run the repair-mode grouping pass: 1 full synthesis call + up to N-1 repair rounds (N = 3,
-/// the lower edge of the approved 3–5 band). Accepted groups freeze; repair rounds propose deltas
-/// for the remainder only. Termination — zero-progress or budget exhaustion — places every
-/// remaining item deterministically in the ungrouped section; fail-open fires only on
-/// transport/parse/non-retryable exhaustion, or an exhaustion with zero groups ever frozen.
+/// Run the repair-mode grouping pass: one full synthesis call plus up to N-1 repair rounds (N = 3).
+/// Accepted groups freeze and repair rounds propose deltas for the remainder only; termination —
+/// zero-progress or budget exhaustion — places every remaining item in the ungrouped section, and
+/// fail-open fires only on transport/parse/non-retryable exhaustion or with zero groups ever
+/// frozen.
 ///
-/// Validation and parse rejections consume a round immediately (no backoff); transport failures
-/// keep the synthesis schedule, indexed by the transport-failure count so a rejected round never
-/// advances the backoff slot. The schedule is bounded by attempts, not wall time. A round-1 parse
-/// failure permanently converts the run to the repair-delta schema.
-///
-/// Rejection feedback is one-shot for fully-rejected rounds: one failing completeness freezes zero
-/// groups and trips the zero-progress break before the fed-back reasons can be acted on.
-///
-/// Telemetry: a round that accepts anything is a SUCCESS through the per-call path; one that
-/// accepts nothing is a FAILURE with a typed granular cause, including clean zero-progress rounds
-/// (the most common terminal shape), keeping the trail non-empty on Fallback. A Fallback may still
-/// carry an earlier summary-only round's success row beside the operation-level failure row.
+/// Validation and parse rejections consume a round immediately (no backoff), transport failures
+/// keep the synthesis schedule indexed by the transport-failure count, and a round-1 parse failure
+/// permanently converts the run to the repair-delta schema. A round that accepts anything is a
+/// SUCCESS, one that accepts nothing a FAILURE with a typed granular cause.
 #[expect(clippy::too_many_lines)]
 pub(crate) async fn run_grouping_repair(
     ws: &Workspace,
@@ -691,13 +626,8 @@ pub(crate) async fn run_grouping_repair(
     let mut loop_state = RetryLoop::new_scoped(&policy, &request);
     let operation_started = Instant::now();
     let mut state = RepairState::new(items_by_agent);
-    // Rejection reasons for the next repair round; cleared only once a round responds, so
-    // feedback survives a mid-repair transport failure.
     let mut rejections: Vec<String> = Vec::new();
-    // How the previous round ended — frames the next repair section honestly.
     let mut prev_round = PrevRound::Processed { accepted: false };
-    // Transport-failure count — indexes the backoff schedule independently of the round
-    // number (validation rejections consume a round without a sleep).
     let mut transport_failures: u32 = 0;
 
     for round in 1..=policy.max_attempts {
@@ -728,8 +658,8 @@ pub(crate) async fn run_grouping_repair(
             }
         };
         let raw = resp.text_or_empty();
-        // A tool-call response parses as empty text — classify it explicitly so the retry
-        // trail distinguishes it (same taxonomy as extraction).
+        // A tool-call response parses as empty text — classify it explicitly so the retry trail
+        // shows it.
         if !resp.tool_calls.is_empty() {
             let rec = RetryFailureRecord::with_metadata(
                 FailureClass::Parse,
@@ -759,9 +689,8 @@ pub(crate) async fn run_grouping_repair(
         let outcome = match parsed {
             Ok(input) => {
                 let outcome = process_round(input, &mut state);
-                // Deliver the previous round's rejection feedback (appended above), then
-                // replace it with this round's. A transport or parse failure never clears it,
-                // so feedback survives a mid-repair outage.
+                // Deliver the previous round's rejection feedback, then replace it with this
+                // round's. A transport or parse failure never clears it.
                 rejections.clear();
                 if let Some(msg) = &outcome.round_rejection {
                     rejections.push(msg.clone());
@@ -781,9 +710,8 @@ pub(crate) async fn run_grouping_repair(
                 continue;
             }
         };
-        // A round that accepted anything is a success, recorded per-round through the
-        // per-call path (usage tokens, the calibration signal). A round is never both a
-        // success and a failure row in llm_requests.
+        // A round that accepted anything is a success, recorded per-round through the per-call
+        // path.
         let accepted = outcome.froze > 0 || outcome.accepted_refs > 0 || outcome.accepted_summary;
         prev_round = PrevRound::Processed { accepted };
         if accepted {
@@ -810,10 +738,8 @@ pub(crate) async fn run_grouping_repair(
             cause = cause.label(),
             "Grouping synthesis repair round",
         );
-        // A parsed-and-processed round that accepted NOTHING is a failure with the typed
-        // cause, including clean zero-progress rounds (the most common terminal shape).
-        // Recording them keeps the trail non-empty, so a later Fallback never mislabels the
-        // operation as `transport`/`retry_attempts=0`.
+        // A parsed round that accepted NOTHING is a failure with the typed cause, so a later
+        // Fallback never mislabels the operation as `transport`/`retry_attempts=0`.
         if !accepted {
             let detail = if rejections.is_empty() {
                 "round accepted nothing (zero-progress; no validation rejections)".to_string()
@@ -840,9 +766,8 @@ pub(crate) async fn run_grouping_repair(
             attempts = policy.max_attempts,
             "Grouping synthesis exhausted — writing deterministic fail-open output",
         );
-        // A Fallback with an empty failure trail (e.g. a summary-only round at
-        // max_attempts=1) would be classified `transport`/`retry_attempts=0` — spurious.
-        // Record the real cause.
+        // A Fallback with an empty failure trail would be classified
+        // `transport`/`retry_attempts=0`.
         if !loop_state.has_failures() {
             let detail = if state.summary.is_some() {
                 "operation exhausted after accepting only a summary — no groups ever frozen"
@@ -891,11 +816,7 @@ pub(crate) async fn run_grouping_repair(
     }
 }
 
-/// Grouping request with the consumer-supplied system prompt, user material,
-/// model/effort/provider/max_tokens. `meta` purpose and agent id are filled in here so the
-/// consumer gets a uniform telemetry shape. The pipeline joint-verdict path deliberately
-/// builds its own `ChatRequest` instead (`pipeline::verdict::synthesis_request`) — its
-/// telemetry differs on purpose.
+/// Grouping request with the consumer-supplied system prompt, user material and model settings.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn grouping_request(
     ws: &Workspace,
@@ -931,13 +852,10 @@ pub(crate) fn grouping_request(
 mod tests {
     use super::*;
 
-    /// Collapse semantics: a representative freezes and places every collapsed id (so the
-    /// remainder excludes them), the distinct-agent count includes the collapsed agents, and a
-    /// round is complete when an id's only coverage is via `collapsed_ids`. A collapsed id that
-    /// ALSO appears as an ungrouped entry is accepted — placement wins, the duplicate dropped.
+    /// Collapse semantics: a representative places every collapsed id, and the distinct-agent count
+    /// includes the collapsed agents.
     #[test]
     fn collapsed_ids_freeze_place_and_count() {
-        // Three items across three agents: id → agent idx.
         let items = vec![
             vec!["a".to_string()],
             vec!["b".to_string()],
@@ -945,8 +863,7 @@ mod tests {
         ];
         let mut state = RepairState::new(&items);
 
-        // Ids 1 and 2 are covered ONLY via collapsed_ids on representative 0 — the
-        // raw-proposal completeness check must accept the round.
+        // Ids 1 and 2 are covered ONLY via collapsed_ids on representative 0.
         let outcome = process_round(
             RoundInput {
                 summary: Some("s".to_string()),
@@ -966,15 +883,12 @@ mod tests {
         assert!(outcome.round_rejection.is_none());
         assert!(outcome.rejections.is_empty());
         assert_eq!(outcome.froze, 1);
-        // Collapse placement leaves nothing in the remainder.
         assert!(state.remainder().is_empty());
         assert_eq!(
             distinct_agents(&state.frozen_groups[0], &state.table),
             vec![0, 1, 2]
         );
 
-        // A collapsed id that also appears as an ungrouped entry: placement wins, never a
-        // rejection.
         let items2 = vec![vec!["a".to_string()], vec!["b".to_string()]];
         let mut state2 = RepairState::new(&items2);
         let outcome = process_round(
@@ -1002,11 +916,8 @@ mod tests {
         assert!(state2.remainder().is_empty());
     }
 
-    /// marker set pairwise-distinguishes the five framings ("rejected" is shared with the
-    /// partially-accepted sentence, but "partially" still catches that swap). A coordinated
-    /// reorder of the asset and the fallback consts (invisible to the byte compare, which
-    /// derives its expectation from the consts) cannot silently swap which sentence reaches the
-    /// model. The markers are semantic invariants — dropping one changes the framing's meaning.
+    /// The marker set pairwise-distinguishes the five framings, so no reorder or swap can change
+    /// which sentence reaches the model.
     #[test]
     fn repair_framing_mapping_is_pinned() {
         let rejections =

@@ -1,27 +1,18 @@
-//! The analyze tool's cancel action: it stops one of the calling session's dispatched quick
-//! analysis rounds, named by the job id its acknowledgement carried, and durably discards its
-//! result. The cancel-signal registry lives in [`crate::stop`].
+//! Stops one of the calling session's dispatched quick analysis rounds, by job id, and durably
+//! discards its result.
 //!
-//! Ownership: a round is the caller's while its `jobs` row does, or while its produced result waits
-//! in `pending_jobs`. Anything else — a delivered, an already-cancelled and a never-dispatched id
-//! alike — is answered as nothing of the caller's by that name.
+//! A round is the caller's while its `jobs` row does or its result waits in `pending_jobs`;
+//! anything else is answered as not the caller's.
 //!
-//! The stop is durable because the round's OWN rows are deleted, never merely signalled: a
-//! surviving `kind='analyze'` row would be resumed at the next start and a surviving
-//! `pending_jobs` row replayed by the boot replay. The dispatch's own row write is refused by a
-//! gate inside its transaction ([`crate::jobs::spawn_job`]) once the cancellation fired, so a
-//! failed deletion is the only way a row outlives the stop — and the caller is then told the
-//! cancellation did not happen. An in-tx gate in
-//! [`crate::jobs::complete_job_with_envelope`] rolls back a cancelled round's completion and
-//! [`crate::tools::SyncDurableCore::stopped_by_cancel`] refuses the route, so a
-//! produced-but-undelivered result is never handed over; a copy already on the caller's live
-//! channel cannot be recalled — the one accepted race.
+//! The stop is durable because the round's own rows are deleted, never merely signalled: a survivor
+//! is resumed at the next start or replayed by the boot replay. Dispatch and completion are gated
+//! in-transaction ([`crate::jobs::spawn_job`], [`crate::jobs::complete_job_with_envelope`]) and
+//! [`crate::tools::SyncDurableCore::stopped_by_cancel`] refuses the route; a copy already on the
+//! caller's live channel cannot be recalled, the one accepted race.
 //!
-//! Only this round's own id is deleted (never by target), its agents stop as a group via
-//! [`ParentKey::AnalyzeRound`], and its sessions are left as a completed round's are. A `deep`
-//! investigation, a worker round, another agent's round and an id that names nothing are refused
-//! by the `kind = 'analyze'` filter and left alone. A repeat cancel of a round that is already gone
-//! answers as nothing of the caller's.
+//! Only this round's own id is deleted — a `deep` investigation, a worker round and a foreign id
+//! are refused by the `kind = 'analyze'` filter — and its agents stop via
+//! [`ParentKey::AnalyzeRound`]. The cancel-signal registry lives in [`crate::stop`].
 
 use crate::agent::message_router::MessageKind;
 use crate::agent::registry::ParentKey;
@@ -29,16 +20,15 @@ use crate::db::Connection;
 
 #[derive(Debug)]
 pub(crate) enum Cancelled {
-    /// The round was live and has been stopped.
+    /// Was live; now stopped.
     Stopped,
-    /// The round had already produced its result: it was discarded and the round is gone.
+    /// Result already produced: discarded, round gone.
     Discarded,
-    /// Nothing of the caller's by that name — the id is not one of its live rounds.
+    /// Not the caller's round.
     NotMine,
 }
 
-/// Stop `caller`'s round `job_id` and durably discard its result. Ownership, durability and the
-/// accepted race are the module doc's.
+/// Stop `caller`'s round `job_id` and durably discard its result.
 pub(crate) async fn cancel_round(job_id: &str, caller: &str) -> anyhow::Result<Cancelled> {
     let conn = &crate::session::store().conn;
     let Some((outcome, place)) = locate(conn, job_id, caller)
@@ -47,21 +37,18 @@ pub(crate) async fn cancel_round(job_id: &str, caller: &str) -> anyhow::Result<C
     else {
         return Ok(Cancelled::NotMine);
     };
-    // The signal is fired BEFORE any row is deleted: a completion, a delivery or a spawn racing
-    // this cancel then sees the signal and refuses.
+    // Fire the signal before any row is deleted, so a racing completion or delivery refuses.
     crate::stop::fire(job_id);
-    // The round's agents stop as a group, and its consolidation call is cancelled with them.
+    // The agents stop as a group, the consolidation call with them.
     crate::agent::registry::AGENT_REGISTRY
         .cancel_by_parent_key(&ParentKey::AnalyzeRound(job_id.to_string()));
     crate::agent::registry::NON_AGENT_CALLS
         .remove_by_parent_key(&ParentKey::AnalyzeRound(job_id.to_string()));
-    // The row removal is what makes the stop durable, so a failure here means the cancellation
-    // did not happen.
+    // Row removal is what makes the stop durable: a failure means no cancellation.
     crate::jobs::delete_round_rows(conn, job_id)
         .await
         .map_err(|e| e.context(not_discarded(job_id)))?;
-    // A cancelled round never resumes, so its placed engine goes now — by path, since the rows
-    // naming it are gone.
+    // A cancelled round never resumes: its placed engine goes now, by path.
     if let Some(dir) = place {
         crate::tools::delegation::release_placed_engine(&dir);
     }
@@ -69,7 +56,7 @@ pub(crate) async fn cancel_round(job_id: &str, caller: &str) -> anyhow::Result<C
     Ok(outcome)
 }
 
-/// The refusal for a cancel whose round could not be looked up: nothing was changed.
+/// The round could not be looked up: nothing was changed.
 fn not_located(job_id: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "the cancellation of analysis job {job_id} could not be put in place — \
@@ -77,8 +64,7 @@ fn not_located(job_id: &str) -> anyhow::Error {
     )
 }
 
-/// The refusal for a cancel whose durable discard could not be committed: the caller is told the
-/// cancellation did not happen.
+/// The rows could not be removed: the cancellation did not happen.
 fn not_discarded(job_id: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "the cancellation of analysis job {job_id} could not be put in place — its rows could \
@@ -87,20 +73,17 @@ fn not_discarded(job_id: &str) -> anyhow::Error {
     )
 }
 
-/// Find the caller's round in the durable state, in the order that state decides: the live `jobs`
-/// row, then a queued result.
+/// Find the caller's round: the live `jobs` row, then a queued result.
 async fn locate(
     conn: &Connection,
     job_id: &str,
     caller: &str,
 ) -> anyhow::Result<Option<(Cancelled, Option<String>)>> {
-    // The live round: the row's own delivery address is the ownership proof.
     if let Some(round) = crate::jobs::analyze_round_owned_by(conn, job_id, caller).await? {
         return Ok(Some((Cancelled::Stopped, round.exec_dir)));
     }
     if let Some((envelope, target)) = crate::jobs::pending_envelope(conn, job_id).await? {
-        // A queued analyze result addressed to the caller: its round is over and the result was
-        // never delivered.
+        // Only an analyze result addressed to this caller is a discard.
         if envelope.kind == MessageKind::AnalyzeToolResult && target == caller {
             return Ok(Some((Cancelled::Discarded, None)));
         }
@@ -108,7 +91,7 @@ async fn locate(
     Ok(None)
 }
 
-/// The cancel action's answer to its caller — one plain line per outcome.
+/// One plain line per outcome.
 #[must_use]
 pub(crate) fn answer(outcome: &Cancelled, job_id: &str) -> String {
     match outcome {

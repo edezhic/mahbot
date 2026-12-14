@@ -1,25 +1,18 @@
-//! Shared `reqwest::Client` construction, the SSRF screen for daemon-side fetches of a
-//! caller-supplied address ([`validate_url`], [`DENIED_IP_NETS`]), and a redirect-screened GET
-//! ([`get_guarded`]).
+//! Shared `reqwest::Client` construction, the SSRF screen for daemon-side fetches
+//! ([`validate_url`], [`DENIED_IP_NETS`]) and a redirect-screened GET ([`get_guarded`]).
 //!
-//! Use this helper instead of building a client from scratch: `reqwest::Client` is meant to be
-//! created once and reused — it pools connections, caches DNS and reuses TLS sessions.
-//!
-//! Public on purpose: an integration routes its own HTTP through here rather than building a
-//! client of its own, so it inherits the product's identity headers and the SSRF screen instead of
-//! re-deriving them — and the process keeps one client pool, not two.
+//! Public so an integration routes its own HTTP through here and inherits the identity headers, the
+//! SSRF screen and the one client pool.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// The product's outbound identity: its name and version. Every client that talks to a model
-/// provider, a media endpoint or another API presents it — the GitHub API answers `403` without a
-/// `User-Agent`, and the OpenCode gateway's rules ask a client to name itself.
+/// The product's outbound identity: the GitHub API answers `403` without a `User-Agent`.
 pub const USER_AGENT: &str = concat!("mahbot/", env!("CARGO_PKG_VERSION"));
 
-/// The default headers a model or media client presents on every request: [`USER_AGENT`] above. They
-/// sit on the client rather than on each request, so no call site can forget them.
+/// The default headers a model or media client presents on every request: [`USER_AGENT`] above.
+/// They sit on the client rather than on each request, so no call site can forget them.
 pub fn identity_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
@@ -31,13 +24,10 @@ pub fn identity_headers() -> reqwest::header::HeaderMap {
 
 /// Install the aws-lc-rs crypto provider for rustls.
 ///
-/// reqwest 0.13's `rustls-no-provider` feature leaves the process without a default
-/// `CryptoProvider`, and building any client without one fails ("No rustls crypto provider is
-/// configured"), so this runs once at startup, before any client factory — including tests and the
-/// OpenRouter benchmark, which build clients directly. Idempotent: a process-local `OnceLock` runs
-/// `install_default` at most once, and `AlreadyInstalled` is ignored as belt-and-suspenders. Root
-/// certificates come from the OS trust store (macOS Keychain) via rustls-platform-verifier; bundled
-/// roots are deliberately not used.
+/// reqwest's `rustls-no-provider` feature leaves the process without a default `CryptoProvider`,
+/// and building any client without one fails, so this must run before any client factory — tests
+/// and the benchmark included. Idempotent via a `OnceLock`. Roots come from the OS trust store via
+/// rustls-platform-verifier, never bundled ones.
 pub fn install_crypto_provider() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
@@ -45,20 +35,14 @@ pub fn install_crypto_provider() {
     });
 }
 
-/// Shared client for media and provider requests: a 2-minute request timeout and a 10-second
-/// connect timeout. [`media_http_client()`] hands it out and names its consumers.
+/// Shared client for media and provider requests: 2-minute request timeout, 10-second connect.
 static MEDIA_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-/// Dedicated client for image-generation POSTs: a 10-minute request timeout, since generations
-/// routinely take 92–99 s and load spikes push further. Kept separate from [`MEDIA_HTTP_CLIENT`] so
-/// that window serves image generation alone instead of becoming the shared media policy.
+/// Image-generation client: a 10-minute request timeout, since generations routinely take 92–99 s.
 static IMAGE_GEN_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-/// A Bearer Authorization header value built from the configured provider API key, or `None` when
-/// no key is configured (missing or empty) — callers must surface that as a clear error rather than
-/// send a blank `"Bearer "` header and get an opaque 401. Used by
-/// [`crate::tools::image_gen::ImageGenTool`] and, through the provider request helpers below, by
-/// the video paths; a future OpenRouter media tool should reuse it too.
+/// A Bearer header from the configured provider key, or `None` when it is missing or empty —
+/// callers must error rather than send a blank `"Bearer "` and get an opaque 401.
 #[must_use]
 pub fn bearer_auth_header() -> Option<String> {
     let key = crate::config::CONFIG.provider_key()?;
@@ -68,8 +52,6 @@ pub fn bearer_auth_header() -> Option<String> {
     Some(format!("Bearer {key}"))
 }
 
-/// Safely read a response body on failure, logging a warning with the context and the error and
-/// returning a fallback string.
 pub(crate) async fn read_error_body(response: reqwest::Response, context: &str) -> String {
     response.text().await.unwrap_or_else(|e| {
         tracing::warn!(?e, "Failed to read {context} response body");
@@ -77,35 +59,27 @@ pub(crate) async fn read_error_body(response: reqwest::Response, context: &str) 
     })
 }
 
-/// A non-2xx response's body is consumed, truncated to 500 characters and wrapped in a
-/// [`HttpError`](super::error::HttpError) that keeps the status and body as typed fields (via
-/// `err.downcast_ref`).
+/// Wrap a non-2xx response in a [`HttpError`](super::error::HttpError), body truncated to 500
+/// chars.
 async fn check_response(
     response: reqwest::Response,
     error_context: &str,
 ) -> anyhow::Result<reqwest::Response> {
     if !response.status().is_success() {
         let mut err = super::error::HttpError::from_response(response, error_context).await;
-        // Truncate the body to keep error messages concise.
         err.body = crate::util::truncate(&err.body, 500);
         return Err(anyhow::Error::from(err));
     }
     Ok(response)
 }
 
-/// Parse a JSON response body, with a detailed error on failure: `"{error_context} response parse
-/// error: {e}\nraw response body (N): {body:.500}"`, including the body length and a preview.
-///
-/// # Errors
-///
-/// - Invalid JSON: the formatted error described above.
+/// Parse a JSON body, naming its length and a 500-character preview on failure.
 pub(crate) fn parse_json_response(
     body_text: &str,
     error_context: &str,
 ) -> anyhow::Result<serde_json::Value> {
     serde_json::from_str(body_text).map_err(|e| {
-        // The preview is a provider body, which is handed back into the caller's context: mask it
-        // like every other refusal body. The reported length stays the real body's.
+        // The preview re-enters the caller's context: mask control tokens, as in any refusal body.
         let preview = crate::util::control_token::neutralize(body_text);
         anyhow::anyhow!(
             "{error_context} response parse error: {e}\nraw response body ({}): {:.500}",
@@ -115,10 +89,7 @@ pub(crate) fn parse_json_response(
     })
 }
 
-/// Shared request boilerplate for provider API calls: the auth header (from
-/// [`bearer_auth_header()`]), the shared client (from [`media_http_client()`]), request
-/// construction via `build_request`, the send, and the status check. The Authorization header is
-/// injected automatically, so the closure only sets method, URL and optional body.
+/// Authorization is injected, so the closure sets only method, URL and body.
 async fn provider_request(
     error_context: &str,
     build_request: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder,
@@ -134,16 +105,7 @@ async fn provider_request(
     check_response(response, error_context).await
 }
 
-/// POST JSON to a provider endpoint, check the status and parse the JSON response, using
-/// [`bearer_auth_header()`] and [`media_http_client()`]. Future media tools with the same
-/// POST → status-check → parse pattern should reuse it.
-///
-/// # Errors
-///
-/// - Transport errors: `"{error_context} request failed: {err}"`
-/// - Non-2xx status: a [`HttpError`](super::error::HttpError) with the status code and the response
-///   body (first 500 chars), via `err.downcast_ref::<HttpError>()`
-/// - JSON parse failure: the raw body length and a preview in the message.
+/// POST JSON to a provider endpoint and parse the answer.
 pub async fn post_json_to_provider(
     url: &str,
     body: &serde_json::Value,
@@ -159,16 +121,7 @@ pub async fn post_json_to_provider(
     parse_json_response(&body_text, error_context)
 }
 
-/// GET JSON from a provider endpoint, check the status and parse the JSON response, using
-/// [`bearer_auth_header()`] and [`media_http_client()`]. Future consumers with the same
-/// GET → status-check → parse pattern should reuse it.
-///
-/// # Errors
-///
-/// - Transport errors: `"{error_context} request failed: {err}"`
-/// - Non-2xx status: a [`HttpError`](super::error::HttpError) with the status code and the response
-///   body (first 500 chars), via `err.downcast_ref::<HttpError>()`
-/// - JSON parse failure: the raw body length and a preview in the message.
+/// GET JSON from a provider endpoint and parse the answer.
 pub async fn get_json_from_provider(
     url: &str,
     error_context: &str,
@@ -183,9 +136,7 @@ pub async fn get_json_from_provider(
     parse_json_response(&body_text, error_context)
 }
 
-/// GET bytes from a provider endpoint, check the status, and return the raw binary response.
-/// `request_timeout` overrides the client's 2-minute cap per request — the async-video tools pass
-/// the remaining job window so slow downloads are not cut short.
+/// GET raw bytes; `request_timeout` overrides the client's 2-minute cap per request.
 pub async fn get_bytes_from_provider(
     url: &str,
     error_context: &str,
@@ -203,41 +154,31 @@ pub async fn get_bytes_from_provider(
         .map_err(|e| anyhow::anyhow!("{error_context} failed to read response body: {e}"))
 }
 
-/// The shared media HTTP client, initialised on first call with a 2-minute request timeout and a
-/// 10-second connect timeout.
+/// The shared media client: 2-minute request timeout, 10-second connect, built on first call.
 ///
-/// Direct users are [`WebSearchTool`](crate::tools::web_search::WebSearchTool) and
-/// `util::upload_bridge`; everything else reaches it through [`post_json_to_provider`],
-/// [`get_json_from_provider`] and [`get_bytes_from_provider`]. The 2-minute cap is a default, not a
-/// guarantee: the video download passes the remaining job window, the poll is raced against it, and
-/// the catalog cache bounds its own fetch at 10 seconds. Image generation uses its own client
-/// ([`image_gen_http_client`]); another timeout policy should build through [`build_http_client`]
-/// and hold the client in a `OnceLock`.
+/// The cap is a default, not a guarantee: the video download passes the remaining job window, the
+/// poll is raced against it, and the catalog cache bounds its own fetch at 10 seconds.
 #[must_use]
 pub fn media_http_client() -> &'static reqwest::Client {
     MEDIA_HTTP_CLIENT.get_or_init(|| build_http_client(Duration::from_mins(2)))
 }
 
-/// The dedicated image-generation client: a 10-minute request timeout and a 10-second connect
-/// timeout. Used exclusively by [`crate::tools::image_gen::ImageGenTool`]'s POST — slow generations
-/// routinely take 92–99 s, so the shared 2-minute media client would cut valid in-flight requests
-/// short. The tool does its own retry/error handling on top (see `image_gen.rs`).
+/// The image-generation client: 10-minute request timeout, so slow generations are not cut short.
 #[must_use]
 pub fn image_gen_http_client() -> &'static reqwest::Client {
     IMAGE_GEN_HTTP_CLIENT.get_or_init(|| build_http_client(Duration::from_mins(10)))
 }
 
-/// Panics if `reqwest::Client::builder()` fails (typically a TLS initialization failure). TLS
-/// failure is non-recoverable — a broken system TLS stack breaks everything — so the process should
-/// stop immediately rather than misbehave at runtime.
+/// Panics if `reqwest::Client::builder()` fails, typically TLS setup: a broken TLS stack breaks
+/// everything, so the process should stop rather than misbehave later.
 #[must_use]
 pub fn build_http_client(timeout: Duration) -> reqwest::Client {
     build_http_client_with(Some(timeout), reqwest::redirect::Policy::default())
 }
 
-/// Build an HTTP client that treats a redirect as the response: the caller checked the one address
-/// it supplied, and a hop the server picks would escape that check (the `web_search` picture probe
-/// and [`get_guarded`] are the users).
+/// A client that treats a redirect as the response: the caller screened the one address it
+/// supplied, and a server-chosen hop would escape that screen.
+///
 /// # Panics
 ///
 /// Same as [`build_http_client`].
@@ -247,8 +188,9 @@ pub fn build_no_redirect_http_client(timeout: Duration) -> reqwest::Client {
 }
 
 /// A client for a long-lived stream: no total request timeout, because the caller bounds each
-/// logical operation itself and a server's event stream stays open between them. Redirects are not
-/// followed: the caller screened the one address it supplied, and a hop would escape that screen.
+/// logical operation and the stream stays open between them. Redirects are not followed — a hop
+/// would escape the caller's screen.
+///
 /// # Panics
 ///
 /// Same as [`build_http_client`].
@@ -273,13 +215,10 @@ fn build_http_client_with(
         .expect("Failed to build HTTP client (rustls TLS initialization failure)")
 }
 
-/// IP networks [`validate_url`] refuses — the unambiguous metadata/link-local
-/// targets only: link-local (incl. the 169.254.169.254 cloud-metadata endpoint),
-/// the 0.0.0.0/8 source-address space, the IPv6 loopback, and all IPv4-mapped
-/// IPv6. Loopback (127.0.0.1) and RFC1918 are deliberately NOT blocked: this is a
-/// local-first product whose agents already drive the owner's own browser and
-/// render pages from their own machine and LAN, so a file hosted there is a
-/// legitimate target — including for the delivery paths that fetch one.
+/// IP networks [`validate_url`] refuses: link-local (including the 169.254.169.254 cloud-metadata
+/// endpoint), the 0.0.0.0/8 source-address space, the IPv6 loopback and all IPv4-mapped IPv6.
+/// Loopback and RFC1918 are deliberately NOT blocked: this is a local-first product whose agents
+/// drive the owner's own browser and render pages from the same machine and LAN.
 static DENIED_IP_NETS: std::sync::LazyLock<[ipnet::IpNet; 4]> = std::sync::LazyLock::new(|| {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     [
@@ -294,36 +233,32 @@ static DENIED_IP_NETS: std::sync::LazyLock<[ipnet::IpNet; 4]> = std::sync::LazyL
     ]
 });
 
-/// The hostname that names a cloud metadata service. No caller-supplied address may reach it.
+/// The hostname naming a cloud metadata service: no caller-supplied address may reach it.
 const METADATA_HOST: &str = "metadata.google.internal";
 
 fn is_denied_ip(ip: std::net::IpAddr) -> bool {
     DENIED_IP_NETS.iter().any(|net| net.contains(&ip))
 }
 
-/// What a reader's `path` names when it is an address rather than a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Address<'a> {
-    /// An http(s) address with a host: the page a reader fetches.
     Http(&'a str),
-    /// An address this product does not read: a `file://` spelling, an http(s) spelling with no
-    /// host, or any other scheme. Refused by name, never opened as a file path.
+    /// An address this product does not read — `file://`, http(s) with no host, any other scheme —
+    /// refused by name, never opened as a file path.
     Unreadable(&'a str),
 }
 
-/// Recognise an address in a reader's `path`, ahead of any path handling — the one test the
-/// reader and its command line share. Its own function rather than a loosening of
-/// [`crate::channels::contract::is_http_url`], which serves media markers and other callers on a
-/// case-sensitive prefix.
+/// Recognise an address in a reader's `path`, ahead of any path handling — the test the reader and
+/// its command line share. Not a loosening of [`crate::channels::contract::is_http_url`], which
+/// serves media markers on a case-sensitive prefix.
 ///
-/// The scheme is read case-insensitively (`HTTP://EXAMPLE.COM` is an address) and only http(s)
-/// is readable. `file://` is caught by its own spelling because `url` gives a file URL no host,
-/// and a one-letter scheme is a Windows drive prefix rather than an address, so it stays a path.
+/// Only http(s) with a host is readable, the scheme read case-insensitively. `file://` is caught by
+/// its own spelling because `url` gives a file URL no host; a one-letter scheme is a Windows drive
+/// prefix, so it stays a path.
 pub(crate) fn address_of(target: &str) -> Option<Address<'_>> {
     let trimmed = target.trim();
-    // The scheme is read off the spelling itself: `url` refuses an address with no host and gives a
-    // `file://` one no host at all, so both would otherwise look like a path. A one-letter scheme
-    // is a Windows drive prefix, and anything with a character a scheme cannot hold is a path.
+    // The scheme is read off the spelling: `url` gives a `file://` URL no host, and a one-letter
+    // scheme is a Windows drive prefix.
     let (scheme, _) = trimmed.split_once(':')?;
     let holds_scheme = scheme.len() > 1
         && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -343,19 +278,16 @@ pub(crate) fn address_of(target: &str) -> Option<Address<'_>> {
     )
 }
 
-/// Validate an address is structurally safe for the daemon to fetch — the screen
-/// shared by the daemon-side fetches that use it, navigation and file delivery alike.
+/// Screen an address for a daemon-side fetch — the check shared by navigation and file delivery.
 ///
-/// The SSRF screen is deliberately narrow: it blocks only the unambiguous
-/// metadata/link-local targets (see [`DENIED_IP_NETS`]), leaving loopback and
-/// RFC1918 reachable by policy. It screens the address as written — a redirect
-/// hop is a second address and must be screened again, which [`get_guarded`] does.
+/// Deliberately narrow: only the metadata/link-local targets are refused (see [`DENIED_IP_NETS`]),
+/// leaving loopback and RFC1918 reachable by policy. It screens the address as written; a redirect
+/// hop is a second address and must be screened again.
 pub fn validate_url(url: &str) -> anyhow::Result<()> {
     validate_url_with(url, false)
 }
 
-/// The same screen, for a caller whose target legitimately lives on this machine — an MCP server
-/// the owner runs locally. Loopback passes; every other refused address stays refused.
+/// The same screen with loopback allowed, for a target on this machine.
 pub(crate) fn validate_loopback_url(url: &str) -> anyhow::Result<()> {
     validate_url_with(url, true)
 }
@@ -367,13 +299,11 @@ fn validate_url_with(url: &str, allow_loopback: bool) -> anyhow::Result<()> {
     if url.is_empty() {
         anyhow::bail!("URL cannot be empty");
     }
-    // Block file:// case-insensitively — it bypasses SSRF controls.
+    // `file://` bypasses the SSRF screen.
     if url.to_ascii_lowercase().starts_with("file://") {
         anyhow::bail!("file:// URLs are not allowed");
     }
-    // url::Url lowercases scheme+host, so "HTTP://EXAMPLE.COM" passes and
-    // scheme-less strings ("example.com") stay rejected. Parse error or a
-    // non-http(s) scheme is the same structural rejection.
+    // `url` gives a `file://` URL no host; a one-letter scheme is a Windows drive prefix.
     let parsed = url::Url::parse(url)
         .map_err(|_| anyhow::anyhow!("Only http:// and https:// URLs are allowed"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -402,19 +332,13 @@ fn validate_url_with(url: &str, allow_loopback: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The most hops a [`get_guarded`] fetch follows: a CDN chain is short, and a
-/// bound keeps a loop from holding the caller.
+/// The most hops a [`get_guarded`] fetch follows, so a redirect loop cannot hold the caller.
 const MAX_GUARDED_REDIRECTS: usize = 5;
 
-/// GET `url`, screening every hop of the redirect chain with [`validate_url`].
-///
-/// The caller supplies the first address and screens it here; a hop the server
-/// picks is a second address the caller never saw, so it is screened on arrival
-/// instead of being trusted. `client` must not follow redirects of its own
-/// ([`build_no_redirect_http_client`]) — otherwise this never sees them.
-///
-/// No timeout here: the caller bounds the transfer as a whole, because the bound
-/// has to cover the body this returns too, not just the hops.
+/// GET `url`, screening every hop of the redirect chain with [`validate_url`]: a hop the server
+/// picks is an address the caller never saw, so it is screened on arrival. `client` must not follow
+/// redirects itself or this never sees them. No timeout here — the caller bounds the whole
+/// transfer, body included.
 pub async fn get_guarded(client: &reqwest::Client, url: &str) -> anyhow::Result<reqwest::Response> {
     use anyhow::Context as _;
 
@@ -443,17 +367,11 @@ pub async fn get_guarded(client: &reqwest::Client, url: &str) -> anyhow::Result<
     anyhow::bail!("{url} redirected more than {MAX_GUARDED_REDIRECTS} times")
 }
 
-/// Build an HTTP client for large model downloads: `total_timeout` per
-/// request plus a deliberate 30-second connect timeout.
-///
-/// The 30s connect timeout intentionally diverges from [`build_http_client`]'s
-/// 10s — model CDNs can be slow to accept connections, so a 10s fail-fast
-/// would abort large downloads. Do not "simplify" this back to 10s.
-///
-/// Returns `Result` so each caller keeps its own error handling (propagate via
-/// `?` or degrade gracefully). `total_timeout` is a per-site argument — the
-/// call sites' values are load-bearing (their retry loops wrap downloads in
-/// matching outer `tokio::time::timeout`) and must not be unified.
+/// Build a client for large model downloads: `total_timeout` per request plus a deliberate 30 s
+/// connect timeout. The 30 s diverges from [`build_http_client`]'s 10 s on purpose — model CDNs can
+/// be slow to accept, and a fail-fast 10 s would abort large downloads; do not simplify it back.
+/// `total_timeout` is a per-site argument: the call sites' values are load-bearing (their retry
+/// loops wrap downloads in matching outer timeouts) and must not be unified.
 pub fn build_download_client(total_timeout: Duration) -> anyhow::Result<reqwest::Client> {
     install_crypto_provider();
     reqwest::Client::builder()
@@ -463,19 +381,14 @@ pub fn build_download_client(total_timeout: Duration) -> anyhow::Result<reqwest:
         .map_err(anyhow::Error::from)
 }
 
-/// Size-check policy applied after a streaming download completes.
+/// Size-check policy applied to a streaming download once it completes.
 pub(crate) enum DownloadSizeCheck {
-    /// Require downloaded bytes to equal the Content-Length header (when present).
     Exact,
     None,
 }
 
-/// A download whose bytes did not match the checksum the release published, so it
-/// was removed rather than installed.
-///
-/// Typed so a caller that records the failure durably can say the file was rejected
-/// instead of blaming the network — the downloader's own message names the local
-/// temp path, and that is never recorded.
+/// A download whose bytes did not match the published checksum, so it was removed rather than
+/// installed — typed so a caller that records the failure can say the file was rejected.
 #[derive(Debug)]
 pub(crate) struct ChecksumMismatch;
 
@@ -489,15 +402,10 @@ impl std::error::Error for ChecksumMismatch {}
 
 /// A temp path beside `dest` that no other writer can be using.
 ///
-/// Two fetchers of the same file — the running product's own daemon and a
-/// `mahbot audio` process, say — must never share a temp path: each verifies
-/// only the bytes it streamed itself, so interleaved writes into one file would
-/// install a file whose bytes nobody verified. The process id and a per-process
-/// sequence make the name unique, and the rename that follows publishes a whole
-/// file, so the last fetcher to finish wins with a complete one. A process
-/// killed mid-download leaves its part file behind; the name is never read back
-/// by anything, so a leftover is inert until the next fetch of the same file
-/// clears it ([`sweep_abandoned_parts`]).
+/// Two fetchers of the same file — the daemon and a `mahbot audio` process, say — must never share
+/// one: each verifies only the bytes it streamed, so interleaved writes would install a file nobody
+/// verified. The pid and a per-process sequence make the name unique, and the rename publishes a
+/// whole file. A leftover from a killed process is inert until the next fetch clears it.
 fn temp_sibling(dest: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -512,19 +420,11 @@ fn temp_sibling(dest: &Path) -> PathBuf {
 
 /// Remove the part files a killed fetcher left beside `dest`.
 ///
-/// A process killed before its guard could run leaves its temp behind, and the
-/// model directories are the one place nothing else sweeps — so the next fetch of
-/// the same file clears what the fetchers that are gone left there. Only a part
-/// file whose own process is no longer there is taken: a fetch running in another
-/// process (the daemon's, say) holds its own and is never touched. The names are
-/// [`temp_sibling`]'s, so the process id is read straight out of one.
+/// The model directories are the one place nothing else sweeps. Only a part file whose own process
+/// is gone is taken: a fetch running in another process holds its own, and the names carry the pid.
+/// The walk is bounded to `dest`'s own name — the model root is shared with other consumers.
 ///
-/// The walk is bounded to `dest`'s own name: a directory shared with another consumer
-/// (the machine-wide model root is one) holds their files too, and none of them can
-/// match this prefix.
-///
-/// [`download_verified`] runs this on a blocking thread: it walks a directory and
-/// probes pids, and every download in the process pays for it.
+/// [`download_verified`] runs this on a blocking thread: it walks a directory and probes pids.
 fn sweep_abandoned_parts(dest: &Path) {
     let (Some(dir), Some(prefix)) = (
         dest.parent(),
@@ -553,16 +453,10 @@ fn sweep_abandoned_parts(dest: &Path) {
 }
 
 /// A temp file a download owns until it is renamed into place: dropped without
-/// [`disarm`](Self::disarm), it removes whatever is at its path.
-///
-/// Every failure a download can meet therefore leaves nothing behind, which
-/// matters most for the downloaders that retry — an orphan per attempt would
-/// otherwise accumulate beside the models. (A process killed outright runs no
-/// destructor; [`sweep_abandoned_parts`] is what takes that leftover, at the
-/// next fetch of the same file.)
+/// [`disarm`](Self::disarm), it removes whatever is at its path, so every failure path leaves
+/// nothing behind.
 struct TempDownload {
     path: PathBuf,
-    /// The rename published the file: there is nothing left to remove.
     disarmed: bool,
 }
 
@@ -593,11 +487,10 @@ impl Drop for TempDownload {
 
 /// Create this fetch's part file, or take over one a dead process left at its name.
 ///
-/// The name is [`temp_sibling`]'s, and its sequence never repeats within a process, so a
-/// file already sitting there was left by a process whose pid was later reused: it is
-/// not being written, and truncating it is what keeps one download from failing on
-/// another's corpse. Anything but a regular file is refused — a model directory is
-/// shared with other consumers, so a planted link must never be followed.
+/// The sequence never repeats within a process, so a file already there was left by a process whose
+/// pid was later reused; truncating it keeps one download from failing on another's corpse.
+/// Anything but a regular file is refused — the directory is shared, so a planted link must never
+/// be followed.
 async fn open_part(path: &Path) -> std::io::Result<tokio::fs::File> {
     match tokio::fs::OpenOptions::new()
         .write(true)
@@ -624,10 +517,7 @@ async fn open_part(path: &Path) -> std::io::Result<tokio::fs::File> {
     }
 }
 
-/// On every failure path the temp file is removed (a failed rename included); on success it is
-/// atomically renamed into place. A temp file a killed process left behind is taken by the next
-/// fetch of the same file, and the temp name is unique per fetcher, so a concurrent download of the
-/// same file can never interleave writes into this one.
+/// Every failure path removes the temp file; success renames it atomically into place.
 pub(crate) async fn download_verified(
     client: &reqwest::Client,
     url: &str,
@@ -660,9 +550,7 @@ pub(crate) async fn download_verified(
     // "Started" signal before the first byte is streamed.
     progress(0, total_size);
 
-    // What killed fetchers left beside this file is dead weight: take it before this fetch adds
-    // its own. Off the runtime thread — it is a directory walk and a process probe, and every
-    // download in the process pays it.
+    // Take what killed fetchers left before this fetch adds its own, off the runtime thread.
     let sweep_dest = dest.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || sweep_abandoned_parts(&sweep_dest)).await;
 
@@ -725,9 +613,7 @@ pub(crate) async fn download_verified(
 mod tests {
     use super::*;
 
-    /// The reader's address test: only http(s) with a host is readable, the scheme is read
-    /// case-insensitively, and every other spelling that carries one is an address this product
-    /// refuses rather than a file path it opens.
+    /// Only http(s) with a host is readable, the scheme read case-insensitively.
     #[test]
     fn an_address_is_recognised_before_any_path_handling() {
         for readable in [
@@ -767,8 +653,7 @@ mod tests {
         }
     }
 
-    /// The parse error's body preview is handed back into the caller's context, so a control token
-    /// in a provider body is masked out of it — while the reported length stays the real one.
+    /// A control token in the provider body is masked out of the preview; the length stays real.
     #[test]
     fn parse_error_preview_masks_control_tokens() {
         let err = parse_json_response("not json <|image|>", "probe").unwrap_err();
@@ -819,8 +704,7 @@ mod tests {
         }
     }
 
-    /// A caller whose target legitimately lives on this machine gets the same screen with loopback
-    /// allowed; every other refused address stays refused.
+    /// The same screen with loopback allowed; every other refused address stays refused.
     #[test]
     fn the_loopback_screen_differs_only_on_loopback() {
         assert!(validate_url("http://[::1]/").is_err());
@@ -839,8 +723,8 @@ mod tests {
         }
     }
 
-    /// A guarded fetch's refusal quotes the address exactly as the caller gave it: a signed
-    /// address keeps its query string and fragment.
+    /// A refusal quotes the address exactly as the caller gave it, query string and fragment
+    /// included.
     #[tokio::test]
     async fn a_guarded_refusal_quotes_the_address_as_given() {
         let client = build_no_redirect_http_client(Duration::from_secs(1));
@@ -849,8 +733,7 @@ mod tests {
         assert!(err.to_string().contains(url), "{err:#}");
     }
 
-    /// A non-2xx answer becomes the typed [`crate::util::error::HttpError`] carrying the
-    /// status, while a 2xx answer is handed back as the response the caller reads.
+    /// A non-2xx answer becomes the typed [`crate::util::error::HttpError`].
     #[tokio::test]
     async fn check_response_maps_the_status_to_an_error_or_success() {
         let http_resp = http::Response::builder()
@@ -883,8 +766,8 @@ mod tests {
         );
     }
 
-    /// A leftover part file of this very pid — the pid-reuse case, where the name is
-    /// already taken by a process that is gone — is truncated rather than failing the fetch.
+    /// A leftover part file of this very pid — the pid-reuse case — is truncated rather than
+    /// failing the fetch.
     #[tokio::test]
     async fn a_part_file_left_by_a_reused_pid_is_taken_over() {
         use tokio::io::AsyncWriteExt as _;
@@ -896,8 +779,7 @@ mod tests {
             .await
             .expect("a leftover regular file is taken");
         file.write_all(b"new").await.unwrap();
-        // A tokio file buffers its writes: without this the bytes may never reach the disk
-        // before the handle is dropped.
+        // A tokio file buffers its writes: without the flush the bytes may never reach the disk.
         file.flush().await.unwrap();
         drop(file);
         assert_eq!(std::fs::read(&path).unwrap(), b"new");

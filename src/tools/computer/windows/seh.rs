@@ -1,31 +1,19 @@
-//! Structured-exception containment for the Windows backend: [`guard`] runs one
-//! closure inside the C frame in `seh.c` and reports an exception raised inside it
-//! as `Err(code)` instead of letting the process die.
+//! Structured-exception containment for the Windows backend: [`guard`] runs one closure inside the
+//! C frame in `seh.c` and reports an exception raised inside it as `Err(code)`.
 //!
-//! The frame has to be C (Rust cannot catch a structured exception) and is the only
-//! such frame in the product; it owns every fault and every C++ exception thrown
-//! across the boundary. Three things it cannot cover, stated not worked around:
+//! The frame has to be C — Rust cannot catch a structured exception — and owns every fault and C++
+//! exception thrown across the boundary. It cannot cover a fault on a driver's own internal thread,
+//! a Rust panic (which must reach Rust's own handler), a non-error status code (control flow, not
+//! failure) or a stack overflow (whose report would allocate and log).
 //!
-//! * A fault on a driver's own internal thread never passes this frame — it covers
-//!   only the thread that called it.
-//! * A Rust panic passes through by design: containing one would stop it before
-//!   Rust's handler could run. The shim tells them apart by the identity the panic
-//!   runtime gives its throw (type name on MSVC, exception class on windows-gnu) and
-//!   contains only a record whose shape it reads as a foreign throw.
-//! * A non-error status code passes through, being control flow rather than failure
-//!   (a debugger print, a single step, a longjmp), and so does a stack overflow:
-//!   reporting one allocates and logs, which a thread with no stack must not do.
-//!
-//! A fourth limit lives in `seh.c`'s own record walk: the filter trusts the offsets
-//! a recognized throw record carries, and has no frame of its own to catch a bad one.
+//! A fourth limit lives in `seh.c`'s own record walk: the filter trusts the offsets a recognized
+//! throw record carries, and has no frame of its own to catch a bad one.
 
 use std::ffi::c_void;
 
-// `int mb_seh_guard(void (*body)(void *), void *ctx, unsigned long *code)` from
-// `seh.c`; its `unsigned long` is 32 bits on Windows, hence `u32`.
-//
-// `C-unwind` on both the function and the body so a Rust panic unwinding out of the
-// body keeps unwinding through this frame to Rust's own handler.
+// `int mb_seh_guard(void (*body)(void *), void *ctx, unsigned long *code)` from `seh.c`; `unsigned
+// long` is 32 bits on Windows, hence `u32`. `C-unwind` on both so a panic keeps unwinding to Rust's
+// handler.
 unsafe extern "C-unwind" {
     fn mb_seh_guard(
         body: extern "C-unwind" fn(*mut c_void),
@@ -34,17 +22,14 @@ unsafe extern "C-unwind" {
     ) -> i32;
 }
 
-/// What one guarded call leaves the frame with: the body until the frame runs it, then the value it
-/// returned.
 struct Slot<F, T> {
     body: Option<F>,
     out: Option<T>,
 }
 
 extern "C-unwind" fn run<F: FnOnce() -> T, T>(ctx: *mut c_void) {
-    // SAFETY: `guard` hands over the address of its own live `Slot<F, T>` for
-    // exactly the duration of the `mb_seh_guard` call, and this is the only place
-    // that pointer is used; the slot outlives the reference made here.
+    // SAFETY: `guard` hands over the address of its live `Slot<F, T>`, its only use; the slot
+    // outlives it.
     let slot = unsafe { &mut *ctx.cast::<Slot<F, T>>() };
     let body = slot
         .body
@@ -53,24 +38,20 @@ extern "C-unwind" fn run<F: FnOnce() -> T, T>(ctx: *mut c_void) {
     slot.out = Some(body());
 }
 
-/// Run `body` inside a structured-exception frame; `Err(code)` is an exception it raised.
-///
-/// Whatever the body was mutating is unknowable once an exception is caught, so the
-/// caller must fail the call and never reuse what the body owned.
+/// Run `body` in a structured-exception frame; `Err(code)` is an exception it raised. What it was
+/// mutating is unknowable after a catch, so fail the call.
 pub(super) fn guard<T, F: FnOnce() -> T>(body: F) -> Result<T, u32> {
     let mut slot = Slot {
         body: Some(body),
         out: None,
     };
     let mut code = 0u32;
-    // SAFETY: `seh.c` only calls `run` with the context it was given, the two
-    // out-parameters are live locals across the whole call, and `run::<F, T>` has
-    // exactly the `void (void *)` shape the shim's body parameter declares.
+    // SAFETY: `seh.c` only calls `run` with the context it was given, the out-parameters are live
+    // locals, and `run::<F, T>` has the declared shape.
     let caught =
         unsafe { mb_seh_guard(run::<F, T>, (&raw mut slot).cast::<c_void>(), &raw mut code) };
     if caught == 0 {
-        // A frame that returned normally ran the body, and `run` is the only writer of
-        // `out`; anything else would be a broken shim, not an exception to report as one.
+        // A returning frame ran the body, and `run` is the only writer of `out`.
         Ok(slot
             .out
             .expect("a returning frame always stored the body's value"))
@@ -83,8 +64,7 @@ pub(super) fn guard<T, F: FnOnce() -> T>(body: F) -> Result<T, u32> {
 mod tests {
     use super::guard;
 
-    /// Containment checked against a real fault: if the frame is ever broken this
-    /// test dies with the process rather than failing.
+    /// Checked against a real fault: a broken frame kills the process.
     #[test]
     fn a_fault_inside_the_guard_is_caught() {
         // A null read is the cheapest real fault.
@@ -93,11 +73,8 @@ mod tests {
         assert_eq!(guard(|| 42), Ok(42));
     }
 
-    /// A C++ exception raised by foreign code while the call runs is a failed call,
-    /// not the end of the process.
-    ///
-    /// The record is hand-built in the MSVC ABI's shape (magic number, object,
-    /// throw info, image base), so no C++ compiler is needed to raise one.
+    /// A C++ exception raised by foreign code is a failed call, not the end of the process; the
+    /// record is hand-built in the MSVC ABI's shape.
     #[cfg(all(target_env = "msvc", target_pointer_width = "64"))]
     #[test]
     fn a_foreign_cpp_exception_becomes_a_fault() {
@@ -152,8 +129,7 @@ mod tests {
             std::ptr::from_ref(&types).addr(),
             std::ptr::from_ref(&info).addr(),
         ];
-        // The record's image base is the lowest of the fabricated records, so every
-        // offset it carries is small and the addresses resolve as the ABI expects.
+        // The image base is the lowest of the fabricated records, so every offset is small.
         let base = addresses.into_iter().min().unwrap();
         let offset = |address: usize| u32::try_from(address - base).unwrap();
         catchable.descriptor = offset(std::ptr::from_ref(&descriptor).addr());
@@ -169,12 +145,8 @@ mod tests {
         assert_eq!(caught.unwrap_err(), 0xE06D_7363);
     }
 
-    /// The same route on windows-gnu, where one code carries every unwind and the
-    /// exception object's class is what names the runtime that raised it.
-    ///
-    /// libstdc++ stores that class as the number `0x474E5543432B2B00` — the tag read as
-    /// a big-endian integer — so the object here carries exactly what the runtime puts
-    /// in memory on a little-endian target, not the tag's own byte order.
+    /// windows-gnu: one code carries every unwind; libstdc++ stores the class as
+    /// `0x474E5543432B2B00`, its tag read as a big-endian integer.
     #[cfg(not(target_env = "msvc"))]
     #[test]
     fn a_foreign_cpp_exception_becomes_a_fault() {
@@ -182,16 +154,13 @@ mod tests {
             fn RaiseException(code: u32, flags: u32, count: u32, arguments: *const usize);
         }
 
-        // `from_be_bytes`: what libstdc++'s numeric class constant puts in memory.
         let object: [u64; 1] = [u64::from_be_bytes(*b"GNUCC++\0")];
         let arguments = [object.as_ptr().addr()];
         let caught = guard(|| unsafe { RaiseException(0x2047_4343, 0, 1, arguments.as_ptr()) });
         assert_eq!(caught.unwrap_err(), 0x2047_4343);
     }
 
-    /// A Rust panic must keep travelling to Rust's own handler: the frame lets its
-    /// record pass, and containing a panic instead would stop it before the runtime
-    /// could run it.
+    /// A Rust panic must reach Rust's own handler, which containing it would prevent.
     #[test]
     fn a_rust_panic_passes_through_the_frame() {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

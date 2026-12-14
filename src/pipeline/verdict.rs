@@ -1,31 +1,13 @@
-//! Joint verdict comments for pipeline stages (analysis, verification).
+//! Joint verdict comments for pipeline stages (analysis, verification): ONE comment per round, in
+//! place of the per-agent ones — written even on a fully clean round, so the audit trail is
+//! uniform. The merge backbone is the shared LLM grouping core
+//! ([`crate::consensus`]): a progress-preserving repair pass groups the agents' exact issue
+//! statements — accepted groups freeze, repair rounds only touch the remainder — and contradiction
+//! groups carry a `— DISPUTED` marker. Attribution and free-form critiques are stripped; scores and
+//! issues are persisted with each agent's stored verdict outcome instead.
 //!
-//! Replaces the per-agent verdict comments with ONE comment per round —
-//! written even on fully clean rounds so the audit trail is uniform. The
-//! merge backbone is the shared LLM grouping core ([`crate::consensus`]):
-//! a progress-preserving repair synthesis pass groups the agents' exact issue
-//! statements — accepted groups freeze, repair rounds only touch the
-//! remainder — contradiction groups carry a `— DISPUTED` marker on their
-//! heading. The DISPUTED cross-reference appears in the ungrouped section
-//! only when a member contradicts a frozen group (contradiction:true — never
-//! for solo findings). Per-agent attribution (brackets, "Agent N:" /
-//! "[blocker]" prefixes) and free-form critiques are stripped from comments —
-//! scores + issues are persisted with each agent's stored verdict outcome
-//! (`agents.outcome` on the phase-job roster) instead. The Analysis
-//! stage shares this renderer, so analyst critiques are dropped too (analysis
-//! uses the score-less `AnalysisVerdict` with per-issue grades; the
-//! verification stage's reviewers and tester use the score-based `Verdict` —
-//! critiques were never persisted anywhere).
-//!
-//! Items are referenced by stable numeric ids (global flat numbering across
-//! all agents); validation is strictly structural (id range, duplicate
-//! placement, completeness, contradiction ≥2 agents) and termination
-//! deterministically places every remaining item in the ungrouped section,
-//! eventually falling back to a deterministic raw member dump when nothing ever freezes.
-//!
-//! Beyond comment rendering, this module also holds the parallel-verdict
-//! data model ([`ParallelVerdict`], [`AgentSlot`], [`ExtractionMode`]) and the
-//! reviewer-count calibration.
+//! Items are referenced by stable flat numeric ids; validation is strictly structural and
+//! termination deterministically places every remaining item in the ungrouped section.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -40,16 +22,13 @@ use crate::{
 
 use super::raw_response_dump_section;
 
-/// The reviewer ceiling, and the count an unmeasurable churn falls back to: a
-/// round's calibration never dispatches more reviewers than this.
+/// The reviewer ceiling: a round's calibration never dispatches more reviewers than this.
 pub(crate) const MAX_REVIEWERS: usize = 3;
 pub(crate) const DEFAULT_REVIEW_COUNT_LOW_CHURN: i64 = 500;
 pub(crate) const DEFAULT_REVIEW_COUNT_HIGH_CHURN: i64 = 3000;
 
-/// One valid verdict from a parallel round, unified across the verification
-/// round (score-based Score) and analysis (score-less Graded). The verdict data is
-/// OWNED so the round can be split away from the base_results vec — the
-/// analysis consolidation must run before escalation and be reused afterward.
+/// One valid verdict from a parallel round, unified across the score-based verification round and
+/// the score-less analysis. The data is OWNED so the round can be split away from `base_results`.
 pub(crate) enum JointVerdict {
     Score { verdict: crate::Verdict },
     Graded { verdict: AnalysisVerdict },
@@ -73,11 +52,9 @@ pub(crate) struct JointRound {
     pub stage: &'static str,
     pub verdicts: Vec<JointVerdict>,
     pub failures: Vec<JointFailure>,
-    /// Per-agent issue texts, indexed by dispatch index (empty for failures /
-    /// no-verdict slots). This is the text-only input to the grouping core.
+    /// Per-agent issue texts, indexed by dispatch index — the text-only input to the grouping core.
     pub issues: Vec<Vec<String>>,
-    /// Per-agent per-issue grade (analysis only; `None` for verification and for
-    /// issues that carry no grade).
+    /// Per-agent per-issue grade (analysis only).
     pub grades: Vec<Vec<Option<crate::IssueGrade>>>,
 }
 
@@ -93,18 +70,14 @@ impl JointRound {
     }
 }
 
-/// Max output tokens for the pipeline grouping pass: raised above the old budget (8K) — probes
-/// truncated at 4K output on 36-issue rounds; 16K is the floor for claim-length rounds.
+/// Max output tokens for the grouping pass: 16K, the floor for claim-length rounds (8K truncated
+/// 36-issue rounds).
 const PIPELINE_GROUPING_MAX_TOKENS: u32 = 16_000;
 
-/// Build the synthesis chat request for a stage role (the stage role's own
-/// model and reasoning effort — no separate grouping model). Verdict synthesis
-/// has no conversation of its own, so the call chooses its provider from the
-/// top of the model's priority list. The shared contradiction package is
-/// appended to the system prompt; the general workspace context is prepended by
-/// the consensus core. The system prompt is byte-stable across rounds —
-/// repair-round schema selection lives in the appended user-section
-/// instructions.
+/// Build the synthesis chat request for a stage role (its own model and reasoning effort — no
+/// separate grouping model). Verdict synthesis has no conversation of its own, so the call picks
+/// its provider from the top of the model's priority list. The system prompt is byte-stable across
+/// rounds; repair-round schema selection lives in the appended user section.
 fn synthesis_request(
     round: &JointRound,
     role: Role,
@@ -116,8 +89,7 @@ fn synthesis_request(
         crate::prompt::load_prompt("synthesis/synthesis.md"),
         crate::prompt::load_prompt("synthesis/grouping_contradictions.md"),
     );
-    // Scores are deliberately NOT included: grouping needs issue text only —
-    // scores are persisted with each agent's stored verdict outcome, never in the comment.
+    // Scores are deliberately NOT included: grouping needs issue text only.
     let material = crate::consensus::numbered_items_material(items);
     let user = format!(
         "{}\n\nStage: {}\nAgent issues (id-numbered):\n{}",
@@ -126,7 +98,6 @@ fn synthesis_request(
         material,
     );
     let derived = crate::agent::role_chat_params(role);
-    // Verdict synthesis has no conversation behind it, so it chooses its provider from the top.
     let provider = crate::providers::selection::pick(&derived.model);
     ChatRequest {
         messages: vec![ChatMessage::system(&system), ChatMessage::user(&user)],
@@ -166,19 +137,10 @@ async fn run_synthesis(
     .await
 }
 
-/// Render the joint comment for a round given the repair-mode synthesis outcome.
-///
-/// Structure: groups of issue statements (frozen by the repair protocol
-/// when synthesis succeeded, raw member dump otherwise; contradiction groups
-/// carry a `— DISPUTED` marker), the code-computed
-/// ungrouped remainder in a deterministic trailing section (DISPUTED
-/// cross-references for items that flag a contradiction against a frozen
-/// group), the first-accepted LLM summary prose (or, on the fallback path,
-/// a deterministic no-issues / no-verdict summary), and a raw-dump appendix
-/// for failed agents. Per-agent attribution (brackets,
-/// "Agent N:" / "[blocker]" prefixes) and free-form critiques are noise and
-/// are not rendered — scores + issues are already persisted with each agent's
-/// stored verdict outcome.
+/// Render the joint comment for a round given the repair-mode synthesis outcome: groups of issue
+/// statements (frozen when synthesis succeeded, raw member dump otherwise; contradiction groups
+/// carry a `— DISPUTED` marker), the ungrouped remainder, the first-accepted LLM summary (or a
+/// deterministic one on the fallback path), and a raw-dump appendix for failed agents.
 #[must_use]
 pub(crate) fn render_joint_comment(
     round: &JointRound,
@@ -221,7 +183,6 @@ pub(crate) fn render_joint_comment(
         }
     }
 
-    // First-accepted LLM summary or explicit marker.
     match outcome {
         crate::consensus::RepairOutcome::Repaired { output, .. } => {
             let summary = output.summary.trim();
@@ -231,11 +192,8 @@ pub(crate) fn render_joint_comment(
             }
         }
         crate::consensus::RepairOutcome::Fallback => {
-            // Without issues there is nothing to merge: the synthesis pass was
-            // deliberately skipped, so the summary must not imply it failed.
-            // (Whether the round actually passes is decided separately by the
-            // stage finalizer.) With issues, the deterministic per-agent dump
-            // above is the whole artifact and no summary is added.
+            // Without issues nothing was merged: the synthesis pass was deliberately skipped, so
+            // the summary must not imply it failed.
             if !has_issues {
                 let summary = if round.n_valid() > 0 || round.failures.is_empty() {
                     "\n\n### Summary\nNo issues found.".to_string()
@@ -267,8 +225,7 @@ fn member_text(
     )
 }
 
-/// Resolve a flat item id's per-issue grade (analysis only): `None` for
-/// verification rounds, for unknown ids, and for issues that carry no grade.
+/// Resolve a flat item id's per-issue grade (analysis only).
 #[must_use]
 pub(crate) fn issue_grade(
     round: &JointRound,
@@ -306,21 +263,16 @@ pub(crate) fn review_base_from_signals(total_churn: i64, low_churn: i64, high_ch
     }
 }
 
-/// Apply the priority floor: priority-0 tickets never drop below 2 reviewers
-/// (floor 2, below [`MAX_REVIEWERS`], so the floor never pushes a count past the
-/// ceiling). Bounces do not change the count.
+/// Apply the priority floor: priority-0 tickets never drop below 2 reviewers, still under
+/// [`MAX_REVIEWERS`].
 #[must_use]
 pub(crate) fn review_agent_count(base: usize, priority: i64) -> usize {
     if priority == 0 { base.max(2) } else { base }
 }
 
-/// Resolve a stage-name comment role back to the role whose badge and icon the
-/// GUI renders for it. The stages' own names come from the stage modules
-/// ([`crate::pipeline::analysis::STAGE`],
-/// [`crate::pipeline::verification::STAGE`]) so a rename cannot silently leave a
-/// comment unmapped; the merged stage renders with the functional tester's
-/// identity — the stage's final gate — while "Review"/"QA" are the retired
-/// stages' own labels, kept so historical comments keep their visuals.
+/// Resolve a stage-name comment role back to the role whose badge the GUI renders; the merged stage
+/// renders with the functional tester's identity, while "Review"/"QA" are the retired stages'
+/// labels, kept for historical comments.
 #[must_use]
 pub(crate) fn stage_role(name: &str) -> Option<Role> {
     match name {
@@ -337,43 +289,33 @@ pub(crate) enum ParallelVerdict {
     ParseFailed(RetryExhausted),
     Verdict(Verdict),
     Analysis(AnalysisVerdict),
-    /// Agent produced a blocker-verification verdict (analysis escalation).
     BlockerVerification(BlockerVerificationVerdict),
 }
 
 impl ParallelVerdict {
-    /// True when the round never produced a result at all (no response or
-    /// unparseable output) — a hard technical failure, as opposed to a
-    /// completed-but-rework verdict.
+    /// True when the round never produced a result at all — a hard technical failure, not a rework
+    /// verdict.
     #[must_use]
     pub(crate) fn is_technical_failure(&self) -> bool {
         matches!(self, Self::NoResponse(_) | Self::ParseFailed(_))
     }
 }
 
-/// One round member's result, as the round reports it: its verdict, whether it stopped rather
-/// than failed, and the provider facts a failure carried. `paused` and `cut_short` drive the
-/// round's own freeze and the death predicate ([`super::notice::Member::of`]) — a
-/// cancellation, a freeze or a phase-gate bail is never a stage death. `class` and `attempts` are
-/// what a death notice says about the failure.
+/// One round member's result: its verdict, whether it stopped rather than failed, and the provider
+/// facts a failure carried. `paused` and `cut_short` drive the round's freeze and the death
+/// predicate — a cancellation, a freeze or a phase-gate bail is never a stage death; `class` and
+/// `attempts` are what a death notice says about the failure.
 #[derive(Clone)]
 pub(crate) struct MemberOutcome {
     pub verdict: ParallelVerdict,
-    /// The member stopped at a pause boundary: the round freezes instead of failing.
     pub paused: bool,
-    /// The member was cut short rather than failing: a phase-gate bail, a cancellation, a
-    /// shutdown or a drain.
     pub cut_short: bool,
-    /// The provider class the failure carried, when the product classified it.
     pub class: Option<crate::retry::FailureClass>,
-    /// The attempts the failing call made before giving up, when the product knows them.
     pub attempts: Option<usize>,
 }
 
 impl MemberOutcome {
-    /// A member that ended with this verdict and no failure facts of its own: it produced the
-    /// verdict, or its task died (already logged) — either way there is nothing more to say about
-    /// it here.
+    /// A member that ended with this verdict and no failure facts of its own.
     #[must_use]
     pub(crate) fn of_verdict(verdict: ParallelVerdict) -> Self {
         Self {
@@ -385,7 +327,6 @@ impl MemberOutcome {
         }
     }
 
-    /// The members' verdicts, for a round whose deaths stop nothing (analysis).
     #[must_use]
     pub(crate) fn verdicts(members: Vec<Self>) -> Vec<ParallelVerdict> {
         members.into_iter().map(|member| member.verdict).collect()
@@ -412,7 +353,7 @@ pub(crate) struct AgentSlot {
 }
 
 /// Map a panicked round member's [`tokio::task::JoinError`] to a contained
-/// [`ParallelVerdict::NoResponse`] (round continues fail-open).
+/// [`ParallelVerdict::NoResponse`].
 pub(crate) fn round_member_failed(ticket_id: &str, e: tokio::task::JoinError) -> ParallelVerdict {
     let reason = panic_message(&*e.into_panic());
     tracing::warn!(ticket = %ticket_id, %reason, "round member task failed");
@@ -483,11 +424,9 @@ pub(crate) fn deserialize_verdict_outcome(outcome: &str) -> ParallelVerdict {
         return ParallelVerdict::NoResponse("unreadable stored outcome".to_string());
     };
     if let Some(verdict) = v.get("verdict") {
-        // A numeric `score` is the verification-round shape; score-less graded objects
-        // are analysis verdicts. The two are NOT distinguishable at the type
-        // level for empty-issue rows (`AnalysisVerdict` ignores the unknown
-        // `score` field and accepts `{"issues":[]}`), so the presence of
-        // `score` is the discriminating signal.
+        // A numeric `score` is the verification shape; score-less graded objects are analysis
+        // verdicts, and the two are indistinguishable at the type level for empty-issue rows, so
+        // `score` is the signal.
         if verdict.get("score").is_some() {
             if let Ok(vv) = serde_json::from_value::<crate::Verdict>(verdict.clone()) {
                 return ParallelVerdict::Verdict(vv);
@@ -512,15 +451,10 @@ pub(crate) fn deserialize_verdict_outcome(outcome: &str) -> ParallelVerdict {
     }
 }
 
-/// Run the grouping pass ONCE for a round, returning the round plus its
-/// synthesis outcome so the caller can reuse both (escalation selection and
-/// final rendering). Skips the LLM pass when every verdict is clean, or for a
-/// round the caller declares single-participant — there is nothing to merge, so
-/// the deterministic dump is the honest artifact. Only the merged verification
-/// stage can declare one: when its code review did not run, the functional tester
-/// is the round's only participant, whereas the analysis stage always runs the
-/// pass (it tolerates partially-failed rounds, where one surviving verdict is
-/// not a complete picture).
+/// Run the grouping pass ONCE for a round, returning the round plus its synthesis outcome so the
+/// caller can reuse both. Skips the LLM pass when every verdict is clean, or for a round the caller
+/// declares single-participant: there is nothing to merge, so the deterministic dump is the honest
+/// artifact. Only the merged verification stage can declare one.
 pub(crate) async fn build_round_grouping(
     stage: &'static str,
     results: &[ParallelVerdict],

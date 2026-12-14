@@ -1,18 +1,13 @@
-//! The server process: where its pieces live, how it is started, probed, adopted,
-//! stopped and kept from piling up on disk.
+//! The server process: where its pieces live, how it is started, probed, adopted, stopped and kept
+//! from piling up on disk.
 //!
-//! One server per bot, always. A process that outlived the daemon (a crash, a
-//! killed terminal, an update handoff that skips destructors) is found through its
-//! record file, and the record's process start identity is what proves it still
-//! names the process this product started: a pid alone is reused across a reboot,
-//! so acting on it without the start time would signal a stranger. A port proves
-//! even less — any process of this user can hold one — and no portable call names
-//! the owner of a listening socket: a port is only ever taken from a record whose
-//! process has been proven, and a fresh one is chosen right before each spawn,
-//! keeping the window down to the spawn itself. A process that proves itself and
-//! answers is adopted; one that proves itself and does not answer is stopped; one
-//! that cannot be proven is left alone and its record dropped. A second poller on
-//! the same token splits the bot's updates — the one failure this module exists to prevent.
+//! One server per bot, always. A process that outlived the daemon is found through its record file,
+//! and the record's process start identity proves it is the one this product started: a pid alone
+//! is reused across a reboot. A port proves even less, so it is only taken from a proven record,
+//! and a fresh one is chosen right before each spawn. A process that proves itself and answers is
+//! adopted; one that proves itself and does not answer is stopped; one that cannot be proven is
+//! left alone and its record dropped. A second poller on the same token splits the bot's updates —
+//! the failure this module exists to prevent.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -21,7 +16,6 @@ use serde::{Deserialize, Serialize};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a stop waits before the kill.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// The cheapest possible health request: a connection and one HTTP line with a short bound. A path
@@ -32,24 +26,17 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bounded here rather than at the server's 2 GB default.
 const LOG_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Files the server leaves in its own directories are swept by age so they cannot
-/// grow without bound; a day is far longer than any ingest takes.
+/// Swept by age so they cannot grow without bound; a day is far longer than any ingest takes.
 const STATE_FILE_RETENTION: Duration = Duration::from_hours(24);
 
-/// What a running server is, as the record file keeps it across restarts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Instance {
     pub(super) pid: u32,
     pub(super) port: u16,
-    /// The version the artifact reports for itself.
     #[serde(default)]
     pub(super) version: Option<String>,
-    /// A changed `api_id`/`api_hash` must reach a restarted process: the server reads
-    /// them once at launch and caches a failed login for half an hour.
     #[serde(default)]
     pub(super) credentials: String,
-    /// Captured right after spawn: a pid names whatever holds that number now, and
-    /// this says the process is still the one this record was written for.
     #[serde(default)]
     pub(super) start: u64,
 }
@@ -71,7 +58,6 @@ fn ensure_lock() -> &'static tokio::sync::Mutex<()> {
     ENSURE.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// `~/.mahbot/telegram-bot-api`.
 pub(super) fn root() -> Option<PathBuf> {
     Some(
         crate::config::default_config_dir()
@@ -80,23 +66,20 @@ pub(super) fn root() -> Option<PathBuf> {
     )
 }
 
-/// The server's working directory: TDLib's own state, kept stable across binary updates so the
-/// bot's session survives one.
+/// TDLib's own state, kept stable across binary updates so the bot's session survives one.
 pub(super) fn state_dir() -> Option<PathBuf> {
     Some(root()?.join("state"))
 }
 
-/// Where the server keeps the payloads it downloads (`--files-dir`), one directory per bot token
-/// under it.
+/// Where the server keeps downloaded payloads (`--files-dir`), one directory per bot token.
 fn files_dir() -> Option<PathBuf> {
     Some(root()?.join("files"))
 }
 
-/// Test hook: overrides the directory a local hand-over comes from.
 const FILES_DIR_ENV: &str = "MAHBOT_TGAPI_FILES_DIR";
 
-/// The only place a local hand-over may come from, so a malformed or misbehaving
-/// answer can neither copy nor delete anything that is not the server's.
+/// The only place a local hand-over may come from, so a malformed answer can neither copy nor
+/// delete anything that is not the server's.
 pub(super) fn download_root() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os(FILES_DIR_ENV) {
         return Some(PathBuf::from(dir));
@@ -104,14 +87,12 @@ pub(super) fn download_root() -> Option<PathBuf> {
     files_dir()
 }
 
-/// Swept by age, so a file an interrupted or refused transfer left behind cannot
-/// accumulate: downloads land under `--files-dir`, uploads in `--temp-dir`. The
-/// working directory beside them (its TDLib database) is never walked.
+/// Downloads land under `--files-dir`, uploads in `--temp-dir`; the TDLib database beside them is
+/// never walked.
 fn payload_dirs() -> Vec<PathBuf> {
     [files_dir(), temp_dir()].into_iter().flatten().collect()
 }
 
-/// The server's own temporary directory, likewise swept by age.
 fn temp_dir() -> Option<PathBuf> {
     Some(root()?.join("tmp"))
 }
@@ -120,8 +101,8 @@ fn log_path() -> Option<PathBuf> {
     Some(root()?.join("server.log"))
 }
 
-/// Everything the child prints before `--log` is opened, which is where a launch
-/// failure says why. Truncated at every start, so it holds the last launch only.
+/// The child's own stderr before `--log` is opened: truncated at every start, so it holds the last
+/// launch.
 fn stderr_path() -> Option<PathBuf> {
     Some(root()?.join("server.stderr.log"))
 }
@@ -135,8 +116,8 @@ pub(super) fn read_record() -> Option<Instance> {
     serde_json::from_str(&body).ok()
 }
 
-/// Write the record atomically: a torn record is one no later start can read, which is the state
-/// that lets a second poller start beside a live one.
+/// A torn record is one no later start can read, which lets a second poller start beside a live
+/// one.
 fn write_record(instance: &Instance) -> Result<(), String> {
     let Some(path) = record_path() else {
         return Err("the server's record path is unavailable".to_string());
@@ -169,8 +150,7 @@ pub(super) fn credentials_fingerprint(api_id: &str, api_hash: &str) -> String {
     crate::util::hex_string(&hasher.finalize())
 }
 
-/// Ask a port whether the server answers there. A connection and one HTTP request line: the answer
-/// says "something speaking HTTP is listening", which is all a liveness check needs.
+/// All a liveness check needs is "something speaking HTTP is listening".
 pub(super) async fn probe(port: u16) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let Ok(Ok(mut stream)) = tokio::time::timeout(
@@ -195,10 +175,9 @@ pub(super) async fn probe(port: u16) -> bool {
     ) && &head == b"HTTP/"
 }
 
-/// The listener reserves the number and is dropped before the server binds it, so
-/// this proves only that the port was free at that moment. The server fails to start
-/// rather than silently serving on another port, and the record's process identity
-/// is what the rest of this module trusts.
+/// The listener reserves the number and is dropped before the server binds it, so this proves only
+/// that the port was free at that moment. The server fails to start rather than serving elsewhere;
+/// the record's process identity is what the rest of the module trusts.
 fn pick_port() -> Result<u16, String> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| format!("no loopback port could be reserved ({})", e.kind()))?;
@@ -210,15 +189,14 @@ fn pick_port() -> Result<u16, String> {
     Ok(port)
 }
 
-/// The Bot API version it implements, which makes a mismatch between what the
-/// product expects and what runs diagnosable. `None` when it cannot run at all.
+/// The Bot API version it implements, so a mismatch with what the product expects is diagnosable.
 pub(super) async fn reported_version() -> Option<String> {
     reported_version_at(&super::install::binary_path()?).await
 }
 
-/// `None` when the binary cannot run there. Also the only proof that a copied file
-/// is a usable executable: a checksum-valid artifact can still fail on a missing
-/// library, and this answer tells the two apart before it replaces a working copy.
+/// `None` when the binary cannot run there. Also the only proof that a copied file is a usable
+/// executable: a checksum-valid artifact can still fail on a missing library, and this tells the
+/// two apart before it replaces a working copy.
 pub(super) async fn reported_version_at(path: &std::path::Path) -> Option<String> {
     let mut command = tokio::process::Command::new(path);
     #[cfg(target_os = "windows")]
@@ -235,7 +213,6 @@ pub(super) async fn reported_version_at(path: &std::path::Path) -> Option<String
     if !output.status.success() {
         return None;
     }
-    // The banner goes through tdlib's plain log, which writes to stderr.
     let mut text = String::from_utf8_lossy_owned(output.stderr);
     text.push_str(&String::from_utf8_lossy(&output.stdout));
     let lines: Vec<&str> = text
@@ -250,13 +227,10 @@ pub(super) async fn reported_version_at(path: &std::path::Path) -> Option<String
         .map(|line| (*line).to_string())
 }
 
-/// The order keeps the cloud listener untouched: an absent binary is fetched, an
-/// orphan is adopted, and only then is a new process started — on a port nothing else
-/// holds, in a stable state directory, with the credentials passed in the environment
-/// so they never appear in the process list.
+/// An absent binary is fetched, an orphan adopted, and only then a new process started.
 pub(super) async fn ensure(credentials: &str) -> Result<Instance, String> {
-    // Serialized: the boot path and the supervisor can ask at once, and two answers
-    // to "is it running" are how a second process gets started beside the first.
+    // Serialized: the boot path and the supervisor ask at once, and two answers to "is it running"
+    // start a second process.
     let _guard = ensure_lock().lock().await;
     if let Some(instance) = read_record()
         && instance.credentials == credentials
@@ -270,12 +244,10 @@ pub(super) async fn ensure(credentials: &str) -> Result<Instance, String> {
         return Ok(instance);
     }
 
-    // Ours but not answering, or started with previous credentials: gone before a
-    // second one can exist.
+    // Ours but not answering, or started with previous credentials: gone before a second exists.
     stop().await;
     if let Some(left) = read_record() {
-        // Starting beside a live process would put two pollers on the bot token, so
-        // the start waits instead.
+        // Two pollers on the token split the updates, so the start waits instead.
         return Err(format!(
             "the previous server process (pid {}) is still running, so a second one was not started",
             left.pid
@@ -288,9 +260,8 @@ pub(super) async fn ensure(credentials: &str) -> Result<Instance, String> {
     let version = if let Some(version) = reported_version().await {
         version
     } else {
-        // A copy that checksums right but cannot run is not an installed server:
-        // reinstalling is the only repair (the update check has no version to compare,
-        // so it could never replace the copy either).
+        // A copy that checksums right but cannot run is not installed: reinstalling is the only
+        // repair, since the update check has no version to compare.
         tracing::warn!("telegram-bot-api: the installed server cannot run; reinstalling");
         super::install::install(super::install::latest().await?).await?;
         reported_version()
@@ -300,9 +271,8 @@ pub(super) async fn ensure(credentials: &str) -> Result<Instance, String> {
 
     let port = pick_port()?;
     let (pid, start) = spawn(port).await?;
-    // Recorded before it is ready: an exit that skips destructors between spawn and
-    // the ready answer would leave a process no later start could find, and the next
-    // one would start a second poller beside it.
+    // Recorded before it is ready: an exit skipping destructors would leave a process no later
+    // start could find, and the next one would add a second poller.
     if let Err(reason) = write_record(&Instance {
         pid,
         port,
@@ -310,16 +280,14 @@ pub(super) async fn ensure(credentials: &str) -> Result<Instance, String> {
         credentials: credentials.to_string(),
         start,
     }) {
-        // Without the record the process could outlive this daemon un-found, and the
-        // next start would put a second poller beside it.
         stop().await;
         return Err(reason);
     }
 
     let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
     loop {
-        // Both facts, in this order: the process must still be ours when its port
-        // answers, else something else took the port.
+        // Both facts, in this order: the process must still be ours when its port answers, else
+        // something took the port.
         if probe(port).await && exit_status().await.is_none() {
             break;
         }
@@ -345,10 +313,7 @@ pub(super) async fn ensure(credentials: &str) -> Result<Instance, String> {
     })
 }
 
-/// Answers with the process id and start time. Credentials come from the
-/// environment, so `api_hash` never appears in the process list; the three
-/// directories are created here, because a missing one must be reported as this
-/// side's failure rather than read out of its log.
+/// Credentials come from the environment, so `api_hash` never reaches the process list.
 async fn spawn(port: u16) -> Result<(u32, u64), String> {
     let Some(state) = state_dir() else {
         return Err("the server's working directory is unavailable".to_string());
@@ -373,8 +338,6 @@ async fn spawn(port: u16) -> Result<(u32, u64), String> {
     if let Some(dir) = log.parent() {
         let _ = tokio::fs::create_dir_all(dir).await;
     }
-    // Startup failures land here, so the reason can be quoted back instead of only
-    // "it did not start".
     let stderr = match stderr_path().and_then(|path| {
         std::fs::OpenOptions::new()
             .create(true)
@@ -397,11 +360,10 @@ async fn spawn(port: u16) -> Result<(u32, u64), String> {
     let mut command = tokio::process::Command::new(binary);
     #[cfg(target_os = "windows")]
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    // A session of its own on unix, so a hangup aimed at the service's session cannot
-    // reach the helper: anything that outlives the service must not hang off it.
-    //
-    // SAFETY: `setsid` is async-signal-safe and is the only thing run between the fork and
-    // the exec; the child is freshly forked, so it is not a group leader.
+    // A session of its own on unix, so a hangup aimed at the service's session cannot reach the
+    // helper.
+    // SAFETY: `setsid` is async-signal-safe and is the only thing run between fork and
+    // exec; the child is freshly forked, so it is not a group leader.
     #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
@@ -412,8 +374,6 @@ async fn spawn(port: u16) -> Result<(u32, u64), String> {
         });
     }
     command
-        // Everything it writes stays under its own root, relative paths included: the
-        // product's working directory is not its business.
         .current_dir(&root)
         .arg("--local")
         .arg("--http-ip-address")
@@ -422,8 +382,6 @@ async fn spawn(port: u16) -> Result<(u32, u64), String> {
         .arg(port.to_string())
         .arg("--dir")
         .arg(&state)
-        // Its payloads go to a directory of their own — what the sweep ages out and
-        // what a local hand-over is confined to.
         .arg("--files-dir")
         .arg(&files)
         .arg("--temp-dir")
@@ -432,13 +390,10 @@ async fn spawn(port: u16) -> Result<(u32, u64), String> {
         .arg(&log)
         .arg("--log-max-file-size")
         .arg(LOG_MAX_BYTES.to_string())
-        // Warnings and errors in the log file, so a death after startup can be quoted
-        // back instead of reported as "it stopped".
         .arg("--verbosity")
         .arg("1")
-        // Read once at launch and cached for half an hour. The environment keeps them
-        // out of `ps` output (a same-user process can still read
-        // `/proc/<pid>/environ`).
+        // Read once at launch and cached for half an hour; the environment keeps them out of `ps`
+        // (a same-user process can still read `/proc/<pid>/environ`).
         .env("TELEGRAM_API_ID", &api_id)
         .env("TELEGRAM_API_HASH", &api_hash)
         .stdin(std::process::Stdio::null())
@@ -452,9 +407,8 @@ async fn spawn(port: u16) -> Result<(u32, u64), String> {
         .id()
         .ok_or_else(|| "the server reported no process id".to_string())?;
     *owned().lock().await = Some(Owned { child, pid });
-    // Captured now, while the pid can only mean this process: a process that cannot
-    // be identified could never be proven ours again, and the next start would put a
-    // second poller beside it — so it is stopped while it is still ours to stop.
+    // It is stopped while it is still ours to stop: unidentified, it could never be proven ours
+    // again.
     let Some(start) = crate::util::process_identity(pid) else {
         let child = owned().lock().await.take();
         if let Some(Owned { mut child, .. }) = child {
@@ -466,8 +420,7 @@ async fn spawn(port: u16) -> Result<(u32, u64), String> {
     Ok((pid, start))
 }
 
-/// The last lines the process wrote when it died on its own — the only place the
-/// real reason is recorded.
+/// The last lines the process wrote when it died on its own — the only record of the real reason.
 fn startup_failure(reason: &str) -> String {
     let tail = [stderr_path(), log_path()]
         .into_iter()
@@ -487,37 +440,30 @@ fn startup_failure(reason: &str) -> String {
     }
 }
 
-/// `try_wait` reaps an exited child, which makes the status final and frees its pid
-/// for reuse — so nothing may signal that pid afterwards.
 async fn exit_status() -> Option<std::process::ExitStatus> {
     let mut guard = owned().lock().await;
     let owned = guard.as_mut()?;
     owned.child.try_wait().unwrap_or_default()
 }
 
-/// The pid alone proves nothing: it is reused across a reboot, and its port can be
-/// taken by anything. Only the start time recorded at spawn says "this is still the
-/// process we started", and a record without one proves nothing.
+/// Only the start time says "this is still the process we started".
 fn verify(instance: &Instance) -> bool {
     instance.start != 0 && crate::util::process_identity(instance.pid) == Some(instance.start)
 }
 
-/// Whether the recorded process is still ours and answering on its port — one this
-/// daemon started or one it adopted.
 pub(super) async fn alive(instance: &Instance) -> bool {
-    // Alive but not answering is as useless as dead, and only the probe tells them apart.
     verify(instance) && probe(instance.port).await
 }
 
-/// Boot-time sweep: adopt a server that proves itself and answers, stop one that
-/// proves itself and does not, and leave no record pointing at either.
+/// Adopt one that proves itself and answers, stop one that does not, and leave no record pointing
+/// at either.
 pub(super) async fn adopt_or_reap() {
     let Some(instance) = read_record() else {
         return;
     };
     if !verify(&instance) {
-        // Whatever that pid names now, it is not this product's server: neither
-        // signalled nor handed the bot's token.
+        // Whatever that pid names now, it is not this product's server: neither signalled nor
+        // handed the token.
         tracing::debug!(
             pid = instance.pid,
             "telegram-bot-api: the record names no process this product started"
@@ -537,19 +483,17 @@ pub(super) async fn adopt_or_reap() {
     clear_record();
 }
 
-/// Stop the server: the one this daemon started, or the one it adopted.
 pub(super) async fn stop() {
     stop_process().await;
-    // The endpoint names a port nothing serves any more: a listener would get a base
-    // for a server that is not installed.
+    // The endpoint names a port nothing serves: a listener would get a base for an absent server.
     super::clear_endpoint();
 }
 
-/// Stop the process and settle the record; the published endpoint is the caller's.
+/// The published endpoint is the caller's.
 async fn stop_process() {
     if let Some(Owned { child, pid }) = owned().lock().await.take() {
-        // A child this process started: its pid cannot be reused until reaped, so this
-        // is the one path that may signal without asking the record.
+        // Its pid cannot be reused until reaped, so this is the one path that may signal without
+        // the record.
         stop_child(child, pid).await;
         clear_record();
         return;
@@ -557,8 +501,8 @@ async fn stop_process() {
     let Some(instance) = read_record() else {
         return;
     };
-    // Never signal a pid the record cannot prove: after a reboot it may name any
-    // process of this user.
+    // Never signal a pid the record cannot prove: after a reboot it may name any process of this
+    // user.
     if !verify(&instance) {
         tracing::debug!(
             pid = instance.pid,
@@ -568,7 +512,6 @@ async fn stop_process() {
         return;
     }
     terminate_pid(instance.pid).await;
-    // A record that outlived its own process must not point at a port nobody answers on.
     if process_alive(instance.pid) {
         tracing::warn!(
             pid = instance.pid,
@@ -579,12 +522,10 @@ async fn stop_process() {
     }
 }
 
-/// Graceful where the platform allows: Unix gets `SIGTERM`, which the server handles
-/// by closing its TDLib state properly. Windows has nothing gentler than
-/// `TerminateProcess` — a hard kill. The timeout and unconditional kill are the fallback.
+/// Unix gets `SIGTERM`, which the server handles by closing its TDLib state; Windows has nothing
+/// gentler than `TerminateProcess`. The timeout and unconditional kill are the fallback.
 async fn stop_child(mut child: tokio::process::Child, pid: u32) {
-    // Only a child that has not exited may be signalled: reading its status reaps it,
-    // and a reaped pid can already belong to an unrelated process.
+    // Reading its status reaps it, and a reaped pid can belong to an unrelated process.
     if matches!(child.try_wait(), Ok(None)) {
         signal_terminate(pid);
     }
@@ -608,8 +549,8 @@ async fn terminate_pid(pid: u32) {
         return;
     }
     signal_kill(pid);
-    // A following start must not put a second poller beside one still shutting down,
-    // so the kill is waited out.
+    // A following start must not put a second poller beside one still shutting down: the kill is
+    // waited out.
     if !wait_until_gone(pid, STOP_GRACE).await {
         tracing::warn!(pid, "telegram-bot-api: the server survived its kill");
     }
@@ -628,17 +569,16 @@ async fn wait_until_gone(pid: u32, bound: Duration) -> bool {
     }
 }
 
-/// Whether a pid names a live process. It proves nothing about *which* process — a pid is reused
-/// across a reboot — so an adopted child's identity is settled by
-/// [`crate::util::process_identity`] instead.
+/// A pid is reused across a reboot, so an adopted child's identity is settled by
+/// [`crate::util::process_identity`].
 fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     #[cfg(unix)]
     {
-        // `kill(pid, 0)` asks whether the process exists without touching it; EPERM
-        // still means it exists.
+        // `kill(pid, 0)` asks whether the process exists without touching it; EPERM still means it
+        // exists.
         let alive = unsafe { libc::kill(i32::try_from(pid).unwrap_or(i32::MAX), 0) } == 0;
         alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
@@ -692,9 +632,8 @@ fn signal_kill(pid: u32) {
     }
 }
 
-/// Removes the binary, its state, the payloads it left and its record — for when the
-/// owner goes back to the cloud, where none of it means anything. The owner is told
-/// so before confirming.
+/// For when the owner goes back to the cloud, where none of it means anything; the owner is told
+/// first.
 pub(super) async fn remove_state() {
     stop().await;
     let Some(root) = root() else { return };
@@ -705,10 +644,8 @@ pub(super) async fn remove_state() {
     }
 }
 
-/// Payloads it leaves behind are dropped by age. Its log needs nothing here —
-/// `--log-max-file-size` is the server's own bound, and rewriting a log a live
-/// process holds open would corrupt it. Only [`payload_dirs`] are walked: the TDLib
-/// database is never touched.
+/// Its log needs nothing here — `--log-max-file-size` is the server's own bound, and rewriting a
+/// log a live process holds open would corrupt it. Only [`payload_dirs`] are walked.
 pub(super) async fn sweep_state_files() {
     for dir in payload_dirs() {
         let mut pending = vec![dir];
@@ -743,8 +680,6 @@ pub(super) async fn sweep_state_files() {
 mod tests {
     use super::*;
 
-    /// Only the process start time tells the pid apart from whatever holds that
-    /// number now — the difference between signalling our server and a stranger.
     #[test]
     fn a_record_proves_itself_only_with_the_start_time_of_its_process() {
         let pid = std::process::id();

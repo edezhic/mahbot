@@ -18,7 +18,6 @@ fn test_validate_file_content() {
     let big_bytes = big();
     let mut big_with_null = big();
     big_with_null.push(0);
-    // (input, expected error prefix or None for ok)
     let cases: &[(&[u8], Option<&str>)] = &[
         (b"", None),
         (b"hello world", None),
@@ -120,11 +119,9 @@ fn test_failed_saved_tabs_restore_blocks_persistence() {
     assert!(!state.session_initialized);
     assert!(state.try_save_current_tabs().is_none());
 
-    // The failed restore still blocks persistence, so the persisted tabs survive.
     state.session_initialized = true;
     assert!(state.try_save_current_tabs().is_none());
 
-    // A successful reload clears the failure so saving is re-enabled.
     let _ = state.saved_tabs_loaded(Ok(Vec::new()), state.saved_tabs_gen);
     assert!(state.tabs_error.is_none());
     assert!(state.session_initialized);
@@ -133,7 +130,6 @@ fn test_failed_saved_tabs_restore_blocks_persistence() {
 fn make_editor_with_tree() -> EditorState {
     let mut state = EditorState::new();
     state.selected_workspace_path = Some("/tmp".to_string());
-    // Root entries, plus "src" children so they show when expanded.
     state.dir_entries.insert(
         String::new(),
         vec![
@@ -157,7 +153,7 @@ fn setup_rename_state(state: &mut EditorState, input_text: &str) {
     }
 }
 
-/// Helper: set up a rename with `input`, submit it, and assert the error.
+/// Set up a rename with `input`, submit it, and assert the error.
 fn assert_rename_rejects(name: &str, input: &str, expected: Option<&'static str>) {
     let mut state = make_editor_with_tree();
     setup_rename_state(&mut state, input);
@@ -172,7 +168,6 @@ fn assert_rename_rejects(name: &str, input: &str, expected: Option<&'static str>
 #[test]
 fn test_rename_validation() {
     const SEPARATOR: &str = "Name cannot contain path separators";
-    // (name, input, expected rejection)
     let cases = [
         ("empty", "   ", Some("Name cannot be empty")),
         ("slash", "foo/bar.rs", Some(SEPARATOR)),
@@ -217,16 +212,15 @@ fn test_rename_stale_generation_discarded() {
     state.file_tree.expanded_dirs.insert("src".to_string());
     state.rebuild_tree();
 
-    // A non-root path (src/main.rs), so RenameCompleted's staleness check — which
-    // only applies to a non-empty parent dir — is exercised.
+    // A non-root path, so RenameCompleted's staleness check (non-empty parent dir only) runs.
     let _ = state.update(EditorMessage::RenameRequested("src/main.rs".into()));
     if let Some(ModalKind::Rename(ref mut rt)) = state.active_modal {
         rt.input_text.set_text("lib.rs");
     }
     let _ = state.update(EditorMessage::RenameSubmit);
 
-    // A stale RenameCompleted (rename_gen mismatch) carrying dir_entries Ok(vec![]):
-    // if the guard fails, dir_entries["src"] is emptied and its children lost.
+    // A stale RenameCompleted carrying dir_entries Ok(vec![]): if the guard fails, the "src"
+    // children are lost.
     let task = state.update(EditorMessage::RenameCompleted {
         old_path: "src/main.rs".into(),
         new_path: "src/lib.rs".into(),
@@ -249,7 +243,7 @@ fn test_rename_stale_generation_discarded() {
     assert_eq!(state.selected_file, None);
 }
 
-/// The absolute helpers split paths into components, so a trailing base separator matches.
+/// The absolute helpers are component-wise: a trailing base separator matches.
 #[test]
 fn test_abs_path_helpers_are_component_wise() {
     assert!(is_within_abs("C:/ws/a.txt", "C:/ws/"));
@@ -326,10 +320,8 @@ fn make_editor_with_expanded_subdir() -> EditorState {
 
 #[test]
 fn test_forget_directory_prunes_path_descendants_and_root() {
-    // Phase 1: forgetting a subdirectory prunes it and its descendants while
-    // preserving the parent's state.
     let mut state = make_editor_with_expanded_subdir();
-    state.dir_generations.insert(String::new(), 9); // parent (root) gen must survive
+    state.dir_generations.insert(String::new(), 9); // the root gen must survive
     state.forget_directory("src");
 
     assert!(state.file_tree.expanded_dirs.is_empty());
@@ -359,8 +351,6 @@ fn test_forget_directory_prunes_path_descendants_and_root() {
             .any(|(p, _)| p == "src")
     );
 
-    // Phase 2: forgetting the root clears the whole tree, including the surviving
-    // root listing and the absolute-path-keyed caches under the workspace.
     state
         .file_mtimes
         .insert("/tmp/Cargo.toml".to_string(), std::time::SystemTime::now());
@@ -389,10 +379,9 @@ fn test_forget_directory_prunes_path_descendants_and_root() {
 
 #[test]
 fn test_confirm_delete_dir_defers_prune_until_success() {
-    // ConfirmDelete starts remove_dir_all but must NOT prune yet: a failed delete
-    // (e.g. permission denied) must leave the tree intact. The prune happens in
-    // DirDeleted, so an untouched tree at delete-start is the testable proxy for the
-    // failure path (the async task does not run in tests).
+    // ConfirmDelete starts remove_dir_all but must NOT prune yet: a failed delete must leave the
+    // tree intact. The prune happens in DirDeleted, so an untouched tree at delete-start is the
+    // proxy for the failure path.
     let mut state = make_editor_with_expanded_subdir();
     state.active_modal = Some(ModalKind::DeleteConfirm(DeleteConfirmTarget {
         path: "src".to_string(),
@@ -403,7 +392,7 @@ fn test_confirm_delete_dir_defers_prune_until_success() {
 
     let _ = state.update(EditorMessage::ConfirmDelete);
 
-    // Modal closed, but all tree/cache state survives the delete-start.
+    // Modal closed, all tree/cache state survives.
     assert!(state.active_modal.is_none());
     assert!(state.file_tree.expanded_dirs.contains("src"));
     assert!(state.file_tree.expanded_dirs.contains("src/sub"));
@@ -414,7 +403,6 @@ fn test_confirm_delete_dir_defers_prune_until_success() {
     assert!(state.file_mtimes.contains_key("/tmp/src/main.rs"));
     assert!(state.file_generations.contains_key("/tmp/src/main.rs"));
 
-    // No orphaned parent generation: the slot is registered only on DirDeleted.
     assert!(!state.dir_generations.contains_key(""));
     assert_eq!(state.dir_generations.len(), 2); // fixture: "src" and "src/sub"
 }
@@ -439,7 +427,7 @@ fn find_in_tree<'a>(nodes: &'a [widgets::TreeNode], path: &str) -> Option<&'a wi
 fn test_ignore_dimming_survives_collapse_and_expand() {
     let dir = tempfile::tempdir().expect("create temp dir");
     let ws = dir.path();
-    // Dummy `.git` dir so `require_git` is satisfied — no `git init` needed.
+    // A dummy `.git` satisfies `require_git` — no `git init` needed.
     std::fs::create_dir(ws.join(".git")).unwrap();
     std::fs::write(ws.join(".gitignore"), "secret/\n").unwrap();
     std::fs::create_dir(ws.join("secret")).unwrap();
@@ -462,7 +450,6 @@ fn test_ignore_dimming_survives_collapse_and_expand() {
         vec![fs_entry("hidden.txt", "secret/hidden.txt", false)],
     );
 
-    // Expanded tree: secret dir fully populated and stamped.
     let expanded = HashSet::from(["secret".to_string()]);
     let mut nodes = build_hierarchical_tree(&dir_entries, &expanded, "");
     stamp_ignored_nodes(&mut nodes, &mut matcher);
@@ -470,13 +457,11 @@ fn test_ignore_dimming_survives_collapse_and_expand() {
     assert!(find_node(&nodes, "secret/hidden.txt").ignored);
     assert!(!find_node(&nodes, "visible.txt").ignored);
 
-    // Collapse path (raw rebuild, no visible-list rebuild): dimming survives.
     let collapsed = HashSet::new();
     let mut nodes = build_hierarchical_tree(&dir_entries, &collapsed, "");
     stamp_ignored_nodes(&mut nodes, &mut matcher);
     assert!(find_node(&nodes, "secret").ignored);
 
-    // Re-expand: children come back and are still dimmed.
     let mut nodes = build_hierarchical_tree(&dir_entries, &expanded, "");
     stamp_ignored_nodes(&mut nodes, &mut matcher);
     assert!(find_node(&nodes, "secret").ignored);
@@ -491,9 +476,6 @@ fn test_matcher_covers_subdirectory_of_repo() {
     std::fs::create_dir(root.join("sub")).unwrap();
     std::fs::write(root.join("sub/hidden.txt"), "x").unwrap();
     std::fs::write(root.join("sub/kept.txt"), "x").unwrap();
-    // A root-level gitignore rule that targets the sub workspace applies to a
-    // subdirectory-of-repo workspace even though the workspace's matcher root
-    // is `sub` (parents default).
     std::fs::write(root.join(".gitignore"), "sub/hidden.txt\n").unwrap();
 
     let ws = root.join("sub");
@@ -507,7 +489,7 @@ fn test_matcher_covers_subdirectory_of_repo() {
         "a non-matching file should not be ignored"
     );
 
-    // Without a `.git` dir in the ancestry, nothing is dimmed (require_git).
+    // No `.git` in the ancestry means nothing is dimmed (require_git).
     std::fs::remove_dir_all(root.join(".git")).unwrap();
     let mut matcher = build_ignore_matcher(&ws).unwrap();
     assert!(
@@ -516,7 +498,7 @@ fn test_matcher_covers_subdirectory_of_repo() {
     );
 }
 
-/// Bump a file's mtime by rewriting it after a pause for coarse timestamps.
+/// Rewrite the file after a pause, for coarse mtimes.
 fn bump_file_mtime(path: &Path) {
     std::thread::sleep(Duration::from_millis(20));
     std::fs::write(path, "changed\n").unwrap();
@@ -544,12 +526,11 @@ fn test_git_status_update_re_latches_mtimes() {
     let ws = dir.path();
     let index = ws.join(".git").join("index");
 
-    // First probe latches the baseline without triggering a refresh.
     let _ = state.update(EditorMessage::CheckGitDirty);
     assert!(!state.git_status_loading);
     assert!(state.git_dirty_mtimes.is_some());
 
-    // Staging grew: bump `.git/index` mtime to a distinct value.
+    // Staging grew: a distinct `.git/index` mtime.
     bump_file_mtime(&index);
     let _ = state.update(EditorMessage::CheckGitDirty);
     assert!(
@@ -557,7 +538,6 @@ fn test_git_status_update_re_latches_mtimes() {
         "an index mtime change must request a git-status refresh"
     );
 
-    // The refresh resolves via the existing GitState → GitStatusUpdated forward.
     let mut statuses = HashMap::new();
     statuses.insert("src/main.rs".to_string(), GitFileStatus::Modified);
     let _ = state.update(EditorMessage::GitStatusUpdated {
@@ -570,8 +550,8 @@ fn test_git_status_update_re_latches_mtimes() {
         "GitStatusUpdated clears the guard"
     );
 
-    // The GitStatusUpdated handler re-latched the (now-changed) mtimes, so a
-    // subsequent probe sees no delta and must NOT re-trigger (loop prevented).
+    // The handler re-latched the changed mtimes, so the next probe sees no delta and must not
+    // re-trigger.
     let _ = state.update(EditorMessage::CheckGitDirty);
     assert!(
         !state.git_status_loading,

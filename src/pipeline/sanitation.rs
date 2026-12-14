@@ -21,9 +21,8 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
     dispatch_sanitation(ticket, ws, &job_id).await;
 }
 
-/// Transition a ticket to Done without writing a comment row, and delete any launched phase
-/// jobs. Git-related Done cases (no git, not a repo, clean tree) use this so the fallback stays
-/// silent in ticket history; `reason` keeps the cause in the log.
+/// Done without a comment row, deleting any launched phase jobs: the git fallbacks stay silent in
+/// ticket history.
 async fn transition_ticket_to_done_no_comment(ticket: &Ticket, source: TicketPhase, reason: &str) {
     if matches!(
         with_comment_and_transition(
@@ -45,8 +44,7 @@ async fn transition_ticket_to_done_no_comment(ticket: &Ticket, source: TicketPha
     }
 }
 
-/// Why the workspace has no usable repository — git not installed, or the root not a repo — or
-/// `None` when it has one. Both halves are the precondition for every git read and the commit.
+/// Why there is no usable repository — git missing, or the root not a repo — or `None`.
 async fn missing_repo_reason(ws: &Workspace) -> Option<&'static str> {
     if !crate::git::commands::git_is_installed().await {
         return Some("Git not installed — moving to Done without commit");
@@ -61,13 +59,8 @@ fn commit_message(ticket: &Ticket) -> String {
     format!("{}{}", ticket.label.commit_prefix(), ticket.title)
 }
 
-/// Shared sanitation finalize tail: clear the implementation roster and finalize the ticket at
-/// Done via its git status. A Done transition that declines — the ticket was moved externally,
-/// or the transition errored — is not a round failure.
-///
-/// `Err` carries the full failure chain (including the git process output) when the repository
-/// state could not be read or the commit failed; the caller stops the round. `Ok(())` means the
-/// finalize ran to its end.
+/// Clear the roster, then finalize at Done from the git status. A declining transition is not a
+/// round failure; `Err` carries the full chain.
 async fn finalize_sanitation_ticket(
     ticket: &Ticket,
     ws: &Workspace,
@@ -97,8 +90,8 @@ async fn finalize_sanitation_ticket(
 
     match crate::git::commands::run_git_commit(ws.as_path(), &commit_message(ticket)).await {
         Ok(commit_info) => {
-            // A pipeline auto-commit is a ref-only change the file watcher never reports, so
-            // notify the GUI to refresh the footer instead of waiting for the remote timer.
+            // A pipeline auto-commit is a ref-only change the watcher never reports: tell the GUI
+            // footer.
             crate::git::commands::notify_git_commit(ws.as_path());
             finalize_commit_and_transition(ticket, commit_info, phase).await;
             Ok(())
@@ -107,19 +100,16 @@ async fn finalize_sanitation_ticket(
     }
 }
 
-/// The round's tail: finalize the ticket at Done, or stop the round when the repository state
-/// could not be read or the commit failed — a round that cannot finish must never leave its
-/// phase job behind for the puller to re-drive.
+/// Finalize at Done, or stop the round: one that cannot finish must never leave its phase job
+/// behind.
 async fn finish_or_stop(ticket: &Ticket, ws: &Workspace, job_id: &str) {
     if let Err(cause) = finalize_sanitation_ticket(ticket, ws, job_id).await {
         stop_sanitation_round(ticket, job_id, &cause).await;
     }
 }
 
-/// Stop a sanitation round that could not finish: the full cause in the log and in the Manager
-/// notice, the workspace frozen, the phase job deleted. The ticket stays in `InSanitation` and
-/// the round re-drives on unpause — in the same session, so it may go back to development
-/// instead of straight to the commit. This death has its own notice and gains no second one.
+/// Stop a round that could not finish: the cause logged and noticed, the workspace frozen, the
+/// phase job deleted; the ticket re-drives on unpause.
 async fn stop_sanitation_round(ticket: &Ticket, job_id: &str, cause: &str) {
     error!(
         ticket = %ticket.id,
@@ -138,10 +128,8 @@ async fn stop_sanitation_round(ticket: &Ticket, job_id: &str, cause: &str) {
     .await;
 }
 
-/// A sanitation round that died without a usable verdict: the agent never answered, or its verdict
-/// could not be read. The cut-short flag is read BEFORE the reset — the reset's own cancellation of
-/// this round must not turn a failure into the cancellation it looks like afterwards — and only a
-/// genuine death is reported.
+/// A round that died without a usable verdict: the cut-short flag is read BEFORE the reset, whose
+/// own cancellation must not turn a failure into a cancellation.
 async fn reset_sanitation_attempt(
     ticket: &Ticket,
     agent: &Agent,
@@ -159,8 +147,7 @@ async fn reset_sanitation_attempt(
     reset_phase_attempt(ticket, TicketPhase::InSanitation, job_id, death).await;
 }
 
-/// After a successful `git commit`, persist the metadata and transition the ticket to Done
-/// atomically.
+/// After a successful `git commit`: persist its metadata and move the ticket to Done in one tx.
 async fn finalize_commit_and_transition(
     ticket: &Ticket,
     commit_info: crate::git::commands::CommitInfo,
@@ -205,8 +192,8 @@ async fn finalize_commit_and_transition(
     }
 }
 
-/// The sanitation post-run tail. `role_name` is the custom role that staffs the stage, which the
-/// pass comment is written beside; `None` for the shipped sanitation agent.
+/// `role_name` is the custom role staffing the stage, written beside the pass comment; `None` for
+/// the shipped agent.
 pub(crate) async fn finalize_sanitation_stage(
     ticket: &Ticket,
     agent: &mut Agent,
@@ -227,7 +214,6 @@ pub(crate) async fn finalize_sanitation_stage(
     {
         return;
     }
-    // A cooperative pause-freeze (only possible with no agent response) leaves the job in place.
     if paused {
         pause_freezing(ticket, job_id).await;
         return;
@@ -279,28 +265,27 @@ pub(crate) async fn finalize_sanitation_stage(
 }
 
 async fn dispatch_sanitation(ticket: Arc<Ticket>, ws: Workspace, job_id: &str) {
-    // Sanitation has no slot: it always runs the shipped sanitation role, and its role edits the
-    // tree, so another editor holding the folder still makes the stage wait for a later tick.
+    // No slot: the stage runs the shipped sanitation role, which edits the tree, so another
+    // editor's folder makes it wait.
     let Some(staffed) = super::fixed_staffing(&ws, &ticket.id, TicketPhase::InSanitation) else {
         return;
     };
     let untracked_files = match list_new_or_untracked_files(ws.as_path()).await {
         Ok(files) if files.is_empty() => {
-            // No new/untracked files — skip the sanitation agent and commit straight to Done (no
-            // bounce budget consumed). The skip is silent in ticket history.
+            // No new/untracked files — commit straight to Done without the agent, no bounce budget.
             finish_or_stop(&ticket, &ws, job_id).await;
             return;
         }
         Ok(files) => files.join("\n"),
         Err(e) => {
             let Some(reason) = missing_repo_reason(&ws).await else {
-                // A genuine repository-state read failure: stop the round rather than let the
-                // agent inspect a placeholder list and commit the tree uninspected.
+                // A genuine read failure: stop the round rather than let the agent inspect a
+                // placeholder list.
                 stop_sanitation_round(&ticket, job_id, &format!("{e:#}")).await;
                 return;
             };
-            // No usable repository: the agent round proceeds without a file list and the
-            // finalize moves the ticket to Done without a commit.
+            // No usable repository: the round proceeds without a file list, and Done comes without
+            // a commit.
             warn!(
                 ticket = %ticket.id,
                 error = %e,

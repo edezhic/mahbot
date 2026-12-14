@@ -1,19 +1,14 @@
-//! Library crate for mahbot.
-//!
-//! The binary (`main.rs`) uses the same module tree. This crate root
-//! provides the public API for both the dashboard and background agent dispatch.
+//! Library crate for mahbot — the module tree shared with the binary (`main.rs`).
 
 #![warn(clippy::pedantic)]
-// Computing the layout of one large async block — the analyze tool's executor — exceeds the default
-// query depth; the compiler's own diagnostic asks for 256, and a crate-level attribute is the only
-// place the setting has a home. Lower it only together with a restructure of that block.
+// The analyze tool's one large async block needs query depth 256 (the compiler's own figure); a
+// crate-level attribute is its only home. Lower it only with a restructure of that block.
 #![recursion_limit = "256"]
 #![allow(
     clippy::missing_errors_doc,
     clippy::missing_panics_doc,
     clippy::doc_markdown,
-    // `assert!(x.is_empty())` is the clearer form; the lint's rewrite spells the
-    // empty value out as `[] as [T; 0]`.
+    // `assert!(x.is_empty())` reads better; the lint's rewrite spells out `[] as [T; 0]`.
     clippy::assert_is_empty
 )]
 
@@ -27,7 +22,7 @@ pub(crate) mod custom_role;
 pub mod jobs;
 // Branch lifecycle for custom roles and worker branches.
 pub(crate) mod launch;
-// The `extract` schema of `send`: the answer comes back as JSON matching it.
+// `send`'s extract schema: the answer returns as JSON matching it.
 pub(crate) mod extract;
 // `mahbot ask`: one conversation, one answer, from the command line.
 pub(crate) mod ask;
@@ -35,25 +30,25 @@ pub(crate) mod ask;
 // Where parallel participants' answers are merged into one verdict.
 pub(crate) mod consensus;
 // Tickets from backlog to done: claim, dispatch, bounce handling, pause, and the notice that tells
-// a workspace's Manager why a stage's technical death stopped it.
+// a Manager why a stage's technical death stopped it.
 pub mod pipeline;
 
-// Git wrappers and diff parsing for the worktree checks, the dashboard and nightly runs, plus the
-// classification of a failed pull, push or destination probe.
+// Git wrappers and diff parsing for the worktree checks, the dashboard and nightly runs; failed
+// pull/push/destination probes classified.
 pub(crate) mod git;
 // Conversation persistence: the in-memory session, its store, the transcript snapshots.
 pub mod session;
-// The account row, its channel bindings and the per-channel policy for what a binding may be.
+// The account row, its channel bindings, and the per-channel policy for a binding.
 pub mod users;
 // Workspace records, discovery and analysis, and the editor's open tabs.
 pub mod workspace;
-// The per-workspace profile: who staffs the staffable stages, and what verification judges by.
+// The per-workspace profile: who staffs the staffable stages, what verification judges by.
 pub(crate) mod workspace_profile;
-// Why a run stopped — one vocabulary — and the one place a run's stop is owned.
+// Why a run stopped, and the one place a run's stop is owned.
 pub(crate) mod stop;
 // Which agent the product is talking to: one type, one formatter, one parse.
 pub(crate) mod address;
-// What became of one piece of work handed to an agent: the one outcome vocabulary.
+// What became of a piece of work handed to an agent: the one outcome vocabulary.
 pub(crate) mod outcome;
 // What one agent invocation works for: its ticket, round, run, launch, chain step or plain turn.
 pub(crate) mod work_unit;
@@ -63,44 +58,40 @@ pub mod workspace_index;
 // Every agent-callable tool.
 pub mod tools;
 
-// The one converter every document read passes through: the engine's reading, in the shape the
-// product's tool answers with.
+// The one converter every document read passes through: the engine's reading in the tool answer's
+// shape.
 pub(crate) mod document;
 
-// The staging root where a surface puts the files one inbound message owns, and the only place the
-// product may read, copy and delete on that message's behalf.
+// The staging root one inbound message's files live under, and the only place they may be touched.
 pub mod staging;
 
-// The product's own ffmpeg and ffprobe, never the owner's copy: probing, frames, and the
-// conversion of a recording to the form the recogniser takes.
+// The product's own ffmpeg and ffprobe, never the owner's copy: probing, frames, conversion for the
+// recogniser.
 pub mod ffmpeg;
-// What a video or a recording says: frames as pictures of four, a timestamped transcript, sound
-// labels, and the one timeline a model reads them as.
+// What a video or recording says: frames as pictures of four, a timestamped transcript, sound
+// labels, one timeline.
 pub(crate) mod media;
 // HyperFrames, the HTML renderer: installed by the managed bun, run with its own browser.
 pub mod hyperframes;
-// PhotoCraft, the vendor's headless image editor: the product's managed copy and the chain
-// runner that drives it.
+// PhotoCraft, the vendor's headless image editor: the managed copy and the chain runner.
 pub mod photocraft;
 
 // A standalone benchmark for OpenRouter models, run outside the product.
 pub mod bench_openrouter;
 // Model providers: the OpenAI-compatible client, reasoning replay, error classes, and provider
-// selection — the per-model priority list the product pins one provider from per conversation.
+// selection (the per-model priority list pinned per conversation).
 pub mod providers;
 // The single retry authority for LLM calls: attempt schedules and backoff.
 pub(crate) mod retry;
 
-// The message plane: the copyable channel interface (the `Channel` trait and the services a
-// channel is handed), the product's answers to it, the generic lifecycle that serves a transport by
-// name and the one composition root that names one, the transports that implement it, and the
-// middle that carries a message between a transport, the stores and the GUI.
+// The message plane: the `Channel` trait and its services, the product's answers, the lifecycle and
+// composition root that name a transport, the transports, and the middle that carries a message.
 pub mod channels;
-// The intake ledger: the product's durable record of what a channel's inbound stream handed over,
-// addressed by channel name so a second channel calls the same operations.
+// The intake ledger: a durable record of what a channel's inbound stream handed over, addressed by
+// channel name.
 pub(crate) mod intake_ledger;
-// The self-hosted Telegram Bot API server: a product service a transport is served from, with its
-// own release stream, supervisor and migration journal. Not part of the channel.
+// The self-hosted Telegram Bot API server: a service a transport is served from, with its own
+// release stream, supervisor and migration journal.
 pub mod telegram_bot_api;
 
 // The `config_kv` and model-routing rows in the domain store.
@@ -128,8 +119,8 @@ pub mod gui;
 pub(crate) mod onboarding;
 // The one setup path: the terminal command's credentials, bot token and owner, in one run.
 pub(crate) mod setup;
-// The product's settings, changeable without a window: the one surface behind the config tool and
-// the command line.
+// The product's settings, changeable without a window: one surface behind the config tool and the
+// command line.
 pub(crate) mod settings;
 // A broadcast that tells the dashboard an in-memory registry changed.
 pub(crate) mod runtime_events;
@@ -145,11 +136,9 @@ pub mod cli;
 // Loading and substitution for the embedded prompt assets.
 pub(crate) mod prompt;
 
-// The microphone-to-meaning stack: capture, the voice command pipeline, the wake word, and the
-// machine's audio output.
+// The microphone-to-meaning stack: capture, the voice pipeline, the wake word, the audio output.
 pub mod audio;
-// The product's own speech engines on every platform: recognition, spoken replies, and the
-// machine-wide model set both read.
+// The product's own speech engines: recognition, spoken replies, and the model set both read.
 pub(crate) mod speech;
 // The `mahbot audio` command line: a recording into text, text into a spoken file.
 pub(crate) mod audio_cli;
@@ -168,8 +157,8 @@ pub mod config;
 pub mod disk_notice;
 // A guest assistant's report of a capability its user needed and the guest toolset lacks.
 pub(crate) mod guest_report;
-// The nightly memory inventory: an assistant whose memory has grown past the tidy trigger is
-// asked to organise it, well before the render ceiling starts cutting it.
+// The nightly memory inventory: an assistant past the tidy trigger is asked to organise its memory
+// before the render ceiling cuts it.
 pub mod memory_inventory;
 // Asking the OS not to throttle a daemon whose window is never visible.
 pub mod power;
@@ -189,8 +178,7 @@ pub mod panic_record;
 pub mod trace;
 // Ownership of the daemon's private temp directory, from creation to cleanup.
 pub mod temp;
-// Who is at the computer right now: the machine-wide active/absent state and its
-// input reader.
+// Who is at the computer right now: the machine-wide active/absent state and its input reader.
 pub(crate) mod user_activity;
 
 // The cancel action behind the `analyze` tool, confined to the caller's own runs.
@@ -203,30 +191,26 @@ pub mod research_cleanup;
 // Shared helpers: HTTP and TLS, locking, paths, managed binaries, media markers, fixtures.
 pub mod util;
 
-/// Hidden grep-engine subcommand entry (dispatched from `main()` before the
-/// instance lock; the shell tool's transparent grep interception rewrites
-/// served invocations to this subcommand of the current binary).
+/// Hidden grep-engine entry, dispatched from `main()` before the instance lock; the shell tool's
+/// grep interception rewrites served invocations to this subcommand of the current binary.
 pub use tools::shell::grep_engine::run_engine as run_grep_engine;
 
-/// `mahbot audio` subcommand entry (dispatched from `main()` before the instance
-/// lock — the speech engine's file-into-text and text-into-file operations,
-/// neither of which needs the running product).
+/// `mahbot audio` entry, dispatched before the instance lock: neither operation needs the product.
 pub use audio_cli::run as run_audio_cli;
 
-/// `mahbot chrome` subcommand entry (dispatched from `main()` before the
-/// instance lock — browser automation that runs alongside the daemon).
+/// `mahbot chrome` entry, dispatched before the instance lock.
 pub use chrome::cli::run_cli as run_chrome_cli;
 
-/// The speech model integrity check, run once per start as a background task.
+/// The speech model integrity check, run once per start in the background.
 pub use speech::verify_models_once as verify_speech_models_once;
 
-/// The recognition model set's background fetch, run at every start as a background task.
+/// The recognition model set's background fetch, run at every start.
 pub use speech::prefetch_recognition as prefetch_speech_models;
 
 /// The speech engine idle release, run as a background task.
 pub use speech::run_idle_release as run_speech_idle_release;
 
-/// Pins the speech engines' transcription switches; called from `main()` before any thread exists.
+/// Pins the speech engines' transcription switches, before any thread exists.
 pub use speech::pin_environment as pin_speech_environment;
 
 use async_trait::async_trait;
@@ -237,8 +221,7 @@ use tokio::sync::broadcast;
 
 use crate::session::Session;
 
-/// Discovered diagnostic commands for a workspace; `None` means the tooling was
-/// not detected.
+/// Discovered diagnostic commands; `None` means the tooling was not detected.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct DiagnosticsCommands {
     pub format: Option<String>,
@@ -251,10 +234,10 @@ pub(crate) struct DiagnosticsCommands {
 }
 
 impl DiagnosticsCommands {
-    /// Number of command categories (must match the array length in [`Self::commands`]).
+    /// Must match the array length in [`Self::commands`].
     pub const COMMAND_COUNT: usize = 7;
 
-    /// Label of the `unit-test` slot. Spelled once so the label list and [`Self::commands`] cannot
+    /// Label of the `unit-test` slot, spelled once so the label list and [`Self::commands`] cannot
     /// drift.
     pub(crate) const UNIT_TEST_LABEL: &str = "unit-test";
 
@@ -268,7 +251,7 @@ impl DiagnosticsCommands {
         Self::UNIT_TEST_LABEL,
     ];
 
-    /// Ordered iterator of (label, command) pairs. `None` entries are undiscovered — skipped.
+    /// Ordered iterator of (label, command) pairs; `None` entries are undiscovered and skipped.
     #[must_use]
     pub fn commands(&self) -> [(&'static str, Option<&str>); Self::COMMAND_COUNT] {
         [
@@ -282,8 +265,8 @@ impl DiagnosticsCommands {
         ]
     }
 
-    /// Build `DiagnosticsCommands` from an array of edit buffers (same ordering as
-    /// [`Self::commands`]). Empty strings become `None`
+    /// Build from an array of edit buffers (same ordering as [`Self::commands`]); empty strings
+    /// become `None`.
     #[must_use]
     pub fn from_buffers(buffers: &[String; Self::COMMAND_COUNT]) -> Self {
         Self {
@@ -303,21 +286,21 @@ impl DiagnosticsCommands {
     }
 }
 
-/// Lifecycle status of a workspace, mirroring the `status` TEXT column in the
-/// workspaces table; conversion to/from strings happens at the DB boundary only.
+/// Lifecycle status of a workspace, mirroring the `status` column; string conversion happens at the
+/// DB boundary only.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Default, strum::Display, strum::EnumString,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum WorkspaceStatus {
-    /// Managed workspace added but discovery has not started.
+    /// Added but discovery has not started.
     #[default]
     Pending,
     Analyzing,
-    /// Discovery completed successfully — workspace is operational.
+    /// Discovery completed — the workspace is operational.
     Ready,
-    /// Discovery failed — workspace cannot be used.
+    /// Discovery failed — the workspace cannot be used.
     Failed,
 }
 
@@ -326,32 +309,25 @@ pub struct Workspace {
     pub name: String,
     pub path: String,
     pub status: WorkspaceStatus,
-    /// Gates the maintainer loop: disabling maintenance cancels a running maintainer outright,
-    /// where [`Self::paused`] is cooperative. Persisted with a `DEFAULT 0` schema default.
+    /// Gates the maintainer loop: disabling it cancels a running maintainer, where [`Self::paused`]
+    /// is cooperative.
     pub maintenance_enabled: bool,
-    /// A strict freeze: no pipeline stage advances — including the dispatcher finalizers — and
-    /// every round the workspace holds on a ticket stops at its next LLM round boundary until manual
-    /// resume (no cancel token is fired, so a round in flight finishes its turn first). Set
-    /// automatically on technical failures, and by a `mahbot paused` launch, so queued tickets
-    /// aren't claimed and don't cascade; lifted by the normal unpause path. It is wider than the
-    /// folder's single-writer hold: the reading analysis and verification stages stop too, where a
-    /// launch, a chain step and the maintainer stop as well. Reading outside a ticket is outside it:
-    /// a discovery pass, the `analyze` tool's rounds and a research run's analysts neither hold the
-    /// folder nor stop on a freeze, so the workspace's `status` — not this flag — is what holds the
-    /// ticket pipeline out while the first discovery has not run. The Manager's own triage is
-    /// exempt, so the notice that explains the pause stays deliverable. The pipeline, a launch, an
-    /// agent's own run start, the verification's project commands and the maintainer all ask this
-    /// one flag.
+    /// A strict freeze: no stage advances and every round stops at its next LLM round boundary
+    /// until manual resume (nothing in flight is cancelled). Set on technical failures and by a
+    /// `mahbot paused` launch. The Manager's triage is exempt so the notice explaining the pause
+    /// still lands. Reading outside a ticket — a discovery pass, the `analyze` tool, a research
+    /// run — is outside it: the workspace's `status`, not this flag, holds the pipeline out until
+    /// the first discovery has run.
     pub paused: bool,
     /// RFC 3339 timestamp of the last completed maintainer run; `None` means never.
     pub maintainer_last_run_at: Option<String>,
     /// JSON blob of discovered dev commands; `None` before the first discovery run.
     pub diagnostics: Option<String>,
-    /// The git HEAD commit captured after the last successful discovery, read by the
-    /// nightly re-analysis check; `None` if not a git repository or no commits.
+    /// The git HEAD captured after the last successful discovery, read by the nightly re-analysis
+    /// check.
     pub last_analyzed_commit: Option<String>,
     /// Whether the owner has accepted this workspace's profile. An unconfirmed profile stops the
-    /// pipeline; the migration confirms every workspace that predates the profile.
+    /// pipeline; the migration confirms every pre-existing workspace.
     pub profile_confirmed: bool,
     /// The profile fields the owner customised, as JSON; `None` follows every default.
     pub profile: Option<String>,
@@ -383,8 +359,8 @@ impl Workspace {
         Path::new(&self.path)
     }
 
-    /// A minimal Workspace from a filesystem path, named after its last component.
-    /// Used by test helpers, personal workspaces and as the not-found fallback.
+    /// A minimal workspace from a filesystem path, named after its last component; also the
+    /// not-found fallback.
     #[must_use]
     pub fn from_path(path: &Path) -> Self {
         let stored = stored_workspace_path(path);
@@ -395,17 +371,13 @@ impl Workspace {
         }
     }
 
-    /// Return a human-readable display name derived from the workspace path.
-    ///
-    /// Uses the last path component (directory name).
     #[must_use]
     pub fn display_name(&self) -> String {
         last_path_component(self.as_path())
     }
 
-    /// A per-run workspace (research run roots, the temp cleaner, targeted
-    /// delegation rounds). `name` becomes the search-engine registry key (e.g. the
-    /// research `job_id`); it has no `workspaces` row and lives as long as its run.
+    /// A per-run workspace (research roots, the temp cleaner, delegation rounds): no `workspaces`
+    /// row, and `name` is the search-engine registry key.
     #[must_use]
     pub fn ephemeral_run(name: &str, path: &Path) -> Self {
         Self {
@@ -416,11 +388,8 @@ impl Workspace {
     }
 }
 
-/// The path a [`Workspace`] built from a filesystem path stores: canonicalized, so
-/// containment stays correct even when the base is behind a symlink (`/tmp` →
-/// `/private/tmp` on macOS), with the platform's verbatim prefix dropped (see
-/// [`crate::util::strip_verbatim_prefix`]). Falls back to the raw path when the
-/// directory does not exist yet.
+/// The path a [`Workspace`] built from a filesystem path stores: canonicalized so containment
+/// survives a symlinked base (`/tmp` → `/private/tmp`), or the raw path when it does not exist yet.
 pub(crate) fn stored_workspace_path(path: &Path) -> PathBuf {
     crate::util::with_block_in_place(|| {
         std::fs::canonicalize(path).map_or_else(
@@ -462,9 +431,8 @@ pub(crate) fn generate_suffix() -> String {
     generate_nanoid(6)
 }
 
-/// Whether `s` has the shape [`generate_suffix`] produces — the length and the alphabet, which is
-/// what lets an id family tell its generated segment from a hand-written one. A shape test, not a
-/// validity check: the alphabet includes `_` and `-`.
+/// Whether `s` has the shape [`generate_suffix`] produces, so an id family can tell its generated
+/// segment from a hand-written one. A shape test, not a validity check.
 #[must_use]
 pub(crate) fn is_generated_suffix(s: &str) -> bool {
     s.len() == 6 && s.bytes().all(|b| NANOID_ALPHABET.contains(&b))
@@ -475,31 +443,26 @@ pub(crate) fn is_generated_suffix(s: &str) -> bool {
 pub enum ChatDirection {
     User,
     Agent,
-    /// Inserted when a user clears their session; rendered as a labelled rule.
     Divider,
 }
 
-/// A chat event broadcast to GUI subscribers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ChatEvent {
-    /// A complete chat message (user or agent).
     Message {
         message_id: String,
         user_name: String,
         content: String,
         direction: ChatDirection,
-        /// ISO-8601.
         timestamp: String,
         channel: String,
         agent_role: Option<String>,
         workspace: String,
-        /// Optional ID the GUI sender generated (via `ChannelMessage::optimistic_id`) so the Home
-        /// page can replace its optimistic message with the confirmed one.
+        /// Optional ID the GUI sender generated, so the Home page can replace its optimistic
+        /// message.
         optimistic_id: Option<String>,
         #[serde(default)]
         reply_reference: Option<crate::channels::ReplyReference>,
     },
-    /// Typing indicator event.
     Typing {
         user_name: String,
         is_typing: bool,
@@ -507,17 +470,15 @@ pub enum ChatEvent {
     },
 }
 
-/// Global broadcast for live chat events in the GUI, set by `init_message_pipeline`.
-/// Capacity 256 keeps `Lagged` errors out of burst scenarios.
+/// Global broadcast for live chat events in the GUI; capacity 256 keeps `Lagged` errors out of
+/// burst scenarios.
 pub static CHAT_BROADCAST: OnceLock<broadcast::Sender<ChatEvent>> = OnceLock::new();
 
-/// Global sender for the pipeline message channel, set by `init_message_pipeline`;
-/// `GuiChannel::listen()` forwards GUI-originated messages through it.
+/// Global sender for the pipeline message channel, set by `init_message_pipeline`.
 pub static MESSAGE_TX: OnceLock<tokio::sync::mpsc::Sender<channels::ChannelMessage>> =
     OnceLock::new();
 
-/// Global sender for GUI-to-channel messages: the Iced UI pushes `ChannelMessage`
-/// values here and `GuiChannel::listen()` drains them into the pipeline.
+/// Global sender for GUI-to-channel messages, drained by `GuiChannel::listen()` into the pipeline.
 pub static GUI_MESSAGE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<channels::ChannelMessage>> =
     OnceLock::new();
 
@@ -549,110 +510,84 @@ pub enum Role {
     Custom,
 }
 
-/// A launch: one continuable branch of a custom role, or a worker branch. For a custom
-/// role it carries the authorial definition as it stood when the launch was created — a
-/// later edit of the record takes effect on the NEXT launch — for a worker branch the
-/// definition fields are empty.
-///
-/// A field this build does not know makes the envelope unreadable rather than silently dropped,
-/// so a launch that carried a schema never comes back as an ordinary one returning prose.
+/// A launch: one continuable branch of a custom role, or a worker branch. It carries the role's
+/// authorial definition as it stood at launch, so a later edit takes effect on the next launch. A
+/// field this build does not know makes the envelope unreadable rather than silently dropped.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {
     /// `custom` for an administrator-defined role, `worker` for a worker branch.
-    /// Envelopes stored before the field existed can only be custom-role launches.
     #[serde(default = "Launch::custom_role_default")]
     pub role: Role,
-    /// The custom role's name; empty for a worker branch.
     pub name: String,
-    /// The branch this launch continues; `None` for an unnamed branch (the record's
-    /// default branch or a one-off run).
+    /// The branch this launch continues; `None` for the record's default branch or a one-off run.
     #[serde(default)]
     pub identifier: Option<String>,
     /// The authorial prompt text, taken at launch; empty for a worker branch.
     pub prompt: String,
     /// The chosen subset of the admin Assistant's tools and custom-tool scripts
-    /// (`custom:<script>`), taken at launch; empty for a worker branch.
+    /// (`custom:<script>`), taken at launch.
     pub tools: Vec<String>,
-    /// The resolved session/branch address (`role_{name}`, `role_{name}:{id}`,
-    /// `rolerun_{name}:{suffix}` or `worker_{branch}`).
+    /// The resolved session/branch address (`role_{name}:{id}`, `rolerun_{name}:{suffix}` or
+    /// `worker_{branch}`).
     pub agent_id: String,
-    /// The conversation that asked for this launch's work, so the report returns into
-    /// that branch instead of the admin's Assistant. PER-LAUNCH: each use names its
-    /// asker, so a later use with a different asker overrides it; `None` for a launch
-    /// the owner or an automation started. Boxed because the asker itself holds a
-    /// [`crate::Launch`], and `#[serde(default)]` keeps older envelopes decodable.
+    /// The conversation that asked for this work, so the report returns there instead of the
+    /// admin's Assistant. Boxed because the asker itself holds a [`crate::Launch`].
     #[serde(default)]
     pub reply_to: Option<Box<crate::agent::message_router::Asker>>,
-    /// The chain this launch is a step of, when it is one: the remaining steps and the final
-    /// recipient, so a restart resumes the chain instead of delivering an intermediate answer.
-    /// `None` for every ordinary launch.
+    /// The chain this launch is a step of: the remaining steps and the final recipient, so a
+    /// restart resumes it. `None` for an ordinary launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<Box<crate::launch::Chain>>,
-    /// The JSON schema this launch's answer must come back as, when its caller asked for one
-    /// ([`crate::extract`]). It also rides the branch's conversation (`session_metadata.extract`),
-    /// so a turn resumed after a restart still knows what was asked of it.
+    /// The JSON schema this launch's answer must come back as ([`crate::extract`]); it also rides
+    /// `session_metadata.extract`, so a resumed turn still knows what was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract: Option<crate::extract::Extract>,
 }
 
 impl Launch {
-    /// The role of an envelope stored before the `role` field existed: only a
-    /// custom-role launch could have written one.
+    /// Envelopes stored before the `role` field existed can only be custom-role launches.
     fn custom_role_default() -> Role {
         Role::Custom
     }
 }
 
 impl Role {
-    /// The role a dispatched round belongs to: a round carrying a launch runs as the
-    /// launch's own role whatever the tool's construction role was — the launch is the
-    /// address authority, and the job row and result envelope must say so.
+    /// The role a dispatched round belongs to: the launch's own, whatever the tool's construction
+    /// role was — the job row and result envelope must say so.
     #[must_use]
     pub(crate) fn for_launch(self, launch: Option<&Launch>) -> Self {
         launch.map_or(self, |launch| launch.role)
     }
 
-    /// The owner's own assistant — the one role whose toolset, with admin rights, holds the
-    /// owner's `send` and with it the `for` and `extract` arguments. A guest's assistant is the same
-    /// role without `send` at all, which is why the admin check stays where the toolset is built:
-    /// [`crate::tools::send`] asks this for its arguments, and [`Self::tools`] asks it before
-    /// handing the `reference` tool the detail, so the argument and the detail it needs can never
-    /// diverge.
+    /// The owner's own assistant: the one role whose toolset, with admin rights, holds `send` and
+    /// its `for`/`extract` arguments. [`crate::tools::send`] and [`Self::tools`] both ask this.
     #[must_use]
     pub(crate) fn is_owner_assistant(self) -> bool {
         self == Role::Assistant
     }
 }
 
-/// One tool invocation's record, handed to the telemetry queue on session finalization.
 #[derive(Debug, Clone)]
 pub(crate) struct ToolCallRecord {
     pub tool_name: String,
-    /// Serialized arguments as JSON, capped for storage.
     pub arguments: String,
-    /// Execution duration in milliseconds.
     pub duration_ms: i64,
     pub success: bool,
-    /// Error message on failure (`None` on success).
     pub error_message: Option<String>,
 }
 
-/// The per-turn state the consumer loop and the post-delivery summarization gate read:
-/// [`Agent::work`] fills it, then the per-session consumer loop reads it once the turn is
-/// over (see [`crate::agent::Agent::maybe_summarize_after_delivery`]).
+/// The per-turn state the consumer loop and the post-delivery summarization gate read.
 #[derive(Default)]
 pub(crate) struct TurnState {
-    /// The turn settled previously dangling tool results — the trail a resume is
-    /// recovered from, which a compaction's retention window would drop.
+    /// The turn settled previously dangling tool results — the trail a resume is recovered from.
     pub(crate) settled_tool_results: bool,
-    /// An urgent message cut the turn: its session entry is the phrase alone, and the
-    /// consumer loop delivers nothing — no chat row, no channel message.
+    /// An urgent message cut the turn: nothing is delivered — no chat row, no channel message.
     pub(crate) interrupted: bool,
 }
 
-/// How a failed agent run was classified when it failed — the snapshot kept on
-/// [`Agent::run_failure`] so later process-global stops cannot reclassify it.
+/// How a failed agent run was classified at failure time, so a later process-global stop cannot
+/// reclassify it.
 #[derive(Clone, Copy)]
 pub(crate) enum RunFailure {
     /// A genuine technical failure (the pipeline reset/discard path).
@@ -662,82 +597,63 @@ pub(crate) enum RunFailure {
 }
 
 pub struct Agent {
-    /// Session persistence key, also the registry agent ID: direct-chat agents use
-    /// `{user}_{ws_name}_{role}` (or the deduped `{user}_personal:{role}`), stable
-    /// per user+workspace+role; sub-agents and ticket handlers use a fresh NanoID.
+    /// Session persistence key, also the registry agent ID: `{user}_{ws_name}_{role}`, or a fresh
+    /// NanoID for sub-agents and ticket handlers.
     #[expect(clippy::struct_field_names)]
     pub(crate) agent_id: String,
     role: Role,
-    /// The agent owns its session — every session method takes the key from
-    /// `self.agent_id`.
+    /// Keyed by `self.agent_id`.
     pub(crate) session: Session,
     workspace: Arc<crate::Workspace>,
     tools: Vec<Box<dyn crate::Tool>>,
-    /// Chrome sessions this run opened, closed through the browser's own extension.
     chrome_sessions: std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
     /// Cached tool specs — computed once from `tools` at construction time.
     pub(crate) tool_specs: Vec<ToolSpec>,
-    /// Everything that can stop this run — the cancel, the turn's interrupt and the workspace
-    /// pause — owned in one place and shared with the registry, whose sweeps fire it. See
-    /// [`crate::stop::Stop`].
+    /// Everything that can stop this run — the cancel, the interrupt and the workspace pause —
+    /// owned here and shared with the registry. See [`crate::stop::Stop`].
     pub(crate) stop: Arc<crate::stop::Stop>,
-    /// What this invocation works for — its ticket, analyze round, research run, launch, chain
-    /// step or plain turn. The one descriptor the session, the prompt, the registry card, the
-    /// ticket-scoped log columns and the tool attribution read.
+    /// What this invocation works for: the one descriptor the session, prompt, registry card, log
+    /// columns and tool attribution read.
     pub(crate) work: crate::work_unit::WorkUnit,
-    /// Generation counter from the agent registry, for safe deregistration in [`Drop`];
-    /// 0 means not registered (e.g. test agents).
+    /// Generation counter from the registry, for safe deregistration in [`Drop`]; 0 means
+    /// unregistered.
     generation: u64,
-    /// Per-call tool stats, enqueued for the log store on
-    /// [`Agent::finalize_session`] — silently lost if the agent is dropped first.
+    /// Per-call tool stats, enqueued for the log store on [`Agent::finalize_session`] — silently
+    /// lost if the agent is dropped first.
     tool_stats: std::sync::Mutex<Vec<crate::ToolCallRecord>>,
-    /// The user who triggered this run — tools route async sub-agent results back
-    /// through it.
+    /// The user who triggered this run — tools route async sub-agent results back through it.
     pub(crate) user_name: String,
     /// The channel origin (gui, voice, cli, or a transport's name) of the triggering message.
     pub(crate) channel: String,
-    /// The provider this run's model calls are pinned to; see [`crate::providers::selection`] for
-    /// when it moves. `Default` (no provider) until the turn starts.
+    /// The provider this run's model calls are pinned to; see [`crate::providers::selection`].
     pub(crate) provider: crate::providers::selection::ProviderSelection,
-    /// Mid-work messages (e.g. ticket comments): `llm_loop` drains this channel before
-    /// each LLM call and injects what it finds into the session history.
+    /// Mid-work messages (e.g. ticket comments), drained before each LLM call and injected into the
+    /// session history.
     pub(crate) incoming_rx:
         Option<tokio::sync::mpsc::UnboundedReceiver<crate::agent::message_router::AgentJob>>,
-    /// Round-fixed timestamp for the first user message, so parallel members send
-    /// byte-identical task messages.
+    /// Round-fixed timestamp for the first user message, so parallel members send byte-identical
+    /// task messages.
     pub(crate) round_ts: Option<String>,
-    /// Leader-stagger signal, fired after the agent's first LLM call completes (success
-    /// or failure, full retry budget) or when the leader bails at the phase gate before
-    /// any LLM call; `None` for non-leader members.
+    /// Leader-stagger signal, fired after the first LLM call (or when the leader bails at the phase
+    /// gate); `None` for non-leader members.
     pub(crate) first_call_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
-    /// Raw failure detail from the last run, set by [`crate::agent::run_agent`] on
-    /// error; `None` on success or cancellation (callers classify cancellation via the
-    /// cancel tokens).
+    /// Raw failure detail from the last run; `None` on success or cancellation.
     pub(crate) failure: Option<String>,
-    /// Typed provider failure classification, set alongside [`Self::failure`] when the
-    /// error chain carries a [`crate::retry::RetryExhausted`]; `None` for runtime
-    /// errors, cancellations and successes. Workspace discovery reads it to tell
-    /// provider-class failures (workspace returns to Pending) from genuine ones (Failed).
+    /// Typed provider failure classification, set with [`Self::failure`]; discovery reads it to
+    /// tell provider failures (back to Pending) from genuine ones (Failed).
     pub(crate) failure_class: Option<crate::retry::FailureClass>,
-    /// The attempts the failing call made before giving up, set alongside
-    /// [`Self::failure_class`] when the error chain carries a
-    /// [`crate::retry::RetryExhausted`]; `None` when the product cannot say.
+    /// The attempts the failing call made before giving up, set with [`Self::failure_class`].
     pub(crate) failure_attempts: Option<usize>,
-    /// The classification captured at failure time (not re-derived), so a later
-    /// process-global stop cannot reclassify the run; `None` on success.
+    /// The classification captured at failure time, never re-derived.
     pub(crate) run_failure: Option<RunFailure>,
     /// Whether the turn ended via a successful `sleep` call.
     pub(crate) sleep_ended: bool,
-    /// Whether this turn's user message was recorded. The turn's personal-workspace
-    /// change report rides that message, so a turn that recorded none must not advance
-    /// the folder's baseline — its changes stay pending for the next recorded message.
-    /// Read by [`crate::agent::run_agent`], set in [`crate::Agent::work`].
+    /// Whether this turn's user message was recorded. The personal-workspace change report rides
+    /// that message, so a turn that recorded none must not advance the folder's baseline.
     pub(crate) turn_recorded: bool,
     /// Per-turn state the consumer loop and the post-delivery gate read — see [`TurnState`].
     pub(crate) turn_state: TurnState,
-    /// Background shell sessions (Full shell roles only), force-killed on teardown
-    /// ([`Drop`]) — see [`crate::tools::shell::BackgroundSessions`]. Reachable from the
-    /// tool-batch context via [`crate::agent::CURRENT_TOOL_BACKGROUND_SESSIONS`].
+    /// Background shell sessions (Full shell roles only), force-killed on teardown ([`Drop`]).
     background_sessions: std::sync::Arc<crate::tools::shell::BackgroundSessions>,
 }
 
@@ -760,7 +676,6 @@ pub(crate) enum IssueGrade {
 }
 
 impl IssueGrade {
-    /// Lowercase label used in the rendered comment.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -771,24 +686,21 @@ impl IssueGrade {
     }
 }
 
-/// One graded issue from an analysis analyst (score-less analysis verdict).
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct AnalysisIssue {
     pub text: String,
     pub grade: IssueGrade,
 }
 
-/// Score-less analysis verdict: a list of individually-graded issues. Unlike the shared `Verdict`
-/// (the verification stage's score-based shape), analysis drops the score and grades each issue
-/// minor/major/blocker.
+/// Score-less analysis verdict: individually-graded issues, minor/major/blocker.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct AnalysisVerdict {
     #[serde(rename = "issues")]
     pub issues_detected: Vec<AnalysisIssue>,
 }
 
-/// Whether an aggregated blocker hinders the main implementation path or is a real but
-/// non-blocking risk/edge case. Any human label is emitted only at render time.
+/// Whether an aggregated blocker hinders the main implementation path; the human label is emitted
+/// at render time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BlockerKind {
@@ -796,8 +708,7 @@ pub(crate) enum BlockerKind {
     RiskEdgeCase,
 }
 
-/// Severity of an aggregated blocker if left unaddressed. `Ord` uses declaration order
-/// so the two-verifier merge can take the max.
+/// Severity of an aggregated blocker. `Ord` uses declaration order so the merge can take the max.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum BlockerSeverity {
@@ -807,32 +718,25 @@ pub(crate) enum BlockerSeverity {
     Critical,
 }
 
-/// One blocker's substance outcome from an escalation analyst.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct BlockerVerificationItem {
-    /// 0-based index in the injected list.
     pub index: usize,
     pub kind: BlockerKind,
     pub severity: BlockerSeverity,
-    /// What the blocker affects / how it constrains the ticket (required).
     pub impact: String,
-    /// Evidence-backed justification (required).
     pub reasoning: String,
 }
 
-/// Result of one escalation analyst verifying the aggregated blocker list.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct BlockerVerificationVerdict {
-    /// One item per injected blocker (coverage validated).
     pub verdicts: Vec<BlockerVerificationItem>,
 }
 
 /// Deserialize a verdict score, self-healing common model emissions:
-/// - [0,10] passes through, fractional values floor (8.5 → 8).
-/// - [11,100] divides by 10 then floors (85 → 8, 11 → 1, 100 → 10).
-/// - Integers 101–255 pass through so downstream validation keeps classifying them as
-///   out-of-range (failure-class stability); the float spellings fail closed.
-/// - Everything else fails closed — range checks precede any cast.
+/// - [0,10] passes through, fractional values floor (8.5 → 8);
+/// - [11,100] divides by 10 then floors (85 → 8);
+/// - integers 101–255 pass through so downstream validation still classifies them out of range;
+/// - everything else, the float spellings of that band included, fails closed.
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn de_verdict_score<'de, D>(deserializer: D) -> Result<u8, D::Error>
 where
@@ -851,8 +755,7 @@ where
     } else if (11.0..=100.0).contains(&f) {
         Ok((f / 10.0).floor() as u8)
     } else if (101.0..=255.0).contains(&f) && n.is_i64() {
-        // Out-of-range integers pass through for failure-class stability; floats in
-        // this band (e.g. 255.0) fail closed.
+        // Out-of-range integers pass through for failure-class stability; floats fail closed.
         Ok(f as u8)
     } else {
         Err(D::Error::custom("verdict score out of accepted ranges"))
@@ -910,7 +813,6 @@ mod verdict_score_tests {
                 json: r#"{"score": 255, "issues": []}"#,
                 expected: Some(255),
             },
-            // The float spellings of that band fail closed — the lexical form decides.
             Case {
                 json: r#"{"score": 101.0, "issues": []}"#,
                 expected: None,
@@ -965,26 +867,18 @@ mod verdict_score_tests {
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct SanitationVerdict {
-    /// Whether the ticket passes sanitation (`true` = clean, `false` = garbage detected).
     pub pass: bool,
-    /// List of garbage/unwanted files found (empty when `pass` is `true`).
     #[serde(default)]
     pub garbage_files: Vec<String>,
     pub rationale: String,
 }
 
-/// Concise structured summary of an engineer's completed work, extracted from the
-/// engineer's session for the ticket comment.
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct EngineerSummary {
-    /// Concise bullet points of what was implemented / fixed / executed.
     #[serde(default)]
     pub items: Vec<String>,
-    /// Measurements or figures the ticket explicitly asked for.
     #[serde(default)]
     pub reported: Vec<String>,
-    /// One short paragraph summarizing the completed work (optional — legacy
-    /// extractions and models emitting null leave it absent).
     pub summary: Option<String>,
 }
 
@@ -998,17 +892,16 @@ pub struct ToolSpec {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
-    /// Human-readable description of this tool: how to use it, why, and one clause about the shape
-    /// of what it returns. Nothing else belongs here — output vocabulary, per-action nuance and
-    /// edge cases go into `src/prompt/reference/{name}.md`, which the `reference` tool returns on
-    /// demand, and the description ends with the one-line pointer to it:
+    /// The tool's standing description: how to use it, why, and one clause about its return shape.
+    /// Per-action nuance belongs in `src/prompt/reference/{name}.md`, which the `reference` tool
+    /// serves on demand; the description ends with the pointer to it:
     ///
     /// ```text
     /// Full detail: `reference` `{"tool": "<name>"}`.
     /// ```
     ///
-    /// The default loads `src/prompt/tool/{name}.md` from the embedded prompt assets and appends
-    /// that pointer; a tool composing its own description does the same through
+    /// The default loads `src/prompt/tool/{name}.md` from the embedded assets and appends that
+    /// pointer; a tool composing its own description does the same through
     /// `tools::tool_reference::standing`, except one that carries its own `reference` action and
     /// points at that instead.
     fn description(&self) -> String {
@@ -1024,10 +917,8 @@ pub trait Tool: Send + Sync {
         args: serde_json::Value,
     ) -> anyhow::Result<String>;
 
-    /// The tool's answer to one operation, with the flag a frontend that must
-    /// treat a partly carried-out operation as a failure reads. The default is
-    /// the tool's plain `execute` answer and never partial; a tool whose
-    /// operation can be carried out in part overrides it.
+    /// The tool's answer to one operation, with the flag a frontend reads when a partly carried-out
+    /// operation must count as a failure.
     async fn execute_answer(
         &self,
         ws: &crate::Workspace,
@@ -1047,73 +938,54 @@ pub trait Tool: Send + Sync {
         }
     }
 
-    /// Whether this tool has side effects that would conflict with parallel execution.
-    /// `true` by default (conservative — assume mutating). Return `false` only when a
-    /// sibling running at the same time can neither change what this call observes nor
-    /// target what it writes: inspection tools qualify, even when they write artifacts of
-    /// their own while reading (a shell spill, converted-document files), because each
-    /// goes to a path unique to the call. `false` groups the tool for parallel execution
-    /// within a single LLM turn.
+    /// Whether this tool's side effects would conflict with parallel execution. `true` by default;
+    /// `false` only when a sibling can neither change what this call observes nor target what it
+    /// writes.
     fn side_effects(&self) -> bool {
         true
     }
 
-    /// Whether a SUCCESSFUL execution ends the run gracefully after the current tool
-    /// round commits (no further LLM call). Failed outcomes never end the turn. This is
-    /// the `sleep` tool's trigger.
+    /// Whether a SUCCESSFUL execution ends the run after the current tool round (the `sleep` tool).
     fn ends_turn_on_success(&self) -> bool {
         false
     }
 
-    /// Whether the tool should be advertised to the model right now; tools backed by an
-    /// external service override this to hide themselves while it is down, so the model
-    /// doesn't burn calls against a dead backend.
-    ///
-    /// Read once when an agent is constructed and kept for its lifetime: an agent
-    /// created during an outage permanently lacks the tool, and a long-lived agent keeps
-    /// advertising it after the backend dies (its runtime fail-fast then handles that).
-    /// Deliberate — agents are short-lived per run, and re-checking per turn would add latency.
+    /// Whether the tool is advertised to the model right now; a tool behind an external service
+    /// hides itself while it is down. Read once at agent construction — deliberate, since agents
+    /// are short-lived per run and re-checking per turn would add latency.
     fn is_advertised(&self) -> bool {
         true
     }
 
-    /// Whether this tool can run outside an agent turn — as an automation's check, where there is
-    /// no conversation, no round and no agent identity behind the call. `true` by default; a tool
-    /// that reads the calling turn's own identity (`tool_identity`, `tool_agent_id`) or that acts
-    /// through the turn's channel says `false`, so arming it as a trigger is refused instead of
-    /// deleting the automation on its first firing.
+    /// Whether this tool can run outside an agent turn — as an automation's check, with no
+    /// conversation or agent identity behind the call. A tool that reads the turn's identity or
+    /// acts through its channel says `false`, so arming it as a trigger is refused.
     fn runs_as_a_check(&self) -> bool {
         true
     }
 
-    /// The call this tool reads, from any of the spellings it documents: the arguments as the tool
-    /// itself normalizes them before dispatching. The default resolves the action envelope every
-    /// multi-action tool declares (`tools::flatten_action`), which is also what those tools dispatch
-    /// through. A tool whose dispatch reads spellings *beyond* the envelope overrides this, so the
-    /// arming check sees the call the tool sees; until it does, the arming check reads such a call
-    /// conservatively — it can under-refuse, never refuse a call the tool would run.
+    /// The call this tool reads, from any spelling it documents. The default resolves the action
+    /// envelope (`tools::flatten_action`); a tool whose dispatch reads beyond it overrides this, so
+    /// the arming check sees the call the tool sees. Until it does, it can under-refuse, never
+    /// refuse a call the tool would run.
     fn normalized_arguments(&self, args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
         crate::tools::flatten_action(args)
     }
 
-    /// The prefix wrapping a generated file path in the agent's response content, e.g.
-    /// `"[IMAGE:"`; the full marker `"{prefix}path]"` is built by `format_media_result`.
-    /// Non-media tools leave the default `None`.
+    /// The prefix wrapping a generated file path in the response, e.g. `"[IMAGE:"`; the full marker
+    /// `"{prefix}path]"` is built by `format_media_result`.
     fn media_marker(&self) -> Option<&'static str> {
         None
     }
 
-    /// The arguments a finished call of this tool may be recorded with, when the call carries a
-    /// credential: `None` — the default — records the call exactly as it was made.
-    ///
-    /// A record is a log row kept for hours and never read back, so a tool that takes a credential
-    /// answers with as little of the call as names it.
+    /// The arguments a finished call may be recorded with when it carries a credential; `None`
+    /// records the call as it was made.
     fn recorded_arguments(&self, _args: &serde_json::Value) -> Option<serde_json::Value> {
         None
     }
 
-    /// Format the media output marker `[TYPE:path]` for a generated file. Single source
-    /// of the marker shape parsed by [`crate::channels::MEDIA_MARKER_RE`].
+    /// Format the media output marker `[TYPE:path]`, the one shape
+    /// [`crate::channels::MEDIA_MARKER_RE`] parses.
     fn format_media_result(&self, output_path: &Path) -> String {
         let marker_prefix = self
             .media_marker()
@@ -1121,19 +993,15 @@ pub trait Tool: Send + Sync {
         format!("{marker_prefix}{}]", output_path.to_string_lossy())
     }
 
-    /// Whether tool output must bypass the default ~5 KB truncation (e.g. ticket
-    /// details, search results, media markers the LLM needs in full).
+    /// Whether tool output must bypass the default ~5 KB truncation.
     fn preserve_full_output(&self) -> bool {
         false
     }
 
-    /// Format tool results for embedding into the conversation history (native tool-call
-    /// mode and degraded text mode alike). The default is head+tail truncation via
-    /// [`crate::util::truncate_tool_output`] (a ~5 KB trigger, with the omission marker
-    /// additional to it); override to summarize more smartly. A tool whose every answer must be
-    /// kept whole says so with [`Tool::preserve_full_output`]; one call whose answer must not be
-    /// cut — a media timeline — says so on its own
-    /// [`crate::tools::ToolOutput::preserve_text`].
+    /// Format tool results for the conversation history. The default is head+tail truncation via
+    /// [`crate::util::truncate_tool_output`]; override to summarize more smartly. A tool whose
+    /// every answer must stay whole says so with [`Tool::preserve_full_output`]; one answer that
+    /// must not be cut — a media timeline — with [`crate::tools::ToolOutput::preserve_text`].
     fn format_output(&self, output: &str) -> String {
         if self.preserve_full_output() {
             output.to_string()
@@ -1142,17 +1010,10 @@ pub trait Tool: Send + Sync {
         }
     }
 
-    /// The image payload injected as a synthetic User-role message after this tool's
-    /// result block, so a vision-capable model sees an on-disk image natively.
-    ///
-    /// Overridden by read (a raster read) and chrome (screenshots), each re-encoding an
-    /// on-disk PNG/JPEG/WebP into a bounded JPEG data-URI; for read this is the only
-    /// decode of a native image file, guarded by a file-magic check rather than by the
-    /// annotation wording. A converted document's rasters are decoded as it produces
-    /// them, and the computer tool captures through [`Tool::execute_with_payloads`]
-    /// instead because its attachment can fail and the result must say so. Safety: the
-    /// path must obey the same workspace-boundary validation as [`Tool::execute`] — an
-    /// arbitrary `[IMAGE:/path]` reference embedded in model text is never resolved here.
+    /// The image payload injected as a synthetic User-role message after this tool's result, so a
+    /// vision-capable model sees an on-disk image natively. Safety: the path must pass the same
+    /// workspace-boundary validation as [`Tool::execute`] — an arbitrary `[IMAGE:/path]` reference
+    /// embedded in model text is never resolved here.
     async fn image_payload(
         &self,
         _ws: &crate::Workspace,
@@ -1161,11 +1022,8 @@ pub trait Tool: Send + Sync {
         None
     }
 
-    /// Execute this tool and return its text with any images it produced — the agent
-    /// loop's single entry point for a tool call. The default runs [`Tool::execute`] and
-    /// pairs the text with [`Tool::image_payload`] (see
-    /// [`crate::tools::with_image_payload`]); a tool whose images are a by-product of its
-    /// own execution overrides it, so one execution yields both.
+    /// Execute this tool and return its text with any images it produced — the agent loop's single
+    /// entry point for a tool call.
     async fn execute_with_payloads(
         &self,
         ws: &crate::Workspace,
@@ -1249,9 +1107,8 @@ pub(crate) struct ToolCall {
     pub arguments: serde_json::Value,
 }
 
-/// The payload of a tool-result message, shared so the writer
-/// (`ChatMessage::tool_result`) and reader (`decode_native_history_message`) cannot
-/// drift on field names.
+/// The payload of a tool-result message, shared by its writer and reader so the field names cannot
+/// drift.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ToolResultPayload {
     pub tool_call_id: String,
@@ -1267,7 +1124,6 @@ pub(crate) struct Reasoning {
 }
 
 impl Reasoning {
-    /// Returns `None` when all fields are empty/`None`.
     #[must_use]
     pub fn from_optional_parts(
         reasoning: Option<String>,
@@ -1296,8 +1152,8 @@ pub(crate) struct ProviderUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
-    /// Prompt tokens not served from cache (prompt_tokens − cached when the provider
-    /// reports only the hit side).
+    /// Prompt tokens not served from cache (prompt_tokens − cached when the provider reports only
+    /// the hit side).
     pub cache_miss_tokens: Option<u64>,
     /// Billed cost from `usage.cost` — the invoice amount (OpenRouter-only).
     pub cost: Option<f64>,
@@ -1313,8 +1169,7 @@ pub(crate) struct ChatResponse {
     pub reasoning: Option<Reasoning>,
     /// `choices[0].finish_reason` from the provider envelope (stop/length/tool_calls/…).
     pub finish_reason: Option<String>,
-    /// Serving upstream provider — top-level OpenRouter response field (undocumented in the API
-    /// reference); NULL when omitted.
+    /// Serving upstream provider — a top-level OpenRouter field absent from its API reference.
     pub upstream_provider: Option<String>,
     /// Provider `system_fingerprint` (eviction/backend-switch attribution).
     pub system_fingerprint: Option<String>,
@@ -1327,27 +1182,19 @@ impl ChatResponse {
     }
 }
 
-/// The fallback `max_tokens` when a caller sets none: the *generation* limit (32K
-/// output tokens), not the context window.
+/// The fallback `max_tokens` when a caller sets none: the *generation* limit (32K output tokens),
+/// not the context window.
 pub(crate) const DEFAULT_MAX_TOKENS: u32 = 32_000;
 
-/// Operation metadata: per-request LLM stats logging (the `llm_requests` table and the
-/// `llm_failures` per-attempt trail in logs.db), and the conversation identity a provider may need
-/// on the wire. Requests without metadata (test doubles, ad-hoc calls) are neither logged nor given
-/// an identity.
+/// Operation metadata: per-request LLM stats logging, and the conversation identity a provider may
+/// need on the wire. Requests without it are neither logged nor given an identity.
 #[derive(Debug, Clone)]
 pub(crate) struct ChatRequestMeta {
-    /// Purpose tag: "agent" (agent loop incl. direct chat / discovery / sub-agents /
-    /// maintainer), "extraction", "summarize", "consolidate", "research_wrap_up";
-    /// "agent-continuation" / "summarize-continuation" tag the
-    /// operation-level reasoning-only-stop recovery issued by
-    /// [`crate::agent::Agent::recover_reasoning_only_stop`] — one row per continuation
-    /// operation, with `retry_attempts` carrying the attempt count.
+    /// Purpose tag: "agent", "extraction", "summarize", "consolidate", "research_wrap_up", or the
+    /// "*-continuation" tag of a reasoning-only-stop recovery.
     pub purpose: &'static str,
-    /// The conversation's own stored identifier — the `session_metadata` key of a durable
-    /// conversation, so the same conversation resumes under the same value. Sent as the OpenCode
-    /// gateway's `x-opencode-session` header; an operation with no conversation behind it (a verdict,
-    /// a grouping) sends the identity it minted for itself.
+    /// The conversation's own stored identifier — the `session_metadata` key, so it resumes under
+    /// the same value. Sent as the OpenCode gateway's `x-opencode-session` header.
     pub agent_id: String,
     pub role: String,
     pub workspace: String,
@@ -1356,49 +1203,38 @@ pub(crate) struct ChatRequestMeta {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ChatRequest {
-    /// Conversation to send. A provider must never let a model control token in any of this
-    /// text reach its endpoint — see [`crate::util::control_token`]; the OpenAI-compatible
-    /// provider applies the substitution at its single outbound boundary.
+    /// Conversation to send. A provider must never let a model-controlled token in this text reach
+    /// its endpoint — see [`crate::util::control_token`].
     pub messages: Vec<ChatMessage>,
     pub tools: Option<Vec<ToolSpec>>,
     pub model: String,
     /// Sent as `max_tokens`; omitted when `None` (provider defaults apply).
     pub max_tokens: Option<u32>,
-    /// Sent as `reasoning_effort` (xhigh, high, medium, low, minimal); omitted when
-    /// `None` (model defaults apply).
+    /// Sent as `reasoning_effort` (xhigh, high, medium, low, minimal); omitted when `None`.
     pub reasoning_effort: Option<String>,
-    /// The single provider this call is pinned to — one entry of the model's priority list; sent as
-    /// the `provider` routing block when set, omitted when `None` (the router decides). A mid-run
-    /// switch rewrites it (see [`crate::providers::selection`]).
+    /// The single provider this call is pinned to; sent as the `provider` routing block when set.
     pub provider: Option<String>,
     pub meta: Option<ChatRequestMeta>,
 }
 
-/// Validator for scoped structured extraction: rejecting a parsed value (e.g. a verdict
-/// score outside [0,10]) is treated as a parse failure inside the extraction retry loop
-/// (re-prompted, fail-closed). `Send + Sync` because extraction runs inside `join_all` futures.
+/// Validator for scoped structured extraction: a rejection is a parse failure inside the retry
+/// loop. `Send + Sync` because extraction runs inside `join_all` futures.
 pub(crate) type ExtractionValidator<T> = dyn Fn(&T) -> Result<(), String> + Send + Sync;
 
 #[async_trait]
 pub(crate) trait Provider: Send + Sync {
     /// Single-attempt chat for the outer retry loops in [`crate::retry`]. Contract:
     ///
-    /// - **No provider-internal retries** — exactly one HTTP request; the outer loop is
-    ///   the single retry authority.
-    /// - **No model control token leaves the process** — every text channel of the request is
-    ///   neutralized at the outbound boundary ([`crate::util::control_token`]); a token that
-    ///   reaches an endpoint is refused, and the refusal is sticky in the session history.
-    /// - **The conversation identifies itself** — a provider whose endpoint demands it (the OpenCode
-    ///   gateway's `x-opencode-session`) sends the request's own [`ChatRequestMeta::agent_id`], the
-    ///   conversation's stored identifier, and never invents one. Every request names the product
-    ///   and its version in its `User-Agent`.
+    /// - **No provider-internal retries** — one HTTP request; the outer loop is the single retry
+    ///   authority.
+    /// - **No model control token leaves the process** — every text channel is neutralized at the
+    ///   outbound boundary ([`crate::util::control_token`]).
+    /// - **The conversation identifies itself** — a provider that demands it sends
+    ///   [`ChatRequestMeta::agent_id`]; every request names the product in its `User-Agent`.
     /// - **Idle-timeout semantics** — the 600 s idle timeout
-    ///   ([`crate::retry::DEFAULT_IDLE_TIMEOUT`]) bounds the TTFB wait and each
-    ///   body-read chunk wait, resetting while data flows; a stalled connection
-    ///   mid-body is the truncation signature this hardening targets. No total request
-    ///   timeout applies.
-    /// - On failure the returned [`ScopedCallError`] carries per-attempt diagnostics
-    ///   (classification, error chain, finish_reason) for the retry trail.
+    ///   ([`crate::retry::DEFAULT_IDLE_TIMEOUT`]) bounds the TTFB wait and each body-read chunk
+    ///   wait, resetting while data flows; no total request timeout applies.
+    /// - On failure the [`ScopedCallError`] carries per-attempt diagnostics for the retry trail.
     async fn chat_scoped(
         &self,
         request: ChatRequest,
@@ -1409,9 +1245,8 @@ pub(crate) trait Provider: Send + Sync {
     }
 }
 
-/// A user-defined or community-built capability, defined by a `SKILL.md` in
-/// `<workspace>/skills/<name>/` (also `.claude/skills/<name>/` and
-/// `.agents/skills/<name>/`), providing instructions and context for the agent.
+/// A user-defined or community-built capability, from a `SKILL.md` in `<workspace>/skills/<name>/`
+/// (or `.claude/skills/`, `.agents/skills/`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Skill {
     pub name: String,
@@ -1423,8 +1258,8 @@ pub(crate) struct Skill {
 mod tests {
     use super::*;
 
-    /// A field-order mismatch would silently swap one project command for another in
-    /// the diagnostics editor.
+    /// A field-order mismatch would silently swap one project command for another in the
+    /// diagnostics editor.
     #[test]
     fn commands_and_from_buffers_are_consistent() {
         let original = DiagnosticsCommands {

@@ -1,6 +1,4 @@
-//! Stub [`Backend`] for platforms with no computer-use implementation — every
-//! platform except Linux, macOS and Windows. Permanent: the tool is never
-//! advertised here, because the capability itself is absent.
+//! [`Backend`] stub for platforms without computer use; the tool is never advertised there.
 
 use super::core::{
     self, Actuation, AppInfo, AppListing, Backend, Capture, CaptureBudget, ElementAct, Impact,
@@ -17,7 +15,7 @@ impl Backend for StubBackend {
         false
     }
 
-    /// Never reached: nothing here is advertised, so no call gets far enough to ask.
+    /// Unreachable: nothing here is advertised.
     async fn desktop_unavailable(&self) -> Option<String> {
         None
     }

@@ -1,7 +1,5 @@
-//! The hand-over itself, as this transport proves it: what a replaced listener leaves held, who
-//! waits it out, and what the registry holds once a save has landed. The machinery is the product's
-//! channel lifecycle; the events a listener can hold are Telegram's, so the proof lives here, where
-//! a listener is built over the fake Bot API.
+//! The hand-over as this transport proves it: what a replaced listener leaves held, who waits it
+//! out, and what the registry holds once a save lands — over the fake Bot API.
 
 use super::NAME;
 use super::tests::{
@@ -15,13 +13,12 @@ use std::time::Duration;
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_token_change_hands_over_what_the_replaced_listener_held_once() {
-    // Two tokens the platform maps to one account: a rotation, not a new bot.
+    // Two tokens, one account: a rotation.
     let fake = FakeTelegram::start(&[("token-a", 700), ("token-b", 700)]);
     fake.push_batch("token-a", vec![test_update(&[])]);
     let (store, _dir) = test_store().await;
 
-    // The listener being replaced cannot hand its burst on — its sink is gone — which is what
-    // leaves the event held for the replacement to take up.
+    // The replaced listener's sink is gone: its burst stays held.
     let old: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-a", &fake, &store));
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let listener = tokio::spawn({
@@ -60,10 +57,8 @@ async fn a_token_change_hands_over_what_the_replaced_listener_held_once() {
     hand_over.abort();
 }
 
-/// A token cleared and then set again must not cost the channel live by then: sends and a later
-/// restart reach the listener through the registry, so a teardown removing its channel by name
-/// would stop every Telegram send after a quick clear-then-set. Both the teardown and the save's
-/// hand-over wait on the one frame the cleared listener runs.
+/// A clear-then-set must not cost the channel live: a teardown removing it by name would stop every
+/// send.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_clear_then_set_releases_both_waiters_and_keeps_its_channel() {
@@ -73,7 +68,7 @@ async fn a_clear_then_set_releases_both_waiters_and_keeps_its_channel() {
 
     let registry = crate::channels::ChannelRegistry::default();
 
-    // The cleared listener holds a burst it cannot hand on: no pipeline room, so its frame is open.
+    // No pipeline room: the cleared listener's frame stays open.
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     tx.send(ChannelMessage::default())
         .await
@@ -137,10 +132,9 @@ async fn a_clear_then_set_releases_both_waiters_and_keeps_its_channel() {
     listener.abort();
 }
 
-/// A hand-over never stops the channel it is about to start, even when that channel is in the
-/// frames list under the name — the state a superseded save leaves, its replace having moved past
-/// the channel the earlier save built whose hand-over has not run yet. A stop would fire its cancel
-/// token, so the listener started right after would return at once.
+/// A hand-over never stops the channel it is about to start, even when it sits in the frames list —
+/// the state a superseded save leaves: a stop would fire its cancel token, and the listener started
+/// right after would return at once.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_hand_over_never_stops_the_channel_it_is_about_to_start() {
@@ -151,7 +145,7 @@ async fn a_hand_over_never_stops_the_channel_it_is_about_to_start() {
     let registry = crate::channels::ChannelRegistry::default();
     let frames = registry.replaced(NAME);
     let new: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-a", &fake, &store));
-    // Two saves in a row, each replacing what the one before built: the second replaces `new`.
+    // Two saves in a row: the second replaces `new`.
     registry.replace(std::sync::Arc::clone(&new));
     registry.replace(std::sync::Arc::new(channel("token-a", &fake, &store)));
 
@@ -176,8 +170,8 @@ async fn a_hand_over_never_stops_the_channel_it_is_about_to_start() {
     listener.abort();
 }
 
-/// The other half of a clear: when nothing took the cleared channel's place while its teardown
-/// waited, it must not stay registered — sends would reach a listener no longer running.
+/// A cleared token with nothing in its place must leave the registry: sends would reach a dead
+/// listener.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cleared_token_takes_its_channel_out_of_the_registry() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
@@ -194,11 +188,8 @@ async fn a_cleared_token_takes_its_channel_out_of_the_registry() {
     );
 }
 
-/// Saves landing on each other's heels: each is answered with the channel the previous one built,
-/// whose listener has not begun, while the frame that really holds events is still open. The wait
-/// cannot live on the channels — whichever hand-over walks such a chain first consumes it, and the
-/// next save would start a listener over a frame still holding undelivered events, reaching the
-/// pipeline twice with the same content. It lives under the channel's name.
+/// Saves on each other's heels: the wait cannot live on the channels (the first hand-over walking a
+/// chain would consume it), so it lives under the channel's name.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
@@ -216,7 +207,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
 
     let registry = crate::channels::ChannelRegistry::default();
 
-    // The listener every save replaces holds a burst it cannot hand on (no pipeline room).
+    // No pipeline room: the burst stays held.
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     tx.send(ChannelMessage::default())
         .await
@@ -237,8 +228,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
     let first_channel = std::sync::Arc::new(channel("token-b", &fake, &store));
     let second_channel = std::sync::Arc::new(channel("token-c", &fake, &store));
     let third_channel = std::sync::Arc::new(channel("token-d", &fake, &store));
-    // The registry takes each as the interface; the checks below also hold the concrete channel,
-    // because only it can say whether its own listener began.
+    // The checks hold the concrete channel: only it knows whether its listener began.
     let first = std::sync::Arc::clone(&first_channel) as std::sync::Arc<dyn Channel>;
     let second = std::sync::Arc::clone(&second_channel) as std::sync::Arc<dyn Channel>;
     let third = std::sync::Arc::clone(&third_channel) as std::sync::Arc<dyn Channel>;
@@ -266,9 +256,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
         tx_third,
     ));
 
-    // While the frame holding the event stays open, no later save's listener may begin, on pain of
-    // taking that event over as it is handed on. The check holds the frame open while it looks, and
-    // the negative wait is the shape the property takes: `probe` must not come true.
+    // No later save's listener may begin while the frame holding the event stays open.
     let save_listeners = [&first_channel, &second_channel, &third_channel];
     assert!(
         tokio::time::timeout(no_release_bound(), async {
@@ -281,8 +269,8 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
         "a save's listener began before the frame that holds events ended"
     );
 
-    // Make room: the replaced frame ends, handing its burst on and settling it, and only then can
-    // the hand-overs' listeners begin. Each was parked on that frame, so its end releases all.
+    // The frame ends, handing its burst on; each hand-over was parked on it, so its end releases
+    // all.
     rx.recv()
         .await
         .expect("the message that filled the pipeline");
@@ -301,7 +289,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
         .expect("a hand-over waiting on the frame must finish with it")
         .expect("the hand-over task must not panic");
 
-    // Only the last save's listener began: the event is not handed on again, it serves its batch.
+    // Only the last save's listener began: the event is not handed on again.
     let msg = next_message(
         &mut rx_third,
         "the last save's listener takes up its own poll",
@@ -323,7 +311,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
         handed_on_twice.is_err(),
         "the event the replaced frame handed on was handled a second time"
     );
-    // And the channels the earlier saves built serve their own batches at most, never the event.
+    // The earlier saves' channels serve their own batches at most, never the event.
     for (rx, what) in [
         (&mut rx_first, "the first save's channel"),
         (&mut rx_second, "the second save's channel"),

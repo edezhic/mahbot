@@ -1,7 +1,5 @@
-//! Workspace storage — persisted workspace metadata and contexts.
-//!
-//! Also handles workspace analysis: spawning a Discovery agent to explore a new
-//! workspace and produce role-specific context summaries.
+//! Workspace storage — persisted workspace metadata and contexts, plus workspace analysis: a
+//! Discovery agent explores a new workspace and produces role-specific context summaries.
 
 use crate::Role;
 use crate::Workspace;
@@ -32,9 +30,8 @@ pub async fn get_by_name(name: &str) -> Result<Option<Workspace>> {
     store().get_by_name(name).await
 }
 
-// `discovery_generation` and `diagnostics_generation` are deliberately excluded from
-// this list: they are read through [`WorkspaceStore::get_generation`]'s single-column
-// SELECT (plus `claim_pending_for_discovery`'s `UPDATE .. RETURNING`).
+// `discovery_generation` and `diagnostics_generation` are read through `get_generation`'s
+// single-column SELECT and the claim's `RETURNING`, so they are not in this list.
 crate::columns! {
     WORKSPACE_COLUMNS [WS] {
         NAME                  => "name",
@@ -60,7 +57,6 @@ crate::columns! {
     }
 }
 
-/// Generation counter metadata: DB column name and log label.
 #[derive(Clone, Copy)]
 struct GenerationColumn {
     name: &'static str,
@@ -68,21 +64,18 @@ struct GenerationColumn {
 }
 
 impl GenerationColumn {
-    /// Bumped by [`WorkspaceStore::rediscover`].
     const DISCOVERY: Self = Self {
         name: "discovery_generation",
         log_label: "Discovery",
     };
-    /// Bumped by [`WorkspaceStore::rediscover_diagnostics`] and [`WorkspaceStore::set_diagnostics`].
     const DIAGNOSTICS: Self = Self {
         name: "diagnostics_generation",
         log_label: "Diagnostics",
     };
 }
 
-/// Check the generation counter for `column`: return `true` if the calling
-/// task is still the latest (OK to proceed), `false` if a newer run bumped
-/// it while this task worked (stale — do not proceed).
+/// Check the generation counter for `column`: `true` while the calling task is still the latest (OK
+/// to proceed), `false` when a newer run bumped it (stale — do not proceed).
 async fn check_generation(
     storage: &WorkspaceStore,
     workspace_name: &str,
@@ -108,10 +101,8 @@ async fn check_generation(
     true
 }
 
-/// Run workspace discovery for a single role. `discovery_generation` is the counter
-/// captured at spawn time: before writing, the current generation is re-read and a
-/// mismatch means a newer [`WorkspaceStore::rediscover`] made this result stale, so the
-/// write is skipped silently.
+/// Run workspace discovery for one role. `discovery_generation` is the counter captured at spawn
+/// time: a mismatch before writing means a newer [`WorkspaceStore::rediscover`] made it stale.
 async fn run_workspace_discovery(
     ws: &Workspace,
     role: Role,
@@ -126,8 +117,6 @@ async fn run_workspace_discovery(
     .await
 }
 
-/// Run general (non-role) workspace discovery — a project overview used by
-/// non-agent LLM calls. Stored as the NULL-role context row.
 async fn run_general_discovery(
     ws: &Workspace,
     discovery_generation: i64,
@@ -141,10 +130,8 @@ async fn run_general_discovery(
     .await
 }
 
-/// Shared discovery execution: run the Discovery agent on `prompt`, guard
-/// against stale writes, then persist the result. `role` is `None` for the
-/// general (non-role) context, `Some(name)` for a role-keyed context; the
-/// role string also serves as the task label (`"general"` when `None`).
+/// Shared discovery execution: run the Discovery agent on `prompt`, guard against stale writes,
+/// then persist. `role` is `None` for the general context, `Some(name)` for a role-keyed one.
 async fn run_discovery_task(
     ws: &Workspace,
     prompt: String,
@@ -181,8 +168,6 @@ async fn run_discovery_task(
         )));
     }
 
-    // Guard against stale writes: if another rediscover has been triggered
-    // while this discovery ran, skip the context write.
     if !check_generation(
         &storage,
         &ws.name,
@@ -208,11 +193,9 @@ async fn run_discovery_task(
     Ok(())
 }
 
-/// Run diagnostics discovery: a Discovery agent scans build files for the format, lint,
-/// type-check, build and unit-test commands, and its scoped extraction yields the
-/// structured result. `diagnostics_generation` guards against stale writes — a newer
-/// [`WorkspaceStore::rediscover_diagnostics`] or [`WorkspaceStore::set_diagnostics`]
-/// skips the write — and on failure the existing data is left untouched.
+/// Run diagnostics discovery: a Discovery agent scans build files for the format, lint, type-check,
+/// build and test commands. `diagnostics_generation` guards stale writes; a failure leaves the
+/// existing data untouched.
 async fn run_workspace_diagnostics(
     ws: &Workspace,
     diagnostics_generation: i64,
@@ -226,7 +209,6 @@ async fn run_workspace_diagnostics(
 
     let agent_id = crate::address::AgentAddress::discovery(&ws.name, DIAGNOSTICS_ROLE).id();
 
-    // Load the diagnostics discovery prompt directly (not a role-specific discovery prompt).
     let prompt = crate::prompt::load_prompt("discovery/diagnostics.md");
 
     let (mut agent, response) = run_default_agent(
@@ -243,21 +225,15 @@ async fn run_workspace_diagnostics(
         return Err(discovery_no_response_error(&agent, "Diagnostics discovery"));
     }
 
-    // Keep the Agent alive after run_default_agent() for extract_verdict —
-    // it needs agent.session.history() and agent.tool_specs.
     let extraction_prompt = crate::prompt::load_prompt("extraction/diagnostics.md");
 
-    // Prefix-cache preservation: `agent.extract_verdict` uses the agent's own
-    // parameters (model, reasoning_effort, tools, pinned provider) with no
-    // response_format override — the extraction request shares the Discovery
-    // agent-loop prefix, only the extraction prompt is new. Retry exhaustion
-    // (RetryExhausted) surfaces the scoped loop's failure trail.
+    // Prefix-cache preservation: `extract_verdict` uses the agent's own parameters with no
+    // response_format override, so the request shares the Discovery loop's prefix.
     let cmds: crate::DiagnosticsCommands = agent
         .extract_verdict(&extraction_prompt, None, None)
         .await
         .map_err(|e| DiscoveryRunError::classified(&agent, anyhow::Error::from(e)))?;
 
-    // Guard against stale writes.
     if !check_generation(
         &storage,
         &ws.name,
@@ -283,19 +259,13 @@ async fn run_workspace_diagnostics(
     Ok(())
 }
 
-/// Apply the final status after a discovery run completes, once all role discoveries and
-/// diagnostics have finished. Separate so tests can check the status invariants without running
-/// real agents.
+/// Apply the final status once all role discoveries and diagnostics have finished. Separate so
+/// tests can check the status invariants without running real agents.
 ///
-/// `Done` sets `ready`, and the poll step holds every claim while the workspace is `pending` or
-/// `failed`, so queued work is picked up on the next cycle. `Failed` sets `failed` (terminal,
-/// manual Re-analyze as before); `Deferred` sets `pending` and arms the pickup cooldown. None of
-/// them touches `paused`: that column means the owner (or a stage death) stopped the workspace, so
-/// a freeze that landed while discovery ran is left in force, and an unpause is the owner's own
-/// action.
-/// Panics never reach here — they abort the spawned task and boot reclassification recovers the
-/// row (see [`spawn_panic_guarded`]). Every write is skipped when a newer
-/// [`WorkspaceStore::rediscover`] bumped the generation while discovery was in flight.
+/// `Done` sets `ready`; `Failed` sets `failed` (terminal); `Deferred` sets `pending` and arms the
+/// pickup cooldown. None touches `paused`: that column means the owner (or a stage death) stopped
+/// the workspace, so a freeze that landed while discovery ran stays in force. Every write is
+/// skipped when a newer [`WorkspaceStore::rediscover`] bumped the generation.
 async fn finalize_discovery(
     storage: &WorkspaceStore,
     ws_name: &str,
@@ -304,9 +274,6 @@ async fn finalize_discovery(
     outcome: Outcome,
     errors: &[String],
 ) {
-    // Final guard: if a newer rediscover was triggered while this task ran,
-    // all three write sites (contexts, diagnostics, status) have already been
-    // individually guarded.  This check catches the status write.
     if !check_generation(
         storage,
         ws_name,
@@ -324,9 +291,8 @@ async fn finalize_discovery(
             // Success — any prior provider-failure cooldown is obsolete.
             clear_pending_pickup_cooldown(ws_name);
 
-            // Capture the current git HEAD commit hash for nightly re-analysis detection.
-            // If the git command fails (not a git repo, no commits, or other error),
-            // store NULL — this is not an error for the discovery itself.
+            // Capture the current git HEAD for nightly re-analysis detection; a failing git command
+            // (no repo, no commits) stores NULL, not an error.
             let commit_hash = crate::git::commands::run_git_head(std::path::Path::new(ws_path))
                 .await
                 .ok();
@@ -356,12 +322,9 @@ async fn finalize_discovery(
         }
         Outcome::Failed => {
             let msg = errors.join("; ");
-            // Terminal — the workspace leaves the pending-pickup cycle; drop any
-            // cooldown armed by an earlier provider-class failure.
             clear_pending_pickup_cooldown(ws_name);
             if let Err(e) = storage.set_status(ws_name, &WorkspaceStatus::Failed).await {
-                // A failed write strands the workspace in `analyzing` until boot
-                // recovery — log so it is not silent.
+                // A failed write strands it in `analyzing` until boot recovery — log, not silent.
                 tracing::warn!(
                     workspace = ws_name,
                     error = %e,
@@ -371,14 +334,12 @@ async fn finalize_discovery(
             tracing::warn!(workspace_name = ws_name, error = %msg, "Workspace analysis failed");
         }
         Outcome::Deferred => {
-            // Every failure was provider-class: return to pending and let the pickup
-            // step retry after the cooldown. The cooldown is armed BEFORE the status
-            // write: while the row is still `analyzing` nothing can claim it, so no poll
-            // round sees `pending` with no cooldown armed and spawns a duplicate run.
+            // Every failure was provider-class: back to pending, retried after the cooldown. The
+            // cooldown is armed BEFORE the status write, so no poll sees `pending` unarmed and
+            // spawns a duplicate run.
             record_pending_pickup_cooldown(ws_name);
             if let Err(e) = storage.set_status(ws_name, &WorkspaceStatus::Pending).await {
-                // A failed write strands the workspace in `analyzing` with the
-                // cooldown armed until boot recovery — log so it is not silent.
+                // A failed write strands it in `analyzing`, cooldown armed, until boot recovery.
                 tracing::warn!(
                     workspace = ws_name,
                     error = %e,
@@ -391,28 +352,22 @@ async fn finalize_discovery(
                 "Workspace analysis stalled on provider failure — pending pickup retry after cooldown"
             );
         }
-        // Discovery only ever produces the three values [`fold_discovery_result`] writes.
         Outcome::Running | Outcome::Empty | Outcome::Stopped | Outcome::Superseded => {}
     }
 }
 
-/// Two-bucket classification of a discovery failure. `Transient` is provider-class (auth
-/// 401/403, quota, transport/5xx, shutdown/cancel): the workspace returns to Pending and
-/// the pickup step retries it after an in-memory cooldown. `Fatal` is genuine (internal
-/// runtime errors, parse failures): the workspace goes Failed, terminal. Panics never
-/// reach this classifier — they strand the row in `analyzing` until boot reclassifies it
-/// to `pending`.
+/// Two-bucket classification of a discovery failure. `Transient` is provider-class (auth 401/403,
+/// quota, transport/5xx, shutdown/cancel): the workspace returns to Pending and the pickup retries
+/// after an in-memory cooldown. `Fatal` is genuine: the workspace goes Failed, terminal. Panics
+/// never reach here.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DiscoveryFailureKind {
     Transient,
     Fatal,
 }
 
-/// A discovery failure carrying its two-bucket classification.
-///
-/// The classification rides the error so the parallel discovery tasks in
-/// [`spawn_workspace_discovery`] can aggregate mixed outcomes with a
-/// "any fatal → Failed" precedence without string matching.
+/// A discovery failure carrying its two-bucket classification, so the parallel discovery tasks can
+/// aggregate mixed outcomes with "any fatal → Failed" without string matching.
 #[derive(Debug)]
 struct DiscoveryRunError {
     kind: DiscoveryFailureKind,
@@ -434,9 +389,6 @@ impl DiscoveryRunError {
         }
     }
 
-    /// Wrap an error with the two-bucket classification for a failed
-    /// discovery agent run (the shared wrap used by every agent-failure
-    /// site in the discovery path).
     fn classified(agent: &crate::Agent, error: anyhow::Error) -> Self {
         match classify_discovery_failure(agent, Some(&error)) {
             DiscoveryFailureKind::Transient => Self::transient(error),
@@ -451,9 +403,9 @@ impl std::fmt::Display for DiscoveryRunError {
     }
 }
 
-/// Default `?` conversion: an unclassified plain error (DB failure, missing global) is a
-/// genuine runtime failure. Agent-run failures must go through
-/// [`DiscoveryRunError::classified`] instead — the only path yielding `transient`.
+/// Default `?` conversion: an unclassified plain error (DB failure, missing global) is genuine.
+/// Agent-run failures go through [`DiscoveryRunError::classified`], the only path yielding
+/// `transient`.
 impl From<anyhow::Error> for DiscoveryRunError {
     fn from(error: anyhow::Error) -> Self {
         Self::fatal(error)
@@ -461,18 +413,12 @@ impl From<anyhow::Error> for DiscoveryRunError {
 }
 
 /// Classify a failed discovery run into the two-bucket scheme, mirroring
-/// [`crate::agent::failure_classification`]'s ordering: drain/shutdown/cancellation are
-/// transient (the run was cut short, not a genuine failure — a cancelled discovery
-/// returns to Pending rather than the historical terminal Failed). A typed
-/// [`crate::retry::RetryExhausted`] class decides provider-vs-genuine; everything else is
-/// fatal. Panics never reach here (see [`spawn_panic_guarded`]).
-///
-/// `InvalidRequest`/`ContentRejection`/`Guardrail` are transient because the first covers auth
-/// 401/403, invalid-model and tool-schema 400s — all config-fixable, so the workspace must wait in
-/// Pending for the user rather than go terminal, and the escalating cooldown bounds the retry rate
-/// — and the other two are refusals a repaired or shortened request can clear. `Parse`/validation
-/// is fatal: the provider answered, so the defect is ours. `error` is the raw error when the call
-/// site has one; the typed class `run_agent` captured takes precedence.
+/// [`crate::agent::failure_classification`]'s ordering: drain/shutdown/cancellation are transient
+/// (a cancelled discovery returns to Pending, not terminal Failed); a typed
+/// [`crate::retry::RetryExhausted`] class decides provider-vs-genuine; everything else is fatal.
+/// `InvalidRequest`/`ContentRejection`/`Guardrail` are transient — config-fixable or clearable by a
+/// repaired request — while `Parse`/validation is fatal: the provider answered, so the defect is
+/// ours.
 fn classify_discovery_failure(
     agent: &crate::Agent,
     error: Option<&anyhow::Error>,
@@ -508,9 +454,8 @@ fn classify_discovery_failure(
 }
 
 /// Fold one discovery sub-run result into the aggregate [`Outcome`] shared by the role, general and
-/// diagnostics sites: any error degrades [`Outcome::Done`], any fatal forces [`Outcome::Failed`],
-/// and the error string is recorded (with `prefix`) for the finalize message. Only those three
-/// values are reachable here.
+/// diagnostics sites: any error degrades `Done`, any fatal forces `Failed`, and the error string is
+/// recorded (with `prefix`).
 fn fold_discovery_result(
     outcome: &mut Outcome,
     errors: &mut Vec<String>,
@@ -527,8 +472,6 @@ fn fold_discovery_result(
     }
 }
 
-/// The classified error for an agent run that produced no response — shared by
-/// [`run_discovery_task`] and [`run_workspace_diagnostics`], which differ only in the task label.
 fn discovery_no_response_error(agent: &crate::Agent, task_label: &str) -> DiscoveryRunError {
     DiscoveryRunError::classified(
         agent,
@@ -544,10 +487,8 @@ const PENDING_PICKUP_COOLDOWN_BASE_MINS: u64 = 15;
 /// Ceiling for the escalating pickup cooldown (4 h).
 const PENDING_PICKUP_COOLDOWN_MAX_MINS: u64 = 240;
 
-/// Escalating cooldown for the `attempts`-th consecutive provider-class failure: 15 min,
-/// 30 min, 1 h, 2 h, then 4 h forever. Memory-only by design: after a restart a pending
-/// workspace may be retried once immediately, and escalation keeps a persistently-down
-/// provider from burning the full LLM retry budget every 15 minutes forever.
+/// Escalating cooldown for the `attempts`-th consecutive provider-class failure: 15 min, 30 min, 1
+/// h, 2 h, then 4 h forever. Memory-only by design: a restart may retry once immediately.
 fn pending_pickup_cooldown_duration(attempts: u32) -> Duration {
     let exponent = attempts.saturating_sub(1).min(4);
     let minutes = (PENDING_PICKUP_COOLDOWN_BASE_MINS * 2u64.pow(exponent))
@@ -559,13 +500,10 @@ fn pending_pickup_cooldown_duration(attempts: u32) -> Duration {
 struct PickupCooldown {
     /// Instant before which the pickup step must not claim the workspace.
     deadline: Instant,
-    /// Consecutive provider-class discovery failures since the last success or manual reset —
-    /// drives the escalating cooldown duration.
     attempts: u32,
 }
 
-/// In-memory cooldown map: workspace name → state. Written by [`finalize_discovery`] on
-/// provider-class failure; cleared on successful discovery, manual rediscover, delete and re-add.
+/// In-memory cooldown map: workspace name → state.
 static PENDING_PICKUP_COOLDOWNS: OnceLock<std::sync::Mutex<HashMap<String, PickupCooldown>>> =
     OnceLock::new();
 
@@ -573,11 +511,9 @@ fn pending_pickup_cooldowns() -> &'static std::sync::Mutex<HashMap<String, Picku
     PENDING_PICKUP_COOLDOWNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// Arm the escalating cooldown for a provider-class failure, so the pending pickup for
-/// `ws_name` waits before claiming it again (see [`pending_pickup_cooldown_duration`]).
-/// Success, manual rediscover, delete and re-add reset it. A transient finalize landing
-/// after a concurrent delete's clear leaves a stale entry — harmless (the map is bounded
-/// by workspace count) and cleared again on re-add.
+/// Arm the escalating cooldown for a provider-class failure, so the pickup waits before claiming
+/// `ws_name` again. Success, manual rediscover, delete and re-add reset it; a stale entry left by a
+/// concurrent delete is harmless.
 fn record_pending_pickup_cooldown(ws_name: &str) {
     let mut map = pending_pickup_cooldowns().lock().unwrap_poison();
     let attempts = map.get(ws_name).map_or(0, |c| c.attempts) + 1;
@@ -593,19 +529,16 @@ fn clear_pending_pickup_cooldown(ws_name: &str) {
         .remove(ws_name);
 }
 
-/// Whether the pickup step must wait out a cooldown before claiming `ws_name`. Expired
-/// entries are deliberately retained (the map is bounded by workspace count): the
-/// `attempts` escalation counter must survive expiry, or pruning here would reset the
-/// escalation on every pickup cycle.
+/// Whether the pickup must wait out a cooldown before claiming `ws_name`. Expired entries are
+/// deliberately retained: the `attempts` escalation counter must survive expiry.
 pub(crate) fn pending_pickup_cooldown_active(ws_name: &str) -> bool {
     let map = pending_pickup_cooldowns().lock().unwrap_poison();
     map.get(ws_name)
         .is_some_and(|c| Instant::now() < c.deadline)
 }
 
-/// Spawn `future` in a panic-guarded sub-task and await it, logging a workspace-level
-/// error if it panics or is cancelled. Unlike the ticket-dispatch panic recovery, this
-/// only logs: a non-prompt panic leaves the workspace in `analyzing`, which
+/// Spawn `future` in a panic-guarded sub-task and await it, logging a workspace-level error if it
+/// panics or is cancelled. It only logs: a non-prompt panic leaves the row in `analyzing`, which
 /// `reclassify_analyzing_to_pending` recovers at the next startup.
 async fn spawn_panic_guarded(
     ws_name: &str,
@@ -624,10 +557,9 @@ async fn spawn_panic_guarded(
     }
 }
 
-/// Spawn a background task running per-role and general context discovery, and
-/// diagnostics discovery unless `discover_diagnostics` is `false` (a re-analysis, or a
-/// pickup that found existing diagnostics) — user-managed diagnostics survive.
-/// `discovery_generation` is captured at spawn time and guards against stale writes.
+/// Spawn a background task running per-role and general context discovery, and diagnostics
+/// discovery unless `discover_diagnostics` is `false`. `discovery_generation` is captured at spawn
+/// time and guards stale writes.
 pub fn spawn_workspace_discovery(
     ws: &Workspace,
     discovery_generation: i64,
@@ -639,8 +571,6 @@ pub fn spawn_workspace_discovery(
         let inner_ws_name = ws_name.clone();
         let inner_ws_path = ws.path.clone();
         let inner = async move {
-            // Build role discovery futures (always needed); the general (non-role) project
-            // overview discovery runs alongside them.
             let role_futures: Vec<_> = Role::iter()
                 .filter(|r| crate::agent::role::role_info(r).has_discovery)
                 .map(|role| {
@@ -650,9 +580,8 @@ pub fn spawn_workspace_discovery(
                 .collect();
 
             let (role_results, general_result, diagnostics_result) = if discover_diagnostics {
-                // Read the diagnostics generation for the guard. Separate from
-                // discovery_generation: both counters are independent (diagnostics is bumped by
-                // set_diagnostics/rediscover_diagnostics, discovery by rediscover).
+                // The diagnostics generation for the guard, independent of `discovery_generation`:
+                // `set_diagnostics`/`rediscover_diagnostics` bump one, `rediscover` the other.
                 let diag_gen = match WORKSPACES.get() {
                     Some(s) => s
                         .get_generation(&inner_ws_name, GenerationColumn::DIAGNOSTICS)
@@ -680,8 +609,6 @@ pub fn spawn_workspace_discovery(
                 fold_discovery_result(&mut outcome, &mut errors, result, "");
             }
 
-            // General/diagnostics failures fail the run; the failure kind decides whether the
-            // workspace returns to Pending (provider-class) or goes Failed (genuine).
             fold_discovery_result(&mut outcome, &mut errors, general_result, "");
             fold_discovery_result(
                 &mut outcome,
@@ -706,15 +633,12 @@ pub fn spawn_workspace_discovery(
             .await;
         };
 
-        // Box the discovery payload: it embeds role/general/diagnostics futures and exceeds
-        // the 16 KB large_futures threshold as an inline async-block.
         spawn_panic_guarded(&ws_name, "spawn_workspace_discovery", Box::pin(inner)).await;
     });
 }
 
-/// Spawn a background task running diagnostics discovery only — no per-role context
-/// discovery. Used by the GUI's "Re-discover diagnostics"; `diagnostics_generation`
-/// guards against stale writes via [`check_generation`].
+/// Spawn a background task running diagnostics discovery only — no per-role context discovery. Used
+/// by the GUI's "Re-discover diagnostics".
 fn spawn_diagnostics_discovery(ws: &Workspace, diagnostics_generation: i64) {
     let ws = ws.clone();
     tokio::spawn(async move {
@@ -737,8 +661,6 @@ fn spawn_diagnostics_discovery(ws: &Workspace, diagnostics_generation: i64) {
 /// The longest workspace name [`validate_name`] admits.
 pub(crate) const MAX_NAME_LEN: usize = 40;
 
-/// Validate a workspace name: ASCII letters and underscores only, starting with a letter,
-/// at most [`MAX_NAME_LEN`] characters.
 fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() {
         anyhow::bail!("Workspace name must not be empty");
@@ -755,10 +677,8 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Append the platform's separator to a managed workspace's root unless it
-/// already ends with one, so the stored root reads the way it always has. A
-/// drive or volume root already carries one, and that separator is what keeps it
-/// absolute rather than drive-relative (`C:\`, not `C:`).
+/// Append the platform's separator to a managed workspace's root unless it already ends with one. A
+/// drive or volume root already carries one, which is what keeps it absolute (`C:\`, not `C:`).
 fn ensure_trailing_separator(mut path: String) -> String {
     if !path.ends_with(std::path::MAIN_SEPARATOR) {
         path.push(std::path::MAIN_SEPARATOR);
@@ -766,10 +686,8 @@ fn ensure_trailing_separator(mut path: String) -> String {
     path
 }
 
-/// Canonicalize a user-provided path for workspace storage: expand `~`, resolve it
-/// ([`std::fs::canonicalize`]), drop the platform's verbatim prefix
-/// ([`crate::util::strip_verbatim_prefix`]) and append the trailing separator a managed
-/// root is shown with. The error message is meant for the user.
+/// Canonicalize a user-provided path for storage: expand `~`, resolve it, drop the verbatim prefix
+/// and append the trailing separator. The error message is meant for the user.
 fn canonicalize_workspace_path(raw: &str) -> Result<String, String> {
     let expanded = crate::util::expand_tilde(raw);
 
@@ -794,14 +712,11 @@ fn canonicalize_workspace_path(raw: &str) -> Result<String, String> {
     ))
 }
 
-/// Synthesize a workspace from an absolute path to an existing directory, so a
-/// custom-role launch can name *any* folder as its workspace. `None` unless `name` is an
-/// absolute path that exists and is a directory. The name is the canonical path itself,
-/// NOT the `dir-…` short key a delegation round uses: it is the durable key a launch is
-/// recorded under, and [`crate::users::resolve_workspace`] accepts an absolute path, so
-/// the address must be the folder itself for the launch to resolve after a restart. A
-/// managed workspace with that name (or that folder — `WorkspaceStore::get_by_path`) is
-/// resolved by the caller first and still wins.
+/// Synthesize a workspace from an absolute path to an existing directory, so a custom-role launch
+/// can name *any* folder as its workspace. `None` unless `name` is an absolute path that exists and
+/// is a directory. The name is the canonical path itself, NOT the `dir-…` short key a delegation
+/// round uses: it is the durable key a launch is recorded under, and the launch must resolve after
+/// a restart.
 #[must_use]
 pub(crate) fn synthesize_from_path(name: &str) -> Option<Workspace> {
     let path = Path::new(name);
@@ -834,28 +749,19 @@ fn workspace_from_row(row: &db::Row) -> anyhow::Result<Workspace> {
     })
 }
 
-/// The one sentence an unconfirmed profile says, in both voices — the owner-facing listing line and
-/// the pipeline's gate.
 const UNCONFIRMED_PROFILE_WAIT: &str = "waiting for its profile to be confirmed";
 
 /// The workspace's status as the owner is shown it in one listing line: an unconfirmed profile, a
 /// confirmed profile this build cannot read, or another agent that edits the tree holding the
 /// folder. A workspace whose own stage work holds the folder is working, not waiting, so that hold
-/// is not reported — a second writer beside it still is. Reading never holds anything, so a pass
-/// over the folder, an analysis and a verification round are never a wait. The invalid-profile
-/// report is a report, not a wait: it never stops the pipeline, which is why the name says status
-/// rather than why. A held folder names what it holds back — the stages whose staffed role edits
-/// the tree — because the listing would otherwise read idle while analysis and verification still
-/// run; `show`'s pipeline line carries the same sentence.
+/// is not reported — a second writer beside it still is. Reading never holds anything, and the
+/// invalid-profile report never stops the pipeline.
 #[must_use]
 pub(crate) fn status_reason(ws: &Workspace, read: &ProfileRead) -> Option<String> {
     match read.state {
         // One short phrase, because a listing line carries it — the fuller status, including how to
         // confirm, is what `workspace profile` prints.
         ProfileState::Unconfirmed => return Some(UNCONFIRMED_PROFILE_WAIT.to_string()),
-        // A report, not a wait: the workspace runs on the default, which the owner has to be told —
-        // the parse error stays in `show` and `workspace profile`, a listing line only says what
-        // state it is, and nothing is logged from a read.
         ProfileState::Invalid(_) => {
             return Some("its confirmed profile is invalid — running on the default".to_string());
         }
@@ -866,10 +772,9 @@ pub(crate) fn status_reason(ws: &Workspace, read: &ProfileRead) -> Option<String
     })
 }
 
-/// How the agent editing `ws`'s folder for a group other than the workspace's own work reads in a
-/// sentence ([`holder_name`]) — `None` when no editor is inside, or the workspace's own stage is the
-/// only one. A reading run never appears: it holds nothing. This is the owner-facing fact only;
-/// nothing about it gates work.
+/// How the agent editing `ws`'s folder for another group reads in a sentence — `None` when no
+/// editor is inside, or the workspace's own stage is the only one. A reading run never appears: it
+/// holds nothing. Owner-facing only; nothing gates work on it.
 #[must_use]
 pub(crate) fn editing_holder(ws: &Workspace) -> Option<String> {
     let agents = crate::agent::registry::AGENT_REGISTRY.list();
@@ -880,11 +785,9 @@ pub(crate) fn editing_holder(ws: &Workspace) -> Option<String> {
     Some(holder_name(&holder.role))
 }
 
-/// Whether the workspace is paused as it stands now — the live read every run a pause stops takes at
-/// the moment it starts, so a pause landing between a decision and the work stops it. `false` for a
-/// name with no managed row: a personal workspace cannot be paused. The read is retried once; a
-/// pause that still cannot be read is an `Err`, which is neither a pause — nothing would ever lift
-/// that — nor permission to write.
+/// Whether the workspace is paused as it stands now — the live read every run a pause stops takes
+/// at the moment it starts, so a pause landing between a decision and the work stops it. `false`
+/// for a name with no managed row: a personal workspace cannot be paused.
 pub(crate) async fn paused_now(name: &str) -> anyhow::Result<bool> {
     let Some(store) = WORKSPACES.get() else {
         return Ok(false);
@@ -917,10 +820,8 @@ pub(crate) async fn paused_now(name: &str) -> anyhow::Result<bool> {
 }
 
 /// Why the pipeline starts nothing at all in this workspace, whatever the ticket: only an
-/// unconfirmed profile — an invalid one is reported to the owner and the workspace runs on the
-/// default. The folder's hold is deliberately not here: a reader neither waits for a writer nor
-/// keeps one out, so the two decisions that do need the hold — the Queued claim and a writing
-/// stage's dispatch — ask [`crate::agent::registry::AgentRegistry::folder_holder`] themselves.
+/// unconfirmed profile (an invalid one is reported, and the workspace runs on the default). The
+/// folder's hold is deliberately not here: a reader neither waits for a writer nor keeps one out.
 #[must_use]
 pub(crate) fn pipeline_gate(read: &ProfileRead) -> Option<&'static str> {
     match read.state {
@@ -930,11 +831,8 @@ pub(crate) fn pipeline_gate(read: &ProfileRead) -> Option<&'static str> {
 }
 
 /// The workspace's own work holds its folder under its own group keys — excluded by GROUP, not by
-/// holder: the workspace's own work is a group, whichever agent of it happens to hold the folder —
-/// so the remaining holder is any writer outside those groups, not merely the first one that is
-/// not. Only a ticket's phase round is the workspace's own work: a parentless run that holds the
-/// folder (a router-dispatched worker round is the common case), a launch and a chain are separate
-/// writers, and the caller has already restricted the holder to this workspace.
+/// holder: it is a group, whichever agent of it holds the folder — so the remaining holder is any
+/// writer outside those groups. A parentless run, a launch and a chain are separate writers.
 fn own_work_groups(agents: &[crate::agent::registry::AgentHandle], ws: &Workspace) -> Vec<String> {
     agents
         .iter()
@@ -951,32 +849,24 @@ fn own_work_groups(agents: &[crate::agent::registry::AgentHandle], ws: &Workspac
 
 /// What a paused workspace does to the work in it: one clause, so a launch, a chain step and a run
 /// the freeze stopped all say the same thing. Reading outside a ticket (a discovery pass, the
-/// `analyze` tool's rounds, a research run's analysts) is outside it: it runs in a paused workspace.
-/// The caller names the workspace, so this must not name it again.
+/// `analyze` tool, research analysts) runs in a paused workspace.
 pub(crate) const PAUSED_REFUSAL: &str =
     "is paused — ticket rounds, launches and chain steps wait here until it is resumed";
 
-/// How a folder's holder reads in a sentence, by the role it runs as. The one mapping both voices
-/// use — a launch refusal and a workspace's status name the same writer the same way.
 #[must_use]
 pub(crate) fn holder_name(role: &str) -> String {
     match role.parse::<Role>() {
         Ok(Role::Worker) => "a worker".to_string(),
         Ok(Role::Custom) => "a custom role".to_string(),
         Ok(Role::Sanitation) => "the sanitation step".to_string(),
-        // Only an agent that edits the tree holds the folder, so the reading roles — an analyst, a
-        // reviewer, the tester, discovery, the maintainer, the Manager — never reach here. A role
-        // string comes from `Role::to_string()` either way, and a holder is never misnamed as
-        // nothing.
         Ok(_) | Err(_) => format!("the {role}"),
     }
 }
 
 impl WorkspaceStore {
-    /// UPDATE `workspaces` setting `set_clause` plus `updated_at = now` for one named
-    /// row. Returns the affected-row count, so a caller can refuse `0` (no such
-    /// workspace) instead of reporting a write that never happened — see
-    /// [`Self::set_paused`].
+    /// UPDATE `workspaces` setting `set_clause` plus `updated_at = now` for one named row. Returns
+    /// the affected-row count, so a caller can refuse `0` instead of reporting a write that never
+    /// happened.
     async fn exec_update_with_updated_at(
         &self,
         set_clause: &str,
@@ -990,20 +880,17 @@ impl WorkspaceStore {
         Ok(self.conn.execute(&sql, params).await?)
     }
 
-    /// Insert a new workspace with status `pending`; the discovery spawn is deferred to the
-    /// management poll's pickup step, so a first-run "workspace added before the key" no longer
-    /// flips to Failed seconds later. The new row is not paused: its `pending` status — not a pause
-    /// — is what keeps the ticket pipeline out until the first discovery runs, so a freeze set
-    /// while it does stays in force.
+    /// Insert a new workspace with status `pending`; the discovery spawn is deferred to the poll's
+    /// pickup step, so "workspace added before the key" no longer flips to Failed. The new row is
+    /// not paused: its `pending` status keeps the pipeline out, so a freeze stays in force.
     pub async fn add(&self, name: &str, path: &str) -> Result<Workspace> {
         validate_name(name)?;
 
-        // Canonicalize and validate the path so bad paths never enter the system.
         let path = canonicalize_workspace_path(path).map_err(|e| anyhow::anyhow!("{e}"))?;
-        // A folder or a name already managed is refused with the workspace that holds it: the
-        // engine's own UNIQUE error names a column, not something a person can act on. What is
-        // wrong and nothing about how to fix it: the same text reaches a tool caller, a terminal
-        // caller and a desktop toast, and only one of those has an action to name.
+        // A folder or name already managed is refused with the workspace that holds it: the
+        // engine's UNIQUE error names a column, not something a person can act on. The same text
+        // reaches a tool caller, a terminal caller and a desktop toast, so it says what is wrong
+        // only.
         let managed = self.list().await?;
         if let Some(existing) = managed.iter().find(|ws| ws.path == path) {
             anyhow::bail!(
@@ -1027,15 +914,12 @@ impl WorkspaceStore {
                 workspace_from_row,
             )
             .await?;
-        // No discovery spawn here: the pickup step claims the pending
-        // workspace once the provider is configured. discovery_generation
-        // defaults to 0 in the schema — the pickup reads the live value.
-        // Clear any stale cooldown from a previously-deleted same-name row.
+        // No discovery spawn here: the pickup step claims the pending workspace once the provider
+        // is configured. Clear any stale cooldown from a previously-deleted same-name row.
         clear_pending_pickup_cooldown(name);
-        // The folder becomes a repository so the pipeline can commit its work. An existing
-        // repository is left alone, a failed init never fails the add, and the init runs after
-        // the INSERT (a rejected add must not touch the folder) but before the index below, so
-        // the engine is built with the repository already in place.
+        // The folder becomes a repository so the pipeline can commit its work: an existing one is
+        // left alone, a failed init never fails the add, and the init runs after the INSERT but
+        // before the index, so the engine is built with the repository in place.
         crate::git::commands::init_repo_if_absent(std::path::Path::new(&ws.path)).await;
         if let Err(e) =
             crate::workspace_index::get_or_init_engine(name, std::path::Path::new(&ws.path))
@@ -1066,9 +950,8 @@ impl WorkspaceStore {
             .await
     }
 
-    /// The managed workspace whose folder is `path` — a caller may name a workspace by
-    /// path instead of name ([`crate::users::resolve_workspace`]). Rows store the
-    /// canonical path with a trailing separator, so the candidate is normalized the same way.
+    /// The managed workspace whose folder is `path` — a caller may name a workspace by path. Rows
+    /// store the canonical path with a trailing separator, so the candidate is normalized the same.
     pub async fn get_by_path(&self, path: &str) -> Result<Option<Workspace>> {
         let canonical = ensure_trailing_separator(
             crate::stored_workspace_path(std::path::Path::new(path))
@@ -1084,41 +967,23 @@ impl WorkspaceStore {
             .await
     }
 
-    /// Delete a workspace by name. Context rows are cascaded automatically. The
-    /// admin's `users.selected_workspace` is resolved against the surviving
-    /// projects: onto [`crate::users::fallback_workspace_name`]'s pick — the one
-    /// start-up makes too — or onto the personal workspace (NULL) when none
-    /// survives; an empty or dangling value is repaired the same way, since those
-    /// are not steady states either (start-up repairs both too). Guest selections
-    /// naming the deleted workspace are cleared: a guest always resolves to their
-    /// personal workspace.
-    ///
-    /// The workspace's research runs are cancelled and swept first (releasing run
-    /// folders + archives), and the remaining job rows and undelivered
-    /// workspace-stop notices are deleted IN the workspace-row transaction so they
-    /// commit atomically. The associated search engine is removed from the in-memory
-    /// registry.
-    ///
-    /// Returns the admin's active project after the deletion (`None` = the
-    /// personal workspace) — read back through the same transaction, so the
-    /// caller reports where the desktop stands rather than a derivation of it.
+    /// Delete a workspace by name. Context rows are cascaded; the admin's `selected_workspace` is
+    /// resolved onto [`crate::users::fallback_workspace_name`]'s pick, and every other user's
+    /// selection naming it is cleared. The research runs are cancelled and swept first, and the job
+    /// rows and undelivered stop notices are deleted in the workspace-row transaction. Returns the
+    /// admin's active project.
     pub async fn delete(&self, name: &str) -> Result<Option<String>> {
-        // Fail-closed: boot SKIPS jobs whose workspace is unresolvable (their
-        // only deletion path is this abandon), so a failed abandon followed by
-        // a deleted workspace row would orphan the jobs permanently. The
-        // deletion aborts instead and the caller surfaces the error.
+        // Fail-closed: boot SKIPS jobs whose workspace is unresolvable, so a failed abandon
+        // followed by a deleted row would orphan them permanently. The deletion aborts instead.
         let swept = crate::jobs::abandon_workspace_research_runs(name).await?;
         let tx = self.conn.begin_tx().await?;
         tx.execute("DELETE FROM workspaces WHERE name = ?1", db::params![name])
             .await?;
-        // Every selection naming the deleted workspace is cleared here; the admin's is
-        // resolved onto the fallback below.
         tx.execute(
             "UPDATE users SET selected_workspace = NULL WHERE selected_workspace = ?1",
             db::params![name],
         )
         .await?;
-        // The projects left — read through the transaction, so the deletion above is visible.
         let surviving = tx
             .query_map_strict("SELECT name FROM workspaces", db::params![], |row| {
                 row.get::<String>(0)
@@ -1142,16 +1007,14 @@ impl WorkspaceStore {
             .into_iter()
             .next()
             .flatten();
-        // Remaining job rows go with the workspace row in ONE atomic commit; CASCADE removes
-        // their rosters.
+        // Remaining job rows go with the workspace row in ONE atomic commit; CASCADE removes their
+        // rosters.
         let remaining = tx
             .execute(
                 "DELETE FROM jobs WHERE workspace_name = ?1",
                 db::params![name],
             )
             .await?;
-        // Undelivered workspace-stop notices go with the workspace: a notice naming a
-        // workspace that no longer exists can never be delivered.
         tx.execute(
             "DELETE FROM pause_notices WHERE workspace_name = ?1",
             db::params![name],
@@ -1177,12 +1040,10 @@ impl WorkspaceStore {
             .map(|_| ())
     }
 
-    /// Atomically claim a pending workspace for its first discovery: `pending` →
-    /// `analyzing`, returning the row's live `discovery_generation` captured in the same
-    /// statement so a concurrent `rediscover` cannot race the read. The claim does not pause, and a
-    /// pause does not stop it: discovery reads the folder, so it is outside the freeze. `Ok(None)`
-    /// when the row was no longer pending — a concurrent pickup, GUI Re-analyze or delete won the
-    /// race, and the caller must not spawn.
+    /// Atomically claim a pending workspace for its first discovery: `pending` → `analyzing`,
+    /// returning the live `discovery_generation` from the same statement so a concurrent
+    /// `rediscover` cannot race it. `Ok(None)` when the row was no longer pending — the caller must
+    /// not spawn.
     pub(crate) async fn claim_pending_for_discovery(&self, name: &str) -> Result<Option<i64>> {
         self.conn
             .execute_optional(
@@ -1199,9 +1060,8 @@ impl WorkspaceStore {
             .await
     }
 
-    /// Boot recovery: discovery leaves no job rows, so a workspace still in `analyzing` at
-    /// startup means a crashed mid-discovery run. Reclassify it to `pending` so the pickup step
-    /// retries it. Returns the number reclassified.
+    /// Boot recovery: discovery leaves no job rows, so a workspace still `analyzing` at startup
+    /// means a crashed run. Reclassify it to `pending`. Returns the number reclassified.
     pub async fn reclassify_analyzing_to_pending(&self) -> Result<u64> {
         let affected = self
             .conn
@@ -1223,12 +1083,10 @@ impl WorkspaceStore {
         Ok(affected)
     }
 
-    /// Set or clear the maintenance toggle for a workspace. A name with no row is an error
-    /// rather than a silent no-op (see [`Self::set_paused`]).
+    /// Set or clear the maintenance toggle; a name with no row is an error (see `set_paused`).
     pub async fn set_maintenance_enabled(&self, name: &str, enabled: bool) -> Result<()> {
         let val: i64 = i64::from(enabled);
-        // Enabling clears last_run_at so the maintainer runs on the very next poll cycle; a kept
-        // interrupted session resumes regardless (resume bypasses the debounce gate).
+        // Enabling clears last_run_at so the maintainer runs on the next poll cycle.
         let set_clause = if enabled {
             "maintenance = ?, maintainer_last_run_at = NULL"
         } else {
@@ -1244,8 +1102,7 @@ impl WorkspaceStore {
         if enabled {
             tracing::info!(workspace = name, "Maintainer enabled");
         } else {
-            // Cancel any running maintainer agent for this workspace so it doesn't keep creating
-            // tickets after maintenance was disabled.
+            // Cancel any running maintainer so it stops creating tickets.
             if let Some(ws) = self.get_by_name(name).await? {
                 crate::agent::registry::AGENT_REGISTRY
                     .cancel_by_role_and_workspace_path(Role::Maintainer.as_str(), &ws.path);
@@ -1255,9 +1112,8 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    /// Record that the owner accepted this workspace's profile: what is confirmed is the
-    /// workspace's settings as they stand, not a snapshot of the values (an unpinned field keeps
-    /// following the default).
+    /// Record that the owner accepted this workspace's profile: what is confirmed is the settings
+    /// as they stand, not a snapshot of the values.
     pub async fn confirm_profile(&self, name: &str) -> Result<u64> {
         let affected = self
             .exec_update_with_updated_at("profile_confirmed = 1", Vec::new(), name)
@@ -1281,13 +1137,11 @@ impl WorkspaceStore {
         Ok(affected)
     }
 
-    /// Set or clear the pipeline pause toggle for a workspace. A name with no row is an error
-    /// rather than a silent no-op: every caller reports the toggle as applied, so a pause that
-    /// wrote nothing would be reported as one.
+    /// Set or clear the pipeline pause toggle. A name with no row is an error rather than a silent
+    /// no-op: every caller reports the toggle as applied.
     ///
-    /// Pausing is [`Self::pause_with_record`] with nothing to record, so there is one pause
-    /// write; resuming is the plain update below, followed by the two re-drives a resume owes: the
-    /// turns the freeze kept and the rounds it stopped.
+    /// Pausing is [`Self::pause_with_record`] with nothing to record, so there is one pause write;
+    /// resuming is the plain update, followed by the two re-drives a resume owes.
     pub async fn set_paused(&self, name: &str, paused: bool) -> Result<()> {
         if paused {
             let stopped = self.pause_with_record(name, async |_, _| Ok(())).await?;
@@ -1304,11 +1158,9 @@ impl WorkspaceStore {
             affected > 0,
             "No managed workspace exists under the name '{name}'."
         );
-        // Clear the cooperative pause-stop flags left on in-flight agents so a resumed
-        // workspace does not freeze them at their next LLM round boundary.
+        // Clear the cooperative pause-stop flags so a resumed workspace does not freeze them.
         crate::agent::registry::AGENT_REGISTRY.clear_workspace_pause(name);
-        // The turns a pause kept are envelopes, not rounds: deliver them here, so resuming is all
-        // the owner has to do to be answered — no restart.
+        // The turns a pause kept are envelopes, not rounds: deliver them here.
         match crate::jobs::replay_pending_for_workspace(name).await {
             Ok(0) => {}
             Ok(delivered) => tracing::info!(
@@ -1322,8 +1174,7 @@ impl WorkspaceStore {
                 "Failed to deliver the turns a pause kept",
             ),
         }
-        // The freeze stopped rounds mid-flight; resuming re-drives exactly those, so a resumed
-        // workspace picks its work back up instead of waiting for the next restart.
+        // The freeze stopped rounds mid-flight; resuming re-drives exactly those.
         match crate::jobs::resumable_for_workspace(name).await {
             Ok(jobs) => crate::pipeline::resume_jobs(jobs).await,
             Err(e) => tracing::warn!(
@@ -1338,12 +1189,9 @@ impl WorkspaceStore {
 
     /// The one pause write: pause the workspace and run `record` in the SAME transaction, so a
     /// pause is never committed without the write that explains it — a stage death's notice.
-    /// `record` is handed whether this call performed the pause. Returns that same flag, or `None`
-    /// when no such workspace exists (nothing was written).
-    ///
-    /// A workspace already paused by something else is not paused again, but the cooperative
-    /// freeze is signalled for it too: its in-flight agents must stop at their next round
-    /// boundary either way.
+    /// Returns whether this call performed the pause, or `None` when no such workspace exists. A
+    /// workspace already paused is not paused again, but the cooperative freeze is signalled for it
+    /// too.
     pub(crate) async fn pause_with_record(
         &self,
         name: &str,
@@ -1380,10 +1228,8 @@ impl WorkspaceStore {
         Ok(Some(stopped))
     }
 
-    /// Pause every managed workspace — the `mahbot paused` startup mode. Each row goes
-    /// through [`Self::set_paused`], so the pause is the ordinary one; rows already
-    /// paused are left untouched. Returns the number of managed workspaces, all of them
-    /// now paused. Personal workspaces have no row here.
+    /// Pause every managed workspace — the `mahbot paused` startup mode. Each row goes through
+    /// [`Self::set_paused`]; rows already paused are untouched. Returns the number paused.
     pub async fn pause_all(&self) -> Result<usize> {
         let workspaces = self.list().await?;
         for ws in &workspaces {
@@ -1394,10 +1240,6 @@ impl WorkspaceStore {
         Ok(workspaces.len())
     }
 
-    /// Record a completed maintainer run by writing `maintainer_last_run_at`
-    /// (plus `updated_at`). The debounce interval itself is the fixed
-    /// [`Workspace::MAINTAINER_DEBOUNCE_MINS`] — the per-workspace adaptive
-    /// value was retired.
     pub async fn set_maintainer_last_run_at(&self, name: &str, last_run_at: &str) -> Result<()> {
         self.exec_update_with_updated_at(
             "maintainer_last_run_at = ?",
@@ -1408,9 +1250,6 @@ impl WorkspaceStore {
         .map(|_| ())
     }
 
-    /// Store the per-workspace maintainer recommendations blob (replace-only) —
-    /// a JSON object {"recommendations": [...], "generated_at": RFC3339} produced
-    /// by the post-run maintainer extraction. `None` clears it.
     pub(crate) async fn set_maintainer_recommendations(
         &self,
         name: &str,
@@ -1425,7 +1264,6 @@ impl WorkspaceStore {
         .map(|_| ())
     }
 
-    /// Read the raw maintainer recommendations JSON blob (None = absent/NULL).
     pub(crate) async fn get_maintainer_recommendations(
         &self,
         name: &str,
@@ -1441,11 +1279,7 @@ impl WorkspaceStore {
             .flatten())
     }
 
-    /// Store discovered diagnostics commands for a workspace.
-    ///
-    /// Also bumps `diagnostics_generation` so any in-flight diagnostics
-    /// discovery task will see a generation mismatch and skip its stale write
-    /// (see [`check_generation`]).
+    /// Store discovered commands; the generation bump makes an in-flight discovery's write stale.
     pub(crate) async fn set_diagnostics(
         &self,
         name: &str,
@@ -1465,8 +1299,8 @@ impl WorkspaceStore {
         &self,
         name: &str,
     ) -> Result<Option<crate::DiagnosticsCommands>> {
-        // query_optional + flatten preserves the NULL-vs-missing conflation:
-        // a NULL diagnostics column and a missing row both yield None.
+        // query_optional + flatten preserves the NULL-vs-missing conflation: a NULL diagnostics
+        // column and a missing row both yield None.
         let json: Option<String> = self
             .conn
             .query_optional(
@@ -1479,10 +1313,8 @@ impl WorkspaceStore {
         Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
     }
 
-    /// Clear all workspace context rows (role-keyed and the general NULL-role
-    /// row) for a workspace.
-    /// Called by [`Self::rediscover`] before spawning a new discovery task so that
-    /// stale context entries from a previous discovery don't persist.
+    /// Clear all context rows (role-keyed and the general NULL-role one) for a workspace, so stale
+    /// entries from a previous discovery do not persist.
     async fn clear_contexts(&self, name: &str) -> Result<()> {
         self.conn
             .execute(
@@ -1493,10 +1325,6 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    /// Read the current generation counter for a workspace's `column`.
-    ///
-    /// Used by discovery tasks to check whether the counter was bumped while
-    /// they ran; if it no longer matches, their writes are stale.
     async fn get_generation(&self, name: &str, column: GenerationColumn) -> Result<i64> {
         self.conn
             .query_row(
@@ -1508,26 +1336,20 @@ impl WorkspaceStore {
             .map_err(Into::into)
     }
 
-    /// Trigger re-analysis: status back to `analyzing`, stale per-role contexts cleared,
-    /// and analysis spawned with a fresh generation counter. Unlike
-    /// [`Self::rediscover_diagnostics`] this does **not** clear diagnostics — they are
-    /// preserved untouched, and diagnostics discovery runs only when none exist yet (a
-    /// never-analyzed `Pending` workspace re-analyzed manually would otherwise reach
-    /// Ready with none). Manual Re-analyze bypasses the pending-pickup cooldown by
-    /// design, so any in-memory cooldown is cleared here. The pause column is left alone, and
-    /// nothing refuses a re-analysis: reading is outside both the freeze and the folder's hold, so
-    /// a workspace the owner stopped, or one another writer is working in, is still re-analysed.
+    /// Trigger re-analysis: status back to `analyzing`, stale per-role contexts cleared, and
+    /// analysis spawned with a fresh generation counter. Unlike [`Self::rediscover_diagnostics`] it
+    /// does **not** clear diagnostics — they are preserved, and diagnostics discovery runs only
+    /// when none exist yet. Manual Re-analyze bypasses the pickup cooldown, so any cooldown is
+    /// cleared. The pause column is left alone and nothing refuses a re-analysis: reading is
+    /// outside both the freeze and the folder's hold.
     pub async fn rediscover(&self, name: &str) -> Result<()> {
         let ws = self
             .get_by_name(name)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Workspace {name} not found"))?;
 
-        // Atomically increment the discovery generation counter so any
-        // still-running discovery task from a previous rediscover will
-        // see a generation mismatch and skip its writes.
-        // NOTE: diagnostics is deliberately NOT cleared — user-managed
-        // diagnostics survive re-analysis.
+        // Bump the discovery generation so a still-running task sees the mismatch and skips its
+        // writes. NOTE: diagnostics is deliberately NOT cleared — user-managed ones survive.
         self.exec_update_with_updated_at(
             "discovery_generation = discovery_generation + 1, status = ?",
             vec![Value::from(WorkspaceStatus::Analyzing.to_string())],
@@ -1537,41 +1359,30 @@ impl WorkspaceStore {
 
         clear_pending_pickup_cooldown(name);
 
-        // Clear stale per-role context entries so that old discovery tasks
-        // that beat the generation check cannot leave partial data behind.
+        // Clear stale per-role context entries so old tasks cannot leave partial data behind.
         self.clear_contexts(name).await?;
         let generation = self
             .get_generation(name, GenerationColumn::DISCOVERY)
             .await?;
-        // Skip diagnostics discovery when diagnostics already exist so
-        // user-managed diagnostics survive re-analysis; discover them on a
-        // never-analyzed workspace (the same rule the pending pickup uses).
+        // Discover diagnostics only on a never-analyzed workspace (the pickup's own rule).
         let discover_diagnostics = ws.diagnostics.is_none();
         spawn_workspace_discovery(&ws, generation, discover_diagnostics);
 
         Ok(())
     }
 
-    /// Re-discover diagnostics commands for an existing workspace (without
-    /// re-running per-role context discovery).
-    ///
-    /// Bumps the diagnostics generation (invalidating any in-flight diagnostics
-    /// discovery tasks), clears the current diagnostics, and spawns a lightweight
-    /// diagnostics-only discovery task.
-    ///
-    /// Unlike [`Self::rediscover`], this does **not** touch workspace status,
-    /// paused state, per-role contexts, or the discovery generation counter. Nothing refuses it
-    /// either: it is a read of the folder, so a freeze and another writer leave it alone.
+    /// Re-discover diagnostics commands for an existing workspace, without re-running per-role
+    /// context discovery: bump the diagnostics generation (invalidating in-flight tasks), clear the
+    /// current diagnostics, and spawn a diagnostics-only discovery. It touches no status, pause,
+    /// per-role context or discovery generation.
     pub async fn rediscover_diagnostics(&self, name: &str) -> Result<()> {
         let ws = self
             .get_by_name(name)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Workspace {name} not found"))?;
 
-        // Bump diagnostics_generation and clear diagnostics so the fresh
-        // discovery starts from scratch. The generation bump also cancels
-        // any in-flight diagnostics discovery tasks. Does NOT touch
-        // discovery_generation — role discovery is unaffected.
+        // Bump diagnostics_generation and clear diagnostics so the fresh discovery starts from
+        // scratch; the bump also cancels in-flight tasks. `discovery_generation` is untouched.
         self.exec_update_with_updated_at(
             "diagnostics_generation = diagnostics_generation + 1, diagnostics = NULL",
             vec![],
@@ -1612,8 +1423,8 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    /// Get the general (non-role) workspace context, or `None` when discovery
-    /// has not produced one yet.
+    /// Get the general (non-role) workspace context, or `None` when discovery has not produced one
+    /// yet.
     pub async fn get_general_context(&self, name: &str) -> Result<Option<String>> {
         self.conn
             .query_optional(
@@ -1624,8 +1435,8 @@ impl WorkspaceStore {
             .await
     }
 
-    /// Upsert the general (non-role) workspace context. The partial unique
-    /// index guarantees at most one NULL-role row per workspace.
+    /// Upsert the general (non-role) workspace context. The partial unique index guarantees at most
+    /// one NULL-role row per workspace.
     pub(crate) async fn set_general_context(&self, name: &str, content: &str) -> Result<()> {
         let now = db::now();
         self.conn
@@ -1700,11 +1511,8 @@ impl WorkspaceStore {
         for row in rows {
             let tab = row.map_err(|e| anyhow::anyhow!("Failed to parse editor tab row: {e}"))?;
             if tab.file_path.is_empty() || tab.file_path.trim().is_empty() {
-                // Defense-in-depth: the file_path column is NOT NULL in the
-                // schema and DB errors now propagate before reaching this check,
-                // but an empty string could still appear via corruption or other
-                // code paths constructing EditorTabRecord. Skip rather than
-                // resolve to workspace root.
+                // Defense-in-depth: `file_path` is NOT NULL and DB errors propagate, but an empty
+                // string could still appear — skip rather than resolve to the workspace root.
                 warn!(
                     workspace = %name,
                     tab_order = tab.tab_order,
@@ -1729,24 +1537,19 @@ pub struct EditorTabRecord {
     pub dirty_content: Option<String>,
 }
 
-/// `config_kv` key holding the RFC 3339 UTC timestamp of the last nightly rediscovery
-/// pass start. Deliberately not a `workspaces` column: rows are deleted during
-/// rediscovery, so the timestamp must outlive workspace churn. It sits in the preserved
-/// shared namespace, which reload does not purge.
+/// The `config_kv` key holding the RFC 3339 UTC timestamp of the last nightly pass start. Not a
+/// `workspaces` column: rows are deleted during rediscovery, so the stamp must outlive that churn.
 pub(crate) const NIGHTLY_DISCOVERY_LAST_PASS_KV_KEY: &str = "nightly_discovery_last_pass_at";
 
-/// Returns `true` when the given local hour falls within the nightly
-/// re-analysis window (2:00–3:00 AM, inclusive of 2, exclusive of 3).
+/// Returns `true` when the given local hour falls within the nightly re-analysis window (2:00–3:00
+/// AM, inclusive of 2, exclusive of 3).
 fn is_nightly_check_hour(local_hour: u32) -> bool {
     (2..3).contains(&local_hour)
 }
 
-/// Whether the rolling 7-day frequency gate allows a nightly pass: no pass recorded yet
-/// (`None`), an unparseable timestamp (fail-open — the pass-start write self-heals the
-/// stored state), or at least 7 × 24 h of wall-clock time elapsed since the recorded
-/// pass start (DST-safe, no fixed weekday). A well-formed timestamp less than 7 days old
-/// blocks the pass, including a future one (clock skew), so regeneration happens at most
-/// once per 7 days.
+/// Whether the rolling 7-day gate allows a nightly pass: no pass recorded yet, an unparseable
+/// timestamp (fail-open — the pass-start write self-heals it), or at least 7 × 24 h of wall-clock
+/// time since the recorded start (DST-safe). A future timestamp blocks the pass.
 fn nightly_gate_allows(last_pass_at: Option<&str>, now: DateTime<Utc>) -> bool {
     match last_pass_at {
         None => true,
@@ -1764,11 +1567,9 @@ fn nightly_gate_allows(last_pass_at: Option<&str>, now: DateTime<Utc>) -> bool {
     }
 }
 
-/// Evaluate the 7-day gate and, when the pass is allowed, record the pass start in
-/// `config_kv` BEFORE any workspace processing: a pass that starts counts even if it
-/// finds nothing or is interrupted. A read failure (missing store, read error,
-/// unparseable value) fails open and the write self-heals the state; a pass-start write
-/// failure fails closed, so the at-most-once-per-7-days invariant holds.
+/// Evaluate the 7-day gate and, when the pass is allowed, record the pass start in `config_kv`
+/// BEFORE any workspace processing: a pass that starts counts even if it finds nothing. A read
+/// failure fails open; a pass-start write failure fails closed.
 async fn nightly_gate_should_run(config_store: Option<&ConfigStore>) -> bool {
     // Fail-open on read.
     let last_pass_at = if let Some(store) = config_store {
@@ -1792,8 +1593,7 @@ async fn nightly_gate_should_run(config_store: Option<&ConfigStore>) -> bool {
         return false;
     }
 
-    // Record the pass start. Fail-closed: skip the pass when the timestamp
-    // cannot be recorded.
+    // Record the pass start. Fail-closed: skip the pass when the timestamp cannot be recorded.
     if let Some(store) = config_store {
         let started_at = db::now();
         if let Err(e) = store
@@ -1811,8 +1611,8 @@ async fn nightly_gate_should_run(config_store: Option<&ConfigStore>) -> bool {
     true
 }
 
-/// Returns `true` when rediscovery should be triggered because the
-/// workspace has new git commits relative to its stored analysis state.
+/// Returns `true` when rediscovery should be triggered because the workspace has new git commits
+/// relative to its stored analysis state.
 fn has_new_commits(last_analyzed_commit: Option<&str>, current_hash: &str) -> bool {
     match last_analyzed_commit {
         Some(stored) => stored != current_hash,
@@ -1820,17 +1620,11 @@ fn has_new_commits(last_analyzed_commit: Option<&str>, current_hash: &str) -> bo
     }
 }
 
-/// Run the nightly re-analysis loop: wake every 30 minutes and, inside the 2:00–3:00 AM
-/// local window, run one discovery pass — each Ready workspace whose HEAD differs from
-/// the stored analysis commit is rediscovered. The pass is gated to at most one per 7
-/// days (see [`nightly_gate_should_run`]); missed windows do not accumulate.
-///
-/// Workspaces are processed sequentially, so each discovery completes before the next is
-/// checked. Edge cases: an empty pass still counts (the timestamp is written first, so the
-/// next pass waits for the next eligible night — manual Re-analyze stays available); a
-/// non-git workspace or one whose path is gone is skipped with a warning, and since
-/// `last_analyzed_commit` stays NULL there is no re-discovery loop; a batch that starts
-/// before 3:00 is finished, as the window is checked once per wake cycle.
+/// Run the nightly re-analysis loop: wake every 30 minutes and, inside the 2:00–3:00 AM local
+/// window, rediscover each Ready workspace whose HEAD differs from the stored analysis commit. The
+/// pass is gated to at most one per 7 days; missed windows do not accumulate. An empty pass still
+/// counts — the stamp is written before the pass — so the next waits for the next eligible night.
+/// Workspaces are processed sequentially; a non-git workspace or one whose path is gone is skipped.
 pub async fn run_nightly_check_loop() {
     let interval = Duration::from_mins(30);
     let shutdown = crate::shutdown::shutdown_token();
@@ -1844,10 +1638,7 @@ pub async fn run_nightly_check_loop() {
             continue;
         }
 
-        // Rolling frequency gate: at most one pass per 7 days, measured from
-        // pass start. Fail-open on read (missing store / read error /
-        // unparseable value), fail-closed on the pass-start write — see
-        // [`nightly_gate_should_run`].
+        // Rolling frequency gate: at most one pass per 7 days, measured from pass start.
         if !nightly_gate_should_run(crate::config_db::CONFIG_STORE.get()).await {
             continue;
         }
@@ -1873,8 +1664,7 @@ pub async fn run_nightly_check_loop() {
                 break;
             }
 
-            // A paused workspace is re-analysed like any other: a discovery pass reads the folder,
-            // so the pause neither refuses it nor is lifted by it.
+            // A paused workspace is re-analysed like any other: discovery reads the folder.
             if ws.status != WorkspaceStatus::Ready {
                 continue;
             }
@@ -1959,15 +1749,12 @@ async fn await_discovery(
     }
 }
 
-/// Create a minimal [`Workspace`] from a path for testing.
-/// The name is derived from the path's file name.
 #[cfg(test)]
 #[must_use]
 pub fn test_ws(path: impl AsRef<std::path::Path>) -> Workspace {
     Workspace::from_path(path.as_ref())
 }
 
-/// Create a minimal [`Workspace`] with an explicit path and name.
 #[cfg(test)]
 #[must_use]
 pub fn test_ws_named(path: &str, name: &str) -> Workspace {
@@ -1983,16 +1770,10 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// Open a temporary workspace store for testing.
-    /// Returns (store, temp_dir). The temp_dir is kept alive for the lifetime
-    /// of the store (~ the test function).
     async fn test_store() -> (WorkspaceStore, TempDir) {
         crate::open_test_store!(WorkspaceStore, "workspace")
     }
 
-    /// Helper: insert a workspace row directly with full control over fields,
-    /// bypassing `add()` (which has side-effects like initializing search
-    /// engine globals).
     async fn insert_direct(
         store: &WorkspaceStore,
         name: &str,
@@ -2042,8 +1823,6 @@ mod tests {
     }
 
     #[tokio::test]
-    /// A finished discovery sets the status only: a pause that landed while the analysis ran is
-    /// the owner's (or a stage death's) and stays in force, so a freeze survives a re-analysis.
     async fn a_finished_discovery_leaves_a_pause_in_force() {
         for (suffix, generation) in [("gen0", 0), ("gen1", 1)] {
             let (store, _tmp) = test_store().await;
@@ -2089,8 +1868,6 @@ mod tests {
         let (store, _tmp) = test_store().await;
         insert_direct(&store, "stale", "/tmp/stale", true, false, 0, 0).await;
 
-        // Bump the generation behind the scenes (simulates a concurrent
-        // rediscover() call).
         store
             .exec_update_with_updated_at("discovery_generation = 1", vec![], "stale")
             .await
@@ -2103,8 +1880,6 @@ mod tests {
             .await
             .expect("fetch")
             .expect("exists");
-        // The writes should have been skipped because the generation
-        // no longer matches.
         assert!(
             ws.paused,
             "Should stay paused — writes skipped by generation guard"
@@ -2122,13 +1897,7 @@ mod tests {
         let (store, _tmp) = test_store().await;
         let dir = TempDir::new().expect("temp dir for workspace path");
 
-        // add() requires: search engine globals initialized + CONFIG storage
-        // root set. Initialize the minimum globals (init_global is idempotent).
         crate::workspace_index::init_global();
-        // Point the storage root at the shared test root. A per-test TempDir
-        // would leave the global storage root pointing at a deleted directory
-        // once the TempDir drops — the shared root lives for the whole
-        // process and is removed at process exit.
         let _ = crate::config::CONFIG.try_set_storage_root(crate::util::test::test_root().clone());
         crate::config::CONFIG.swap(crate::config::ConfigData::STRUCT_FIELDS_DEFAULT);
 
@@ -2148,15 +1917,11 @@ mod tests {
             "add() must return a Workspace with status = pending — \
              discovery is deferred to the pickup step until the provider is configured"
         );
-        // Pins schema defaults (add() reads them back via RETURNING).
         assert!(
             !ws.maintenance_enabled,
             "add() must return a Workspace with maintenance_enabled = false"
         );
 
-        // Judged through the OS, not against the constructor that produced it. Only the
-        // no-verbatim check needs a Windows host to fail: a verbatim root still resolves,
-        // separator and all.
         assert_eq!(
             std::fs::canonicalize(&ws.path).expect("the platform must resolve the stored root"),
             std::fs::canonicalize(dir.path()).expect("canonicalize the managed dir"),
@@ -2190,8 +1955,6 @@ mod tests {
         );
     }
 
-    /// A folder or a name that is already managed is refused with the workspace that holds it,
-    /// not with the engine's own UNIQUE error — the admin has to know which one it collides with.
     #[tokio::test]
     #[serial_test::serial(config_persist)] // swaps the process-global CONFIG
     async fn add_refuses_a_folder_or_name_that_is_already_managed() {
@@ -2234,8 +1997,6 @@ mod tests {
         );
     }
 
-    /// Adding a folder makes it a repository with nothing committed in it, and adding a folder
-    /// that already is a repository leaves that repository exactly as it was.
     #[tokio::test]
     #[serial_test::serial(config_persist)] // swaps the process-global CONFIG
     async fn add_initialises_a_repository_only_when_the_folder_has_none() {
@@ -2244,7 +2005,6 @@ mod tests {
         let _ = crate::config::CONFIG.try_set_storage_root(crate::util::test::test_root().clone());
         crate::config::CONFIG.swap(crate::config::ConfigData::STRUCT_FIELDS_DEFAULT);
 
-        // A folder without a repository: `git init` writes `.git` and commits nothing.
         let fresh = TempDir::new().expect("temp dir for workspace path");
         store
             .add("add_git_fresh", fresh.path().to_str().unwrap())
@@ -2266,7 +2026,6 @@ mod tests {
             "the initialised repository must have no commit"
         );
 
-        // A folder that already is a repository: untouched — same HEAD, nothing re-initialised.
         let (_repo, repo_path) = crate::util::test::init_temp_repo();
         let head_before = crate::git::commands::run_git_command(&repo_path, &["rev-parse", "HEAD"])
             .await
@@ -2311,7 +2070,6 @@ mod tests {
             "the claim does not pause: the analyzing status is what keeps the pipeline out"
         );
 
-        // A second claim on the same row is a no-op (atomicity guard).
         let second = store
             .claim_pending_for_discovery("pickup")
             .await
@@ -2324,22 +2082,14 @@ mod tests {
 
     #[tokio::test]
     async fn delete_resolves_the_admin_selection_and_clears_guests() {
-        // delete() abandons the workspace's jobs through the jobs layer, which reads the
-        // shared session store — initialize all stores first. That abandon runs against
-        // the GLOBAL store and is a no-op here: this test exercises the selection cleanup
-        // only (see jobs::workspace_delete_abandons_all_jobs).
+        // `delete()` abandons jobs through the session store; that is a no-op — selection only.
         crate::util::test::init_test_stores().await;
         let (store, _tmp) = test_store().await;
-        // delete() removes the workspace's search engine from the global
-        // registry (init_global is idempotent).
         crate::workspace_index::init_global();
         for name in ["doomed_ws", "survivor_a", "survivor_b", "survivor_c"] {
             insert_direct(&store, name, &format!("/tmp/{name}"), false, false, 0, 0).await;
         }
 
-        // Seed users via raw SQL: two guests reference the workspace being
-        // deleted, one references an unrelated workspace, one has no selection,
-        // and the admin's desktop is on the workspace being deleted.
         for (name, ws) in [
             ("alice", Some("doomed_ws")),
             ("bob", Some("doomed_ws")),
@@ -2357,8 +2107,6 @@ mod tests {
                 .expect("seed user");
         }
 
-        // The admin follows the desktop's fallback pick — the first project in
-        // the footer switcher's order — not the personal folder.
         assert_eq!(
             store.delete("doomed_ws").await.expect("delete workspace"),
             Some("survivor_a".to_string())
@@ -2369,8 +2117,6 @@ mod tests {
             "the workspace row must be deleted"
         );
 
-        // Guest selections referencing it are cleared (NULL = personal
-        // workspace): they keep their own behaviour.
         for name in ["alice", "bob"] {
             let selected = selected_workspace(&store, name).await;
             assert_eq!(selected, None, "{name}'s selection must be cleared");
@@ -2382,15 +2128,12 @@ mod tests {
             Some("survivor_a")
         );
 
-        // Other users are untouched: an unrelated selection is kept and a
-        // user with no selection stays NULL.
         assert_eq!(
             selected_workspace(&store, "carol").await.as_deref(),
             Some("other_ws")
         );
         assert_eq!(selected_workspace(&store, "dave").await, None);
 
-        // Deleting a project the desktop is not on moves nothing.
         assert_eq!(
             store.delete("survivor_c").await.expect("delete workspace"),
             Some("survivor_a".to_string())
@@ -2402,8 +2145,6 @@ mod tests {
             Some("survivor_a")
         );
 
-        // An empty admin selection is not a steady state: the deletion repairs it
-        // onto the fallback rather than leaving the desktop outside every project.
         store
             .conn
             .execute(
@@ -2417,7 +2158,6 @@ mod tests {
             Some("survivor_a".to_string())
         );
 
-        // The last project leaves the admin on the personal folder.
         assert_eq!(
             store.delete("survivor_a").await.expect("delete workspace"),
             None
@@ -2428,7 +2168,6 @@ mod tests {
         );
     }
 
-    /// Read a user's `selected_workspace` column (NULL ↔ `None`).
     async fn selected_workspace(store: &WorkspaceStore, name: &str) -> Option<String> {
         store
             .conn
@@ -2442,8 +2181,6 @@ mod tests {
             .flatten()
     }
 
-    /// A confirmed profile this build cannot read is a fact the owner is told — and never a reason
-    /// to stop the workspace, which runs on the default.
     #[test]
     fn an_invalid_confirmed_profile_is_reported_to_the_owner_but_never_gates_the_pipeline() {
         let ws = Workspace {
@@ -2463,12 +2200,10 @@ mod tests {
         );
     }
 
-    /// The folder's hold is drawn by what an agent does to the tree: a discovery pass, a separately
-    /// launched analysis, a research run and the maintainer leave the folder free — neither the
-    /// owner-facing listing nor the registry sees a holder — and so does a ticket's analysis and
-    /// verification round, which only read. A ticket's development round, a launch and a research
-    /// run's cleanup step hold it. A pause is wider than the hold and is not this rule: it stops
-    /// every round on a ticket, the reading stages included (`work_unit`'s test pins that).
+    /// The folder's hold is drawn by what an agent does to the tree: a discovery pass, a launched
+    /// analysis, a research run, the maintainer and a ticket's analysis and verification round
+    /// leave the folder free — they only read. A ticket's development round, a launch and a
+    /// research run's cleanup hold it. A pause is wider than the hold and is not this rule.
     #[test]
     fn only_an_editor_holds_the_folder() {
         use crate::agent::registry::{AGENT_REGISTRY, ParentKey};

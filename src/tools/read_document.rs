@@ -1,37 +1,23 @@
 //! Document reads: what the shared converter ([`crate::document`]) extracts from, as the one
-//! [`super::read::Reading`] every kind answers with — the extracted text, the pictures it wrote
-//! into the call's scratch area, and the reader's own report of what it found and did not show.
-//!
-//! The reader's words are the converter's ([`crate::document`]); this module only decides that a
-//! file is a container the converter takes, asks it the caller's question, and words the answer.
-//! The delivery is not its own: the read tool attaches what a conversation can take, and the
-//! command line writes every picture into a folder ([`super::read_files`]).
-//!
-//! The artifacts (a page raster, an embedded image, a spilled text body) are the reading's
-//! pictures, written into the scratch area the caller named — [`super::read::rendered_page`] and
-//! the reading matrix own where that is and when it is reclaimed.
+//! [`super::read::Reading`] every kind answers with — the text, the pictures it wrote into the
+//! call's scratch area, and the reader's own report of what it found and did not show. The reader's
+//! words are the converter's; this module only decides that a file is a container it takes.
 
 use crate::document::{DocOutcome, Request};
 use std::path::Path;
 
 use super::read::{Ask, Picture, Reading, note_line};
 
-/// Bytes read from the head of the file for the format sniff: every arm of
-/// [`crate::document::needs_extraction`] is magic-local, and a CFB container —
-/// whose own directory lies further in — is extracted on its magic alone.
 const HEAD_SNIFF_BYTES: usize = 16;
 
-/// Answer for a document whose conversion could not start (the scratch area could not be made) —
-/// the file itself is fine.
 const NO_ARTIFACT_DIR_REASON: &str = "could not be converted";
 
-/// The reader's one document decision: `Some(file_name)` when `path` is a regular file the shared
-/// converter extracts from — the same content-first detection the inbound attachment path uses —
-/// and `None` when the ordinary read applies. `Err` only for a document over the product's size
-/// ceiling. `meta` is the stat the caller already took, so this opens nothing beyond the sniff.
+/// `Some(file_name)` when `path` is a document the converter extracts from, `None` when the
+/// ordinary read applies; `Err` only for a document over the product's size ceiling. `meta` is the
+/// caller's stat, so nothing is opened beyond the sniff.
 async fn document_target(path: &Path, meta: &std::fs::Metadata) -> anyhow::Result<Option<String>> {
-    // Only a regular file is converted: a directory keeps the ordinary listing
-    // read, and a special file is never opened (the converter's read is unbounded).
+    // Only a regular file is converted: a special file is never opened, the converter's read being
+    // unbounded.
     if !meta.is_file() {
         return Ok(None);
     }
@@ -41,13 +27,12 @@ async fn document_target(path: &Path, meta: &std::fs::Metadata) -> anyhow::Resul
     let Some(head) = peek_head(path).await else {
         return Ok(None);
     };
-    // Classified before the size check, so an oversized NON-document falls back
-    // to the ordinary 10 MB message.
+    // Classified before the size check, so an oversized non-document gets the ordinary 10 MB
+    // message.
     if !crate::document::needs_extraction(&head, name) {
         return Ok(None);
     }
-    // The conversion cap, not the read tool's own 10 MB text cap (both are
-    // stated in the read prompts).
+    // The conversion cap, not the read tool's own 10 MB text cap.
     crate::tools::check_size_within(
         meta,
         crate::util::FILE_MAX_BYTES,
@@ -56,9 +41,8 @@ async fn document_target(path: &Path, meta: &std::fs::Metadata) -> anyhow::Resul
     Ok(Some(name.to_owned()))
 }
 
-/// The document this path is, as one reading — `None` when it is not a container the converter
-/// takes (the ordinary read applies), and `Err` only for a container over the size ceiling or a
-/// question the document cannot answer.
+/// The document this path is, as one reading; `None` when the ordinary read applies, `Err` for a
+/// container the converter refuses or a pictures ask that needs a page range.
 pub(super) async fn reading(
     res: &super::read::ResolvedRead,
     ask: &Ask<'_>,
@@ -83,8 +67,7 @@ pub(super) async fn reading(
         range: ask.range,
         picture_cap: delivery.picture_cap(),
     };
-    // A conversation's answer must fit the tool output budget, so a text that would not is
-    // spilled; the two uncapped deliveries get the whole text.
+    // A conversation's answer must fit the tool output budget, so a text that would not is spilled.
     let bounded = delivery.bounded_text();
     Ok(Some(
         match crate::document::convert_document_file(&res.path, &name, out_dir, &request).await {
@@ -115,25 +98,21 @@ pub(super) async fn reading(
                 )
                 .await
             }
-            // A pictures request on a document that can be drawn needs the pages named: the
-            // document's own count is what lets the caller name a range inside it.
             DocOutcome::NeedsRange { units } => {
                 return Err(anyhow::anyhow!(
                     "pictures of this document need a page range: it has {units} pages — pass \
                      offset (the first page) and limit (how many)"
                 ));
             }
-            // The caller's own mistake: this document has no unit a range could select.
             DocOutcome::Refused { reason } => return Err(anyhow::anyhow!(reason)),
-            // The reader's own short reason: a plain answer naming it, never a failed call.
             DocOutcome::Unreadable { reason } => plain(&display, &reason),
-            // The container changed under the sniff, or names no document at all.
+            // The container changed under the sniff, or names no document.
             DocOutcome::Unsupported => return Ok(None),
         },
     ))
 }
 
-/// A converted reading's parts — the [`DocOutcome::Text`] fields as one value.
+/// The [`DocOutcome::Text`] fields as one value.
 struct Converted {
     text: String,
     images: Vec<std::path::PathBuf>,
@@ -145,9 +124,7 @@ struct Converted {
     text_asked: bool,
 }
 
-/// One converted document as a reading: its text block, its pictures and the reader's own notes.
-/// The text is spilled when the whole answer would not fit the tool budget, so nothing the reader
-/// extracted is lost to a truncation.
+/// The text is spilled when the whole answer would not fit the tool budget.
 async fn converted(display: &str, reading: Converted, out_dir: &Path, bounded: bool) -> Reading {
     let pictures: Vec<Picture> = reading
         .images
@@ -159,16 +136,12 @@ async fn converted(display: &str, reading: Converted, out_dir: &Path, bounded: b
             payload: None,
         })
         .collect();
-    // "The content was provided as images" is only true when every picture the reading produced
-    // is delivered; with some left out, the plain sentence plus the limit's own note say what
-    // actually happened.
+    // "Provided as images" is only true when every picture is delivered.
     let images_complete = !pictures.is_empty() && reading.pictures_total == pictures.len();
 
     let mut text_block = if reading.text.is_empty() {
-        // The reader failed on every page it was asked for: the notes below name those pages, and
-        // the "no text" sentences would report a reader failure as a document that has none. A
-        // pictures-only reading, or one whose range selected nothing, was not asking for text and
-        // has nothing to report either.
+        // The reader failed on every page it was asked for: the notes name those pages, and a "no
+        // text" sentence would report a failure as a document with none.
         if reading.all_page_text_lost || !reading.text_asked {
             String::new()
         } else {
@@ -198,9 +171,7 @@ async fn converted(display: &str, reading: Converted, out_dir: &Path, bounded: b
         ));
     }
 
-    // The whole answer must fit the shared tool output budget, or `format_output` truncates it
-    // mid-answer. The recovery note is a line of its own, added by the caller after this text, so
-    // it is not part of the body measured here.
+    // The whole answer must fit the tool output budget, or `format_output` truncates it mid-answer.
     let composed = text_block.len() + notes.iter().map(|note| note.len() + 1).sum::<usize>();
     if bounded && composed > crate::util::TOOL_OUTPUT_BUDGET_BYTES && !reading.text.is_empty() {
         text_block = spill_text(out_dir, display, &reading.text).await;
@@ -217,8 +188,7 @@ async fn converted(display: &str, reading: Converted, out_dir: &Path, bounded: b
     }
 }
 
-/// The plain answer naming `reason` for a document this reader cannot read: never a failed call,
-/// and never its undecodable raw bytes reported as a success.
+/// Never a failed call, and never the undecodable raw bytes reported as a success.
 fn plain(display: &str, reason: &str) -> Reading {
     Reading {
         text: note_line(display, reason),
@@ -231,8 +201,7 @@ fn plain(display: &str, reason: &str) -> Reading {
     }
 }
 
-/// Write the full extracted text into the call's scratch area and return the line pointing at it.
-/// A write failure is reported in that line, not as a failed call.
+/// Write the full text into the scratch area; a write failure is reported in the line.
 async fn spill_text(dir: &Path, display: &str, text: &str) -> String {
     let path = dir.join(crate::tools::path::format_spill_filename());
     match tokio::fs::write(&path, text.as_bytes()).await {
@@ -251,8 +220,7 @@ async fn spill_text(dir: &Path, display: &str, text: &str) -> String {
     }
 }
 
-/// The leading bytes of `path` for the format sniff, read in a loop so a short
-/// read cannot misclassify a document. `None` leaves the decision to the ordinary read.
+/// The leading bytes for the format sniff, read in a loop so a short read cannot misclassify.
 async fn peek_head(path: &Path) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut file = tokio::fs::File::open(path).await.ok()?;
@@ -277,8 +245,7 @@ mod tests {
     use crate::document::test_fixtures::{SMALL_PAGE_WITHOUT_MEDIA_BOX, multi_page_pdf};
     use crate::util::test::{docx_with_images, temp_workspace};
 
-    // Owns one test's scratch areas: a conversion registers its artifact directory under a
-    // unique agent id, and dropping this reclaims it.
+    // Owns one test's scratch areas; dropping this reclaims it.
     use crate::util::test::SpillOwner;
 
     /// Read one fixture the way an agent does: the whole matrix, not this module alone.
@@ -293,10 +260,6 @@ mod tests {
             .expect("the document reads")
     }
 
-    /// A text-free Word package and what its reading must say: a document with neither text nor
-    /// images says the plain sentence (never "could not be read" for a document that converted
-    /// fine), and one whose pictures the limit cuts short never claims its content was provided
-    /// as images.
     struct TextFreeCase {
         name: &'static str,
         file: &'static str,
@@ -309,7 +272,7 @@ mod tests {
         attached: usize,
     }
 
-    /// A Word package with an empty body — no text, so only its media can produce anything.
+    /// A Word package with an empty body — only its media can produce anything.
     const EMPTY_DOCX_BODY: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body></w:body></w:document>"#;
 
@@ -377,9 +340,6 @@ mod tests {
         }
     }
 
-    /// What a reading found in the file and did not show is named in the answer — the kinds the
-    /// reader saw but never put in the text — and a reading that left nothing out says nothing
-    /// about it.
     #[tokio::test]
     async fn the_answer_names_what_the_reading_did_not_show() {
         let owner = SpillOwner::new("read-document-test");
@@ -395,8 +355,8 @@ mod tests {
         let (_dir, ws) = temp_workspace(&[("clip.docx", &with_media)]);
 
         let out = read(&owner, &ws, serde_json::json!({"path": "clip.docx"})).await;
-        // The report leads the notes, one line per kind: the clip is a video, never "an image in
-        // a format this pipeline cannot convert".
+        // The report leads the notes, one line per kind: the clip is a video, never "an image in a
+        // format this pipeline cannot convert".
         assert!(
             out.text.contains("1 embedded video(s) not shown]"),
             "{:?}",
@@ -424,10 +384,8 @@ mod tests {
         );
     }
 
-    /// A document whose bytes cannot be read is a plain answer, not a failed call — and never
-    /// undecodable bytes reported as a success. Read through a typo'd path that the fuzzy matcher
-    /// recovers, so the answer also has to carry the `[Recovered path: ...]` note every other
-    /// recovered read has.
+    /// A document whose bytes cannot be read is a plain answer; read through a typo'd path, the
+    /// answer also carries the `[Recovered path: ...]` note.
     #[tokio::test]
     async fn corrupt_pdf_is_reported_not_failed() {
         crate::util::test::init_test_stores().await;
@@ -440,8 +398,7 @@ mod tests {
         assert!(out.image_payloads.is_empty(), "{}", out.text);
     }
 
-    /// The restricted (workspace-only) variant cannot open temp paths, so its artifacts have to
-    /// land in the caller's own workspace.
+    /// The restricted variant cannot open temp paths, so its artifacts land in the workspace.
     #[tokio::test]
     async fn strict_read_keeps_artifacts_inside_the_workspace() {
         let owner = SpillOwner::new("read-document-test");
@@ -474,9 +431,7 @@ mod tests {
         );
     }
 
-    /// A long text next to a full set of pictures: the answer still has to fit the budget it is
-    /// formatted against, so the text is spilled (whole) rather than truncated by the formatter
-    /// with nothing to recover it.
+    /// A long text next to a full set of pictures: the text is spilled whole.
     #[tokio::test]
     async fn long_text_with_many_images_is_spilled_not_truncated() {
         let filler = "lorem ipsum dolor sit amet ".repeat(1_200);
@@ -513,8 +468,7 @@ mod tests {
         );
     }
 
-    /// A password-protected document is the reader's own refusal, answered plainly — never the
-    /// document's raw bytes.
+    /// A password-protected document is a plain refusal, never the raw bytes.
     #[tokio::test]
     async fn a_protected_document_is_named() {
         let owner = SpillOwner::new("read-document-test");

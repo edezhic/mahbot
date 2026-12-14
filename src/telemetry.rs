@@ -2,44 +2,28 @@
 //! written by a task of their own, never awaited by that path.
 //!
 //! Every record here is one nobody on the performing path consumes — a model call's row, a failed
-//! attempt's row, an intercepted search's usage row, the batch a session's tool calls finalize
-//! into, a command-line operation's row, and a warning row of its own (an event that outlived its
-//! call, or a media marker's refusal or repair). They all land in the log store, whose ONE
-//! connection also serves that store's periodic pass, its log-line writer and its views: awaiting
-//! such a write parks the work that merely reported on itself until whatever holds that connection
-//! lets go.
+//! attempt's, a search's usage row, a session's tool-call batch, a command-line row, a warning row.
+//! They all land in the log store, whose ONE connection also serves its periodic pass, its log-line
+//! writer and its views: awaiting such a write parks the work that merely reported on itself. So
+//! producing one is an [`enqueue`] and never a wait, with the facts read where they happen —
+//! including the instant the record describes — and one drain task writing what the queue holds.
 //!
-//! So producing one is an [`enqueue`] and never a wait. The facts are read where they happen —
-//! including the instant the record describes, stamped then and never at write time — and one
-//! drain task writes what the queue holds, in the order it was produced.
+//! # The bound
 //!
-//! # The queue's bound
+//! At most [`MAX_QUEUED_ITEMS`] records and [`MAX_QUEUED_BYTES`] bytes of their own text; a record
+//! that does not fit is DROPPED as a whole and counted in ROWS on the log store's write-failure
+//! surface. The condition is the queue being FULL, never the store being unhealthy: a failed write
+//! is noted under its class and dropped with no retry, a storage-layer panic absorbed the same way.
+//! A record produced while no log store exists — during boot, or a command-line dispatch without
+//! tracing — is neither written nor counted.
 //!
-//! The queue holds at most [`MAX_QUEUED_ITEMS`] records and [`MAX_QUEUED_BYTES`] bytes of their
-//! own text ([`TelemetryRecord::estimated_bytes`]). A record that does not fit is DROPPED as a
-//! whole, never awaited and never split, and counted in ROWS — one per record, one per call for a
-//! tool-call batch — on the log store's write-failure surface, as its own number, so neither count
-//! hides the other.
+//! # Ending the process, and wipes
 //!
-//! The condition is the queue being FULL, never the store being unhealthy: a burst drops records
-//! while the store is perfectly healthy. A write that fails once the record is dequeued is noted
-//! under its class and dropped with no retry, and a storage-layer panic out of it is absorbed the
-//! same way. A record produced while no log store exists — during boot, or in a command-line
-//! dispatch that never initializes tracing — is not written and not counted.
-//!
-//! # Ending the process
-//!
-//! Whatever is still queued when the process ends is lost: the drain task is never awaited on the
-//! way out. What the product writes on its closing path — the Issues view's rows and the
-//! partly-finished-update record — goes straight to the store and never enters this queue.
-//!
-//! # Wipes
-//!
-//! A view that empties a class of records must not be followed by that class landing again
-//! ([`wipe`]): the delete and the queue's purge both happen with the drain's writes held off
-//! ([`WIPE_GATE`]), so a covered record is either written before the wipe and removed by it, or
-//! taken out of the queue — trimmed to what the delete left of it, and dropped whole when that is
-//! nothing. Neither is counted as a drop, and a delete that failed purges nothing.
+//! Whatever is still queued when the process ends is lost: the drain task is never awaited, while
+//! the closing path's own writes go straight to the store. A view that empties a class of records
+//! must not be followed by that class landing again ([`wipe`]): the delete and the queue's purge
+//! both happen with the drain's writes held off ([`WIPE_GATE`]), and a delete that failed purges
+//! nothing.
 
 use crate::logs::{GrepTelemetryRow, LOG_STORE, LogEntry, LogStore};
 use crate::stats::{CallSource, LlmFailureRow, LlmRequestRecord};
@@ -49,57 +33,38 @@ use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::OnceLock;
 
-/// Most records the queue holds at once.
 const MAX_QUEUED_ITEMS: usize = 4_096;
 
-/// Most bytes of the queue's own text it holds at once: a record that does not fit is dropped
-/// rather than queued.
 const MAX_QUEUED_BYTES: usize = 1 << 20;
 
-/// What one stored row costs beyond the text it carries.
 const ROW_OVERHEAD: usize = 64;
 
-/// The rows one `tool_calls` write contributes.
 pub(crate) struct ToolCallBatch {
     pub source: CallSource,
     /// `"cli"`/`"cli"` for a command-line operation; the session's agent id and role otherwise.
     pub agent_id: String,
     pub role: String,
     pub workspace: String,
-    /// The instant the batch describes, stamped where the session finalized — the one timestamp
-    /// every row of the batch carries.
     pub recorded_at: String,
     pub records: Vec<crate::ToolCallRecord>,
 }
 
-/// One record waiting for the drain task.
 pub(crate) enum TelemetryRecord {
-    /// The per-model-call row (`llm_requests`).
     LlmRequest(LlmRequestRecord),
-    /// The per-attempt failure row (`llm_failures`).
     LlmFailure(LlmFailureRow),
-    /// One intercepted shell search's usage row (`grep_telemetry`).
     GrepTelemetry(GrepTelemetryRow),
-    /// A session's tool calls, or the one row a command-line operation contributes.
     ToolCalls(ToolCallBatch),
-    /// One warning row of its own (`logs`) — an event that outlived its call, or a media
-    /// marker's refusal or repair.
     WarningRow(LogEntry),
 }
 
 impl TelemetryRecord {
-    /// The bytes the queue counts this record as: the text its own columns take plus one row's
-    /// bookkeeping. An estimate, but every string a record carries is counted here, so a field
-    /// added to one of them must be added to its arm.
+    /// Every string a record carries is counted here, so a new field must be added to its arm.
     fn estimated_bytes(&self) -> usize {
-        /// The length of a column that may be absent.
         fn optional(text: Option<&String>) -> usize {
             text.map_or(0, String::len)
         }
 
-        /// The text a stored JSON value takes, counted without building it — a warning row's
-        /// `fields` hold unbounded text, so the bound has to see it. A lower bound: JSON's
-        /// punctuation and escapes are not counted.
+        /// Counted without building it, since `fields` hold unbounded text; a lower bound.
         fn json_len(value: &serde_json::Value) -> usize {
             match value {
                 serde_json::Value::Null => 4,
@@ -181,7 +146,6 @@ impl TelemetryRecord {
         text + ROW_OVERHEAD
     }
 
-    /// How many rows a drop of this record loses: one per row, one per call for a batch.
     fn lost_rows(&self) -> u64 {
         match self {
             Self::ToolCalls(batch) => batch.records.len() as u64,
@@ -190,42 +154,32 @@ impl TelemetryRecord {
     }
 }
 
-/// A record waiting to be written, with the bytes it is counted as.
 struct Queued {
     record: TelemetryRecord,
     bytes: usize,
 }
 
-/// What the queue holds: the waiting records, oldest first, and the bytes they take. One lock,
-/// because a record's presence and its bytes are one fact.
 #[derive(Default)]
 struct QueueState {
     items: VecDeque<Queued>,
     bytes: usize,
 }
 
-/// The one queue the drain task reads.
 struct Queue {
     state: std::sync::Mutex<QueueState>,
-    /// Wakes the drain task. A push after the drain found the queue empty leaves a permit behind,
-    /// so a pushed record is never missed.
+    /// A push after the drain found the queue empty leaves a permit behind, so nothing is missed.
     wake: tokio::sync::Notify,
 }
 
-/// The product's telemetry queue, created once by [`start`] — or by a test's own store install.
-///
-/// It and a reachable store are what an [`enqueue`] needs: with no queue there is nothing to hand
-/// a record to, and with no store there is nowhere for it to go.
+/// The product's telemetry queue: created once by [`start`], or by a test's own store install.
 static QUEUE: OnceLock<Queue> = OnceLock::new();
 
-/// Guards [`start`], so the process has exactly one drain task.
 static DRAIN_STARTED: OnceLock<()> = OnceLock::new();
 
-/// Held across the drain's take-and-write and across a class wipe's delete and purge, so a wipe
-/// can neither miss a record that is mid-write nor be overtaken by one.
+/// Held across the drain's take-and-write and a wipe's delete and purge, so a wipe can neither miss
+/// a record mid-write nor be overtaken by one.
 static WIPE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Start the product's one drain task, once the log store is open.
 pub(crate) fn start() {
     let queue = QUEUE.get_or_init(Queue::new);
     if DRAIN_STARTED.set(()).is_ok() {
@@ -233,32 +187,25 @@ pub(crate) fn start() {
     }
 }
 
-/// Hand one record to the drain task; nothing here waits for the log store.
 pub(crate) fn enqueue(record: TelemetryRecord) {
     if let Some(queue) = sink() {
         queue.push(record);
     }
 }
 
-/// Whether [`enqueue`] would take a record — what a caller whose record is not free to build asks
-/// before building it.
+/// What a caller asks before building a record that is not free to build.
 pub(crate) fn recording() -> bool {
     sink().is_some()
 }
 
-/// The queue a record can be handed to, or `None` when nothing would take it: no queue, or no
-/// store for it to reach ([`has_store`]).
+/// `None` when nothing would take it: no queue, or no store for it to reach ([`has_store`]).
 fn sink() -> Option<&'static Queue> {
     let queue = QUEUE.get()?;
     has_store().then_some(queue)
 }
 
-/// Run one class's wipe — `delete` is the class's own statement, built but not yet polled — and
-/// take the records it covers out of the queue.
-///
-/// `strip` returns whether a queued record survives: it may first trim the covered parts out of a
-/// record the delete only partly covers, since a covered row left in a record that still lands
-/// would reappear behind the wipe. A record whose every row is covered is dropped whole.
+/// `strip` trims the covered parts out of a record the delete only partly covers — a covered row
+/// left in a record that still lands would reappear behind the wipe.
 pub(crate) async fn wipe<S, D>(strip: S, delete: D) -> anyhow::Result<u64>
 where
     S: FnMut(&mut TelemetryRecord) -> bool,
@@ -280,16 +227,15 @@ impl Queue {
         }
     }
 
-    /// Queue one record, or drop it when the queue is full: the whole of the producing path's cost
-    /// and of the overflow outcome ([`crate::logs::record_telemetry_drop`]).
+    /// The producing path's whole cost and its overflow outcome
+    /// ([`crate::logs::record_telemetry_drop`]).
     fn push(&self, record: TelemetryRecord) {
         let bytes = record.estimated_bytes();
         let mut state = self.state.lock().unwrap_poison();
         if state.items.len() >= MAX_QUEUED_ITEMS || state.bytes + bytes > MAX_QUEUED_BYTES {
             drop(state);
             crate::logs::record_telemetry_drop(record.lost_rows());
-            // A drop wakes the drain the way a push does, so the line about it is printed: a record
-            // too large for an otherwise empty queue has nothing else to be noticed by.
+            // A drop wakes the drain the way a push does, so the line about it is printed.
             self.wake.notify_one();
             return;
         }
@@ -299,7 +245,6 @@ impl Queue {
         self.wake.notify_one();
     }
 
-    /// Take the oldest waiting record, if any.
     fn take(&self) -> Option<Queued> {
         let mut state = self.state.lock().unwrap_poison();
         let queued = state.items.pop_front()?;
@@ -307,14 +252,12 @@ impl Queue {
         Some(queued)
     }
 
-    /// Drop everything waiting, uncounted — the test seam's fresh start.
     #[cfg(test)]
     fn clear(&self) {
         *self.state.lock().unwrap_poison() = QueueState::default();
     }
 
-    /// Take the records `strip` does not keep out of the queue, charging the bytes the survivors
-    /// gave up.
+    /// Take the records `strip` drops out of the queue, charging the bytes the survivors gave up.
     fn purge(&self, mut strip: impl FnMut(&mut TelemetryRecord) -> bool) {
         let mut state = self.state.lock().unwrap_poison();
         let mut freed = 0;
@@ -323,8 +266,7 @@ impl Queue {
                 freed += queued.bytes;
                 return false;
             }
-            // A record the wipe only trimmed holds less than it did; one it left whole keeps the
-            // count it was admitted with.
+            // A trimmed record holds less; one left whole keeps the count it was admitted with.
             let bytes = queued.record.estimated_bytes().min(queued.bytes);
             freed += queued.bytes - bytes;
             queued.bytes = bytes;
@@ -334,8 +276,7 @@ impl Queue {
     }
 }
 
-/// The drain task: write what is queued, then sleep until more arrives. It is never awaited on
-/// the way out, so whatever is still queued when the process ends is lost.
+/// Never awaited on the way out, so whatever is queued when the process ends is lost.
 async fn drain(queue: &'static Queue) {
     loop {
         write_queued(queue).await;
@@ -343,16 +284,13 @@ async fn drain(queue: &'static Queue) {
     }
 }
 
-/// Write everything the queue holds, oldest first. Returns whether any record was taken off the
-/// queue — a failed write counts, since the record is gone either way.
+/// A failed write counts: the record is gone either way.
 async fn write_queued(queue: &Queue) -> bool {
     let mut wrote = false;
     loop {
-        // The drops a producing path only counted are reported from here, so no thread doing the
-        // work writes to stderr about its own bookkeeping.
+        // Drops a producing path only counted are reported here, never by the worker itself.
         crate::logs::report_telemetry_drops();
-        // Held across the take AND the write: a wipe either runs before this take or after this
-        // write, never in between.
+        // A wipe either runs before this take or after this write, never in between.
         let _gate = WIPE_GATE.lock().await;
         let Some(queued) = queue.take() else {
             return wrote;
@@ -361,8 +299,7 @@ async fn write_queued(queue: &Queue) -> bool {
             // The store went away under us: nothing is written and nothing is counted.
             continue;
         };
-        // A storage-layer panic must not take the drain task with it: the record is dropped like
-        // any failed write and the next one is still attempted.
+        // The record is dropped like a failed write and the next one is still attempted.
         if let Err(payload) = AssertUnwindSafe(write(&store, queued.record))
             .catch_unwind()
             .await
@@ -376,8 +313,7 @@ async fn write_queued(queue: &Queue) -> bool {
     }
 }
 
-/// Write one record, noting a failure the way its class has always noted one: from this task,
-/// with no retry.
+/// Write one record; a failure is noted by [`note_write_failure`] and never retried.
 async fn write(store: &LogStore, record: TelemetryRecord) {
     let outcome = match &record {
         TelemetryRecord::LlmRequest(rec) => store.record_llm_request(rec).await,
@@ -402,7 +338,6 @@ async fn write(store: &LogStore, record: TelemetryRecord) {
     }
 }
 
-/// Note a failed write under the class that owns the record.
 fn note_write_failure(record: &TelemetryRecord, error: &anyhow::Error) {
     match record {
         TelemetryRecord::LlmRequest(_) => {
@@ -435,11 +370,8 @@ fn note_write_failure(record: &TelemetryRecord, error: &anyhow::Error) {
     }
 }
 
-/// Whether there is a store for a produced record to reach.
-///
-/// In the product the queue and the store appear together, so a record produced with no store finds
-/// no queue either. What is left for this to answer no to is the test seam
-/// ([`swap_test_log_store`]), which can take the store away while the queue stays.
+/// In the product they appear together, so a record produced with no store finds no queue either;
+/// only the test seam ([`swap_test_log_store`]) can separate them.
 fn has_store() -> bool {
     #[cfg(test)]
     if TEST_LOG_STORE.read().unwrap_poison().is_some() {
@@ -448,7 +380,6 @@ fn has_store() -> bool {
     LOG_STORE.get().is_some()
 }
 
-/// The log store telemetry is written to; `None` while none is open.
 fn store() -> Option<LogStore> {
     #[cfg(test)]
     if let Some(store) = TEST_LOG_STORE.read().unwrap_poison().as_ref() {
@@ -460,12 +391,9 @@ fn store() -> Option<LogStore> {
 #[cfg(test)]
 static TEST_LOG_STORE: std::sync::RwLock<Option<LogStore>> = std::sync::RwLock::new(None);
 
-/// Test seam: point telemetry writes at a caller-owned store for the duration of a test, and
-/// install the queue a test never boots. Returns the previous override so a guard can restore it.
-///
-/// The redirect is PROCESS-GLOBAL while it is set, so a test holding it must hold the serial keys
-/// covering every global it touches and filter its queries by a test-unique identifier. The queue
-/// is emptied here: a record another test produced is not this test's to write.
+/// Returns the previous override so a guard can restore it. The redirect is PROCESS-GLOBAL while
+/// set, so a test must hold the serial keys covering every global it touches and filter its queries
+/// by a test-unique identifier.
 #[cfg(test)]
 pub(crate) fn swap_test_log_store(store: Option<LogStore>) -> Option<LogStore> {
     QUEUE.get_or_init(Queue::new).clear();
@@ -475,7 +403,6 @@ pub(crate) fn swap_test_log_store(store: Option<LogStore>) -> Option<LogStore> {
     previous
 }
 
-/// Drain the queue with no task of its own — what a test calls before reading its rows.
 #[cfg(test)]
 pub(crate) async fn drain_for_test() {
     let Some(queue) = QUEUE.get() else {
@@ -591,14 +518,14 @@ mod tests {
         );
     }
 
-    /// The headline this design exists for: with the log store's one connection held, the path that
-    /// produced a record still finishes, and the record lands once the connection is free.
+    /// With the log store's one connection held, the path that produced a record still finishes,
+    /// and the record lands once the connection is free.
     #[tokio::test]
     #[serial_test::serial(provider)] // the telemetry store seam is process-global
     async fn producing_a_record_never_waits_for_a_stalled_store() {
         let (store, _tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
         let _seam = crate::util::test::install_test_log_store(store.clone());
-        // Wedge the store exactly as a stalled write does: its one writing connection is held.
+        // Wedge the store as a stalled write does: its one writing connection is held.
         let held = store
             .conn
             .begin_tx()
@@ -643,8 +570,7 @@ mod tests {
         );
     }
 
-    /// The Logs views' clear covers the warning rows the same way: what its scope reaches never
-    /// lands after it, and what the scope leaves still does.
+    /// What the clear's scope reaches never lands after it, and what the scope leaves still does.
     #[tokio::test]
     #[serial_test::serial(provider)] // the telemetry store seam is process-global
     async fn a_wipe_leaves_no_queued_row_of_the_log_scope_behind() {

@@ -1,9 +1,5 @@
-//! The `edit` tool: edits an existing file by precise string replacement, and
-//! creates a new file when no `old_string` anchor is given, within the caller's
-//! path access.
-//!
-//! Not the dashboard's editor (`crate::gui::editor`) and not the document
-//! generator — this tool changes source and text files in place.
+//! The `edit` tool: replaces a string in an existing file, or creates one when no `old_string`
+//! anchor is given, within the caller's path access.
 
 use super::path::PathAccess;
 use crate::{Tool, Workspace};
@@ -16,25 +12,15 @@ use std::path::PathBuf;
 
 /// Edit a file by replacing a string match with new content.
 ///
-/// Two modes:
-/// - **Write mode**: when `old_string` is omitted or empty, creates a new file with
-///   `new_string` as the content (including parent directories). Refuses to
-///   overwrite an existing file — use edit mode for changes.
-/// - **Edit mode**: when `old_string` is provided, performs precise replacement
-///   within an existing file. Line endings are always tolerated, for every file
-///   type: `\r\n` and `\n` are interchangeable when matching, and the written
-///   text takes the ending of the file around the match rather than the one it
-///   was spelled with, so an edit introduces no ending the file did not have.
-///   Matching is additionally semi-insensitive to whitespace for code files
-///   (.rs, .js, .ts, .c, .cpp, .go, etc.): extra/missing spaces outside string
-///   literals are tolerated there. By default the `old_string` must appear
-///   exactly once (zero matches = not found, multiple = ambiguous).
-///   `new_string` may be empty to delete the matched text.
+/// Write mode (`old_string` omitted or empty) creates the file with `new_string` and refuses to
+/// overwrite. Edit mode replaces `old_string` in an existing file: `\r\n` and `\n` are
+/// interchangeable when matching, and the written text takes the ending of the file around the
+/// match, so an edit introduces none the file did not have. Matching is semi-insensitive to
+/// whitespace outside string literals for code files (.rs, .js, .ts, .c, .go, …). `old_string` must
+/// match exactly once unless `multiple` is set; an empty `new_string` deletes.
 ///
-/// Where the write may land is `access`, fixed when the role's toolset is built:
-/// a pipeline role and a guest Assistant write inside their own workspace, the
-/// admin Assistant writes anywhere the shell could (see
-/// [`super::path::PathAccess`]).
+/// Where the write may land is `access`, fixed with the role's toolset: a pipeline role and a guest
+/// Assistant write inside their workspace, the admin Assistant anywhere the shell could.
 pub struct EditTool {
     access: PathAccess,
 }
@@ -45,7 +31,6 @@ impl EditTool {
         Self { access }
     }
 
-    /// The workspace-confined edit every role but the admin's Assistant gets.
     #[must_use]
     pub fn confined() -> Self {
         Self::new(PathAccess::Workspace)
@@ -58,8 +43,7 @@ impl Tool for EditTool {
         "edit"
     }
 
-    /// The prompt asset with this write's own path policy rendered in: the
-    /// skeleton is shared, so the two statements cannot drift from each other's structure.
+    /// The shared prompt skeleton with this write's path policy in, so the two cannot drift.
     fn description(&self) -> String {
         let path_policy = crate::prompt::load_prompt(match self.access {
             PathAccess::Unrestricted => "tool/edit_paths_admin.md",
@@ -115,10 +99,8 @@ impl Tool for EditTool {
     }
 }
 
-/// Build the canonical `not-found` tool error for a failed `old_string` match.
-///
-/// `detail` carries the optional variant clause, e.g.
-/// `" (whitespace differs; try without multiple=true)"`.
+/// Build the canonical `not-found` tool error for a failed `old_string` match; `detail` carries the
+/// optional variant clause.
 fn not_found_error(path: &str, detail: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "not-found: cannot edit {path}: old_string not found in file{detail} \
@@ -155,16 +137,10 @@ impl EditTool {
         new_string: &str,
         multiple: bool,
     ) -> Result<String> {
-        // No-op guard: reject edits where old and new are identical
-        // Raw string comparison (no line-ending or whitespace normalization) so
-        // we fail fast before touching the file.  Accepts the trade-off that a
-        // whitespace-normalization edit (where old == new but the file bytes
-        // actually differ in spacing) will be incorrectly rejected
-        // — this edge case is rare, and the alternative (allowing literal
-        // no-ops to pass through as "replaced 1 occurrence") is worse.  An edit
-        // that only turns out to be a no-op once a match is found — because the
-        // text written ends up byte-identical to the text it replaced — is
-        // caught below, after the splice.
+        // No-op guard: reject edits where old and new are identical, by raw bytes, before touching
+        // the file. A whitespace-normalization edit whose bytes do differ is wrongly rejected here,
+        // but letting literal no-ops pass as "replaced 1 occurrence" is worse. An edit that only
+        // turns out to be a no-op once a match is found is caught below, after the splice.
         if old_string == new_string {
             anyhow::bail!("old_string equals new_string — no change needed");
         }
@@ -200,8 +176,6 @@ impl EditTool {
         )?;
         let edits = &plan.edits;
 
-        // Splice the planned replacements in, in file order — every byte
-        // outside a planned span is copied through untouched.
         let mut new_content = String::with_capacity(content.len());
         let mut cursor = 0;
         for edit in edits {
@@ -211,9 +185,6 @@ impl EditTool {
         }
         new_content.push_str(&content[cursor..]);
 
-        // An edit that only respelled its line endings is a no-op: the written
-        // text took the file's endings and landed byte for byte on the text it
-        // replaced, so the file would not change at all.
         if new_content == content && !plan.whitespace_fallback {
             anyhow::bail!(
                 "old_string equals new_string once line endings are accounted for — no change needed"
@@ -233,17 +204,16 @@ impl EditTool {
     }
 }
 
-/// One planned replacement: the byte span of a match in the file's raw content,
-/// and the text to write there with its line endings already adapted to the file.
+/// One planned replacement: the byte span of a match in the raw content, and the text to write
+/// there, its endings already adapted to the file.
 struct Edit {
     span: std::ops::Range<usize>,
     replacement: String,
 }
 
 impl Edit {
-    /// Plan a replacement of `span` by `new_string`. The written text takes the
-    /// ending of the line the span starts on, else the file's prevailing ending,
-    /// else — over a file with no ending at all — the ending it was spelled with.
+    /// Plan a replacement of `span` by `new_string`: the text takes the ending of the line the span
+    /// starts on, else the file's prevailing ending, else the one it was spelled with.
     fn new(
         content: &str,
         span: std::ops::Range<usize>,
@@ -253,11 +223,9 @@ impl Edit {
         let replacement = match local_ending(content, span.start).or(prevailing) {
             Some(ending) => {
                 let adapted = ending.apply(new_string);
-                // A lone `\r` — content, not an ending — can sit right before the
-                // span, the real endings being kept whole by the widening in
-                // `resolve`. It already supplies the carriage return of the break
-                // the written text opens with, so that break must not bring its
-                // own and leave the file with two in a row.
+                // A lone `\r` — content, not an ending — can sit right before the span, the real
+                // endings kept whole by `resolve`. It already supplies the carriage return of the
+                // break the written text opens with, so that break must not bring its own.
                 if adapted.starts_with("\r\n") && content[..span.start].ends_with('\r') {
                     adapted[1..].to_string()
                 } else {
@@ -272,24 +240,15 @@ impl Edit {
 
 struct Plan {
     edits: Vec<Edit>,
-    /// Set when the match came from the whitespace-tolerant fallback. Its span
-    /// can over-extend past the caller's text and already hold the text written
-    /// into it, so an identical splice there is not a line-ending no-op and is
-    /// left to the write exactly as it was before line endings were handled.
+    /// Set when the match came from the whitespace-tolerant fallback: its span can over-extend and
+    /// already hold the written text, so an identical splice there is not a line-ending no-op.
     whitespace_fallback: bool,
 }
 
-/// Plan the replacements for an edit against `content`.
-///
-/// Matching order:
-/// 1. an exact match;
-/// 2. a match that differs in line endings only (`\r\n` and `\n` are
-///    interchangeable) — for every file type;
-/// 3. the whitespace-tolerant fallback, which stays restricted to the code file
-///    types that have it and to single mode.
-///
-/// In `multiple` mode every match found is replaced; otherwise a match count
-/// other than one is an error — not found, or ambiguous when several places match.
+/// Plan the replacements for an edit: an exact match, then one differing in line endings only (for
+/// every file type), then the whitespace-tolerant fallback, restricted to the code types that have
+/// it and to single mode. `multiple` replaces every match; otherwise a count other than one is an
+/// error — not found, or ambiguous.
 fn plan_edits(
     path: &str,
     content: &str,
@@ -328,8 +287,6 @@ fn plan_edits(
     }
 
     if multiple {
-        // Whitespace — as opposed to line endings — is the one difference
-        // `multiple` cannot tolerate; say so when that is what is in the way.
         if use_ws_matching && find_ws_insensitive(content, old_string).is_ok_and(|s| s.is_some()) {
             return Err(not_found_error(
                 path,
@@ -344,8 +301,6 @@ fn plan_edits(
     ))
 }
 
-/// Turn the matched spans into a plan: all of them in `multiple` mode, exactly
-/// one otherwise.
 fn resolve(
     spans: Vec<std::ops::Range<usize>>,
     content: &str,
@@ -364,11 +319,9 @@ fn resolve(
         }
     };
 
-    // A span that starts on the `\n` of a `\r\n` pair covers the line break the
-    // caller's text spells, so the pair's `\r` belongs to it too — widening the
-    // start over that `\r` is what keeps the pair from being split into a stray
-    // carriage return. The previous span's end bounds the widening: a `\r` an
-    // earlier span already replaced is not there to widen over.
+    // A span starting on the `\n` of a `\r\n` covers the break the caller's text spells, so the
+    // pair's `\r` belongs to it too; widening the start over it keeps the pair from splitting into
+    // a stray carriage return. The previous span's end bounds the widening.
     let mut previous_end = 0;
     let spans: Vec<_> = spans
         .into_iter()
@@ -382,7 +335,6 @@ fn resolve(
         })
         .collect();
 
-    // Scanned once for the whole plan rather than per match.
     let prevailing = prevailing_ending(content);
     Ok(spans
         .into_iter()
@@ -390,7 +342,6 @@ fn resolve(
         .collect())
 }
 
-/// Byte spans of every non-overlapping occurrence of `old_string`.
 fn exact_spans(content: &str, old_string: &str) -> Vec<std::ops::Range<usize>> {
     content
         .match_indices(old_string)
@@ -398,16 +349,11 @@ fn exact_spans(content: &str, old_string: &str) -> Vec<std::ops::Range<usize>> {
         .collect()
 }
 
-/// Byte spans of `old_string` in `content` when line endings are their only
-/// difference: both sides are reduced to `\n` endings before matching, so an
-/// `old_string` that omits the carriage returns — as an ordinary reading of a
-/// CRLF file shows it — matches the file's `\r\n` bytes, and one that is
-/// spelled with carriage returns matches content that has none. A lone `\r` is
-/// content on both sides and still has to match. Non-overlapping matches only,
-/// exactly like an exact search.
+/// Byte spans of `old_string` when line endings are its only difference: both sides are reduced to
+/// `\n` first, so an anchor that omits the carriage returns matches the file's `\r\n` bytes and one
+/// spelled with them matches content that has none. A lone `\r` is content on both sides. Matches
+/// do not overlap, as in an exact search.
 fn line_ending_spans(content: &str, old_string: &str) -> Vec<std::ops::Range<usize>> {
-    // Without a `\r\n` on either side reducing the endings changes nothing,
-    // and the exact search has already failed on both strings verbatim.
     if !content.contains("\r\n") && !old_string.contains("\r\n") {
         return Vec::new();
     }
@@ -419,8 +365,6 @@ fn line_ending_spans(content: &str, old_string: &str) -> Vec<std::ops::Range<usi
         .collect()
 }
 
-/// The line endings this tool recognises. A lone `\r` is content, not an
-/// ending, so it is never recognised here and never rewritten.
 #[derive(Clone, Copy, Debug)]
 enum LineEnding {
     Lf,
@@ -428,8 +372,6 @@ enum LineEnding {
 }
 
 impl LineEnding {
-    /// Rewrite every ending in `text` to this ending, leaving lone `\r` bytes
-    /// (content) untouched.
     fn apply(self, text: &str) -> String {
         let lf_only = text.replace("\r\n", "\n");
         match self {
@@ -439,7 +381,6 @@ impl LineEnding {
     }
 }
 
-/// Whether the `\n` at `newline` closes a `\r\n` pair.
 fn ending_of(content: &str, newline: usize) -> LineEnding {
     if newline > 0 && content.as_bytes()[newline - 1] == b'\r' {
         LineEnding::CrLf
@@ -448,8 +389,8 @@ fn ending_of(content: &str, newline: usize) -> LineEnding {
     }
 }
 
-/// The ending of the line that `at` lies on: that of the file's first `\n` at or
-/// after `at`. `None` over a final line the file left unterminated.
+/// The ending of the line that `at` lies on: that of the file's first `\n` at or after `at`. `None`
+/// over a final line the file left unterminated.
 fn local_ending(content: &str, at: usize) -> Option<LineEnding> {
     content[at..]
         .find('\n')
@@ -479,9 +420,8 @@ fn prevailing_ending(content: &str) -> Option<LineEnding> {
     }
 }
 
-/// The file's content with `\r\n` endings reduced to `\n` (a lone `\r` is
-/// content and survives), plus the offsets in that reduced view where the
-/// carriage returns sat — enough to map a match back onto the raw content.
+/// The content with `\r\n` reduced to `\n` (a lone `\r` survives), plus the offsets where the
+/// carriage returns sat, so a match maps back onto the raw content.
 struct LfView {
     text: String,
     removed_cr: Vec<usize>,
@@ -502,38 +442,24 @@ impl LfView {
         Self { text, removed_cr }
     }
 
-    /// The raw span of a match found at `[start, end)` in [`LfView::text`]. A
-    /// match that starts at the `\n` of a `\r\n`, or covers that `\n`, maps
-    /// onto the whole ending, so a replacement made through this view never
-    /// splits a `\r\n` pair.
+    /// The raw span of a match at `[start, end)` in [`LfView::text`]: one starting at, or covering,
+    /// the `\n` of a `\r\n` maps onto the whole ending, so a replacement never splits a pair.
     fn raw_span(&self, start: usize, end: usize) -> std::ops::Range<usize> {
         let removed_before = |at: usize| self.removed_cr.partition_point(|&cr| cr < at);
         start + removed_before(start)..end + removed_before(end)
     }
 }
 
-/// Synchronously update the search engine's file index after a write.
-///
-/// This mirrors what the background filesystem watcher does, but without
-/// the latency — fsevents/inotify may take hundreds of milliseconds to
-/// process the event. Without this update, an agent that immediately
-/// searches after an edit would get stale results.
-///
-/// If the search engine hasn't been initialized for this workspace (no
-/// searches have occurred), this is a no-op — the tool shouldn't fail
-/// just because the search engine isn't ready.
-///
-/// If `handle_create_or_modify` returns `None` (index capacity
-/// exhausted), we log a warning but don't fail — the background watcher
-/// will eventually trigger a full rescan.
+/// Synchronously update the search engine's file index after a write, mirroring the background
+/// watcher without its latency (fsevents/inotify may take hundreds of milliseconds), so an agent
+/// that searches right after an edit does not read stale results. A workspace with no initialised
+/// search engine, or an index at capacity, is logged and not failed: the watcher's full rescan
+/// follows.
 fn update_search_index_after_write(ws: &Workspace, file_path: &std::path::Path) {
-    // The workspace index maps the workspace tree, so a write that landed
-    // outside it (the admin Assistant's, which reaches the machine) is not
-    // something it can hold. The edited path arrives with its parent already
-    // canonicalized, so the workspace root is compared in the same form — a
-    // root kept as it was configured (`/tmp/…` beside a resolved `/private/tmp/…`,
-    // the sandbox `HOME`) would otherwise read every in-workspace write as an
-    // outside one.
+    // The index maps the workspace tree, so a write outside it — the admin Assistant's — cannot be
+    // held. The edited path arrives with its parent canonicalized, so the root is compared in that
+    // form: kept as configured (`/tmp/…` beside `/private/tmp/…`, the sandbox `HOME`) it would read
+    // every in-workspace write as an outside one.
     let ws_root =
         std::fs::canonicalize(ws.as_path()).unwrap_or_else(|_| ws.as_path().to_path_buf());
     if !crate::util::is_within(file_path, &ws_root) {
@@ -543,9 +469,8 @@ fn update_search_index_after_write(ws: &Workspace, file_path: &std::path::Path) 
         return;
     };
 
-    // parking_lot RwLock is non-poisoning — write() cannot fail. Held for
-    // microseconds; the synchronous I/O inside handle_create_or_modify
-    // (stat, binary detection read) is acceptable.
+    // parking_lot's RwLock is non-poisoning, so write() cannot fail. Held for microseconds; the
+    // stat and binary-detection read inside are acceptable.
     if let Ok(mut guard) = entry.picker.write()
         && let Some(ref mut picker) = *guard
         && picker.handle_create_or_modify(file_path).is_none()
@@ -559,8 +484,6 @@ fn update_search_index_after_write(ws: &Workspace, file_path: &std::path::Path) 
     }
 }
 
-/// File extensions for languages where whitespace between tokens has no
-/// semantic meaning, making whitespace-insensitive editing safe.
 const WS_INSENSITIVE_EXTENSIONS: &[&str] = &[
     "rs", "js", "jsx", "ts", "tsx", "c", "h", "cpp", "hpp", "cc", "cxx", "java", "kt", "kts", "go",
     "swift", "dart", "cs", "zig", "scala",
@@ -574,17 +497,14 @@ fn is_ws_insensitive_extension(path: &str) -> bool {
     WS_INSENSITIVE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
-/// A segment of the normalized string, tracking its byte range in both the
-/// normalized and original versions.
 #[derive(Debug, Clone)]
 struct Segment {
     norm_range: std::ops::Range<usize>,
     orig_range: std::ops::Range<usize>,
 }
 
-/// Normalize a string by collapsing consecutive ASCII whitespace outside
-/// string literals into single spaces. Returns the normalized string and a
-/// list of segments that map normalized byte positions back to original ones.
+/// Collapse consecutive ASCII whitespace outside string literals to single spaces, returning the
+/// normalized string and the segments mapping it back to the original.
 fn normalize_ws(s: &str) -> (String, Vec<Segment>) {
     let mut normalized = String::new();
     let mut segments = Vec::new();
@@ -596,7 +516,6 @@ fn normalize_ws(s: &str) -> (String, Vec<Segment>) {
         let mut orig_end = i;
 
         match ch {
-            // String literals — copy verbatim (handles escape sequences)
             '"' | '\'' | '`' => {
                 normalized.push(ch);
                 while let Some((j, next_ch)) = chars.next() {
@@ -612,7 +531,6 @@ fn normalize_ws(s: &str) -> (String, Vec<Segment>) {
                     }
                 }
             }
-            // Whitespace outside strings — collapse to single space
             _ if ch.is_ascii_whitespace() => {
                 orig_end = i.saturating_add(ch.len_utf8());
                 normalized.push(' ');
@@ -625,7 +543,6 @@ fn normalize_ws(s: &str) -> (String, Vec<Segment>) {
                     }
                 }
             }
-            // Regular content — copy as-is, stop before strings/whitespace
             _ => {
                 normalized.push(ch);
                 orig_end = i.saturating_add(ch.len_utf8());
@@ -656,9 +573,6 @@ fn normalize_ws(s: &str) -> (String, Vec<Segment>) {
     (normalized, segments)
 }
 
-/// Find the segment containing a normalized byte position.
-/// Returns an error if `pos` is out of range (which indicates a
-/// normalization bug producing non-contiguous segments).
 fn segment_at(pos: usize, segments: &[Segment]) -> Result<&Segment> {
     segments
         .iter()
@@ -671,25 +585,10 @@ fn segment_at(pos: usize, segments: &[Segment]) -> Result<&Segment> {
         })
 }
 
-/// Map a span of normalized byte positions back to original byte positions.
-///
-/// # Approximation in collapsed-whitespace segments
-///
-/// Whitespace normalization collapses runs of consecutive original whitespace
-/// characters into a single space (e.g., 15 spaces → 1 space). This mapping is
-/// **lossy** — given a normalized position inside such a segment, we cannot
-/// determine exactly which original whitespace character it corresponds to.
-///
-/// When `norm_start` or `norm_end` falls inside a collapsed-whitespace segment,
-/// this function maps the normalized position to the **boundary** of the
-/// original whitespace run: the start of the run for `norm_start`, and the end
-/// of the run for `norm_end`. This means the resulting original span may cover
-/// more characters than strictly necessary.
-///
-/// This is an intentional choice: **replacing a bit too much is safer than
-/// replacing too little**. Tools that consume the mapped span should expect
-/// that they may receive a superset of the intended region when whitespace
-/// normalization was involved.
+/// Map a span of normalized byte positions back to original ones. Collapsing a whitespace run is
+/// lossy, so a position inside one maps to the run's boundary — its start for `norm_start`, its end
+/// for `norm_end` — and the result may cover more than necessary. Replacing a little too much is
+/// safer than too little: a consumer must expect a superset when whitespace was normalized.
 fn map_norm_span(
     norm_start: usize,
     norm_end: usize,
@@ -717,16 +616,13 @@ fn map_norm_span(
     Ok(orig_start..orig_end)
 }
 
-/// Find `old_string` in `content` using whitespace-insensitive matching.
+/// Find `old_string` in `content` with consecutive whitespace outside string literals collapsed to
+/// single spaces: both sides are normalized once, then a second normalized occurrence counts as
+/// ambiguous.
 ///
-/// Consecutive whitespace outside string literals is collapsed to single
-/// spaces before matching. Normalizes both strings once, then checks for
-/// ambiguity (multiple normalized occurrences of `old_string`). Returns:
-///
-/// - `Ok(Some(range))` — a single unambiguous match found.
-/// - `Ok(None)` — pattern not found after normalization.
-/// - `Err(...)` — ambiguous (pattern matches multiple times after
-///   normalization) or a normalization bug in `map_norm_span`.
+/// - `Ok(Some(range))` — a single unambiguous match.
+/// - `Ok(None)` — not found after normalization.
+/// - `Err(..)` — ambiguous, or a normalization bug in `map_norm_span`.
 fn find_ws_insensitive(content: &str, old_string: &str) -> Result<Option<std::ops::Range<usize>>> {
     if old_string.is_empty() || content.is_empty() {
         return Ok(None);
@@ -740,8 +636,8 @@ fn find_ws_insensitive(content: &str, old_string: &str) -> Result<Option<std::op
     };
     let norm_end = norm_pos + norm_old.len();
 
-    // Check for ambiguity: a second occurrence after the first char of norm_old.
-    // Using char boundary instead of raw +1 avoids panicking on multi-byte chars.
+    // Check for ambiguity: a second occurrence after the first char of norm_old. A char boundary
+    // instead of raw `+1` avoids panicking on multi-byte chars.
     let first_char_len = norm_old.chars().next().unwrap().len_utf8();
     let search_start = norm_pos + first_char_len;
     if norm_content[search_start..].find(&norm_old).is_some() {
@@ -760,10 +656,8 @@ mod tests {
     use crate::workspace::test_ws;
     use tempfile::TempDir;
 
-    /// Helper: creates a temp workspace directory for an edit test, writes
-    /// initial files, runs the test closure, and cleans up afterwards.
-    /// The temp directory is backed by [`TempDir`] and is automatically
-    /// cleaned up on drop — even if the closure panics.
+    /// A temp workspace for an edit test, holding `files`; [`TempDir`] cleans it up even if the
+    /// closure panics.
     async fn with_temp_workspace<F, Fut>(files: &[(&str, &str)], test: F)
     where
         F: FnOnce(PathBuf) -> Fut,
@@ -783,12 +677,10 @@ mod tests {
         }
         let path = dir.path().to_path_buf();
         test(path).await;
-        // TempDir::drop auto-cleans — panic-safe
     }
 
-    /// Cases for whitespace-insensitive matching ambiguity decisions.
-    /// `expected_ambiguous = true` means the normalized old_string appears
-    /// more than once (produces an error); `false` means it does not (ok).
+    /// Cases for whitespace-insensitive ambiguity: `expected_ambiguous` means the normalized
+    /// `old_string` appears more than once.
     #[test]
     fn ws_match_is_ambiguous() {
         let cases: &[(&str, &str, &str, bool)] = &[
@@ -874,8 +766,6 @@ mod tests {
             .unwrap();
         assert_eq!(content, "deep");
 
-        // An omitted anchor and an empty one are the same write mode: both create
-        // the file with `new_string` as its content.
         for (name, old_string) in [
             ("an omitted old_string", None),
             ("an empty old_string", Some("")),
@@ -978,8 +868,6 @@ mod tests {
                 let content = tokio::fs::read_to_string(workspace.join("nested/target.txt")).await.unwrap();
                 assert_eq!(content, "hello mahbot");
 
-                // An absolute path that resolves inside the workspace is the same
-                // file: both write and edit accept it.
                 let workspace = tokio::fs::canonicalize(&workspace).await.unwrap();
                 let absolute_edit = workspace.join("nested/target.txt");
                 let result = EditTool::confined()
@@ -1070,8 +958,6 @@ mod tests {
 
     #[tokio::test]
     async fn ws_ambiguous_rejects_multiple_matches() {
-        // Two assignments that normalize to the same string — the WS fallback
-        // must detect ambiguity and refuse to pick one arbitrarily.
         with_temp_workspace(
             &[("lib.rs", "let  x  =  1;\nlet  x  =  1;\nlet  y  =  2;\n")],
             |dir| async move {
@@ -1095,7 +981,6 @@ mod tests {
                     err.contains("surrounding context"),
                     "Error should suggest adding surrounding context, got: {err}"
                 );
-                // File must not be modified
                 let content = tokio::fs::read_to_string(dir.join("lib.rs")).await.unwrap();
                 assert_eq!(content, "let  x  =  1;\nlet  x  =  1;\nlet  y  =  2;\n");
             },
@@ -1103,16 +988,16 @@ mod tests {
         .await;
     }
 
-    /// The raw bytes of `name` in `dir`. Every reading surface hides a CRLF's
-    /// carriage return, so a line-ending claim can only be checked on bytes.
+    /// The raw bytes of `name` in `dir`. Every reading surface hides a CRLF's carriage return, so a
+    /// line-ending claim can only be checked on bytes.
     async fn file_bytes(dir: &Path, name: &str) -> Vec<u8> {
         tokio::fs::read(dir.join(name))
             .await
             .expect("read file bytes")
     }
 
-    /// In a code file the whitespace fallback still fires for a spacing
-    /// difference, and the text it writes takes the file's ending.
+    /// In a code file the whitespace fallback still fires for a spacing difference, and the text it
+    /// writes takes the file's ending.
     #[tokio::test]
     async fn whitespace_fallback_in_a_crlf_code_file_keeps_the_ending() {
         let dir = TempDir::new().unwrap();

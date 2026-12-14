@@ -1,13 +1,7 @@
-//! The leave-page guard a page the product drives runs before any of its own script: it drops only
-//! the page's cancellation of its own departure, because creating the confirmation activates the
-//! tab and raises Chrome before the automation side can answer.
-//!
-//! [`apply`] names it in `AGENT_BROWSER_INIT_SCRIPTS` on every chrome-use spawn, so the helper
-//! registers it when it connects the browser — the owner's already-running one included — and
-//! replays it onto every tab the session opens: no round trip per action and no tab of its own.
-//! Only a session's own tabs get it, so the owner's own pages keep their confirmations; a tab the
-//! helper kept across its own idle exit carries none until it is replaced, and no page is reloaded
-//! to install it.
+//! The leave-page guard a driven page runs before its own script: it drops only the page's
+//! cancellation of its own departure, because creating the confirmation activates the tab and
+//! raises Chrome before automation can answer. [`apply`] installs it on every chrome-use spawn,
+//! session tabs only — the owner's pages keep their confirmations.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -15,28 +9,23 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use tracing::warn;
 
-/// The guard's source, embedded so the running copy and the bytes the page runs cannot drift.
+/// Embedded: the disk copy cannot drift from what a page runs.
 const GUARD: &str = include_str!("../../assets/chrome/leave-guard.js");
 
-/// The directory under the storage root the guard is written to.
 const GUARD_DIR: &str = "chrome";
 
-/// The file chrome-use reads the guard from.
 const GUARD_FILE: &str = "leave-guard.js";
 
-/// Name the guard in `AGENT_BROWSER_INIT_SCRIPTS` on one chrome-use spawn. Applied after the
-/// inherited browser-control namespace is cleared, so this is the value the child — and the
-/// daemon it starts, which is what reads it — sees.
+/// Name it in `AGENT_BROWSER_INIT_SCRIPTS` per spawn, after the inherited namespace is cleared —
+/// the daemon it starts reads it.
 pub(crate) fn apply(cmd: &mut tokio::process::Command) {
     if let Some(path) = script() {
         cmd.env("AGENT_BROWSER_INIT_SCRIPTS", path);
     }
 }
 
-/// The guard's file, materialized once per process. `None` when the storage root is unresolved or
-/// the file cannot be written: chrome-use then runs without the guard — a lost guarantee, never a
-/// failed call. Only success is remembered, so a failure is retried on the next spawn and reported
-/// where it starts, not on every spawn.
+/// Materialized once per process; `None` when unwritable, so chrome-use runs unguarded rather than
+/// failing the call. A failure is retried next spawn but warned once.
 fn script() -> Option<&'static Path> {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     static FAILING: AtomicBool = AtomicBool::new(false);
@@ -64,8 +53,8 @@ fn materialize() -> std::io::Result<PathBuf> {
     let dir = root.join(GUARD_DIR);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(GUARD_FILE);
-    // A new binary may ship a different guard, so an unchanged file is reused and a stale one is
-    // replaced; the rename makes the swap atomic for a daemon reading the file at that moment.
+    // A new binary may ship a different guard: reuse an unchanged file, replace a stale one, the
+    // rename keeping the swap atomic.
     if std::fs::read_to_string(&path).is_ok_and(|current| current == GUARD) {
         return Ok(path);
     }
@@ -89,7 +78,6 @@ mod tests {
         assert_eq!(path, root.join(GUARD_DIR).join(GUARD_FILE));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), GUARD);
 
-        // A stale copy is replaced rather than reused.
         std::fs::write(&path, "an older guard").unwrap();
         assert_eq!(materialize().unwrap(), path);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), GUARD);

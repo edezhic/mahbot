@@ -1,14 +1,10 @@
-//! The product's flag grammar, in one place.
+//! The product's flag grammar: a token is `--<flag>`, `--<flag>=<value>` or `--<flag> <value>`, and
+//! its value is the next token VERBATIM — never echoed back if mistyped as a positional.
+//! `-h`/`--help` counts only where a FLAG could stand. The refusals are worded here too, so
+//! frontends cannot drift apart.
 //!
-//! The command lines behind [`crate::cli`] (including `mahbot trace`) and `mahbot audio` read a
-//! flag tail the same way: a token is `--<flag>`, `--<flag>=<value>` or `--<flag> <value>`, and
-//! a value is the very next token taken VERBATIM — so a value may itself look like a flag, and a
-//! value mistyped as a positional is never echoed back out. `-h`/`--help` asks for help where a
-//! FLAG could stand and never where a VALUE does. The refusals a token can meet are worded here
-//! too, so the frontends cannot drift apart.
-//!
-//! The browser-automation command ([`crate::chrome::cli`]) and the OpenRouter benchmark read
-//! their own flags and word their own refusals.
+//! Shared by [`crate::cli`] (including `mahbot trace`) and `mahbot audio`; the browser-automation
+//! command ([`crate::chrome::cli`]) and the OpenRouter benchmark read their own flags.
 
 pub(crate) fn is_help(token: &str) -> bool {
     token == "-h" || token == "--help"
@@ -17,15 +13,14 @@ pub(crate) fn is_help(token: &str) -> bool {
 pub(crate) enum Token<'a> {
     /// `-h`/`--help`.
     Help,
-    /// `--<name>`, carrying the inline value of `--<name>=<value>` when it has one.
+    /// `--<name>`, with any inline `=` value.
     Flag {
         name: &'a str,
         inline: Option<&'a str>,
     },
 }
 
-/// Read one token of a flag tail. `Err` is a token that is no flag at all — refused WITHOUT being
-/// echoed, so a value the caller forgot to give a flag to can never travel back out.
+/// Read one token; `Err` is a non-flag, refused without being echoed.
 pub(crate) fn read_token(token: &str) -> Result<Token<'_>, String> {
     if is_help(token) {
         return Ok(Token::Help);
@@ -57,8 +52,7 @@ pub(crate) fn flag_value_missing(name: &str) -> String {
     format!("flag '--{name}' needs a value: '--{name} <value>'")
 }
 
-/// A flag's value that is not a whole number of `unit`. Names the flag and what it counts, never
-/// the value the caller wrote.
+/// A value that is not a whole number of `unit`; names the flag, not the value.
 pub(crate) fn bad_number(name: &str, unit: &str) -> String {
     format!("flag '--{name}' needs a whole number of {unit}")
 }

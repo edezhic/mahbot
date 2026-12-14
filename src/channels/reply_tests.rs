@@ -1,5 +1,4 @@
-//! Reply-reference tests: normalization, marker injection and author labels
-//! for `channels::reply`.
+//! Marker and author-label tests for `channels::reply`.
 
 use super::*;
 use crate::channels::{LinkBudget, enrich_links};
@@ -14,20 +13,13 @@ fn apply_reply_marker_precedes_forwarded_prefix() {
     );
 }
 
-/// The real `enrich_links` call below drives the owner's own Chrome session
-/// (it opens a `link-enricher-*` tab and leaves the visit in his history),
-/// while the assertions only check marker ordering and hold with or without a
-/// browser. Run it explicitly with:
-///
-/// ```sh cargo test marker_injection_follows_link_enrichment -- --ignored --nocapture ```
+/// Drives the owner's real Chrome session (opens a `link-enricher-*` tab, leaves the visit in his
+/// history); the assertions hold either way. Run with `--ignored`.
 #[ignore = "drives the owner's real Chrome session to fetch the link; runs only when explicitly invoked"]
 #[tokio::test]
 async fn marker_injection_follows_link_enrichment() {
-    // Mirrors the bin's process_channel_message ordering: enrich first, then
-    // apply the marker. The marker never passes through link enrichment
-    // (applied only to the enriched pre-marker content), so it stays at the
-    // very front of the routed content — before any URL summary prepended by
-    // enrichment and before an embedded forward-attribution prefix.
+    // As in the bin: enrich, then the marker, which must stay ahead of URL summaries and the
+    // forward-attribution prefix.
     let reply = ReplyReference::new("alice", "look");
     let original = "[Forwarded from @bob] check https://example.com";
     let enriched = enrich_links(original, &mut LinkBudget::per_message())

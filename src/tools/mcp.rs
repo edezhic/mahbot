@@ -2,16 +2,14 @@
 //! surface.
 //!
 //! The model-visible schema carries four actions — `describe`, `call`, `read_resource`,
-//! `get_prompt`. Two of them are the command line's too (`mahbot mcp describe`, `mahbot mcp call`):
-//! a script asks what a tool takes and runs it, getting the whole answer as it is, with a tool that
-//! reports a failure as its refusal. Reading a resource and getting a prompt template stay the
-//! assistant's alone — a script has no conversation to feed them into. The management actions
-//! (`list`, `add`, `remove`, `enable`, `disable`, `tools`, `status`, `login`, `logout`, `search`,
-//! `grant`, `revoke`, `update`) are command line only: they are accepted here because the command
-//! line's one transport is a tool call, but they are never advertised, so the native tool array
-//! never changes shape when a connection does. (`reference` is the command line's own static text
-//! and never reaches this tool.) A management action is refused when the call did not come from the
-//! command line.
+//! `get_prompt` — and the command line runs `describe` and `call` too: a script asks what a tool
+//! takes and runs it, getting the whole answer as it is. Reading a resource and getting a prompt
+//! template stay the assistant's alone, since a script has no conversation to feed them into. The
+//! management actions (`list`, `add`, `remove`, `enable`, `disable`, `tools`, `status`, `login`,
+//! `logout`, `search`, `grant`, `revoke`, `update`) are accepted here because a tool call is the
+//! command line's one transport, but never advertised, so the native tool array never changes shape
+//! when a connection does; they are refused when the call did not come from the command line.
+//! (`reference` is the command line's own static text and never reaches this tool.)
 
 use std::fmt::Write as _;
 
@@ -21,29 +19,24 @@ use serde_json::{Value, json};
 
 use crate::mcp::{self, McpScope, ServerKind, ServerState, credentials, store, transport};
 
-/// The four actions the model sees.
 pub(crate) const MODEL_ACTIONS: [&str; 4] = ["describe", "call", "read_resource", "get_prompt"];
 
-/// The model's actions in one sentence, so a refusal that names them is never a second list to
-/// keep in step with [`MODEL_ACTIONS`].
 fn model_actions() -> String {
     MODEL_ACTIONS.join(", ")
 }
 
-/// The management actions `manage` runs. A deliberate departure from the family-equals-tool rule:
-/// a schema of these would be read every turn for work the model does through the command line.
-/// (`reference` is not here: the command line answers it from its own text, never through a call.)
+/// The management actions `manage` runs: no model schema, which would be read every turn.
 pub(crate) const CLI_ACTIONS: [&str; 13] = [
     "list", "add", "remove", "enable", "disable", "tools", "status", "login", "logout", "search",
     "grant", "revoke", "update",
 ];
 
-/// `KEY=VALUE` entries, split at the first `=`. The value may be empty and is a credential.
+/// `KEY=VALUE` entries split at the first `=`; the value may be empty and is a credential.
 type Environment = Vec<(String, String)>;
 
 /// A target resolved to how it runs: its kind, a local command's arguments, the environment entries
-/// the command line supplied, and — for a local target — the invocation that was resolved, so the
-/// PATH lookups behind it happen once per `add`/`update`.
+/// the command line supplied, and — for a local target — the invocation resolved, so the PATH
+/// lookups happen once per `add`/`update`.
 struct Target {
     kind: ServerKind,
     args: Vec<String>,
@@ -52,7 +45,6 @@ struct Target {
 }
 
 impl Target {
-    /// The environment variable NAMES the record holds; the values are credentials.
     fn env_keys(&self) -> Vec<String> {
         self.env.iter().map(|(key, _)| key.clone()).collect()
     }
@@ -64,34 +56,23 @@ struct Change {
     kind: ServerKind,
     args: Vec<String>,
     env_keys: Vec<String>,
-    /// The resolution behind a changed target, arguments or environment; `None` when the update
-    /// changes neither.
     resolved: Option<Target>,
-    /// Nothing the old server's credential said applies to the new one.
     server_replaced: bool,
-    /// The record's own columns change, not only its credentials.
     record_changed: bool,
-    /// The credential this update supplies, when it supplies one.
     supplied: Option<Supplied>,
 }
 
-/// The credential one `update` supplies. The static token is its own case: it supersedes any sign-in
-/// flow in flight, which no other credential does.
 #[derive(PartialEq, Eq)]
 enum Supplied {
-    /// A client id, a client secret or an environment.
     Other,
-    /// `--token`.
     Token,
 }
 
-/// The one dispatcher.
 pub(crate) struct McpTool {
     scope: McpScope,
 }
 
 impl McpTool {
-    /// The tool's name, the one every surface names it by.
     pub(crate) const NAME: &'static str = "mcp";
 
     /// The owner's Assistant: every connection.
@@ -323,10 +304,9 @@ impl McpTool {
             mcp::cancel_sign_in(name);
         }
         // The old server's whole credential goes before the record names the new one: a failure
-        // between the two must never leave the new target holding the previous server's credential,
-        // and nothing it issued — its OAuth tokens, its static token, the client registered with its
-        // authorization server, the environment it was given — applies to a different one. What this
-        // update supplies is written afterwards.
+        // between the two must never leave the new target holding the previous one's credential,
+        // and nothing it issued applies to a different server. What this update supplies comes
+        // after.
         if change.server_replaced {
             credentials::clear_all(&store::WriteClaim::action(name), &existing.env_keys).await?;
         }
@@ -351,16 +331,13 @@ impl McpTool {
             .iter()
             .filter(|key| !change.env_keys.contains(key))
         {
-            // A key the new environment no longer names loses its stored value rather than
-            // lingering as an unreachable credential.
+            // A key the new environment no longer names loses its value rather than lingering.
             credentials::clear_env(&store::WriteClaim::action(name), removed).await?;
         }
         self.write_credentials(name, change.kind, args, change.resolved.as_ref())
             .await?;
-        // A credential written for a connection that could not use it — awaiting a sign-in, or
-        // failed with the credential this update replaces — is only useful once a start tries
-        // again. The record is untouched, so this is the credential-only case; a disabled
-        // connection stays disabled, and an update that supplies no credential changes nothing.
+        // A credential written for a connection that could not use it is only useful once a start
+        // tries again; the record is untouched, so a disabled connection stays disabled.
         if !change.record_changed
             && change.supplied.is_some()
             && matches!(
@@ -377,22 +354,19 @@ impl McpTool {
                 .await?;
         }
         if change.record_changed || change.supplied.is_some() {
-            // An update that changed nothing leaves the live connection alone.
             mcp::client::forget_all(name).await;
         }
         Ok(format!("Updated '{name}'."))
     }
 
-    /// What one `update` would change, worked out before anything is written. Resolving is what
-    /// screens the URL, probes for the retired transport and does the PATH lookups, so a
-    /// credential-only update does none of it.
+    /// What one `update` would change, worked out first: a credential-only update resolves nothing.
     async fn change_of(&self, existing: &store::ServerRow, args: &Value) -> Result<Change> {
         let target = optional(args, "target").unwrap_or_else(|| existing.target.clone());
         let target_moved = target != existing.target;
         let args_changed = args.get("arg").is_some();
         let env_changed = args.get("env").is_some();
-        // A new target is a different server: its arguments and environment are the ones this
-        // update names. On the same target an absent `--arg` or `--env` keeps what the record has.
+        // A new target is a different server, so its arguments and environment are the ones this
+        // update names; on the same target an absent `--arg` keeps what the record has.
         let resolved = if target_moved || args_changed || env_changed {
             Some(
                 self.resolve(
@@ -417,14 +391,11 @@ impl McpTool {
             .as_ref()
             .map_or(existing.kind, |resolved| resolved.kind);
         refuse_remote_only_credentials(kind, args)?;
-        // A different server: the target string moved, or the same string now resolves to the other
-        // kind. Both replace what the old one described.
+        // A different server: the target moved, or the same string now resolves to the other kind.
         let server_replaced = target_moved || kind != existing.kind;
         let new_args = resolved
             .as_ref()
             .map_or_else(|| existing.args.clone(), |resolved| resolved.args.clone());
-        // A remote target holds no environment; a local one keeps the keys the record has unless
-        // this update names a new set, and a new target starts with the set this update gives it.
         let env_keys = if kind == ServerKind::Remote {
             Vec::new()
         } else if env_changed || server_replaced {
@@ -432,12 +403,10 @@ impl McpTool {
         } else {
             existing.env_keys.clone()
         };
-        // A credential-only change must not touch the record: the catalogue the last start
-        // reported still describes the same target, and `describe` keeps working until the next
-        // start.
+        // A credential-only change must not touch the record: the last start's catalogue still
+        // describes the same target, and `describe` keeps working until the next start.
         let record_changed =
             server_replaced || new_args != existing.args || env_keys != existing.env_keys;
-        // The credential flags this update names — a cleared one counts, it is a write.
         let supplied = if optional(args, "token").is_some_and(|token| !token.is_empty()) {
             Some(Supplied::Token)
         } else if env_changed
@@ -486,7 +455,6 @@ impl McpTool {
                 credentials::clear_field(&claim, "token").await?;
             } else {
                 credentials::save_static(&claim, Some(&token), None, None).await?;
-                // A static token replaces the OAuth credential: the connection uses this one now.
                 credentials::clear_tokens(&claim).await?;
             }
         }
@@ -503,8 +471,6 @@ impl McpTool {
         Ok(())
     }
 
-    /// Resolve the target to its kind, arguments and environment, refusing a retired transport or
-    /// an interpreter a server may not use.
     async fn resolve(
         &self,
         target: &str,
@@ -601,15 +567,12 @@ impl McpTool {
             tool.is_some() || (args.get("on").is_none() && args.get("off").is_none()),
             "--on and --off switch one tool: give --tool as well"
         );
-        // Both branches need a connection that is on: `enable` is the way back, not this command.
         anyhow::ensure!(
             row.state != ServerState::Disabled,
             "{}",
             mcp::disabled_refusal(name)
         );
         let Some(tool) = tool else {
-            // A listing is an answer about the connection: one that cannot be used is its failure,
-            // never a healthy empty catalogue. The start hands back the row it wrote.
             let row = mcp::client::start(&row).await?;
             if row.tools.is_empty() {
                 return Ok(format!(
@@ -635,7 +598,6 @@ impl McpTool {
             }
             return Ok(out.trim_end().to_string());
         };
-        // Switching a tool is management of the cached catalogue — it needs no start.
         let on = args.get("on").and_then(Value::as_bool) == Some(true);
         let off = args.get("off").and_then(Value::as_bool) == Some(true);
         anyhow::ensure!(
@@ -714,9 +676,6 @@ impl McpTool {
             let _ = writeln!(out, "  last started: {started}");
         }
         if let Some(error) = &row.last_error {
-            // One line, like `list`: a local server's quoted stderr may hold several. While a
-            // connection awaits a sign-in the record carries an instruction, not a failure, so it
-            // is labelled as a note.
             let label = if row.state == ServerState::AwaitingSignIn {
                 "note"
             } else {
@@ -749,8 +708,7 @@ impl McpTool {
                     outcome != crate::users::GrantChange::NoUser,
                     "no account named '{user}'"
                 );
-                // The same notice every other grant path sends, so the recipient's live session is
-                // told instead of waiting for its next build.
+                // The notice every grant path sends, so a live session is told at once.
                 crate::tools::custom::notify_grant_change(&user, &grant_entry, grant).await;
                 Ok(format!("'{server}' is {verb} {user}."))
             }
@@ -807,10 +765,7 @@ impl crate::Tool for McpTool {
         self.dispatch(ws, &args).await
     }
 
-    /// An answer may carry a picture beside its text, and a text over the budget is spilled to a
-    /// file the answer points at: both must reach the model. The text is content here — the default
-    /// would replace it, pointer and all, with the annotation block — and the pictures are decoded
-    /// from the markers the renderer wrote.
+    /// Text and pictures both reach the model; the default would swap the text for an annotation.
     async fn execute_with_payloads(
         &self,
         ws: &crate::Workspace,
@@ -820,9 +775,8 @@ impl crate::Tool for McpTool {
         Ok(crate::tools::content_with_markers(text).await)
     }
 
-    /// A `describe` answer is the server's whole argument schema or its whole catalogue: truncating
-    /// it would leave the model unable to call the tool. Every other answer is bounded by the
-    /// dispatcher itself — a result over the budget is spilled to a file and pointed at.
+    /// A `describe` answer is the server's whole schema or catalogue: truncating it would leave the
+    /// model unable to call the tool. Every other answer is bounded — over the budget is spilled.
     fn preserve_full_output(&self) -> bool {
         true
     }
@@ -847,10 +801,7 @@ impl crate::Tool for McpTool {
     }
 }
 
-/// The fields each model action takes. A field the chosen action does not take is refused, never
-/// ignored — the dispatcher's own fields are a closed set. The arguments inside `arguments` are
-/// not checked: JSON Schema allows undeclared properties and often states them indirectly, so the
-/// server's own answer is the authority for those.
+/// The fields each action takes — a closed set, refused not ignored. `arguments` is the server's.
 fn action_fields(action: &str) -> Option<&'static [&'static str]> {
     match action {
         "describe" => Some(&["action", "server", "tool"]),
@@ -861,8 +812,7 @@ fn action_fields(action: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-/// Refuse a field the chosen action does not take. A field stated as `null` is not stated: a model
-/// echoing the whole flat schema must not be refused for the fields it left empty.
+/// Refuse a field the action does not take; one stated as `null` is not stated, only echoed empty.
 fn refuse_unused_fields(args: &Value, action: &str) -> Result<()> {
     let Some(fields) = action_fields(action) else {
         return Ok(());
@@ -887,10 +837,6 @@ fn refuse_unused_fields(args: &Value, action: &str) -> Result<()> {
     Ok(())
 }
 
-/// Where a connection's decoded media lands: `generated/mcp` in the personal folder of the account
-/// the run belongs to — the tree the media sweep empties, whichever role holds the connection. A run
-/// with no account behind it writes into the owner's. Spilled text does not go here: it goes where
-/// the caller's own `read` reaches, which for a custom role in a managed folder is not this tree.
 fn media_dir() -> std::path::PathBuf {
     let user = crate::agent::tool_user_name();
     let user = if user.is_empty() {
@@ -903,8 +849,8 @@ fn media_dir() -> std::path::PathBuf {
         .join("mcp")
 }
 
-/// Where a connection's spilled text lands: `generated/mcp` under the caller's own workspace — or
-/// the destination a command-line call named — so the `read` the answer points at can reach it.
+/// Where spilled text lands: `generated/mcp` under the caller's workspace, or the destination a
+/// command-line call named, so the `read` the answer points at can reach it.
 fn spill_dir(ws: &crate::Workspace) -> std::path::PathBuf {
     crate::tools::output_directory(ws, crate::tools::GENERATED_DIR).join("mcp")
 }
@@ -933,8 +879,8 @@ fn string_list(args: &Value, field: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The `arguments` object a `call` or `get_prompt` passes to the server. Absent or `null` is no
-/// arguments; anything that is not an object is refused rather than silently dropped.
+/// The `arguments` a `call` or `get_prompt` passes on: absent or `null` is none, and anything that
+/// is not an object is refused rather than dropped.
 fn arguments_of(args: &Value) -> Result<Option<rmcp::model::JsonObject>> {
     match args.get("arguments") {
         None | Some(Value::Null) => Ok(None),
@@ -943,9 +889,8 @@ fn arguments_of(args: &Value) -> Result<Option<rmcp::model::JsonObject>> {
     }
 }
 
-/// The `--env KEY=VALUE` entries of one command, split at the first `=`. A refusal names the flag
-/// and never the entry: the value is a credential, and a mistyped separator would echo it into the
-/// recorded error.
+/// The `--env KEY=VALUE` entries, split at the first `=`. A refusal names the flag, never the
+/// entry: the value is a credential a mistyped separator would echo into the recorded error.
 fn parse_env(entries: &[String]) -> Result<Environment> {
     let mut env: Environment = Vec::new();
     for entry in entries {
@@ -1030,8 +975,8 @@ mod tests {
         }
     }
 
-    /// The management actions are the command line's alone; an agent turn gets a refusal that
-    /// names the command, never a second surface.
+    /// The management actions are the command line's alone; an agent turn gets a refusal that names
+    /// the command, never a second surface.
     #[tokio::test]
     async fn a_management_action_is_refused_outside_the_command_line() {
         let tool = McpTool::admin();

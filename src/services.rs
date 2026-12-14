@@ -1,21 +1,11 @@
-//! The service registry: the product's long-running background set, in one place, each unit with a
-//! lifecycle state.
+//! The service registry: the product's long-running background set, with per-unit lifecycle state.
 //!
-//! A service is a named unit with a lifecycle: `Pending` until its future is polled, `Running`
-//! while it is, `Stopped` when it returned or the stop token cut it, and `Failed` when it panicked.
-//! `snapshot()` is the health surface, and the shutdown drain is its one reader today: it reads the
-//! registry after joining the set, so it counts what stopped and names what failed — the one trace a
-//! panic the guarded wrapper caught leaves.
-//!
-//! What the registry records is exactly what is spawned through the one guarded wrapper,
-//! `main.rs::spawn_cancellable` → `guarded`, which is the product's long-running background set.
-//! A task spawned outside that wrapper is deliberately not a service and is not recorded: a
-//! pipeline phase body, a per-call task and a raw `tokio::spawn` all run unregistered, and this
-//! module says nothing about them.
-//!
-//! This module is deliberately only a record. It does not own the tasks, cancel them or restart
-//! them: the joined set and the shutdown token do that, exactly as before. A name registered twice
-//! is one entry, because the name is the identity.
+//! `Pending` until polled, `Running` while it is, `Stopped` when it returned or the stop token cut
+//! it, `Failed` when it panicked; the shutdown drain reads `snapshot()` after joining the set. Only
+//! what `main.rs::spawn_cancellable` → `guarded` spawns is recorded, and a name registered twice
+//! is one entry; a task spawned outside that wrapper — a pipeline phase body, a per-call task, a
+//! raw `tokio::spawn` — is deliberately not a service. The module never owns, cancels or restarts
+//! tasks.
 
 use std::sync::Mutex;
 
@@ -24,31 +14,29 @@ use crate::util::UnwrapPoison;
 /// A service's lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
-    /// Registered but its future has not been polled yet.
+    /// Registered, not yet polled.
     Pending,
     /// Its future is being polled.
     Running,
     /// Its future returned.
     Stopped,
-    /// Its future panicked; [`ServiceStatus::error`] carries the message.
+    /// Panicked; [`ServiceStatus::error`] carries the message.
     Failed,
 }
 
-/// One registered service, as [`snapshot`] reports it.
 #[derive(Debug, Clone)]
 pub struct ServiceStatus {
     pub name: &'static str,
     pub state: ServiceState,
-    /// The panic message when the state is `Failed`.
+    /// The panic message when `Failed`.
     pub error: Option<String>,
 }
 
-/// Every registered service, in registration order. A plain `Mutex` rather than a `OnceLock` of a
-/// map: the list is short, the order is the spawn order, and registration happens once per task.
+/// Every registered service, in registration order. A plain `Mutex` rather than a map: the list is
+/// short, its order is the spawn order, and registration happens once per task.
 static SERVICES: Mutex<Vec<ServiceStatus>> = Mutex::new(Vec::new());
 
-/// Note a service's existence before its future is polled, so it reads as `Pending`.
-/// Idempotent by name: registering twice keeps one entry.
+/// Note a service before its future is polled, so it reads as `Pending`; idempotent by name.
 pub fn register(name: &'static str) {
     let mut services = SERVICES.lock().unwrap_poison();
     if services.iter().any(|service| service.name == name) {
@@ -61,7 +49,7 @@ pub fn register(name: &'static str) {
     });
 }
 
-/// Note that a service's future is about to be polled. Called by the spawn helper.
+/// Note that a service's future is about to be polled.
 pub fn started(name: &'static str) {
     let mut services = SERVICES.lock().unwrap_poison();
     match services.iter_mut().find(|service| service.name == name) {
@@ -94,14 +82,14 @@ pub fn finished(name: &'static str, error: Option<String>) {
     }
 }
 
-/// What every registered service is doing right now, in registration order.
+/// What every registered service is doing right now.
 #[must_use]
 pub fn snapshot() -> Vec<ServiceStatus> {
     SERVICES.lock().unwrap_poison().clone()
 }
 
-/// Clear the registry between tests. The state is process-global, so a test that asserts
-/// transitions takes [`serial_test::serial`] on the `services` key.
+/// Clear the registry between tests: the state is process-global, so a transition test takes
+/// [`serial_test::serial`] on `services`.
 #[cfg(test)]
 pub(crate) fn reset() {
     SERVICES.lock().unwrap_poison().clear();
@@ -119,8 +107,6 @@ mod tests {
             .expect("the service is registered")
     }
 
-    /// The whole lifecycle in one walk: a restart is a new run, and its state is not the last
-    /// outcome — the error clears on the way in.
     #[test]
     #[serial_test::serial(services)]
     fn the_lifecycle_walks_from_pending_to_failed_and_a_restart_clears_the_error() {

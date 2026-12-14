@@ -1,14 +1,8 @@
 //! Windows process discovery and signalling for [`super`].
 //!
-//! Windows does not expose another process's working directory through supported means, so
-//! belonging is established from what the process runs (its image path and command line), the
-//! files it holds open, and who spawned it. The process table comes from one Toolhelp snapshot,
-//! start times from `GetProcessTimes` (the identity witness the tool passes back), command lines
-//! from the documented WMI `Win32_Process` class through PowerShell, and held files from the
-//! Restart Manager — the API Windows itself uses to ask which processes are using a file.
-//!
-//! There is no graceful termination signal for a console process. The ask is `taskkill` without
-//! `/F`, and a process that does not go is ended with `TerminateProcess`.
+//! Windows exposes no other process's working directory, so belonging comes from the image path,
+//! the command line, the held files (Restart Manager) and the parent. A console process has no
+//! graceful signal: `taskkill` without `/F`, then `TerminateProcess`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,17 +13,14 @@ use anyhow::{Context, Result};
 
 use super::{Held, Partial, Probe, Proc, Table};
 
-/// The bound on the one external probe (PowerShell's WMI query).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The bound on one process's `taskkill` ask, which posts a termination event and returns.
 const ASK_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The most files one Restart Manager probe registers. A temp artifact is small; a whole drive
-/// would make the probe useless rather than thorough.
+/// Files one probe registers — a temp artifact is small; a whole drive would be useless.
 const MAX_HELD_FILES: usize = 2048;
 
-/// A `FILETIME` counts 100 ns from 1601-01-01; 1970-01-01 is this many of them later.
+/// `FILETIME` counts 100 ns from 1601-01-01; 1970 is this many later.
 const EPOCH_OFFSET_100NS: u64 = 116_444_736_000_000_000;
 
 pub(super) async fn table() -> Result<Table> {
@@ -42,9 +33,8 @@ pub(super) async fn table() -> Result<Table> {
         if pid == 0 {
             continue;
         }
-        // A process whose start time cannot be read is a protected system process or another
-        // identity's, and neither is the product's leftover: the product's agents run as this user,
-        // so a leftover of theirs opens.
+        // An unreadable start time means a protected or other-identity process: not the product's
+        // leftover.
         let Some(start_ms) = identity(pid) else {
             continue;
         };
@@ -71,8 +61,7 @@ pub(super) async fn table() -> Result<Table> {
     Ok(Table { procs: out, probes })
 }
 
-/// The pids the Restart Manager reports as using a file under `target`. The Restart Manager answers
-/// with the holder pids itself, so the table is not consulted.
+/// The pids the Restart Manager reports as using a file under `target`.
 #[expect(clippy::unused_async)]
 pub(super) async fn holders(_procs: &[Proc], target: &Path) -> Result<Held> {
     use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
@@ -98,13 +87,13 @@ pub(super) async fn holders(_procs: &[Proc], target: &Path) -> Result<Held> {
     let names: Vec<*const u16> = files.iter().map(Vec::as_ptr).collect();
     let mut handle = 0_u32;
     let mut key = [0_u16; (CCH_RM_SESSION_KEY + 1) as usize];
-    // SAFETY: `handle` and `key` are live and sized as the call documents.
+    // SAFETY: `handle`/`key` live, sized as documented.
     if unsafe { RmStartSession(&raw mut handle, 0, key.as_mut_ptr()) } != 0 {
         return Err(anyhow::anyhow!(
             "the Restart Manager session could not be opened"
         ));
     }
-    // SAFETY: the names are live NUL-terminated wide strings and the counts match the arrays.
+    // SAFETY: live NUL-terminated wide names; counts match.
     let registered = unsafe {
         RmRegisterResources(
             handle,
@@ -124,7 +113,7 @@ pub(super) async fn holders(_procs: &[Proc], target: &Path) -> Result<Held> {
         let mut needed = 0_u32;
         let mut count = 0_u32;
         let mut reasons = 0_u32;
-        // SAFETY: the first call only asks how many entries are needed.
+        // SAFETY: asks only how many entries are needed.
         let asked = unsafe {
             RmGetList(
                 handle,
@@ -140,7 +129,7 @@ pub(super) async fn holders(_procs: &[Proc], target: &Path) -> Result<Held> {
             let mut infos: Vec<RM_PROCESS_INFO> =
                 vec![unsafe { std::mem::zeroed() }; needed as usize];
             count = needed;
-            // SAFETY: `infos` holds `count` entries, which the call is told.
+            // SAFETY: `infos` holds `count` entries, as told.
             let listed = unsafe {
                 RmGetList(
                     handle,
@@ -160,8 +149,7 @@ pub(super) async fn holders(_procs: &[Proc], target: &Path) -> Result<Held> {
                 ));
             }
         } else if asked != 0 && asked != ERROR_MORE_DATA {
-            // `ERROR_SUCCESS` means nothing holds the files; anything else is a probe failure the
-            // answer must not read as "nothing holds them".
+            // `ERROR_SUCCESS` means nothing holds the files; anything else is a probe failure.
             failure = Some(anyhow::anyhow!(
                 "the Restart Manager could not list the holders (error {asked})"
             ));
@@ -175,29 +163,27 @@ pub(super) async fn holders(_procs: &[Proc], target: &Path) -> Result<Held> {
             Err,
         )
     };
-    // SAFETY: `handle` came from the call above and is ended exactly once.
+    // SAFETY: `handle` from above, ended once.
     unsafe { RmEndSession(handle) };
     result
 }
 
-/// The start time of a live process, or `None` when it is gone. This is the one fact the stop loop
-/// needs: liveness and the identity witness in a single open of the process.
 pub(super) fn identity(pid: u32) -> Option<u64> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    // SAFETY: a plain open by pid for the one right the queries document.
+    // SAFETY: plain open by pid for the documented right.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return None;
     }
     let mut code = 0_u32;
-    // SAFETY: `handle` is live and `code` is a live `u32` the call writes.
+    // SAFETY: `handle` live, `code` a live `u32`.
     let asked = unsafe { GetExitCodeProcess(handle, &raw mut code) };
     if asked == 0 || code != u32::try_from(STILL_ACTIVE).unwrap_or(259) {
-        // SAFETY: `handle` came from the open above and is not used again.
+        // SAFETY: `handle` from above, unused after.
         unsafe { CloseHandle(handle) };
         return None;
     }
@@ -208,7 +194,7 @@ pub(super) fn identity(pid: u32) -> Option<u64> {
     let mut exit = creation;
     let mut kernel = creation;
     let mut user = creation;
-    // SAFETY: `handle` is live and all four time buffers are sized as the call requires.
+    // SAFETY: `handle` live; time buffers sized as required.
     let asked = unsafe {
         GetProcessTimes(
             handle,
@@ -234,10 +220,10 @@ pub(super) async fn signal(pid: u32, force: bool) {
     };
 
     if force {
-        // SAFETY: a plain open by pid for the one right the termination documents.
+        // SAFETY: plain open by pid for the termination right.
         let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
         if !handle.is_null() {
-            // SAFETY: `handle` is live and came from the open above; it is closed after.
+            // SAFETY: `handle` live, closed after.
             unsafe {
                 TerminateProcess(handle, 1);
                 CloseHandle(handle);
@@ -252,13 +238,11 @@ pub(super) async fn signal(pid: u32, force: bool) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    // `taskkill` posts the termination event and returns; the bound only keeps a wedged one from
-    // stalling a large tree past the grace the caller waits.
+    // The bound only keeps a wedged `taskkill` from stalling a large tree.
     let _ = tokio::time::timeout(ASK_TIMEOUT, command.status()).await;
 }
 
-/// Command lines for every process, from the documented WMI class. An unavailable or failing
-/// PowerShell leaves the map empty; the image path still says what each process runs.
+/// Command lines from the WMI class; a failing PowerShell leaves the map empty.
 async fn command_lines() -> (HashMap<u32, String>, Option<String>) {
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -322,14 +306,14 @@ fn image_path(pid: u32) -> Option<PathBuf> {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
-    // SAFETY: a plain open by pid for the one right the query documents.
+    // SAFETY: plain open by pid for the query right.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return None;
     }
     let mut buffer = vec![0_u16; 32_768];
     let mut len = u32::try_from(buffer.len()).ok()?;
-    // SAFETY: `handle` is live and `buffer` holds `len` wide characters.
+    // SAFETY: `handle` live, `buffer` holds `len` wide chars.
     let asked = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &raw mut len) };
     // SAFETY: `handle` came from the call above and is not used again.
     unsafe { CloseHandle(handle) };
@@ -340,19 +324,16 @@ fn image_path(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buffer)))
 }
 
-/// What the file walk found, and what it could not see.
 struct Walk {
     files: Vec<PathBuf>,
-    /// The walk stopped at [`MAX_HELD_FILES`]; files beyond it were not named.
+    /// The walk hit [`MAX_HELD_FILES`].
     truncated: bool,
-    /// The artifact no longer exists, so no file under it can be named.
     gone: bool,
 }
 
-/// The regular files under `target`, without following links or reparse points and capped at
-/// [`MAX_HELD_FILES`]. A directory that cannot be read fails the probe, a link is not walked (so the
-/// answer must say it cannot tell), and a walk that hits the cap or finds the artifact gone reports
-/// itself as partial: a short list must never let the answer claim a process holds nothing.
+/// The regular files under `target`, links and reparse points skipped, capped at
+/// [`MAX_HELD_FILES`]. A cap or a vanished artifact is partial: a short list must never claim
+/// nothing is held.
 fn files_under(target: &Path) -> Result<Walk> {
     let mut walk = Walk {
         files: Vec::new(),

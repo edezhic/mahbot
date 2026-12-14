@@ -1,38 +1,29 @@
-//! Whether the product runs with a window.
-//!
-//! The service is the product; the window is a layer on top of it that exists only where a
-//! graphical system does. This module owns the one decision that follows from that: whether to
-//! create a window at all ([`window_mode`]). It is a pure read — no display is touched and no probe
-//! is run — so the decision can be exercised without a graphical system, and the boot path can name
-//! it in one plain sentence.
+//! Whether the product runs with a window: a layer over the service, present only where a graphical
+//! system is. [`window_mode`] decides it from facts alone, touching no display.
 
-/// Where the process runs, as far as window creation is concerned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Platform {
     MacOs,
     Windows,
     Linux,
-    /// Any other target: no window layer is built for it.
+    /// Any other target: no window layer is built.
     Other,
 }
 
-/// The graphical-system facts a window decision reads. Kept apart from the environment so the
-/// decision is a pure function.
 #[derive(Clone, Copy, Default)]
 struct DisplayEnv<'a> {
     pub display: Option<&'a str>,
     pub wayland_display: Option<&'a str>,
-    /// `MAHBOT_HEADLESS`: an operator's own decision to run a host with an unusable graphical
-    /// system as a service. Not a mode switch — the service is the same either way.
+    /// `MAHBOT_HEADLESS`: the operator's decision to run this host as a service. Not a mode switch:
+    /// the service is the same either way.
     pub headless: bool,
 }
 
-/// Whether a window is created, and why not when it is not.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WindowMode {
-    /// A graphical system exists; the window is created and drives the same service.
+    /// A graphical system exists; the window drives the same service.
     Window,
-    /// No window: the service runs on its own. The sentence is what the boot logs once.
+    /// No window: the service runs on its own. The sentence is what boot logs once.
     Headless(&'static str),
 }
 
@@ -48,10 +39,9 @@ const NO_DISPLAY: &str =
 const FORCED_HEADLESS: &str = "MAHBOT_HEADLESS is set";
 const NO_WINDOW_LAYER: &str = "this platform has no window layer";
 
-/// Decide from facts alone. A graphical system is a platform with a window layer and — on Linux,
-/// where the display is named by the environment — a display to put the window on. A host that
-/// names no display is a server, not a broken desktop: nothing is guessed from a failed
-/// connection, so an SSH install on a desktop is not mistaken for one.
+/// Decide from facts alone: a platform with a window layer, and on Linux a display to put it on. A
+/// host naming no display is a server, not a broken desktop — nothing is guessed from a failed
+/// connection, so an SSH install is not mistaken for one.
 #[must_use]
 fn window_mode(platform: Platform, env: DisplayEnv<'_>) -> WindowMode {
     if env.headless {
@@ -70,8 +60,7 @@ fn window_mode(platform: Platform, env: DisplayEnv<'_>) -> WindowMode {
     }
 }
 
-/// The decision this process runs under, read once at the daemon's start — before anything asks
-/// for a display, and handed to whatever needs it rather than read a second time.
+/// The decision this process runs under, read once at the daemon's start.
 #[must_use]
 pub fn detect_window_mode() -> WindowMode {
     let display = std::env::var("DISPLAY").ok();
@@ -86,7 +75,6 @@ pub fn detect_window_mode() -> WindowMode {
     )
 }
 
-/// Whether the operator asked this host to run without a window.
 #[must_use]
 fn headless_requested() -> bool {
     std::env::var("MAHBOT_HEADLESS").is_ok_and(|value| value != "0" && !value.is_empty())
@@ -118,7 +106,6 @@ mod tests {
             window_mode(Platform::Linux, DisplayEnv::default()),
             WindowMode::Headless(NO_DISPLAY)
         );
-        // An empty or blank variable names no display either.
         assert_eq!(
             window_mode(
                 Platform::Linux,

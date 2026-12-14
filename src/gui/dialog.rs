@@ -1,4 +1,4 @@
-//! Shared modal and confirmation-dialog builders for the GUI.
+//! Shared modal and confirm-dialog builders.
 
 use iced::widget::{button, column, container, row, space::Space, text};
 use iced::{Alignment, Element, Length};
@@ -29,9 +29,8 @@ pub fn dialog_title<'a>(
         .font(theme::FONT_BOLD)
 }
 
-/// `title` takes the width the compact close cross in the corner leaves, wrapping (or breaking a
-/// word that cannot fit) rather than running under it. The row is full width so the cross sits at
-/// the bubble's edge.
+/// The title wraps rather than running under the close cross; full width puts the cross at the
+/// bubble's edge.
 #[must_use]
 pub fn dialog_title_row<'a, Message: Clone + 'a>(
     title: iced::widget::Text<'a, iced::Theme, iced::Renderer>,
@@ -69,7 +68,6 @@ pub fn dialog_body<'a, Message: 'a>(
     col.into()
 }
 
-/// One right-aligned action button in a confirm dialog footer.
 pub struct DialogAction<'a, Message> {
     label: &'a str,
     on_press: Message,
@@ -77,7 +75,7 @@ pub struct DialogAction<'a, Message> {
 }
 
 impl<'a, Message> DialogAction<'a, Message> {
-    /// Safe/neutral action (theme::button_secondary).
+    /// Safe/neutral action.
     #[must_use]
     pub fn secondary(label: &'a str, on_press: Message) -> Self {
         Self {
@@ -87,7 +85,7 @@ impl<'a, Message> DialogAction<'a, Message> {
         }
     }
 
-    /// Destructive action (theme::button_danger).
+    /// Destructive action.
     #[must_use]
     pub fn danger(label: &'a str, on_press: Message) -> Self {
         Self {

@@ -1,13 +1,7 @@
-//! Skills subsystem — loads workspace skills and injects them into prompts.
-//!
-//! Skills live in `<workspace>/skills/<name>/SKILL.md`, then `.claude/skills/`, then
-//! `.agents/skills/` (priority order). Each SKILL.md is markdown with optional YAML frontmatter
-//! for `name` and `description`; loaded skills render into the system prompt as name +
-//! description, with a `<location>` path the model can `read` for full content.
-//!
-//! Within each location, subdirectories are scanned in byte-sorted name order (never `read_dir`
-//! order), so identical directories render byte-identically — keeping the provider prompt-prefix
-//! cache stable across renders.
+//! Skills — workspace skills load from `<workspace>/skills/`, then `.claude/skills/`, then
+//! `.agents/skills/` (priority order), each `SKILL.md` with optional YAML `name`/`description`
+//! frontmatter. Subdirectories are scanned in byte-sorted name order, never `read_dir` order, so
+//! renders stay byte-identical for the prompt cache.
 
 use crate::Skill;
 use anyhow::{Context, Result};
@@ -51,8 +45,7 @@ fn parse_frontmatter(content: &str) -> SkillMarkdownMeta {
     meta
 }
 
-/// Load all skills from the workspace skills directories, in priority order. If several
-/// directories hold a skill with the same name, the first wins.
+/// Every skill in the workspace directories, priority order; the first name wins.
 #[must_use]
 pub async fn load_skills(ws: &crate::Workspace) -> Vec<Skill> {
     let workspace = ws.as_path();
@@ -76,12 +69,8 @@ pub async fn load_skills(ws: &crate::Workspace) -> Vec<Skill> {
     skills
 }
 
-/// Scan a single directory for skill subdirectories (each containing `SKILL.md`).
-///
-/// Entries are processed in deterministic raw directory-name order (byte sort), not `read_dir`
-/// order. Names within a directory are unique, so the sort cannot tie — case-only differences
-/// order cleanly and two subdirs declaring the same frontmatter name resolve to the
-/// byte-earliest name.
+/// Skill subdirectories holding `SKILL.md`, in byte-sorted name order; names are unique, so no
+/// ties.
 async fn scan_skills_dir(dir: &Path) -> Vec<Skill> {
     let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
         return Vec::new();
@@ -135,10 +124,7 @@ async fn load_skill(path: &Path, skill_dir: &Path) -> Result<Skill> {
     })
 }
 
-/// Render skills into the system prompt.
-///
-/// Only name and description are inlined; the model must use `read` with the `<location>` path
-/// for the full content.
+/// Render skills into the system prompt: name, description and a `<location>` the model `read`s.
 #[must_use]
 pub fn skills_to_prompt(skills: &[Skill], ws: &crate::Workspace) -> String {
     let mut skills_xml = String::new();
@@ -175,9 +161,7 @@ mod tests {
     use super::*;
     use crate::workspace::test_ws;
 
-    /// Write a `SKILL.md` with frontmatter `name`/`description` at
-    /// `<root>/<rel>/<dir_name>/SKILL.md`. The body is filler — no test
-    /// asserts on it.
+    /// Write a `SKILL.md` with `name`/`description` frontmatter; the body is filler.
     fn write_skill(root: &Path, rel: &str, dir_name: &str, name: &str, desc: &str) {
         let sd = root.join(rel).join(dir_name);
         std::fs::create_dir_all(&sd).unwrap();

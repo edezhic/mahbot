@@ -1,30 +1,12 @@
 //! The `extract` schema of `send`: the answer comes back as JSON matching it.
 //!
-//! A caller supplies a JSON schema; the finished answer is turned into JSON matching it by a
-//! separate model call over that answer ([`transform`]). The step's own request is never asked for
-//! structured output — no `response_format`, no provider-side schema — so the step keeps its
-//! prompt-prefix cache and never changes how it works, and a failed transformation never re-runs
-//! it.
-//!
-//! Only shape is enforced, and only a closed subset of JSON Schema: `type`, `properties`,
-//! `required`, `items`, `enum`, `const` and a boolean `additionalProperties`, nested to
-//! [`MAX_DEPTH`] levels. Annotation and non-shape keywords are ignored; anything that would change
-//! what shape is required and that this product would otherwise silently mis-enforce is refused
-//! whole, before anything runs ([`Extract::parse`]).
-//!
-//! The schema travels with whatever carries the step — a chain step ([`crate::launch::Step`]), a
-//! branch or role launch ([`crate::Launch`]), a manager envelope
-//! ([`crate::agent::message_router::AgentJob`]), a worker round's row (`jobs.extract`) — so a step
-//! resumed after a restart still knows what was asked of it and runs the transformation again. That
-//! is not a promise of JSON: for a handover the transformation is fail-open, so a replay can still
-//! forward the answer unchanged. `mahbot ask` is the one caller that asked for JSON and is told it
-//! did not get it: it calls [`transform`] itself, and a failure there is the command's own.
-//!
-//! The transformation runs where the step ran: the model and provider recorded for the step's
-//! conversation ([`crate::session::SessionStore::get_provider`]), so its cost does not depend on
-//! where the step sits in a chain. Only a step with nothing recorded falls back to the role's
-//! configured model, chosen fresh. It is a call of its own: no conversation is replayed, and it
-//! carries its own purpose ([`PURPOSE`]) in the stats rows and in Running Agents.
+//! A separate model call ([`transform`]) turns the finished answer into JSON matching the caller's
+//! schema, so the step's own request keeps its prompt-prefix cache. Only shape is enforced, over a
+//! closed subset (`type`, `properties`, `required`, `items`, `enum`, `const` and a boolean
+//! `additionalProperties`) nested to [`MAX_DEPTH`]; anything this product would otherwise
+//! mis-enforce is refused whole ([`Extract::parse`]). The schema travels with the step, so a
+//! resumed step runs the transformation again, fail-open. `mahbot ask` is the one caller told it
+//! did not get JSON.
 
 use std::time::Duration;
 
@@ -34,23 +16,19 @@ use serde_json::{Map, Value};
 
 use crate::agent::registry::ParentKey;
 
-/// `send`'s argument carrying the schema. Only the owner's Assistant's `send` and its command-line
-/// twin declare it (see [`crate::tools::send`]).
+/// `send`'s argument carrying the schema, declared by the Assistant and its CLI twin.
 pub(crate) const ARG: &str = "extract";
 
-/// The longest schema text accepted — the schema as supplied, or the canonical serialization of an
-/// object given to an agent.
+/// The longest schema text accepted: as supplied, or the canonical text of an object.
 pub(crate) const MAX_TEXT_BYTES: usize = 64 * 1024;
 
-/// The deepest a schema may nest: the root is the first level, and every `properties` value and
-/// every `items` node adds one.
+/// The deepest a schema may nest: the root plus one per `properties`/`items` level.
 pub(crate) const MAX_DEPTH: usize = 8;
 
-/// The longest a whole transformation may take: when it is reached the attempts end and the caller
-/// decides — a handover forwards the whole answer, `ask` fails.
+/// The longest a whole transformation may take; then a handover forwards the answer, `ask` fails.
 pub(crate) const DEADLINE: Duration = Duration::from_mins(5);
 
-/// The purpose this transformation records — in `llm_requests` and in Running Agents.
+/// The purpose this transformation records.
 pub(crate) const PURPOSE: &str = "extract";
 
 /// The enforced keywords: what the product checks the JSON document against.
@@ -87,9 +65,7 @@ const TOLERATED: &[&str] = &[
     "maxProperties",
 ];
 
-/// Keywords that point at a schema elsewhere. Refused by name, because a schema that only
-/// references another is not one this product can check; any other `$`-keyword is refused as
-/// simply unsupported.
+/// Keywords that point at a schema elsewhere: refused by name; other `$`-keywords are unsupported.
 const REFERENCE_LIKE: &[&str] = &[
     "$ref",
     "$defs",
@@ -105,16 +81,8 @@ const TYPES: &[&str] = &[
     "object", "array", "string", "number", "integer", "boolean", "null",
 ];
 
-/// A validated `extract` schema. Equality is the value's: two schemas that differ only in key order
-/// or whitespace are the same schema — whitespace never reaches the value, and the canonical text
-/// is key-sorted by [`sorted`] before it is written.
-///
-/// `Deserialize` validates, so a schema riding an envelope ([`crate::launch::Step`],
-/// [`crate::Launch`], [`crate::agent::message_router::AgentJob`]) is held to the same subset as one
-/// given in a call — an unsupported keyword makes the record unreadable rather than applying a
-/// looser schema. The two TEXT columns (`jobs.extract`, `session_metadata.extract`) are read back
-/// through [`Extract::from_stored`]; an older build never selects a column it does not know, so
-/// those two are the one place a schema is dropped quietly by a downgrade.
+/// A validated `extract` schema, compared by value. `Deserialize` validates, so an envelope-carried
+/// schema is held to the same subset.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct Extract(Value);
@@ -129,7 +97,7 @@ impl<'de> Deserialize<'de> for Extract {
 }
 
 impl Extract {
-    /// Read a schema given as an agent argument: an object, or JSON text.
+    /// Read a schema given as an agent argument.
     pub(crate) fn from_arg(value: &Value) -> Result<Self> {
         match value {
             Value::String(text) => Self::from_text(text),
@@ -137,7 +105,7 @@ impl Extract {
         }
     }
 
-    /// Read a schema given as text: the command line's form. The cap measures the text as supplied.
+    /// Read a schema given as text: the command line's form.
     pub(crate) fn from_text(text: &str) -> Result<Self> {
         if text.len() > MAX_TEXT_BYTES {
             bail!(
@@ -154,9 +122,7 @@ impl Extract {
         Self::parse(&value)
     }
 
-    /// Read a schema given as a JSON value — the one validation every form goes through, an object
-    /// argument and an envelope-carried schema included. The cap measures an object's canonical
-    /// text, so both forms obey the same bound.
+    /// Read a schema given as a JSON value: the one validation every form goes through.
     fn parse(value: &Value) -> Result<Self> {
         let schema = Self(value.clone());
         let canonical = schema.canonical();
@@ -170,11 +136,8 @@ impl Extract {
         Ok(schema)
     }
 
-    /// Read a schema back from a stored column (`jobs.extract`, `session_metadata.extract`). The
-    /// value is validated like any other — a stored schema this build would refuse is never applied
-    /// as a looser one — and a value it cannot read is reported and treated as absent: the answer is
-    /// still delivered whole, so a corrupt column never loses a round's work, and it never passes
-    /// for a schema that was honoured.
+    /// Read a schema back from a stored column, validated like any other — one this build would
+    /// refuse is never applied as a looser one; an unreadable value is treated as absent.
     pub(crate) fn from_stored(raw: Option<String>) -> Option<Self> {
         match serde_json::from_str::<Self>(&raw?) {
             Ok(extract) => Some(extract),
@@ -188,43 +151,35 @@ impl Extract {
         }
     }
 
-    /// The schema's canonical text: the prompt's rendering of it and the chain identity's bytes.
+    /// The schema's canonical text.
     pub(crate) fn canonical(&self) -> String {
         render(&self.0)
     }
 
-    /// Check one JSON document against the schema, answering with what is wrong when it does not
-    /// match. This is what the re-ask tells the model.
+    /// Check the document against the schema, naming what is wrong.
     fn check(&self, value: &Value) -> std::result::Result<(), String> {
         check_node(&self.0, value, "the answer ")
     }
 }
 
-/// The step whose answer is being transformed: where the call runs, what it is grouped under, and
-/// which conversation's recorded provider and model it follows.
+/// The step whose answer is being transformed.
 pub(crate) struct StepContext<'a> {
     pub role: crate::Role,
     pub workspace: &'a str,
-    /// The conversation that produced the answer (`session_metadata.agent_id`), when there is one.
-    /// Its recorded provider and model are what the transformation runs on.
+    /// The conversation that produced the answer: its provider and model run the call.
     pub conversation: Option<&'a str>,
     /// The Running Agents group this call appears under.
     pub parent: Option<ParentKey>,
 }
 
-/// Turn one finished answer into JSON matching `extract`. `Err` is the reason it could not be
-/// produced; the caller decides whether that is fatal (`ask`) or a forward of the prose (a
-/// handover, via [`answer_as_json`]).
-///
-/// The call is bounded by its own attempt budget ([`crate::retry::RetryPolicy::extract`]) and
-/// [`DEADLINE`]; a reply cut short by the output limit ends it (re-asking cannot succeed), and a
-/// re-ask tells the model what was wrong with its previous reply.
+/// Turn one finished answer into JSON matching `extract`; `Err` is why it could not be produced,
+/// and the caller decides whether that is fatal. A reply cut by the output limit ends it.
 pub(crate) async fn transform(
     extract: &Extract,
     step: &StepContext<'_>,
     answer: &str,
 ) -> Result<String> {
-    // Visible for the whole call, so Running Agents shows it under its own purpose.
+    // Visible for the whole call, so Running Agents shows it under its purpose.
     let _visible = crate::agent::registry::NON_AGENT_CALLS.register(
         PURPOSE,
         step.workspace,
@@ -232,17 +187,15 @@ pub(crate) async fn transform(
         false,
         None,
     );
-    // ONE user turn carrying both the answer and the schema. Some model families refuse a
-    // conversation whose first non-system message is not `user`, and a refusal here would fail
-    // open — the feature would silently do nothing on those models.
+    // ONE user turn carrying the answer and the schema: some model families refuse a conversation
+    // whose first non-system message is not `user`, and the failure would be silent.
     let prompt = crate::prompt::substitute(
         &crate::prompt::load_prompt("extraction/schema.md"),
         &[("{{schema}}", &extract.canonical()), ("{{answer}}", answer)],
     );
     let mut request = crate::agent::chat_request(step.role, None, Vec::new());
-    // The transformation runs where the step ran: the model and provider recorded for the step's
-    // conversation. Nothing recorded — no conversation, or one that predates the columns — falls
-    // back to the role's configured model and a fresh pick.
+    // The call runs on the provider and model recorded for the step's conversation; nothing
+    // recorded falls back to the role's model.
     let recorded = match step.conversation {
         Some(conversation) => crate::session::store().get_provider(conversation).await,
         None => None,
@@ -283,9 +236,7 @@ pub(crate) async fn transform(
 }
 
 /// The answer to deliver: the schema's JSON when it came back as one, else the whole answer
-/// forwarded unchanged. A transformation that fails forwards the whole answer, so a step's work is
-/// never lost and a chain never fails because of it. A turn that produced no answer spends no
-/// transformation call — the existing rules for an empty answer apply unchanged.
+/// unchanged, so a step's work is never lost. An empty answer spends no call.
 pub(crate) async fn answer_as_json(
     extract: Option<&Extract>,
     step: &StepContext<'_>,
@@ -331,8 +282,7 @@ fn validate_node(node: &Value, level: usize) -> Result<()> {
         }
         bail!("usage: `{key}` is not supported in an `{ARG}` schema");
     }
-    // Every declared keyword's own shape is checked before "constrains nothing", so a node whose
-    // only fault is an empty `enum` is told exactly that.
+    // Every declared keyword's shape is checked first, so an empty `enum` is named exactly.
     if let Some(values) = object.get("enum") {
         match values.as_array() {
             Some(values) if !values.is_empty() => {}
@@ -390,7 +340,7 @@ fn validate_node(node: &Value, level: usize) -> Result<()> {
     Ok(())
 }
 
-/// The types a node accepts — empty when it declares none, which accepts every type.
+/// The types a node accepts; empty accepts every type.
 fn declared_types(object: &Map<String, Value>) -> Result<Vec<&'static str>> {
     let Some(declared) = object.get("type") else {
         return Ok(Vec::new());
@@ -424,10 +374,8 @@ fn declared_types(object: &Map<String, Value>) -> Result<Vec<&'static str>> {
         .collect()
 }
 
-/// Whether a node requires anything of the document. A node that names a `type` requires that much
-/// — except one that accepts `object` with an open `additionalProperties` door and declares nothing
-/// else, which permits any object and is refused like an empty node. An empty `properties`,
-/// `required` or `enum` declares nothing.
+/// Whether a node requires anything: a `type` requires that much, except an open `object` declaring
+/// nothing else, refused like an empty node.
 fn constrains_something(object: &Map<String, Value>, types: &[&str]) -> bool {
     let declares = |key: &str| match object.get(key) {
         Some(Value::Array(list)) => !list.is_empty(),
@@ -540,17 +488,13 @@ fn kind(value: &Value) -> &'static str {
     }
 }
 
-/// A value's canonical JSON text. Every object's keys are sorted by [`sorted`] first — `serde_json`
-/// keeps the order it is given — so two schemas that differ only in key order or whitespace render
-/// the same. A `Value` always serializes: a fallback here would silently make every schema hash
-/// alike and render an empty one into the prompt.
+/// A value's canonical JSON text, keys sorted by [`sorted`] first: schemas differing only in key
+/// order render the same.
 fn render(value: &Value) -> String {
     serde_json::to_string(&sorted(value)).expect("a JSON value always serializes")
 }
 
-/// `value` with every object's keys in order, recursively: two schemas differing only in the order
-/// their keys were written are one schema, and the map's own order is a dependency's to decide
-/// rather than the answer's.
+/// `value` with every object's keys in order, recursively: the map's order is a dependency's.
 fn sorted(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -620,7 +564,7 @@ mod tests {
             "type": "string",
             "description": "x".repeat(MAX_TEXT_BYTES),
         });
-        // The text form, the object form and an envelope-carried value obey one cap.
+        // The text form, the object form and an envelope value obey one cap.
         assert!(Extract::from_text(&oversized.to_string()).is_err());
         assert!(Extract::from_arg(&oversized).is_err());
         assert!(serde_json::from_value::<Extract>(oversized).is_err());
@@ -628,9 +572,8 @@ mod tests {
         assert!(Extract::from_text("not json").is_err());
     }
 
-    /// The transformation asks in ONE user turn carrying both the answer and the schema. Some model
-    /// families refuse a conversation whose first non-system message is not `user`, and a refusal
-    /// here fails open — the feature would silently do nothing on those models.
+    /// The transformation asks in ONE user turn, since some model families refuse a conversation
+    /// whose first non-system message is not `user`.
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn the_transformation_asks_in_one_user_turn() {
@@ -652,8 +595,8 @@ mod tests {
             answer_as_json(Some(&schema), &step, "the whole answer").await,
             r#"{"a":"one"}"#.to_string()
         );
-        // `request_messages` holds each request's messages as `Debug`, joined with NUL — one turn
-        // has no NUL in it, and a quoted string is matched in its escaped form.
+        // `request_messages` holds each request's messages as `Debug`, joined with NUL: one turn
+        // has no NUL in it.
         let messages = fake.request_messages.lock().unwrap();
         let sent = &messages[0];
         assert!(
@@ -672,8 +615,8 @@ mod tests {
         );
     }
 
-    /// The handover's transformation is fail-open: when the answer cannot be turned into JSON the
-    /// whole answer is forwarded unchanged — never lost, and never a failed step.
+    /// The handover's transformation is fail-open: an answer that is not JSON is forwarded
+    /// unchanged.
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_failed_transformation_forwards_the_whole_answer() {
@@ -703,9 +646,8 @@ mod tests {
         );
     }
 
-    /// The transformation runs where the step ran: the model and provider recorded for the step's
-    /// conversation, not the role's configured model and a freshly picked provider. A conversation
-    /// with nothing recorded falls back to the role's model (the test above).
+    /// The transformation runs on the step's recorded model and provider; a conversation with
+    /// nothing recorded falls back to the role's model.
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn the_transformation_runs_on_the_steps_recorded_model_and_provider() {

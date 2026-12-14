@@ -1,11 +1,10 @@
-//! Editor widget tests: buffer, cursor, selection and rendering primitives.
+//! Editor widget tests.
 
 use super::*;
 
 #[test]
 fn test_enter_at_end_of_highlighted_file_no_trailing_newline() {
-    // Enter at the end of a highlighted file with *no* trailing newline — the bug would clamp
-    // the cursor to (line=0, col=0).
+    // Enter at the end of a file with no trailing newline used to clamp the cursor to (0, 0).
     let buf = EditorBuffer::with_text("fn main() {}", Some(HighlightLanguage::Rust));
     assert_eq!(buf.line_count(), 1);
     let content_len = "fn main() {}".chars().count();
@@ -98,8 +97,7 @@ fn test_select_to_duplicate_endpoint_cases() {
             buf.cursor().selection.is_some(),
             "case {name}: first SelectTo"
         );
-        // Repeated SelectTo at the drag endpoint (duplicate CursorMoved) must not collapse an
-        // existing selection.
+        // Repeated SelectTo at the drag endpoint must not collapse an existing selection.
         buf.perform_action(EditorAction::SelectTo {
             line: 0,
             col: end_col,
@@ -114,10 +112,8 @@ fn test_select_to_duplicate_endpoint_cases() {
 
 #[test]
 fn test_masked_render_buffer_builds_dots_without_reborrow() {
-    // Regression for the Settings-page panic: `layout()` called `self.buffer.text()` (re-borrowing
-    // the RefCell via `borrow()`) while the `borrow_buffer_mut()` RefMut was held, panicking on the
-    // masked (password) path with "already mutably borrowed". The masked render path must derive
-    // the text from the already-held RefMut.
+    // Regression: `layout()` re-borrowed the buffer while the RefMut was held, panicking on the
+    // masked path; the masked render path must derive the text from the already-held RefMut.
     let buf = EditorBuffer::with_text("secret\npassword", None);
     let mbuffer = with_font_system(|font_sys| {
         let buffer = buf.borrow_buffer_mut();
@@ -130,8 +126,7 @@ fn test_masked_render_buffer_builds_dots_without_reborrow() {
 
 #[test]
 fn test_masked_render_buffer_single_line_does_not_wrap() {
-    // Password fields are single-line: the masked dots must not wrap (matching the real single-line
-    // layout) — this is the exact widget configuration that triggered the original panic.
+    // The configuration that triggered that panic: the dots must not wrap.
     let buf = EditorBuffer::with_text("hunter2", None);
     let mbuffer = with_font_system(|font_sys| {
         let buffer = buf.borrow_buffer_mut();
@@ -151,8 +146,7 @@ fn test_cursor_follows_focus_state() {
         ..EditorWidgetState::default()
     };
     assert!(field.should_draw_cursor(&focused));
-    // Masked fields still show the caret when focused (the IME `is_active_surface` predicate would
-    // suppress them, but the caret must not be).
+    // Masked fields still show the caret when focused; the IME predicate would suppress it.
     let masked = EditorWidget::new(&buf)
         .single_line(true)
         .masked(true)
@@ -171,8 +165,6 @@ fn test_cursor_follows_focus_state() {
             .ignore_keyboard(true)
             .should_draw_cursor(&EditorWidgetState::default())
     );
-    // A focus-less *non-code* field is not an active surface, so it must not blink its caret
-    // either.
     assert!(
         !EditorWidget::new(&buf)
             .code_mode(false)
@@ -182,10 +174,8 @@ fn test_cursor_follows_focus_state() {
 
 #[test]
 fn mouse_interaction_gated_on_cursor_bounds() {
-    // Regression for modal click-outside-to-close: the editor must report `Text` only while the
-    // cursor is over its own bounds. Reporting it unconditionally makes iced `Stack` levitate the
-    // cursor over a modal's backdrop `mouse_area`, which then bails on the Levitating cursor and
-    // never delivers the click.
+    // Regression for modal click-outside-to-close: `Text` reported unconditionally makes iced
+    // `Stack` levitate the cursor over the backdrop, which then swallows the click.
     let bounds = Rectangle::new(Point::new(10.0, 10.0), Size::new(100.0, 40.0));
 
     let inside = mouse::Cursor::Available(Point::new(50.0, 30.0));

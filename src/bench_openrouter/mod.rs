@@ -1,42 +1,23 @@
 //! `mahbot bench-openrouter` — standalone OpenRouter provider benchmark CLI.
 //!
-//! Dispatched from `main()` BEFORE the instance flock is acquired (like `debug` and
-//! `__grep-engine`), so it runs while an instance holds the storage location. It
-//! never opens a live store: held, it resolves the worker model / provider key
-//! through that instance's debug channel; only when nothing holds it does it read
-//! the config store directly (ReadOnly|NoLock) — `mahbot debug`'s routing — and a
-//! probe that cannot tell refuses instead of opening.
+//! Dispatched from `main()` BEFORE the instance flock is acquired (like `debug`), so it runs while
+//! an instance holds the storage location. It never opens a live store: held, it resolves the
+//! worker model and provider key through that instance's debug channel; only a free location is
+//! opened directly (`ReadOnly|NoLock`), and a probe that cannot tell refuses.
 //!
-//! `--dry-run` runs the full discovery (models catalog, requested-model endpoints,
-//! key envelope) and cost-based provider selection, then emits the canonical plan
-//! JSON with ZERO chat-completions calls and no privacy fetch. The default mode adds
-//! the TTL-ladder executor: one tokio task per selected provider runs the warmup +
-//! ladder rounds against the pinned endpoint, and the run writes report.json /
-//! summary.md / providers.json / manifest.json under
-//! `<output-dir>/bench-openrouter/<run-ts>/` plus a `latest/` mirror. The report
-//! lists, per discovered endpoint, its static price per 1B tokens, the cache-hold
-//! result ("does not cache" / TTL hold bucket / "not measured" / one of the two
-//! truncation forms), whether it was selected for measurement, and whether using it
-//! needs a non-default data-sharing setting.
+//! `--dry-run` runs the full discovery and cost-based selection, then emits the canonical plan JSON
+//! with ZERO chat-completions calls and no privacy fetch. The default mode adds the TTL-ladder
+//! executor — one task per selected provider — and writes the report artifacts under
+//! `<output-dir>/bench-openrouter/<run-ts>/` plus a `latest/` mirror. The report lists, per
+//! discovered endpoint, its static price per 1B tokens, the cache-hold result, whether it was
+//! selected for measurement and whether using it needs a non-default data-sharing setting. A full
+//! ladder sleeps over an hour and a half, so start it detached; [`run::RUN_DEADLINE_MINS`] bounds
+//! it and [`run::OUTER_TIMEOUT`] the process.
 //!
-//! A full default ladder ([`run::DEFAULT_LADDER_SECS`], top rung one hour) sleeps for
-//! the sum of its gaps — well over an hour and a half — plus request overhead, so the
-//! run takes hours of wall clock and is meant to be started detached;
-//! [`run::RUN_DEADLINE_MINS`] bounds it and [`run::OUTER_TIMEOUT`] bounds the process,
-//! with the difference left for a request already in flight when the deadline fires.
-//!
-//! Without `--output-dir` the default is `~/.mahbot/benchmarks/<model-slug>/` — a
-//! per-model folder from the model id ([`model_slug`]) — so parallel runs of
-//! different models never contend for the output lock. `--output-dir` remains an
-//! exact override.
-//!
-//! Exit codes: `0` dry-run success or a full run whose artifacts were written; `1`
-//! hard error (bad key, unaffordable estimate, discovery failure, lock held, write
-//! failure) — a full-run abort still writes the partial report first; `2` usage.
-//!
-//! The harness prompt lives at `src/prompt/bench_openrouter.md` and is loaded
-//! through [`bench_system_prompt`], which enforces the "prompts under src/prompt/"
-//! rule by construction.
+//! Without `--output-dir` the default is `~/.mahbot/benchmarks/<model-slug>/`, so parallel runs of
+//! different models never contend for the output lock. Exit codes: `0` success; `1` hard error (a
+//! full-run abort still writes the partial report); `2` usage. The harness prompt is
+//! `src/prompt/bench_openrouter.md`.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -61,16 +42,13 @@ use crate::bench_openrouter::select::{
     plan_cost, select_providers,
 };
 
-/// Tokens; a provider below this is not benchmarked.
 const MIN_CONTEXT: i64 = 128_000;
 
-/// Warmup rounds per provider: establish the base cache before the ladder.
 const WARMUP_ROUNDS: usize = 2;
 
 const CHARS_PER_TOKEN: f64 = 4.0;
 
-/// Fixed prompt-history growth (tokens) added to the prefix estimate: the conversation grows across
-/// the 2 warmup + N ladder rounds.
+/// Fixed prompt-history growth added to the prefix estimate: the conversation grows across rounds.
 const HISTORY_GROWTH_TOKENS: f64 = 3360.0;
 
 /// A CLI failure: `Usage` → exit 2 (with usage on stderr), `Hard` → exit 1.
@@ -80,10 +58,8 @@ pub(crate) enum CliError {
     Hard(String),
 }
 
-/// `model` is fully resolved at parse time (flag > env `MAHBOT_BENCH_MODEL` >
-/// read-only config-store `worker_model` > `DEFAULT_WORKER_MODEL`); the API key is
-/// resolved later (flag > env > config store, hard error when unconfigured) so its
-/// error path reports cleanly.
+/// `model` is resolved at parse time (flag > env > read-only config `worker_model` > default); the
+/// API key later, so its error path reports cleanly.
 pub(crate) struct BenchOptions {
     pub model: String,
     pub api_key: Option<String>,
@@ -95,7 +71,6 @@ pub(crate) struct BenchOptions {
     pub dry_run: bool,
 }
 
-/// One lowercase hex digit per 4-bit nibble.
 const fn hex_digit(n: u8) -> char {
     match n {
         0..=9 => (b'0' + n) as char,
@@ -103,11 +78,9 @@ const fn hex_digit(n: u8) -> char {
     }
 }
 
-/// A deterministic, path-safe folder name for the default per-model output
-/// directory. Bytes in `[A-Za-z0-9.-]` are kept verbatim, every other byte
-/// (including `/` and `_`) becomes `_` + two lowercase hex digits. The mapping is
-/// injective because `_` is never kept verbatim (a literal `_` becomes `_5f`), so a
-/// slug decodes back unambiguously: `a/b` → `a_2fb`, `a_b` → `a_5fb`, `a-b` → `a-b`.
+/// A deterministic, path-safe folder name for the default output directory. Bytes in
+/// `[A-Za-z0-9.-]` are kept, every other becomes `_` plus two lowercase hex digits — injective,
+/// since `_` is never kept (`a_b` is `a_5fb`, never `a_b`).
 #[must_use]
 fn model_slug(model: &str) -> String {
     let mut slug = String::with_capacity(model.len() + 8);
@@ -167,11 +140,8 @@ fn parse_ladder(s: &str) -> Result<Vec<u64>, CliError> {
 }
 
 impl BenchOptions {
-    /// Manual parsing, mirroring the debug subcommand's style; both `--flag value`
-    /// and `--flag=value` are accepted. The model lookup is this subcommand's first
-    /// store read and runs under `budget` — the command's one read clock
-    /// ([`crate::db::read_limit`]), which the caller started and also hands to the
-    /// later key lookup.
+    /// Manual parsing like the debug subcommand: `--flag value` and `--flag=value`. The model
+    /// lookup is the first store read and runs under `budget`, the command's one read clock.
     pub(crate) fn parse(
         args: &[String],
         budget: &crate::db::read_limit::Budget,
@@ -209,8 +179,8 @@ impl BenchOptions {
                 }
                 "--providers" => {
                     let v = next_value(args, &mut i, inline, "--providers")?;
-                    // An empty list names no tag, so it is no allowlist at all: `--providers ""`
-                    // must not silently exempt the run from the twenty-endpoint ceiling.
+                    // An empty list names no tag, so it is no allowlist: `--providers ""` must not
+                    // exempt the run from the twenty-endpoint ceiling.
                     let tags: Vec<String> = v
                         .split(',')
                         .map(str::trim)
@@ -247,9 +217,8 @@ impl BenchOptions {
             i += 1;
         }
 
-        // Flags are validated BEFORE anything is read: the model resolution can read
-        // the config store (through a running instance), and a usage error must not
-        // wait out a read to say so.
+        // Flags are validated BEFORE anything is read: a usage error must not wait out a store read
+        // to say so.
         if !cap_usd.is_finite() || cap_usd <= 0.0 {
             return Err(CliError::Usage(
                 "--cap-usd must be a positive number".to_string(),
@@ -275,15 +244,13 @@ impl BenchOptions {
     }
 }
 
-/// `--output-dir` is an exact override; omitted, the default is per model
-/// (`~/.mahbot/benchmarks/<model-slug>/`), so parallel runs of different models never
+/// `--output-dir` is an exact override; omitted, the default is per model, so parallel runs never
 /// contend for the output lock.
 fn resolve_output_dir(model: &str, output_dir: Option<PathBuf>) -> Result<PathBuf, CliError> {
     if let Some(dir) = output_dir {
         return Ok(dir);
     }
     let slug = model_slug(model);
-    // The slug must be a folder name every platform can create before it is used as one.
     if let Some(problem) = crate::util::folder_name::folder_name_problem(&slug) {
         return Err(CliError::Usage(format!(
             "model '{model}' gives the benchmark folder name '{slug}', which cannot be a folder \
@@ -295,8 +262,7 @@ fn resolve_output_dir(model: &str, output_dir: Option<PathBuf>) -> Result<PathBu
     Ok(root.join("benchmarks").join(slug))
 }
 
-/// When `--model` was not given: env `MAHBOT_BENCH_MODEL` > read-only config-store
-/// `worker_model` > `DEFAULT_WORKER_MODEL`. Never fails.
+/// When `--model` was not given: env > read-only `worker_model` > default. Never fails.
 fn model_from_env_or_config(budget: &crate::db::read_limit::Budget) -> String {
     if let Ok(m) = std::env::var("MAHBOT_BENCH_MODEL")
         && !m.is_empty()
@@ -320,8 +286,8 @@ fn model_from_env_or_config(budget: &crate::db::read_limit::Budget) -> String {
     crate::config::DEFAULT_WORKER_MODEL.to_string()
 }
 
-/// `--api-key` > `MAHBOT_BENCH_API_KEY` > `OPENROUTER_API_KEY` > read-only
-/// config-store `provider_key` > hard error. Returns the key and its source label.
+/// `--api-key` > `MAHBOT_BENCH_API_KEY` > `OPENROUTER_API_KEY` > read-only `provider_key` > hard
+/// error; returns the key and its source.
 fn resolve_key(
     opts: &BenchOptions,
     budget: &crate::db::read_limit::Budget,
@@ -356,16 +322,11 @@ fn resolve_key(
 
 /// Read one `config_kv` value from the live config store, read-only.
 ///
-/// A store is never opened while an instance holds the storage location:
-/// [`Held`](InstanceLockState::Held) routes the lookup through the debug IPC
-/// endpoint (the query-only guard `mahbot debug` uses), [`Unknown`](InstanceLockState::Unknown)
-/// refuses instead of opening, and only a definitively [`Free`](InstanceLockState::Free)
-/// location is opened directly with `ReadOnly|NoLock`.
-///
-/// Any failure — unreadable store, refused probe, unreachable channel — degrades to
-/// `None` rather than failing the run, but never silently: the log is not live this
-/// early, so the failure and the `fallback` go to stderr. A not-yet-created config
-/// store is `Ok(None)`, not a failure.
+/// A store is never opened while an instance holds the location: `Held` routes the lookup through
+/// the debug IPC guard, `Unknown` refuses, and only a `Free` location is opened with
+/// `ReadOnly|NoLock`. Any failure degrades to `None` rather than failing the run, but never
+/// silently: the log is not live this early, so the failure and `fallback` go to stderr. A missing
+/// store is `Ok(None)`.
 fn read_config_kv(
     storage_root: &Path,
     budget: &crate::db::read_limit::Budget,
@@ -389,16 +350,12 @@ fn read_config_kv_inner(
     budget: &crate::db::read_limit::Budget,
     key: &str,
 ) -> anyhow::Result<Option<String>> {
-    // In the consolidated layout the config store lives in the single domain
-    // database; a missing consolidated file means no config store yet.
     let db_path = crate::db::store_db_path(storage_root, "config");
     if !db_path.exists() {
         return Ok(None);
     }
     match crate::util::lock::instance_lock_state_settled(storage_root) {
         InstanceLockState::Held => {
-            // The process-ending half of the read limit, armed for the whole exchange
-            // — the channel client carries no watchdog itself.
             let read = crate::db::read_limit::Read::over_channel("config", budget);
             let _watchdog = read.arm()?;
             let req = crate::db::ipc::IpcRequest {
@@ -427,8 +384,6 @@ fn read_config_kv_inner(
     }
 }
 
-/// Directly from a store file; callers guarantee `db_path` exists, so this does not
-/// re-check — a missing file degrades to `Ok(None)` in [`read_config_kv_inner`].
 fn read_config_kv_file(
     db_path: &Path,
     budget: &crate::db::read_limit::Budget,
@@ -442,10 +397,10 @@ fn read_config_kv_file(
     read_config_value(&conn, &io, key, read)
 }
 
-/// Asks the budget as every step comes back, so neither a row nor a "no such key" is
-/// reported past the limit; the caller's `Read::arm` keeps the first step off a spent
-/// budget. Kept apart from the open so a check can drive it against a store and a
-/// budget of its own — this lookup cannot be made to cross a limit by waiting.
+/// Asks the budget as every step comes back, so neither a row nor a "no such key" is reported past
+/// the limit; the caller's `Read::arm` keeps the first step off a spent budget. Kept apart from the
+/// open so a check can drive it on its own store — this lookup cannot be made to cross a limit by
+/// waiting.
 fn read_config_value(
     conn: &std::sync::Arc<turso::core::Connection>,
     io: &std::sync::Arc<dyn turso::core::IO>,
@@ -494,9 +449,8 @@ fn read_config_value(
     }
 }
 
-/// Full `bench-openrouter` CLI entry. Called from `main()` on a current-thread runtime, before the
-/// instance flock is acquired. `-h`/`--help` prints usage to stdout and exits 0; usage errors print
-/// usage to stderr and exit 2; hard errors exit 1; a successful dry-run exits 0.
+/// Full CLI entry, called from `main()` before the flock is acquired: `-h` prints usage to stdout
+/// and exits 0, usage errors print it to stderr and exit 2, hard errors exit 1.
 pub async fn run_cli() -> i32 {
     let args: Vec<String> = std::env::args().skip(2).collect();
 
@@ -508,8 +462,6 @@ pub async fn run_cli() -> i32 {
         return 0;
     }
 
-    // The command's read clock, spent by both config lookups — the model resolution
-    // inside `parse` and the key resolution in the preamble.
     let budget = crate::db::read_limit::Budget::start();
     let opts = match BenchOptions::parse(&args, &budget) {
         Ok(o) => o,
@@ -523,9 +475,8 @@ pub async fn run_cli() -> i32 {
     }
 }
 
-/// Shared by `--help` (stdout) and usage errors (stderr). Built rather than a constant
-/// so the read-limit knob and the default ladder are printed from their own definitions and
-/// cannot drift from what the run uses.
+/// Shared by `--help` and usage errors. Built rather than a constant so the read-limit knob and the
+/// ladder print from their own definitions.
 fn usage() -> String {
     let knob = crate::db::read_limit::ENV;
     let ladder: Vec<String> = run::DEFAULT_LADDER_SECS
@@ -612,17 +563,15 @@ the streaming probe, and the /generation audit.
     )
 }
 
-/// The requested model resolved against the discovery catalog. One lookup serves the plan's
-/// `model` block, the run's request parameters and the privacy page, so no two of them can read a
-/// different entry.
+/// The requested model resolved against the discovery catalog: one lookup serves the plan, the run
+/// and the privacy page.
 pub(crate) struct ResolvedModel {
-    /// The catalog id the requested model matched, or the requested id when the catalog has none.
     pub id: String,
     pub canonical_slug: Option<String>,
     pub name: Option<String>,
     pub context_length: Option<i64>,
-    /// The reasoning effort the run requests: the LAST (lowest) supported effort, or `"low"` for a
-    /// model advertising reasoning without a supported-efforts list.
+    /// The effort the run requests: the LAST supported one, or `"low"` for a model advertising
+    /// reasoning without a list.
     pub reasoning_effort_used: Option<String>,
     pub supports_tools: bool,
     pub supports_tool_choice: bool,
@@ -652,15 +601,12 @@ impl ResolvedModel {
         }
     }
 
-    /// The identifier the model page is fetched from: the canonical slug when the catalog names
-    /// one, else the resolved id.
     fn page_id(&self) -> &str {
         self.canonical_slug.as_deref().unwrap_or(&self.id)
     }
 }
 
-/// Per-endpoint cost estimate + health classification, the estimate flags, the
-/// selection decisions, and the plan cost (total estimate + per-provider guard).
+/// Per-endpoint estimate and health, the flags, the selection decisions and the plan cost.
 pub(crate) struct SelectionBundle {
     inputs: Vec<SelectionInput>,
     flags: Vec<Vec<String>>,
@@ -669,8 +615,6 @@ pub(crate) struct SelectionBundle {
     per_provider_guard: f64,
 }
 
-/// Build the selection bundle: per-endpoint cost estimate + health classification → selection
-/// decisions → plan cost.
 fn build_selection(opts: &BenchOptions, snapshot: &DiscoverySnapshot) -> SelectionBundle {
     let rounds = rounds_per_provider(&opts.ladder_secs);
     let total_tokens = total_tokens_estimate(opts.prefix_chars, rounds);
@@ -703,8 +647,6 @@ fn build_selection(opts: &BenchOptions, snapshot: &DiscoverySnapshot) -> Selecti
     }
 }
 
-/// Everything the dry-run plan and the full-run executor need from the shared preamble: resolved
-/// key, discovery snapshot, resolved model, and selection.
 struct RunPreamble {
     key: String,
     key_source: &'static str,
@@ -713,8 +655,6 @@ struct RunPreamble {
     bundle: SelectionBundle,
 }
 
-/// Key resolution → discovery → model resolution → selection → affordability preflight.
-/// Returns the hard/usage error the callers turn into an exit code.
 async fn run_preamble(
     opts: &BenchOptions,
     budget: &crate::db::read_limit::Budget,
@@ -738,7 +678,6 @@ async fn run_preamble(
     })
 }
 
-/// Print a CLI error the way run_cli does, and return its exit code.
 fn cli_error_exit(e: CliError) -> i32 {
     match e {
         CliError::Usage(msg) => {
@@ -753,8 +692,8 @@ fn cli_error_exit(e: CliError) -> i32 {
     }
 }
 
-/// `Some` with a hard-fail message when the estimate exceeds the remaining key limit,
-/// `None` otherwise; warns on stderr (non-fatal) above 25% of the remaining limit.
+/// `Some` with a hard-fail message when the estimate exceeds the key limit; warns above 25% of what
+/// remains.
 fn affordability_preflight(snapshot: &DiscoverySnapshot, total_est: f64) -> Option<String> {
     let remaining = snapshot.key.limit_remaining?;
     if total_est > remaining {
@@ -770,8 +709,6 @@ fn affordability_preflight(snapshot: &DiscoverySnapshot, total_est: f64) -> Opti
     None
 }
 
-/// Discovery → selection → plan JSON to stdout; never a chat-completions call, and
-/// the resolved API key is never echoed.
 async fn dry_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -> i32 {
     let preamble = match run_preamble(opts, budget).await {
         Ok(p) => p,
@@ -798,15 +735,13 @@ async fn dry_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) ->
     0
 }
 
-/// The full-run executor: discovery + selection → one task per selected provider (staggered) →
-/// TTL-ladder rounds → report artifacts.
-///
-/// `0` when the artifacts were written and the run was not aborted at run level; `1`
-/// on a hard failure or a run-level abort (spend cap / outer deadline / auth /
-/// quota) — the partial report is still written first. `2` is not used here.
+/// The full-run executor: discovery and selection → one task per selected provider → TTL-ladder
+/// rounds → artifacts. `0` when they were written and the run was not aborted at run level; `1` on
+/// a hard failure or a run-level abort (spend cap / deadline / auth / quota), the partial report
+/// still written first; `2` is not used here.
 ///
 /// The run log gains one `bench [tag] stopped: …` line per endpoint that stops before its ladder
-/// ends ([`run::StopLine`]); a panicked task keeps its untagged warning and gains that line.
+/// ends ([`run::StopLine`]).
 // One long sequential orchestration; splitting it would obscure the step ordering.
 #[expect(clippy::too_many_lines)]
 async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -> i32 {
@@ -824,8 +759,6 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
         bundle,
     } = preamble;
 
-    // A run with nothing to measure exits before the lock, the privacy fetch and the output
-    // directory: it would spend up to the page timeout on artifacts it can never write.
     let selected: Vec<usize> = bundle
         .decisions
         .iter()
@@ -849,9 +782,9 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
         }
     };
 
-    // The privacy fetch runs once, after discovery and before the run starts, so every artifact
-    // written on any exit path already carries a privacy source value. It is fail-soft: a dead or
-    // reshaped page yields the explicit unavailable snapshot, never a failed run.
+    // The privacy fetch runs once, after discovery and before the run, so every artifact on any
+    // exit path carries a privacy source. It is fail-soft: a dead page yields the unavailable
+    // snapshot.
     let endpoint_tags: Vec<String> = snapshot
         .endpoints
         .data
@@ -897,8 +830,8 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
         let ladder = opts.ladder_secs.clone();
         let ctx = std::sync::Arc::clone(&ctx);
         tasks.spawn(async move {
-            // Covers the whole endpoint task — the stagger wait included — so an endpoint whose
-            // task dies without a result still says so, at the moment it dies.
+            // Covers the whole endpoint task, stagger wait included, so a task that dies without a
+            // result still says so.
             let mut stop_line = run::StopLine::new(endpoint.tag.clone());
             let stagger =
                 Duration::from_millis(u64::try_from(200 * idx).unwrap_or(u64::MAX).min(1000));
@@ -1026,7 +959,7 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
     exit_code
 }
 
-/// All inputs the plan builder needs (bundled so `build_plan` is pure and testable without I/O).
+/// All inputs `build_plan` needs, bundled so it stays pure and testable without I/O.
 pub(crate) struct PlanData<'a> {
     pub opts: &'a BenchOptions,
     pub snapshot: &'a DiscoverySnapshot,
@@ -1035,16 +968,15 @@ pub(crate) struct PlanData<'a> {
     pub bundle: &'a SelectionBundle,
 }
 
-/// 2 warmup rounds (no gap) + one ladder round per entry plus one: the ladder lists
-/// inactivity GAPS between rounds, so a gap list of N entries makes [`WARMUP_ROUNDS`] + N + 1
+/// 2 warmup rounds plus one per ladder entry plus one: the ladder lists GAPS, so N gaps make N + 1
 /// requests.
 #[must_use]
 pub(crate) fn rounds_per_provider(ladder_secs: &[u64]) -> usize {
     WARMUP_ROUNDS + ladder_secs.len() + 1
 }
 
-/// Total tokens per provider for the cost estimate: the prefix-size estimate (`prefix_chars /
-/// chars-per-token`) across all rounds, plus the fixed prompt-history growth.
+/// Total tokens per provider: the prefix estimate across all rounds, plus the fixed prompt-history
+/// growth.
 #[must_use]
 #[expect(clippy::cast_precision_loss)] // usize→f64 exact below 2^53; estimate math
 pub(crate) fn total_tokens_estimate(prefix_chars: usize, rounds: usize) -> f64 {
@@ -1068,9 +1000,8 @@ pub(crate) fn build_plan(data: &PlanData<'_>) -> serde_json::Value {
         .filter(|d| matches!(d.reason, Some(ExclusionReason::Padding)))
         .count();
     let healthy_count = decisions.iter().filter(|d| d.is_healthy()).count();
-    // Endpoints the allowlist matches, not allowlist entries: a repeated tag is one endpoint.
-    // `BenchOptions::parse` already turned an empty `--providers` into `None`, so an allowlist
-    // here always names something.
+    // Endpoints the allowlist matches, not entries: a repeated tag is one endpoint. An empty
+    // `--providers` was already turned into `None`.
     let allowlist_matches = opts.providers.as_ref().map(|tags| {
         inputs
             .iter()
@@ -1141,8 +1072,7 @@ pub(crate) fn build_plan(data: &PlanData<'_>) -> serde_json::Value {
     })
 }
 
-/// Selected providers first, sorted by estimated cost ascending; unselected ones keep
-/// input order.
+/// Selected first by estimated cost ascending; unselected keep input order (stable sort).
 fn provider_entries(
     endpoints: &[EndpointInfo],
     decisions: &[SelectionDecision],
@@ -1165,8 +1095,6 @@ fn provider_entries(
         .map(|&i| {
             let ep = &endpoints[i];
             let decision = &decisions[i];
-            // The ExclusionReason's own text when recorded (e.g. "padding (expected to
-            // fail)"), otherwise "selected"/"not selected".
             let selection_reason = decision.reason_text();
             json!({
                 "tag": ep.tag,
@@ -1185,8 +1113,8 @@ fn provider_entries(
         .collect()
 }
 
-/// Loaded from the embedded asset so the "prompts live under src/prompt/" rule holds
-/// by construction. Sent by the full-run executor; the dry run never sends it.
+/// Loaded from the embedded asset, so the "prompts live under src/prompt/" rule holds. Sent only by
+/// the full run.
 #[must_use]
 pub(crate) fn bench_system_prompt() -> String {
     crate::prompt::load_prompt("bench_openrouter.md")
@@ -1196,17 +1124,16 @@ pub(crate) fn bench_system_prompt() -> String {
 mod tests {
     use super::*;
 
-    /// The verdict covers a step that yields NOTHING as well as one that yields a
-    /// row: with the budget spent, a lookup of an absent key is the limit's failure,
-    /// never "no key configured". The budget is spent rather than reached because this
-    /// probe cannot be made to cross a limit by waiting, and it is held for this thread
-    /// alone ([`crate::db::read_limit::HeldLimit`]).
+    /// The verdict covers a step that yields NOTHING as well as one that yields a row: with the
+    /// budget spent, a lookup of an absent key is the limit's failure, never "no key configured".
+    /// The budget is spent rather than reached (this probe cannot cross a limit by waiting) and
+    /// held for this thread alone ([`crate::db::read_limit::HeldLimit`]).
     #[tokio::test]
     async fn a_spent_budget_fails_the_config_reads_no_row_path() {
         let _held = crate::db::read_limit::HeldLimit::ms(0);
         let (store, dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
-        // The read-only open below is a second opener of this file, so the fixture's
-        // own connection closes first. No key is set, so the lookup ends on the no-row path.
+        // The read-only open below is a second opener, so the fixture's connection closes first. No
+        // key is set, so the lookup ends on the no-row path.
         drop(store);
         let db_path = crate::db::store_db_path(dir.path(), "config");
         let (io, db) =
@@ -1229,7 +1156,6 @@ mod tests {
         );
     }
 
-    /// Synthetic: no HTTP, no DBs.
     fn test_snapshot() -> DiscoverySnapshot {
         let models = serde_json::json!({"data": [{
             "id": "acme/model-1",
@@ -1271,8 +1197,7 @@ mod tests {
             model: "acme/model-1".to_string(),
             api_key: Some("sk-or-secret-key".to_string()),
             cap_usd: 2.0,
-            // The production default ladder, so the request count comes from
-            // `rounds_per_provider` rather than a fixture.
+            // The production default ladder, so the count comes from `rounds_per_provider`.
             ladder_secs: run::DEFAULT_LADDER_SECS.to_vec(),
             providers: None,
             prefix_chars: 64_000,
@@ -1281,8 +1206,7 @@ mod tests {
         }
     }
 
-    /// Build the plan the way `dry_run` does, so a test never assembles `PlanData` by hand. Uses
-    /// the real shared [`build_selection`], so the test exercises the production path.
+    /// Build the plan the way `dry_run` does, through the real [`build_selection`].
     fn plan_for(opts: &BenchOptions, snapshot: &DiscoverySnapshot) -> serde_json::Value {
         let bundle = build_selection(opts, snapshot);
         let model = ResolvedModel::resolve(snapshot, &opts.model);
@@ -1324,7 +1248,6 @@ mod tests {
             Err(CliError::Usage(_))
         ));
 
-        // Usage, so no run derives a folder the platform cannot create.
         for model in [".", "..", "NUL", "acme/."] {
             assert!(
                 matches!(
@@ -1336,8 +1259,7 @@ mod tests {
         }
     }
 
-    /// A snapshot with `n` identical healthy endpoints: equal prices, so no cost outlier and the
-    /// count rule alone decides the selection.
+    /// `n` identical healthy endpoints: equal prices, so the count rule alone decides.
     fn snapshot_with(n: usize) -> DiscoverySnapshot {
         let endpoints: Vec<serde_json::Value> = (0..n)
             .map(|i| {
@@ -1364,9 +1286,8 @@ mod tests {
         snapshot
     }
 
-    /// The plan's selection follows the same capped rule as the run, and its per-endpoint entry
-    /// uses the report's price name and per-1B scale — a plan cannot advertise a target the run
-    /// would not use, and it carries no privacy field (it performs no privacy fetch).
+    /// The plan follows the same capped rule as the run and uses the report's price name and per-1B
+    /// scale, so it cannot advertise a target the run would not use; it carries no privacy field.
     #[test]
     fn plan_selection_is_capped_and_priced_per_billion() {
         let opts = test_options();
@@ -1386,7 +1307,6 @@ mod tests {
         assert_eq!(entry["static_price_usd_per_1b"], 296.0);
         assert!(entry.get("static_price_usd_per_m").is_none());
 
-        // No privacy fetch, so no privacy field anywhere in the plan.
         for key in ["privacy", "privacy_source"] {
             assert!(plan.get(key).is_none(), "the plan carries no {key}");
         }
@@ -1395,9 +1315,8 @@ mod tests {
         }
     }
 
-    /// The plan's allowlist branch: an explicit allowlist keeps the 80% rule without the ceiling,
-    /// so the plan states the count the run will use. An empty `--providers` is no allowlist
-    /// (parse normalizes it), so the ceiling stays on.
+    /// An explicit allowlist keeps the 80% rule without the ceiling; an empty `--providers` is no
+    /// allowlist, so the ceiling stays.
     #[test]
     fn plan_allowlist_keeps_the_count_rule_without_the_ceiling() {
         let snapshot = snapshot_with(30);
@@ -1410,15 +1329,13 @@ mod tests {
         assert_eq!(plan["selection"]["target_count"], 24);
         assert_eq!(plan["selection"]["selected_count"], 24);
 
-        // The same pool with no allowlist is capped.
         opts.providers = None;
         let plan = plan_for(&opts, &snapshot);
         assert_eq!(plan["selection"]["target_count"], 20);
         assert_eq!(plan["selection"]["selected_count"], 20);
     }
 
-    /// An empty `--providers` names no tag, so it is no allowlist — otherwise it would silently
-    /// exempt the run from the twenty-endpoint ceiling.
+    /// An empty `--providers` names no tag, so it is no allowlist.
     #[test]
     fn an_empty_provider_list_is_no_allowlist() {
         let budget = crate::db::read_limit::Budget::start();

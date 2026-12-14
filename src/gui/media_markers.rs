@@ -1,47 +1,20 @@
-//! Pre-processing for media markers in chat content.
-//!
-//! A body is split into the two blocks a bubble draws — its attachments and its text — because
-//! iced's markdown parser drains every accumulated inline span into an `Image` item's `alt`, so a
-//! picture drawn *inside* a paragraph swallows the text beside it. Extracting at render time means
-//! already-stored history and transcripts render correctly too; nothing about the stored content
-//! changes, and the text that reaches `markdown::parse()` never carries a picture.
-//!
-//! What each marker draws: `[IMAGE:…]` and `![alt](url)` the picture (a `data:` URI or a local
-//! file draws; a remote, undecodable, missing or oversized target shows its `🖼️` label instead —
-//! never raw base64, never a blank), and inside code the source stays visible as written;
-//! `[AUDIO:…]`/`[VIDEO:…]`/`[FILE:…]` an emoji plus the file name, whose click reveals the file in
-//! the OS file manager; `[Audio transcription of …]`/`[Video transcription of …]` (legacy persisted
-//! forms) an emoji plus the transcribed text; `[Saved image: …]` nothing (the image renders from its
-//! data-URI marker); `[Saved video: …]`/`[Saved audio: …]` the clip's or recording's name, labelled
-//! exactly as its own marker is (there is no separate video or audio renderer).
-//!
-//! # When a marker is an attachment
-//!
-//! One rule decides it, in every message and for every kind: a marker becomes an attachment if
-//! and only if its target is a reference — a path, an address or an inline payload, as
-//! [`media_target::resolve_marker_target`] (the authority a transport's delivery uses too) classifies
-//! it. An address counts in any scheme casing: [`referenced_target`] canonicalises it first,
-//! because the resolver reads a scheme as written. Prose that merely mentions the syntax — a bare
-//! word, `<path in your workspace>` — stays text, and so do a malformed address and one of a
-//! scheme the product cannot show. A reference stays one when its file is gone: the row draws and
-//! a click behaves like any missing file (a bare word is a reference only while a workspace file
-//! of that name is — the resolver's existence probe, not a display decision). A local reference
-//! one clearly-misspelled directory away from an existing file shows that file, the repair
-//! delivery applies too ([`media_target::repaired_local_target`]). Only a reference
-//! that cannot be attached *as that kind* becomes a [`media_target::marker_refusal`] notice.
-//!
-//! # Canonical marker pattern
-//!
-//! `[KIND:path]` is defined by the [`MediaMarkerKind`] enum in `src/channels/contract.rs`, from
-//! which [`MEDIA_MARKER_RE`] is generated — **the single source of truth** for every marker kind,
-//! in any casing. This module uses the shared regex and [`parse_media_marker`] so a new kind
-//! propagates here and to `enrichment.rs`, `agent.rs` and `compatible.rs` without per-kind regexes.
-//!
-//! # Clickable file markers
-//!
-//! A file attachment is a label row, not a link: no colour, no underline, only a click reveals its
-//! target. The click travels as a `mahbot-file:` URI ([`file_link_target`] takes it apart,
-//! [`reveal_file_marker`] opens it), so both surfaces link a row the way they link a URL.
+//! Pre-processing for media markers in chat content. A body is split into the two blocks a bubble
+//! draws — its attachments and its text — because iced's markdown parser drains every accumulated
+//! inline span into an `Image` item's `alt`, so a picture drawn *inside* a paragraph swallows the
+//! text beside it. Extracting at render time means stored history renders correctly too, and the
+//! text that reaches `markdown::parse()` never carries a picture. One rule decides what is an
+//! attachment, for every message and kind: a marker becomes one if and only if its target is a
+//! reference — a path, an address or an inline payload, as [`media_target::resolve_marker_target`]
+//! (the authority a transport's delivery uses too) classifies it. An address counts in any scheme
+//! casing, because [`referenced_target`] canonicalises it first. Prose that merely mentions the
+//! syntax stays text. A reference stays one when its file is gone — the row draws and a click
+//! behaves like any missing file — while a bare word is one only while a workspace file of that
+//! name is. Only a reference that cannot be attached *as that kind* becomes a
+//! [`media_target::marker_refusal`] notice. `[KIND:path]` is defined by [`MediaMarkerKind`] in
+//! `src/channels/contract.rs`, from which [`MEDIA_MARKER_RE`] is generated — the single source of
+//! truth for every kind, in any casing — so a new kind propagates here and to the other surfaces
+//! without per-kind regexes. A file attachment is a label row, not a link: the click travels as a
+//! `mahbot-file:` URI ([`file_link_target`] takes it apart, [`reveal_file_marker`] opens it).
 
 use iced::widget::{Column, image, markdown, text};
 use iced::{ContentFit, Element, Length};
@@ -62,12 +35,9 @@ use crate::util::{UnwrapPoison, file_name_or_path};
 /// The `image` crate, aliased because `image` here is iced's widget module.
 use ::image as image_crate;
 
-/// One attachment a rendered body carries, in body order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MediaAttachment {
-    /// The picture to draw (a `data:` URI, a local path — absolute once a
-    /// workspace resolves it — or a remote address, which only ever shows its label); `None` for
-    /// a named file (audio, video, document) and for a picture whose payload is gone.
+    /// The picture to draw, or `None` for a named file and for a picture whose payload is gone.
     pub image: Option<String>,
     /// How a plain-text rendition names it — `🖼️ image`, `🎵 song.mp3`, `🎬 Video: clip.mp4`.
     pub label: String,
@@ -80,8 +50,7 @@ pub(crate) struct Preprocessed {
 }
 
 impl Preprocessed {
-    /// The body as plain text: one line per attachment (its label), then the text — the order it
-    /// is drawn in. Used by the Sessions collapse measurement.
+    /// The body as plain text: one line per attachment, then the text, in the order it is drawn.
     #[must_use]
     pub fn display_text(&self) -> String {
         let mut out = self
@@ -101,12 +70,9 @@ impl Preprocessed {
 }
 
 /// Pre-process a content string into the text to parse and the attachments the text no longer
-/// carries. One ordered pass, so the attachments come out in body order, whichever source wrote
-/// each one. `workspace` is the root relative marker targets name a file in; `None` leaves each
-/// target to the module's rule as written.
+/// carries, in body order. `workspace` is the root relative marker targets name a file in.
 pub(crate) fn preprocess(content: &str, workspace: Option<&Path>) -> Preprocessed {
-    // Order matters: the transcription annotations contain the words "Audio" and "Video", which
-    // overlap the raw `[AUDIO:...]`/`[VIDEO:...]` patterns. Handle them first.
+    // Order matters: the transcription annotations contain the words "Audio" and "Video".
     let s = replace_saved_annotations(&replace_transcription(content));
     if !MEDIA_MARKER_RE.is_match(&s) && !s.contains("![") {
         return Preprocessed {
@@ -120,10 +86,8 @@ pub(crate) fn preprocess(content: &str, workspace: Option<&Path>) -> Preprocesse
     apply_edits(&s, edits)
 }
 
-/// Parse a chat body for display: extract its markers into attachments, escape the
-/// HTML-classified regions so angle-bracket text renders literally, turn soft breaks into hard
-/// ones, and parse what is left. Both chat surfaces run exactly this pipeline, and the order is
-/// load-bearing: markers are extracted before the escape and the break pass.
+/// Parse a chat body for display: extract its markers, escape the HTML-classified regions, turn
+/// soft breaks into hard ones and parse what is left. Both chat surfaces run exactly this pipeline.
 pub(crate) fn parse_body(
     content: &str,
     workspace: Option<&Path>,
@@ -137,10 +101,8 @@ pub(crate) fn parse_body(
     )
 }
 
-/// `[Audio transcription of {filename}]: {text}` → 🔊, `[Video transcription of …]` → 🎬. Both are
-/// legacy annotations: only rows persisted before media understanding reached the timeline carry
-/// them, so the markers stay rendered rather than showing those old rows as raw text. Only the
-/// annotation header is replaced.
+/// `[Audio transcription of …]` → 🔊, `[Video transcription of …]` → 🎬. Only rows persisted before
+/// media understanding reached the timeline carry them, so they stay rendered rather than raw.
 fn replace_transcription(s: &str) -> String {
     static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\[(Audio|Video) transcription of [^\]]+\]:\s*")
@@ -155,8 +117,7 @@ fn replace_transcription(s: &str) -> String {
     .to_string()
 }
 
-/// The display form of one marker under the module's one rule: the replacement it becomes, or
-/// `None` when its target is prose and stays as written.
+/// The display form of one marker under the module's one rule.
 fn render_marker(kind: MediaMarkerKind, target: &str, roots: &[PathBuf]) -> Option<Replacement> {
     let target = referenced_target(target)?;
     match media_target::resolve_marker_target(&target, roots) {
@@ -178,8 +139,7 @@ fn render_marker(kind: MediaMarkerKind, target: &str, roots: &[PathBuf]) -> Opti
             }
         }),
         MarkerTarget::Local(path) => {
-            // The one repair delivery applies too, so a repaired marker shows the file it meant
-            // instead of a row pointing at a path that is not there.
+            // The one repair delivery applies too, so a repaired marker shows the file it meant.
             let path = media_target::repaired_local_target(&path).unwrap_or(path);
             Some(Replacement::Attachment(delivered_marker(
                 kind,
@@ -190,10 +150,8 @@ fn render_marker(kind: MediaMarkerKind, target: &str, roots: &[PathBuf]) -> Opti
     }
 }
 
-/// The target as this layer classifies it, or `None` when it names no reference. The resolver
-/// reads a scheme exactly as written, so the address reading is settled here: a scheme-written
-/// target is the address it spells, never a path, while one that is not a well-formed http(s)
-/// address names nothing — and an empty target names nothing either.
+/// The target as this layer classifies it, or `None` when it names no reference: a scheme-written
+/// target is the address it spells, never a path, and a malformed address names nothing.
 fn referenced_target(target: &str) -> Option<Cow<'_, str>> {
     let target = target.trim();
     if target.is_empty() {
@@ -211,9 +169,8 @@ fn referenced_target(target: &str) -> Option<Cow<'_, str>> {
     media_target::is_valid_remote_url(&canonical).then_some(canonical)
 }
 
-/// The scheme `target` is written with — `HTTPS://example.com/x.png` → `HTTPS`. A `://` further
-/// into the target belongs to it, and only an RFC-valid scheme passes, so a `data:` payload
-/// holding one is never read as an address.
+/// The scheme `target` is written with, if it is RFC-valid, so a `data:` payload holding `://` is
+/// not one.
 fn scheme_of(target: &str) -> Option<&str> {
     let (scheme, _) = target.split_once("://")?;
     let mut chars = scheme.chars();
@@ -222,8 +179,6 @@ fn scheme_of(target: &str) -> Option<&str> {
     .then_some(scheme)
 }
 
-/// The attachment a marker naming a reference becomes. `resolved` is what the thing is reached by
-/// when that differs from the written target (a local target's absolute path).
 fn delivered_marker(
     kind: MediaMarkerKind,
     target: &str,
@@ -245,8 +200,6 @@ fn delivered_marker(
     }
 }
 
-/// The attachment a picture becomes: `image` is what the renderer draws, while the label names it
-/// by file name — or generically, because an inline payload has no name.
 fn picture_attachment(image: &str, label_target: Option<&str>) -> MediaAttachment {
     let stripped = image.starts_with(crate::util::DATA_URI_OMITTED_PREFIX);
     MediaAttachment {
@@ -260,8 +213,7 @@ fn picture_attachment(image: &str, label_target: Option<&str>) -> MediaAttachmen
     }
 }
 
-/// The label a delivered `AUDIO`/`VIDEO` marker shows: neither has an inline player, so the file
-/// is named rather than played.
+/// The label a delivered `AUDIO`/`VIDEO` marker shows — no inline player, so the file is named.
 fn media_label(kind: MediaMarkerKind, target: &str) -> String {
     match kind {
         MediaMarkerKind::Audio => format!("🎵 {}", file_name_or_path(target)),
@@ -269,18 +221,12 @@ fn media_label(kind: MediaMarkerKind, target: &str) -> String {
     }
 }
 
-/// Handle the `[Saved <kind>: path]` upload annotations produced by the channel enrichment layer.
-/// They are **not** `[KIND:path]` markers.
-///
-/// `[Saved image: path]` is stripped entirely: the image already renders from its `[IMAGE:data:…]`
-/// marker. `[Saved video: path]` becomes `🎬 Video: filename` and `[Saved audio: path]`
-/// `🎵 filename`, the same labels their own markers show: there is **no** separate video or audio
-/// renderer, so stripping them would hide the file. A recording's line is model-facing when a
-/// transcript is under it (the owner's bubble carries the transcript), and reaches the bubble
-/// when it is the whole annotation — a recording that could not be transcribed.
+/// Handle the `[Saved <kind>: path]` upload annotations from the channel enrichment layer — **not**
+/// `[KIND:path]` markers. `[Saved image: path]` is stripped (the image renders from its
+/// `[IMAGE:data:…]` marker) while the video and audio forms become the labels their own markers
+/// show, since there is no separate renderer for them.
 fn replace_saved_annotations(s: &str) -> String {
-    // `\n*` eats the blank-line separator enrichment inserts before the trailing image annotation
-    // so no stray whitespace remains.
+    // `\n*` eats the blank-line separator enrichment inserts before the trailing image annotation.
     static SAVED_IMAGE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\n*\[Saved image: [^\]]*\]")
             .expect("saved image annotation regex must compile")
@@ -316,17 +262,12 @@ struct Edit {
 
 enum Replacement {
     Text(String),
-    /// The attachment the range becomes: it leaves the text and is drawn in the body's
-    /// attachment group instead.
     Attachment(MediaAttachment),
 }
 
 /// The desktop's share of the one [`crate::util::markdown::scan`] pass: its code regions, where
-/// marker syntax is source, and the edits its markdown pictures become.
-///
-/// An agent writes `![alt](url)` directly, and the parser would draw it as an `Image` item that
-/// swallows the text collected before it, so it leaves the text here too. A picture needs no code
-/// check: this same scan is the render's.
+/// marker syntax is source, and the edits its markdown pictures become — an `Image` item would
+/// swallow the text collected before it.
 fn scan(text: &str) -> (Vec<Range<usize>>, Vec<Edit>) {
     let markdown = crate::util::markdown::scan(text);
     let pictures = markdown
@@ -334,8 +275,8 @@ fn scan(text: &str) -> (Vec<Range<usize>>, Vec<Edit>) {
         .into_iter()
         .map(|(range, dest)| {
             let dest = dest.trim();
-            // A picture with no destination can never draw and would still reach the parser as
-            // an `Image` item, so its source goes without an attachment.
+            // A picture with no destination can never draw, so its source goes without an
+            // attachment.
             let replacement = if dest.is_empty() {
                 Replacement::Text(String::new())
             } else {
@@ -347,11 +288,7 @@ fn scan(text: &str) -> (Vec<Range<usize>>, Vec<Edit>) {
     (markdown.code, pictures)
 }
 
-/// The edits the body's `[KIND:…]` markers become, in body order, through the canonical
-/// [`MEDIA_MARKER_RE`].
-///
-/// A reference becomes an attachment and contributes nothing to the text; a refusal notice and a
-/// marker left as written keep their place. A marker inside code is source, so it stays too.
+/// The edits the body's `[KIND:…]` markers become, in body order; a marker inside code is source.
 fn marker_edits(text: &str, workspace: Option<&Path>, code: &[Range<usize>]) -> Vec<Edit> {
     let roots: Vec<PathBuf> = workspace.map(Path::to_path_buf).into_iter().collect();
     let mut edits = Vec::new();
@@ -372,8 +309,7 @@ fn marker_edits(text: &str, workspace: Option<&Path>, code: &[Range<usize>]) -> 
     edits
 }
 
-/// Apply the edits, sorted by where they begin, and collect the attachments in walk order — one
-/// pass, so a body mixing marker kinds and markdown pictures keeps its order.
+/// Apply the edits, sorted by where they begin, and collect the attachments in walk order.
 fn apply_edits(text: &str, edits: Vec<Edit>) -> Preprocessed {
     let mut out = String::with_capacity(text.len());
     let mut attachments = Vec::new();
@@ -405,11 +341,9 @@ fn apply_edits(text: &str, edits: Vec<Edit>) -> Preprocessed {
     }
 }
 
-/// The range an attachment's removal actually takes out: the picture itself, or — when the picture
-/// is all its line holds, a bullet aside — the whole line including its newline. A lone picture's
-/// two surrounding line breaks are one line break of the body, and a bullet left behind would
-/// dangle. A line another edit already rewrote (`cursor`) or is about to (`next_start`) keeps its
-/// own text.
+/// The range an attachment's removal takes out: the picture, or — when the picture is all its line
+/// holds, a bullet aside — the whole line including its newline. A line another edit already
+/// rewrote (`cursor`) or is about to (`next_start`) keeps its own text.
 fn removal_range(
     text: &str,
     range: &Range<usize>,
@@ -436,10 +370,8 @@ fn removal_range(
     }
 }
 
-/// Join the text around a removal: the whitespace run `out` ends with and the one the text
-/// continues with are replaced by what they amount to — a blank line for a paragraph gap, one
-/// newline for a line break, a single space inside a sentence, nothing at the end of the body.
-/// Returns the cursor, past the run the text continues with.
+/// Join the text around a removal: a blank line for a paragraph gap, one newline for a line break,
+/// a space inside a sentence.
 fn join_after_removal(out: &mut String, text: &str, cursor: usize) -> usize {
     let mut newlines = 0;
     let mut opened = false;
@@ -467,8 +399,7 @@ fn join_after_removal(out: &mut String, text: &str, cursor: usize) -> usize {
     cursor + run
 }
 
-/// Whether a line is only a list marker (`-`, `*`, `+`, `1.`, `1)`) and whitespace — the remains
-/// of a bullet whose whole content was extracted.
+/// Whether a line is only a list marker (`-`, `*`, `+`, `1.`, `1)`) and whitespace.
 fn only_list_marker(line: &str) -> bool {
     let trimmed = line.trim();
     if matches!(trimmed, "-" | "*" | "+") {
@@ -479,18 +410,15 @@ fn only_list_marker(line: &str) -> bool {
     })
 }
 
-/// Maximum longest side (px) of the rendered image the GUI keeps per image — a
-/// `MAX_IMAGE_LONGEST_SIDE_PX² · 4` = 16 MiB RGBA tile. A larger but valid raster is decoded under
-/// the shared generous budget and DOWNSCALED to this cap, so a tall chrome screenshot renders; only
-/// a corrupt, missing, non-image or header-bomb target degrades to the placeholder.
+/// Maximum longest side (px) of the rendered image the GUI keeps per image — a 16 MiB RGBA tile; a
+/// larger valid raster is downscaled to it.
 const MAX_IMAGE_LONGEST_SIDE_PX: u32 = 2048;
 
 fn downscale_raster(width: u32, height: u32, rgba: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
     if width <= MAX_IMAGE_LONGEST_SIDE_PX && height <= MAX_IMAGE_LONGEST_SIDE_PX {
         return Some((width, height, rgba));
     }
-    // `thumbnail` computes the aspect-preserving target dims internally and only shrinks when the
-    // image exceeds the box.
+    // `thumbnail` keeps the aspect ratio and only shrinks when the image exceeds the box.
     let img = image_crate::DynamicImage::ImageRgba8(image_crate::RgbaImage::from_raw(
         width, height, rgba,
     )?);
@@ -500,12 +428,8 @@ fn downscale_raster(width: u32, height: u32, rgba: Vec<u8>) -> Option<(u32, u32,
     Some((resized.width(), resized.height(), resized.into_raw()))
 }
 
-/// Decode `bytes` as a native raster and downscale it to the display cap, answering `(width,
-/// height, RGBA8 pixels)` or `None` on any failure — every `None` renders as the placeholder.
-///
-/// The decode reuses the shared [`media_target::raster_decode_limits`] budget (generous dimension
-/// and alloc caps, so a legitimate tall screenshot still decodes) and then shrinks the result to
-/// the renderable cap, so the persistent handle stays small and the renderer upload happens once.
+/// Decode `bytes` as a native raster and downscale it to the display cap, or `None` on any failure.
+/// The decode reuses the shared [`media_target::raster_decode_limits`] budget.
 #[must_use]
 fn render_raster(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let (width, height, rgba) =
@@ -513,10 +437,8 @@ fn render_raster(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     downscale_raster(width, height, rgba)
 }
 
-/// Decode and validate the image in a `data:…` URI, answering `(width, height, RGBA8 pixels)` or
-/// `None` on any failure. Vets the URI through the same declared-subtype==actual-bytes gate the
-/// provider's image gate uses (a `data:image/png` holding JPEG bytes is rejected), then uses the
-/// shared raster decode and downscale.
+/// Decode and validate the image in a `data:…` URI, or `None` on any failure. Vets the URI through
+/// the declared-subtype==actual-bytes gate (a `data:image/png` holding JPEG bytes is rejected).
 #[must_use]
 fn decode_data_uri_image(uri: &str) -> Option<(u32, u32, Vec<u8>)> {
     let (width, height, rgba) =
@@ -524,11 +446,10 @@ fn decode_data_uri_image(uri: &str) -> Option<(u32, u32, Vec<u8>)> {
     downscale_raster(width, height, rgba)
 }
 
-/// A bounded least-recently-used cache: `get` bumps recency, `insert` evicts the oldest once the
-/// capacity is hit. Keys are looked up by [`Borrow`], so callers can use an unowned key.
+/// A bounded least-recently-used cache: `get` bumps recency, `insert` evicts the oldest at
+/// capacity.
 pub(super) struct BoundedLruCache<K, V> {
     entries: HashMap<K, V>,
-    /// LRU order of `entries` keys; back = most recently used.
     lru: VecDeque<K>,
     cap: usize,
 }
@@ -561,9 +482,8 @@ where
     }
 
     pub(super) fn insert(&mut self, key: K, value: V) {
-        // Remove any existing occurrence so a re-insert replaces the value and moves the key to
-        // the most-recent position exactly once — a duplicate in `lru` would let eviction drop a
-        // live entry.
+        // Remove any existing occurrence so a re-insert moves the key to the most-recent position
+        // exactly once.
         if let Some(pos) = self.lru.iter().position(|k| k == &key) {
             self.lru.remove(pos);
         }
@@ -579,14 +499,12 @@ where
     }
 }
 
-/// Maximum decoded-image outcomes retained per process-lifetime cache. Each `Decoded` entry holds
-/// up to 16 MiB of RGBA, so this caps worst-case retained pixels at ~512 MiB per cache.
+/// Maximum decoded-image outcomes retained per cache (up to 16 MiB of RGBA each).
 const MAX_CACHED_IMAGES: usize = 32;
 
 #[derive(Debug)]
 pub(super) enum CachedImage {
-    /// Successfully decoded; the stable handle is reused across frames, which keeps the wgpu
-    /// texture Id stable too.
+    /// Successfully decoded; the stable handle keeps the wgpu texture Id stable across frames.
     Decoded(image::Handle),
     Failed,
 }
@@ -613,11 +531,8 @@ impl CachedImage {
 static DATA_URI_IMAGE_CACHE: LazyLock<Mutex<BoundedLruCache<String, CachedImage>>> =
     LazyLock::new(|| Mutex::new(BoundedLruCache::with_capacity(MAX_CACHED_IMAGES)));
 
-/// Return the cached outcome for `key`, decoding and caching it on a miss.
-///
-/// The entry is inspected under the lock and returned through [`CachedImage::handle`] — a cached
-/// [`CachedImage::Failed`] is a hit that yields `None`, never a miss (falling through would
-/// re-decode a corrupt payload on every frame). The decode runs with the lock released.
+/// Return the cached outcome for `key`, decoding and caching it on a miss. A cached
+/// [`CachedImage::Failed`] is a hit that yields `None`; the decode runs with the lock released.
 #[must_use]
 pub(super) fn cached_image<K, Q>(
     cache: &Mutex<BoundedLruCache<K, CachedImage>>,
@@ -637,24 +552,19 @@ where
     handle
 }
 
-/// A stable, cached iced handle for the image in a `data:…` URI, or `None` when the payload is
-/// missing, over-cap or undecodable — the caller renders the placeholder. An over-cap payload is
-/// refused from length alone BEFORE the cache is consulted, so it is never retained as a key.
+/// A stable, cached iced handle for the image in a `data:…` URI, or `None`; an over-cap payload is
+/// refused before the cache is consulted.
 #[must_use]
 fn data_uri_image_handle(uri: &str) -> Option<image::Handle> {
     media_target::data_uri_base64_payload(uri)?;
     cached_image(&DATA_URI_IMAGE_CACHE, uri, || decode_data_uri_image(uri))
 }
 
-/// Process-lifetime cache of local-image decode outcomes, keyed by (canonical path, mtime) — a
-/// modified file is a new entry. Evicts the least-recently-used entry past [`MAX_CACHED_IMAGES`].
+/// Process-lifetime cache of local-image decode outcomes, keyed by (canonical path, mtime).
 static LOCAL_IMAGE_CACHE: LazyLock<Mutex<BoundedLruCache<(PathBuf, SystemTime), CachedImage>>> =
     LazyLock::new(|| Mutex::new(BoundedLruCache::with_capacity(MAX_CACHED_IMAGES)));
 
-/// A stable, cached iced handle for a local image file, or `None` when the file is missing,
-/// relative, over-cap or undecodable — the caller renders the `🖼️ {filename}` placeholder. The
-/// raster is decoded under the shared generous budget, downscaled to the display cap
-/// ([`render_raster`]), then cached at most once per (canonical path, mtime).
+/// A stable, cached iced handle for a local image file, or `None` when it cannot be drawn.
 #[must_use]
 fn local_path_image_handle(path: &str) -> Option<image::Handle> {
     let p = Path::new(path);
@@ -662,8 +572,7 @@ fn local_path_image_handle(path: &str) -> Option<image::Handle> {
         return None;
     }
     let meta = std::fs::metadata(p).ok()?;
-    // Shared 50 MiB cap: a huge file is refused from metadata alone (never opened), so the render
-    // thread is not asked to read it.
+    // Shared 50 MiB cap: a huge file is refused from metadata alone, never opened.
     if !meta.is_file() || meta.len() > crate::util::INBOUND_IMAGE_MAX_INPUT_BYTES {
         return None;
     }
@@ -686,8 +595,7 @@ fn file_link_uri(target: &str) -> String {
     format!("{FILE_LINK_PREFIX}{target}")
 }
 
-/// Resolve a hand-over's target: an absolute one as it is, a relative one against the
-/// conversation's workspace.
+/// Resolve a hand-over's target: absolute as it is, relative against the conversation's workspace.
 fn resolve_file_marker_target(target: &str, workspace: Option<&Path>) -> Result<PathBuf, String> {
     let raw = Path::new(target);
     if raw.is_absolute() {
@@ -698,9 +606,8 @@ fn resolve_file_marker_target(target: &str, workspace: Option<&Path>) -> Result<
         .ok_or_else(|| format!("Cannot open '{target}': the conversation's workspace is unknown."))
 }
 
-/// Reveal a marker's target in the platform file manager. Only an existing regular file is handed
-/// over: the launchers report success and failure unreliably, so a target that is gone, is not a
-/// file, or names no path is reported instead of opening something.
+/// Reveal a marker's target in the platform file manager; only an existing regular file is handed
+/// over.
 pub(crate) fn reveal_file_marker(target: &str, workspace: Option<&Path>) -> Result<(), String> {
     let path = resolve_file_marker_target(target, workspace)?;
     if !path.exists() {
@@ -712,9 +619,7 @@ pub(crate) fn reveal_file_marker(target: &str, workspace: Option<&Path>) -> Resu
     super::reveal_in_file_manager(&path)
 }
 
-/// The drawn body of one message: its attachment group above its whole text, in the stored order —
-/// never interleaved, neither ever dropped. `fallback` draws what to show when the body carries
-/// neither.
+/// The drawn body of one message: its attachment group above its whole text, never interleaved.
 #[expect(
     clippy::large_types_passed_by_value,
     reason = "mirrors `markdown::view`, which hands the settings over by value"
@@ -740,8 +645,7 @@ pub(crate) fn body<'a, Message: 'a>(
     }
 }
 
-/// The attachment group of a rendered body: its pictures and named files, one block above the
-/// text, in the order the content carried them. `None` when the body carries no attachment.
+/// The attachment group of a rendered body, in the order the content carried them.
 fn attachment_group<'a, Message: 'a>(
     attachments: &'a [MediaAttachment],
     text_size: f32,
@@ -754,8 +658,7 @@ fn attachment_group<'a, Message: 'a>(
         .iter()
         .map(|attachment| match &attachment.image {
             // A picture the content names: drawn from the cached bounded decode, or named by its
-            // label when there is nothing to draw (missing, corrupt or over-cap file, undrawable
-            // address, a payload the content no longer carries) — never a broken image.
+            // label — never a broken image.
             Some(url) => picture_row(url, &attachment.label, text_size),
             None => label_row(attachment, text_size, on_link_click.clone()),
         })
@@ -782,8 +685,8 @@ fn picture_row<'a, Message: 'a>(
     }
 }
 
-/// A named attachment's row. A revealable one is the same plain label as any other — no colour,
-/// no underline, no button chrome: only a click reveals the file.
+/// A named attachment's row: the same plain label as any other — no colour, no underline, no
+/// chrome.
 fn label_row<'a, Message: 'a>(
     attachment: &'a MediaAttachment,
     text_size: f32,
@@ -856,8 +759,8 @@ mod tests {
     #[test]
     fn data_uri_image_handle_caches_failures_and_skips_oversized() {
         let huge = "A".repeat(media_target::MAX_DATA_URI_ENCODED_BYTES + 1);
-        // (case, uri, cached as a failure) — a decode failure is cached so a corrupt payload is
-        // not re-decoded every frame, while an over-cap payload is refused before the cache.
+        // A decode failure is cached so a corrupt payload is not re-decoded every frame; an
+        // over-cap payload is refused before the cache.
         let cases: &[(&str, String, bool)] = &[
             (
                 "decode failure cached",

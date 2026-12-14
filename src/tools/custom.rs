@@ -1,38 +1,18 @@
-//! `custom` — one native tool forwarding calls to admin-authored scripts in the
-//! `shared/` folder of the admin's personal workspace.
+//! `custom` — one native tool forwarding calls to admin-authored scripts in the `shared/` folder of
+//! the admin's personal workspace.
 //!
-//! A tool is a file in that folder: one file per tool, flat (subfolders are never
-//! walked), the file's name without extension being the tool's name. The file's leading
-//! comment block is the only place a tool is defined — `@description …` plus one
-//! `@param <name> <type> <required|optional> …` per argument. There is no registry: a
-//! malformed header is never repaired, the file is simply not described and any call to
-//! it fails.
+//! A tool is one file there, flat (subfolders are never walked), its name without extension. The
+//! file's leading comment block is the only place a tool is defined — `@description …` plus one
+//! `@param <name> <type> <required|optional> …` per argument. There is no registry: a malformed
+//! header is never repaired, the file is simply not described and any call to it fails.
 //!
-//! Scripts are single-file `bun` scripts, run like the Assistant's own — never through a
-//! shell, so nothing in the call can be reinterpreted as shell syntax — and always with
-//! the managed binary. A script receives the caller's arguments as one argv entry: a JSON
-//! object of the declared parameters under the names it used, nested so the product's own
-//! argument normalization cannot rewrite it. Beside them, out of band in its environment, it
-//! learns who called it ([`Identity`]) — the turn's account, its role and its agent id, each
-//! empty when the turn does not have it. The identity is the product's, read from the turn that
-//! is running: the model neither supplies nor overrides it, and it never enters the recorded
-//! arguments. A script runs from the calling session's workspace root: `userspaces/<user>` for
-//! an Assistant, the managed project root for a custom role staffing a pipeline stage.
-//!
-//! Output that outgrows the inline budget is kept whole in the caller's own `generated/`
-//! folder (inside the workspace, so even a confined guest's `read` may open it) and
-//! deleted when the run ends.
+//! Scripts are single-file `bun` scripts, run like the Assistant's own — never through a shell —
+//! with the managed binary, and they learn who called them ([`Identity`]) out of band.
 //!
 //! Availability is per caller: an Assistant's is its account — the admin may call anything, a guest
 //! only what is granted to them (`users.granted_tools`) — while a custom role holds exactly the
-//! scripts its own record names (`custom:<script>`), which is also what makes it hold this tool at
-//! all. The same list carries the gated built-in tools a guest holds ([`GRANTED_BUILTINS`]); this
-//! module owns that vocabulary and [`crate::agent::role`] applies it to the tool set.
-//! [`AccountTools`] is the pair — the admin flag and the grant list — carried as one value through
-//! the tool set, the prompt and the model surfaces. The `<custom-tools>` context block follows the
-//! same split and is fixed when a session is built, so a grant change on an existing Assistant
-//! session is announced into it ([`notify_grant_change`]); a custom role's block is rebuilt with its
-//! prompt.
+//! scripts its own record names (`custom:<script>`). [`GRANTED_BUILTINS`] is the gated built-in
+//! vocabulary this module owns.
 
 use crate::Workspace;
 use crate::prompt::{load_prompt, substitute};
@@ -46,12 +26,10 @@ use std::path::{Path, PathBuf};
 /// Folder holding the catalogue, inside the admin's personal workspace.
 const SHARED_DIR: &str = "shared";
 
-/// Extensions the managed `bun` runtime executes as a single-file script. Any other
-/// extension is not a tool, so a stray file never becomes one.
+/// Extensions the managed `bun` runtime executes; any other file is not a tool.
 const RUNNABLE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
 
-/// How much of a tool file is read to parse its header: orders of magnitude more than any
-/// real one, and it bounds the read of an arbitrarily large script.
+/// How much of a tool file is read to parse its header.
 const MAX_HEADER_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,8 +80,7 @@ pub(crate) struct Param {
     pub(crate) description: String,
 }
 
-/// A usable custom tool: its parsed header plus the file that defines it (the name is
-/// reached through [`ToolListing::name`], so it stays module-private).
+/// A usable custom tool: its parsed header plus the file that defines it.
 #[derive(Debug, Clone)]
 pub(crate) struct CustomToolEntry {
     name: String,
@@ -112,13 +89,12 @@ pub(crate) struct CustomToolEntry {
     path: PathBuf,
 }
 
-/// One tool as a listing shows it: the header parsed from the file that defines it, or the fact that
-/// no file under its name has a usable one.
+/// One tool as a listing shows it: the parsed header, or the fact that none parses.
 #[derive(Debug, Clone)]
 pub(crate) enum ToolListing {
-    /// At least one file under the name parses; the first one in path order defines the tool.
+    /// At least one file parses; the first in path order defines the tool.
     Usable(CustomToolEntry),
-    /// Every file under the name is unusable. Shown as a name with no description or arguments.
+    /// Every file under the name is unusable: no description, no arguments.
     Broken(String),
 }
 
@@ -131,8 +107,7 @@ impl ToolListing {
     }
 }
 
-/// Split `line` into its first `n` whitespace-separated words plus the rest of the line
-/// (`""` when nothing follows them).
+/// Split `line` into its first `n` words plus the rest.
 fn split_words(line: &str, n: usize) -> (Vec<&str>, &str) {
     let mut words = Vec::with_capacity(n);
     let mut rest = line;
@@ -149,17 +124,13 @@ fn split_words(line: &str, n: usize) -> (Vec<&str>, &str) {
     (words, rest.trim())
 }
 
-/// The comment openers a runnable single-file script really uses: `//`, `/*`,
-/// a block-comment `*` (which also covers `*/` and `**`), and a `#!` shebang.
-/// Nothing else starts a comment, so any other line ends the header block
-/// instead of being folded into it.
+/// The comment openers a runnable script uses: `//`, `/*`, a block `*`, `#!`. Nothing else starts a
+/// comment, so any other line ends the header block instead of being folded into it.
 const COMMENT_OPENERS: &[&str] = &["//", "/*", "*", "#!"];
 
-/// The text of a comment-only line with its comment decoration stripped, or
-/// `None` for a line that carries code (which ends the header block). A block
-/// comment decorates both ends (`/** @description … */`), so its trailing `*/`
-/// goes too — otherwise it would land in the catalogue prose. A `//` line has
-/// no closer, so everything after the marker is text.
+/// The text of a comment-only line, decoration stripped; `None` for code, which ends the header
+/// block. A block comment decorates both ends, so its trailing `*/` goes too — otherwise it would
+/// land in the catalogue prose.
 fn comment_body(line: &str) -> Option<&str> {
     let (opener, rest) = COMMENT_OPENERS
         .iter()
@@ -172,12 +143,8 @@ fn comment_body(line: &str) -> Option<&str> {
     Some(rest.trim_start_matches('*').trim())
 }
 
-/// Parse a script's leading comment block into `(description, params)`, or `None` when the
-/// header is missing or malformed.
-///
-/// An unknown `@`-directive is malformed rather than ignored: the header *is* the tool's
-/// interface, so a misspelled `@param` skipped silently would drop a declared argument and
-/// the caller's value for it would come back as an ignored one — a quietly wrong tool.
+/// Parse a script's leading comment block into `(description, params)`, or `None` when it is
+/// missing or malformed; an unknown `@`-directive is malformed, never ignored.
 fn parse_header(source: &str) -> Option<(String, Vec<Param>)> {
     let mut description: Option<String> = None;
     let mut params: Vec<Param> = Vec::new();
@@ -200,8 +167,7 @@ fn parse_header(source: &str) -> Option<(String, Vec<Param>)> {
         };
         match keyword {
             "description" => {
-                // A header declares the tool's description once, like each
-                // parameter of it.
+                // A header declares the description once, like each parameter of it.
                 if text.is_empty() || description.is_some() {
                     return None;
                 }
@@ -235,20 +201,15 @@ fn parse_header(source: &str) -> Option<(String, Vec<Param>)> {
     Some((description?, params))
 }
 
-/// The gated built-in tools, by the name a grant list uses — one spelling, shared by the grant
-/// surface, the Assistant's tool set and its prompt.
+/// The gated built-in tools, by the name a grant list uses.
 pub(crate) const GATED_ANALYZE: &str = "analyze";
 pub(crate) const GATED_IMAGE_GEN: &str = "image_gen";
 pub(crate) const GATED_VIDEO_GEN: &str = "video_gen";
 
-/// The built-in tools an account's grant list acts on. The admin's Assistant holds all three
-/// unconditionally; a guest holds one only when its account's grant list names it, so a fresh
-/// guest starts without them. Every other built-in name is refused by the grant surface: the
-/// list cannot grant it, so storing it would show the owner a permission that grants nothing.
+/// The built-in tools a grant list acts on: the admin holds all, a guest only what is named.
 pub(crate) const GRANTED_BUILTINS: [&str; 3] = [GATED_ANALYZE, GATED_IMAGE_GEN, GATED_VIDEO_GEN];
 
-/// Whether `name` is one of [`GRANTED_BUILTINS`] — a name the grant list means as the built-in,
-/// never as a shared-folder script of the same name.
+/// Whether `name` is one of [`GRANTED_BUILTINS`], never a script of the same name.
 #[must_use]
 fn is_granted_builtin(name: &str) -> bool {
     GRANTED_BUILTINS.contains(&name)
@@ -260,9 +221,7 @@ fn holds(grants: &[String], name: &str) -> bool {
     grants.iter().any(|grant| grant == name)
 }
 
-/// What an account's tool set is built from: its admin flag and its grant list, read and passed as
-/// one value so no call site can pair one account's flag with another's grants. The admin holds
-/// every tool, so its list is empty.
+/// What an account's tool set is built from: its admin flag and its grant list, as one value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AccountTools {
     is_admin: bool,
@@ -279,19 +238,17 @@ impl AccountTools {
         }
     }
 
-    /// The account's own: its admin flag and, for a guest, its grant list. A failed grant read
-    /// answers "nothing granted", the fail-closed direction for a live turn; the admin flag is the
-    /// account's name, so a store that cannot answer never demotes the owner to a guest.
+    /// The account's own: its admin flag and, for a guest, its grant list, failing closed. The
+    /// admin flag is the account's name, so a store that cannot answer never demotes the owner.
     pub(crate) async fn of(user_name: &str) -> Self {
         Self::of_checked(user_name).await.unwrap_or_else(|e| {
             tracing::warn!(error = %e, user_name, "Failed to read the account's granted tools");
-            // Only a guest's read can fail: the owner is settled by name, before any store call.
+            // Only a guest's read can fail: the owner is settled by name.
             Self::default()
         })
     }
 
-    /// [`Self::of`] with a failed read reported, for the callers that must not mistake one for "no
-    /// grants" — a check whose read fails is unfinished, never broken.
+    /// [`Self::of`] with a failed read reported, not to be read as "no grants".
     pub(crate) async fn of_checked(user_name: &str) -> anyhow::Result<Self> {
         if crate::users::is_admin_name(user_name) {
             return Ok(Self::admin());
@@ -300,7 +257,7 @@ impl AccountTools {
         Ok(Self::new(false, granted))
     }
 
-    /// Facts already read together — an admin flag and the grant list that belongs with it.
+    /// Facts already read together: an admin flag and its grant list.
     #[must_use]
     pub(crate) fn new(is_admin: bool, granted: Vec<String>) -> Self {
         Self { is_admin, granted }
@@ -315,31 +272,27 @@ impl AccountTools {
         &self.granted
     }
 
-    /// Whether the account holds the built-in `name`. The tool catalogue, the prompt assembly, the
-    /// model surfaces and the channel's pickers all ask this one question.
+    /// Whether the account holds the built-in `name`.
     #[must_use]
     pub(crate) fn holds(&self, name: &str) -> bool {
         self.is_admin || holds(&self.granted, name)
     }
 
-    /// The MCP connections granted to the account, in stored order. The owner's Assistant reaches
-    /// every connection and holds no grant list, so its answer is empty and [`Self::holds_mcp`] is
-    /// the question to ask.
+    /// The MCP connections granted to the account; the owner holds none here.
     #[must_use]
     pub(crate) fn mcp_connections(&self) -> Vec<String> {
         crate::tools::grants::connections_of(&self.granted)
     }
 
-    /// Whether the account holds the MCP dispatcher: the owner always does, a guest or custom role
-    /// only when at least one connection is granted.
+    /// Whether the account holds the MCP dispatcher.
     #[must_use]
     pub(crate) fn holds_mcp(&self) -> bool {
         self.is_admin || !self.mcp_connections().is_empty()
     }
 
-    /// Whether the account reaches a script of that name in the admin's `shared` folder. The admin
-    /// reaches every script; a guest reaches one its grant list names — except that a name of a
-    /// [`GRANTED_BUILTINS`] tool, or a kind of one, means the built-in and never a script.
+    /// Whether the account reaches that script: the admin every one, a guest the granted ones —
+    /// except that a [`GRANTED_BUILTINS`] name, or a kind of one, means the built-in, never a
+    /// script.
     #[must_use]
     pub(crate) fn reaches_script(&self, name: &str) -> bool {
         self.is_admin
@@ -348,20 +301,14 @@ impl AccountTools {
     }
 }
 
-/// Whether a stored grant can never act: a name no script can have ([`is_tool_name`]), or a kind of
-/// one of [`GRANTED_BUILTINS`], which the dispatcher reserves for the built-in. Every other name the
-/// surface refuses — any other built-in, a script's name — may still back a shared-folder script of
-/// that name, so only these are certainly no-ops.
+/// Whether a stored grant can never act: an impossible name, or a built-in's kind.
 #[must_use]
 pub(crate) fn grants_nothing(grant: &str) -> bool {
     let base = crate::tools::grants::tool_name(grant);
     !is_tool_name(grant) || (base != grant && is_granted_builtin(base))
 }
 
-/// Why `name` cannot be recorded as an account grant, or `None` when it can. A grant names one of
-/// [`GRANTED_BUILTINS`] or a script in the admin's `shared` folder. A kind is refused — a guest's
-/// `analyze` is always the narrow quick-only one — and so is any other built-in tool name, because
-/// the list does not act on it.
+/// Why `name` cannot be recorded as a grant: a kind, or any built-in the list does not act on.
 pub(crate) fn grant_refusal(name: &str) -> Option<String> {
     if let Some(server) = crate::tools::grants::connection_of(name) {
         return crate::tools::mcp::validate_name(server)
@@ -390,8 +337,7 @@ pub(crate) fn grant_refusal(name: &str) -> Option<String> {
     }
     let builtin = crate::agent::role::builtin_tool_names();
     if base != name {
-        // A kind names a tool of another sort. `custom:foo` is the custom-role grammar's way of
-        // naming one script, and no script has kinds, so the same sentence fits both.
+        // A kind names a tool of another sort; no script has kinds, so one sentence fits both.
         return Some(if base == CustomTool::NAME || !builtin.contains(&base) {
             format!("'{name}' names a kind — hint: grant the script by its own name")
         } else {
@@ -411,8 +357,7 @@ pub(crate) fn grant_refusal(name: &str) -> Option<String> {
     })
 }
 
-/// Whether `name` is a usable tool name: a plain file name, so no call can name a path
-/// or a dot-file. Discovery, the call path and the grant action share this one predicate.
+/// Whether `name` is a usable tool name: a plain file name, never a path or a dot-file.
 pub(crate) fn is_tool_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\'])
 }
@@ -443,9 +388,7 @@ fn read_header_source(path: &Path) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy_owned(buf))
 }
 
-/// Candidate tool files: regular files directly in the folder whose extension the managed
-/// runtime executes, ordered by path. A missing folder holds no tools; any other read
-/// failure is a real failure.
+/// Candidate tool files: regular files in the folder with an executable extension, by path.
 fn candidate_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -454,20 +397,18 @@ fn candidate_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     };
     let mut files: Vec<PathBuf> = entries
         .flatten()
-        // `DirEntry::file_type` does not follow symlinks: only regular files in
-        // the folder itself are candidates.
+        // `DirEntry::file_type` does not follow symlinks: only regular files in the folder count.
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
         .filter(|p| is_runnable(p))
         .collect();
-    // Sort by path so a same-stem collision resolves the same way on every read: the first
-    // *usable* file wins, so a malformed `.js` leaves the tool to a later `.ts`.
+    // Sort by path so a same-stem collision resolves the same way on every read: the first *usable*
+    // file wins, so a malformed `.js` leaves the tool to a later `.ts`.
     files.sort();
     Ok(files)
 }
 
-/// The tool name a candidate file defines, when it is a usable name: a name the call path would
-/// refuse is not a tool at all — not even a broken one.
+/// The tool name a candidate file defines, if it is a usable name.
 fn tool_name_of(path: &Path) -> Option<String> {
     let name = path.file_stem().and_then(|s| s.to_str())?;
     if !is_tool_name(name) {
@@ -476,8 +417,7 @@ fn tool_name_of(path: &Path) -> Option<String> {
     Some(name.to_string())
 }
 
-/// The listing for `name` parsed from the file at `path`: `None` when the file cannot be
-/// read or its header cannot be parsed.
+/// The listing for `name` from `path`: `None` when the file or its header is unusable.
 fn usable_listing(path: PathBuf, name: String) -> Option<ToolListing> {
     let source = read_header_source(&path).ok()?;
     let (description, params) = parse_header(&source)?;
@@ -489,22 +429,20 @@ fn usable_listing(path: PathBuf, name: String) -> Option<ToolListing> {
     }))
 }
 
-/// Every tool name in the folder, in byte-wise name order, broken ones included.
+/// Every tool name in the folder, byte-wise, broken ones included.
 fn load_listings(dir: &Path) -> std::io::Result<Vec<ToolListing>> {
     let mut listings: Vec<ToolListing> = Vec::new();
     for path in candidate_files(dir)? {
         let Some(name) = tool_name_of(&path) else {
             continue;
         };
-        // A name already given a header keeps it: only a still-broken name can be upgraded, so a
-        // later broken sibling never downgrades a good file.
+        // A name already given a header keeps it: a broken sibling never downgrades a good file.
         let listed = listings.iter().position(|l| l.name() == name);
         if listed.is_some_and(|index| matches!(listings[index], ToolListing::Usable(_))) {
             continue;
         }
         let Some(listing) = usable_listing(path, name.clone()) else {
-            // Nothing under this name parses: the name is listed as broken
-            // unless a file under it already said so.
+            // Nothing under this name parses: listed as broken unless a file already said so.
             if listed.is_none() {
                 listings.push(ToolListing::Broken(name));
             }
@@ -519,8 +457,7 @@ fn load_listings(dir: &Path) -> std::io::Result<Vec<ToolListing>> {
     Ok(listings)
 }
 
-/// The catalogue block's source: the usable subset of [`load_listings`], which owns the
-/// discovery rules. A folder that cannot be read describes no tools.
+/// The catalogue block's source: the usable subset of [`load_listings`].
 fn load_catalogue(dir: &Path) -> Vec<CustomToolEntry> {
     load_listings(dir)
         .unwrap_or_default()
@@ -532,11 +469,9 @@ fn load_catalogue(dir: &Path) -> Vec<CustomToolEntry> {
         .collect()
 }
 
-/// A listing read: every tool in the folder, broken ones included. Run off the async
-/// runtime — it reads the folder.
-///
-/// A folder that cannot be read is an error here (unlike [`load_catalogue`]): a caller then
-/// keeps the list it last loaded rather than showing the folder as empty.
+/// A listing read: every tool in the folder, broken ones included, off the async runtime. A folder
+/// that cannot be read is an error here, unlike the catalogue read, so a caller keeps the list it
+/// last loaded rather than showing the folder as empty.
 pub(crate) async fn list_tool_listings() -> Result<Vec<ToolListing>, String> {
     tokio::task::spawn_blocking(|| load_listings(&shared_dir()))
         .await
@@ -551,11 +486,7 @@ async fn catalogue() -> Vec<CustomToolEntry> {
         .unwrap_or_default()
 }
 
-/// One tool's entry: its description, then its parameters in prose (name, basic type,
-/// required-ness).
-///
-/// The `<custom-tools>` block and a grant notice both render a tool through this, so the
-/// entry an Assistant reads in the notice is the one its list shows.
+/// One tool's entry: its description, then its parameters in prose.
 fn render_line(tool: &CustomToolEntry) -> String {
     let mut out = String::new();
     let _ = write!(out, "- {}: {}", tool.name, tool.description);
@@ -594,14 +525,9 @@ fn render_lines(tools: &[&CustomToolEntry]) -> String {
     out.trim_end().to_string()
 }
 
-/// The `<custom-tools>` block for an Assistant session.
-///
-/// Unlike the other assistant blocks this one is emitted even when there is
-/// nothing to list — a guest with no grants (and the admin's Assistant with no
-/// tools yet) still learns the feature exists.
+/// The `<custom-tools>` block for an Assistant session, emitted even with nothing to list.
 pub(crate) async fn context_block(account: &AccountTools) -> String {
-    // A caller whose grants can name no script can only receive the no-grants form, so the folder
-    // is not read for them at all.
+    // A caller whose grants can name no script gets the no-grants form; the folder is not read.
     let catalogue = if account.is_admin()
         || account
             .granted()
@@ -615,12 +541,7 @@ pub(crate) async fn context_block(account: &AccountTools) -> String {
     block_for(&catalogue, account)
 }
 
-/// The `<custom-tools>` block for a custom role: the same catalogue block an Assistant gets,
-/// filtered to the scripts the role's record names, so it reads the entries it may actually call.
-///
-/// A role that names scripts whose files have no usable definition gets the unavailable form rather
-/// than no block at all: the dispatcher it holds points at this block, so the pointer must never be
-/// dead.
+/// The `<custom-tools>` block for a custom role: the catalogue block, filtered to its scripts.
 pub(crate) async fn role_context_block(scripts: &[String]) -> String {
     let catalogue = catalogue().await;
     let tools: Vec<&CustomToolEntry> = catalogue
@@ -633,8 +554,7 @@ pub(crate) async fn role_context_block(scripts: &[String]) -> String {
     render_block(&tools)
 }
 
-/// The names of the scripts usable right now — what a custom role's list may newly name, and what
-/// the settings picker offers. A folder that cannot be read is an error, never an empty catalogue.
+/// The names of the scripts usable right now; a folder that cannot be read is an error.
 pub(crate) async fn script_names() -> Result<Vec<String>> {
     list_tool_listings()
         .await
@@ -650,8 +570,8 @@ pub(crate) async fn script_names() -> Result<Vec<String>> {
         })
 }
 
-/// Render the block for a loaded catalogue: every script for the admin, only the granted
-/// ones for a guest. A grant matching no usable file contributes nothing.
+/// Render the block for a loaded catalogue: every script for the admin, the granted ones for a
+/// guest.
 fn block_for(catalogue: &[CustomToolEntry], account: &AccountTools) -> String {
     let tools: Vec<&CustomToolEntry> = catalogue
         .iter()
@@ -674,18 +594,10 @@ fn render_block(tools: &[&CustomToolEntry]) -> String {
     )
 }
 
-/// Wake `user_name`'s Assistant with a notice of a change in the tools the account holds — scripts
-/// and gated built-ins alike. The admin-side grant/revoke action is otherwise invisible to
-/// the account it applies to — the `<custom-tools>` block and the tool set are fixed when the
-/// session is built.
-///
-/// A grant notice carries a script's own catalogue entry, rendered by the same [`render_line`]: the
-/// account's list cannot name a tool granted after the session was built, so the notice is where it
-/// becomes usable. A built-in has no entry because its description travels in the tool set from the
-/// next turn. A removal says only that the tool is gone.
-///
-/// Nothing is announced to the admin's own Assistant (it holds every tool) nor to an
-/// account with no session yet — its first session is built with the current list.
+/// Wake `user_name`'s Assistant with a notice of a change in the tools the account holds, since the
+/// block and the tool set are fixed when the session is built; it carries the script's own entry.
+/// Nothing is announced to the admin's own Assistant (it holds every tool) nor to an account with
+/// no session yet — its first session is built with the current list.
 pub(crate) async fn notify_grant_change(user_name: &str, tool: &str, granted: bool) {
     if crate::users::is_admin_name(user_name) {
         return;
@@ -696,16 +608,12 @@ pub(crate) async fn notify_grant_change(user_name: &str, tool: &str, granted: bo
         &crate::users::personal_workspace_name(user_name),
     )
     .id();
-    // An emptied session behaves like a first one — its next turn rebuilds the whole system
-    // prompt — so it has nothing to correct either.
+    // An emptied session behaves like a first one: its next turn rebuilds the whole system prompt.
     if !crate::session::store().has_content(&agent_id).await {
         return;
     }
     let content = if granted {
-        // The catalogue's tool of that exact name, never the account's grants: by now the grant is
-        // recorded and the account's list is stale. A name with no readable definition behind it
-        // contributes nothing. A built-in has no shared-folder entry at all. The entry is frozen
-        // into the durable envelope, so a replay shows the same text.
+        // The catalogue's tool of that exact name, never the account's stale grants.
         let entry = if is_granted_builtin(tool) {
             String::new()
         } else {
@@ -734,35 +642,27 @@ pub(crate) async fn notify_grant_change(user_name: &str, tool: &str, granted: bo
     }
 }
 
-/// The environment variables a script reads its caller's identity from — beside its declared
-/// parameters, never inside them, so the model can neither supply nor override the identity. The
-/// names are a script author's public API: stable, and never reused for anything else.
+/// The variables a script reads its caller's identity from, never inside its parameters.
 pub(crate) const CALLER_ACCOUNT: &str = "MAHBOT_CALLER_ACCOUNT";
 pub(crate) const CALLER_ROLE: &str = "MAHBOT_CALLER_ROLE";
 pub(crate) const CALLER_AGENT_ID: &str = "MAHBOT_CALLER_AGENT_ID";
 
-/// What the account field reports for a turn that started from the command line: the shell is the
-/// origin, not the account whose authority the turn carries, and the two are different facts.
+/// What the account field reports for a command-line turn: the shell is the origin.
 pub(crate) const COMMAND_LINE: &str = "the command line";
 
-/// Who called one script, as the script hears it. Each field is an independent fact about the turn
-/// and is empty when the turn does not have it; nothing is invented and nothing is filled in from a
-/// fallback. It describes the caller — it grants nothing, and no decision may read it.
+/// Who called one script: each field an independent fact, empty when the turn lacks it.
 #[derive(Debug, Default)]
 pub(crate) struct Identity {
-    /// The account acting: an Assistant's owner or guest, or [`COMMAND_LINE`] for a turn that
-    /// started from a shell. Empty for a stage staffed by a custom role, which has no account.
+    /// The account acting: an owner, a guest, or [`COMMAND_LINE`].
     account: String,
-    /// The role the turn runs as: a custom role's own name, else the built-in role's token. Empty
-    /// for an automation, which is not an agent turn.
+    /// The role the turn runs as; empty for an automation, which is not an agent turn.
     role: String,
     /// The agent executing the turn. Empty for an automation.
     agent_id: String,
 }
 
 impl Identity {
-    /// The identity of the turn this call runs in, read from the run's task-locals — synchronously,
-    /// so it must be read before the run is awaited.
+    /// The identity of the turn this call runs in, read synchronously from the task-locals.
     pub(crate) fn of_turn() -> Self {
         Self {
             account: if crate::agent::tool_channel() == crate::cli::CHANNEL {
@@ -775,8 +675,7 @@ impl Identity {
         }
     }
 
-    /// An automation's identity: the account that owns it, and nothing else — a trigger firing is
-    /// not an agent turn, so there is no role and no agent id to report.
+    /// An automation's identity: the account that owns it, and nothing else.
     pub(crate) fn of_account(account: &str) -> Self {
         Self {
             account: account.to_string(),
@@ -805,8 +704,8 @@ impl Identity {
 pub(crate) struct ResolvedCall {
     pub path: PathBuf,
     pub args: Map<String, Value>,
-    /// The supplied argument names the tool does not declare. The call path reports them back
-    /// with the run's output; a strict caller refuses them instead.
+    /// The supplied argument names the tool does not declare. The call path reports them back with
+    /// the run's output; a strict caller refuses them instead.
     pub ignored: Vec<String>,
 }
 
@@ -817,17 +716,14 @@ impl ResolvedCall {
     }
 }
 
-/// Why a custom-tool call could not be resolved.
-///
-/// The call path renders these as its `forbidden:` / `not-found:` / `usage:` refusals; an
-/// automation's paths turn them into their own wording, which is why the reason is a value.
+/// Why a custom-tool call could not be resolved; the call path renders these as its refusals, and
+/// an automation's paths turn them into their own wording, which is why the reason is a value.
 pub(crate) enum CallRefusal {
     /// The name is not a callable tool name at all (a path, a dot-file, empty).
     Name { name: String },
-    /// The caller may not call this name: see [`Caller`] for which rule refused it.
+    /// The caller may not call this name: see [`Caller`] for the rule that refused it.
     Unavailable { name: String, caller: Caller },
-    /// A guest named one of the gated built-ins ([`GRANTED_BUILTINS`]) through this dispatcher: the
-    /// built-in is called directly, and the name never reaches a same-named script.
+    /// A guest named a gated built-in ([`GRANTED_BUILTINS`]) through this dispatcher.
     Builtin { name: String },
     /// No usable tool of that name: no such file, or a header the catalogue refuses.
     NotUsable { name: String },
@@ -835,7 +731,7 @@ pub(crate) enum CallRefusal {
     Arguments(anyhow::Error),
 }
 
-/// The rule that settles what a caller may reach — and the sentence a refusal has to be true for.
+/// The rule that settles what a caller may reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Caller {
     /// An Assistant: the admin may call anything, a guest only its account's grants.
@@ -882,9 +778,6 @@ impl CallRefusal {
 }
 
 /// Refuse a name that is not a callable tool name at all (see [`is_tool_name`]).
-///
-/// The normal call path, which reads the argument object next, calls this itself, as
-/// [`resolve_tool_call`] does first for every path.
 fn check_name(name: &str) -> Result<(), CallRefusal> {
     if is_tool_name(name) {
         Ok(())
@@ -895,13 +788,8 @@ fn check_name(name: &str) -> Result<(), CallRefusal> {
     }
 }
 
-/// Resolve `name` for `caller`'s account and validate `supplied` against the tool's declared
-/// interface, returning the script to run and the arguments it gets.
-///
-/// The account's rule read now: the admin may call anything, a guest only what is granted. A failed
-/// read answers "not granted", which is the fail-closed direction for a live call. `strict`
-/// additionally refuses arguments the tool does not declare; the default ignores them and reports
-/// them back.
+/// Resolve `name` for `caller`'s account and validate `supplied`. A failed account read answers
+/// "not granted"; `strict` refuses undeclared arguments.
 pub(crate) async fn resolve_tool_call(
     caller: &str,
     name: &str,
@@ -913,11 +801,7 @@ pub(crate) async fn resolve_tool_call(
         .await
 }
 
-/// Resolve a name whose availability is already settled — a custom role's own list has been
-/// checked — against listings already read, and validate its arguments against the tool's declared
-/// interface. Taking the read as an argument is what lets a caller that has just read the folder
-/// resolve from that same read: one firing scans the folder once, and a scan that failed cannot be
-/// mistaken for a folder holding nothing.
+/// Resolve a settled name against listings already read, validating its arguments.
 fn resolve_available(
     listings: &[ToolListing],
     name: &str,
@@ -935,8 +819,7 @@ fn resolve_available(
 
     let ignored = ignored_arguments(tool, supplied);
     if strict && !ignored.is_empty() {
-        // The note rides the refusal, exactly as it rides a refused run: the
-        // assistant is shown which arguments were ignored.
+        // The note rides the refusal as it rides a refused run.
         return Err(CallRefusal::Arguments(report_ignored_failure(
             anyhow::anyhow!(
                 "usage: custom tool \"{name}\" was given arguments it does not declare — \
@@ -956,17 +839,14 @@ fn resolve_available(
     })
 }
 
-/// A JSON number that denotes an integer — `3` and `3.0` alike. The declared
-/// type is a 64-bit integer, so a magnitude beyond `i64` does not denote one
-/// and is reported as a type mismatch like any other wrong value.
+/// A JSON number that denotes an integer — `3` and `3.0` alike; beyond `i64` it is a type mismatch.
 #[expect(clippy::cast_possible_truncation)] // the guard keeps the cast exact
 fn integer(value: &Value) -> Option<i64> {
     if let Some(n) = value.as_i64() {
         return Some(n);
     }
     let float = value.as_f64()?;
-    // `2^53` is where an f64 stops representing integers exactly, so the cast
-    // below is exact for every value that reaches it.
+    // `2^53` is where an f64 stops representing integers exactly, so the cast below is exact.
     let integral = float.fract() == 0.0 && float.abs() <= 9_007_199_254_740_992.0;
     integral.then_some(float as i64)
 }
@@ -1001,13 +881,7 @@ fn checked(param: &Param, value: &Value) -> anyhow::Result<Value> {
     }
 }
 
-/// The whole of the argument contract: the declared parameters are checked shallowly —
-/// string, integer, boolean and list-of-strings values, required ones present — and
-/// anything deeper is the script's own job.
-///
-/// Returns the payload the script receives: only the declared parameters the caller
-/// supplied, under the names it used. An explicit `null` counts as omitted, so it is
-/// neither forwarded nor a type mismatch.
+/// The whole of the argument contract: parameters are checked shallowly, `null` counts as omitted.
 fn check_arguments(
     tool: &CustomToolEntry,
     supplied: &Map<String, Value>,
@@ -1044,24 +918,18 @@ fn ignored_arguments(tool: &CustomToolEntry, supplied: &Map<String, Value>) -> V
     ignored
 }
 
-/// What a caller may reach in the admin's shared folder, settled once.
-///
-/// The trigger path reads this once and resolves against it, so availability is never re-read on
-/// the way to a run — a store that failed to answer is reported as such rather than mistaken for a
-/// grant that was withdrawn.
+/// What a caller may reach in the admin's shared folder, settled once per trigger.
 #[derive(Debug, Clone)]
 pub(crate) enum ScriptGrant {
-    /// An account's rule, with the facts that settle it already read: the admin may call any
-    /// script, a guest only the ones granted to it — except that a [`GRANTED_BUILTINS`] name is the
-    /// built-in and never a script, so it reaches nothing here.
+    /// An account's rule with the facts already read: the admin any script, a guest the granted
+    /// ones — except that a [`GRANTED_BUILTINS`] name is the built-in and never a script.
     Account(AccountTools),
     /// A custom role's own record: exactly the scripts it names.
     Role(Vec<String>),
 }
 
 impl ScriptGrant {
-    /// Whether this grant reaches a script of that name — the armer's question, asked before the
-    /// shared folder is read so a refusal cannot reveal what the folder holds.
+    /// Whether this grant reaches a script of that name, asked before the folder is read.
     #[must_use]
     pub(crate) fn reaches(&self, name: &str) -> bool {
         match self {
@@ -1070,11 +938,7 @@ impl ScriptGrant {
         }
     }
 
-    /// Resolve `name` under this grant against listings already read, validating `supplied` against
-    /// the script's declared interface.
-    ///
-    /// Availability is settled before the listing is consulted, so no path that resolves a tool can
-    /// be used to learn what exists.
+    /// Resolve `name` under this grant against listings already read, validating `supplied`.
     pub(crate) fn resolve_in(
         &self,
         listings: &[ToolListing],
@@ -1083,9 +947,7 @@ impl ScriptGrant {
         strict: bool,
     ) -> Result<ResolvedCall, CallRefusal> {
         check_name(name)?;
-        // A guest's name for a gated built-in means the built-in, never a same-named script: the
-        // grant list records it as the built-in, so this dispatcher cannot reach one. Held, it is
-        // called directly; not held, it falls through to the same "not granted" as any other tool.
+        // A guest's name for a gated built-in means the built-in, never a same-named script.
         if is_granted_builtin(name)
             && let Self::Account(account) = self
             && account.holds(name)
@@ -1107,10 +969,8 @@ impl ScriptGrant {
         resolve_available(listings, name, supplied, strict)
     }
 
-    /// Resolve `name` under this grant, reading the folder now. A folder that cannot be read
-    /// answers "not usable", the fail-closed direction for a live call; a caller that has to tell
-    /// that apart from a script that is gone reads the listings itself and calls
-    /// [`Self::resolve_in`].
+    /// Resolve `name` under this grant, reading the folder now; an unreadable folder answers "not
+    /// usable".
     pub(crate) async fn resolve(
         &self,
         name: &str,
@@ -1122,17 +982,14 @@ impl ScriptGrant {
     }
 }
 
-/// The single native tool that forwards a call to one admin-authored script. An Assistant holds it
-/// always (the account's grants decide each call); a custom role holds it exactly when its record
-/// names at least one script, and then only those.
+/// The native tool forwarding a call to one admin-authored script.
 pub(crate) struct CustomTool {
     /// The scripts this dispatcher may reach; `None` is the account's own grant rule.
     scripts: Option<Vec<String>>,
 }
 
 impl CustomTool {
-    /// The tool's name. A role's record never names it as a tool: it names scripts instead, and
-    /// the dispatcher follows them.
+    /// The tool's name; a role's record names scripts instead.
     pub(crate) const NAME: &'static str = "custom";
 
     /// The dispatcher of an Assistant session.
@@ -1147,20 +1004,14 @@ impl CustomTool {
         }
     }
 
-    /// Resolve one call of this dispatcher — the acting user, the named script, the scope rule and
-    /// the arguments — and return the name with the call.
-    ///
-    /// An agent's call is never strict: an argument the script does not declare is ignored and
-    /// reported back with the run.
+    /// Resolve one call: the acting user, the script, the scope rule and the arguments.
     async fn resolve(&self, caller: &str, args: &Value) -> Result<(String, ResolvedCall)> {
         let name = super::get_str(args, "tool")?;
         // The call's identity is settled before its arguments: a bad name outranks a malformed
         // `args`.
         check_name(name).map_err(CallRefusal::into_error)?;
         let supplied = super::get_object(args, "args")?;
-        // A role's record is the whole grant, so its call needs no acting user — a stage staffed by
-        // a custom role has no account to name. The account's own rule is read now, and fails
-        // closed: an unresolvable identity is refused outright, never treated as the admin.
+        // A role's record is the whole grant, so its call needs no acting user.
         let call = if let Some(held) = self.scripts.as_deref() {
             ScriptGrant::Role(held.to_vec())
                 .resolve(name, &supplied, false)
@@ -1202,9 +1053,7 @@ impl Tool for CustomTool {
     }
 
     async fn execute(&self, ws: &Workspace, args: Value) -> Result<String> {
-        // A normal call is not strict: an argument the tool does not declare is ignored and
-        // reported back with the run rather than refused. The identity is the turn's, read here
-        // before the run — never taken from the model's arguments.
+        // A normal call is not strict: an undeclared argument is reported back.
         let identity = Identity::of_turn();
         let caller = crate::agent::tool_user_name();
         let (name, call) = self.resolve(&caller, &args).await?;
@@ -1232,10 +1081,7 @@ impl Tool for CustomTool {
     }
 }
 
-/// Run one already-resolved script as a service: a trigger-armed check is not an agent turn, so it
-/// gets no Windows job object and no spill, exactly as the automation layer always ran it. The
-/// run's own outcome is returned, so the trigger's verdict is the program's and not a rendering of
-/// it. `identity` is the caller the script hears — the automation's owning account for a trigger.
+/// Run one already-resolved script as a service: no job object, no spill, the outcome returned.
 pub(crate) async fn run_resolved(
     ws: &Workspace,
     call: &ResolvedCall,
@@ -1253,8 +1099,7 @@ pub(crate) async fn run_resolved(
     .await)
 }
 
-/// Append the unrecognised-argument note to a run's output or a failure's
-/// reason — the note rides whatever the caller is about to see.
+/// Append the unrecognised-argument note to a run's output or a failure's reason.
 fn report_ignored(text: &str, ignored: &[String]) -> String {
     if ignored.is_empty() {
         return text.to_string();
@@ -1265,11 +1110,9 @@ fn report_ignored(text: &str, ignored: &[String]) -> String {
     )
 }
 
-/// A failure the caller sees, carrying the note when there is something unrecognised to
-/// report. An empty note leaves the error exactly as it was.
-///
-/// The note is appended to the message because every producer on this path is message-only,
-/// while anyhow's `.context` would render it before the reason it annotates.
+/// A failure the caller sees, carrying the note when something unrecognised must be reported. The
+/// note is appended to the message: every producer here is message-only, and anyhow's `.context`
+/// would render it before the reason it annotates.
 fn report_ignored_failure(e: anyhow::Error, ignored: &[String]) -> anyhow::Error {
     if ignored.is_empty() {
         return e;
@@ -1282,30 +1125,25 @@ mod tests {
     use super::*;
     use crate::util::test::ProbeFile;
 
-    /// The folder the discovery tests share: a tool that parses, a same-stem pair that both
-    /// parse, a name whose first file is broken and whose second parses, a name every file of
-    /// which is broken, and files that must never count as tools.
+    /// The folder the discovery tests share: a tool that parses, a same-stem pair that both parse,
+    /// a name whose first file is broken and whose second parses, a name every file of which is
+    /// broken, and files that must never count as tools.
     fn discovery_fixture() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().expect("tempdir");
         let write = |name: &str, body: &str| {
             std::fs::write(tmp.path().join(name), body).expect("write");
         };
         write("helper.js", "// @description Helper.\n");
-        // Same stem, both usable: the first file by path wins, so the collision
-        // is not order-dependent.
+        // Same stem, both usable: the first file by path wins.
         write("weather.js", "// @description Other weather.\n");
         write("weather.ts", "// @description Weather.\n");
-        // Same stem, the first file broken: the later one gives the name a
-        // header rather than the malformed sibling erasing it.
+        // Same stem, the first file broken: the later one gives the name a header.
         write("mended.js", "// @param city string required\n");
         write("mended.ts", "// @description Mended.\n");
-        // Malformed header, no sibling to rescue the name.
         write("wrecked.ts", "// @param city string required\n");
-        // Not runnable by the runtime.
         write("notes.txt", "// @description Notes.\n");
         write("script.py", "// @description Python.\n");
-        // A dot-file is not a tool: discovery and the call path share one name
-        // predicate, so no surface advertises a name a call would refuse.
+        // A dot-file is not a tool: discovery and the call path share one name predicate.
         write(".hidden.ts", "// @description Hidden.\n");
         std::fs::create_dir(tmp.path().join("nested")).expect("mkdir");
         std::fs::write(
@@ -1327,8 +1165,7 @@ mod tests {
         assert!(weather.path.ends_with("weather.js"));
     }
 
-    /// The block's listing split keeps a guest from being told about tools it cannot call: the
-    /// whole catalogue for the admin, the granted subset otherwise.
+    /// The block's listing split keeps a guest from being told about tools it cannot call.
     #[test]
     fn block_lists_the_whole_catalogue_or_the_granted_subset() {
         let entry = |name: &str| CustomToolEntry {
@@ -1365,10 +1202,8 @@ mod tests {
         );
     }
 
-    /// A shared-folder script named like one of the gated built-ins is never reachable under that
-    /// name by a guest — the name means the built-in — so the dispatcher neither lists nor resolves
-    /// it, and refuses it with the sentence that says where the built-in is called from. The admin's
-    /// own reach is unchanged.
+    /// A shared-folder script named like a gated built-in is never reachable under that name by a
+    /// guest: the name means the built-in, so the dispatcher neither lists nor resolves it.
     #[test]
     fn a_reserved_builtin_name_never_reaches_a_same_named_script() {
         let script = CustomToolEntry {
@@ -1450,9 +1285,8 @@ mod tests {
         assert!(none.contains("no usable definition"), "got: {none}");
     }
 
-    /// The access gate and the argument contract, end to end: an unresolvable identity is
-    /// refused, grants are checked before the catalogue is read, only plain file names are
-    /// accepted, and the unrecognised-argument note rides a refusal as well as a run.
+    /// The access gate and the argument contract, end to end: an unresolvable identity is refused,
+    /// grants are checked before the catalogue is read, and only plain file names are accepted.
     #[tokio::test]
     async fn call_gate_and_argument_contract() {
         crate::util::test::init_management_test_stores().await;
@@ -1470,9 +1304,7 @@ mod tests {
             .to_string();
         assert!(err.starts_with("forbidden:"), "got: {err}");
 
-        // An ungranted caller is refused before the tool's existence is consulted, so the refusal
-        // is not an existence oracle. The name is unique to this test: every test shares one users
-        // store, so a common name could carry another test's grants.
+        // An ungranted caller is refused before existence is consulted: no oracle.
         let err = as_user("custom_gate_guest", json!({ "tool": "ghost" }))
             .await
             .unwrap_err()
@@ -1486,8 +1318,7 @@ mod tests {
             .to_string();
         assert!(err.starts_with("not-found:"), "got: {err}");
 
-        // Only a plain file name is a tool name, so no call can address a file
-        // outside the folder.
+        // Only a plain file name is a tool name, so no call can address a file outside the folder.
         for bad in ["../probe", ".hidden", "a/b", "a\\b", ""] {
             let err = as_user("admin", json!({ "tool": bad }))
                 .await
@@ -1496,8 +1327,8 @@ mod tests {
             assert!(err.starts_with("forbidden:"), "{bad:?} got: {err}");
         }
 
-        // Author a usable tool in the admin's own folder, then refuse a call to it: the declared
-        // interface decides what counts as unrecognised, and the note rides the refusal.
+        // Author a usable tool, then refuse a call to it: the declared interface decides what
+        // counts as unrecognised.
         let dir = shared_dir();
         std::fs::create_dir_all(&dir).expect("create the shared folder");
         let probe = ProbeFile(dir.join("probe.ts"));
@@ -1514,9 +1345,7 @@ mod tests {
         assert!(err.contains("[ignored arguments: extra]"), "got: {err}");
     }
 
-    /// A custom role's dispatcher holds exactly its own scripts: one it names resolves, one it does
-    /// not is refused before the catalogue is read, and the refusal is worded for a role — the
-    /// acting identity here is the admin's, which the account rule would have let through.
+    /// A custom role's dispatcher holds exactly its own scripts; the rest is refused.
     #[tokio::test]
     async fn a_held_dispatcher_refuses_anything_its_list_does_not_name() {
         crate::util::test::init_management_test_stores().await;
@@ -1534,8 +1363,7 @@ mod tests {
             crate::agent::CURRENT_TOOL_USER_NAME.scope("admin".to_string(), tool.execute(&ws, args))
         };
 
-        // Named: the call reaches the argument contract (a type mismatch is a `usage:` refusal),
-        // so it was neither refused as unheld nor reported as missing.
+        // Named: the call reaches the argument contract.
         let err = call(json!({ "tool": "held_probe", "args": { "city": 5 } }))
             .await
             .unwrap_err()
@@ -1549,8 +1377,8 @@ mod tests {
             .to_string();
         assert!(err.contains("is not one this role holds"), "got: {err}");
 
-        // A stage staffed by a custom role has no acting user at all: its own list is still the
-        // whole grant, so the call resolves — the acting-user refusal is the account's rule.
+        // A stage staffed by a custom role has no acting user; its own list is still the whole
+        // grant.
         let err = crate::agent::CURRENT_TOOL_USER_NAME
             .scope(
                 String::new(),
@@ -1611,8 +1439,7 @@ mod tests {
         assert_eq!(payload["tags"], json!(["a", "b"]));
         assert_eq!(ignored_arguments(&tool, supplied), ["extra"]);
 
-        // A missing required parameter, a wrong type and a bad list element are
-        // refused with the product's `usage:` shape.
+        // A missing required parameter, a wrong type and a bad list element are `usage:` refusals.
         for supplied in [
             json!({}),
             json!({"city": 5}),
@@ -1624,8 +1451,7 @@ mod tests {
         }
     }
 
-    /// A connection is granted as `mcp:<server>`; the bare dispatcher is not a grant, and an empty
-    /// server is refused.
+    /// A connection is granted as `mcp:<server>`; the bare dispatcher is no grant.
     #[test]
     fn a_grant_accepts_a_connection_and_refuses_the_bare_dispatcher() {
         assert_eq!(grant_refusal("mcp:filesystem"), None);

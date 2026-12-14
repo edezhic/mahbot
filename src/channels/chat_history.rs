@@ -1,17 +1,9 @@
-//! Chat history persistence — the messages of every conversation (one user in one
-//! workspace), for GUI display.
+//! Chat history persistence — the messages of every conversation (one user in one workspace), for
+//! GUI display.
 //!
-//! A conversation keeps its newest [`CHAT_HISTORY_CAP`] messages and nothing older. The cap is
-//! held by two halves: a message is capped where it is written
-//! ([`ChatHistoryStore::insert`], the single write entry every writer goes through — user
-//! messages, agent responses and the session-reset divider alike) and [`run_cap_loop`] repairs
-//! what a store already holds, including what a copy from an older one brought up. What is over
-//! the cap is REMOVED from the store, never merely left out of the read; the read is bounded by
-//! the same value, so a conversation the removal has not reached still shows the same window.
-//!
-//! Messages are written by the central broadcast-and-persist paths
-//! (`broadcast_and_persist_incoming_message` and `broadcast_and_persist_agent_response`). Each
-//! gets a NanoID for deduplication.
+//! A conversation keeps its newest [`CHAT_HISTORY_CAP`] messages, capped where it is written and
+//! repaired by [`run_cap_loop`]; what is over the cap is REMOVED, never merely left out of the
+//! read.
 
 use crate::ChatDirection;
 use crate::channels::ReplyReference;
@@ -25,7 +17,6 @@ crate::define_store! {
     expect = "CHAT_HISTORY not initialized — call init_all_stores() first",
 }
 
-/// Parameters for inserting a chat history entry, bundled for [`ChatHistoryStore::insert`].
 #[derive(Debug, Clone)]
 pub struct ChatHistoryInsert {
     pub message_id: String,
@@ -33,12 +24,11 @@ pub struct ChatHistoryInsert {
     pub direction: String,
     pub content: String,
     pub agent_role: Option<String>,
-    /// The delivery dispatch that wrote this row where the writer tags one (the agent delivery
-    /// paths do); `None` on a user's own message, the voice delivery row, and legacy data.
+    /// The delivery dispatch that wrote this row; `None` on a user's own message.
     pub broadcast_id: Option<String>,
     pub workspace: String,
     pub timestamp: Option<String>,
-    /// Optional reference to the replied-to message, rendered as a quote header by the GUI.
+    /// The replied-to message, rendered as a quote header.
     pub reply_reference: Option<ReplyReference>,
 }
 
@@ -53,24 +43,19 @@ pub struct ChatHistoryEntry {
     pub reply_reference: Option<ReplyReference>,
 }
 
-/// The number of messages one conversation keeps — and the number the chat window reads. One value
-/// for both, so no second bound can drift from the cap and hide what the cap failed to remove.
+/// The messages one conversation keeps, and the number the window reads: one value, so no second
+/// bound hides what the cap failed to remove.
 const CHAT_HISTORY_CAP: usize = 100;
 
-/// How many messages one removal statement may take. The engine rejects `DELETE … LIMIT`, so a
-/// removal bounds itself with a `LIMIT`ed id subquery and leaves the rest to the next statement.
+/// How many messages one removal statement may take: the engine rejects `DELETE … LIMIT`.
 const TRIM_BATCH: u64 = 1_000;
 
-/// How often [`run_cap_loop`] repairs every conversation over the cap.
 const SWEEP_INTERVAL: Duration = Duration::from_mins(10);
 
-/// Pause between the statements of a sweep that removed something, so a sweep never holds the
-/// store across the whole of it.
+/// Pause between a sweep's statements.
 const SWEEP_PAUSE: Duration = Duration::from_millis(50);
 
-/// The messages of one conversation NOT among its newest [`CHAT_HISTORY_CAP`], oldest first, at
-/// most `?4`. A conversation within the cap matches nothing. One statement, so the boundary it
-/// removes to cannot go stale between reading and deleting.
+/// One conversation's messages outside its newest [`CHAT_HISTORY_CAP`], oldest first, at most `?4`.
 const TRIM_SQL: &str = "\
 DELETE FROM chat_history WHERE id IN (
     SELECT id FROM chat_history
@@ -85,7 +70,6 @@ DELETE FROM chat_history WHERE id IN (
      LIMIT ?4
 )";
 
-// Column definitions for the `chat_history` SELECTs.
 crate::columns! {
     CHAT_HISTORY_COLUMNS [CH] {
         ID           => "id",
@@ -132,10 +116,7 @@ fn rows_to_entries(rows: Vec<Row>) -> Result<Vec<ChatHistoryEntry>> {
 }
 
 impl ChatHistoryStore {
-    /// `message_id` is a NanoID for dedup; duplicates are ignored (`INSERT OR IGNORE`).
-    ///
-    /// The row just written is what pushes its conversation over the cap, so the removal runs
-    /// after the write, never before it.
+    /// `message_id` is a NanoID for dedup; the removal follows the write.
     pub async fn insert(&self, entry: &ChatHistoryInsert) -> Result<()> {
         self.conn
             .execute(
@@ -157,18 +138,15 @@ impl ChatHistoryStore {
                 ],
             )
             .await?;
-        // Traced where it runs, never silently: the message is written either way, and the next
-        // write to this conversation — or the sweep — retries the removal.
+        // Traced where it runs: the message is written either way, and the next write retries.
         let _ = self
             .trim_conversation(&entry.user_name, &entry.workspace)
             .await;
         Ok(())
     }
 
-    /// Remove one conversation's messages past its newest [`CHAT_HISTORY_CAP`] — at most
-    /// [`TRIM_BATCH`], oldest first. Returns how many went; short of [`TRIM_BATCH`] means it is
-    /// within the cap. A failure is traced here, and the conversation stays over the cap until a
-    /// later attempt takes the removal up again.
+    /// Remove one conversation's messages past its newest [`CHAT_HISTORY_CAP`], at most
+    /// [`TRIM_BATCH`].
     async fn trim_conversation(&self, user_name: &str, workspace: &str) -> Result<u64> {
         #[expect(clippy::cast_possible_wrap)]
         let (cap, batch) = (CHAT_HISTORY_CAP as i64, TRIM_BATCH as i64);
@@ -189,9 +167,8 @@ impl ChatHistoryStore {
         Ok(removed)
     }
 
-    /// One conversation, oldest first: the whole of what is kept for it, since the read is
-    /// bounded by the same [`CHAT_HISTORY_CAP`]. Ordered by row id, so the composite index
-    /// `idx_chat_history_user_ws_id` serves predicate and ordering directly.
+    /// One conversation, oldest first, bounded by the same cap; `idx_chat_history_user_ws_id`
+    /// serves predicate and ordering.
     pub async fn load_conversation(
         &self,
         user_name: &str,
@@ -215,8 +192,7 @@ impl ChatHistoryStore {
         rows_to_entries(rows)
     }
 
-    /// A session-clear marker, stored with `direction='divider'` so the GUI renders a separator
-    /// rather than a bubble.
+    /// A session-clear marker the GUI renders as a separator.
     pub async fn insert_divider(&self, user_name: &str, workspace: &str) -> Result<()> {
         let message_id = crate::generate_id();
         self.insert(&ChatHistoryInsert {
@@ -234,10 +210,7 @@ impl ChatHistoryStore {
     }
 }
 
-/// The repair half, for conversations nothing is being written to: records written before the
-/// cap, and what a store brought up from an older copy carries. Returns how many were removed;
-/// an error means the sweep could not complete, which the next one takes up. Each removal is one
-/// bounded statement, so a bigger backlog is taken in several.
+/// The repair half: records written before the cap, and what an older copy brought up.
 async fn trim_over_cap_conversations(store: &ChatHistoryStore) -> Result<u64> {
     let rows = store
         .conn
@@ -259,18 +232,15 @@ async fn trim_over_cap_conversations(store: &ChatHistoryStore) -> Result<u64> {
                         break;
                     }
                 }
-                // Traced where the statement ran: this sweep gives up on the conversation and
-                // the next one — or the next message written to it — tries again.
+                // Traced where the statement ran: the next sweep tries again.
                 Err(_) => break,
             }
-            // Only a saturated statement is worth a pause: the conversation has more than one
-            // batch to lose.
+            // Only a saturated statement is worth a pause.
             if !crate::shutdown::sleep_or_shutdown_or_drain(SWEEP_PAUSE).await {
                 return Ok(removed);
             }
         }
-        // The pause follows work only, so a sweep over conversations within the cap costs the
-        // statements alone.
+        // The pause follows work only.
         if removed > before && !crate::shutdown::sleep_or_shutdown_or_drain(SWEEP_PAUSE).await {
             return Ok(removed);
         }
@@ -278,8 +248,7 @@ async fn trim_over_cap_conversations(store: &ChatHistoryStore) -> Result<u64> {
     Ok(removed)
 }
 
-/// One sweep per [`SWEEP_INTERVAL`], the first a whole interval after start so the repair never
-/// competes with store bring-up.
+/// One sweep per [`SWEEP_INTERVAL`], the first an interval after start.
 pub async fn run_cap_loop() {
     loop {
         if !crate::shutdown::sleep_or_shutdown_or_drain(SWEEP_INTERVAL).await {
@@ -320,7 +289,6 @@ mod tests {
             .expect("insert should succeed");
     }
 
-    /// What the store holds for one conversation, as the read hands it over.
     async fn kept(store: &ChatHistoryStore, user: &str, ws: &str) -> Vec<ChatHistoryEntry> {
         store
             .load_conversation(user, ws)
@@ -336,7 +304,6 @@ mod tests {
             .collect()
     }
 
-    /// The stored row count, which the read alone could hide.
     async fn rows(store: &ChatHistoryStore, user: &str, ws: &str) -> usize {
         let stored: i64 = store
             .conn
@@ -350,15 +317,12 @@ mod tests {
         usize::try_from(stored).expect("a row count fits in usize")
     }
 
-    /// A divider is its own entry: a timestamp in its content, no agent role, its own
-    /// conversation and workspace only — and the timeline reads back in write order, dividers
-    /// between messages included.
+    /// A divider is its own entry, and the timeline reads back in write order.
     #[tokio::test]
     async fn test_dividers_are_stored_ordered_and_scoped() {
         let (store, _tmp) = test_setup().await;
 
-        // A single divider: the row handed back is a divider, not a message, and it speaks only
-        // to the conversation that wrote it.
+        // A single divider speaks only to the conversation that wrote it.
         store
             .insert_divider("alice", "ws1")
             .await
@@ -393,7 +357,6 @@ mod tests {
             "divider inserted for ws1 should not appear in ws2's history"
         );
 
-        // Two dividers are two entries, oldest first.
         store
             .insert_divider("alice", "ws1")
             .await
@@ -407,7 +370,6 @@ mod tests {
             "first inserted divider should have a lower id"
         );
 
-        // A divider between two messages keeps its place in the timeline.
         let (store, _tmp) = test_setup().await;
         insert_message(&store, "alice", "ws1", "msg-1").await;
         store
@@ -424,8 +386,7 @@ mod tests {
         assert_eq!(history[2].content, "msg-2");
     }
 
-    /// Seed `count` rows straight into the table, the way a store that never had the cap was
-    /// written — bypassing the write entry and its removal.
+    /// Seed `count` rows straight into the table, bypassing the write entry.
     async fn seed_rows(store: &ChatHistoryStore, ws: &str, count: usize) {
         for i in 0..count {
             store
@@ -440,8 +401,7 @@ mod tests {
         }
     }
 
-    /// The repair half: a store already over the cap — rows written before it existed, or
-    /// carried in by an older copy — is brought within it by the sweep alone, with no write.
+    /// A store already over the cap is brought within it by the sweep alone.
     #[tokio::test]
     async fn the_sweep_removes_what_a_store_already_holds() {
         const WS: &str = "personal:alice";
@@ -450,7 +410,6 @@ mod tests {
 
         seed_rows(&store, WS, CHAT_HISTORY_CAP + OVER).await;
         assert_eq!(rows(&store, "alice", WS).await, CHAT_HISTORY_CAP + OVER);
-        // The read alone would mask it: the rows are stored and the sweep has not run.
         assert_eq!(contents(&store, "alice", WS).await.len(), CHAT_HISTORY_CAP);
 
         assert_eq!(
@@ -468,7 +427,6 @@ mod tests {
             format!("msg-{}", CHAT_HISTORY_CAP + OVER - 1)
         );
 
-        // A second sweep finds nothing left to repair.
         assert_eq!(
             trim_over_cap_conversations(&store)
                 .await

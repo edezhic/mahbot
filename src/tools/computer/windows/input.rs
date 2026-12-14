@@ -1,9 +1,5 @@
-//! Pointer and keyboard synthesis for the Windows backend, through `SendInput`.
-//!
-//! Every action is aimed at a target and checked before it is posted: the two platform refusals
-//! ([`super::window::ensure_actuation_allowed`]) and, for pinned input, the window actually being in
-//! front. A coordinate click is not pinned — it raises the named window and is checked against the
-//! window under its point at the moment the events are posted.
+//! Pointer and keyboard synthesis for the Windows backend, through `SendInput`. Every action is
+//! aimed at a target and checked before it is posted.
 
 use super::super::core::{
     self, Impact, Modifier, MouseButton, RawInput, ScrollDirection, SurfaceGeometry, TargetSpec,
@@ -24,15 +20,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
-/// Points of interpolation in a drag, and the pause between them — the same shape a human drag
-/// has, so an application's own drag detection sees motion.
+/// Drag interpolation points and the pause between them.
 const DRAG_STEPS: usize = 12;
 const DRAG_STEP_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
 
-/// Events per `SendInput` batch, so typing a long text never builds one huge array.
+/// Events per `SendInput` batch.
 const INPUT_BATCH: usize = 256;
 
-/// One wheel notch. `SendInput` carries the wheel delta in `mouseData`.
+/// One wheel notch, in `mouseData` units.
 const WHEEL_DELTA: i32 = 120;
 
 const KNOWN_KEYS: &str = "return/enter, tab, space, delete/backspace, forwarddelete, escape/esc, \
@@ -55,14 +50,12 @@ pub(super) fn raw_input(
         } => click(target, point, button, double, &modifiers, placed),
         RawInput::TypeText { text } => {
             let resolved = resolve_window(target)?;
-            // Typing goes to whatever holds focus, so that is the window the refusal names.
+            // Typing goes to whatever holds focus.
             activate_target(&Aim::of(resolved.as_ref(), window::foreground), pinned)?;
             send(&type_events(&text)).map(core::Actuation::of)
         }
         RawInput::KeyChord { chord } => {
-            // A chord is global: it goes to whatever already has focus (as on every platform), so
-            // only the
-            // desktop refusals apply.
+            // A chord is global, so only the desktop refusals apply.
             let (modifiers, key) = core::parse_key_chord(&chord)?;
             let key = vk_for(&key)?;
             window::ensure_actuation_allowed(window::foreground())?;
@@ -77,11 +70,9 @@ pub(super) fn raw_input(
     }
 }
 
-/// Pointer position in absolute physical pixels.
 pub(super) fn cursor_position() -> anyhow::Result<(f64, f64)> {
     let mut point = windows::Win32::Foundation::POINT::default();
-    // SAFETY: `point` is a live local of exactly the type the call fills; failure (no
-    // attached desktop) becomes the error below.
+    // SAFETY: `point` is a live local of the type the call fills.
     unsafe { GetCursorPos(&raw mut point) }.map_err(|e| {
         core::taxonomy_error(
             core::ERR_DEGRADED,
@@ -91,8 +82,7 @@ pub(super) fn cursor_position() -> anyhow::Result<(f64, f64)> {
     Ok((f64::from(point.x), f64::from(point.y)))
 }
 
-/// A left click at an absolute physical point — the element-action fallback for a control that
-/// exposes no invoke pattern.
+/// A left click at an absolute point, for a control with no invoke pattern.
 pub(super) fn click_absolute(x: i32, y: i32) -> anyhow::Result<Impact> {
     window::ensure_actuation_allowed(window::top_level_at(x, y))?;
     set_cursor(x, y)?;
@@ -102,25 +92,21 @@ pub(super) fn click_absolute(x: i32, y: i32) -> anyhow::Result<Impact> {
     ])
 }
 
-/// Type text into whatever has focus (the element-action fallback after a value is selected).
 pub(super) fn type_text_into_focus(text: &str) -> anyhow::Result<Impact> {
     send(&type_events(text))
 }
 
-/// Select everything in the focused element — the prelude to typing over a value.
 pub(super) fn select_all() -> anyhow::Result<Impact> {
     send(&chord_events(&[Modifier::Ctrl], VK_A))
 }
 
-/// What one input batch is aimed at, as the refusals need to see it. A window target pins the
-/// batch; the screen does not.
+/// What one input batch is aimed at.
 enum Aim<'a> {
     Window(&'a window::TargetWindow),
     Screen(Option<HWND>),
 }
 
 impl<'a> Aim<'a> {
-    /// The aim for a resolved window target, or — for the screen — whatever the caller passed.
     fn of(
         resolved: Option<&'a window::TargetWindow>,
         screen: impl FnOnce() -> Option<HWND>,
@@ -132,9 +118,7 @@ impl<'a> Aim<'a> {
     }
 }
 
-/// Check the two refusals before input, and raise a window target. Pinned input — typing, a
-/// drag, a wheel at a point — then verifies the window is in front and fails honestly; a
-/// coordinate click raises and is checked against the window under its point.
+/// Check the refusals and raise a window target; pinned input then verifies the front window.
 fn activate_target(aim: &Aim<'_>, pinned: bool) -> anyhow::Result<()> {
     match aim {
         Aim::Window(resolved) => {
@@ -149,7 +133,7 @@ fn activate_target(aim: &Aim<'_>, pinned: bool) -> anyhow::Result<()> {
     }
 }
 
-/// The target's window, resolved once. `Screen` is the whole virtual desktop.
+/// The target's window; `Screen` is the whole desktop.
 fn resolve_window(target: &TargetSpec) -> anyhow::Result<Option<window::TargetWindow>> {
     match target {
         TargetSpec::Screen => Ok(None),
@@ -157,8 +141,7 @@ fn resolve_window(target: &TargetSpec) -> anyhow::Result<Option<window::TargetWi
     }
 }
 
-/// The surface the target's normalized points are expressed in: the window's own frame, or the
-/// virtual desktop.
+/// The surface normalized points are expressed in.
 fn surface_of(resolved: Option<&window::TargetWindow>) -> anyhow::Result<SurfaceGeometry> {
     match resolved {
         Some(resolved) => Ok(resolved.surface),
@@ -184,14 +167,12 @@ fn click(
         to: None,
     };
     record_placement(placed, placement);
-    // A coordinate click is pointer input, never pinned: raise the named window, then check the
-    // window under the point.
+    // A coordinate click is never pinned: raise the window, then check the window under the point.
     activate_target(
         &Aim::of(resolved.as_ref(), || window::top_level_at(x, y)),
         false,
     )?;
-    // The check runs here, at the moment the events are posted: a window of another application
-    // may have come to the front since the target was resolved.
+    // Checked when the events are posted: another window may be in front by then.
     let under = match target {
         TargetSpec::Screen => None,
         _ => window::window_at_point(x, y),
@@ -234,8 +215,6 @@ fn scroll(
     placed: Option<&super::thread::PlacementMemo>,
 ) -> anyhow::Result<core::Actuation> {
     let resolved = resolve_window(target)?;
-    // The pixel the wheel is put at and the surface position the answer states come from the same
-    // point.
     let mut at = None;
     let mut placement = None;
     if let Some((nx, ny)) = point {
@@ -250,8 +229,7 @@ fn scroll(
         placement = Some(gesture);
         record_placement(placed, gesture);
     }
-    // The elevation refusal is about the window the wheel lands on: the one under the point, not
-    // the target's.
+    // The refusal is about the window the wheel lands on.
     activate_target(
         &Aim::of(resolved.as_ref(), || {
             at.and_then(|(x, y)| window::top_level_at(x, y))
@@ -295,7 +273,7 @@ fn drag(
         to: Some(core::surface_local((tx, ty), &geometry)),
     };
     record_placement(placed, placement);
-    // The gesture starts at `from`, so that is the landing a screen-target drag is checked against.
+    // The gesture starts at `from`, the landing a screen-target drag is checked against.
     activate_target(
         &Aim::of(resolved.as_ref(), || {
             window::top_level_at(round_i32(fx), round_i32(fy))
@@ -303,20 +281,18 @@ fn drag(
         pinned,
     )?;
     set_cursor(round_i32(fx), round_i32(fy))?;
-    // A single-event batch is either delivered or refused outright, so a refused press is a
-    // gesture that never started.
+    // A single-event batch is delivered or refused outright.
     send(&[mouse_event(0, 0, 0, MOUSEEVENTF_LEFTDOWN)])?;
     for step in 1..=DRAG_STEPS {
         let progress = step as f64 / DRAG_STEPS as f64;
         let x = round_i32(fx + (tx - fx) * progress);
         let y = round_i32(fy + (ty - fy) * progress);
         if let Err(e) = set_cursor(x, y) {
-            // The gesture is already under way: let the button go, then report what happened.
+            // Already under way: let the button go, then report what happened.
             let released = match send(&[mouse_event(0, 0, 0, MOUSEEVENTF_LEFTUP)]) {
                 Ok(_) => "the button was released again".to_string(),
                 Err(err) => format!("the button may still be held down ({err:#})"),
             };
-            // The start is where the pointer went down, and it is known: the answer states it.
             return Ok(core::Actuation::at(
                 Impact::Unconfirmed(format!(
                     "the drag started (the button went down at ({}, {})) but the pointer could \
@@ -333,11 +309,10 @@ fn drag(
         }
         std::thread::sleep(DRAG_STEP_PAUSE);
     }
-    // The gesture ran to its end, so only the release is in question.
     let impact = match send(&[mouse_event(0, 0, 0, MOUSEEVENTF_LEFTUP)]) {
         Ok(impact) => impact,
         Err(err) => {
-            // Both ends were placed before the release was refused, so the answer states both.
+            // Both ends were placed, so the answer states both.
             return Ok(core::Actuation::at(
                 Impact::Unconfirmed(format!(
                     "the drag ran to its end but the button's release was refused ({err:#}) — the \
@@ -350,8 +325,7 @@ fn drag(
     Ok(core::Actuation::at(impact, placement))
 }
 
-/// Publish where this call puts its point, before anything is posted: an answer that names the
-/// pixel cannot disagree with the events.
+/// Publish where this call puts its point, before anything is posted.
 fn record_placement(placed: Option<&super::thread::PlacementMemo>, placement: core::Placement) {
     if let Some(placed) = placed {
         *placed.lock().unwrap_poison() = Some(placement);
@@ -403,7 +377,7 @@ fn key_event(key: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-/// A Unicode code unit (surrogate pairs are sent as their two halves).
+/// A Unicode code unit; surrogate pairs go as their two halves.
 fn unicode_event(unit: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -448,8 +422,7 @@ fn chord_events(modifiers: &[Modifier], key: VIRTUAL_KEY) -> Vec<INPUT> {
     events
 }
 
-/// Text as keyboard events: a newline or tab is a real key press (a raw `\r` is
-/// ignored by most edit controls), everything else is a Unicode code unit.
+/// Text as keyboard events: newline and tab as key presses, the rest Unicode units.
 fn type_events(text: &str) -> Vec<INPUT> {
     let mut events = Vec::with_capacity(text.len() * 2);
     let mut previous = '\0';
@@ -457,7 +430,6 @@ fn type_events(text: &str) -> Vec<INPUT> {
         let was_carriage_return = previous == '\r';
         previous = character;
         match character {
-            // A CRLF pair is one Enter, not two.
             '\n' if was_carriage_return => {}
             '\n' | '\r' => events.extend(chord_events(&[], VK_RETURN)),
             '\t' => events.extend(chord_events(&[], VK_TAB)),
@@ -475,7 +447,7 @@ fn type_events(text: &str) -> Vec<INPUT> {
 
 fn modifier_key(modifier: Modifier) -> VIRTUAL_KEY {
     match modifier {
-        // Windows' own convention: `cmd` is the Windows key on this platform.
+        // `cmd` is the Windows key on this platform.
         Modifier::Cmd => VK_LWIN,
         Modifier::Ctrl => VK_CONTROL,
         Modifier::Alt => VK_MENU,
@@ -483,16 +455,14 @@ fn modifier_key(modifier: Modifier) -> VIRTUAL_KEY {
     }
 }
 
-/// The virtual key for a chord's key name. Unknown names are a plain argument
-/// error listing what is accepted.
+/// The virtual key for a key name.
 fn vk_for(key: &str) -> anyhow::Result<VIRTUAL_KEY> {
     let key = key.trim();
     let named = match key {
         "return" | "enter" => Some(VK_RETURN),
         "tab" => Some(VK_TAB),
         "space" => Some(VK_SPACE),
-        // The shared vocabulary: `delete` is the Backspace key (as on macOS and
-        // Linux); the forward-delete key is `forwarddelete`.
+        // `delete` is Backspace, as on macOS and Linux; `forwarddelete` is the other.
         "delete" | "backspace" => Some(VK_BACK),
         "forwarddelete" => Some(VK_DELETE),
         "escape" | "esc" => Some(VK_ESCAPE),
@@ -543,21 +513,17 @@ fn vk_for(key: &str) -> anyhow::Result<VIRTUAL_KEY> {
     ))
 }
 
-/// Send one batch. `SendInput` inserts fewer events than offered when UIPI blocks
-/// the input — it reports no error, only a short count. Delivering nothing is a
-/// refusal; a short batch is [`Impact::Unconfirmed`], naming how much of the whole
-/// call was delivered, after what this batch left held is let go.
+/// Send one batch. UIPI-blocked input reports no error, only a short count.
 fn send(events: &[INPUT]) -> anyhow::Result<Impact> {
     if events.is_empty() {
         return Ok(Impact::Done);
     }
     for (index, batch) in events.chunks(INPUT_BATCH).enumerate() {
-        // SAFETY: the binding passes `batch`'s own length as the event count and
-        // `size_of::<INPUT>()` as the stride, and the slice outlives the call.
+        // SAFETY: the binding takes `batch`'s own length and `size_of::<INPUT>()`; the slice
+        // outlives the call.
         let sent = unsafe { SendInput(batch, std::mem::size_of::<INPUT>() as i32) };
         if sent as usize != batch.len() {
-            // Everything this call delivered so far, earlier batches included: a
-            // modifier pressed there is still down.
+            // Everything delivered so far, earlier batches included.
             let delivered = index * INPUT_BATCH + sent as usize;
             if delivered == 0 {
                 return Err(core::taxonomy_error(
@@ -581,18 +547,14 @@ fn send(events: &[INPUT]) -> anyhow::Result<Impact> {
     Ok(Impact::Done)
 }
 
-/// Release whatever the landed events left held, buttons before keys and in reverse
-/// order, and name what a refused repair leaves down. Without this a partial
-/// insertion (a desktop switch mid-batch) leaves a modifier held, or — for a click
-/// truncated between down and up — the mouse button down, until the owner presses
-/// and releases it again.
+/// Release whatever the landed events left held, buttons before keys and in reverse order.
 fn release_held(landed: &[INPUT]) -> Option<String> {
     let mut keys: Vec<VIRTUAL_KEY> = Vec::new();
     let mut buttons: Vec<MOUSE_EVENT_FLAGS> = Vec::new();
     for input in landed {
         if input.r#type == INPUT_KEYBOARD {
-            // SAFETY: `r#type` says this union holds a keyboard event, which is what
-            // was pushed; reading `ki` copies plain integers out.
+            // SAFETY: `r#type` says this union holds a keyboard event; reading `ki` copies
+            // integers.
             let key = unsafe { input.Anonymous.ki };
             if key.dwFlags.contains(KEYEVENTF_KEYUP) {
                 keys.retain(|vk| *vk != key.wVk);
@@ -628,8 +590,7 @@ fn release_held(landed: &[INPUT]) -> Option<String> {
     if releases.is_empty() {
         return None;
     }
-    // SAFETY: same contract as `send` — the slice's own length and element size, and it
-    // outlives the call.
+    // SAFETY: as in `send` — the slice's length and element size, and it outlives the call.
     let sent = unsafe { SendInput(&releases, std::mem::size_of::<INPUT>() as i32) };
     (sent as usize != releases.len()).then(|| {
         "the release of what landed was itself refused, so a key or button may still be held down"

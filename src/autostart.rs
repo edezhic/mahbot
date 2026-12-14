@@ -1,57 +1,38 @@
 //! Start at login: the product's own registration with the operating system.
 //!
-//! A host gets one registration, and the installer is the one that picks it: a Linux host with
-//! no graphical system gets the system unit ([`SYSTEM_UNIT`]), every other host starts the
-//! product at login. This module owns the login side of that choice and follows the
-//! installer's where it made one — with the unit in place it removes the login entry and never
-//! writes one, because the two would start two copies. A unit the owner masked counts as in place,
-//! in either form — a link to `/dev/null`, or one that points at nothing, in the unit's own place or
-//! only for the running session: the owner said this service must not run, so the product neither
-//! registers at login nor starts there.
-//!
-//! Each platform keeps one fixed identity, so a start after an install, an update or a move
-//! re-points the same entry rather than adding a second one. The owner's decision is
-//! `crate::config`'s (`autolaunch`), and it outlives installs. A disable made in the system's own
-//! settings is real state here — a login entry disabled there, or the installer's unit disabled
-//! with `systemctl` — it reads as "not registered", and nothing in the product overrides it on its
-//! own.
+//! The installer picks the one registration a host gets: the system unit ([`SYSTEM_UNIT`]) on a
+//! Linux host with no graphical system, a login entry everywhere else — never both, or two copies
+//! start. Each platform keeps one fixed identity, so a start re-points the same entry.
 
 use std::path::Path;
 
 use anyhow::Context as _;
 
-/// The system unit the installer registers on a Linux host with no graphical system. Root's to
-/// write and remove, and the one registration such a host gets.
+/// The system unit the installer registers on a Linux host with no graphical system.
 const SYSTEM_UNIT: &str = "/etc/systemd/system/mahbot.service";
 
-/// The name systemd knows the unit by — the word every command that reaches it carries.
 const UNIT_NAME: &str = "mahbot.service";
 
-/// The symlink systemd enables a unit with. The file alone starts nothing: a host whose unit was
-/// `systemctl disable`d keeps it and boots the product no more, so this — not the file — is what
-/// "registered" means.
+/// The symlink systemd enables a unit with: a `systemctl disable`d unit keeps its file and boots
+/// nothing.
 const SYSTEM_UNIT_ENABLED: &str = "/etc/systemd/system/multi-user.target.wants/mahbot.service";
 
-/// Where `systemctl mask --runtime` leaves its link: a mask that lives for the running session only,
-/// and gone at the next boot.
+/// Where `systemctl mask --runtime` leaves its link: a mask for the running session only.
 const SYSTEM_UNIT_RUNTIME: &str = "/run/systemd/system/mahbot.service";
 
-/// Whether the installer left its unit on this host at all — a mask included, since the owner who
-/// wrote one said the unit is not to run. It answers which registration the host has (the
-/// installer's choice), not whether that registration is enabled ([`system_unit_enabled`]). Always
-/// `false` off Linux, where there is no such unit to respect.
+/// Whether the installer left its unit here at all, a mask included (which registration, not
+/// whether enabled).
 pub(crate) fn system_unit_installed() -> bool {
     cfg!(target_os = "linux")
         && unit_installed(Path::new(SYSTEM_UNIT), Path::new(SYSTEM_UNIT_RUNTIME))
 }
 
-/// Whether systemd is set to start the installer's unit at boot.
 pub(crate) fn system_unit_enabled() -> bool {
     cfg!(target_os = "linux") && Path::new(SYSTEM_UNIT_ENABLED).exists()
 }
 
-/// The mask on this host's unit, when the owner put one there — the one state in which the product
-/// must not register itself at login at all, whatever its own decision says.
+/// The mask on this host's unit, when the owner put one there: the one state in which nothing
+/// registers at login.
 pub(crate) fn system_unit_mask() -> Option<Mask> {
     if cfg!(target_os = "linux") {
         host_mask(Path::new(SYSTEM_UNIT), Path::new(SYSTEM_UNIT_RUNTIME))
@@ -60,37 +41,31 @@ pub(crate) fn system_unit_mask() -> Option<Mask> {
     }
 }
 
-/// What a masked unit means for start-at-login — the one sentence the switch's hint, the read-back
-/// and the write's refusal all state.
 const MASKED_AT_LOGIN: &str = "nothing registers at login while the mask stays";
 
-/// [`MASKED_AT_LOGIN`] with the command that undoes `mask`, for every place that can name one.
 pub(crate) fn masked_at_login(mask: Mask) -> String {
     format!("{MASKED_AT_LOGIN}; run `{}` to undo it", mask.undo())
 }
 
-/// Whether the host has the installer's unit at all, over the paths it is read from — so a test can
-/// exercise it on files it made instead of on a host's own.
+/// Whether the installer's unit is there at all; paths are parameters so a test can use its own.
 fn unit_installed(unit: &Path, runtime: &Path) -> bool {
     unit.is_file() || host_mask(unit, runtime).is_some()
 }
 
-/// The mask the host carries, and what it is made of — each form is undone by a different command.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Mask {
-    /// A link to `/dev/null` in the unit's own place, which the service manager knows as a mask.
+    /// A link to `/dev/null` in the unit's own place.
     DevNull,
-    /// The same, under `/run` for the running session only.
+    /// The same, for the running session only.
     DevNullRuntime,
-    /// A link to nothing in the unit's own place: the manager calls it `not-found`, and
-    /// `systemctl unmask` leaves it where it is.
+    /// A link to nothing in the unit's own place: the manager calls it `not-found` and `systemctl
+    /// unmask` leaves it.
     Dangling,
-    /// The same, under `/run` for the running session only.
+    /// The same, for the running session only.
     DanglingRuntime,
 }
 
 impl Mask {
-    /// The command that removes this mask, as the host can run it.
     pub(crate) fn undo(self) -> String {
         match self {
             Self::DevNull => format!("sudo systemctl unmask {UNIT_NAME}"),
@@ -101,9 +76,8 @@ impl Mask {
     }
 }
 
-/// The mask the host carries, if any: the one in the unit's own place, or — where nothing else is
-/// there, since systemd reads that path first — one that lives only for the running session. A unit
-/// file, a directory, an alias link and a broken unit are not masks.
+/// The mask the host carries: the unit's own place first, else one that lives only for the running
+/// session. A unit file, a directory, an alias link and a broken unit are not masks.
 fn host_mask(unit: &Path, runtime: &Path) -> Option<Mask> {
     if let Some(mask) = mask_at(unit, false) {
         return Some(mask);
@@ -114,8 +88,7 @@ fn host_mask(unit: &Path, runtime: &Path) -> Option<Mask> {
     None
 }
 
-/// The mask `path` is — the unit's own place when `runtime` is false, the running session's when it
-/// is true — or `None` when it is not one.
+/// The mask `path` is, for the unit's own place or the running session's.
 fn mask_at(path: &Path, runtime: bool) -> Option<Mask> {
     // A link's target names its own directory when it is relative, as it does for systemd.
     let target = std::fs::read_link(path).ok()?;
@@ -136,13 +109,12 @@ fn mask_at(path: &Path, runtime: bool) -> Option<Mask> {
             Mask::Dangling
         })
     } else {
-        // A link to a unit that is there is an alias, and one that cannot be resolved for another
-        // reason — a loop, a directory this process may not read — is a broken unit, not a mask.
+        // A link to a unit that is there is an alias; one unresolvable otherwise is a broken unit,
+        // not a mask.
         None
     }
 }
 
-/// Whether nothing at all is at `path` — not a unit, not a link, not a directory.
 fn nothing_at(path: &Path) -> bool {
     matches!(
         std::fs::symlink_metadata(path),
@@ -150,13 +122,9 @@ fn nothing_at(path: &Path) -> bool {
     )
 }
 
-/// Keep the system's registration true to the installer's choice and to the running binary.
-/// Called at every start; a no-op for a copy built from sources.
-///
-/// With the installer's unit in place — masked included — the login entry is only ever removed:
-/// enabled or not, the host's registration is the unit, and writing an entry beside it would start
-/// two copies. An entry that was already there when the mask went on may start one copy before this
-/// removes it, which is accepted; a masked host is told in the log why start-at-login stops working.
+/// Keep the system's registration true to the installer's choice and to the running binary; a no-op
+/// for a copy built from sources. With the unit in place — masked included — the login entry is
+/// only ever removed: one beside it would start two copies.
 pub fn reconcile() {
     if !crate::self_update::is_published_copy() {
         return;
@@ -181,8 +149,7 @@ pub fn reconcile() {
     }
 }
 
-/// What a read of the login registration answered: the OS's own answer, and the mask that overrides
-/// it — `None` for each = unknown, never "off".
+/// What a read of the login registration answered; `None` for each = unknown, never "off".
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LoginRead {
     pub(crate) registered: Option<bool>,
@@ -190,9 +157,7 @@ pub(crate) struct LoginRead {
 }
 
 /// Whether the system reports a registration that will start the product at login, read with the
-/// mask that overrides it so one look at the host answers both. An entry the owner disabled reads as
-/// `false`, a masked unit reads as `false` (nothing starts under a mask) whatever a stale enablement
-/// says, and a probe that could not run as `None`.
+/// mask that overrides it. A disabled entry and a masked unit read `false`; an unrun probe `None`.
 pub(crate) fn read_login() -> LoginRead {
     let mask = system_unit_mask();
     LoginRead {
@@ -208,12 +173,8 @@ pub(crate) fn read_login() -> LoginRead {
 }
 
 /// Apply the owner's choice: remove everything, or (re)write the registration and clear a
-/// system-side disable. Returns what the system reports afterwards.
-///
-/// Where the installer left its unit, the start is the service manager's to set — the switch
-/// cannot enable a disabled unit (that needs root) and must not claim it did, so both answers
-/// name the command that does it. A masked unit is refused first: no enable or disable takes
-/// effect on one, and nothing registers at login while the mask stays.
+/// system-side disable. Where the installer left its unit the start is the service manager's to set
+/// — the switch cannot enable a disabled unit (that needs root) and must not claim it did.
 pub(crate) fn set_enabled(enabled: bool) -> anyhow::Result<Option<bool>> {
     if let Some(mask) = system_unit_mask() {
         anyhow::bail!(
@@ -241,13 +202,11 @@ pub(crate) fn set_enabled(enabled: bool) -> anyhow::Result<Option<bool>> {
     Ok(platform::registered())
 }
 
-/// The owner's decision: absence of the row means on.
 fn decision() -> bool {
     crate::config::flag_on(crate::config::CONFIG.autolaunch().as_deref())
 }
 
-/// The one identity the registration has on macOS: the launchd label, and the name of the
-/// file that carries it.
+/// The one identity the registration has on macOS: the launchd label, and the file that carries it.
 #[cfg_attr(not(target_os = "macos"), expect(dead_code))]
 const LABEL: &str = "com.mahbot.autostart";
 
@@ -267,7 +226,6 @@ fn xml_escaped(text: &str) -> String {
     out
 }
 
-/// The launchd agent that starts `exe` at login.
 #[cfg_attr(not(target_os = "macos"), expect(dead_code))]
 fn plist_text(exe: &Path) -> String {
     format!(
@@ -306,8 +264,8 @@ fn launchctl_override_disabled(dump: &str, label: &str) -> bool {
     })
 }
 
-/// The XDG autostart entry that starts `exe` at login. A disabled entry carries both keys a
-/// desktop honours: `Hidden` (desktop-agnostic) and `X-GNOME-Autostart-enabled`.
+/// The XDG autostart entry for `exe`; a disabled entry carries `Hidden` and
+/// `X-GNOME-Autostart-enabled`.
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), expect(dead_code))]
 fn desktop_entry_text(exe: &Path, enabled: bool) -> String {
     let mut text = format!(
@@ -322,8 +280,8 @@ fn desktop_entry_text(exe: &Path, enabled: bool) -> String {
     text
 }
 
-/// Whether a desktop entry carries the owner's system-side disable. The entry is a key file, so
-/// the spelling is free: key and value are trimmed, and the values read case-insensitively.
+/// Whether a desktop entry carries the owner's system-side disable (values read
+/// case-insensitively).
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), expect(dead_code))]
 fn desktop_disabled(text: &str) -> bool {
     text.lines().any(|line| {
@@ -339,8 +297,7 @@ fn desktop_disabled(text: &str) -> bool {
     })
 }
 
-/// The `Run` value's data: the program path quoted, because profile names and
-/// `%LOCALAPPDATA%` can contain spaces, followed by the login word.
+/// The `Run` value's data: the quoted program path (it can hold spaces) and the login word.
 #[cfg_attr(not(windows), expect(dead_code))]
 fn windows_command(exe: &Path) -> String {
     format!(
@@ -350,22 +307,20 @@ fn windows_command(exe: &Path) -> String {
     )
 }
 
-/// Whether the startup manager's record disables the entry: its first byte is odd when disabled
-/// (`0x03`, `0x07`) and even when enabled (`0x02`, `0x06`). No value at all means enabled.
+/// Whether the startup manager's record disables the entry: its first byte is odd when disabled,
+/// even when enabled.
 #[cfg_attr(not(windows), expect(dead_code))]
 fn startup_approved_disabled(record: &[u8]) -> bool {
     record.first().is_some_and(|flag| flag & 1 == 1)
 }
 
-/// The startup manager's record for an entry the owner has not disabled: the "enabled" flag
-/// followed by a zeroed `FILETIME`. The system stamps a time only when it disables an entry,
-/// and the product never disables one — it removes it instead.
+/// The startup manager's record for an entry the owner has not disabled: the "enabled" flag and a
+/// zeroed `FILETIME`, which the system stamps only when it disables one.
 #[cfg_attr(not(windows), expect(dead_code))]
 const STARTUP_APPROVED_ENABLED: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-/// Write `text` to `path` through a temp file in the same directory and a rename, so a login
-/// never reads half a file. The mode is set explicitly: launchd refuses an agent its group and
-/// the world can write to.
+/// Write `text` through a temp file and a rename, so a login never reads half a file; the mode is
+/// explicit for launchd.
 #[cfg(unix)]
 fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -385,13 +340,12 @@ fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
             .with_context(|| format!("{} could not be put in place", path.display()))
     })();
     if outcome.is_err() {
-        // Nothing sweeps this directory, so a failed write must not leave the temp file behind.
+        // Nothing sweeps this directory, so a failed write must not leave the temp file.
         let _ = std::fs::remove_file(&tmp);
     }
     outcome
 }
 
-/// Remove `path`, with an entry that is not there counting as removed already.
 #[cfg(unix)]
 fn remove_file_if_present(path: &Path) -> anyhow::Result<()> {
     match std::fs::remove_file(path) {
@@ -409,7 +363,7 @@ mod platform {
 
     use super::{LABEL, launchctl_override_disabled, plist_text, remove_file_if_present};
 
-    /// The owner's own uid: the per-user launchd domain and its override database are keyed by it.
+    /// The owner's own uid: the per-user launchd domain is keyed by it.
     fn uid() -> u32 {
         // SAFETY: `getuid` takes no arguments and has no preconditions.
         unsafe { libc::getuid() }
@@ -434,16 +388,14 @@ mod platform {
                 // An entry whose disable cannot be read is not known to start anything.
                 Some(!disabled_by_system()?)
             }
-            // Nothing launchd can load there.
             Ok(_) => Some(false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
-            // A registration that cannot be inspected is not known to start anything.
             Err(_) => None,
         }
     }
 
-    /// Write the agent unless it is already exactly right. The disable lives in launchd's
-    /// override database rather than in the file, so a rewrite keeps it.
+    /// Write the agent unless it is already exactly right; the disable lives in launchd's database,
+    /// so a rewrite keeps it.
     pub(super) fn ensure(exe: &Path) -> anyhow::Result<()> {
         let path = plist_path()?;
         let text = plist_text(exe);
@@ -457,9 +409,8 @@ mod platform {
         let path = plist_path()?;
         super::write_atomic(&path, &plist_text(exe))?;
         clear_system_disable();
-        // The switch reports what the system holds, so the clear is judged by the database
-        // rather than by the exit status. An unreadable database is not a refusal to allow the
-        // login item.
+        // The switch reports what the system holds, so the clear is judged by the database, not the
+        // exit status. An unreadable database is not a refusal to allow the login item.
         anyhow::ensure!(
             disabled_by_system() != Some(true),
             "macOS still has the login item disabled — allow MahBot in System Settings › General › Login Items"
@@ -471,9 +422,8 @@ mod platform {
         remove_file_if_present(&plist_path()?)
     }
 
-    /// Whether launchd's override database disables `LABEL` — the state System Settings'
-    /// "Allow in the Background" switch writes. The database is per-user, so it is the same
-    /// list whichever domain is named. `None` when it cannot be read, which is not "not disabled".
+    /// Whether launchd's override database disables `LABEL` — the state System Settings' "Allow in
+    /// the Background" switch writes. `None` when unreadable, which is not "not disabled".
     fn disabled_by_system() -> Option<bool> {
         let output = std::process::Command::new("/bin/launchctl")
             .args(["print-disabled", &format!("gui/{}", uid())])
@@ -518,26 +468,21 @@ mod platform {
     use super::{STARTUP_APPROVED_ENABLED, startup_approved_disabled, windows_command};
     use crate::util::registry::{os_reason, utf16_bytes, utf16_text, wide};
 
-    /// The per-user key the system starts a program from at login.
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     /// The record the system's own startup manager reads and writes; the owner's disable lives
     /// here.
     const APPROVED_KEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-    /// The one value name the product uses, on both keys.
     const VALUE: &str = "MahBot";
 
     pub(super) fn registered() -> Option<bool> {
         match read(RUN_KEY, VALUE) {
             Ok(None) => Some(false),
-            // A registration whose disable cannot be read is not known to start anything.
             Ok(Some(_)) => disabled_by_system().ok().map(|disabled| !disabled),
             Err(_) => None,
         }
     }
 
-    /// Point the `Run` value at `exe` when it does not already say so. The startup-manager
-    /// record is not touched: that is where the owner's own disable lives.
     pub(super) fn ensure(exe: &Path) -> anyhow::Result<()> {
         let want = windows_command(exe);
         if read_string(RUN_KEY, VALUE)?.as_deref() != Some(want.as_str()) {
@@ -546,15 +491,15 @@ mod platform {
         Ok(())
     }
 
-    /// Write the `Run` value and an enabled startup-manager record — re-adding the value alone
-    /// does not clear a disable made in Task Manager.
+    /// Write the `Run` value and an enabled startup-manager record — the value alone does not clear
+    /// a Task Manager disable.
     pub(super) fn enable(exe: &Path) -> anyhow::Result<()> {
         write(RUN_KEY, VALUE, REG_SZ, &utf16_bytes(&windows_command(exe)))?;
         write(APPROVED_KEY, VALUE, REG_BINARY, &STARTUP_APPROVED_ENABLED)
     }
 
-    /// Remove the `Run` value and the startup-manager record, so a later re-registration is not
-    /// silently disabled. A value that is not there is not an error.
+    /// Remove both values, so a later re-registration is not silently disabled. A missing value is
+    /// not an error.
     pub(super) fn remove() -> anyhow::Result<()> {
         delete(RUN_KEY, VALUE)?;
         delete(APPROVED_KEY, VALUE)
@@ -564,7 +509,6 @@ mod platform {
         Ok(read(APPROVED_KEY, VALUE)?.is_some_and(|record| startup_approved_disabled(&record)))
     }
 
-    /// A value's raw bytes, or `None` when the key or the value is not there.
     fn read(key_path: &str, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
         let Some(key) = open(key_path, KEY_QUERY_VALUE)? else {
             return Ok(None);
@@ -583,8 +527,7 @@ mod platform {
         let name = wide(name);
         let mut kind: REG_VALUE_TYPE = 0;
         let mut size: u32 = 0;
-        // SAFETY: a size query — no data pointer — as the API documents, with
-        // `name` outliving the call and the two out-parameters ours.
+        // SAFETY: a size query — no data pointer — as the API documents.
         let status = unsafe {
             RegQueryValueExW(
                 key,
@@ -606,8 +549,7 @@ mod platform {
         }
         let mut data = vec![0u8; size as usize];
         let mut read = size;
-        // SAFETY: `data` holds `size` bytes and `read` tells the API how many of
-        // them it may fill; `name` outlives the call.
+        // SAFETY: `data` holds `size` bytes and `read` tells the API how many of them it may fill.
         let status = unsafe {
             RegQueryValueExW(
                 key,
@@ -639,8 +581,8 @@ mod platform {
     fn open(key_path: &str, access: REG_SAM_FLAGS) -> anyhow::Result<Option<HKEY>> {
         let path = wide(key_path);
         let mut key: HKEY = std::ptr::null_mut();
-        // SAFETY: `path` is a NUL-terminated UTF-16 string that outlives the call,
-        // and `key` is ours to fill.
+        // SAFETY: `path` is a NUL-terminated UTF-16 string that outlives the call, and `key` is
+        // ours to fill.
         let status =
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, access, &raw mut key) };
         match status {
@@ -657,9 +599,8 @@ mod platform {
         let path = wide(key_path);
         let mut key: HKEY = std::ptr::null_mut();
         let mut disposition = 0;
-        // SAFETY: `path` is a NUL-terminated UTF-16 string that outlives the call,
-        // `key` and `disposition` are ours to fill, and the default security
-        // attribute is the process's own.
+        // SAFETY: `path` outlives the call, `key` and `disposition` are ours to fill, and the
+        // default security attribute is the process's own.
         let status = unsafe {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -687,8 +628,8 @@ mod platform {
         let Ok(size) = u32::try_from(data.len()) else {
             anyhow::bail!("a login registration value is too long to store");
         };
-        // SAFETY: `name` and `data` are the value name and data the API reads, and
-        // both outlive the call.
+        // SAFETY: `name` and `data` are the value name and data the API reads, and both outlive the
+        // call.
         let status = unsafe { RegSetValueExW(key, name.as_ptr(), 0, kind, data.as_ptr(), size) };
         if status != ERROR_SUCCESS {
             anyhow::bail!(os_reason(
@@ -704,8 +645,8 @@ mod platform {
             return Ok(());
         };
         let name = wide(name);
-        // SAFETY: `name` is a NUL-terminated UTF-16 value name that outlives the
-        // call and `key` is open for writing.
+        // SAFETY: `name` is a NUL-terminated UTF-16 value name that outlives the call and `key` is
+        // open for writing.
         let status = unsafe { RegDeleteValueW(key, name.as_ptr()) };
         // SAFETY: `key` came from `open` and nothing uses it after this.
         unsafe { RegCloseKey(key) };
@@ -729,7 +670,6 @@ mod platform {
 
     use super::{desktop_disabled, desktop_entry_text, remove_file_if_present};
 
-    /// `~/.config/autostart/mahbot.desktop`.
     fn entry_path() -> anyhow::Result<PathBuf> {
         let config = directories::BaseDirs::new()
             .context("the config directory is unknown")?
@@ -743,12 +683,10 @@ mod platform {
         match std::fs::read_to_string(&path) {
             Ok(text) => Some(!desktop_disabled(&text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
-            // An entry that cannot be read is not known to start anything.
             Err(_) => None,
         }
     }
 
-    /// Point the entry at `exe`, preserving a disable the owner made in the system's own settings.
     pub(super) fn ensure(exe: &Path) -> anyhow::Result<()> {
         let path = entry_path()?;
         let current = std::fs::read_to_string(&path).ok();
@@ -776,17 +714,14 @@ mod platform {
 mod tests {
     use super::*;
 
-    /// The installer's own text, which the tripwires below read: what it writes for a unit, how it
-    /// decides the registration and where the login entry lives are all stated there.
+    /// The installer's own text, which the tripwires below read.
     fn install_script() -> String {
         std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
             .expect("install.sh is part of the tree")
     }
 
-    /// The two unit facts answer two different questions, and both are the installer's own: the
-    /// file says which registration the host has, the wants symlink says whether systemd starts it.
-    /// Both paths are built from the installer's own text, so a change on either side fails here
-    /// instead of landing on an operator's host.
+    /// Both facts come from the installer's own text: the file says which registration the host
+    /// has, the wants symlink whether systemd starts it.
     #[test]
     fn the_system_unit_paths_are_the_installers_own() {
         let installer = install_script();
@@ -809,16 +744,14 @@ mod tests {
             SYSTEM_UNIT, path,
             "the product must look for the unit where the installer writes it"
         );
-        // systemd enables a unit through the wants symlink of the target its [Install] section
-        // names, which is why the product reads that symlink rather than the unit file.
+        // systemd enables a unit through the wants symlink of the target its [Install] names.
         let target = assigned("WantedBy=");
         assert_eq!(
             SYSTEM_UNIT_ENABLED,
             format!("/etc/systemd/system/{target}.wants/{name}"),
             "the product must read the wants symlink of the target the unit is wanted by"
         );
-        // A mask for the running session only is read from `/run`, which is the path the installer
-        // reports to its owner — one location, or the product would look where no mask is.
+        // A runtime mask is read from `/run`, the one place systemd writes it.
         assert!(
             installer.contains("UNIT_KEPT_AT=\"/run/systemd/system/$UNIT_NAME\""),
             "the installer must read a runtime mask from the one place systemd writes it"
@@ -830,10 +763,8 @@ mod tests {
         );
     }
 
-    /// A mask is the owner's decision that the service must not run, and a plain file check reads it
-    /// as "no unit here" — so the product must count it as the host's registration. Only a mask
-    /// does: a broken unit, a directory at the unit's path and a unit file beside a runtime mask all
-    /// keep the treatment they had, and each mask form is undone by the command that reaches it.
+    /// A mask is the owner's decision that the service must not run, and a plain file check reads
+    /// it as "no unit here" — so the product counts it as the host's registration.
     #[cfg(unix)]
     #[test]
     fn a_masked_unit_counts_as_installed_and_nothing_else_does() {
@@ -845,16 +776,13 @@ mod tests {
         let unit = dir.join("mahbot.service");
         let runtime = dir.join("run-mahbot.service");
 
-        // Nothing at either path: the unit was removed entirely, so the host has no service.
         assert!(!unit_installed(&unit, &runtime));
         assert!(host_mask(&unit, &runtime).is_none());
 
-        // A unit file is the installer's registration, and no mask.
         std::fs::write(&unit, "[Unit]\n").unwrap();
         assert!(unit_installed(&unit, &runtime));
         assert!(host_mask(&unit, &runtime).is_none());
 
-        // The mask `systemctl mask` writes, where the unit was.
         std::fs::remove_file(&unit).unwrap();
         symlink("/dev/null", &unit).unwrap();
         assert!(unit_installed(&unit, &runtime));
@@ -863,16 +791,12 @@ mod tests {
             Some("sudo systemctl unmask mahbot.service")
         );
 
-        // A link spelled relative to its own directory reaches the same `/dev/null`, and is the same
-        // statement.
         std::fs::create_dir_all(dir.join("dev")).unwrap();
         symlink("/dev/null", dir.join("dev").join("null")).unwrap();
         std::fs::remove_file(&unit).unwrap();
         symlink("dev/null", &unit).unwrap();
         assert!(host_mask(&unit, &runtime).is_some());
 
-        // A link whose target is gone is the same statement, and systemd does not know it as a
-        // mask: the link is removed as the file it is, not unmasked.
         std::fs::remove_file(&unit).unwrap();
         symlink(dir.join("gone.service"), &unit).unwrap();
         assert!(unit_installed(&unit, &runtime));
@@ -881,8 +805,7 @@ mod tests {
             Some("sudo rm /etc/systemd/system/mahbot.service")
         );
 
-        // A mask for the running session only, with no unit file behind it, is undone by the form
-        // that names it.
+        // A runtime-only mask with no unit file behind it is undone by the form that names it.
         std::fs::remove_file(&unit).unwrap();
         symlink("/dev/null", &runtime).unwrap();
         assert!(unit_installed(&unit, &runtime));
@@ -896,21 +819,19 @@ mod tests {
         assert!(unit_installed(&unit, &runtime));
         assert!(host_mask(&unit, &runtime).is_none());
 
-        // A link to a unit file that is there is an alias, not a mask.
         std::fs::remove_file(&unit).unwrap();
         std::fs::write(dir.join("real.service"), "[Unit]\n").unwrap();
         symlink(dir.join("real.service"), &unit).unwrap();
         assert!(unit_installed(&unit, &runtime));
         assert!(host_mask(&unit, &runtime).is_none());
 
-        // A directory at the unit's path is neither a unit nor a mask, exactly as before — and it is
-        // not made one by a runtime mask beside it.
+        // A directory at the unit's path is neither unit nor mask, even beside a runtime mask.
         std::fs::remove_file(&unit).unwrap();
         std::fs::create_dir(&unit).unwrap();
         assert!(!unit_installed(&unit, &runtime));
         assert!(host_mask(&unit, &runtime).is_none());
 
-        // Both masks at once: systemd reads the unit's own place first, so that is the one named.
+        // Both masks at once: systemd reads the unit's own place first.
         std::fs::remove_dir(&unit).unwrap();
         symlink("/dev/null", &unit).unwrap();
         assert_eq!(
@@ -921,10 +842,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A unit systemd refuses leaves the host registered and unstarted, and the shipped defect —
-    /// `WorkingDirectory="$HOME"`, which systemd does not unquote — did exactly that while
-    /// `systemctl enable` still succeeded. The stop timeout is the product's own drain cap, so a
-    /// drift there would either cut a drain short or hold a stop open long after the work is gone.
+    /// A unit systemd refuses leaves the host registered and unstarted (`WorkingDirectory="$HOME"`
+    /// is not unquoted by systemd), and the stop timeout is the product's own drain cap.
     #[test]
     fn the_unit_the_installer_writes_is_one_the_service_manager_will_load() {
         let installer = install_script();
@@ -944,9 +863,8 @@ mod tests {
             !installer.contains("TimeoutStopSec=900"),
             "a literal stop timeout would drift from the product's drain cap"
         );
-        // The value is the drain cap plus an allowance for the closing steps after it, so the manager
-        // never ends a stop before the drain has had the time the product allows it. The allowance is
-        // whatever the script names it, as long as there is one.
+        // The value is the drain cap plus an allowance for the closing steps, so a stop is never
+        // ended before the drain had its time.
         assert!(
             installer.contains("STOP_TIMEOUT_SECS=$((DRAIN_CAP_SECS + ")
                 && !installer.contains("STOP_TIMEOUT_SECS=$((DRAIN_CAP_SECS + 0))"),

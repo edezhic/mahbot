@@ -1,17 +1,13 @@
 //! The pure text, name, path and lock primitives a transport and the product both need.
-//!
-//! Nothing here reads a ticket, a store, a configuration value or a workspace: each is a
-//! self-contained spelling of one rule, so both sides apply the same rule instead of each keeping
-//! a copy that can drift. The product reaches them through aliases of its own.
 
 use super::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 use std::path::{Path, PathBuf};
 
 /// Extension trait to unwrap poisoned lock results, replacing the long form with
-/// `.unwrap_poison()`.
+/// `.unwrap_poison()` — a poisoned lock is not a crash.
 pub trait UnwrapPoison {
     type Inner;
-    /// Unwrap the lock result, recovering the inner value even if the lock is poisoned.
+    /// Recover the inner value even if the lock is poisoned.
     #[must_use]
     fn unwrap_poison(self) -> Self::Inner;
 }
@@ -23,9 +19,7 @@ impl<T> UnwrapPoison for Result<T, std::sync::PoisonError<T>> {
     }
 }
 
-/// Placeholder that replaces an inline image data URI wherever bounded, displayable text is
-/// persisted. The desktop display layer recognises it by this prefix alone; the byte count that
-/// follows is display-only.
+/// The desktop display layer matches this prefix alone; the count after it is display-only.
 pub const DATA_URI_OMITTED_PREFIX: &str = "<data-uri omitted";
 
 /// Truncate to at most `max_bytes` bytes, never splitting a character.
@@ -38,15 +32,12 @@ pub fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
     }
 }
 
-/// `Some(s.to_string())` for a non-empty value, `None` for an empty one — the shape a field that
-/// absent and empty both mean nothing takes.
 #[must_use]
 pub fn none_if_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
-/// Whether `character` is a break a text stack may start a line at: the mandatory breaks of UAX
-/// #14. A rendered answer's lines come from untrusted text, so escaping must account for every one.
+/// The mandatory breaks of UAX #14; escaping untrusted rendered text must cover every one.
 #[must_use]
 pub fn is_line_break(character: char) -> bool {
     matches!(
@@ -55,10 +46,7 @@ pub fn is_line_break(character: char) -> bool {
     )
 }
 
-/// Neutralize a name taken from an untrusted source before reuse: every control character, every
-/// break a text stack may take ([`is_line_break`]), both path separators, and the `[`/`]` a media
-/// marker is built from become `_` — safe both as a path component and inside a `[KIND:...]`
-/// marker.
+/// Every control char, line break, path separator and the `[`/`]` of a media marker become `_`.
 #[must_use]
 pub fn neutralized_name(name: &str) -> String {
     name.chars()
@@ -72,8 +60,7 @@ pub fn neutralized_name(name: &str) -> String {
         .collect()
 }
 
-/// The name without its final extension, or the whole name when it has none (or only a leading
-/// dot): `"report.pdf"` → `"report"`, `".env"` → `".env"`.
+/// `"report.pdf"` → `"report"`; a leading dot is not an extension, so `".env"` stays whole.
 #[must_use]
 pub fn name_stem(name: &str) -> &str {
     match name.rsplit_once('.') {
@@ -82,23 +69,18 @@ pub fn name_stem(name: &str) -> &str {
     }
 }
 
-/// The containers a picture stream rides in, by name — what an arrival calls a video before the
-/// probe settles what the file holds. `.ts` and `.mts` are deliberately absent: they are source
-/// files here, and one must not pay a probe — or a refusal — on every read.
+/// `.ts` and `.mts` are deliberately absent: they are source files here, and a read must not pay a
+/// probe.
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "avi", "webm", "flv", "wmv", "mpg", "mpeg", "ogv", "3gp", "3g2",
     "vob", "rm", "rmvb", "asf", "f4v", "divx", "m2ts",
 ];
 
-/// Extensions of the pictures the product DELIVERS as pictures: a produced file of one of these
-/// formats travels to the user as one, and an embedded picture of one is written through to the
-/// document reader's output verbatim. PNG/JPEG/WebP are the only codecs the product decodes
-/// locally; gif and bmp are not, so neither is a delivery picture.
+/// PNG/JPEG/WebP are the only codecs decoded locally, so gif and bmp are not delivery pictures.
 pub const DELIVERABLE_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
-/// A path's extension in the one form every format decision compares: lowercased, and `None` when
-/// the name carries none — a trailing dot included, which [`Path::extension`] reports as an empty
-/// one.
+/// The extension, lowercased; `None` when there is none — a trailing dot included, unlike
+/// [`Path::extension`].
 #[must_use]
 pub fn extension_of(path: &Path) -> Option<String> {
     path.extension()
@@ -107,26 +89,22 @@ pub fn extension_of(path: &Path) -> Option<String> {
         .filter(|ext| !ext.is_empty())
 }
 
-/// Whether `path`'s extension is one of `table`'s, compared through [`extension_of`].
 #[must_use]
 pub fn has_extension(path: &Path, table: &[&str]) -> bool {
     extension_of(path).is_some_and(|ext| table.contains(&ext.as_str()))
 }
 
-/// Whether `path` names a video container ([`VIDEO_EXTENSIONS`]).
 #[must_use]
 pub fn is_video_extension(path: &Path) -> bool {
     has_extension(path, VIDEO_EXTENSIONS)
 }
 
-/// Whether `target` is an `http`/`https` address, read exactly as written.
 #[must_use]
 pub fn is_http_url(target: &str) -> bool {
     target.starts_with("http://") || target.starts_with("https://")
 }
 
-/// Run a blocking closure on a multi-thread runtime, inline on any other: the one place a caller
-/// that must decode or read synchronously offloads without knowing which runtime it runs on.
+/// `block_in_place` on a multi-thread runtime, inline on any other.
 #[must_use]
 pub fn with_block_in_place<T>(f: impl FnOnce() -> T) -> T {
     if let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -137,7 +115,6 @@ pub fn with_block_in_place<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// The last component of `path`, or `path` itself when it has none.
 #[must_use]
 pub fn file_name_or_path(path: &str) -> &str {
     Path::new(path)
@@ -146,9 +123,8 @@ pub fn file_name_or_path(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// `NFD(toCasefold(NFD(name)))`, the Unicode canonical caseless matching: the full fold, so `ß`
-/// and `ss` (and `ﬃ` and `ffi`) are one key, and canonical decomposition, so composed and
-/// decomposed accents are one key. Two names are the same name exactly when their keys are.
+/// `NFD(toCasefold(NFD(name)))`: the full fold (`ß` = `ss`) and canonical decomposition, so
+/// composed and decomposed accents are one key.
 #[must_use]
 pub fn caseless_name_key(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization as _;
@@ -159,13 +135,12 @@ pub fn caseless_name_key(name: &str) -> String {
         .collect()
 }
 
-/// Input-size ceiling for the inbound-photo decode: a decode budget, never a transfer limit — no
-/// outgoing attachment is refused on it. Over-cap files are refused from metadata before the read.
+/// A decode budget, never a transfer limit: over-cap files are refused from metadata before the
+/// read.
 pub const INBOUND_IMAGE_MAX_INPUT_BYTES: u64 = 50 * 1024 * 1024;
 
-/// Map a decodable raster format to its uppercase annotation label (`"PNG" | "JPEG" | "WEBP"`);
-/// `None` for a format the product does not attach natively (GIF/BMP/...). The content sniff, the
-/// inbound-compression path and the raster mime table all derive their decision here.
+/// `None` for a format not attached natively (GIF/BMP/…); the content sniff and the raster mime
+/// table derive their decision here.
 #[must_use]
 pub fn image_format_native_label(fmt: image::ImageFormat) -> Option<&'static str> {
     use image::ImageFormat;
@@ -177,16 +152,11 @@ pub fn image_format_native_label(fmt: image::ImageFormat) -> Option<&'static str
     }
 }
 
-// --- The vocabulary both sides share -------------------------------------------------------------
-
-/// Take the urgent mark off the text a user typed: a leading `!`, after any spaces, tabs and blank
-/// lines, marks the message urgent and is consumed with that whitespace; every other message is
-/// returned exactly as written.
+/// A leading `!`, after any spaces, tabs and blank lines, marks the message urgent and is consumed
+/// with that whitespace; every other message comes back as written.
 ///
-/// Read on the typed text and nothing else — a caption rather than the attachment markers the
-/// surface composes around it, never a transcript or a forward prefix — so no product-added text
-/// can make a message urgent or an urgent one ordinary. There is no escape: an ordinary message
-/// opening with the mark is urgent, and loses its `!`.
+/// Read on the typed text alone — never a caption or a forward prefix — so no product-added text
+/// can change urgency. There is no escape: an ordinary message opening with the mark loses its `!`.
 #[must_use]
 pub fn take_urgent(typed: &str) -> (std::borrow::Cow<'_, str>, bool) {
     let rest = typed.trim_start();
@@ -199,9 +169,7 @@ pub fn take_urgent(typed: &str) -> (std::borrow::Cow<'_, str>, bool) {
     }
 }
 
-/// Truncate to at most `max_chars` Unicode characters, appending "…" if truncated — the ellipsis
-/// counts against the cap, trailing whitespace at the cut is stripped, `max_chars == 0` yields
-/// empty, and an input that already fits comes back unchanged.
+/// Truncation appends "…", which counts against the cap; `max_chars == 0` yields empty.
 #[must_use]
 pub fn truncate(input: &str, max_chars: usize) -> String {
     let Some(last_kept) = max_chars.checked_sub(1) else {
@@ -217,14 +185,11 @@ pub fn truncate(input: &str, max_chars: usize) -> String {
     format!("{}…", input[..cut].trim_end())
 }
 
-/// Strip the Windows verbatim (`\\?\`) prefix that `std::fs::canonicalize` produces, so the path
-/// can be handed to a shell child or rendered into a prompt. Only the two forms a canonicalized
-/// *local* path takes are rewritten — a drive path (`\\?\C:\…`) and the UNC form
-/// (`\\?\UNC\srv\share`) — and the drive form only when a separator follows the colon: `\\?\C:`
-/// alone is drive-relative. Anything else (a volume-GUID or `GLOBALROOT` device path), a path
-/// without the prefix, and one that cannot be spelled exactly comes back unchanged. The trade-off
-/// is deliberate: a child process cannot reach past the platform's classic path-length limit once
-/// the verbatim form is gone, which is accepted.
+/// Strip the Windows verbatim (`\\?\`) prefix `std::fs::canonicalize` produces, so the path can be
+/// handed to a shell child or a prompt. Only a drive path (`\\?\C:\…`) and the UNC form
+/// (`\\?\UNC\srv\share`) are rewritten, the drive form only when a separator follows the colon; a
+/// device path, an unprefixed path and one that cannot be spelled exactly come back unchanged — a
+/// child then cannot reach past the classic path-length limit, which is accepted.
 #[must_use]
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let Some(raw) = path.to_str() else {
@@ -242,19 +207,16 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// The path's canonical form, or the path itself when it cannot be resolved. Every file identity —
-/// a decode-cache key, two markers naming one target — is compared through this, so two spellings
-/// of one path never read as two files.
+/// The path's canonical form, or the path itself when it cannot be resolved. Every file identity (a
+/// decode-cache key, two markers naming one target) compares through this, so two spellings of one
+/// path never read as two files.
 #[must_use]
 pub fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// HTML entity pairs: (character, encoded_entity).
-///
-/// **Ordering invariant:** `&amp;` must come before `&#39;` before the named entities, else
-/// double-encoded input (`&amp;#39;`, `&amp;lt;`) decodes wrong. Append new entities **after** the
-/// existing entries.
+/// **Ordering invariant:** `&amp;` before `&#39;` before the named entities, else double-encoded
+/// input (`&amp;#39;`) decodes wrong. Append new entities after the existing entries.
 const HTML_ENTITIES: &[(char, &str)] = &[
     ('&', "&amp;"),
     ('\'', "&#39;"),
@@ -263,7 +225,6 @@ const HTML_ENTITIES: &[(char, &str)] = &[
     ('"', "&quot;"),
 ];
 
-/// Escape every character [`HTML_ENTITIES`] names, leaving the rest as written.
 #[must_use]
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -273,8 +234,8 @@ pub fn escape_html(s: &str) -> String {
     out
 }
 
-/// Push one character, escaped per [`HTML_ENTITIES`]; others pass through. The character-at-a-time
-/// form for hot loops such as Markdown converters.
+/// Pushes one character, escaped per [`HTML_ENTITIES`]; the form for hot loops such as Markdown
+/// converters.
 #[inline]
 pub fn push_escaped(ch: char, out: &mut String) {
     for &(c, entity) in HTML_ENTITIES {
@@ -286,8 +247,8 @@ pub fn push_escaped(ch: char, out: &mut String) {
     out.push(ch);
 }
 
-/// Decode the five entities back to characters, in [`HTML_ENTITIES`] order so double-encoded input
-/// (`&amp;#39;`) comes out right. A string with no `&` is returned as-is, skipping the work.
+/// Decodes in [`HTML_ENTITIES`] order, so double-encoded input (`&amp;#39;`) comes out right; a
+/// string with no `&` skips the work.
 #[must_use]
 pub fn decode_html_entities(s: &str) -> String {
     if !s.contains('&') {
@@ -302,17 +263,13 @@ pub fn decode_html_entities(s: &str) -> String {
     result
 }
 
-/// Maximum length (in Unicode chars) of a normalized reply snippet.
 const REPLY_SNIPPET_MAX_CHARS: usize = 100;
 
-/// Normalize a raw reply snippet into the deterministic shared form both the GUI quote header and
-/// the transport use. Order matters: decode HTML entities; strip a `<blockquote>…</blockquote>`
-/// wrapper (GUI-mirrored messages); remove all `<`/`>`; collapse
-/// `\r\n` and `\n` to single spaces (other whitespace untouched); map media markers inline
-/// (IMAGE→`[Photo]`, AUDIO→`[Voice message]`, VIDEO→`[Video]`, FILE→`[File]`); cap at
-/// [`REPLY_SNIPPET_MAX_CHARS`], the ellipsis inside the cap and whitespace at the cut trimmed. It
-/// operates on the raw content — callers invoke it before any markdown preprocessing so a live
-/// data-URI marker still maps.
+/// The deterministic shared form of a reply snippet, for the GUI quote header and the transport.
+/// Order matters: decode entities; strip a `<blockquote>…</blockquote>` wrapper; remove `<`/`>`;
+/// collapse `\r\n` and `\n` to spaces; map media markers; cap at [`REPLY_SNIPPET_MAX_CHARS`].
+/// Callers run it on raw content, before markdown preprocessing, so a live data-URI marker still
+/// maps.
 #[must_use]
 pub fn normalize_reply_text(raw: &str) -> String {
     let mut text = decode_html_entities(raw);
@@ -409,8 +366,7 @@ mod tests {
         );
     }
 
-    /// A path that cannot be spelled exactly comes back untouched: a lossy rewrite would name a
-    /// *different* path. The path here is a verbatim drive form with one invalid byte appended.
+    /// A lossy rewrite would name a *different* path: a verbatim drive form with one invalid byte.
     #[cfg(unix)]
     #[test]
     fn leaves_a_path_it_cannot_spell_exactly() {

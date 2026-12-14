@@ -1,13 +1,8 @@
 //! macOS and Linux process discovery and signalling for [`super`].
 //!
-//! Linux reads `/proc` directly and macOS the kernel's own process interface (libproc); both give
-//! the process table, each process's working directory and the files it holds open, so the open-file
-//! relation is answered per process on both. macOS command lines come from one `ps` run, because
-//! libproc exposes no command line.
-//!
-//! Another user's working directory, executable and descriptors are not ours to read, and such a
-//! process is not noted one by one: the product's agents run as this user, so a leftover of theirs
-//! is readable. Only a process of our own whose descriptor table refuses to be read is reported, so
+//! Linux reads `/proc`, macOS libproc; macOS command lines come from one `ps` run, because libproc
+//! exposes none. Another user's descriptors are not ours to read, and the product's agents run as
+//! this user: only a process of our own whose descriptor table refuses to be read is reported, so
 //! an answer is hedged only when a leftover of ours could really be hidden.
 
 use std::path::{Path, PathBuf};
@@ -20,7 +15,6 @@ use anyhow::{Context, Result};
 
 use super::{Held, Proc, Table};
 
-/// The bound on the one external probe (`ps`), so a wedged one cannot hold the tool call.
 #[cfg(target_os = "macos")]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -70,8 +64,7 @@ pub(super) async fn table() -> Result<Table> {
         let Some((pid, parent, command)) = parse_ps(line) else {
             continue;
         };
-        // A process whose start time cannot be read is another identity's or a zombie, and neither
-        // is the product's leftover: `identity` fails for exactly that set on this platform.
+        // An unreadable start time means another identity's process or a zombie: not our leftover.
         let Some(start_ms) = identity(pid) else {
             continue;
         };
@@ -105,9 +98,7 @@ pub(super) async fn holders(procs: &[Proc], target: &Path) -> Result<Held> {
 
     let target = target.to_string_lossy();
     let mut held = Held::none();
-    // A process running as another user cannot hold a file in this user's own temp area, and its
-    // descriptor table is not ours to read; only an unreadable process of our own narrows the
-    // answer.
+    // Another user's process cannot hold our temp file; only an unreadable one of ours narrows it.
     let me = std::fs::metadata("/proc/self").ok().map(|meta| meta.uid());
     for proc in procs {
         let fds = match std::fs::read_dir(format!("/proc/{}/fd", proc.pid)) {
@@ -141,7 +132,7 @@ pub(super) async fn holders(procs: &[Proc], target: &Path) -> Result<Held> {
 #[expect(clippy::unused_async)]
 pub(super) async fn holders(procs: &[Proc], target: &Path) -> Result<Held> {
     let target = target.to_string_lossy();
-    // SAFETY: `geteuid` is a read-only query with no arguments to misuse.
+    // SAFETY: `geteuid` is a read-only query.
     let me = unsafe { libc::geteuid() };
     let mut held = Held::none();
     for proc in procs {
@@ -154,8 +145,8 @@ pub(super) async fn holders(procs: &[Proc], target: &Path) -> Result<Held> {
                     held.pids.insert(proc.pid);
                 }
             }
-            // A process that has gone, is a zombie or is another user's is not narrowed evidence;
-            // one of ours that refuses its descriptor table is.
+            // A gone, zombie or other user's process is not evidence; one of ours that refuses its
+            // table is.
             None => {
                 if bsd_info(proc.pid)
                     .is_some_and(|info| info.pbi_status != libc::SZOMB && info.pbi_uid == me)
@@ -175,8 +166,6 @@ pub(super) async fn holders(_procs: &[Proc], _target: &Path) -> Result<Held> {
     ))
 }
 
-/// The start time of a live process, or `None` when it is gone (or a zombie). This is the one
-/// fact the stop loop needs: liveness and the identity witness in a single platform call.
 #[cfg(target_os = "linux")]
 pub(super) fn identity(pid: u32) -> Option<u64> {
     let stat = crate::util::proc_table::stat_fields(pid)?;
@@ -186,8 +175,7 @@ pub(super) fn identity(pid: u32) -> Option<u64> {
     start_ms(stat.start_ticks)
 }
 
-/// Clock ticks since boot as an epoch instant — the one conversion the table, `identity` and the
-/// `started` witness `list` prints all share.
+/// Clock ticks since boot as an epoch instant, shared with `identity`.
 #[cfg(target_os = "linux")]
 fn start_ms(ticks: u64) -> Option<u64> {
     let boot = boot_ms()?;
@@ -213,8 +201,7 @@ pub(super) fn identity(_pid: u32) -> Option<u64> {
 pub(super) async fn signal(pid: u32, force: bool) {
     if let Ok(pid) = libc::pid_t::try_from(pid) {
         let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-        // SAFETY: `kill` only delivers a signal to the pid; a refusal is reported by the caller's
-        // liveness check rather than raised here.
+        // SAFETY: `kill` only delivers a signal; a refusal shows in the caller's liveness check.
         unsafe { libc::kill(pid, signal) };
     }
 }
@@ -251,8 +238,7 @@ fn read_link(path: &str) -> Option<PathBuf> {
 fn boot_ms() -> Option<u64> {
     use std::sync::OnceLock;
 
-    // Only the success is memoised, so a transient read failure is retried on the next call rather
-    // than disabling the tool for the life of the process.
+    // Only success is memoised, so a transient failure is retried.
     static BOOT: OnceLock<u64> = OnceLock::new();
     if let Some(boot) = BOOT.get() {
         return Some(*boot);
@@ -272,7 +258,7 @@ fn boot_ms() -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn clk_tck() -> u64 {
-    // SAFETY: `sysconf` is a read-only query with no arguments to misuse.
+    // SAFETY: `sysconf` is a read-only query.
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     u64::try_from(ticks).unwrap_or(100).max(1)
 }
@@ -282,8 +268,7 @@ fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let id = libc::c_int::try_from(pid).ok()?;
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
-    // SAFETY: `info` is a live `proc_bsdinfo` and `size` is its own size, which is the shape the
-    // call requires for this flavor.
+    // SAFETY: `info` is a live `proc_bsdinfo`, `size` its own size.
     let read = unsafe {
         libc::proc_pidinfo(
             id,
@@ -302,7 +287,7 @@ fn exe_path(pid: u32) -> Option<PathBuf> {
     const MAX: usize = 4096;
     let id = libc::c_int::try_from(pid).ok()?;
     let mut buffer = vec![0_u8; MAX];
-    // SAFETY: `buffer` is live for `MAX` bytes, which is the length the call is given.
+    // SAFETY: `buffer` is live for `MAX` bytes, the length given.
     let size = u32::try_from(MAX).expect("the path buffer size fits in u32");
     let len = unsafe { libc::proc_pidpath(id, buffer.as_mut_ptr().cast(), size) };
     if len <= 0 {
@@ -312,15 +297,12 @@ fn exe_path(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf8_lossy_owned(buffer)))
 }
 
-/// The working directory libproc reports for `pid`; `None` for another user's process, which is not
-/// ours to read.
 #[cfg(target_os = "macos")]
 fn cwd(pid: u32) -> Option<PathBuf> {
     let id = libc::c_int::try_from(pid).ok()?;
     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
     let want = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
-    // SAFETY: `info` is a live `proc_vnodepathinfo` and `want` is its own size, the shape the call
-    // requires for this flavor.
+    // SAFETY: `info` is a live `proc_vnodepathinfo`, `want` its own size.
     let read = unsafe {
         libc::proc_pidinfo(
             id,
@@ -333,18 +315,16 @@ fn cwd(pid: u32) -> Option<PathBuf> {
     (read == want).then(|| vnode_path(&info.pvi_cdir))
 }
 
-/// The path of every file `pid` holds open, or `None` when its descriptor table is not ours to read.
 #[cfg(target_os = "macos")]
 fn open_files(pid: u32) -> Option<Vec<PathBuf>> {
-    /// A descriptor table larger than this is not one process's; the growth stops rather than
-    /// allocating without bound.
+    /// A table bigger than this is not one process's; growth stops rather than allocating on.
     const MAX_TABLE: libc::c_int = 8 * 1024 * 1024;
 
     let id = libc::c_int::try_from(pid).ok()?;
     let mut size = libc::PROC_PIDLISTFD_SIZE * 64;
     let fds = loop {
         let mut buffer = vec![0_u8; usize::try_from(size).ok()?];
-        // SAFETY: `buffer` is live for `size` bytes, which is the length the call is given.
+        // SAFETY: `buffer` is live for `size` bytes, the length given.
         let read = unsafe {
             libc::proc_pidinfo(
                 id,
@@ -359,7 +339,7 @@ fn open_files(pid: u32) -> Option<Vec<PathBuf>> {
         }
         if read < size {
             let count = usize::try_from(read).ok()? / std::mem::size_of::<libc::proc_fdinfo>();
-            // SAFETY: the kernel wrote `count` whole `proc_fdinfo` records into the buffer.
+            // SAFETY: the kernel wrote `count` whole `proc_fdinfo` records.
             let fds = unsafe {
                 std::slice::from_raw_parts(buffer.as_ptr().cast::<libc::proc_fdinfo>(), count)
             };
@@ -375,8 +355,7 @@ fn open_files(pid: u32) -> Option<Vec<PathBuf>> {
     )
 }
 
-/// The path one descriptor holds open. `PROC_PIDFDVNODEPATHINFO` has no `libc` binding, so its
-/// layout is spelled here: the file info the kernel fills, then the vnode path.
+/// The path one descriptor holds open; `PROC_PIDFDVNODEPATHINFO` has no `libc` binding.
 #[cfg(target_os = "macos")]
 fn fd_path(pid: libc::c_int, fd: i32) -> Option<PathBuf> {
     /// `PROC_PIDFDVNODEPATHINFO`.
@@ -398,15 +377,13 @@ fn fd_path(pid: libc::c_int, fd: i32) -> Option<PathBuf> {
 
     let mut info: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
     let want = libc::c_int::try_from(std::mem::size_of::<VnodeFdInfoWithPath>()).ok()?;
-    // SAFETY: `info` is a live `VnodeFdInfoWithPath` and `want` is its own size, the shape the call
-    // requires for this flavor.
+    // SAFETY: `info` is a live `VnodeFdInfoWithPath`, `want` its own size.
     let read =
         unsafe { libc::proc_pidfdinfo(pid, fd, FLAVOR, std::ptr::addr_of_mut!(info).cast(), want) };
     (read == want).then(|| vnode_path(&info.path))
 }
 
-/// The NUL-terminated path libc's `vnode_info_path` carries. A file unlinked while it is held still
-/// reports the path it was opened at, so a holder from a deleted tree is found.
+/// The NUL-terminated path; a file unlinked while held still reports where it was opened.
 #[cfg(target_os = "macos")]
 fn vnode_path(path: &libc::vnode_info_path) -> PathBuf {
     let mut text = Vec::new();
@@ -431,10 +408,8 @@ fn parse_ps(line: &str) -> Option<(u32, u32, String)> {
     Some((pid, parent, command))
 }
 
-/// One external probe's standard output. `ps` writes its answer and exits zero; a non-zero exit with
-/// nothing on either stream is read as "nothing matched", while a spawn failure, a timeout, or a
-/// non-zero exit that still produced output or a diagnostic is an error — a partial listing must
-/// never be read as complete.
+/// A non-zero exit with no output is "nothing matched"; a spawn failure, timeout or diagnostic is
+/// an error — a partial listing must never read as complete.
 #[cfg(target_os = "macos")]
 async fn output(program: &str, args: &[&str]) -> Result<String> {
     let mut command = tokio::process::Command::new(program);
@@ -476,7 +451,6 @@ async fn output(program: &str, args: &[&str]) -> Result<String> {
 mod tests {
     use super::*;
 
-    /// One `Proc` for this test process, the only one the holder probe is given.
     #[cfg(target_os = "macos")]
     fn ourselves() -> Proc {
         let pid = std::process::id();

@@ -1,36 +1,27 @@
 //! The generic channel lifecycle: the one place a registered transport is built, registered,
-//! replaced and retired, by name.
+//! replaced and retired, by name. [`registry`](crate::channels::registry) holds what is live. Which
+//! transports exist is not this module's to know: the composition root registers each one's
+//! constructor and the services it is built from.
 //!
-//! [`registry`](crate::channels::registry) holds what is live; this puts a transport there and takes
-//! it away. Which transports exist is not this module's to know: the composition root
-//! ([`super::composition`]) registers each one's constructor and the services they are built from,
-//! and every question here — a start, a stop, a rebuild, a wait — is asked of [`Channel`] by name.
-//! That is what lets a transport move into a package of its own: the package registers itself and
-//! this file is unchanged.
-//!
-//! A listener is never rebuilt in place: a fresh instance carries a fresh intake claim, and that
-//! claim is what makes the replacement take over what the listener it replaced left held. So every
-//! change of a credential, or of the base a channel talks to, replaces the instance in the registry
-//! and waits out every frame the name has moved past before the new one polls.
+//! A listener is never rebuilt in place: a fresh instance carries a fresh intake claim, which is
+//! what makes the replacement take over what the one it replaced left held. So a credential or base
+//! change replaces the instance and waits out every frame the name moved past.
 
 use crate::channels::registry::{ChannelRegistry, ReplacedChannels, channel_registry};
 use crate::channels::{Channel, ChannelMessage, ChannelServices};
 use crate::util::UnwrapPoison;
 use std::sync::Arc;
 
-/// How a transport is built from the services the product hands it, or why it cannot start yet —
-/// the reason is the transport's own words, so a listener that cannot start says what it needs.
+/// How a transport is built from the services the product hands it, or why it cannot start yet.
 type Build = fn(ChannelServices) -> anyhow::Result<Arc<dyn Channel>>;
 
-/// The transports the product serves, by name: what the composition root registers.
+/// The transports the product serves, by name.
 static REGISTERED: std::sync::Mutex<Vec<(&'static str, Build)>> = std::sync::Mutex::new(Vec::new());
 
-/// The services every channel is built from, installed once at boot by the composition root because
-/// one of them — the local relay — is a service of the product's own.
+/// The services every channel is built from, installed once at boot: one of them, the local relay,
+/// is the product's own.
 static SERVICES: std::sync::OnceLock<ChannelServices> = std::sync::OnceLock::new();
 
-/// Register the transport `name` and the constructor that builds it. Once per name, by the
-/// composition root.
 pub(crate) fn register(name: &'static str, build: Build) {
     let mut registered = REGISTERED.lock().unwrap_poison();
     match registered.iter_mut().find(|(held, _)| *held == name) {
@@ -39,18 +30,15 @@ pub(crate) fn register(name: &'static str, build: Build) {
     }
 }
 
-/// Install the services a channel is handed. Once per process: a second install keeps the first, so
-/// nothing swaps them under a live listener.
+/// Install the services a channel is handed. Once per process: a second install keeps the first.
 pub(crate) fn install(services: ChannelServices) {
     let _ = SERVICES.set(services);
 }
 
-/// The installed services, when the boot has installed them.
 pub(crate) fn try_services() -> Option<&'static ChannelServices> {
     SERVICES.get()
 }
 
-/// The constructor registered for `name`, when this product serves that channel.
 fn registration(name: &str) -> Option<Build> {
     REGISTERED
         .lock()
@@ -60,13 +48,10 @@ fn registration(name: &str) -> Option<Build> {
         .map(|(_, build)| *build)
 }
 
-/// Why a name cannot be served: nothing is registered under it.
 fn not_served(name: &str) -> anyhow::Error {
     anyhow::anyhow!("this product serves no channel named {name}")
 }
 
-/// Build the channel `name` from the installed services. A transport whose own configuration does
-/// not let it start says why, in its own words.
 fn build(name: &str) -> anyhow::Result<Arc<dyn Channel>> {
     let build = registration(name).ok_or_else(|| not_served(name))?;
     let services = try_services()
@@ -79,7 +64,6 @@ fn build(name: &str) -> anyhow::Result<Arc<dyn Channel>> {
     build(services)
 }
 
-/// Serve the channel `name` for the life of the process: build it, register it and listen.
 pub(crate) async fn run(name: &'static str, tx: tokio::sync::mpsc::Sender<ChannelMessage>) {
     let channel = match build(name) {
         Ok(channel) => channel,
@@ -94,12 +78,8 @@ pub(crate) async fn run(name: &'static str, tx: tokio::sync::mpsc::Sender<Channe
     }
 }
 
-/// Declare the transports the configured mode will serve, before their listeners are spawned.
-///
-/// A live channel appears only once it can be built, and the boot's own notices go out in that
-/// window: a binding has to read as "coming up" rather than "retired" while the listener prepares.
-/// A transport with no credential stored is not declared — a binding left behind then belongs to a
-/// retired transport.
+/// Declare the transports the configured mode will serve before their listeners spawn: a binding
+/// must read as coming up, not retired. A transport with no stored credential is not declared.
 pub fn declare_configured() {
     let names: Vec<&'static str> = REGISTERED
         .lock()
@@ -114,25 +94,20 @@ pub fn declare_configured() {
     }
 }
 
-/// Rebuild the channel registered under `name` on its stored configuration, and report whether a
-/// transport was rebuilt. `Ok(false)` for a name this product does not serve.
-///
-/// This is what a credential change reaches: the instance is replaced in the registry and the one
-/// it replaced is waited out, so a bot is never polled twice on one credential.
+/// Rebuild the channel under `name` on its stored configuration; `Ok(false)` for an unserved name.
+/// The replaced instance is waited out, so a bot is never polled twice on one credential.
 pub(crate) fn restart(name: &'static str) -> anyhow::Result<bool> {
     if registration(name).is_none() {
         return Ok(false);
     }
     let registry = channel_registry();
     if crate::channels::stored_credential(name).is_some() {
-        // The pipeline is resolved before anything is touched — no platform call, no registry entry
-        // — so a missing one is reported rather than leaving a credential the product never applied
-        // looking saved.
+        // Resolved first, so a missing pipeline is reported rather than leaving an unapplied
+        // credential looking saved.
         let Some(tx) = crate::MESSAGE_TX.get().cloned() else {
             anyhow::bail!("the message pipeline is not running — the {name} listener cannot start");
         };
-        // Validating here would be a second credential-bearing request for one save: the proving
-        // paths do that, and a rebuild reuses a credential that has already served.
+        // Validating here would be a second credential-bearing request for one save.
         let channel = build(name)?;
         // Atomically replace in the registry — no gap where the name returns `None`.
         let frames = registry.replaced(name);
@@ -144,37 +119,29 @@ pub(crate) fn restart(name: &'static str) -> anyhow::Result<bool> {
             "the listener is restarting on its new credential"
         );
     } else {
-        // Credential cleared — stop the old listener and unregister it once it has ended.
         let old = registry.get(name);
         tokio::spawn(async move { retire_listener(registry, name, old).await });
     }
     Ok(true)
 }
 
-/// Start the listener the current mode serves. When the mode is the local relay this is the step
-/// that makes a switch real: a credential-bearing request is what logs the bot into that server.
-/// `Err` therefore means the bot is not being served at all.
-///
-/// The switch checks that a credential is stored before it calls this, so the check here is the
-/// race guard: a credential cleared between that look and the rebuild is reported rather than
-/// leaving a listener built on nothing.
+/// Start the listener the current mode serves; for the local relay a credential-bearing request is
+/// what logs the bot into that server, so `Err` means it is not served. The switch checks the
+/// credential first; the check here is the race guard.
 pub(crate) async fn start(name: &'static str) -> anyhow::Result<()> {
-    // `Err` means the bot is not served at all, so a name this product does not serve is refused
-    // before anything is touched.
+    // `Err` means not served at all, so an unserved name is refused first.
     if registration(name).is_none() {
         return Err(not_served(name));
     }
-    // The switch's own first credential-bearing request against the base it just moved the bot to,
-    // and what logs it in there: a rejected credential is reported before any listener is built.
+    // The switch's first credential-bearing request against the new base, and what logs it in.
     crate::channels::validate_stored_credential(name).await?;
     // Registered above, so this rebuilds rather than answering `false`.
     restart(name)?;
     Ok(())
 }
 
-/// Stop the listener `name` runs and wait until the frame holding its events has ended: everything
-/// it held is then handed on or left held, which is the state a switch needs before it takes the bot
-/// out of one server. The retirement itself is [`retire_channel`]'s.
+/// Stop the listener `name` runs and wait until its frame has ended — the state a switch needs
+/// before taking the bot out of one server.
 pub(crate) async fn stop(name: &'static str) -> anyhow::Result<()> {
     let registry = channel_registry();
     let frames = registry.replaced(name);
@@ -182,12 +149,10 @@ pub(crate) async fn stop(name: &'static str) -> anyhow::Result<()> {
         Some(current) => {
             retire_channel(registry, name, Arc::clone(&current)).await;
         }
-        // Nothing is registered, but a frame an earlier attempt left is still polling the side we
-        // leave.
+        // Nothing is registered, but a frame an earlier attempt left is still polling.
         None => stop_listeners(&frames, None).await,
     }
-    // The wait is bounded, so the caller has to know about a listener still finishing: taking the
-    // bot out of the other side meanwhile would leave two pollers on one credential.
+    // The wait is bounded, so the caller learns of a listener still finishing.
     let mut still_running = false;
     for frame in frames.snapshot() {
         if !frame.stop().await.unwrap_or(false) {
@@ -202,34 +167,28 @@ pub(crate) async fn stop(name: &'static str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The endpoint the registered listener was built for: a supervisor compares it with the endpoint
-/// serving, so a relay restarted on a fresh port is followed.
+/// The endpoint the registered listener was built for.
 pub(crate) fn listener_base(name: &str) -> Option<String> {
     channel_registry().get(name)?.endpoint()
 }
 
-/// Stop and wait out every listener of the name's own that may still hold events: the channels a
-/// replace moved past ([`ReplacedChannels`]). `starting` is never stopped ([`hand_over_listener`])
-/// and is left in the list, so a later hand-over still finds it. The list is taken from the name's
-/// own record so every hand-over waits for the same frames — a chain the channels carried would be
-/// consumed by whichever walked it first. A frame still open past the wait bound is left there, so
-/// the next hand-over waits it again.
+/// Stop and wait out every listener the name moved past; `starting` is never stopped
+/// ([`hand_over_listener`]) and stays in the list. The list is the name's own record, so every
+/// hand-over waits the same frames.
 pub(crate) async fn stop_listeners(frames: &ReplacedChannels, starting: Option<&Arc<dyn Channel>>) {
     for frame in frames.snapshot() {
         if starting.is_some_and(|starting| Arc::ptr_eq(starting, &frame)) {
             continue;
         }
-        // A frame that finished is dropped; one still winding down stays, so the next hand-over
-        // waits it again rather than starting a second poller beside it.
+        // A finished frame is dropped; one still winding down stays for the next hand-over.
         if frame.stop().await.unwrap_or(false) {
             frames.retire(&frame);
         }
     }
 }
 
-/// Stop the listener `channel` runs and take it out of the registry once its frame has ended,
-/// reporting whether the registry still held it. The channel is recorded among the frames a
-/// hand-over waits out, so a save landing meanwhile waits for it before starting its own.
+/// Stop the listener `channel` runs and take it out of the registry once its frame has ended;
+/// report whether it still held it.
 pub(crate) async fn retire_channel(
     registry: &ChannelRegistry,
     name: &str,
@@ -241,25 +200,22 @@ pub(crate) async fn retire_channel(
     registry.unregister_if(&channel)
 }
 
-/// Stop `old` and, once its frame has ended, take it out of the registry — unless the registry
-/// holds a channel registered since, which is the live one by then. The two log lines are the whole
-/// of it; stopping and unregistering are [`retire_channel`]'s.
+/// Stop `old` and, once its frame has ended, take it out of the registry — unless one was
+/// registered since.
 pub(crate) async fn retire_listener(
     registry: &ChannelRegistry,
     name: &'static str,
     old: Option<Arc<dyn Channel>>,
 ) {
     let Some(old) = old else {
-        // The credential is gone and nothing is registered, so nothing will register this transport
-        // again: a binding left behind is a retired channel rather than one still coming up, and a
-        // notice must not wait for it.
+        // Nothing is registered, so a binding left behind is a retired channel and a notice must
+        // not wait.
         registry.undeclare_if_unregistered(name);
         return;
     };
     if retire_channel(registry, name, old).await {
-        // The transport is gone and nothing re-registered it while it wound down, so a binding left
-        // behind belongs to a retired transport. Asked after the removal, so a credential saved
-        // meanwhile — which declares and registers its own listener — keeps its declaration.
+        // Nothing re-registered it while it wound down, so the binding is retired. Asked after the
+        // removal, so a credential saved meanwhile keeps its declaration.
         registry.undeclare_if_unregistered(name);
         tracing::info!(
             channel = name,
@@ -274,10 +230,7 @@ pub(crate) async fn retire_listener(
 }
 
 /// The hand-over half of [`restart`], in a task of its own so a caller that goes away cannot
-/// desynchronise the registry from the listener.
-///
-/// `new` is the channel about to start and is never stopped here: a stop fires its cancel token, so
-/// the listener started right after would return at once.
+/// desynchronise the registry. `new` is never stopped here: a stop fires its cancel token.
 pub(crate) async fn hand_over_listener(
     frames: Arc<ReplacedChannels>,
     new: Arc<dyn Channel>,
@@ -295,8 +248,6 @@ mod tests {
     use crate::channels::contract::{SendFailure, SendMessage, SendOutcome};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// A transport stand-in: it records that it was stopped and reports whether its frame ended.
-    /// Enough to prove the machinery without a real listener.
     struct FakeChannel {
         finishes: bool,
         stopped: Arc<AtomicBool>,
@@ -329,8 +280,7 @@ mod tests {
         })
     }
 
-    /// A start refuses a name this product does not serve before it touches anything: `Err` means
-    /// the bot is not served, which is what the local/cloud switch relies on.
+    /// A start refuses an unserved name before it touches anything.
     #[tokio::test]
     #[serial_test::serial(credential_owners)]
     async fn a_start_refuses_a_name_the_product_does_not_serve() {
@@ -345,9 +295,7 @@ mod tests {
         );
     }
 
-    /// A hand-over stops every frame the name has moved past and drops the ones that finished, but
-    /// never the listener it is about to start — and it leaves that one under the name, so the next
-    /// hand-over finds it.
+    /// A hand-over stops every frame the name moved past but never the listener it starts.
     #[tokio::test]
     async fn a_hand_over_waits_out_every_frame_but_the_one_it_starts() {
         let frames = ReplacedChannels::default();
@@ -377,8 +325,8 @@ mod tests {
         );
     }
 
-    /// A cleared credential stops the listener that was serving and waits its frame out before it
-    /// withdraws the declaration — so a credential saved meanwhile keeps its own.
+    /// A cleared credential stops the serving listener, waits its frame out, then withdraws the
+    /// declaration.
     #[tokio::test]
     async fn a_cleared_credential_waits_out_the_listener_it_stops() {
         let registry = ChannelRegistry::default();

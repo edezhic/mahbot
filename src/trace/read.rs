@@ -1,15 +1,9 @@
 //! Reading `trace.log`: finding event boundaries without loading the file.
 //!
-//! The durable shape is the header's `lines=<n>`: an event is the header line and exactly that
-//! many continuation lines. A reader therefore never guesses where a block ends. A continuation
-//! line that begins with a backslash is escaped (the writer prefixes one backslash to a line that
-//! begins with a backslash or with the tag), so forwarded output that looks like a header stays
-//! part of its event. Any other header line where a continuation was expected means the block was
-//! cut short and a later event follows: it is reported as [`Piece::Unreadable`] and stepped over. A
-//! final block cut short by a full disk is [`Piece::Tail`] and is left for the next pass.
-//!
-//! Everything here streams: one line is held at a time, and what a read returns is bounded by its
-//! window, whatever the file's size.
+//! An event is a header plus exactly its `lines=<n>` continuation lines. A continuation starting
+//! with a backslash is escaped, so forwarded output that looks like a header stays in its event. A
+//! header where a continuation was expected means a cut-short block ([`Piece::Unreadable`]); a
+//! final block cut short by a full disk is [`Piece::Tail`].
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom};
@@ -17,19 +11,18 @@ use std::path::Path;
 
 use super::{HEADER_PREFIX, unescape_field};
 
-/// A header line longer than this is not a header.
+/// Longer than this is not a header.
 const MAX_HEADER_LINE: usize = 8 * 1024;
 
-/// A continuation line longer than this is kept only up to the cap (the rest is skipped).
+/// Kept only up to this cap.
 const MAX_BODY_LINE: usize = 256 * 1024;
 
-/// An event declaring more lines than this is treated as unreadable rather than trusted.
+/// An event declaring more lines is unreadable.
 const MAX_DECLARED_LINES: usize = 1_000_000;
 
-/// How much of a body is kept for a delivered row.
+/// Body kept per row.
 const MAX_BODY_KEPT: usize = 64 * 1024;
 
-/// A parsed header.
 #[derive(Debug, Clone)]
 pub(crate) struct Header {
     pub(crate) timestamp: String,
@@ -45,43 +38,37 @@ impl Header {
     }
 }
 
-/// One piece of the file, as the reader finds it.
 #[derive(Debug)]
 pub(crate) enum Piece {
-    /// A complete event: its header, its body and the byte just past it.
+    /// A complete event and the byte just past it.
     Event {
         header: Header,
         body: String,
         end: u64,
     },
-    /// A line or a block that is not a readable event. `next` is where the reader continued.
+    /// An unreadable block; `next` is where it resumed.
     Unreadable { start: u64, next: u64 },
-    /// The last block in the file is incomplete. The caller leaves its position where it was.
+    /// The last block is incomplete; the caller keeps its position.
     Tail,
 }
 
-/// The byte range a command-line read asks for.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Range {
-    /// The last `lines` lines.
     Tail(usize),
-    /// `length` bytes from `offset`.
     Bytes { offset: u64, length: u64 },
 }
 
-/// A streaming reader over one file from one position.
 pub(crate) struct Reader {
     file: BufReader<std::fs::File>,
     offset: u64,
     finished: bool,
-    /// A header line read as the last line of a torn block, handed back as the next piece's start.
+    /// A torn block's header, handed back as the next piece.
     pushed: Option<(Vec<u8>, u64)>,
 }
 
 impl Reader {
-    /// Open `path` at `position`. A position past the end means the file was rotated or truncated
-    /// outside the product: reading starts again from the beginning. A test opens by path; the
-    /// product hands over a file it has already read the head from ([`Self::with_file`]).
+    /// Test-only: open `path` at `position`, restarting from the beginning when past the end
+    /// (rotated or truncated elsewhere). The product uses [`Self::with_file`].
     #[cfg(test)]
     pub(crate) fn open(path: &Path, position: u64) -> std::io::Result<Self> {
         let file = std::fs::File::open(path)?;
@@ -89,8 +76,7 @@ impl Reader {
         Self::with_file(file, position, length)
     }
 
-    /// Read a file the caller already opened and measured: a delivery tick checks the file's head
-    /// and then reads it, and one open and one stat serve both.
+    /// Read an already opened and measured file: one open and one stat.
     pub(crate) fn with_file(
         mut file: std::fs::File,
         position: u64,
@@ -106,7 +92,6 @@ impl Reader {
         })
     }
 
-    /// The next complete piece, or `None` when nothing complete remains.
     pub(crate) fn next_piece(&mut self) -> std::io::Result<Option<Piece>> {
         if self.finished {
             return Ok(None);
@@ -149,16 +134,13 @@ impl Reader {
                 self.finished = true;
                 return Ok(Some(Piece::Tail));
             }
-            // A continuation line that begins with a backslash is escaped: strip the one the writer
-            // added and keep the rest as the body line, so forwarded output that looks like a
-            // header stays part of this event.
+            // Strip the writer's backslash so header-like output stays in this event.
             let mut text = line.text;
             if let Some(rest) = text.strip_prefix(b"\\") {
                 text = rest.to_vec();
             } else if text.starts_with(HEADER_PREFIX.as_bytes()) && parse_header(&text).is_some() {
-                // A complete event header where a continuation line was expected means the block
-                // was cut short and a later event follows: the torn block is unreadable, and the
-                // header is handed back rather than swallowed as a body line.
+                // A header here means the block was cut short: unreadable, and the header is handed
+                // back rather than swallowed.
                 self.pushed = Some((text, line_start));
                 return Ok(Some(Piece::Unreadable {
                     start,
@@ -183,7 +165,6 @@ impl Reader {
         }))
     }
 
-    /// Read one line, keeping at most `cap` bytes. `None` at end of file with nothing read.
     fn read_line(&mut self, cap: usize) -> std::io::Result<Option<Line>> {
         let mut text = Vec::new();
         let Some((complete, consumed)) = read_capped_line(&mut self.file, &mut text, cap)? else {
@@ -202,9 +183,8 @@ impl Reader {
     }
 }
 
-/// Read one line into `line`, keeping at most `cap` bytes of it, and say whether a newline ended it
-/// and how many bytes were consumed. `None` at the end of the input with nothing read: the one
-/// framing loop both this reader and the old-panic-file import use.
+/// Read one line into `line`, keeping at most `cap` bytes; report whether a newline ended it and
+/// the bytes consumed.
 pub(crate) fn read_capped_line(
     reader: &mut impl BufRead,
     line: &mut Vec<u8>,
@@ -267,37 +247,32 @@ pub(crate) fn parse_header(line: &[u8]) -> Option<Header> {
     })
 }
 
-/// The most one command-line read returns, in mebibytes: the file is unbounded by design, so a read
-/// names the part it wants — a tail is the last window of this size, and a longer byte range is
-/// refused rather than served. Spelled once, in the unit the owner's documentation uses, and the
-/// command's own help reads it from here.
+/// The most one command-line read returns, in MiB: the window a tail reads and the largest byte
+/// range served — the unbounded file is never loaded whole.
 pub(crate) const MAX_READ_MIB: u64 = 8;
 
 /// [`MAX_READ_MIB`] in bytes.
 const MAX_READ_BYTES: u64 = MAX_READ_MIB << 20;
 
-/// The last `lines` lines of `path`, read backwards so a bounded tail never reads the file from its
-/// start. A tail is at most [`MAX_READ_BYTES`]: a file that fits the window and has fewer lines than
-/// asked for is returned whole, and a larger one returns the window, so asking for more lines than
-/// the window holds still never loads the file whole.
+/// The last `lines` lines of `path`, read backwards so a tail never reads from the file's start. At
+/// most [`MAX_READ_BYTES`], whatever the line count.
 pub(crate) fn tail(path: &Path, lines: usize) -> std::io::Result<Vec<u8>> {
     tail_window(path, lines, MAX_READ_BYTES)
 }
 
-/// [`tail`] with the window named: a tail is at most `window` bytes, read backwards from the end.
+/// [`tail`] with a named window.
 fn tail_window(path: &Path, lines: usize, window: u64) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
     let length = file.metadata()?.len();
     if lines == 0 || length == 0 {
         return Ok(Vec::new());
     }
-    // The scan stops here: nothing before it can be part of a tail this command returns.
+    // Nothing before the floor can be in the returned tail.
     let floor = length.saturating_sub(window);
     let mut cut = floor;
     let mut seen = 0_usize;
     let mut end = length;
-    // A file that ends with a newline has its final line already terminated: that newline is not
-    // a boundary between two lines.
+    // A trailing newline ends the last line, it is not a boundary.
     let mut trailing = true;
     'outer: while end > floor {
         let size = (end - floor).min(64 * 1024);
@@ -325,14 +300,13 @@ fn tail_window(path: &Path, lines: usize, window: u64) -> std::io::Result<Vec<u8
     }
     let mut out = Vec::new();
     file.seek(SeekFrom::Start(cut))?;
-    // Bounded by the window, not by the file: the service may be appending while this reads.
+    // Bounded by the window: the service may be appending while this reads.
     file.take(window).read_to_end(&mut out)?;
     Ok(out)
 }
 
-/// `length` bytes from `offset`, at most [`MAX_READ_MIB`] MiB: a range larger than that is refused
-/// rather than turned into an allocation the size of the file. This ceiling is the command's, and
-/// [`window`] is what the product's own scans use so that no internal window can ever meet it.
+/// `length` bytes from `offset`, at most [`MAX_READ_MIB`] MiB: a larger range is refused rather
+/// than allocated, and the product's own scans go through [`window`].
 pub(crate) fn bytes(path: &Path, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
     if length > MAX_READ_BYTES {
         return Err(std::io::Error::new(
@@ -343,8 +317,8 @@ pub(crate) fn bytes(path: &Path, offset: u64, length: u64) -> std::io::Result<Ve
     window(path, offset, length)
 }
 
-/// `length` bytes from `offset`, bounded only by the caller: the product's own scans name their own
-/// window and are not a command-line range, so no ceiling of the command's can refuse them.
+/// `length` bytes from `offset`, bounded only by the caller: no command-line ceiling may refuse the
+/// product's own window.
 pub(crate) fn window(path: &Path, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
     let total = file.metadata()?.len();
@@ -403,7 +377,7 @@ mod tests {
             .append(true)
             .open(&path)
             .unwrap();
-        // A header promising two lines but only one arriving.
+        // A header promising two lines, only one arriving.
         file.write_all(
             b"[mahbot-trace v1] 2026-01-01T00:00:00+00:00 panic lines=2 pid=1\nonly one\n",
         )
@@ -445,12 +419,11 @@ mod tests {
     fn a_range_above_the_ceiling_is_refused() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = write(tmp.path());
-        // The one rule, and the one wording the command line prints: a range above the ceiling
-        // never becomes an allocation the file's size.
+        // An oversized range never becomes an allocation.
         let error = bytes(&path, 0, MAX_READ_BYTES + 1).expect_err("above the ceiling");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("8 MiB"), "{error}");
-        // The product's own scans are not a command-line range: the same size is theirs to ask for.
+        // The product's own scans may ask for the same size.
         assert!(window(&path, 0, MAX_READ_BYTES + 1).is_ok());
     }
 
@@ -460,7 +433,7 @@ mod tests {
         let path = crate::trace::path(tmp.path());
         let window = 512_u64;
         let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
-        // Two windows' worth of lines, so the tail has to stop at the second one's start.
+        // Two windows of lines: the tail must stop at the second window's start.
         let line = "x".repeat(31) + "\n";
         for _ in 0..(window * 2 / 32) {
             file.write_all(line.as_bytes()).unwrap();

@@ -2,51 +2,21 @@
 //!
 //! A handler for every signal that ends a process abnormally by default (`abort`, `SIGBUS`,
 //! `SIGSEGV`, `SIGILL`, `SIGFPE`, `SIGQUIT`, `SIGTRAP`, `SIGSYS`) writes the fault facts as one
-//! complete event *before* doing anything expensive, then hands the expensive part — naming the
-//! file behind the address and capturing a backtrace — to a helper thread it waits for under a
-//! bound. If the bound passes, the handler writes one event saying the detail could not be
-//! produced and lets the signal's ordinary default action happen: a process that hangs instead of
-//! dying is worse than one that dies unexplained.
+//! complete event *before* anything expensive, then hands the expensive part — naming the file
+//! behind the address and capturing a backtrace — to a helper thread it waits for under a bound; if
+//! the bound passes it records that the detail could not be produced and lets the default action
+//! happen, since a process that hangs instead of dying is worse than one that dies unexplained.
 //!
-//! The helper thread starts with [`install`] and reads no environment, so a short-lived command
-//! line that faults has one too; the two tunables are parsed before any later `set_var`.
-//!
-//! The handler then chains to whatever handler was installed before it — the runtime's own
-//! stack-overflow handler, so its message survives — and finally restores the default disposition
-//! and re-raises, so the operating system's own report still happens and the process is reported as
-//! killed by that signal. The record carries the original fault address; the system's report may
-//! point at the re-raise instead.
-//!
-//! The handler runs on the alternate signal stack (`SA_ONSTACK`). Rust's standard library installs
-//! one for every thread it starts, directly or through a runtime built on it; a thread created by a
-//! third-party library without going through `std::thread` may lack one, and that limit is stated
-//! in the settings reference.
-//!
-//! Once the fault facts are written — and again when a signal re-enters the handler — the handler
-//! takes whatever is still unread in the output capture's pipe into the file. That is what keeps
-//! the runtime's own last words — the stack-overflow report printed by the handler this one chains
-//! to, which then aborts — from dying in the pipe. It is best-effort: the same pipe is drained by
-//! the capture's reader thread, so a line can be split across two `output` events and the tail can
-//! interleave with lines still queued, and whatever the pipe had already delivered is not there.
-//!
-//! A panic records the moment it happened; a fault names it as its `panic_time` only when it
-//! follows within a few seconds, so a contained panic early in the run is not passed off as the
-//! panic behind an unrelated fault hours later.
-//!
-//! Naming the file behind an address is best-effort: Linux reads `/proc/self/maps`, macOS asks
-//! `proc_regionfilename`. Where nothing can name the region, or the platform answers nothing, the
-//! record says `no known mapping` rather than leaving the reader to guess whether the lookup was
-//! attempted.
-//!
-//! The module is Unix-only. On other platforms [`install`] does nothing.
+//! It then chains to the previous handler (the runtime's stack-overflow one), restores the default
+//! disposition and re-raises, so the system still reports the death; unread bytes in the output
+//! capture's pipe are taken into the file first, so the runtime's last words are not lost.
 
 #[cfg(unix)]
 pub use unix::install;
 #[cfg(not(unix))]
 pub fn install(_root: Option<std::path::PathBuf>) {}
 
-/// Record the wall-clock time a panic recorded, so a crash record can name it. A no-op where no
-/// death records are produced.
+/// Record the wall-clock time a panic recorded; a no-op where no death records are produced.
 pub(crate) fn record_panic_time(secs: i64, nanos: u32) {
     #[cfg(unix)]
     unix::record_panic_time(secs, nanos);
@@ -63,19 +33,17 @@ mod unix {
 
     use crate::trace::Event;
 
-    /// Signals that end a process abnormally by default. The ones the product deliberately ignores
-    /// (`SIGHUP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`) are not here. One table, so a signal cannot be
-    /// installed, named and described differently in three places.
+    /// Signals that end a process abnormally; one table, so install, name and text cannot drift.
     struct Signal {
         number: i32,
-        /// The word the crash event's header carries.
         name: &'static str,
-        /// The human reading the body gives it.
         text: &'static str,
-        /// Whether this signal can carry a fault address at all.
         carries_address: bool,
     }
 
+    /// Signals that end a process abnormally by default. The four the product deliberately ignores
+    /// (`SIGHUP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`) are not here. One table, so a signal cannot be
+    /// installed, named and described differently.
     const SIGNALS: [Signal; 8] = [
         Signal {
             number: libc::SIGABRT,
@@ -130,25 +98,19 @@ mod unix {
     /// How long the handler waits for the detail event before letting the signal kill the process.
     const DEFAULT_BOUND_MS: u64 = 2_000;
 
-    /// How long a re-entered handler gives the output writer to hand over what the reader already
-    /// took, so the runtime's last words reach the file before the process dies.
+    /// Grace a re-entered handler gives the writer, so the runtime's last words reach the file.
     const OUTPUT_GRACE_MS: u64 = 200;
 
-    /// How many bytes the handler takes out of the capture pipe into the file, at most.
     const MAX_DRAIN_BYTES: usize = 64 * 1024;
 
-    /// How many frames a backtrace keeps.
     const MAX_FRAMES: usize = 64;
 
-    /// How long after a panic a fault is still taken to be that panic's death. A panic the process
-    /// survived must not be named as the panic time of an unrelated fault later in the run.
+    /// How long a fault counts as a panic's death; a survived panic must not claim a later fault.
     const PANIC_MATCH_MS: u64 = 5_000;
 
-    /// The words both events record a backtrace that could not be produced with.
     const BACKTRACE_MISSING: &str = "backtrace: could not be produced: ";
 
-    /// Said when the helper that names the mapping and walks the frames never started, so neither
-    /// the detail event nor a failure for it can arrive.
+    /// Said when the helper never started: no detail event, and no failure for one, can arrive.
     const HELPER_MISSING: &str = "the fault recorder's helper is not running";
 
     /// The storage-root path, in a fixed buffer the handler can read without allocating.
@@ -167,16 +129,13 @@ mod unix {
     static SEQUENCE: AtomicU64 = AtomicU64::new(1);
     static PANIC_SECS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     static PANIC_NANOS: AtomicU64 = AtomicU64::new(0);
-    /// When the panic happened on the monotonic clock, so a fault can tell whether it is close
-    /// enough in time to be that panic's death.
+    /// When the panic happened on the monotonic clock — how a fault tells it is that panic's death.
     static PANIC_MONO_NANOS: AtomicU64 = AtomicU64::new(0);
     static HELPER_WRITE: AtomicI32 = AtomicI32::new(-1);
 
-    /// The handler that was installed before this one, per [`SIGNALS`] slot.
+    /// The handler installed before this one, per [`SIGNALS`] slot.
     static PREVIOUS: [AtomicUsize; SIGNALS.len()] = [const { AtomicUsize::new(0) }; SIGNALS.len()];
 
-    /// The one death the handler publishes to the helper thread. The handler writes it once and
-    /// then publishes [`FAULT_SEQ`]; the helper reads the cell only after observing that seq.
     struct FaultCell(std::cell::UnsafeCell<std::mem::MaybeUninit<Fault>>);
     // SAFETY: the handler is the only writer and writes before the seq is published; the helper
     // reads only after observing the seq with `Acquire`.
@@ -186,7 +145,6 @@ mod unix {
         FaultCell(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
     static FAULT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    /// The registers that matter to a stack walk.
     #[derive(Clone, Copy, Default)]
     struct Regs {
         pc: usize,
@@ -195,13 +153,12 @@ mod unix {
         lr: usize,
     }
 
-    /// One death, as the handler saw it.
     #[derive(Clone, Copy)]
     struct Fault {
         signal: i32,
         code: i32,
-        /// The faulting address, or `None` when the signal's `siginfo` carries none at all. Zero
-        /// is an address — a null dereference has one — and is recorded as such.
+        /// The faulting address, or `None` when the signal's `siginfo` carries none; zero is an
+        /// address.
         addr: Option<usize>,
         pid: u32,
         tid: u64,
@@ -214,23 +171,20 @@ mod unix {
         suppressed: u64,
     }
 
-    /// Where an address lives: the file and the offset into it.
     #[derive(Debug, Clone)]
     struct Mapping {
         path: String,
         offset: u64,
     }
 
-    /// Record the moment a panic recorded, so a crash record can name exactly it.
     pub(super) fn record_panic_time(secs: i64, nanos: u32) {
         PANIC_NANOS.store(u64::from(nanos), Ordering::Relaxed);
         PANIC_MONO_NANOS.store(mono_nanos(), Ordering::Relaxed);
         PANIC_SECS.store(secs, Ordering::Release);
     }
 
-    /// Install the death recorders and start the detail thread. Idempotent. The thread reads no
-    /// environment at all — the two tunables are parsed here, before any later `set_var` — so it is
-    /// safe to start before the process environment settles.
+    /// Install the death recorders and start the detail thread. Idempotent, and it reads no
+    /// environment: the tunables are parsed here, before any later `set_var`.
     pub fn install(root: Option<PathBuf>) {
         static INSTALLED: Once = Once::new();
         INSTALLED.call_once(|| {
@@ -243,8 +197,7 @@ mod unix {
         });
     }
 
-    /// The two seams: how long the handler waits for the detail, and how long the detail is made to
-    /// take. Both are read once, by [`install`], so the helper thread touches no environment.
+    /// The two seams: how long the handler waits, and how long the detail is made to take.
     struct Tunables {
         bound_ms: u64,
         slow_ms: u64,
@@ -262,15 +215,12 @@ mod unix {
         SLOW_MS.store(tunables.slow_ms, Ordering::Relaxed);
     }
 
-    /// A millisecond tunable from the environment. The bound test seam and the crash-record tests
-    /// both reach it.
     fn env_ms(name: &str) -> Option<u64> {
         ms_value(std::env::var(name).ok().as_deref())
     }
 
-    /// A millisecond tunable from the environment: floored at one, because the handler must wait at
-    /// all, and capped, because the bound exists so that a dying process does not hang — an
-    /// unbounded value would defeat exactly that.
+    /// A millisecond tunable: floored at one, because the handler must wait at all, and capped,
+    /// because the bound exists so a dying process does not hang.
     fn ms_value(value: Option<&str>) -> Option<u64> {
         value?
             .parse::<u64>()
@@ -278,7 +228,6 @@ mod unix {
             .map(|ms| ms.clamp(1, MAX_TUNABLE_MS))
     }
 
-    /// The largest bound or slow step a tunable may ask for.
     const MAX_TUNABLE_MS: u64 = 5_000;
 
     fn store_path(path: &std::path::Path) {
@@ -310,9 +259,8 @@ mod unix {
     }
 
     fn start_helper(root: Option<PathBuf>) {
-        // No root means no file to write the detail into: leaving the helper unstarted is what makes
-        // the crash record say the detail was not attempted instead of promising an event that
-        // cannot arrive.
+        // No root means no file to write the detail into: the helper stays unstarted, so the record
+        // says the detail was not attempted.
         let Some(root) = root else {
             return;
         };
@@ -321,8 +269,8 @@ mod unix {
         if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
             return;
         }
-        // Neither end may leak into a child: a child holding the write end would make the helper
-        // wait on a pipe its own process no longer owns.
+        // Neither end may leak into a child: one holding the write end would make the helper wait
+        // on a pipe its own process no longer owns.
         // SAFETY: `fcntl` with F_SETFD on an open descriptor.
         unsafe {
             libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
@@ -333,8 +281,8 @@ mod unix {
             .name("trace-crash".to_string())
             .spawn(move || helper_loop(read_fd, root));
         match spawned {
-            // The write end is published only once the helper exists: the handler reads it as
-            // "the helper is running", and a failed spawn must not read as a helper that is.
+            // The write end is published only once the helper exists: the handler reads it as "the
+            // helper is running".
             Ok(_) => HELPER_WRITE.store(fds[1], Ordering::Release),
             Err(_) => {
                 // SAFETY: both descriptors are open and owned here.
@@ -346,16 +294,15 @@ mod unix {
         }
     }
 
-    /// The signal handler. Everything before the helper wait is async-signal-safe.
+    /// The signal handler — everything before the helper wait is async-signal-safe.
     unsafe extern "C" fn handler(
         signal: i32,
         info: *mut libc::siginfo_t,
         context: *mut libc::c_void,
     ) {
-        // A fault inside the handler (or a signal raised while it runs) gets the default action
-        // at once, so the handler can never recurse into itself. The chained runtime handler's own
-        // last words are taken first: a stack overflow's report is printed there and then aborts,
-        // which re-enters this handler.
+        // A fault inside the handler gets the default action at once, so it can never recurse into
+        // itself. The chained handler's last words are taken first: a stack overflow's report is
+        // printed there and then aborts.
         if IN_HANDLER.swap(true, Ordering::SeqCst) {
             drain_capture();
             sleep_ms(OUTPUT_GRACE_MS);
@@ -367,7 +314,6 @@ mod unix {
         let mut buffer = [0_u8; 1024];
         let mut out = Buf::new(&mut buffer);
         render_crash(&mut out, &fault);
-        // The fault facts land first, as one complete event; the process's own last words follow.
         write_bytes(out.as_bytes());
         drain_capture();
         publish(&fault);
@@ -378,7 +324,7 @@ mod unix {
             wait_ms(BOUND_MS.load(Ordering::Relaxed));
         }
         // A backtrace that could not be produced is recorded as a failure, so a death with no fault
-        // address still names why nothing more could be said.
+        // address still says why.
         if let Some(reason) = detail_failure_reason(helper_running, DONE.load(Ordering::Acquire)) {
             let mut buffer = [0_u8; 512];
             let mut out = Buf::new(&mut buffer);
@@ -392,7 +338,6 @@ mod unix {
         }
     }
 
-    /// Why the detail could not be produced, or `None` when it arrived in time.
     fn detail_failure_reason(helper_running: bool, done: bool) -> Option<&'static str> {
         if !helper_running {
             return Some(HELPER_MISSING);
@@ -411,8 +356,8 @@ mod unix {
             // SAFETY: the kernel supplied a valid `siginfo_t` for this signal.
             let info = unsafe { &*info };
             let code = info.si_code;
-            // SAFETY: the union is part of a valid `siginfo_t`; the value is used only where
-            // `fault_address` says this signal carries one.
+            // SAFETY: the union is part of a valid `siginfo_t`, used only where `fault_address`
+            // says the signal carries one.
             let raw = unsafe { info.si_addr() } as usize;
             (code, fault_address(signal, code, raw))
         };
@@ -439,9 +384,7 @@ mod unix {
         }
     }
 
-    /// The panic this fault is the death of, or `None` when there is none or it was too long ago to
-    /// be one. The panic hook records the moment it ran; a contained panic the process survived must
-    /// not be named as the panic behind an unrelated fault later in the run.
+    /// The panic this fault is the death of, or `None` when there is none or it is too old.
     fn panic_behind_this_fault() -> Option<i64> {
         panic_behind(
             PANIC_SECS.load(Ordering::Acquire),
@@ -458,17 +401,13 @@ mod unix {
         (elapsed <= PANIC_MATCH_MS * 1_000_000).then_some(panic_secs)
     }
 
-    /// The table entry for `signal`, or `None` for one this build does not record.
     fn signal_entry(signal: i32) -> Option<&'static Signal> {
         SIGNALS.iter().find(|entry| entry.number == signal)
     }
 
     /// The faulting address this `siginfo` carries, or `None` when it carries none: the signal must
-    /// be one a fault raises, and the code the kernel's — a positive, fault-class code — rather than
-    /// a sender's (`kill` and `tgkill` deliver these same signals with the sender's process id in
-    /// that union). Zero is an address like any other — a null dereference has one — so only a
-    /// signal with no fault address answers `None`; the mapping lookup then says no region is known
-    /// for it.
+    /// be one a fault raises, and the code must be the kernel's (a positive, fault-class code)
+    /// rather than a sender's. Zero is an address like any other.
     fn fault_address(signal: i32, code: i32, raw: usize) -> Option<usize> {
         let fault = signal_entry(signal).is_some_and(|entry| entry.carries_address) && code > 0;
         fault.then_some(raw)
@@ -482,9 +421,7 @@ mod unix {
         signal_entry(signal).map_or("unknown", |entry| entry.text)
     }
 
-    /// The crash event: the fault facts, written before any expensive lookup. Everything the
-    /// delivery path needs is in the header; the body adds the human reading and the pointer to the
-    /// detail event, never a second copy of a header fact.
+    /// The crash event: every fact delivery needs is in the header, the body never repeating one.
     fn render_crash(out: &mut Buf<'_>, fault: &Fault) {
         out.push(crate::trace::HEADER_PREFIX);
         push_timestamp(out, fault.secs, fault.nanos);
@@ -524,8 +461,6 @@ mod unix {
             out.push_hex(fault.regs.pc);
         }
         out.push("\n");
-        // The expensive part is bounded: if the bound passes before it lands, its absence is
-        // explained by this line rather than left to guess.
         if HELPER_WRITE.load(Ordering::Relaxed) >= 0 {
             out.push("detail: the mapping and backtrace follow as the event with seq=");
             out.push_u64(fault.seq);
@@ -537,7 +472,6 @@ mod unix {
         }
     }
 
-    /// The event that records why the detail (mapping and backtrace) could not be produced.
     fn render_detail_failure(out: &mut Buf<'_>, fault: &Fault, reason: &str) {
         out.push(crate::trace::HEADER_PREFIX);
         push_timestamp(out, fault.secs, fault.nanos);
@@ -555,8 +489,8 @@ mod unix {
         out.push("\n");
     }
 
-    /// Publish the one death to the helper thread. The cell is written before the seq, which the
-    /// helper observes with `Acquire`, so it never reads a partial fault.
+    /// Publish the one death to the helper: the cell is written before the seq, which the helper
+    /// observes with `Acquire`, so it never reads a partial fault.
     fn publish(fault: &Fault) {
         // SAFETY: the handler is the only writer and writes before publishing the seq.
         unsafe { (*FAULT.0.get()).write(*fault) };
@@ -588,7 +522,7 @@ mod unix {
     }
 
     /// Call the handler that was installed before this one, so the runtime's own stack-overflow
-    /// message is not lost. `SIG_DFL` and `SIG_IGN` are not handlers.
+    /// message is not lost. `SIG_DFL` (0) and `SIG_IGN` (1) are not handlers.
     unsafe fn chain(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
         let Some(slot) = SIGNALS.iter().position(|held| held.number == signal) else {
             return;
@@ -604,8 +538,8 @@ mod unix {
         unsafe { previous(signal, info, context) };
     }
 
-    /// Restore the default disposition, unblock the signal and re-raise it, so the process is
-    /// reported as killed by that signal and the system's own report still happens.
+    /// Restore the default disposition, unblock the signal and re-raise it, so the system's own
+    /// report still happens.
     unsafe fn default_action(signal: i32) -> ! {
         // SAFETY: `sigaction`, `sigemptyset`, `sigaddset`, `sigprocmask` and `raise` are
         // async-signal-safe.
@@ -624,8 +558,8 @@ mod unix {
     }
 
     /// Open the file and append the bytes, falling back to the launch's original standard error
-    /// when the file cannot be opened — but only when that stream can take a write right now, so a
-    /// dying process never blocks on a pipe whose reader has gone.
+    /// when the file cannot be opened — but only when that stream can take a write now, so a dying
+    /// process never blocks on a pipe whose reader is gone.
     fn write_bytes(bytes: &[u8]) {
         let length = CRASH_PATH_LEN.load(Ordering::Acquire);
         let mut wrote = false;
@@ -653,7 +587,7 @@ mod unix {
         }
     }
 
-    /// Whether a descriptor can take a write right now. `poll` is async-signal-safe, and a
+    /// Whether a descriptor can take a write right now: `poll` is async-signal-safe, and a
     /// descriptor that is not ready is skipped rather than blocking the dying process.
     fn writable_now(fd: i32) -> bool {
         let mut poll = libc::pollfd {
@@ -666,9 +600,8 @@ mod unix {
         ready > 0 && poll.revents & libc::POLLOUT != 0
     }
 
-    /// Take what is still unread in the output capture's pipe into the file, one `output` event per
-    /// line. Non-blocking and bounded: only bytes already available are read, and the buffers stay
-    /// small because this runs on the alternate signal stack. A line longer than the buffer is cut.
+    /// Take what is still unread in the capture pipe into the file, one `output` event per line.
+    /// Non-blocking and bounded: the buffers stay small on the alternate signal stack.
     fn drain_capture() {
         let fd = crate::trace::capture_read_fd();
         if fd < 0 {
@@ -703,8 +636,7 @@ mod unix {
         }
     }
 
-    /// One captured line as an `output` event, in the shape `Event::render` produces. This path may
-    /// not allocate, so the header is spelled by hand from the same constants and escape rule.
+    /// One captured line as an `output` event, spelled by hand because this path may not allocate.
     fn write_output_line(line: &[u8]) {
         let mut buffer = [0_u8; 1024 + 128];
         let mut out = Buf::new(&mut buffer);
@@ -714,7 +646,6 @@ mod unix {
         out.push(" ");
         out.push(crate::trace::KIND_OUTPUT);
         out.push(" lines=1\n");
-        // The writer's own rule, so the line stays part of this event.
         if crate::trace::needs_escape(line) {
             out.push_byte(b'\\');
         }
@@ -725,7 +656,6 @@ mod unix {
         write_bytes(out.as_bytes());
     }
 
-    /// Sleep in one-millisecond steps: `nanosleep` is async-signal-safe.
     fn sleep_ms(ms: u64) {
         let pause = libc::timespec {
             tv_sec: 0,
@@ -737,7 +667,6 @@ mod unix {
         }
     }
 
-    /// The helper thread: the expensive, safely-blocking part of a death record.
     #[expect(clippy::needless_pass_by_value)] // the owned root is this thread's own data
     fn helper_loop(read_fd: i32, root: PathBuf) {
         let mut byte = [0_u8; 1];
@@ -772,15 +701,13 @@ mod unix {
         }
     }
 
-    /// The death the handler published, read only after [`FAULT_SEQ`] was observed.
     fn published() -> Fault {
         // SAFETY: the seq was observed with `Acquire`, so the handler's write happened-before this
-        // read; the fault is `Copy`.
+        // read.
         unsafe { (*FAULT.0.get()).assume_init() }
     }
 
-    /// The injected delay before the detail is produced: the seam that makes the handler's bound
-    /// reachable, and zero in a normal run.
+    /// The injected delay before the detail: the seam that makes the handler's bound reachable.
     fn slow_step() {
         let slow = SLOW_MS.load(Ordering::Relaxed);
         if slow > 0 {
@@ -788,7 +715,6 @@ mod unix {
         }
     }
 
-    /// The second event: the file behind the address, and the frames.
     fn detail(fault: &Fault) -> String {
         let mut body = String::new();
         match fault.addr {
@@ -818,10 +744,9 @@ mod unix {
         body
     }
 
-    /// Walk the frame pointer chain of the faulting thread. Runs in the helper thread while the
-    /// faulting thread is spinning in [`wait_ms`], not suspended, so the read is best-effort: the
-    /// bounds keep a corrupt chain from wandering, and a bad read faults the helper (which the
-    /// handler turns into the default action, since the process was dying anyway).
+    /// Walk the frame pointer chain of the faulting thread. It runs while that thread spins in
+    /// [`wait_ms`], not suspended, so the read is best-effort and the bounds keep a corrupt chain
+    /// from wandering.
     fn walk(regs: &Regs, max: usize) -> Vec<usize> {
         let mut frames = Vec::new();
         if regs.pc != 0 {
@@ -835,8 +760,8 @@ mod unix {
             if fp <= regs.sp || fp.saturating_sub(regs.sp) > (8 << 20) {
                 break;
             }
-            // SAFETY: `fp` lies within the faulting thread's mapped stack, above its stack
-            // pointer; the chain is bounded and stops on any non-increasing link.
+            // SAFETY: `fp` lies within the faulting thread's mapped stack, above its stack pointer;
+            // the chain is bounded and stops on any non-increasing link.
             let (next, ret) = unsafe {
                 (
                     *(fp as *const usize),
@@ -888,12 +813,10 @@ mod unix {
         }
     }
 
-    /// The file and offset behind `address`, where the platform can say.
     #[cfg(target_os = "linux")]
     fn mapping_for(address: usize) -> Option<Mapping> {
         let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
         for line in maps.lines() {
-            // One malformed line must not stop the lookup for an address a later line maps.
             let mut parts = line.split_whitespace();
             let (Some(range), Some(_perms), Some(offset), Some(_dev), Some(_inode)) = (
                 parts.next(),
@@ -931,11 +854,9 @@ mod unix {
         None
     }
 
-    /// macOS: the region from `PROC_PIDREGIONPATHINFO`, the path from `proc_regionfilename`.
-    ///
-    /// The platform answers for an address that is in no region by returning the first one, so the
-    /// region's own bounds decide whether the answer is real. An address outside them is
-    /// `no known mapping` rather than a wrong file name.
+    /// macOS: the region from `PROC_PIDREGIONPATHINFO`, the path from `proc_regionfilename`. The
+    /// platform answers for an address in no region by returning the first one, so the region's own
+    /// bounds decide whether the answer is real.
     #[cfg(target_os = "macos")]
     fn mapping_for(address: usize) -> Option<Mapping> {
         let region = region_info(address)?;
@@ -970,8 +891,8 @@ mod unix {
         None
     }
 
-    /// `proc_regioninfo` as XNU lays it out. The fields this module reads are the leading ones;
-    /// the trailing padding only has to be large enough for `proc_pidinfo` to accept the buffer.
+    /// `proc_regioninfo` as XNU lays it out: only the leading fields are read, but the order and
+    /// types are the kernel's.
     #[cfg(target_os = "macos")]
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -1039,7 +960,7 @@ mod unix {
         }
     }
 
-    /// The monotonic clock in nanoseconds: how far apart two moments are, never what time it is.
+    /// The monotonic clock in nanoseconds — how far apart two moments are, never what time it is.
     fn mono_nanos() -> u64 {
         // SAFETY: `clock_gettime` fills the struct.
         unsafe {
@@ -1178,8 +1099,6 @@ mod unix {
             self.push_u64(value.unsigned_abs());
         }
 
-        /// `value` in decimal, left-padded with zeroes to `width`. One digit loop for every number
-        /// the dying path writes.
         fn push_padded(&mut self, mut value: u64, width: usize) {
             let mut digits = [0_u8; 20];
             let mut index = digits.len();
@@ -1217,9 +1136,9 @@ mod unix {
         }
     }
 
-    /// `YYYY-MM-DDTHH:MM:SS.nnnnnnnnn+00:00`, from the epoch, without allocating. The calendar
-    /// arithmetic stays hand-rolled: POSIX does not list `gmtime_r` among the async-signal-safe
-    /// functions, and this runs in a dying process.
+    /// `YYYY-MM-DDTHH:MM:SS.nnnnnnnnn+00:00` from the epoch, without allocating. Hand-rolled
+    /// because POSIX does not list `gmtime_r` as async-signal-safe, and this runs in a dying
+    /// process.
     fn push_timestamp(out: &mut Buf<'_>, secs: i64, nanos: u32) {
         let days = secs.div_euclid(86_400);
         let seconds = u64::try_from(secs.rem_euclid(86_400)).unwrap_or(0);
@@ -1240,7 +1159,6 @@ mod unix {
         out.push("+00:00");
     }
 
-    /// Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
     fn civil_from_days(days: i64) -> (u64, u64, u64) {
         let z = days + 719_468;
         let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -1263,8 +1181,6 @@ mod unix {
     mod tests {
         use super::*;
 
-        /// Clears the crash path and the capture descriptor when the test ends, so no later writer
-        /// opens a deleted temporary directory and no later reader polls a closed descriptor.
         struct PathGuard;
 
         impl Drop for PathGuard {
@@ -1314,8 +1230,6 @@ mod unix {
                 "{text}"
             );
             assert!(text.contains("suppressed=2"), "{text}");
-            // The body adds the human reading and the detail pointer, not a second copy of a
-            // header fact.
             assert!(
                 text.contains("segmentation fault, faulting instruction 0x1000"),
                 "{text}"
@@ -1327,27 +1241,21 @@ mod unix {
 
         #[test]
         fn an_address_is_kept_for_a_fault_and_dropped_for_a_signal_from_a_process() {
-            // A null dereference has an address: zero is recorded, not turned into "none".
             assert_eq!(fault_address(libc::SIGSEGV, 1, 0), Some(0));
             assert_eq!(fault_address(libc::SIGSEGV, 1, 0xdead), Some(0xdead));
-            // `kill` and `tgkill` deliver these same signals with a sender's code (`SI_USER`, zero
-            // on every platform here), and the sender's process id sits in that union — which is
-            // not an address.
+            // `kill` and `tgkill` deliver these signals with a sender's code (`SI_USER`, zero on
+            // every platform here), whose union holds a process id, not an address.
             assert_eq!(fault_address(libc::SIGSEGV, 0, 0x1234), None);
-            // A signal no fault raises carries none however it arrived.
             assert_eq!(fault_address(libc::SIGTERM, 1, 0x1234), None);
         }
 
         #[test]
         fn a_panic_is_only_named_by_a_fault_that_follows_soon_after_it() {
-            // No panic recorded: nothing to name.
             assert_eq!(panic_behind(0, 0, 1_000_000_000), None);
-            // A fault a moment after the panic is its death.
             assert_eq!(
                 panic_behind(1_767_225_600, 10_000_000_000, 10_500_000_000),
                 Some(1_767_225_600)
             );
-            // A contained panic the process survived must not be named hours later.
             assert_eq!(panic_behind(1_767_225_600, 0, 3_600_000_000_000), None);
         }
 
@@ -1356,7 +1264,6 @@ mod unix {
         fn the_frame_walk_follows_a_synthetic_chain_and_stops_at_the_bound() {
             let mut stack = [0_usize; 64];
             let base = stack.as_mut_ptr() as usize;
-            // frame 0 at base: next = base + 16, return = 0x3000
             stack[0] = base + 16;
             stack[1] = 0x3000;
             stack[2] = base + 32;

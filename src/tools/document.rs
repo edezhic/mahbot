@@ -1,37 +1,24 @@
-//! The `document` tool: create `.docx`/`.xlsx`/`.pptx`/`.pdf` files, fill a
-//! user's own sample, edit an existing Office file, edit PDF pages, and render a
-//! drawing, one page of a document, an HTML page or an address into a PNG.
+//! The `document` tool: create `.docx`/`.xlsx`/`.pptx`/`.pdf` files, fill a user's own sample, edit
+//! an existing Office file, edit PDF pages, and render a drawing, one page of a document, an HTML
+//! page or an address into a PNG.
 //!
-//! All work is data — never code or an expression — handed to the document engine
-//! ([`document_engine::operation`]), which carries each operation out in this process: the model
-//! picks an action and its data, never a path. `render` is the one action that runs no operation:
-//! it draws through [`crate::tools::render`], which the `read` tool shares.
+//! All work is data — never code — handed to the document engine ([`document_engine::operation`]),
+//! which runs it in this process. `render` is the one action that runs no operation: it draws
+//! through [`crate::tools::render`], which the `read` tool shares.
 //!
-//! Every model-supplied input path is resolved with
-//! [`crate::tools::path::resolve_read_target`] under the caller's [`PathAccess`]
-//! — workspace-only for a guest's Assistant, anywhere the shell could name for
-//! the admin's. The OUTPUT path is always the tool's: one unique name in the
-//! caller's `generated/` (or the destination a command-line call was given),
-//! reserved with a create-new probe before the engine runs, held against every
-//! other call in this process ([`Claim`]), and created by the engine's own
-//! create-new write.
+//! Every model-supplied input path is resolved with [`crate::tools::path::resolve_read_target`]
+//! under the caller's [`PathAccess`] — workspace-only for a guest's Assistant, anywhere the shell
+//! could name for the admin's. The OUTPUT path is always the tool's own: one unique name in the
+//! caller's `generated/` (or the destination a command-line call was given), reserved with a
+//! create-new probe and held by a [`Claim`].
 //!
-//! Every shape the engine's writers cannot render is refused here, before the
-//! operation runs; the bounds and enumerations the tool, the engine and the
-//! reader share live once in the engine's vocabulary
-//! ([`document_engine::vocabulary::rules`]), so they cannot drift.
+//! `file_name` is sanitized to one unique path component — it can neither escape the output
+//! directory nor overwrite an earlier file — with a trailing `.docx`/`.docm`/`.xlsx`/`.xlsm`/
+//! `.pptx`/`.pptm`/`.pdf` dropped before the produced extension is appended, so a name is never
+//! doubled.
 //!
-//! `docx_edit`, `xlsx_edit` and `pptx_edit` never modify their input: the result
-//! is a new file that carries every part the edit does not name — a chart, a
-//! comment, a header, a media file — with the content it had. Bytes are not
-//! promised identical, only content; aggregate formatting, layouts, animations
-//! and complex objects are not rebuilt, and the engine's `notes` report what it
-//! could not keep rather than passing a loss off as success.
-//!
-//! `file_name` is sanitized to one unique path component — a name can neither
-//! escape the output directory nor overwrite an earlier file — with the produced
-//! extension appended after a trailing `.docx`/`.docm`/`.xlsx`/`.xlsm`/`.pptx`/
-//! `.pptm`/`.pdf` is dropped, so a name is never doubled.
+//! An edit never modifies its input: the result is a new file carrying every part the edit does not
+//! name, and the engine's `notes` report what it could not keep.
 
 use crate::tools::path::PathAccess;
 use crate::util::UnwrapPoison;
@@ -54,27 +41,21 @@ use super::GENERATED_DIR;
 /// The marker every produced file reaches a caller through: `[FILE:<path>]`.
 pub(crate) const FILE_MARKER: &str = "[FILE:";
 
-/// Longest base name kept from `file_name`; the extension and the uniqueness
-/// suffix are added on top.
+/// Longest base name kept from `file_name`; the extension and suffix are added on top.
 const MAX_BASE_CHARS: usize = 80;
 
-/// Most files ONE `pdf_split` call may produce: the selection list is the
-/// model's, and more than this is more than a reply can carry.
+/// Most files ONE `pdf_split` call may produce: more is more than a reply can carry.
 const MAX_SPLIT_PARTS: usize = 50;
 
 /// Upper bound on the files ONE `pdf_merge` call may take; more is refused.
 const MAX_MERGE_INPUTS: usize = 50;
 
-/// Most one `pdf_merge` may load in total — the engine reads every input at once,
-/// so without a total a large merge ends as a killed run blamed on the product.
+/// Most one `pdf_merge` may load in total: the engine reads every input at once.
 const MAX_MERGE_BYTES: u64 = 200 * 1024 * 1024;
 
-/// Most uncovered characters the "missing from the file" note names; the engine's
-/// own `unsupported` array still carries every one.
 const UNSUPPORTED_NOTE_MAX: usize = 10;
 
-/// The fixed operation set, in the schema's order: the `oneOf` entries, the
-/// unknown-action hint and the dispatch `match` all come from it.
+/// The fixed operation set, in the schema's order.
 const ACTIONS: [&str; 14] = [
     "create",
     "fill_template",
@@ -92,9 +73,8 @@ const ACTIONS: [&str; 14] = [
     "render",
 ];
 
-/// One family's edit vocabulary, in the order the description states it: the `op`
-/// enum, the fields text and both field refusals read this one table, and the
-/// rules a field list cannot carry are stated in the family's `edits_arg`.
+/// One family's edit vocabulary, in the order the description states it: the `op` enum, the fields
+/// text and both field refusals read this one table.
 #[expect(clippy::too_many_lines)] // the one table every family's vocabulary lives in
 fn edit_op_fields(family: Family) -> &'static [(&'static str, &'static [&'static str])] {
     match family {
@@ -224,8 +204,7 @@ fn edit_op_fields(family: Family) -> &'static [(&'static str, &'static [&'static
             ("remove_notes", &["slide", "find"]),
             ("add_notes", &["slide", "text"]),
         ],
-        // No action edits a PDF package: its own operations are the `pdf_*` actions, whose
-        // arguments the schema states rather than this table.
+        // No action edits a PDF package: its `pdf_*` operations state their own arguments.
         Family::Pdf => &[],
     }
 }
@@ -246,8 +225,7 @@ const SUPPORTED_FORMATS: [&str; 4] = [
     Family::Pdf.as_str(),
 ];
 
-/// A closed numeric range from [`RULES`], `min_exclusive` marking a low end to
-/// exceed rather than reach.
+/// A closed numeric range from [`RULES`], `min_exclusive` marking a low end to exceed.
 #[derive(serde::Deserialize)]
 struct Span {
     min: f64,
@@ -280,31 +258,24 @@ struct Rules {
     heading_levels: Vec<f64>,
     scalar_kinds: Vec<String>,
     image_extensions: Vec<String>,
-    /// The most columns a Word table may hold — Word refuses a row of more than 63
-    /// cells; a presentation's or a PDF's table has no such bound.
+    /// The most columns a Word table may hold (Word refuses a row of more than 63 cells).
     table_columns_max: usize,
-    /// A length in points where zero is not a length: a placed picture's width or
-    /// height and a `pdf_text` font size, one bound wherever a page measure is stated.
+    /// A length in points where zero is not a length.
     dimension_points: Span,
     slide_position_fraction: Span,
     slide_size_fraction: Span,
-    /// A docx `format_text` size in points; `<w:sz>` counts half-points and caps at
-    /// 1638 (819 points), so the engine writes the doubled number.
+    /// A docx `format_text` size in points; `<w:sz>` counts half-points and caps at 1638.
     text_size_points: Span,
     paragraph_alignments: Vec<(String, String)>,
     paragraph_lists: Vec<(String, String)>,
-    /// A docx `format_paragraph` indent in points, which the engine writes to Word's
-    /// twips; below zero it is a `<w:hanging>` first line.
+    /// A docx `format_paragraph` indent in points, written as twips.
     paragraph_indent_points: Span,
     paragraph_spacing_points: Span,
-    /// A docx `format_paragraph` line height in points, written in whole twips by
-    /// rounding: the floor is a round 0.05 above the 0.025 that would round to zero.
+    /// A docx `format_paragraph` line height in points, written in whole twips by rounding.
     paragraph_line_points: Span,
-    /// The longest docx `format_paragraph` `style` name — a length, not a check that
-    /// the style exists.
+    /// The longest docx `format_paragraph` `style` name — a length, not an existence check.
     paragraph_style_max: usize,
-    /// A pptx `format_text` size in points; `<a:rPr sz>` counts hundredths, unlike
-    /// Word's half-points.
+    /// A pptx `format_text` size in points; `<a:rPr sz>` counts hundredths.
     slide_text_size_points: Span,
     /// A xlsx `format_cells` font size in points; Excel's own box holds 1 to 409.
     cell_font_points: Span,
@@ -312,16 +283,13 @@ struct Rules {
     row_height_points: Span,
     /// The longest xlsx `format_cells` font name — Excel's own limit.
     font_name_max: usize,
-    /// The most cells one `format_cells` range may address: the engine writes it out cell
-    /// by cell, so a whole-column spelling would write a sheet-sized body.
+    /// The most cells one `format_cells` range may address.
     format_cells_max: usize,
     max_pages_per_request: usize,
     pdf_point_abs_max: f64,
-    /// The fraction of a page's visible area a `pdf_crop` names per side, from the
-    /// displayed top-left; zero is a legal edge, an area with no width or height is not.
+    /// The fraction of a page's visible area a `pdf_crop` names per side; zero is a legal edge.
     pdf_page_fraction: Span,
-    /// The slack a `pdf_crop` area may reach past [`Self::pdf_page_fraction`]'s top
-    /// end, so a computed `1/3`-wide area is not refused for a bit a double cannot hold.
+    /// The slack a `pdf_crop` area may reach past the top end, for a computed `1/3`.
     pdf_fraction_slack: f64,
     pdf_opacity: Span,
     color_digits: usize,
@@ -342,12 +310,11 @@ struct Rules {
     number_format_max: usize,
     /// The slide sizes a created presentation may name, in the prompt's order.
     pptx_sizes: Vec<PptxSize>,
-    /// The deck this tool wrote before a size could be named — 10 × 5.625 in
-    /// (`LAYOUT_16x9`) — which is what an unnamed `create` still writes.
+    /// The deck an unnamed `create` writes — 10 × 5.625 in (`LAYOUT_16x9`).
     pptx_default_size: DeckSize,
 }
 
-/// A slide size in EMU, the unit `<p:sldSz>` states and every deck measure scales from.
+/// A slide size in EMU, the unit `<p:sldSz>` states.
 #[derive(serde::Deserialize)]
 struct DeckSize {
     width_emu: u64,
@@ -355,8 +322,7 @@ struct DeckSize {
 }
 
 impl DeckSize {
-    /// The size in inches to a thousandth, integer arithmetic with no rounding, so
-    /// 13.333… in is truncated where 10 × 5.625 in is exact.
+    /// The size in inches to a thousandth, integer arithmetic with no rounding.
     fn inches(&self) -> String {
         const EMU_PER_INCH: u64 = 914_400;
         let side = |emu: u64| {
@@ -369,24 +335,21 @@ impl DeckSize {
     }
 }
 
-/// One size [`Rules::pptx_sizes`] states: the word the model chooses from.
+/// One size [`Rules::pptx_sizes`] states.
 #[derive(serde::Deserialize)]
 struct PptxSize {
     name: String,
 }
 
-/// [`document_engine::vocabulary::rules`] parsed into this tool's shape: the engine's own statement
-/// of the bounds, read here as this tool enforces them; a shape it cannot supply panics at first
-/// use, not at a call.
+/// [`document_engine::vocabulary::rules`] parsed into this tool's shape; a missing one panics at
+/// first use.
 static RULES: LazyLock<Rules> = LazyLock::new(|| {
     serde::Deserialize::deserialize(rules())
         .expect("the engine's vocabulary must state the rules the document tool enforces")
 });
 
-/// Create and edit office documents and PDFs. See the module docs.
-///
-/// `access` decides where *inputs* come from; output always lands in the caller's
-/// own `generated/` ([`crate::agent::tool_output_dir`]).
+/// Create and edit office documents and PDFs. `access` decides where *inputs* come from; output
+/// always lands in the caller's own `generated/` ([`crate::agent::tool_output_dir`]).
 pub(crate) struct DocumentTool {
     access: PathAccess,
 }
@@ -397,9 +360,7 @@ impl DocumentTool {
         Self { access }
     }
 
-    /// Where inputs may be read from, in the access level's own wording: only the
-    /// admin's and a guest's levels reach this tool, the allowlisted one being worded
-    /// as the workspace it certainly covers.
+    /// Where inputs may be read from, in the access level's own wording.
     const fn input_location(&self) -> &'static str {
         match self.access {
             PathAccess::Unrestricted => {
@@ -416,27 +377,22 @@ impl Tool for DocumentTool {
         "document"
     }
 
-    /// Advertises the `[FILE:…]` marker kind: the reply must name it to deliver the file, and
-    /// the marker this result carries is what mentions the file to the media sweep.
+    /// Advertises the `[FILE:…]` marker kind: the reply must name it to deliver the file.
     fn media_marker(&self) -> Option<&'static str> {
         Some(FILE_MARKER)
     }
 
-    /// A rendered picture is delivered as a picture rather than as a document — the `[IMAGE:…]`
-    /// marker, so the PNG arrives as a photo and not as a file attachment. Every other output
-    /// this tool writes is a document and keeps `[FILE:…]`.
+    /// A rendered picture is delivered as a picture — the `[IMAGE:…]` marker.
     fn format_media_result(&self, output_path: &Path) -> String {
         super::document::produced_file_marker(output_path)
     }
 
-    /// A reply can carry many markers (`pdf_split` lists one per range), so the list is
-    /// never truncated.
+    /// A reply can carry many markers (`pdf_split` lists one per range): never truncated.
     fn preserve_full_output(&self) -> bool {
         true
     }
 
-    /// The standing asset, which carries the rules the schema cannot state, then the one pointer;
-    /// the refusals and the per-action manual are the on-demand reference.
+    /// The standing asset, which carries the rules the schema cannot state.
     fn description(&self) -> String {
         let input_mb = megabytes(crate::util::FILE_MAX_BYTES).to_string();
         let pairs: Vec<(&str, &str)> = vec![
@@ -449,9 +405,7 @@ impl Tool for DocumentTool {
         )
     }
 
-    /// The per-action contract, in `chrome`'s shape: `action` is a `oneOf` with one
-    /// [`super::action_entry_schema`] entry per action, so the arguments taken,
-    /// required and allowed are the schema's own statement rather than prose.
+    /// The per-action contract, in `chrome`'s shape: one `oneOf` entry per action.
     fn parameters_schema(&self) -> Value {
         super::tool_params_schema(
             &json!({
@@ -474,14 +428,9 @@ impl Tool for DocumentTool {
     }
 }
 
-/// A call's arguments flattened for the dispatch: the nested `{"action": {"pdf_rotate": {…}}}` shape
-/// and the chrome-shaped one both land here. The spellings are `super::flatten_action`'s — the same
-/// resolution the arming check reads a call through, so the two cannot drift — and the refusal is
-/// this tool's own, because it can list its actions.
-///
-/// An action-level `file_name` wins over one stated beside the action, because the action's own
-/// fields are extended last: the schema declares `file_name` at the tool's level, so a call stating
-/// both is already one the caller composed by hand.
+/// A call's arguments flattened for the dispatch: the nested and the chrome-shaped shapes both land
+/// here. The spellings are `super::flatten_action`'s — the same resolution the arming check reads a
+/// call through. An action-level `file_name` wins over one stated beside the action.
 fn normalize_call(args: &Value) -> Result<Value> {
     super::flatten_action(args)
         .ok()
@@ -497,16 +446,14 @@ fn normalize_call(args: &Value) -> Result<Value> {
         })
 }
 
-/// Refuse an argument the action does not take: the interface is the contract, so a
-/// key with no place for it is named rather than ignored. `action` and `file_name` are
-/// every action's own, and a `null` value is not stated.
+/// Refuse an argument the action does not take: the interface is the contract. `action` and
+/// `file_name` are every action's own, and a `null` value is not stated.
 fn require_declared_arguments(action: &str, args: &Value) -> Result<()> {
     let entry = action_schema(action);
     let declared = entry["properties"][action]["properties"]
         .as_object()
         .expect("every action's entry declares its arguments");
-    // Sorted, so the hint names the arguments in one order whatever order the schema's own map
-    // holds them in.
+    // Sorted, so the hint names the arguments in one order whatever the schema's map holds.
     let mut accepted = std::iter::once("action")
         .chain(std::iter::once("file_name"))
         .chain(declared.keys().map(String::as_str))
@@ -568,15 +515,13 @@ fn scalar_arg() -> Value {
     json!({ "type": RULES.scalar_kinds })
 }
 
-/// `file_name`: the produced file's base name, capped at [`MAX_BASE_CHARS`].
 fn file_name_arg() -> Value {
     text_arg(&format!(
         "Base name for the produced file (max {MAX_BASE_CHARS} chars)."
     ))
 }
 
-/// `metadata`: the PDF's own description, which every PDF-writing action takes; a
-/// field left out is left as the file has it (an edit advances `modified`).
+/// `metadata`: the PDF's own description; a field left out is left as the file has it.
 fn metadata_arg() -> Value {
     let properties = pdf_metadata_fields()
         .iter()
@@ -591,14 +536,11 @@ fn metadata_arg() -> Value {
     })
 }
 
-/// `metadata` as a PDF action declares it: it opts into the tool-level argument
-/// rather than restating its fields per action.
 fn metadata_entry() -> Value {
     json!({ "type": "object" })
 }
 
-/// `path`: the one input document every action but `pdf_merge` takes — never
-/// modified, and its own bytes decide the format.
+/// `path`: the one input document; its own bytes decide the format.
 fn path_arg() -> Value {
     text_arg("The document to work on.")
 }
@@ -608,16 +550,11 @@ fn pdf_image_arg() -> Value {
     picture_arg(pdf_pictures().names)
 }
 
-/// `image`: a PNG, JPEG or WebP by its content, and the one sizing rule every
-/// placement shares.
-///
-/// Every field built here NAMES A FILE, which is the tie the command line reads to
-/// resolve each one in the caller's own directory.
+/// `image`: a PNG, JPEG or WebP by its content; every field here NAMES A FILE.
 fn image_arg() -> Value {
     picture_arg(embedded_pictures().names)
 }
 
-/// `image` inside a `create` block: [`image_arg`]'s picture with the narrower PDF set.
 fn content_image_arg() -> Value {
     picture_arg(&format!(
         "{}; a PDF takes {}",
@@ -626,13 +563,11 @@ fn content_image_arg() -> Value {
     ))
 }
 
-/// What a picture argument states, with `names` the formats its target takes.
 fn picture_arg(names: &str) -> Value {
     text_arg(&format!("The picture to place ({names})."))
 }
 
-/// `paths`: a merge's inputs — the count as `minItems`/`maxItems`, the total size only
-/// the description can state.
+/// `paths`: a merge's inputs; the total size only the description can state.
 fn paths_arg() -> Value {
     json!({
         "type": "array",
@@ -646,8 +581,7 @@ fn paths_arg() -> Value {
     })
 }
 
-/// `values`: the name-keyed map both fills take; at least one entry, as `minProperties`
-/// and the boundary alike require.
+/// `values`: the name-keyed map both fills take; at least one entry.
 fn values_arg(kind: &str) -> Value {
     json!({
         "type": "object",
@@ -658,9 +592,7 @@ fn values_arg(kind: &str) -> Value {
     })
 }
 
-/// `pages`: the one page grammar every PDF action takes — `"all"` or a
-/// comma-separated list of `N` and `N-M`; a split cuts one file per element, the other
-/// actions act on their union.
+/// `pages`: `"all"` or a comma-separated list of `N` and `N-M`.
 fn pages_arg(split: bool) -> Value {
     let element = text_arg("A page, a range, or a comma list like \"1-3,5\".");
     if split {
@@ -680,25 +612,20 @@ fn pages_arg(split: bool) -> Value {
     }
 }
 
-/// A row of a table or a sheet: the scalars the shared rules name (a sheet cell may
-/// also be a formula object).
+/// A row of a table or a sheet: the scalars the shared rules name.
 fn row_arg() -> Value {
     json!({ "type": "array", "items": scalar_arg() })
 }
 
-/// The one statement of a placed picture's size: the unit and the bound.
 fn picture_size_rule() -> String {
     format!("in points, {}", RULES.dimension_points.bounds())
 }
 
-/// A size a picture is placed at, in points — a content-block or `add_image` height,
-/// and a `pdf_image`'s placed size.
 fn placed_size_arg(what: &str) -> Value {
     number_arg(&format!("{what} {}.", picture_size_rule()))
 }
 
-/// A `format_cells` `border`: the sides to set, each a boolean; an object naming no
-/// side states nothing and is refused, which a declaration cannot say.
+/// A `format_cells` `border`: the sides to set, each a boolean; naming no side is refused.
 fn border_arg() -> Value {
     let sides = RULES
         .cell_border_sides
@@ -718,8 +645,7 @@ fn color_arg(what: &str) -> Value {
     text_arg(&format!("{what}: {} hex digits.", RULES.color_digits))
 }
 
-/// A `format_paragraph` `list`: a word from `RULES.paragraph_lists`, or `false` taking
-/// the paragraph's numbering away.
+/// A `format_paragraph` `list`: a word from `RULES.paragraph_lists`, or `false`.
 fn list_arg() -> Value {
     let mut values = pair_words(&RULES.paragraph_lists)
         .into_iter()
@@ -733,8 +659,7 @@ fn list_arg() -> Value {
     })
 }
 
-/// A `format_cells` `fill`: a colour, or `false` taking the fill away — no colour means
-/// "no fill".
+/// A `format_cells` `fill`: a colour, or `false` taking the fill away.
 fn fill_arg() -> Value {
     json!({
         "anyOf": [
@@ -748,8 +673,6 @@ fn fill_arg() -> Value {
     })
 }
 
-/// The block kinds `create`'s `content` accepts: each kind's fields and the ones it
-/// requires — one table the declaration and the boundary's refusal both read.
 const CONTENT_BLOCKS: &[(&str, &[&str], &[&str])] = &[
     // kind, its fields, the fields it requires
     ("heading", &["text", "level"], &["text"]),
@@ -763,7 +686,6 @@ const CONTENT_BLOCKS: &[(&str, &[&str], &[&str])] = &[
     ("contents", &[], &[]),
 ];
 
-/// What a block kind's own `type` declaration says, for the kinds a name alone does not carry.
 fn block_kind_note(kind: &str) -> Option<String> {
     match kind {
         "page_break" => Some("A page break: the next block starts a new page.".to_owned()),
@@ -802,8 +724,7 @@ fn block_field(name: &str) -> Value {
     }
 }
 
-/// `content`: the blocks a docx/pptx/pdf create lays out, in order — one variant per
-/// kind, declaring the fields the boundary refuses a block of another kind against.
+/// `content`: the blocks a create lays out, in order — one variant per kind.
 fn content_arg() -> Value {
     let variants = CONTENT_BLOCKS
         .iter()
@@ -837,8 +758,8 @@ fn content_arg() -> Value {
     })
 }
 
-/// The fields `create` declares for a sheet and the one it cannot do without: the one
-/// owner, read by [`sheets_arg`] and by the boundary's refusal alike.
+/// The fields `create` declares for a sheet and the one it cannot do without: the one owner, read
+/// by [`sheets_arg`] and by the boundary's refusal alike.
 const SHEET_FIELDS: &[(&str, bool)] = &[
     // field, required
     ("name", false),
@@ -850,8 +771,7 @@ fn sheet_field_names() -> Vec<&'static str> {
     SHEET_FIELDS.iter().map(|(name, _)| *name).collect()
 }
 
-/// `sheets`: a workbook's sheets, each with a name, its rows and the ranges it merges;
-/// the characters a name may not hold are stated inline.
+/// `sheets`: a workbook's sheets, each with a name, its rows and the ranges it merges.
 fn sheets_arg() -> Value {
     let properties = SHEET_FIELDS
         .iter()
@@ -890,8 +810,7 @@ fn sheet_field(name: &str) -> Value {
     }
 }
 
-/// A cell's value: text (a string starting with `=` stays text), a number, a boolean, or
-/// a formula object, written as a formula and never evaluated.
+/// A cell's value: text, a number, a boolean, or a formula object.
 fn cell_arg() -> Value {
     json!({
         "anyOf": [
@@ -914,8 +833,7 @@ fn sheet_row_arg() -> Value {
     )
 }
 
-/// `edits`: one edit object per family, declaring that family's `op` enum and the union
-/// of its fields; the per-op field list lives in the reference.
+/// `edits`: one edit object per family: the `op` enum and the union of its fields.
 fn edits_arg(family: Family, fields: &Value) -> Value {
     let op_fields = edit_op_fields(family);
     let ops: Vec<&str> = op_fields.iter().map(|(op, _)| *op).collect();
@@ -935,8 +853,7 @@ fn edits_arg(family: Family, fields: &Value) -> Value {
     })
 }
 
-/// The schema's `oneOf` entry for one action: what it does with the refusal a caller
-/// would otherwise learn by calling, the arguments it requires and those it takes.
+/// The schema's `oneOf` entry for one action: the arguments it requires and those it takes.
 #[expect(clippy::too_many_lines)] // the one place every action's arguments are stated
 fn action_schema(action: &str) -> Value {
     match action {
@@ -1321,13 +1238,11 @@ fn page_area_arg() -> Value {
 }
 
 impl DocumentTool {
-    /// The one dispatch both faces go through: `execute` renders it, and
-    /// [`Tool::execute_answer`] hands it over with the partiality flag.
+    /// The one dispatch both faces go through.
     async fn dispatch(&self, ws: &Workspace, args: Value) -> Result<super::ToolAnswer> {
         let args = normalize_call(&args)?;
         let action = super::get_str(&args, "action")?;
-        // Only a real action is checked against its schema entry; an unknown one keeps
-        // its own refusal below.
+        // Only a real action is checked against its schema entry.
         if ACTIONS.contains(&action) {
             require_declared_arguments(action, &args)?;
         }
@@ -1377,8 +1292,8 @@ impl DocumentTool {
         }
         let mut values = json!({ "format": format });
         set_metadata(&mut values, metadata);
-        // A running header or footer is a document's own — a presentation, a workbook and
-        // this tool's PDF have none, so one named for them is refused rather than dropped.
+        // A running header or footer is a document's own: one named for a presentation, a workbook
+        // or a PDF is refused.
         for (key, what) in [
             ("header", "a running header"),
             ("footer", "a running footer"),
@@ -1392,8 +1307,7 @@ impl DocumentTool {
                      for format \"{format}\""
                 );
             }
-            // A blank one is a header the reader never sees: refused, as a blank link text
-            // and a blank footnote are.
+            // A blank one is a header the reader never sees: refused.
             require_visible(
                 &format!("\"{key}\""),
                 text,
@@ -1401,8 +1315,7 @@ impl DocumentTool {
             )?;
             values[key] = json!(text);
         }
-        // A slide size is a presentation's own; the page of a document or a PDF is not
-        // choosable, so a `size` named for one is refused rather than dropped.
+        // A slide size is a presentation's own: a `size` named for anything else is refused.
         let size = super::get_opt_str_strict(args, "size")?;
         if let Some(size) = size {
             if format != "pptx" {
@@ -1421,8 +1334,7 @@ impl DocumentTool {
             values["size"] = json!(size);
         }
         if format == "xlsx" {
-            // Content blocks passed beside a workbook's `sheets` would be dropped in silence,
-            // so they are refused.
+            // Content blocks beside a workbook's `sheets` would be dropped, so they are refused.
             if args.get("content").is_some_and(|value| !value.is_null()) {
                 anyhow::bail!(
                     "usage: \"content\" is not used for format \"xlsx\" — hint: pass \"sheets\" to \
@@ -1459,10 +1371,7 @@ impl DocumentTool {
         let (sample, _) = resolve_input(ws, super::get_str(args, "path")?, self.access).await?;
         let values = require_values(args, "placeholder")?;
         require_scalar_values(&values)?;
-        // The engine's `format` is the sample's FAMILY — a workbook has its own cell-wise
-        // filler, a document and a presentation go through the template library — and the
-        // sample's own bytes must hold it: another family, an old binary or an encrypted
-        // package is refused here, before the engine runs.
+        // The engine's `format` is the sample's FAMILY, and the sample's own bytes must hold it.
         let family = require_sample_family(&sample).await?;
         let extension = copy_extension(&sample, family);
         let base = sanitize_base(
@@ -1484,8 +1393,7 @@ impl DocumentTool {
         .await
     }
 
-    /// `docx_edit`/`xlsx_edit`/`pptx_edit` — a surgical edit of one family's package
-    /// into a new file.
+    /// `docx_edit`/`xlsx_edit`/`pptx_edit` — a surgical edit of one family's package.
     async fn edit(
         &self,
         ws: &Workspace,
@@ -1494,9 +1402,9 @@ impl DocumentTool {
         family: Family,
     ) -> Result<super::ToolAnswer> {
         let (input, _) = resolve_input(ws, super::get_str(args, "path")?, self.access).await?;
-        // The bytes decide what the file is, never its name: another family, a PDF, a
-        // container that is no document and an old binary `.doc`/`.xls`/`.ppt` are each
-        // refused naming what they are, and a genuinely encrypted package is the password verdict.
+        // The bytes decide what the file is, never its name: another family, a PDF, no document and
+        // an old binary are each refused naming what they are, and a genuinely encrypted package is
+        // the password verdict.
         require_edit_family(&input, family).await?;
         let mut edits = validate_edits(family, args)?;
         // Every family's `add_image` resolves its picture path before the engine sees it.
@@ -1556,9 +1464,8 @@ impl DocumentTool {
                 megabytes(MAX_MERGE_BYTES)
             );
         }
-        // Every argument is read before anything is reserved, and the content
-        // verdict comes with them: a merge of anything but PDFs is refused here,
-        // naming what each input really holds.
+        // Every argument is read before anything is reserved: a merge of anything but PDFs is
+        // refused.
         for input in &inputs {
             require_pdf(input).await?;
         }
@@ -1593,8 +1500,8 @@ impl DocumentTool {
             super::get_opt_str_strict(args, "file_name")?,
             crate::util::name_stem(&file_name_of(&input)),
         );
-        // The engine derives one name per part from the base, so the whole set is proved free
-        // under one base before the call.
+        // The engine derives one name per part from the base, so the whole set is proved free under
+        // one base before the call.
         let (base, outputs) = reserve_parts(output, &base, groups.len(), "pdf").await?;
         let mut values = json!({
             "input": input.to_string_lossy(),
@@ -1613,8 +1520,7 @@ impl DocumentTool {
     ) -> Result<super::ToolAnswer> {
         let (input, _) = resolve_input(ws, super::get_str(args, "path")?, self.access).await?;
         let degrees = match super::get_opt_i64(args, "degrees")? {
-            // Reduced here so the request carries a bounded value: a rotation IS its angle
-            // modulo 360, and a caller can send one as large as an i64 allows.
+            // A rotation IS its angle modulo 360, and a caller can send one as large as an i64.
             Some(degrees) if degrees % RULES.degrees_step == 0 && degrees.rem_euclid(360) != 0 => {
                 degrees.rem_euclid(360)
             }
@@ -1633,8 +1539,7 @@ impl DocumentTool {
                 RULES.degrees_step
             ),
         };
-        // Every argument is checked before anything is reserved: a call the tool
-        // refuses must not leave an empty output file behind.
+        // Every argument is checked before anything is reserved: a refusal leaves no empty file.
         let mut values = json!({
             "input": input.to_string_lossy(),
             "degrees": degrees,
@@ -1802,8 +1707,6 @@ impl DocumentTool {
         let (input, _) = resolve_input(ws, super::get_str(args, "path")?, self.access).await?;
         let values = require_values(args, "form field")?;
         require_scalar_values(&values)?;
-        // Every argument is read before anything is reserved: a call the tool
-        // refuses must not leave an empty output file behind.
         let flatten = super::get_bool(args, "flatten", false)?;
         let metadata = opt_metadata(args)?;
         require_pdf(&input).await?;
@@ -1823,10 +1726,7 @@ impl DocumentTool {
             .await
     }
 
-    /// `render` — an SVG, a page of a PDF, of a Word document, of a workbook or of a deck, an HTML
-    /// page or an address as a PNG picture.
-    ///
-    /// `_output` is the tool's generated directory, which `save_generated_file` picks for itself.
+    /// `render` — an SVG, a page of a document, an HTML page or an address as a PNG picture.
     async fn render(
         &self,
         ws: &Workspace,
@@ -1835,29 +1735,23 @@ impl DocumentTool {
     ) -> Result<super::ToolAnswer> {
         let path = super::get_str(args, "path")?;
         let page = super::get_opt_u64(args, "page")?;
-        // The renderer holds its own input gate — the 10 MB one — rather than this tool's 50 MB
-        // conversion ceiling: nothing here is loaded by this tool.
+        // The renderer holds its own 10 MB input gate, not this tool's 50 MB ceiling.
         let picture = super::render::picture(ws, self.access, path, page, None).await?;
         let output = super::save_generated_file(ws, &picture, "rendered", "png").await?;
         Ok(super::ToolAnswer::done(self.format_media_result(&output)))
     }
 
     /// Run one prepared operation and turn its result into the reply: verify every output exists,
-    /// describe it and list its `[FILE:…]` markers.
-    ///
-    /// The outputs are held for the whole call ([`Claim`]), so no other call in this process writes
-    /// them, and a failure removes only files this call made. A refusal the caller can fix is the
-    /// tool's own `usage:` sentence and leaves them alone: the engine writes create-new and removes
-    /// what it wrote when it fails, so a name it found taken is an earlier call's file.
+    /// describe it and list its `[FILE:…]` markers. The outputs are held by a [`Claim`], and a
+    /// failure removes only files this call made; a caller-fixable refusal is the tool's own
+    /// `usage:` sentence and leaves them alone.
     async fn deliver(
         &self,
         request: Request,
         outputs: &[PathBuf],
         prefix: &str,
     ) -> Result<super::ToolAnswer> {
-        // The engine is synchronous and contains its own panics; it runs on a blocking thread so a
-        // long write never holds the caller's turn, and under the document bound the reading half
-        // already holds, so a burst of writes cannot multiply peak memory.
+        // The engine is synchronous and contains its own panics; it runs on a blocking thread.
         let _permit = crate::document::DOCUMENT_CONVERSIONS.acquire().await;
         let _claim = Claim::take(outputs)?;
         let outcome = match tokio::task::spawn_blocking(move || execute(&request)).await {
@@ -1895,8 +1789,7 @@ impl DocumentTool {
                 ),
             );
         }
-        // The embedded font draws an unknown character as a blank box, so the answer says
-        // what the engine could not draw is missing from the file.
+        // The embedded font draws an unknown character as a blank box, so the answer says so.
         if !outcome.unsupported.is_empty() {
             let listed = outcome
                 .unsupported
@@ -1919,10 +1812,7 @@ impl DocumentTool {
                 &format!("[missing from the file, the embedded font cannot draw: {characters}]"),
             );
         }
-        // Only a template fill can say this, and the engine's own count is what makes it a
-        // fact: a copy cannot be compared with its sample, the engine re-serialising parts. The
-        // count covers only the parts the filler rewrites — a chart label, a comment or a
-        // footnote is outside it.
+        // Only a template fill can say this, and the engine's own count is the fact.
         if outcome.placeholders == Some(0) {
             text = super::with_note(
                 &text,
@@ -1930,9 +1820,7 @@ impl DocumentTool {
                  substituted; the copy is unchanged]",
             );
         }
-        // Each note is the engine's own already-bracketed caveat about the input or about how
-        // a part was carried over, appended verbatim; whether work is MISSING is the engine's
-        // own loss list, never this text.
+        // Each note is the engine's own already-bracketed caveat about the input.
         for note in &outcome.notes {
             text = super::with_note(&text, note);
         }
@@ -1940,8 +1828,8 @@ impl DocumentTool {
             text.push('\n');
             text.push_str(&self.format_media_result(path));
         }
-        // `missing`, `unsupported`, `placeholders == Some(0)` and a reported loss are what
-        // make part of the answer a shortfall.
+        // `missing`, `unsupported`, `placeholders == Some(0)` and a reported loss are what make
+        // part of the answer a shortfall.
         let partial = !outcome.losses.is_empty()
             || !outcome.missing.is_empty()
             || !outcome.unsupported.is_empty()
@@ -1954,8 +1842,7 @@ impl DocumentTool {
     }
 }
 
-/// Resolve a model-supplied input path under `access`, requiring a regular file the engine
-/// can load whole; its length comes back too, so no caller stats it twice.
+/// Resolve a model-supplied input path under `access`, requiring a regular file.
 async fn resolve_input(ws: &Workspace, path: &str, access: PathAccess) -> Result<(PathBuf, u64)> {
     let resolved = super::path::resolve_read_target(ws.as_path(), path, access).await?;
     let meta = tokio::fs::metadata(&resolved)
@@ -1967,8 +1854,7 @@ async fn resolve_input(ws: &Workspace, path: &str, access: PathAccess) -> Result
             resolved.display()
         );
     }
-    // The product's own conversion limit, not a transfer limit: the engine loads an input
-    // whole, and an oversized one would end as a killed run blamed on the product.
+    // The product's own conversion limit, not a transfer limit: the engine loads an input whole.
     if meta.len() > crate::util::FILE_MAX_BYTES {
         anyhow::bail!(
             "usage: {} is over the {} MB limit for a document operation, got {} — hint: shrink \
@@ -1981,10 +1867,8 @@ async fn resolve_input(ws: &Workspace, path: &str, access: PathAccess) -> Result
     Ok((resolved, meta.len()))
 }
 
-/// What the engine makes of the file at `path`, from its own bytes: the content decides first and
-/// the name only what the content cannot. The whole-file read and the container parse run on a
-/// blocking thread under the document bound, so a third-party reader's panic costs the call rather
-/// than the caller's turn.
+/// What the engine makes of the file at `path`, from its own bytes; the read and the parse run on a
+/// blocking thread under the document bound.
 async fn kind_of(path: &Path) -> Result<Kind> {
     let owned = path.to_owned();
     let name = file_name_of(path);
@@ -2001,8 +1885,7 @@ async fn kind_of(path: &Path) -> Result<Kind> {
     }
 }
 
-/// The verdict a genuinely encrypted input gets whatever its name says; `wanted` lets the
-/// refusal name what a password-free copy is for in the caller's own voice.
+/// The verdict a genuinely encrypted input gets whatever its name says.
 fn password_refusal(path: &Path, wanted: Wanted) -> anyhow::Error {
     anyhow::anyhow!(
         "usage: {} is password-protected — hint: remove the protection, save an unprotected copy \
@@ -2012,8 +1895,7 @@ fn password_refusal(path: &Path, wanted: Wanted) -> anyhow::Error {
     )
 }
 
-/// The middle clause of a refusal: the file's real format when its bytes name one;
-/// otherwise a package name means unreadable, and any other name means no document.
+/// The middle clause of a refusal: the file's real format when its bytes name one.
 fn real_clause(real: Option<RealFormat>, path: &Path) -> String {
     if let Some(format) = real {
         return format!("which is really {}", format.phrase());
@@ -2032,8 +1914,7 @@ fn real_clause(real: Option<RealFormat>, path: &Path) -> String {
     )
 }
 
-/// What a refusal names a file as: the one mapping from the engine's [`Kind`] to the three kinds
-/// every refusal sentence is written against.
+/// What a refusal names a file as: the mapping from the engine's [`Kind`] to three kinds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RealFormat {
     Pdf,
@@ -2063,16 +1944,14 @@ impl RealFormat {
             Self::Pdf => "a PDF",
             Self::Package(Family::Docx) => "a .docx package",
             Self::Package(Family::Xlsx) => "an .xlsx package",
-            // A PDF is never a package, so its spelling here is a refusal's own, unreachable
-            // through the engine's verdicts — and a .pptx package is the one left.
+            // A PDF is never a package, so its spelling here is a refusal's own.
             Self::Package(Family::Pptx | Family::Pdf) => "a .pptx package",
             Self::Legacy(phrase) => phrase,
         }
     }
 }
 
-/// What the caller's action can do with a file of its own family: which door to point
-/// the caller at, and what the old formats are owed.
+/// What the caller's action can do with a file of its own family.
 #[derive(Clone, Copy)]
 enum Wanted {
     /// One of the three editable packages: a caller that works on files, like `Self::Pdf`.
@@ -2099,8 +1978,7 @@ impl Wanted {
         }
     }
 
-    /// What a wrong-family PDF is owed: a caller that fills cannot fill pages, so it is
-    /// pointed at the one action that fills a PDF's own fields.
+    /// What a wrong-family PDF is owed: the one action that fills a PDF's own fields.
     const fn pdf(self) -> &'static str {
         match self {
             Self::Sample => "a PDF's form fields are filled with pdf_form_fill",
@@ -2111,8 +1989,7 @@ impl Wanted {
         }
     }
 
-    /// What the password refusal tells the caller to save a password-free copy as, in this
-    /// action's own voice.
+    /// What the password refusal tells the caller to save a password-free copy as.
     const fn unprotected(self) -> &'static str {
         match self {
             Self::Package => "edit that",
@@ -2122,15 +1999,14 @@ impl Wanted {
     }
 }
 
-/// The advice a wrong-family refusal ends with: another OOXML package points at the action
-/// that edits it, an old-format file keeps the sentence the old formats are owed, and a file
-/// that names no format is passed as what the action takes.
+/// The advice a wrong-family refusal ends with: another package points at the action that edits it,
+/// an old-format file keeps its sentence.
 fn wrong_family_advice(real: Option<RealFormat>, takes: &str, wanted: Wanted) -> String {
     match real {
         Some(RealFormat::Package(family)) => match wanted {
             Wanted::Package => format!("use {}_edit to edit it", family.as_str()),
-            // A package a fill can fill is filled, so the package it is refused is one whose
-            // name disagrees with its bytes.
+            // A package a fill can fill is filled, so the package it is refused is one whose name
+            // disagrees with its bytes.
             Wanted::Sample => "rename it to match its content".to_owned(),
             Wanted::Pdf => "convert it to a PDF first".to_owned(),
         },
@@ -2140,8 +2016,8 @@ fn wrong_family_advice(real: Option<RealFormat>, takes: &str, wanted: Wanted) ->
     }
 }
 
-/// The sentence the old binary formats are owed — read, but never written — in the
-/// caller's own verb.
+/// The sentence the old binary formats are owed — read, but never written — in the caller's own
+/// verb.
 fn old_format_advice(wanted: Wanted) -> String {
     format!(
         "an old .doc/.xls/.ppt file is read but never {}; {}",
@@ -2150,13 +2026,11 @@ fn old_format_advice(wanted: Wanted) -> String {
     )
 }
 
-/// The refusal an input of the wrong family is owed: `what` the action takes, `takes` the
-/// short form a hint carries, `kind` what the bytes hold and `wanted` what the action would
-/// have done. The verdict follows the bytes; the name is consulted only for bytes that are
-/// no document.
+/// The refusal an input of the wrong family is owed: `what` the action takes, `kind` what the bytes
+/// hold and `wanted` what the action would have done.
 fn wrong_family(what: &str, takes: &str, path: &Path, kind: Kind, wanted: Wanted) -> anyhow::Error {
-    // The password verdict is owed whatever the action asked: every sentence below names a
-    // format, and an encrypted file's own is not one the caller can act on.
+    // The password verdict is owed whatever the action asked: every sentence below names a format
+    // the caller cannot act on.
     if kind == Kind::Encrypted {
         return password_refusal(path, wanted);
     }
@@ -2169,9 +2043,9 @@ fn wrong_family(what: &str, takes: &str, path: &Path, kind: Kind, wanted: Wanted
     )
 }
 
-/// Require an edit input to be the package family its action edits, from its bytes: another
-/// family, a PDF, no document and an old binary `.doc`/`.xls`/`.ppt` are each named for what
-/// they are, and an encrypted package gets the password verdict.
+/// Require an edit input to be the package family its action edits, from its bytes: another family,
+/// a PDF, no document and an old binary are each named for what they are, and an encrypted package
+/// gets the password verdict.
 async fn require_edit_family(path: &Path, family: Family) -> Result<()> {
     let kind = kind_of(path).await?;
     if RealFormat::of(kind) == Some(RealFormat::Package(family)) {
@@ -2192,9 +2066,7 @@ async fn require_edit_family(path: &Path, family: Family) -> Result<()> {
     ))
 }
 
-/// The family a fill treats `sample` as: the family its NAME claims — that picks the filler,
-/// the copy's extension and the file the copy is compared against — which the bytes must be.
-/// A package one rename away is refused with the name it needs.
+/// The family a fill treats `sample` as: the family its NAME claims, which the bytes must be.
 async fn require_sample_family(sample: &Path) -> Result<Family> {
     let kind = kind_of(sample).await?;
     let format = RealFormat::of(kind);
@@ -2212,8 +2084,6 @@ async fn require_sample_family(sample: &Path) -> Result<Family> {
     Err(wrong_family(&what, accepted, sample, kind, Wanted::Sample))
 }
 
-/// Require a `pdf_*` input to really be a PDF, from its own bytes: a valid PDF under a
-/// non-PDF name keeps working, and anything else is refused naming what it holds.
 async fn require_pdf(path: &Path) -> Result<()> {
     let kind = kind_of(path).await?;
     if kind == Kind::Pdf {
@@ -2228,8 +2098,6 @@ async fn require_pdf(path: &Path) -> Result<()> {
     ))
 }
 
-/// Validate and normalize one family's `edits`, refusing every shape the engine would fail on
-/// before the engine runs; returns the array the request carries.
 fn validate_edits(family: Family, args: &Value) -> Result<Value> {
     let names = edit_op_fields(family)
         .iter()
@@ -2275,8 +2143,6 @@ fn validate_edits(family: Family, args: &Value) -> Result<Value> {
     Ok(Value::Array(out))
 }
 
-/// Validate one edit: an xlsx `set_cell`'s formula is normalized to its text, every other
-/// family's edit passes through, and a `null` field is dropped from all three.
 fn validate_edit(
     family: Family,
     edit: &Value,
@@ -2308,9 +2174,7 @@ fn validate_edit(
 }
 
 /// `edit` with its null-valued keys dropped: the boundary reads a `null` as absent, and a
-/// `format_text`'s `bold: null` would otherwise strip the run's own bold rather than leave it
-/// alone. The drop reaches into object-valued fields' own keys; an array is left as it is.
-/// Validation runs before the drop, so a `null` where a value is required is still refused.
+/// `format_text`'s `bold: null` would strip the run's own bold.
 fn without_nulls(edit: Value) -> Value {
     match edit {
         Value::Object(object) => Value::Object(
@@ -2324,7 +2188,6 @@ fn without_nulls(edit: Value) -> Value {
     }
 }
 
-/// One string field of an edit, bounded by the shared `edit_text_max`.
 fn edit_string<'a>(
     object: &'a serde_json::Map<String, Value>,
     key: &str,
@@ -2346,8 +2209,6 @@ fn edit_string<'a>(
     }
 }
 
-/// Require an edit's string field to be present; an empty value is still a value, which is what
-/// several ops accept.
 fn edit_string_present<'a>(
     object: &'a serde_json::Map<String, Value>,
     key: &str,
@@ -2372,7 +2233,6 @@ fn edit_string_non_empty<'a>(
     }
 }
 
-/// Require an optional string field, when present, to be a non-empty value.
 fn require_optional_text(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -2384,8 +2244,6 @@ fn require_optional_text(
     }
 }
 
-/// One optional whole-number field of an edit; a negative, fractional or non-numeric value
-/// is refused here.
 fn edit_integer(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -2399,7 +2257,6 @@ fn edit_integer(
     }
 }
 
-/// One optional number field of an edit; a non-numeric or non-finite value is refused here.
 fn edit_number(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -2479,8 +2336,6 @@ fn require_position(object: &serde_json::Map<String, Value>, at: &str) -> Result
     }
 }
 
-/// Require each named toggle, when present and not null, to be a boolean; returns whether any
-/// was stated.
 fn require_toggles(
     object: &serde_json::Map<String, Value>,
     keys: &[&str],
@@ -2497,7 +2352,6 @@ fn require_toggles(
     Ok(any)
 }
 
-/// Require an optional numeric field to sit inside `span`; `what` names the number in a refusal.
 fn require_span_number(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -2515,8 +2369,6 @@ fn require_span_number(
     }
 }
 
-/// Require an optional numeric field to sit inside `span`, reporting whether it was stated —
-/// the "at least one property" test's count, read the way [`edit_number`] reads one.
 fn require_stated_number(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -2528,8 +2380,6 @@ fn require_stated_number(
     Ok(stated(object, key))
 }
 
-/// Require a `format_text` to name at least one property, each the shape the engine writes: a
-/// toggle, a point size inside the shared bound, or a colour.
 fn require_format(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let mut any = require_toggles(object, &["bold", "italic", "underline", "strike"], at)?;
     any |= require_stated_number(
@@ -2551,8 +2401,6 @@ fn require_format(object: &serde_json::Map<String, Value>, at: &str) -> Result<(
     Ok(())
 }
 
-/// Require a `format_paragraph` to name at least one property: an alignment word, a style, an
-/// indent, a spacing, a line height, or a list (a kind with an optional level, or `false`).
 fn require_paragraph_format(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let indent = "give an indent in points";
     let spacing = "give spacing in points";
@@ -2591,8 +2439,6 @@ fn require_paragraph_format(object: &serde_json::Map<String, Value>, at: &str) -
     Ok(())
 }
 
-/// Require an optional name-shaped field (a style, a font, a number format) to be a non-empty
-/// string of at most `max` characters; reports whether it was stated.
 fn require_name(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -2610,8 +2456,6 @@ fn require_name(
     }
 }
 
-/// Require an optional `format_paragraph` `list`: a word the shared rules state, or `false`
-/// taking it away; reports whether the field was stated, the `false` included.
 fn require_list(object: &serde_json::Map<String, Value>, at: &str) -> Result<bool> {
     let kinds = pair_words(&RULES.paragraph_lists);
     match object.get("list") {
@@ -2631,8 +2475,8 @@ fn require_list(object: &serde_json::Map<String, Value>, at: &str) -> Result<boo
     }
 }
 
-/// Require an optional `format_paragraph` `level` to be inside the shared cap and to have a
-/// list to belong to — a level beside no `list` names a depth there is none at.
+/// Require an optional `format_paragraph` `level` to be inside the shared cap and to have a list to
+/// belong to — a level beside no `list` names a depth there is none at.
 fn require_list_level(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let Some(level) = edit_integer(object, "level", at)? else {
         return Ok(());
@@ -2652,8 +2496,7 @@ fn require_list_level(object: &serde_json::Map<String, Value>, at: &str) -> Resu
     Ok(())
 }
 
-/// A `format_cells`'s one target: a cell rectangle, a column's width or a row's height —
-/// exclusive, so an edit naming two is refused rather than settled by precedence.
+/// A `format_cells`'s one target: a cell rectangle, a column's width or a row's height.
 #[derive(Clone, Copy)]
 enum FormatCellsTarget {
     Range,
@@ -2670,7 +2513,6 @@ impl FormatCellsTarget {
         }
     }
 
-    /// The formatting properties this target takes, and the keys an unknown one is refused against.
     fn attributes(self) -> &'static [&'static str] {
         match self {
             Self::Range => &[
@@ -2693,8 +2535,6 @@ impl FormatCellsTarget {
         }
     }
 
-    /// Every key this target's edit takes: the sheet, the target itself and the properties
-    /// it formats.
     fn keys(self) -> Vec<&'static str> {
         let mut keys = vec!["sheet", self.key()];
         keys.extend_from_slice(self.attributes());
@@ -2738,7 +2578,6 @@ fn require_format_cells_target(
     }
 }
 
-/// The corners an A1 range names, inside the sheet's grid; `what` names the field in a refusal.
 fn range_corners(range: &str, what: &str) -> Result<((u32, u32), (u32, u32))> {
     let mut corners = range.split(':');
     let first = corners.next().unwrap_or_default();
@@ -2756,8 +2595,6 @@ fn range_corners(range: &str, what: &str) -> Result<((u32, u32), (u32, u32))> {
     Ok((first, second))
 }
 
-/// Require a `format_cells` `range` to be a cell or a rectangle inside the sheet's grid, at
-/// most `format_cells_max` cells: the engine writes it out cell by cell.
 fn require_format_cells_range(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let field = format!("{at}.range");
     let range = edit_string_non_empty(object, "range", at)?;
@@ -2775,8 +2612,6 @@ fn require_format_cells_range(object: &serde_json::Map<String, Value>, at: &str)
     Ok(())
 }
 
-/// Require `range` to name one merge: two corners in either order inside the grid, covering
-/// at least two cells. Overlap is the engine's to refuse.
 fn require_merge_text(range: &str, what: &str) -> Result<()> {
     let ((first_row, first_column), (last_row, last_column)) = range_corners(range, what)?;
     let cells = (u64::from(last_row.abs_diff(first_row)) + 1)
@@ -2795,8 +2630,6 @@ fn require_merge_range(object: &serde_json::Map<String, Value>, at: &str) -> Res
     require_merge_text(range, &format!("{at}.range"))
 }
 
-/// Require an optional colour to be the shape the engine parses (see [`require_hex_color`]);
-/// reports whether it was stated.
 fn require_color(object: &serde_json::Map<String, Value>, at: &str) -> Result<bool> {
     match optional_string(object.get("color"), at, "color")? {
         None => Ok(false),
@@ -2807,7 +2640,6 @@ fn require_color(object: &serde_json::Map<String, Value>, at: &str) -> Result<bo
     }
 }
 
-/// Require an optional `format_cells` `fill`: a colour, or `false` taking the fill away.
 fn require_fill(object: &serde_json::Map<String, Value>, at: &str) -> Result<bool> {
     match object.get("fill") {
         None | Some(Value::Null) => Ok(false),
@@ -2817,8 +2649,7 @@ fn require_fill(object: &serde_json::Map<String, Value>, at: &str) -> Result<boo
              and a fill cannot be named without its colour"
         ),
         Some(Value::String(color)) => {
-            // The colour is refused with the shared message, naming "none" beside it: the
-            // spelling a caller reaches for when they mean "take the fill away".
+            // The colour is refused with the shared message, naming "none" beside it.
             require_hex_color(&format!("{at}.fill"), color).map_err(|color_error| {
                 anyhow::anyhow!("{color_error} — or pass false to take the cell's fill away")
             })?;
@@ -2832,8 +2663,6 @@ fn require_fill(object: &serde_json::Map<String, Value>, at: &str) -> Result<boo
     }
 }
 
-/// Require an optional `border`: an object naming at least one side, each a boolean; an
-/// object naming no side and an unknown side are both refused. Reports whether it was stated.
 fn require_border(object: &serde_json::Map<String, Value>, at: &str) -> Result<bool> {
     let border = match object.get("border") {
         None | Some(Value::Null) => return Ok(false),
@@ -2874,8 +2703,6 @@ fn require_border(object: &serde_json::Map<String, Value>, at: &str) -> Result<b
     Ok(true)
 }
 
-/// Require an optional alignment field to be one the writer has — a word whose values are the
-/// tokens themselves.
 fn require_alignment<W: AsRef<str> + std::fmt::Display>(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -2893,8 +2720,7 @@ fn require_alignment<W: AsRef<str> + std::fmt::Display>(
 }
 
 /// Refuse a key the shape `subject` does not take, naming the ones it does: the engine reads only
-/// those, so an extra key would be dropped in silence. `fields` is the vocabulary and `always`
-/// the keys every shape takes; a null value is not stated.
+/// those. `fields` is the vocabulary and `always` the keys every shape takes.
 fn require_taken_keys(
     object: &serde_json::Map<String, Value>,
     at: &str,
@@ -2915,7 +2741,6 @@ fn require_taken_keys(
     Ok(())
 }
 
-/// Refuse a content block's key its own kind does not take, against [`CONTENT_BLOCKS`].
 fn require_block_keys(object: &serde_json::Map<String, Value>, at: &str, kind: &str) -> Result<()> {
     let fields = CONTENT_BLOCKS
         .iter()
@@ -2925,8 +2750,7 @@ fn require_block_keys(object: &serde_json::Map<String, Value>, at: &str, kind: &
 }
 
 /// Content only a Word document can carry — a link, a page break, a table of contents or a
-/// footnote: refused for a presentation and this tool's PDF rather than handed to a writer
-/// that would drop it.
+/// footnote: refused for a presentation and this tool's PDF.
 fn require_docx_block(format: &str, at: &str, kind: &str) -> Result<()> {
     if format == "docx" {
         return Ok(());
@@ -2937,9 +2761,8 @@ fn require_docx_block(format: &str, at: &str, kind: &str) -> Result<()> {
     )
 }
 
-/// A link's address must be one an office application can follow: `http`, `https`, `mailto`
-/// and `tel`, anything else refused with the reason. The parsed address is the one carried,
-/// since parsing trims the space around it and skips an embedded tab or newline.
+/// A link's address must be one an office application can follow: `http(s)`, `mailto` or a
+/// `#anchor`.
 fn link_address(raw: &str, index: usize) -> Result<String> {
     let Ok(url) = url::Url::parse(raw) else {
         anyhow::bail!(
@@ -2956,9 +2779,7 @@ fn link_address(raw: &str, index: usize) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// The xlsx edit vocabulary: a sheet is named by every op but `add_sheet`, a cell is an A1
-/// address, a row and a column are the 1-based units the reader shows, and a merge is a range
-/// of at least two cells.
+/// The xlsx edit vocabulary: a sheet is named by every op but `add_sheet`.
 #[expect(clippy::too_many_lines)] // the one place the xlsx op vocabulary is checked
 fn validate_xlsx_edit(
     edit: &Value,
@@ -3096,21 +2917,17 @@ fn validate_xlsx_edit(
     Ok(edit.clone())
 }
 
-/// Require an xlsx edit's `sheet` — every op but `add_sheet` names one — and its length.
 fn require_sheet_field(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let sheet = edit_string_non_empty(object, "sheet", at)?;
     require_sheet_name_length(sheet, &format!("{at}.sheet"))
 }
 
-/// Require an xlsx edit's `name` to be a sheet name of the shared shape; a duplicate is the
-/// engine's refusal.
 fn require_sheet_name_field(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let name = edit_string_non_empty(object, "name", at)?;
     require_sheet_name_text(name, &format!("{at}.name"))
 }
 
-/// The spreadsheet column letters for a zero-based column index (`0` is `A`). The writing half names
-/// a cell with them, so one address is never spelled two ways.
+/// The spreadsheet column letters for a zero-based column index (`0` is `A`).
 fn column_letters(mut index: u32) -> String {
     let mut letters: Vec<char> = Vec::new();
     loop {
@@ -3125,8 +2942,7 @@ fn column_letters(mut index: u32) -> String {
     letters.into_iter().collect()
 }
 
-/// The zero-based column index of a cell reference (`"B12"` -> `1`), or `None` when it does
-/// not start with a column letter — the inverse of [`column_letters`].
+/// The zero-based column index of a cell reference (`"B12"` -> `1`), or `None`.
 fn column_index(reference: &str) -> Option<u32> {
     let mut index = 0u32;
     let mut seen = false;
@@ -3140,13 +2956,12 @@ fn column_index(reference: &str) -> Option<u32> {
             .saturating_add(u32::from(byte.to_ascii_uppercase() - b'A') + 1);
         seen = true;
     }
-    // `then_some` would evaluate the subtraction even when no letter was seen,
-    // which is a panic on a reference that starts with anything else (`1`, `$A1`).
+    // `then_some` would evaluate the subtraction even when no letter was seen, which is a panic on
+    // a reference that starts with anything else (`1`, `$A1`).
     seen.then(|| index - 1)
 }
 
-/// The 1-based column number A1-style letters name (`"A"` -> 1, `"XFD"` -> 16384), or `None`;
-/// the letters' shape is checked here and nowhere else.
+/// The 1-based column number A1-style letters name (`"A"` -> 1, `"XFD"` -> 16384), or `None`.
 fn column_number(letters: &str) -> Option<u32> {
     if !((1..=3).contains(&letters.len()) && letters.bytes().all(|byte| byte.is_ascii_uppercase()))
     {
@@ -3155,8 +2970,7 @@ fn column_number(letters: &str) -> Option<u32> {
     column_index(letters).map(|index| index + 1)
 }
 
-/// The row and column an A1 address names, or `None`; at most seven digits, so the row cannot
-/// overflow a `u32`.
+/// The row and column an A1 address names, or `None`; at most seven digits, so no `u32` overflow.
 fn cell_address(cell: &str) -> Option<(u32, u32)> {
     let split = cell.find(|c: char| c.is_ascii_digit())?;
     let (letters, digits) = cell.split_at(split);
@@ -3173,8 +2987,6 @@ fn cell_address(cell: &str) -> Option<(u32, u32)> {
     Some((digits.parse().ok()?, column))
 }
 
-/// The row and column an A1 address names inside the sheet's grid, refused with `what` naming
-/// the field a caller gave it in.
 fn check_cell_address(cell: &str, what: &str) -> Result<(u32, u32)> {
     let Some((row, column)) = cell_address(cell) else {
         anyhow::bail!("usage: {what} must be an A1 address like B7, got \"{cell}\"");
@@ -3194,14 +3006,12 @@ fn check_cell_address(cell: &str, what: &str) -> Result<(u32, u32)> {
     Ok((row, column))
 }
 
-/// Require an edit's `cell` to be an A1 address inside the sheet's grid.
 fn require_cell(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let cell = edit_string_non_empty(object, "cell", at)?;
     check_cell_address(cell, &format!("{at}.cell")).map(|_| ())
 }
 
-/// The `value` a `set_cell` writes: a scalar the writer stringifies, or a `{"formula": "…"}`
-/// object normalized to its text, as `create`'s cells are. A `null` is absent.
+/// The `value` a `set_cell` writes: a scalar, or a `{"formula": "…"}` object.
 fn require_cell_value(object: &serde_json::Map<String, Value>, at: &str) -> Result<Value> {
     let Some(value) = object.get("value").filter(|value| !value.is_null()) else {
         anyhow::bail!(
@@ -3223,7 +3033,6 @@ fn require_cell_value(object: &serde_json::Map<String, Value>, at: &str) -> Resu
     }
 }
 
-/// Require an edit's `row` to be a sheet row the workbook's grid holds.
 fn require_row(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     match edit_integer(object, "row", at)? {
         Some(row) if (1..=u64::from(RULES.sheet_row_max)).contains(&row) => Ok(()),
@@ -3234,7 +3043,6 @@ fn require_row(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> 
     }
 }
 
-/// Require an edit's `column` to be column letters the workbook's grid holds.
 fn require_column(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let column = edit_string_non_empty(object, "column", at)?;
     match column_number(column) {
@@ -3246,8 +3054,7 @@ fn require_column(object: &serde_json::Map<String, Value>, at: &str) -> Result<(
     }
 }
 
-/// The pptx edit vocabulary: a slide is its 1-based number, and a text op names a fragment
-/// that must be on it.
+/// The pptx edit vocabulary: a slide is its 1-based number, and a text op names a fragment.
 fn validate_pptx_edit(object: &serde_json::Map<String, Value>, op: &str, at: &str) -> Result<()> {
     match op {
         "replace_text" | "replace_notes" => {
@@ -3308,8 +3115,6 @@ fn validate_pptx_edit(object: &serde_json::Map<String, Value>, op: &str, at: &st
     Ok(())
 }
 
-/// Require a pptx edit's lookup — the `find` a text op searches for, or the `after` anchor —
-/// to name text; one empty once trimmed is refused before the deck is read.
 fn require_pptx_lookup(text: &str, key: &str, at: &str) -> Result<()> {
     if text.trim().is_empty() {
         anyhow::bail!(
@@ -3319,12 +3124,10 @@ fn require_pptx_lookup(text: &str, key: &str, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// Require an edit's `slide` to be a 1-based slide number; a deck's length is the engine's to know.
 fn require_slide(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     require_one_based_number(object, "slide", at)
 }
 
-/// Require a 1-based number under `key`: an edit's `slide`, or a `move_slide`/`move_sheet` `to`.
 fn require_one_based_number(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -3336,8 +3139,8 @@ fn require_one_based_number(
     }
 }
 
-/// Require an `add_paragraph`'s optional outline `level` to be one the slide writer has (0 is
-/// the slide's own level).
+/// Require an `add_paragraph`'s optional outline `level` to be one the slide writer has (0 is the
+/// slide's own level).
 fn require_optional_level(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     match edit_integer(object, "level", at)? {
         None => Ok(()),
@@ -3351,7 +3154,6 @@ fn require_optional_level(object: &serde_json::Map<String, Value>, at: &str) -> 
     }
 }
 
-/// Require an `add_slide`'s optional `bullets` to be a list of bounded strings.
 fn require_bullets(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let bullets = match object.get("bullets") {
         None | Some(Value::Null) => return Ok(()),
@@ -3384,13 +3186,11 @@ fn require_bullets(object: &serde_json::Map<String, Value>, at: &str) -> Result<
     Ok(())
 }
 
-/// The words of a shared `(word, value)` list, in the order the rules state them: what a
-/// refusal and the model-facing hint both read.
+/// The words of a shared `(word, value)` list, in the order the rules state them.
 fn pair_words(list: &[(String, String)]) -> Vec<&str> {
     list.iter().map(|(word, _)| word.as_str()).collect()
 }
 
-/// The slide sizes a `create` may name, as the words the model chooses from.
 fn pptx_size_words() -> Vec<&'static str> {
     RULES
         .pptx_sizes
@@ -3399,8 +3199,6 @@ fn pptx_size_words() -> Vec<&'static str> {
         .collect()
 }
 
-/// Require a pptx `format_text` to name at least one property, each the shape the engine writes:
-/// a toggle, a point size inside the presentation's bound, a hex colour, or an alignment.
 fn require_pptx_format(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let mut any = require_toggles(object, &["bold", "italic", "underline", "strike"], at)?;
     any |= require_stated_number(
@@ -3423,8 +3221,6 @@ fn require_pptx_format(object: &serde_json::Map<String, Value>, at: &str) -> Res
     Ok(())
 }
 
-/// Require a shape's optional placement and size: `x_fraction`/`y_fraction` may sit on the
-/// slide's edge, `width_fraction`/`height_fraction` may not be zero.
 fn require_slide_geometry(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let place = "give the fraction of the slide the shape is placed at";
     let size = "give the fraction of the slide the shape is scaled to";
@@ -3439,8 +3235,7 @@ fn require_slide_geometry(object: &serde_json::Map<String, Value>, at: &str) -> 
     Ok(())
 }
 
-/// Resolve and validate the `content` blocks, resolving every embedded image path under the
-/// caller's [`PathAccess`].
+/// Resolve and validate the `content` blocks, every embedded image path under `PathAccess`.
 async fn resolve_content(
     ws: &Workspace,
     args: &Value,
@@ -3479,7 +3274,7 @@ async fn resolve_content(
         };
         let at = format!("content[{index}]");
         // Every arm produces the block to push, validating its shape and handing back what the
-        // request carries, the image's path resolved against the workspace.
+        // request carries.
         let resolved = match kind {
             "heading" => {
                 require_block_keys(object, &at, "heading")?;
@@ -3490,16 +3285,15 @@ async fn resolve_content(
             "paragraph" => {
                 require_block_keys(object, &at, "paragraph")?;
                 require_string(object, "text", index)?;
-                // A footnote is a Word document's own — a presentation and a PDF have nowhere to
-                // print one — and an explicit null is an absent footnote.
+                // A footnote is a Word document's own; an explicit null is an absent footnote.
                 if object.get("footnote").is_some_and(|value| !value.is_null()) {
                     require_docx_block(format, &at, "footnote")?;
                     require_text(object, "footnote", index)?;
                 }
                 block.clone()
             }
-            // Speaker notes exist only on a presentation: dropping the block for a document or a
-            // PDF would lose text the caller asked for.
+            // Speaker notes exist only on a presentation: dropping the block is a loss, so it is
+            // refused.
             "notes" => {
                 if format != "pptx" {
                     anyhow::bail!(
@@ -3522,8 +3316,7 @@ async fn resolve_content(
             }
             "table" => {
                 require_block_keys(object, &at, "table")?;
-                // The block reaches the writers as the one shape both take: an empty header set and
-                // a cell-less row are dropped here. Only a Word table has a column bound.
+                // The block reaches the writers as the one shape both take.
                 let table = normalize_table(object);
                 let max = (format == "docx").then_some(RULES.table_columns_max);
                 require_table(&table, &at, max)?;
@@ -3543,8 +3336,7 @@ async fn resolve_content(
     Ok(Value::Array(out))
 }
 
-/// A block only a Word document holds — a link, a page break or a table of contents — in the
-/// shape its kind declares, carrying the address its own parse produced.
+/// A block only a Word document holds — a link, a page break or a table of contents.
 fn docx_only_block(
     block: &Value,
     object: &serde_json::Map<String, Value>,
@@ -3571,8 +3363,6 @@ fn docx_only_block(
     Ok(resolved)
 }
 
-/// One `image` content block resolved: its path under the caller's [`PathAccess`], checked
-/// against the formats the target can hold.
 async fn resolve_image_block(
     ws: &Workspace,
     block: &Value,
@@ -3601,8 +3391,7 @@ async fn resolve_image_block(
     Ok(resolved)
 }
 
-/// Resolve every `add_image` picture in a validated edit list under [`PathAccess`], the way
-/// `create`'s image block is, so an edit cannot embed a file outside the caller's reach.
+/// Resolve every `add_image` picture in a validated edit list under [`PathAccess`].
 async fn resolve_edit_images(ws: &Workspace, edits: &mut Value, access: PathAccess) -> Result<()> {
     let list = edits
         .as_array_mut()
@@ -3626,7 +3415,6 @@ async fn resolve_edit_images(ws: &Workspace, edits: &mut Value, access: PathAcce
     Ok(())
 }
 
-/// Resolve and validate the `sheets` argument, every cell a shape the engine's writer knows.
 fn resolve_sheets(args: &Value) -> Result<Value> {
     let sheets = match args.get("sheets") {
         Some(Value::Array(sheets)) if !sheets.is_empty() => sheets,
@@ -3650,8 +3438,7 @@ fn resolve_sheets(args: &Value) -> Result<Value> {
         let at = format!("sheets[{index}]");
         require_taken_keys(object, &at, "a sheet", &sheet_field_names(), &[])?;
         let name = optional_string(object.get("name"), &at, "name")?;
-        // A sheet with no name is written as `Sheet<n>` by position: resolving it here means the
-        // request always carries an explicit name, held to the shared rules too.
+        // A sheet with no name is written as `Sheet<n>` by position, so the request names one.
         let name = name.filter(|name| !name.is_empty()).map_or_else(
             || format!("Sheet{}", index + 1),
             std::string::ToString::to_string,
@@ -3673,8 +3460,7 @@ fn resolve_sheets(args: &Value) -> Result<Value> {
         let mut normalized_sheet = object.clone();
         normalized_sheet.insert("name".to_owned(), json!(name));
         normalized_sheet.insert("rows".to_owned(), rows);
-        // The clone carries the sheet's own `merges` in place; a null reads as absent, as the engine
-        // tests only `!== undefined`.
+        // The clone carries the sheet's own `merges` in place; a null reads as absent.
         match object.get("merges") {
             None => {}
             Some(Value::Null) => {
@@ -3694,8 +3480,6 @@ fn resolve_sheets(args: &Value) -> Result<Value> {
     Ok(Value::Array(normalized))
 }
 
-/// Require a `create` sheet's `merges`: each an A1 range inside the grid covering at least two
-/// cells. Overlap is the engine's to refuse.
 fn require_sheet_merges(merges: &[Value], index: usize) -> Result<()> {
     for (position, merge) in merges.iter().enumerate() {
         let at = format!("sheets[{index}].merges[{position}]");
@@ -3720,8 +3504,6 @@ fn require_sheet_name_length(name: &str, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// Require a sheet name to satisfy the shared rules — the cap, none of the forbidden characters
-/// and no earlier sheet sharing it ignoring case; only the upper bound is checked here.
 fn require_sheet_name(name: &str, index: usize, seen: &mut HashSet<String>) -> Result<()> {
     let at = format!("sheets[{index}].name");
     require_sheet_name_text(name, &at)?;
@@ -3734,8 +3516,6 @@ fn require_sheet_name(name: &str, index: usize, seen: &mut HashSet<String>) -> R
     Ok(())
 }
 
-/// Require a sheet name to have the shared shape: the cap and no forbidden character.
-/// Uniqueness is `create`'s and the engine's.
 fn require_sheet_name_text(name: &str, at: &str) -> Result<()> {
     require_sheet_name_length(name, at)?;
     if let Some(forbidden) = RULES
@@ -3754,9 +3534,7 @@ fn require_sheet_name_text(name: &str, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// A sheet cell holding a formula: an object with nothing but a `formula` whose text, trimmed
-/// with one leading `=` removed, is not empty and no longer starts with `=` — returned as
-/// `{"formula": …}` so the cell holds a formula. The engine repeats the rule.
+/// A sheet cell holding a formula: an object with nothing but a `formula`, trimmed.
 fn normalized_formula(at: &str, object: &serde_json::Map<String, Value>) -> Result<Value> {
     let normalized = object
         .get("formula")
@@ -3773,8 +3551,7 @@ fn normalized_formula(at: &str, object: &serde_json::Map<String, Value>) -> Resu
     }
 }
 
-/// Normalize every row of a sheet: an array of cells the writer knows, a string starting with
-/// `=` staying text; a formula cell goes through [`normalized_formula`].
+/// Normalize every row of a sheet: an array of cells the writer knows.
 fn normalize_sheet_cells(rows: &[Value], sheet: usize) -> Result<Value> {
     let mut normalized_rows = Vec::with_capacity(rows.len());
     for (row_index, row) in rows.iter().enumerate() {
@@ -3802,8 +3579,7 @@ fn normalize_sheet_cells(rows: &[Value], sheet: usize) -> Result<Value> {
     Ok(Value::Array(normalized_rows))
 }
 
-/// A table's shape as both producers take it: `headers` and `rows` of scalars, something to lay
-/// out, and — where the target has one — the column bound (`None` for a pptx or a PDF).
+/// A table's shape as both producers take it: `headers` and `rows` of scalars.
 fn require_table(
     object: &serde_json::Map<String, Value>,
     at: &str,
@@ -3840,13 +3616,11 @@ fn require_table(
                 ));
             }
             widest = widest.max(cells.len());
-            // A row with no cells lays out nothing, and a `<w:tr/>` is one Word refuses to open
-            // (see [`normalize_table`]).
+            // A row with no cells lays out nothing, and a `<w:tr/>` is one Word refuses to open.
             laid_out += usize::from(!cells.is_empty());
         }
     }
-    // A table with nothing to lay out is refused: the docx arm would emit a `<w:tbl>` with no
-    // row, which Word refuses to open.
+    // A table with nothing to lay out is refused: the docx arm would emit a `<w:tbl>` with no row.
     if laid_out + headers == 0 {
         anyhow::bail!(
             "usage: {at} states a table with no rows and no headers — hint: give it at least one \
@@ -3862,8 +3636,6 @@ fn require_table(
     Ok(())
 }
 
-/// Require `value` to be an array of scalars (see [`SCALAR_TYPE`]), naming the offending
-/// position by `at` — the full path.
 fn require_scalar_array(value: &Value, at: &str) -> Result<()> {
     let Some(values) = value.as_array() else {
         return Err(super::wrong_type(at, "an array", value));
@@ -3881,8 +3653,7 @@ fn require_scalar_array(value: &Value, at: &str) -> Result<()> {
 /// What a bullet and a table cell can hold: the types the engine's writers stringify.
 const SCALAR_TYPE: &str = "text, a number or a boolean";
 
-/// The type name a scalar has in the shared rules' vocabulary, or `None` for a structure (and
-/// for null).
+/// The type name a scalar has in the shared rules' vocabulary, or `None` for a structure.
 fn scalar_kind(value: &Value) -> Option<&'static str> {
     match value {
         Value::String(_) => Some("string"),
@@ -3892,12 +3663,10 @@ fn scalar_kind(value: &Value) -> Option<&'static str> {
     }
 }
 
-/// Whether `value` is one of the scalar kinds the shared rules allow.
 fn is_scalar(value: &Value) -> bool {
     scalar_kind(value).is_some_and(|kind| RULES.scalar_kinds.iter().any(|allowed| allowed == kind))
 }
 
-/// The first element of `values` that is not a scalar, with its position.
 fn scalar_array_violation(values: &[Value]) -> Option<(usize, &Value)> {
     values
         .iter()
@@ -3905,8 +3674,7 @@ fn scalar_array_violation(values: &[Value]) -> Option<(usize, &Value)> {
         .find(|(_, value)| !is_scalar(value))
 }
 
-/// Normalize a table block: an empty set is an absent one, so an empty `headers` array is
-/// removed and a cell-less row is dropped; [`require_table`] shape-checks what is left.
+/// Normalize a table block: an empty set is an absent one, so an empty `headers` is removed.
 fn normalize_table(object: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
     let mut table = object.clone();
     if table
@@ -3932,7 +3700,6 @@ fn megabytes(bytes: u64) -> u64 {
     bytes / (1024 * 1024)
 }
 
-/// Require a heading's `level` to be one of the levels the writers have.
 fn require_heading_level(object: &serde_json::Map<String, Value>, index: usize) -> Result<()> {
     match object.get("level") {
         None | Some(Value::Null) => Ok(()),
@@ -3953,8 +3720,6 @@ fn require_heading_level(object: &serde_json::Map<String, Value>, index: usize) 
     }
 }
 
-/// Require an optional content-block size field to be a number inside the shared
-/// `dimension_points` range: zero or a negative number is not a size.
 fn require_optional_size(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -3994,7 +3759,7 @@ fn require_optional_bool(
 }
 
 /// A present optional string: an absent or null value is `None`, a value of another type is
-/// refused rather than read as absent. `at` prefixes the path a refusal names.
+/// refused.
 fn optional_string<'a>(value: Option<&'a Value>, at: &str, key: &str) -> Result<Option<&'a str>> {
     match value {
         None | Some(Value::Null) => Ok(None),
@@ -4003,8 +3768,7 @@ fn optional_string<'a>(value: Option<&'a Value>, at: &str, key: &str) -> Result<
     }
 }
 
-/// The PDF description `metadata` names, in the engine's shape: a field it does not name is absent
-/// rather than null, so the file's own entry stays — except the modification date an edit advances.
+/// The PDF description `metadata` names: a field it does not name is absent rather than null.
 fn opt_metadata(args: &Value) -> Result<Option<Value>> {
     let Some(value) = args.get("metadata") else {
         return Ok(None);
@@ -4053,15 +3817,13 @@ fn opt_metadata(args: &Value) -> Result<Option<Value>> {
     Ok(Some(Value::Object(metadata)))
 }
 
-/// Attach a PDF action's `metadata` to its request, when the caller named it.
 fn set_metadata(request: &mut Value, metadata: Option<Value>) {
     if let Some(metadata) = metadata {
         request["metadata"] = metadata;
     }
 }
 
-/// The PDF spelling of a metadata date: `D:YYYYMMDDHHMMSS` with `Z` or `±HH'MM'`; a calendar
-/// date alone is midnight UTC. An empty string clears the entry.
+/// The PDF spelling of a metadata date: `D:YYYYMMDDHHMMSS` with `Z` or an offset.
 fn pdf_date(text: &str) -> Result<String> {
     if text.is_empty() {
         return Ok(String::new());
@@ -4132,8 +3894,7 @@ fn pdf_offset(text: &str) -> Option<i32> {
     Some(sign * (hours * 60 + minutes))
 }
 
-/// Require a fill's `values` to be present and non-empty: a fill with no values is a copy, not
-/// a fill. Both fills resolve their input first.
+/// Require a fill's `values` to be present and non-empty.
 fn require_values(args: &Value, kind: &str) -> Result<serde_json::Map<String, Value>> {
     let values = super::get_object(args, "values")?;
     if values.is_empty() {
@@ -4145,8 +3906,7 @@ fn require_values(args: &Value, kind: &str) -> Result<serde_json::Map<String, Va
     Ok(values)
 }
 
-/// Require every value of a name-keyed map to be a scalar the engine can write; a structure would
-/// reach the document as `[object Object]`.
+/// Require every value of a name-keyed map to be a scalar the engine can write.
 fn require_scalar_values(values: &serde_json::Map<String, Value>) -> Result<()> {
     for (name, value) in values {
         if !is_scalar(value) {
@@ -4160,8 +3920,6 @@ fn require_scalar_values(values: &serde_json::Map<String, Value>) -> Result<()> 
     Ok(())
 }
 
-/// Check a colour against the shared `color_digits`, with an optional leading `#`; `at` names
-/// the path a refusal spells.
 fn require_hex_color(at: &str, color: &str) -> Result<()> {
     let digits = color.strip_prefix('#').unwrap_or(color);
     if digits.len() == RULES.color_digits && digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
@@ -4175,7 +3933,6 @@ fn require_hex_color(at: &str, color: &str) -> Result<()> {
     )
 }
 
-/// Require `object[key]` to be a string, naming the block position in the error, and give its text.
 fn require_string<'a>(
     object: &'a serde_json::Map<String, Value>,
     key: &str,
@@ -4192,9 +3949,8 @@ fn require_string<'a>(
     }
 }
 
-/// Require text to hold something: an empty or whitespace-only link text, footnote, header or
-/// footer is content no reader shows, so it is refused rather than written. `at` names the
-/// field and `hint` the way out.
+/// Require text to hold something: an empty link text, footnote, header or footer is content no
+/// reader sees.
 fn require_visible(at: &str, text: &str, hint: &str) -> Result<()> {
     if text.trim().is_empty() {
         anyhow::bail!("usage: {at} is empty — hint: {hint}");
@@ -4202,7 +3958,6 @@ fn require_visible(at: &str, text: &str, hint: &str) -> Result<()> {
     Ok(())
 }
 
-/// Require `object[key]` to be a string holding something (see [`require_visible`]).
 fn require_text(object: &serde_json::Map<String, Value>, key: &str, index: usize) -> Result<()> {
     require_visible(
         &format!("content[{index}].{key}"),
@@ -4211,8 +3966,7 @@ fn require_text(object: &serde_json::Map<String, Value>, key: &str, index: usize
     )
 }
 
-/// The picture formats one placement takes: the extensions a path is checked against, and the
-/// phrase every argument and refusal states them by.
+/// The picture formats one placement takes: the extensions and the phrase refusals state them by.
 struct PictureFormats {
     extensions: Vec<&'static str>,
     names: &'static str,
@@ -4226,8 +3980,7 @@ fn embedded_pictures() -> PictureFormats {
     }
 }
 
-/// A PDF's own two encodings: the WebP the document writers take is refused here, before an
-/// output is reserved.
+/// A PDF's own two encodings: the WebP the document writers take is refused here.
 fn pdf_pictures() -> PictureFormats {
     PictureFormats {
         extensions: vec!["png", "jpg", "jpeg"],
@@ -4235,8 +3988,6 @@ fn pdf_pictures() -> PictureFormats {
     }
 }
 
-/// Require a picture's path to carry an extension of `formats`; the bytes decide the kind, and
-/// the engine reads them there.
 fn ensure_picture(path: &Path, formats: &PictureFormats) -> Result<()> {
     if crate::util::has_extension(path, &formats.extensions) {
         Ok(())
@@ -4268,8 +4019,8 @@ impl Pages {
 }
 
 /// The page selections a call names: absent, null or empty means every page, and an element is
-/// `"all"` or a comma-separated list of `N` and `N-M` that [`parse_range`] reads. An `"all"`
-/// element takes every page, so it cannot sit beside another.
+/// `"all"` or a comma-separated list of `N` and `N-M`. An `"all"` element cannot sit beside
+/// another.
 fn page_selections(args: &Value) -> Result<Vec<String>> {
     // The element's own name is what a caller can fix, so the refusal is the array's.
     let selections = super::get_str_array(args, "pages")?;
@@ -4286,8 +4037,7 @@ fn page_selections(args: &Value) -> Result<Vec<String>> {
     Ok(selections)
 }
 
-/// Parse `pages` into the pages the action acts on: the union of every element, in their
-/// order; absent, null or empty means every page, and `"all"` stands alone.
+/// Parse `pages` into the pages the action acts on: the union of every element, in their order.
 fn opt_pages(args: &Value) -> Result<Pages> {
     let mut seen = HashSet::new();
     let mut pages = Vec::new();
@@ -4307,9 +4057,7 @@ fn opt_pages(args: &Value) -> Result<Pages> {
     }
 }
 
-/// Parse one `pdf_split` selection per output file, in order: the list is required and
-/// non-empty, so the element count is the attachment count. An `"all"` element stands alone,
-/// and the engine resolves it against the document's own page count.
+/// Parse one `pdf_split` selection per output file, in order: the list is required and non-empty.
 fn split_groups(args: &Value) -> Result<Vec<Value>> {
     let selections = page_selections(args)?;
     if selections.is_empty() {
@@ -4325,8 +4073,7 @@ fn split_groups(args: &Value) -> Result<Vec<Value>> {
             selections.len()
         );
     }
-    // The `seen` set is the request's: a page named in two elements would be written into two
-    // files, and the page cap is on the whole request.
+    // The `seen` set is the request's: a page named in two elements would be written twice.
     let mut seen = HashSet::new();
     let mut groups = Vec::with_capacity(selections.len());
     for selection in &selections {
@@ -4340,8 +4087,8 @@ fn split_groups(args: &Value) -> Result<Vec<Value>> {
     Ok(groups)
 }
 
-/// Parse a comma-separated range (`"1-3,5"`) into ascending 1-based pages, rejecting 0, a
-/// reversed range and any page `seen` already claims — its length bounds the whole request.
+/// Parse a comma-separated range (`"1-3,5"`) into ascending 1-based pages, rejecting 0 and a
+/// reversed range.
 fn parse_range(spec: &str, seen: &mut HashSet<u32>) -> Result<Vec<u32>> {
     let mut pages = Vec::new();
     for token in spec.split(',') {
@@ -4395,9 +4142,8 @@ fn parse_page(text: &str) -> Result<u32> {
     Ok(page)
 }
 
-/// Copy a present numeric argument into the request, bounded on its magnitude (negative
-/// positions are legal): pdf-lib writes the number straight through, so an unbounded one
-/// becomes a file no reader can open.
+/// Copy a present numeric argument into the request, bounded on its magnitude: pdf-lib writes the
+/// number straight through.
 fn set_number(request: &mut Value, args: &Value, key: &str) -> Result<()> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(()),
@@ -4419,13 +4165,10 @@ fn set_number(request: &mut Value, args: &Value, key: &str) -> Result<()> {
     }
 }
 
-/// [`set_number`] for a measure the writers lay out, where zero or a negative number is not a
-/// size; the caller passes the span that governs it.
 fn set_positive_number(request: &mut Value, args: &Value, key: &str, span: &Span) -> Result<()> {
     set_bounded_number(request, args, key, span, "give a size in points")
 }
 
-/// [`set_number`] for a value the shared rules bound, with the hint a refusal gives.
 fn set_bounded_number(
     request: &mut Value,
     args: &Value,
@@ -4445,9 +4188,8 @@ fn set_bounded_number(
     Ok(())
 }
 
-/// The `area` a `pdf_crop` names: exactly `x`, `y`, `width` and `height`, fractions of the
-/// visible area and together inside it. The format clips silently, so a larger area is
-/// refused rather than answered with a smaller crop.
+/// The `area` a `pdf_crop` names: exactly `x`, `y`, `width` and `height`, fractions of the visible
+/// area and together inside it. The format clips silently, so a larger area is refused.
 fn require_page_area(args: &Value) -> Result<Value> {
     let Some(area) = args.get("area").filter(|value| !value.is_null()) else {
         anyhow::bail!(
@@ -4496,8 +4238,8 @@ fn require_page_area(args: &Value) -> Result<Value> {
              height above zero"
         );
     }
-    // A tolerance, so a computed area (1/3 wide and 2/3 across) is not refused for the last bit
-    // a double cannot hold — the engine applies the same slack.
+    // A tolerance, so a computed area (1/3 wide and 2/3 across) is not refused for the last bit a
+    // double cannot hold.
     let slack = RULES.pdf_fraction_slack;
     if x + width > 1.0 + slack || y + height > 1.0 + slack {
         anyhow::bail!(
@@ -4508,9 +4250,8 @@ fn require_page_area(args: &Value) -> Result<Value> {
     Ok(area.clone())
 }
 
-/// Refuse an output directory that is a symlink: the reservations never follow a symlink for
-/// the file itself, but a symlinked directory would take the whole call outside the workspace.
-/// A command-line call cannot reach this — its destination is already canonicalized.
+/// Refuse an output directory that is a symlink: it would take the whole call outside the
+/// workspace.
 async fn refuse_symlinked_output(dir: &Path) -> Result<()> {
     if let Ok(meta) = tokio::fs::symlink_metadata(dir).await
         && meta.file_type().is_symlink()
@@ -4523,7 +4264,6 @@ async fn refuse_symlinked_output(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The output directory, created and proved to be a real one, before any name is reserved.
 async fn prepare_output(dir: &Path) -> Result<()> {
     refuse_symlinked_output(dir).await?;
     tokio::fs::create_dir_all(dir)
@@ -4532,12 +4272,11 @@ async fn prepare_output(dir: &Path) -> Result<()> {
 }
 
 /// One operation's request: its own name, the values it states, and the destination the tool
-/// reserved. The values are the operation's own — a path travels inside them — and never carry an
-/// output: the destination is the only place the engine learns where to write.
+/// reserved — the only place the engine learns where to write.
 fn operation_request(operation: &str, values: &Value, output: &Path, base: &str) -> Request {
     let mut values = values.as_object().cloned().unwrap_or_default();
-    // The one moment a produced workbook's formulas are evaluated with: the product's own, and the
-    // seed left to the engine's document-derived default, so one workbook always answers the same.
+    // The one moment a produced workbook's formulas are evaluated with: the product's own, so one
+    // workbook always answers the same.
     values.insert(
         "formula".to_owned(),
         serde_json::to_value(crate::document::formula_input())
@@ -4553,11 +4292,8 @@ fn operation_request(operation: &str, values: &Value, output: &Path, base: &str)
     }
 }
 
-/// Reserve one unique `base.<ext>` inside `dir` and answer the unique base with the path the engine
-/// will write it at. The create-new write IS the collision check (see
-/// [`crate::util::create_unique_file`]), and the file is removed again at once: the engine refuses to
-/// write a name that already exists, so the reservation proves the name free and the engine's own
-/// create-new write is what creates the file.
+/// Reserve one unique `base.<ext>` inside `dir` and answer the base the engine will write at. The
+/// create-new write IS the collision check.
 async fn reserve(dir: &Path, base: &str, ext: &str) -> Result<(String, PathBuf)> {
     prepare_output(dir).await?;
     let name = format!("{base}.{ext}");
@@ -4575,9 +4311,7 @@ async fn reserve(dir: &Path, base: &str, ext: &str) -> Result<(String, PathBuf)>
     ))
 }
 
-/// Reserve the whole set of names a split's parts will carry. The engine derives `{base}_part{n}`
-/// itself, so every part name is proved free under one base before the call, and a base whose part
-/// is taken moves to the next suffix rather than leaving the engine to refuse the call.
+/// Reserve the whole set of names a split's parts will carry, under one base.
 async fn reserve_parts(
     dir: &Path,
     base: &str,
@@ -4595,8 +4329,8 @@ async fn reserve_parts(
             .map(|part| dir.join(format!("{candidate}_part{part}.{ext}")))
             .collect();
         let mut free = true;
-        // Only the names this probe created are released again: a part that was already there
-        // belongs to an earlier call and is never touched.
+        // Only the names this probe created are released again: a part already there belongs to an
+        // earlier call.
         let mut created: Vec<PathBuf> = Vec::new();
         for path in &paths {
             match tokio::fs::OpenOptions::new()
@@ -4641,9 +4375,8 @@ async fn remove_files(paths: &[PathBuf]) {
     }
 }
 
-/// The size of every output the engine reported writing. An output the tool reserved and the engine
-/// did not name is an engine that wrote somewhere else, and one it named but left empty is an
-/// engine that reported success over nothing — either way the call has nothing it can deliver.
+/// The size of every output the engine reported writing: one it did not name wrote somewhere else,
+/// one it named but left empty is success over nothing.
 async fn reported_sizes(outcome: &Outcome, outputs: &[PathBuf]) -> Result<Vec<u64>> {
     let mut sizes = Vec::with_capacity(outputs.len());
     for path in outputs {
@@ -4696,15 +4429,12 @@ impl Drop for Claim {
     }
 }
 
-/// [`FILE_MARKER`] around one produced file's absolute path — the line every producing
-/// operation's answer carries.
+/// [`FILE_MARKER`] around one produced file's absolute path.
 pub(crate) fn file_marker(path: &Path) -> String {
     format!("{FILE_MARKER}{}]", path.to_string_lossy())
 }
 
-/// The marker a produced file's answer carries: a deliverable picture is named with the image
-/// marker, every other file with [`file_marker`], so a reply attaches the picture and links the
-/// file.
+/// The marker a produced file's answer carries: the image marker for a picture.
 pub(crate) fn produced_file_marker(path: &Path) -> String {
     if crate::util::has_extension(path, crate::util::DELIVERABLE_IMAGE_EXTENSIONS) {
         format!("[IMAGE:{}]", path.to_string_lossy())
@@ -4730,8 +4460,7 @@ pub(crate) fn describe(prefix: &str, names: &[String], sizes: &[u64]) -> String 
     format!("{prefix} {} files: {list}", names.len())
 }
 
-/// Strip a string to one safe file-name component: the directory part dropped, the reserved
-/// punctuation neutralized and removed, and the result trimmed and length-capped.
+/// Strip a string to one safe file-name component: directory dropped, punctuation removed.
 #[must_use]
 fn clean_component(raw: &str) -> String {
     // Any directory part is dropped: the tool chooses the directory, so a name must not steer it.
@@ -4748,7 +4477,6 @@ fn clean_component(raw: &str) -> String {
     capped.trim_matches(['.', ' ']).to_string()
 }
 
-/// `name` without a trailing extension the tool appends itself.
 #[must_use]
 fn strip_output_extension(name: &str) -> &str {
     let Some((stem, _)) = name.rsplit_once('.') else {
@@ -4757,8 +4485,7 @@ fn strip_output_extension(name: &str) -> &str {
     if stem.is_empty() {
         return name;
     }
-    // The tool appends the family's own extension — the OOXML families' and PDF's alike — so one
-    // already carried is dropped; any other trailing extension is the model's name and is kept.
+    // The tool appends the family's own extension, so one already carried is dropped.
     if family_of(Path::new(name)).is_some() {
         stem
     } else {
@@ -4766,8 +4493,7 @@ fn strip_output_extension(name: &str) -> &str {
     }
 }
 
-/// Sanitize a `file_name` to one safe path component, falling back to the cleaned default when
-/// the model's name leaves nothing usable; a trailing extension the tool appends is stripped.
+/// Sanitize a `file_name` to one safe path component, falling back to the default.
 #[must_use]
 pub(crate) fn sanitize_base(raw: Option<&str>, fallback: &str) -> String {
     let candidate = raw.map_or_else(|| clean_component(fallback), clean_component);
@@ -4788,21 +4514,17 @@ fn default_base(format: &str) -> &'static str {
     }
 }
 
-/// The default base name for an action that edits an input: the input's stem plus what the
-/// action did to it.
 #[must_use]
 fn input_base(input: &Path, suffix: &str) -> String {
     format!("{}_{suffix}", crate::util::name_stem(&file_name_of(input)))
 }
 
-/// The file-name spelling of a path, or the path's whole spelling when it has none.
 #[must_use]
 fn file_name_of(path: &Path) -> String {
     crate::util::file_name_or_path(&path.to_string_lossy()).to_string()
 }
 
-/// The family a file NAME claims, from its extension alone — what a copy of it is written as, and
-/// the one verdict left to the name where the bytes decide nothing.
+/// The family a file NAME claims, from its extension alone.
 #[must_use]
 fn family_of(path: &Path) -> Option<Family> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -4811,9 +4533,8 @@ fn family_of(path: &Path) -> Option<Family> {
         .find(|family| family.extensions().contains(&extension.as_str()))
 }
 
-/// The extension a copy of `input` is written with: the input's own when its name is the family
-/// its bytes are (a `.docm` copy stays one, macros and all), the family's name otherwise. It is the
-/// engine's own rule, restated here because the tool reserves the name before the engine writes it.
+/// The extension a copy of `input` is written with: the input's own when its name is the family its
+/// bytes are (a `.docm` copy stays one, macros and all), else the family's name.
 #[must_use]
 fn copy_extension(input: &Path, family: Family) -> String {
     match family_of(input) {
@@ -4845,8 +4566,8 @@ mod tests {
 
     fn workspace() -> (tempfile::TempDir, crate::Workspace) {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        // The workspace path must be canonical, as a stored one is: a raw `/tmp` spelling
-        // diverges from macOS's `/private/tmp` and every read would be refused.
+        // The workspace path must be canonical, as a stored one is: a raw `/tmp` spelling diverges
+        // from macOS's `/private/tmp` and every read would be refused.
         let path = std::fs::canonicalize(dir.path()).expect("canonical workspace");
         let ws = test_ws_named(&path.to_string_lossy(), "document-test");
         (dir, ws)
@@ -4858,14 +4579,10 @@ mod tests {
         path
     }
 
-    /// A package whose only part is `part`: the family verdict reads the container's own entry
-    /// names.
     fn package_with(part: &str) -> Vec<u8> {
         crate::util::test::zip_bytes(&[(part, b"<x/>")])
     }
 
-    /// A genuinely encrypted package: a CFB container declaring both streams genuine encryption
-    /// writes.
     fn encrypted_package() -> Vec<u8> {
         crate::document::test_fixtures::cfb(&[
             ("EncryptionInfo", b"info".as_slice()),
@@ -4873,13 +4590,11 @@ mod tests {
         ])
     }
 
-    /// A legacy `.doc`: a CFB container declaring the old Word stream.
     fn legacy_doc() -> Vec<u8> {
         crate::document::test_fixtures::cfb(&[("WordDocument", b"legacy word".as_slice())])
     }
 
-    /// A one-page PDF with a single fillable field named `name`; no writer authors a form, so the
-    /// fixture is written here.
+    /// A one-page PDF with a single fillable field named `name`.
     fn fillable_pdf() -> Vec<u8> {
         crate::document::test_fixtures::assemble_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] /DA (/Helv 0 Tf 0 g) >> >>"
@@ -4895,8 +4610,6 @@ mod tests {
         ])
     }
 
-    /// A block only a Word document can hold is refused for every other format, before an
-    /// output is reserved.
     #[tokio::test]
     async fn a_docx_only_block_is_refused_for_another_format() {
         let (_dir, ws) = workspace();
@@ -4927,8 +4640,6 @@ mod tests {
         }
     }
 
-    /// A link's address follows an allowlist of schemes, and the document carries the address the
-    /// parse produced rather than the raw string.
     #[tokio::test]
     async fn a_link_address_must_be_followable() {
         let (_dir, ws) = workspace();
@@ -4974,8 +4685,7 @@ mod tests {
         );
     }
 
-    /// A crop's area is checked at the boundary, so the format never answers with a smaller crop
-    /// than was asked: an area past the page, with no size or with a missing side is refused.
+    /// A crop's area is checked at the boundary, so the format never answers with a smaller crop.
     #[tokio::test]
     async fn pdf_crop_refuses_an_area_it_cannot_crop() {
         let (_dir, ws) = workspace();
@@ -5020,8 +4730,6 @@ mod tests {
         }
     }
 
-    /// A document's input follows the caller's access: the admin's from anywhere, a guest's
-    /// inside its own workspace.
     #[tokio::test]
     async fn inputs_follow_the_callers_access() {
         let (dir, ws) = workspace();
@@ -5044,10 +4752,7 @@ mod tests {
         drop((dir, outside));
     }
 
-    /// An encrypted package is the password verdict, not the old formats' sentence or a wrong-family
-    /// one: the engine's own classifier reads the container's two encryption streams. The verdict
-    /// must win over every action's own family check — the write path refuses the input on it, which
-    /// is what keeps an encrypted workbook from being written as if it were an ordinary one.
+    /// An encrypted package is the password verdict, not the old formats' sentence.
     #[tokio::test]
     async fn an_encrypted_package_is_the_password_verdict() {
         let (_dir, ws) = workspace();
@@ -5096,7 +4801,6 @@ mod tests {
         }
     }
 
-    /// The one file an answer names, whichever marker it carries.
     fn produced_path(text: &str) -> PathBuf {
         for marker in [FILE_MARKER, "[IMAGE:"] {
             if let Some(path) = text
@@ -5110,7 +4814,6 @@ mod tests {
         panic!("the answer names the file it produced: {text}");
     }
 
-    /// A call the tool carries out for real, answering the file it produced.
     async fn produce(ws: &Workspace, call: Value) -> PathBuf {
         let text = confined_document()
             .execute(ws, call)
@@ -5119,9 +4822,7 @@ mod tests {
         produced_path(&text)
     }
 
-    /// `render` draws one page of a Word document, a workbook or a deck as well as of a PDF, and a
-    /// deck's page is named by its slide's own number: with no page named the count is stated, and a
-    /// page past the end is refused.
+    /// `render` draws one page of a Word document, a workbook or a deck as well as of a PDF.
     #[tokio::test]
     async fn render_draws_an_office_page() {
         let (_dir, ws) = workspace();
@@ -5171,8 +4872,8 @@ mod tests {
             );
         }
 
-        // A page no document has is refused with the count, and a document of several pages must
-        // be asked for one.
+        // A page no document has is refused with the count, and a document of several pages must be
+        // asked for one.
         let error = confined_document()
             .execute(
                 &ws,
@@ -5194,7 +4895,6 @@ mod tests {
         );
     }
 
-    /// A workspace-only tool refuses a path outside the workspace.
     #[tokio::test]
     async fn refuses_a_sample_outside_the_workspace() {
         let (_dir, ws) = workspace();
@@ -5216,8 +4916,7 @@ mod tests {
         );
     }
 
-    /// A `generated` that is a symlink would take every output write wherever it points, so the
-    /// reservation refuses it before it creates anything.
+    /// A `generated` that is a symlink would take every output write wherever it points.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_symlinked_generated_directory_is_refused() {
@@ -5240,15 +4939,12 @@ mod tests {
         );
     }
 
-    /// The generated directory's entry count: how a test proves a refused call left no output
-    /// behind.
+    /// The generated directory's entry count: how a test proves a refused call left no output.
     fn generated_count(ws: &Workspace) -> usize {
         std::fs::read_dir(ws.as_path().join(GENERATED_DIR)).map_or(0, std::iter::Iterator::count)
     }
 
-    /// The three edit actions address a file's own FAMILY, from its bytes and never its name:
-    /// another family, a PDF, no document and an old `.doc`/`.xls`/`.ppt` are each refused for
-    /// what they really are.
+    /// The three edit actions address a file's own FAMILY, from its bytes and never its name.
     #[tokio::test]
     async fn editing_refuses_an_input_of_another_family() {
         let (_dir, ws) = workspace();
@@ -5276,8 +4972,8 @@ mod tests {
                 "pptx_edit",
                 "edits only a .pptx/.pptm file",
             ),
-            // A real package under another family's name is refused as the family it really
-            // holds, and pointed at the action that edits it.
+            // A real package under another family's name is refused as the family it really holds,
+            // and pointed at the action that edits it.
             (
                 "report.docx",
                 package_with("xl/workbook.xml"),
@@ -5317,8 +5013,8 @@ mod tests {
         }
         assert_eq!(generated_count(&ws), 0, "a refused call left an output");
 
-        // An encrypted package is the password verdict whatever its name says — and an
-        // old-format document under that same name is not.
+        // An encrypted package is the password verdict whatever its name says — and an old-format
+        // document under that same name is not.
         for (name, bytes, expected) in [
             ("encrypted.docx", encrypted_package(), "password-protected"),
             ("container.doc", legacy_doc(), legacy),
@@ -5342,8 +5038,7 @@ mod tests {
         assert_eq!(generated_count(&ws), 0, "a refused call left an output");
     }
 
-    /// Both call shapes are accepted: the flat one, the nested one the schema describes, and the
-    /// chrome-shaped one; anything else is refused with the shape the caller was expected to use.
+    /// Both call shapes are accepted: the flat one, the nested one, and the chrome-shaped one.
     #[tokio::test]
     async fn a_nested_action_call_is_dispatched_like_a_flat_one() {
         let (_dir, ws) = workspace();
@@ -5362,8 +5057,8 @@ mod tests {
                 .expect("the chrome shape"),
             json!({ "action": "pdf_rotate", "degrees": 90 })
         );
-        // An argument stated beside the action object is the caller's: kept rather than dropped,
-        // so a nested call cannot widen into a call the caller did not make.
+        // An argument stated beside the action object is the caller's: kept rather than dropped, so
+        // a nested call cannot widen into a call the caller did not make.
         assert_eq!(
             normalize_call(&json!({
                 "action": { "pdf_text": { "path": "a.pdf", "text": "x" } },
@@ -5401,8 +5096,7 @@ mod tests {
         assert!(err.to_string().contains("multiple of 90"), "got: {err}");
     }
 
-    /// A `null` for an optional edit field is absent, and the request spells it that way: the
-    /// engine reads a null as a value, which would strip a run's own bold or be read as text.
+    /// A `null` for an optional edit field is absent, and the request spells it that way.
     #[test]
     fn edit_nulls_are_dropped_before_the_request_is_forwarded() {
         let docx = validate_edits(
@@ -5423,8 +5117,8 @@ mod tests {
             ])
         );
 
-        // The normalized `value` survives beside the dropped `number_format`, and the nested
-        // null inside the `border` object is dropped at that level too.
+        // The normalized `value` survives beside the dropped `number_format`, and the nested null
+        // inside the `border` object is dropped at that level too.
         let xlsx = validate_edits(
             Family::Xlsx,
             &json!({ "edits": [

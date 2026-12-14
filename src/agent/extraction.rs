@@ -1,7 +1,5 @@
-//! Structured extraction from conversation history.
-//!
-//! Provides LLM-powered extraction of structured data (JSON) from agent conversation history, with
-//! retry logic.
+//! Structured extraction from conversation history: LLM-powered extraction of structured data
+//! (JSON), with retry logic.
 
 use serde::de::DeserializeOwned;
 use std::time::{Duration, Instant};
@@ -13,22 +11,20 @@ use crate::retry::{
 use crate::util::json::parse_fenced_json;
 use crate::{ChatMessage, ChatRequest, ExtractionValidator};
 
-/// How one extraction departs from the shared schedule. [`Default`] is what every caller that does
-/// not opt in gets, so a rule never changes an existing extraction.
+/// How one extraction departs from the shared schedule; [`Default`] is what a caller that does not
+/// opt in gets.
 #[derive(Clone, Copy)]
 pub(crate) struct Rules {
-    /// Re-ask with what was wrong with the previous reply, instead of the fixed sentence. Only the
-    /// validator's own message can tell the model how its JSON missed.
+    /// Re-ask with what was wrong instead of the fixed sentence.
     pub feedback: bool,
-    /// A reply cut short by the output limit ends the attempts: re-asking the same request cannot
-    /// produce a complete document.
+    /// A reply cut short by the output limit ends the attempts: re-asking cannot produce a complete
+    /// document.
     pub truncation_terminal: bool,
-    /// The whole operation's wall-clock bound. Delivery waits on some extractions, so they cannot
+    /// The whole operation's wall-clock bound: delivery waits on some extractions, so they cannot
     /// spend the ladder's idle timeouts.
     pub deadline: Option<Duration>,
-    /// The class a validator rejection is recorded under: the caller's own schema conformance
-    /// ([`FailureClass::SchemaMismatch`]) reads differently in `llm_failures` than a score outside
-    /// its range.
+    /// The class a validator rejection is recorded under, so a schema mismatch reads differently in
+    /// `llm_failures`.
     pub validator_class: FailureClass,
 }
 
@@ -43,8 +39,7 @@ impl Default for Rules {
     }
 }
 
-/// The one record a spent deadline leaves. Its own class, so `llm_failures` and the stats rows never
-/// read a spent budget as a provider failure.
+/// The one record a spent deadline leaves, under its own class.
 fn deadline_record() -> RetryFailureRecord {
     RetryFailureRecord::with_metadata(
         FailureClass::Deadline,
@@ -55,13 +50,8 @@ fn deadline_record() -> RetryFailureRecord {
 }
 
 /// Scoped structured extraction with the hardened outer retry loop ([`crate::retry`] — default 13
-/// attempts). Used by verdict extraction, diagnostics discovery, comment summaries, and research
-/// orchestration. `policy_override` supplies a shorter schedule for fail-open comment-only callers
-/// ([`crate::retry::RetryPolicy::comment`] — 3 attempts); `None` uses the default policy.
-///
-/// [`Rules::default()`] — the fixed re-ask, truncation retried, no wall-clock bound — is what every
-/// existing caller gets; [`retry_extract_structured_with`] is the same loop for a caller that needs
-/// its own rules.
+/// attempts); `policy_override` supplies a shorter schedule for fail-open comment-only callers
+/// ([`crate::retry::RetryPolicy::comment`] — 3 attempts).
 pub(crate) async fn retry_extract_structured_scoped<T: DeserializeOwned>(
     history: &[ChatMessage],
     extraction_prompt: &str,
@@ -83,30 +73,14 @@ pub(crate) async fn retry_extract_structured_scoped<T: DeserializeOwned>(
 /// [`retry_extract_structured_scoped`] with per-operation [`Rules`].
 ///
 /// The outer loop is the SINGLE retry authority — provider-internal retries are suppressed via
-/// [`crate::providers::chat_scoped`], so total provider HTTP calls per operation are bounded by
-/// `max_attempts`.
+/// [`crate::providers::chat_scoped`], so total provider HTTP calls are bounded by `max_attempts`. A
+/// provider, transport or truncation failure retries byte-identical (unless
+/// [`Rules::truncation_terminal`]); a tool call, unparseable text or validator rejection pushes the
+/// raw text plus `extraction/retry.md` — the only permitted request mutation, as it extends the
+/// cached prefix — or `extraction/schema_retry.md` with [`Rules::feedback`].
 ///
-/// Retry semantics per attempt:
-/// - Provider/transport/truncation failure → retry byte-identical (unless
-///   [`Rules::truncation_terminal`], where a reply cut by the output limit ends the attempts).
-/// - Tool call, unparseable text, or validation failure (`validate` rejects)
-///   → treat as parse failure: push raw text + `extraction/retry.md` re-prompt
-///   (the ONLY permitted request mutation — extends the cached prefix); with [`Rules::feedback`]
-///   the re-prompt is `extraction/schema_retry.md` naming what was wrong. An
-///   empty last_raw pushes the `extraction/retry_no_output.md` marker instead
-///   (a non-empty assistant turn is required to re-prompt).
-/// - Valid JSON matching `T` and passing `validate` → return immediately.
-///
-/// `validate` (typically a score ∈ [0,10] check for [`crate::Verdict`]) runs fail-closed: a
-/// rejected value is a parse failure, and if all attempts yield rejected values the operation fails
-/// with an out-of-range-score classification — a garbage score never passes any gate. It must be
-/// `Send + Sync` because extraction runs inside `join_all` futures.
-///
-/// Terminal failure is [`RetryExhausted`] — it carries the last-attempt raw text (`last_raw`, for
-/// verdict-extraction ticket comments) plus the per-attempt diagnostics trail.
-///
-/// The history is bounded by the request picture cap before the first attempt, so every retry sends
-/// the same bounded request.
+/// `validate` runs fail-closed, and terminal failure is [`RetryExhausted`], carrying the
+/// last-attempt raw text (`last_raw`) and the diagnostics trail.
 #[expect(clippy::too_many_lines)] // one loop: attempt, classify, re-ask
 pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
     history: &[ChatMessage],
@@ -119,18 +93,15 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
     let mut extraction_history = history.to_vec();
     let operation_started = Instant::now();
 
-    // Only push the extraction prompt if non-empty — caller may have embedded it
+    // Only push the extraction prompt if non-empty.
     if !extraction_prompt.is_empty() {
         extraction_history.push(ChatMessage::user(extraction_prompt));
     }
-    // No session behind this history, so `None` counts it. Bounded once here, so every retry below
-    // sends the same bounded request.
+    // No session behind this history, so `None` counts it; bounded once here.
     crate::session::image_cap::apply(&mut extraction_history, None);
 
-    // Telemetry record request: the recorded request derives from params so recorded metadata can
-    // never diverge from the bytes actually sent. Only the telemetry fields are read from it —
-    // messages are emptied here so the per-attempt spread doesn't clone the caller's history; the
-    // one-time params.clone() below is that cost.
+    // The recorded request derives from params so metadata cannot diverge from the bytes sent;
+    // messages are emptied so the spread does not clone the caller's history.
     let mut record_request = ChatRequest {
         messages: vec![],
         ..params.clone()
@@ -144,10 +115,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
     let mut last_raw: Option<String> = None;
 
     for attempt in 1..=policy.max_attempts {
-        // The whole operation is bounded when delivery waits on it: a spent budget starts no
-        // attempt at all (a timeout alone would still let an immediately-ready call through), and
-        // the remaining time caps the attempt that does start, so a stalled provider cannot hold
-        // the answer past the deadline.
+        // A spent budget starts no attempt at all; the remaining time caps the one that starts.
         let remaining = rules
             .deadline
             .map(|limit| limit.saturating_sub(operation_started.elapsed()));
@@ -176,8 +144,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
             Ok(response) => {
                 last_raw = Some(response.text_or_empty().to_string());
 
-                // A reply cut short by the output limit cannot be re-asked into a complete
-                // document, so it ends the attempts instead of spending the budget.
+                // A truncated reply cannot be re-asked into a complete document.
                 if rules.truncation_terminal && response.finish_reason.as_deref() == Some("length")
                 {
                     let err = anyhow::anyhow!("the reply was cut short by the output limit");
@@ -236,11 +203,9 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
                 );
                 loop_state.record(rec);
 
-                // Re-prompt: push raw assistant text + retry prompt. Only needed when another
-                // attempt will actually run — the final attempt's re-prompt is never sent.
+                // Re-prompt: raw assistant text + retry prompt, only when another attempt will run.
                 if attempt < policy.max_attempts {
-                    // An empty assistant turn gives the model nothing to correct — replay a
-                    // non-empty marker instead.
+                    // An empty assistant turn gives the model nothing to correct — replay a marker.
                     let prev = last_raw.clone().filter(|text| !text.trim().is_empty());
                     extraction_history.push(ChatMessage::assistant(
                         prev.unwrap_or_else(|| load_prompt("extraction/retry_no_output.md")),
@@ -258,8 +223,8 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
             }
 
             Err(scoped_err) => {
-                // The final attempt died before producing text (transport / truncation / budget) —
-                // clear any earlier text so the ticket comment never labels it 'last attempt'.
+                // The final attempt died before producing text, so earlier text is cleared: the
+                // comment must not label it 'last attempt'.
                 last_raw = None;
                 let non_retryable = !scoped_err.class.is_retryable();
                 loop_state.record(scoped_err.record);
@@ -271,13 +236,12 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
                     );
                     return fail_exhausted(&record_request, operation_started, exhausted);
                 }
-                // A dead pin does not get the rest of the ladder (see `providers::selection`).
+                // A dead pin does not get the rest of the ladder.
                 loop_state.retarget_after_failure(scoped_err.class, &mut record_request);
             }
         }
 
-        // The sleep is part of the same bound: delivery waits on the whole operation, so a backoff
-        // that would run past the deadline ends the attempts instead of being served.
+        // The sleep is part of the same bound: a backoff past the deadline ends the attempts.
         let slept = match rules
             .deadline
             .map(|limit| limit.saturating_sub(operation_started.elapsed()))
@@ -299,8 +263,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
         }
     }
 
-    // Exhausted — report the last failure's class so operators see e.g. out-of-range-score (never a
-    // garbage pass) rather than a generic class.
+    // Exhausted — report the last failure's class, never a generic one.
     let final_class = loop_state.final_class();
     let exhausted =
         RetryExhausted::with_last_raw(loop_state.into_failures(), final_class, last_raw);
@@ -315,7 +278,6 @@ mod tests {
     use crate::{ChatMessage, ChatRequest};
     use std::sync::Arc;
 
-    /// A minimal deserializable target for extraction tests.
     #[derive(serde::Deserialize, Debug, PartialEq)]
     struct FakeVerdict {
         score: u8,
@@ -361,7 +323,6 @@ mod tests {
         .await
     }
 
-    /// The same extraction under a caller's own [`Rules`].
     async fn extract_with_rules(
         fake: Arc<FakeProvider>,
         rules: Rules,
@@ -379,12 +340,11 @@ mod tests {
         .await
     }
 
-    /// A reply cut short by the output limit ends the attempts under the schema's own rules: the same
-    /// request re-asked cannot produce a complete document, so the budget is not spent on it.
+    /// A reply cut short ends the attempts: the budget is not spent on it.
     #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
+    #[serial_test::serial(provider)] // the fake provider is process-global
     async fn a_truncated_reply_ends_the_attempts_at_once() {
-        let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy()); // 3 attempts
+        let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
         let fake = Arc::new(
             FakeProvider::new()
                 .ok_with_finish("{\"score\": 1", Some("length"))
@@ -412,10 +372,9 @@ mod tests {
         );
     }
 
-    /// With feedback, the re-ask carries the validator's own message: only that can tell the model
-    /// how its JSON missed.
+    /// With feedback, the re-ask carries the validator's own message.
     #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
+    #[serial_test::serial(provider)] // the fake provider is process-global
     async fn a_rejected_reply_is_re_asked_with_what_was_wrong() {
         let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
         let fake = Arc::new(
@@ -448,10 +407,9 @@ mod tests {
         );
     }
 
-    /// The whole operation is bounded by its deadline: a stalled provider ends the attempts within
-    /// the bound instead of holding the caller for the ladder's idle timeouts.
+    /// The deadline bounds the whole operation, so a stalled provider ends the attempts.
     #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
+    #[serial_test::serial(provider)] // the fake provider is process-global
     async fn the_deadline_bounds_the_whole_operation() {
         /// A provider that never answers, so only the deadline can end the attempt.
         struct Stalled;
@@ -497,9 +455,7 @@ mod tests {
         assert_eq!(failure.final_class, crate::retry::FailureClass::Deadline);
     }
 
-    /// A provider that has been failing for the whole window does not get the rest of the ladder:
-    /// the remaining attempts go to the next entry of the model's priority list. Without this the
-    /// run would fail at extraction with a live provider one entry down.
+    /// A provider failing for the whole window does not get the rest of the ladder.
     #[tokio::test]
     #[serial_test::serial(config_persist, provider)] // the routing row, the fake provider and the outage map are process-global
     async fn a_dead_provider_is_left_mid_ladder() {
@@ -507,8 +463,7 @@ mod tests {
 
         crate::util::test::init_test_stores().await;
         let model = "extraction/provider-switch";
-        // Guarded: the priority list lives in the process-global CONFIG, and a panic mid-test must
-        // not leave these providers installed for the rest of the binary.
+        // Guarded: the priority list lives in the process-global CONFIG.
         let _order = crate::config::test_routing_order(model, "first, second");
         selection::force_outage(
             model,
@@ -559,9 +514,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
+    #[serial_test::serial(provider)] // the fake provider is process-global
     async fn exhausts_attempts_with_bounded_call_count() {
-        let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy()); // 3 attempts
+        let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
         let fake = Arc::new(
             FakeProvider::new()
                 .err(crate::retry::FailureClass::Transport, "always down")
@@ -576,7 +531,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
+    #[serial_test::serial(provider)] // the fake provider is process-global
     async fn non_retryable_error_propagates_immediately() {
         let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
         let fake = Arc::new(FakeProvider::new().err(
@@ -593,12 +548,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
+    #[serial_test::serial(provider)] // the fake provider is process-global
     async fn transport_final_failure_clears_earlier_text_from_last_raw() {
-        // Mixed sequence: an early attempt produces text (parse failure), then later attempts die
-        // on transport. The ticket comment must NOT label the earlier text as 'last attempt' —
-        // last_raw must be None because the final attempt died before producing text.
-        let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy()); // 3 attempts
+        // Mixed sequence: early text, then transport deaths, so `last_raw` must be None.
+        let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
         let fake = Arc::new(
             FakeProvider::new()
                 .ok("this is not JSON")
@@ -625,7 +578,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
+    #[serial_test::serial(provider)] // the fake provider is process-global
     async fn attempts_byte_identical_except_reprompt() {
         let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
         let fake = Arc::new(
@@ -649,12 +602,10 @@ mod tests {
         );
     }
 
-    /// The parse-failure re-prompt turns the failed reply into the appended assistant turn: a
-    /// JSON-shaped reply is carried verbatim (the production trigger), and a reply with NO text — a
-    /// tool-call-style response — is replaced by the non-empty no-output marker rather than
-    /// replayed as an empty frame.
+    /// The re-prompt turns the failed reply into the appended assistant turn, verbatim; an empty
+    /// reply becomes the marker.
     #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
+    #[serial_test::serial(provider)] // the fake provider is process-global
     async fn parse_failure_reprompts_with_a_non_empty_assistant_turn() {
         let cases = [
             (
@@ -680,8 +631,7 @@ mod tests {
             let result = extract_with(fake.clone()).await;
             assert_eq!(result.expect("recovers").score, score, "case: {reason}");
 
-            // This seam verifies ChatMessages; the wire form is pinned by the decode-gate and
-            // serializer tests.
+            // This seam verifies ChatMessages.
             let messages = fake.request_messages.lock().unwrap().clone();
             assert_eq!(messages.len(), 2, "case: {reason}");
             assert!(messages[1].contains("Assistant"), "{}", messages[1]);
@@ -703,12 +653,12 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
+    #[serial_test::serial(provider)] // the fake provider is process-global
     async fn score_out_of_range_all_attempts_classifies_as_out_of_range() {
-        let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy()); // 3 attempts
+        let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
         let fake = Arc::new(
             FakeProvider::new()
-                .ok(r#"{"score": 101}"#) // just above the accepted [11,100] band
+                .ok(r#"{"score": 101}"#)
                 .ok(r#"{"score": 101}"#)
                 .ok(r#"{"score": 101}"#),
         );

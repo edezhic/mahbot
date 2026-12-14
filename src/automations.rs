@@ -1,12 +1,8 @@
-//! Automation persistence and fire routing for the Assistant session: the
-//! `add_automation` / `list_automations` / `remove_automation` tools and the periodic sweep that
-//! routes due automations back into the Assistant's own session as user-role messages.
-//!
-//! An automation optionally carries a [`StoredTrigger`] — one tool plus its arguments, either a
-//! shared-folder script or a built-in the arming role's own set holds — which at fire time runs as
-//! the automation's owner in the owner's personal workspace, and only what the check reported
-//! decides whether the Assistant is woken at all. [`TriggerOutcome`] is the one statement of what a
-//! check that did not report cleanly costs.
+//! Automation persistence and fire routing for the Assistant session: the `add_automation` /
+//! `list_automations` / `remove_automation` tools and the periodic sweep that routes due
+//! automations back into the Assistant's own session as user-role messages. An automation
+//! optionally carries a [`StoredTrigger`] — one tool plus its arguments, run at fire time as the
+//! owner in the owner's personal workspace.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -57,21 +53,20 @@ pub(crate) struct Automation {
     pub trigger: Option<StoredTrigger>,
     pub role: Option<String>,
     pub identifier: Option<String>,
-    /// The folder the role's launch runs in (a managed workspace name, a `personal:{user}` key,
-    /// or an absolute path); `None` = the owner's personal folder.
+    /// The folder the role's launch runs in (a managed workspace name, a `personal:{user}` key, or
+    /// an absolute path); `None` = the owner's personal folder.
     pub workspace: Option<String>,
     pub interval_seconds: Option<i64>,
-    /// RFC3339 UTC next fire time: the moment the pending occurrence is due for. A retry never
-    /// moves it.
+    /// RFC3339 UTC next fire time: the moment the pending occurrence is due for.
     pub next_fire_at: String,
-    /// Attempts in a row that did not finish in time; drives the one-time "not producing a
-    /// result" notice and the LATE note of the report that finally arrives.
+    /// Attempts in a row that did not finish in time; drives the one-time "not producing a result"
+    /// notice and the LATE note of the report that finally arrives.
     pub unfinished_attempts: i64,
 }
 
 impl Automation {
     /// The automation's custom-role target as the listing surfaces show it, with the branch and
-    /// folder only when recorded. `None` for an automation that wakes the Assistant.
+    /// folder only when recorded.
     pub(crate) fn role_target(&self) -> Option<String> {
         let role = self.role.as_deref()?;
         let mut out = format!("addressed to custom role \"{role}\"");
@@ -92,29 +87,22 @@ pub(crate) struct AutomationTarget {
     pub workspace: Option<String>,
 }
 
-/// An automation's trigger: one tool plus the arguments it receives.
-///
-/// The tool is named exactly as a `custom` call names it, or as a built-in is named, and must be
-/// one the armer's own entitlement reaches — a script its record names, or a tool its own set
-/// holds; one tool per automation — no chains. Arguments are stored as the tool's declared
-/// parameters, checked against its own schema when the automation is armed.
+/// An automation's trigger: one tool plus the arguments it receives. The tool is named as a
+/// `custom` call or a built-in names it, and must be one the armer's own entitlement reaches; one
+/// tool per automation — no chains.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Trigger {
     pub tool: String,
     /// Defaulted so a row written without the key still decodes; the product always stores it.
     #[serde(default)]
     pub args: serde_json::Map<String, serde_json::Value>,
-    /// Whether [`Self::tool`] names a built-in tool rather than a shared-folder script, settled when
-    /// the automation was armed. Recorded because the two namespaces overlap: a script that has
-    /// since been deleted must report itself broken rather than quietly become the built-in of the
-    /// same name. Defaulted so every row written before the bit was recorded keeps firing exactly as
-    /// it did — a script was the only thing a trigger could name then.
+    /// Whether [`Self::tool`] names a built-in rather than a shared-folder script, settled when the
+    /// automation was armed. Recorded because the two namespaces overlap: a script since deleted
+    /// must report itself broken rather than quietly become the built-in of the same name.
     #[serde(default)]
     pub builtin: bool,
     /// The custom role whose record entitled the check, or `None` when the account's own Assistant
-    /// armed it. Recorded so the fire-time check rebuilds the very set the arming check built: a
-    /// role's grants are narrower than the owner's Assistant set, and the check fires with the
-    /// owner's identity. Defaulted so an older row is entitled as the account's Assistant.
+    /// armed it: the fire-time check rebuilds the very set the arming check built.
     #[serde(default)]
     pub entitled_by_role: Option<String>,
 }
@@ -124,8 +112,8 @@ impl Trigger {
         serde_json::to_string(self).expect("a trigger is always serializable")
     }
 
-    /// The trigger as the assistant sees it — the tool's name and its arguments as compact
-    /// JSON, nothing but the name when it has none.
+    /// The trigger as the assistant sees it — the tool's name and its arguments as compact JSON,
+    /// nothing but the name when it has none.
     fn render(&self) -> String {
         if self.args.is_empty() {
             return self.tool.clone();
@@ -136,26 +124,22 @@ impl Trigger {
     }
 }
 
-/// The `trigger` column's content for one automation: the check that was stored there, or a
-/// value that cannot be read as one. A stored check that cannot be read is a check that cannot
-/// run — it wakes the assistant with the reason and takes the automation with it, rather than
-/// quietly becoming a plain automation that keeps firing with its check dropped.
+/// The `trigger` column's content for one automation: the check stored there, or a value that
+/// cannot be read as one — which wakes the assistant with the reason and takes the automation with
+/// it.
 #[derive(Debug, Clone)]
 pub(crate) enum StoredTrigger {
-    /// The decoded check: the tool to run and the arguments it receives.
     Tool(Trigger),
     /// A value in the column that is not a stored check.
     Unreadable,
 }
 
-/// What the notice and the `<user-automations>` summary show in place of a stored check that
-/// cannot be read.
+/// What the notice and the `<user-automations>` summary show in place of a stored check that cannot
+/// be read.
 const UNREADABLE_TRIGGER: &str = "(unreadable stored check)";
 
 impl StoredTrigger {
-    /// Decode a stored `trigger` column value. Only this module writes the column, so a value
-    /// that does not decode is not a state the product produces — it reads as
-    /// [`Self::Unreadable`] all the same, because the fire path's rule is about what can be read.
+    /// Decode a stored `trigger` column value.
     fn decode(raw: &str) -> Self {
         match serde_json::from_str(raw) {
             Ok(trigger) => Self::Tool(trigger),
@@ -163,10 +147,7 @@ impl StoredTrigger {
         }
     }
 
-    /// How a stored trigger is shown to the assistant — the confirmation when it is armed, the
-    /// `list_automations` line and the `<user-automations>` summary: the tool's name followed by
-    /// its arguments, nothing but the name when it has none, and a marker when there is nothing
-    /// readable to show.
+    /// How a stored trigger is shown to the assistant: the tool's name followed by its arguments.
     pub(crate) fn render(&self) -> String {
         match self {
             Self::Tool(trigger) => trigger.render(),
@@ -200,10 +181,7 @@ fn automation_from_row(row: &db::Row) -> Result<Automation, ::turso::Error> {
     })
 }
 
-/// Read a row's `trigger` column: `None` when it is NULL, otherwise the stored check. Only text
-/// can be the stored check this product writes, so anything else reads as
-/// [`StoredTrigger::Unreadable`] — which must not fail the sweep or leave the automation firing
-/// with its check dropped.
+/// Read a row's `trigger` column: `None` when NULL, otherwise the stored check.
 fn stored_trigger(row: &db::Row) -> Result<Option<StoredTrigger>, ::turso::Error> {
     match row.get_value(COL_AUTOMATION_TRIGGER)? {
         db::Value::Null => Ok(None),
@@ -212,44 +190,38 @@ fn stored_trigger(row: &db::Row) -> Result<Option<StoredTrigger>, ::turso::Error
     }
 }
 
-/// Maximum number of active automations allowed per session.
 const MAX_ACTIVE_AUTOMATIONS: i64 = 50;
 
-/// Upper bound on an automation's whole stored trigger, in characters. Keeps an over-large
-/// trigger from bloating the notification envelope or the `<user-automations>` summary.
+/// Upper bound on an automation's whole stored trigger, in characters.
 const MAX_AUTOMATION_TRIGGER_CHARS: usize = 2000;
 
 /// Upper bound on a periodic interval (~292 years): keeps the total swept advance within a
 /// representable [`DateTime`] range, so the O(1) periodic skip saturates instead of overflowing.
-/// Also rejects absurd intervals as caller errors at creation.
 const MAX_PERIOD_SECS: i64 = i64::MAX / 1_000_000_000;
 
-/// The sweep's tick: how long the loop waits between passes. The first tick after start is also
-/// the overdue scan.
+/// The sweep's tick: how long the loop waits between passes.
 const SWEEP_TICK: Duration = Duration::from_secs(1);
 
-/// A firing later than its scheduled time by more than this is MISSED, and its notice says so:
-/// 30 sweep ticks. One tick can overrun (its due batch is fired one automation at a time, each
-/// with a durable write), so a firing past the bound did not come from a routine tick.
+/// A firing later than its scheduled time by more than this is MISSED: 30 sweep ticks.
 #[expect(clippy::cast_possible_wrap)] // 30 ticks fit i64 by many orders
 const MISSED_FIRING_TOLERANCE: ChronoDuration =
     ChronoDuration::seconds(30 * SWEEP_TICK.as_secs() as i64);
 
-/// Cool-down before an occurrence whose attempt did not finish in time is tried again: short
-/// enough that a starved machine gets the check back quickly, long enough that retries cannot
-/// pile up into a burst.
+/// Cool-down before an occurrence whose attempt did not finish in time is tried again: short enough
+/// that a starved machine gets the check back quickly, long enough that retries cannot pile up into
+/// a burst.
 const RETRY_COOLDOWN_SECS: i64 = 60;
 
-/// Consecutive attempts that did not finish in time before the assistant is told — once — that
-/// the check is not producing a result.
+/// Consecutive attempts that did not finish in time before the assistant is told — once — that the
+/// check is not producing a result.
 const UNFINISHED_NOTICE_ATTEMPTS: i64 = 3;
 
-/// Whether a firing at `now` was MISSED — the scheduled time had already passed by more than
-/// [`MISSED_FIRING_TOLERANCE`] when it fired. `scheduled` is the time the firing belongs to: the
-/// value as it stood before the state advance.
+/// Whether a firing at `now` was MISSED: the scheduled time had already passed by more than
+/// [`MISSED_FIRING_TOLERANCE`]. `scheduled` is the time the firing belongs to — the value as it
+/// stood before the state advance.
 ///
-/// Fail-soft: a scheduled time that cannot be read as a time is not a missed firing, and neither
-/// is one still in the future — a firing error would leave a due automation re-firing every tick.
+/// Fail-soft: a scheduled time that cannot be read is not a missed firing, nor is one still in the
+/// future — a firing error would leave a due automation re-firing every tick.
 fn is_missed_firing(now: &str, scheduled: &str) -> bool {
     let (Ok(now), Ok(scheduled)) = (
         db::parse_utc_timestamp(now),
@@ -262,19 +234,15 @@ fn is_missed_firing(now: &str, scheduled: &str) -> bool {
 
 /// How the firing a notice belongs to was timed, as the notice says it.
 enum Timing {
-    /// On time: the occurrence fired when it was scheduled to.
     Due,
-    /// Fired long after the automation was due — the product was not running then.
     Missed,
-    /// Earlier attempts at this occurrence did not finish and the report that finally arrived
-    /// is late for it.
+    /// Earlier attempts at this occurrence did not finish and the report that finally arrived is
+    /// late for it.
     Late,
 }
 
-/// The opening line of the notices that carry the automation's own text: what the automation is
-/// and how its firing was timed. Exactly one timing statement, so a report that arrives after
-/// retries is announced as late instead of stacking a second lateness note. Every timing names
-/// the occurrence's own due moment, which no retry moves.
+/// The opening line of the notices that carry the automation's own text: what it is and how its
+/// firing was timed.
 fn automation_line(automation: &Automation, timing: &Timing) -> String {
     let asset = match timing {
         Timing::Due => "automation_due.md",
@@ -290,9 +258,7 @@ fn automation_line(automation: &Automation, timing: &Timing) -> String {
     )
 }
 
-/// The timing a notice states. Only a report can be late: a report that settles
-/// an occurrence whose earlier attempts did not finish says so instead of the
-/// missed-firing note, and a broken check's notice reads as it always has.
+/// The timing a notice states.
 fn trigger_timing(automation: &Automation, missed: bool, reported: bool) -> Timing {
     if reported && automation.unfinished_attempts > 0 {
         Timing::Late
@@ -303,7 +269,6 @@ fn trigger_timing(automation: &Automation, missed: bool, reported: bool) -> Timi
     }
 }
 
-/// Format an RFC3339 timestamp for display as `"{local} local time ({utc} UTC)"`.
 pub(crate) fn format_fire_time(timestamp: &str) -> Result<String> {
     let dt = DateTime::parse_from_rfc3339(timestamp)?;
     let local = dt
@@ -313,11 +278,9 @@ pub(crate) fn format_fire_time(timestamp: &str) -> Result<String> {
     Ok(format!("{local} local time ({utc} UTC)"))
 }
 
-/// Validate an automation's optional custom-role target before it is stored: only the
-/// administrator may address an automation to a custom role, the role must exist, the branch
-/// identifier and folder must resolve to what will be stored, and a role-addressed automation's
-/// text is the launch message — so it must not be empty and cannot carry a check. Returns the
-/// role, branch identifier and folder address to store.
+/// Validate an automation's optional custom-role target before it is stored: only the administrator
+/// may address an automation to a custom role, the role must exist, and the text is then the launch
+/// message — non-empty and carrying no check.
 async fn validate_automation_target(
     user_name: &str,
     text: &str,
@@ -367,12 +330,9 @@ async fn validate_automation_target(
     Ok((Some(target.role), identifier, workspace))
 }
 
-/// The session an automation call actually acts on: a custom-role caller's automations
-/// live on the owner's Assistant session, the caller's own id otherwise.
-/// A custom role runs at the owner's strength, and a plain automation it arms is still an owner
-/// automation delivered to the assistant — so `add`/`list`/`remove` resolve the owner's assistant
-/// session for such a caller, never the role's own branch (which would hold an automation it
-/// could never see or cancel).
+/// The session an automation call acts on: a custom-role caller's automations live on the owner's
+/// Assistant session, the caller's own id otherwise — a role's own branch would hold an automation
+/// it could never see or cancel.
 #[must_use]
 pub(crate) fn owner_automation_session(agent_id: &str, user_name: &str) -> String {
     if crate::address::AgentAddress::parse(agent_id).is_some_and(|address| address.is_custom_role())
@@ -385,14 +345,11 @@ pub(crate) fn owner_automation_session(agent_id: &str, user_name: &str) -> Strin
 
 /// Create a new automation for a session.
 ///
-/// Exactly one of `fire_at` (one-shot) or `interval_seconds` (periodic) must be provided.
-/// One-shot fire times are normalized to RFC3339 UTC and must be in the future; periodic
-/// intervals must be at least 5 seconds. At most [`MAX_ACTIVE_AUTOMATIONS`] active automations
-/// may exist per session.
+/// Exactly one of `fire_at` (one-shot, RFC3339 UTC, in the future) or `interval_seconds` (at least
+/// 5 seconds) must be provided, and at most [`MAX_ACTIVE_AUTOMATIONS`] may be active per session.
 ///
-/// `target` addresses the automation to a custom role instead of the Assistant: only the
-/// administrator may do that, the role must exist, and the automation carries no trigger — its
-/// text IS the role's launch message.
+/// `target` addresses the automation to a custom role: administrator only, and its text IS the
+/// role's launch message.
 pub(crate) async fn add_automation(
     session_id: &str,
     user_name: &str,
@@ -402,19 +359,17 @@ pub(crate) async fn add_automation(
     trigger: Option<Trigger>,
     target: Option<AutomationTarget>,
 ) -> Result<Automation> {
-    // A role-addressed automation the owner's own Assistant never sees belongs on the
-    // assistant's session: a custom role may hold the automation tools, but a plain automation
-    // it arms is still an owner automation.
+    // A role-addressed automation the owner's own Assistant never sees belongs on the assistant's
+    // session: a custom role may hold the automation tools, but a plain automation it arms is still
+    // an owner automation.
     let session_id = owner_automation_session(session_id, user_name);
 
-    // Validate the target before touching the DB: a broken target must never be
-    // armed. A role-addressed automation's text is the launch message, so a trigger
-    // can never ride along and the text must be non-empty.
+    // Validate the target before touching the DB: a broken target must never be armed.
     let (role, identifier, workspace) =
         validate_automation_target(user_name, text, target, trigger.is_some()).await?;
 
-    // Validate an optional trigger before touching the DB: the whole stored
-    // trigger — the tool's name together with its arguments — is bounded.
+    // Validate an optional trigger before touching the DB: the whole stored trigger — the tool's
+    // name together with its arguments — is bounded.
     let encoded_trigger = trigger.as_ref().map(Trigger::encode);
     if let Some(encoded) = &encoded_trigger {
         anyhow::ensure!(
@@ -448,9 +403,7 @@ pub(crate) async fn add_automation(
                 .ok()
                 .filter(|v| *v <= MAX_PERIOD_SECS)
                 .with_context(|| "Period must be at most 292 years")?;
-            // Periodic: first fire one interval from now (no immediate fire, no backlog
-            // payout). An absurd interval saturates to a far-future time rather than panicking
-            // on a DateTime overflow.
+            // Periodic: first fire one interval from now (no immediate fire, no backlog payout).
             let start = db::parse_utc_timestamp(&db::now())?;
             let next = start
                 .checked_add_signed(ChronoDuration::seconds(interval_secs))
@@ -530,8 +483,8 @@ pub(crate) async fn list_automations(session_id: &str) -> Result<Vec<Automation>
         .collect::<Result<_, _>>()?)
 }
 
-/// List the active automations for a user across all their sessions, ordered by next fire time
-/// — the user-wide view backing the Assistant's system-prompt automation snapshot.
+/// List the active automations for a user across all their sessions, ordered by next fire time —
+/// the user-wide view backing the Assistant's system-prompt automation snapshot.
 pub(crate) async fn list_user_automations(user_name: &str) -> Result<Vec<Automation>> {
     let sql = format!(
         "SELECT {AUTOMATION_COLUMNS} FROM automations \
@@ -545,9 +498,8 @@ pub(crate) async fn list_user_automations(user_name: &str) -> Result<Vec<Automat
         .collect::<Result<_, _>>()?)
 }
 
-/// Every active automation of every owner, ordered by owner name, then next fire time, then id
-/// — the read backing the automations page. The id settles ties, so rows sharing an owner and a
-/// fire time keep the same order from read to read.
+/// Every active automation of every owner, ordered by owner name, then next fire time, then id —
+/// the read backing the automations page.
 pub(crate) async fn list_all_active_automations() -> Result<Vec<Automation>> {
     let sql = format!(
         "SELECT {AUTOMATION_COLUMNS} FROM automations \
@@ -574,9 +526,9 @@ pub(crate) async fn remove_automation(session_id: &str, id: &str) -> Result<Opti
         return Ok(None);
     };
     let automation = automation_from_row(row)?;
-    // The SELECT and the UPDATE are separate statements, so a concurrent second removal can
-    // pass the SELECT too and report it twice; the UPDATE is idempotent, so the duplicate report
-    // is not a wrong outcome.
+    // The SELECT and the UPDATE are separate statements, so a concurrent second removal can pass
+    // the SELECT too and report it twice; the UPDATE is idempotent, so the duplicate report is not
+    // a wrong outcome.
     store()
         .conn
         .execute(
@@ -587,8 +539,6 @@ pub(crate) async fn remove_automation(session_id: &str, id: &str) -> Result<Opti
     Ok(Some(automation))
 }
 
-/// Mark every ACTIVE automation addressed to `role_name` as `'removed'`; returns the number
-/// changed.
 #[expect(clippy::cast_possible_truncation)] // u64 row count fits usize on all supported targets
 pub(crate) async fn delete_automations_for_role(role_name: &str) -> Result<usize> {
     let changed = store()
@@ -601,10 +551,8 @@ pub(crate) async fn delete_automations_for_role(role_name: &str) -> Result<usize
     Ok(changed as usize)
 }
 
-/// Soft-delete an automation regardless of its status (idempotent). Unlike
-/// [`remove_automation`] this has no `status = 'active'` gate, so it also deletes an
-/// already-fired one-shot. Used whenever a check is broken — a run that failed and one that
-/// could not run alike, never one that merely ran past its time limit.
+/// Soft-delete an automation regardless of status (idempotent) — unlike [`remove_automation`] it
+/// has no `status = 'active'` gate, so it also deletes an already-fired one-shot.
 async fn delete_automation_after_run(automation: &Automation) -> Result<()> {
     store()
         .conn
@@ -616,13 +564,10 @@ async fn delete_automation_after_run(automation: &Automation) -> Result<()> {
     Ok(())
 }
 
-/// The due automations at `now`, ordered by next fire time: every occurrence that is due and
-/// whose retry cool-down, if it is waiting for one, has passed. A waiting automation is not due
-/// before its `retry_at`, and no other automation's wait holds it back.
-///
-/// The read and each automation's later state advance are separate statements, so a second sweep
-/// overlapping this one can fire the same automation twice; a triggered automation's attempt slot
-/// ([`claim_attempt_slot`]) makes a repeated firing of the same occurrence a no-op.
+/// The due automations at `now`, ordered by next fire time: every due occurrence whose retry
+/// cool-down, if it is waiting for one, has passed. The read and each state advance are separate
+/// statements, so an overlapping sweep can fire the same automation twice; the attempt slot makes
+/// that a no-op.
 async fn due_automations(now: &str) -> Result<Vec<Automation>> {
     let sql = format!(
         "SELECT {AUTOMATION_COLUMNS} FROM automations \
@@ -637,22 +582,16 @@ async fn due_automations(now: &str) -> Result<Vec<Automation>> {
         .collect::<Result<_, _>>()?)
 }
 
-/// Route a due automation into the Assistant's own session and settle it.
-///
-/// A role-addressed automation wakes that custom role instead; the Assistant wakes otherwise — a
-/// triggered automation takes its attempt slot and runs its custom tool (see
-/// [`fire_trigger_automation`]); a plain one delivers its text as the notice. The notice is a
-/// user-role message into the calling assistant's own session (`automation.session_id`, resolved
-/// directly — never re-derived from the id, which would double-escape colliding user names). A
-/// plain or role-addressed one-shot is terminalized (`status='fired'`) and a periodic one advances
-/// `next_fire_at` past every missed whole period.
+/// Route a due automation into the Assistant's own session and settle it. A role-addressed
+/// automation wakes that custom role instead; the Assistant wakes otherwise — a triggered one takes
+/// its attempt slot and runs its check, a plain one delivers its text as the notice.
 async fn fire_automation(automation: &Automation) -> Result<()> {
     if automation.role.is_some() {
         return fire_custom_role_automation(automation).await;
     }
-    // Judged at the firing instant — the scheduled time before the firing moves anything —
-    // never when the notice is composed: a slow check, or a notice delivered late although the
-    // firing was on time, is not a missed firing.
+    // Judged at the firing instant — the scheduled time before the firing moves anything — never
+    // when the notice is composed: a slow check, or a notice delivered late although the firing was
+    // on time, is not a missed firing.
     let missed = is_missed_firing(&db::now(), &automation.next_fire_at);
     match &automation.trigger {
         Some(trigger) => {
@@ -663,22 +602,14 @@ async fn fire_automation(automation: &Automation) -> Result<()> {
     }
 }
 
-/// Wake the custom role an automation is addressed to, with the automation's text as the launch
-/// message. A role that has since been deleted removes the automation and tells the owner through
-/// his Assistant: a broken automation must never keep firing. A store failure is not a verdict
-/// about the role — the automation stays armed and the next sweep retries.
-///
-/// Any other launch failure of a ONE-SHOT automation is terminal: it is removed and the owner is
-/// told why. A PERIODIC automation instead advances its state like a completed fire and stays
-/// armed, so a transient failure loses no automation and retries at its next scheduled time.
+/// Wake the custom role an automation is addressed to, with its text as the launch message.
 async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
     let role = automation.role.as_deref().unwrap_or_default();
     let (reason, removed) = if crate::custom_role::get(role).await?.is_none() {
         ("the custom role no longer exists".to_string(), true)
     } else {
-        // The launch runs in the folder the automation was armed for; one that no longer
-        // resolves is a launch failure like any other. A frozen workspace and a held folder are
-        // typed refusals, handled below as a wait rather than a failure.
+        // The launch runs in the folder the automation was armed for; one that no longer resolves
+        // is a launch failure like any other.
         let launched = match crate::launch::launch_workspace(automation.workspace.as_deref()).await
         {
             Ok(workspace) => {
@@ -707,8 +638,7 @@ async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
             }
             Err(e) if crate::launch::waits_for_later(&e) => {
                 // A freeze or another writer's hold: no caller to refuse, so the fire waits and the
-                // next sweep retries — a one-shot automation stays armed. Expected on every sweep
-                // while the condition lasts, so it is not an info line.
+                // next sweep retries — a one-shot automation stays armed.
                 tracing::debug!(
                     automation = %automation.id,
                     role = %role,
@@ -737,9 +667,9 @@ async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
                 if automation.kind == "one-shot" {
                     (e.to_string(), true)
                 } else {
-                    // A periodic automation must survive a transient launch failure: advance
-                    // its state like a completed fire so it retries at its next scheduled time
-                    // instead of every sweep tick.
+                    // A periodic automation must survive a transient launch failure: advance its
+                    // state like a completed fire so it retries at its next scheduled time instead
+                    // of every sweep tick.
                     advance_automation_state(automation, &db::now()).await?;
                     (e.to_string(), false)
                 }
@@ -772,9 +702,9 @@ async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
     Ok(())
 }
 
-/// Deliver a plain (untriggered) automation notice and advance its state. The durable envelope
-/// is persisted BEFORE advancing state (see [`deliver_automation_notification`]): a crash between
-/// the two replays the notice at boot and leaves the automation due, so it is never lost.
+/// Deliver a plain notice and advance its state. The durable envelope is persisted before the
+/// advance (see [`deliver_automation_notification`]): a crash between the two replays the notice at
+/// boot and leaves the automation due, so it is never lost.
 async fn fire_plain_automation(automation: &Automation, missed: bool) -> Result<()> {
     let now = db::now();
     let content = crate::prompt::substitute(
@@ -789,11 +719,8 @@ async fn fire_plain_automation(automation: &Automation, missed: bool) -> Result<
     Ok(())
 }
 
-/// Deliver an automation's notice into the calling assistant's session, logging a lost durable
-/// copy against the automation it came from.
-///
-/// Delivery is sourced from the stored raw user and session id, so the notice targets the right
-/// personal session regardless of agent-ID escaping.
+/// Deliver an automation's notice into the calling assistant's session, logging a lost durable copy
+/// against the automation it came from.
 async fn deliver_automation_notification(automation: &Automation, content: String) {
     if let Err(e) = crate::agent::message_router::deliver_assistant_notice(
         &automation.session_id,
@@ -811,10 +738,8 @@ async fn deliver_automation_notification(automation: &Automation, content: Strin
 }
 
 /// Advance an automation's stored state past `now`: one-shot → `status='fired'`; periodic →
-/// `next_fire_at` past every missed whole period, so a schedule that waited out retries resumes
-/// on its own grid instead of replaying them. The retry state goes with it: the attempt that got
-/// here completed. Both writes take an active row only, so an automation removed while its check
-/// ran stays removed.
+/// `next_fire_at` past every missed whole period, so a schedule that waited out retries resumes on
+/// its own grid.
 async fn advance_automation_state(automation: &Automation, now: &str) -> Result<()> {
     if automation.kind == "one-shot" {
         store()
@@ -854,15 +779,13 @@ fn periodic_interval(automation: &Automation) -> Result<i64> {
     Ok(interval)
 }
 
-/// Automations whose check is running in this process, keyed by id — the guard keeping one
-/// attempt at a time.
+/// Automations whose check is running in this process, keyed by id — the guard keeping one attempt
+/// at a time.
 static ATTEMPTS_IN_FLIGHT: LazyLock<std::sync::Mutex<HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
-/// Take the automation's one in-process attempt slot. `None` while a previous attempt is still
-/// running; the returned slot frees it on drop, including when a spawned task is dropped
-/// unpolled, because the slot is taken before the spawn. Nothing here is durable: a restarted
-/// process has no attempt in flight, so the automation is simply due again.
+/// Take the automation's one in-process attempt slot; `None` while a previous attempt is still
+/// running.
 fn claim_attempt_slot(automation_id: &str) -> Option<AttemptSlot> {
     let inserted = ATTEMPTS_IN_FLIGHT
         .lock()
@@ -887,14 +810,8 @@ impl Drop for AttemptSlot {
 }
 
 /// Fire a triggered automation: take its attempt slot and spawn a detached task that runs the
-/// stored check and settles the attempt.
-///
-/// The slot is taken before the spawn, so however slow the check is — and whether or not the task
-/// is ever polled — the sweep cannot start a second attempt for the same automation. The rest of
-/// the sweep is unaffected: a waiting automation holds back nothing but itself.
-///
-/// `missed` is the firing's lateness, decided before the check starts: how long the check itself
-/// takes is not lateness.
+/// stored check and settles the attempt. The slot is taken before the spawn, so however slow the
+/// check is the sweep cannot start a second attempt.
 fn fire_trigger_automation(automation: &Automation, trigger: &StoredTrigger, missed: bool) {
     let Some(slot) = claim_attempt_slot(&automation.id) else {
         return;
@@ -907,14 +824,9 @@ fn fire_trigger_automation(automation: &Automation, trigger: &StoredTrigger, mis
     ));
 }
 
-/// What one trigger evaluation produced, as the notification and the automation's state see it.
-///
-/// This is where the one rule about a failing check lives, and every path that reaches a verdict
-/// forms it here: **only [`Self::Broken`] takes an automation with it, and only a fact about the
-/// check itself may produce it** — its name, its entitlement, its stored arguments, or the exit
-/// status of its own program. Everything a check merely *ran into* — a runtime not up, a store that
-/// could not be read, a tool reporting its own failure, a stop that is not its own verdict — is
-/// [`Self::Unfinished`]: retried and marked, never deleted.
+/// What one trigger evaluation produced. **Only [`Self::Broken`] takes an automation with it, and
+/// only a fact about the check itself may produce it** — its name, its entitlement, its arguments,
+/// or its own exit status.
 enum TriggerOutcome {
     /// The check ran and reported nothing at all — the automation stays armed, nothing is
     /// delivered.
@@ -932,13 +844,9 @@ enum TriggerOutcome {
 }
 
 impl TriggerOutcome {
-    /// The wake decision over one finished run of `tool`: only a clean run that reported nothing
-    /// stays silent. Everything else wakes the assistant — except a run the machine stopped, which
-    /// is not a verdict about the check.
     fn from_run(tool: &str, outcome: ProgramOutcome) -> Self {
-        // A stop is the machine's own word, never the check's: the ceiling, the memory watchdog and
-        // a process that would not start all say the run did not happen, so the check is retried
-        // rather than deleted (see [`crate::tools::shell::ProgramOutcome::stopped`]).
+        // A stop is the machine's own word, never the check's: the check is retried rather than
+        // deleted.
         if outcome.stopped() {
             return Self::unfinished(tool, outcome.stop_reason());
         }
@@ -949,9 +857,6 @@ impl TriggerOutcome {
         }
     }
 
-    /// A check that could not produce a result *now*, with the reason logged against the tool that
-    /// names it. The verdict itself is [`Self::Unfinished`] by definition; this exists so the
-    /// reason has one place to go instead of each branch logging its own.
     fn unfinished(tool: &str, reason: &str) -> Self {
         tracing::debug!(trigger = tool, reason, "Automation check deferred");
         Self::Unfinished
@@ -961,31 +866,31 @@ impl TriggerOutcome {
 /// The tool a trigger names: a shared-folder script through the `custom` dispatcher, or a built-in
 /// tool from the crate's registry.
 enum TriggerTool {
-    /// A script, already resolved against the caller's availability and declared arguments.
     Script(crate::tools::custom::ResolvedCall),
     /// A registry tool, built under the grants of whoever armed the check.
     Builtin(Box<dyn crate::Tool>),
 }
 
-/// What a check armed by one role may reach: that role's own scripts and built-in tools, built once
-/// so the arm-time and fire-time checks are the very same set. Both facts are read in [`Self::of`]
-/// from the one account the check is armed for, so the script reach and the built-in set cannot
-/// disagree, and no call can be entitled under a different account's grants.
+/// What a check armed by one role may reach: that role's scripts and built-in tools, built once so
+/// the arm-time and fire-time checks are the same set. [`Self::of`] reads both facts from the one
+/// account the check is armed for, so the script reach and the built-in set cannot disagree and no
+/// call can be entitled under a different account's grants.
 ///
 /// [`Self::of`] answers `Ok(None)` when a recorded role's record has gone: it entitles nothing, and
 /// falling back to the account's wider grants would hand the check a tool nobody checked.
 pub(crate) struct Entitlement {
     /// A custom role's declared tools; `None` for the account's own Assistant.
     role_tools: Option<Vec<String>>,
-    /// The account's admin flag and grant list — which of the gated built-in tools it holds, and the
-    /// scripts it may reach. The default (a guest with nothing granted) for a custom role, whose
-    /// record is its whole set.
+    /// The account's admin flag and grant list — which of the gated built-in tools it holds, and
+    /// the scripts it may reach.
     account: AccountTools,
 }
 
 impl Entitlement {
     /// Read the entitlement of a check armed by `role` for `user`: a recorded role's own record, or
-    /// the account's admin flag and grant list. A failed read is an error, never a narrower set.
+    /// the account's admin flag and grant list. A role's own narrower set, never the account's
+    /// wider grants — the check runs with the owner's identity, so a tool the role does not hold
+    /// would run with privileges it never had. A failed read is an error, never a narrower set.
     pub(crate) async fn of(user: &str, role: Option<&str>) -> Result<Option<Self>> {
         let Some(role) = role else {
             return Ok(Some(Self {
@@ -1011,23 +916,16 @@ impl Entitlement {
         ScriptGrant::Account(self.account.clone())
     }
 
-    /// The built-in tools this entitlement holds, built exactly as that role's own turn builds them,
-    /// so entitlement and the tool that fires are one construction.
+    /// The built-in tools this entitlement holds, built exactly as that role's own turn builds
+    /// them, so entitlement and the tool that fires are one construction.
     pub(crate) fn tools(&self) -> Vec<Box<dyn crate::Tool>> {
         crate::Role::check_tools(&self.account, self.role_tools.as_deref())
     }
 }
 
 /// Resolve a trigger's tool for `user`, dispatching on the bit settled when it was armed: a script
-/// trigger is a script and nothing else — one that has since gone is refused, never quietly
-/// answered by the built-in of the same name — and a built-in is a built-in.
-///
-/// Each kind reads only what it needs — a built-in never asks the folder, a script never builds the
-/// built-in set — and the folder is read once, here, so a read that failed is the check's own
-/// "could not run now" rather than an empty folder. A script is resolved under the entitlement's own
-/// rule, exactly as a `custom` call is; a built-in is looked up in the set that entitled the check
-/// when it was armed ([`Trigger::entitled_by_role`]), built by the same construction, so the variant
-/// that runs is the variant that was checked, with the arguments the arming path accepted.
+/// trigger is a script and nothing else, and a built-in is a built-in. The folder is read once,
+/// here, so a failed read is the check's own "could not run now".
 async fn resolve_trigger_tool(
     user: &str,
     trigger: &Trigger,
@@ -1084,12 +982,9 @@ async fn resolve_trigger_tool(
     }
 }
 
-/// Why a built-in a check names cannot run: whether the armer's own set still holds it.
-///
-/// A tool the set holds but this machine cannot serve right now — a runtime being installed, a
-/// daemon that is down — is waited for: only the owner can tell that from one that will never come
-/// back, and the third attempt in a row tells them once. A name the set no longer holds — a
-/// withdrawn grant, or a tool this build does not carry — can never work again.
+/// Why a built-in a check names cannot run: whether the armer's own set still holds it. A tool the
+/// set holds but this machine cannot serve now is waited for — the third attempt in a row tells the
+/// owner once.
 fn builtin_refusal(tool: &str, held: bool) -> TriggerOutcome {
     if held {
         TriggerOutcome::unfinished(tool, "the tool is not available on this machine right now")
@@ -1111,28 +1006,23 @@ fn broken(tool: &str, refusal: CallRefusal) -> TriggerOutcome {
 }
 
 /// The reason a check can no longer reach the tool it names: a withdrawn grant, a custom role whose
-/// record is gone, or a tool this build no longer carries. One fact, one sentence, for a script and
-/// a built-in alike.
+/// record is gone, or a tool this build no longer carries.
 fn no_longer_available(tool: &str) -> TriggerOutcome {
     TriggerOutcome::Broken(format!("the tool \"{tool}\" is no longer available to you"))
 }
 
 /// The reason a stored check can never run again: the tool's declared interface changed under the
-/// call that was armed. One fact for both namespaces, so a script and a built-in answer alike.
+/// call that was armed.
 fn arguments_no_longer_fit(tool: &str, error: &anyhow::Error) -> TriggerOutcome {
     TriggerOutcome::Broken(format!(
         "the stored arguments no longer fit \"{tool}\" — {error}"
     ))
 }
 
-/// Run one trigger: resolve the named tool for the automation's owner — the same availability
-/// rule, folder lookup and argument contract a normal `custom` call applies, with arguments the
-/// tool does not declare refused rather than ignored, or a built-in tool by name — then run it in
-/// the owner's personal workspace, a script hearing that owner as its caller.
-///
-/// A built-in tool has no program behind it: its answer is what it reported, and an empty answer is
-/// the silent case. A tool that reported a failure is not a broken check — the failure is the tool's
-/// own (a provider that is down, a machine with no desktop, a runtime mid-install).
+/// Run one trigger: resolve the named tool for the automation's owner — the same availability rule,
+/// folder lookup and argument contract a `custom` call applies, with undeclared arguments refused —
+/// or a built-in by name, then run it in the owner's personal workspace. A built-in's answer is
+/// what it reported, and an empty answer is the silent case.
 async fn run_trigger(ws: &Workspace, user: &str, trigger: &Trigger) -> TriggerOutcome {
     let tool = trigger.tool.as_str();
     let target = match resolve_trigger_tool(user, trigger).await {
@@ -1143,8 +1033,7 @@ async fn run_trigger(ws: &Workspace, user: &str, trigger: &Trigger) -> TriggerOu
     };
 
     // A background check has no agent turn behind it, so the acting user is scoped here for the
-    // tools that read it — the same identity an agent's own call would carry — and a script is told
-    // the account that owns the automation, which is the only caller fact a trigger has.
+    // tools that read it, and a script is told the account that owns the automation.
     let identity = crate::tools::custom::Identity::of_account(user);
     crate::agent::CURRENT_TOOL_USER_NAME
         .scope(user.to_string(), async {
@@ -1155,7 +1044,7 @@ async fn run_trigger(ws: &Workspace, user: &str, trigger: &Trigger) -> TriggerOu
                     match crate::tools::custom::run_resolved(ws, &call, &identity).await {
                         Ok(outcome) => TriggerOutcome::from_run(tool, outcome),
                         // The script could not be started at all — the managed runtime is missing
-                        // or the process would not spawn. Neither is a verdict about the check.
+                        // or the process would not spawn.
                         Err(error) => TriggerOutcome::unfinished(tool, &error.to_string()),
                     }
                 }
@@ -1175,7 +1064,7 @@ async fn run_trigger(ws: &Workspace, user: &str, trigger: &Trigger) -> TriggerOu
 }
 
 /// Run a triggered automation's stored check in the owner's personal workspace and settle the
-/// attempt (see [`settle_trigger_attempt`]). The slot is held until this task finishes.
+/// attempt (see [`settle_trigger_attempt`]).
 async fn run_automation_trigger_task(
     _slot: AttemptSlot,
     automation: Automation,
@@ -1195,16 +1084,15 @@ async fn run_automation_trigger_task(
     };
 
     if let Err(e) = settle_trigger_attempt(&automation, &trigger, outcome, missed).await {
-        // The occurrence is untouched: its due time stands and no cool-down was set, so the
-        // next sweep runs the check again.
+        // The occurrence is untouched: its due time stands and no cool-down was set, so the next
+        // sweep runs the check again.
         tracing::warn!(automation = %automation.id, error = %e, "Failed to settle an automation check");
     }
 }
 
 /// Settle one finished attempt against its automation: what a check produced is delivered, a broken
-/// check is delivered with its reason and the automation soft-deleted, and one that could not run is
-/// left pending. This match is the only place an automation is removed, so
-/// [`TriggerOutcome::Broken`] is the only way to lose one.
+/// check is delivered with its reason and the automation soft-deleted, and one that could not run
+/// is left pending.
 async fn settle_trigger_attempt(
     automation: &Automation,
     trigger: &StoredTrigger,
@@ -1226,7 +1114,7 @@ async fn settle_trigger_attempt(
                 deliver_automation_notification(automation, content).await;
             }
             // A deletion that did not commit leaves the automation due, so the broken check would
-            // notify on every sweep. Advancing bounds it to one more firing per occurrence.
+            // notify on every sweep.
             if deletion.is_err() {
                 advance_automation_state(automation, &db::now()).await?;
             }
@@ -1241,13 +1129,10 @@ async fn settle_trigger_attempt(
     advance_automation_state(automation, &db::now()).await
 }
 
-/// Keep the occurrence pending after an attempt that did not finish in time: nothing is
-/// delivered, the check is retried after the cool-down, and the third attempt in a row says once
-/// that the check is not producing a result.
-///
-/// `next_fire_at` is left alone — it is the occurrence's own due moment, which a late report is
-/// announced with — so the wait lives in `retry_at`. The write is guarded on the occurrence the
-/// attempt ran for, so a concurrent reschedule is never overwritten.
+/// Keep the occurrence pending after an attempt that did not finish in time: nothing is delivered,
+/// the check retries after the cool-down, and the third attempt in a row says once that the check
+/// is not producing a result. `next_fire_at` is left alone — the wait lives in `retry_at`, guarded
+/// on the occurrence the attempt ran for.
 async fn defer_trigger_attempt(automation: &Automation, trigger: &StoredTrigger) -> Result<()> {
     let attempt = automation.unfinished_attempts + 1;
     let retry_at = (db::parse_utc_timestamp(&db::now())?
@@ -1270,8 +1155,8 @@ async fn defer_trigger_attempt(automation: &Automation, trigger: &StoredTrigger)
     if changed == 0 {
         return Ok(());
     }
-    // The counter is what makes the notice one-time, so it is written before the notice goes
-    // out: a crash in the gap loses one notice rather than repeating it.
+    // The counter is what makes the notice one-time, so it is written before the notice goes out: a
+    // crash in the gap loses one notice rather than repeating it.
     if attempt == UNFINISHED_NOTICE_ATTEMPTS {
         let content = crate::prompt::substitute(
             &crate::prompt::load_prompt("automation_trigger_unfinished.md"),
@@ -1285,11 +1170,10 @@ async fn defer_trigger_attempt(automation: &Automation, trigger: &StoredTrigger)
     Ok(())
 }
 
-/// Decide the delivery for a finished trigger evaluation: `None` stays silent (the check reported
-/// nothing, or did not finish in time); `Some` is the rendered `<automation-notification>` with the
-/// automation's text, the trigger, the status line, the deletion note and the check's output.
-/// `deletion` carries the result of [`delete_automation_after_run`], `None` when none was
-/// attempted; `missed` is the firing's lateness.
+/// Decide the delivery for a finished evaluation: `None` stays silent; `Some` is the rendered
+/// `<automation-notification>` with the text, the trigger, the status line, the deletion note and
+/// the check's output. `deletion` carries the result of [`delete_automation_after_run`], `None`
+/// when none was attempted; `missed` is the firing's lateness.
 fn trigger_notification(
     automation: &Automation,
     trigger: &StoredTrigger,
@@ -1342,8 +1226,8 @@ fn trigger_notification(
         Some(Ok(())) => crate::prompt::load_prompt("automation_trigger_deletion.md"),
         Some(Err(_)) => crate::prompt::load_prompt("automation_trigger_deletion_failed.md"),
     };
-    // Only a delivered result can be late for its occurrence — a broken check's notice reads
-    // as it always has.
+    // Only a delivered result can be late for its occurrence — a broken check's notice reads as it
+    // always has.
     let reported = matches!(outcome, TriggerOutcome::Answered(_))
         || matches!(outcome, TriggerOutcome::Ran(run) if run.success);
     let timing = trigger_timing(automation, missed, reported);
@@ -1359,16 +1243,15 @@ fn trigger_notification(
     ))
 }
 
-/// Compute the next fire time for a periodic automation: advance `next_fire` past
-/// `now` by whole periods (O(1), saturating on overflow). Never loops over
-/// downtime and never panics on an absurd interval.
+/// Compute the next fire time for a periodic automation: advance `next_fire` past `now` by whole
+/// periods (O(1), saturating on overflow).
 fn next_periodic_fire(now: &str, next_fire: &str, interval_secs: i64) -> Result<String> {
     let now_dt = db::parse_utc_timestamp(now)?;
     let next = db::parse_utc_timestamp(next_fire)?;
     let elapsed = now_dt.signed_duration_since(next).num_seconds();
     let to_skip = elapsed.div_euclid(interval_secs).saturating_add(1);
-    // Cap the single advance (interval × skipped periods) so it stays within a
-    // representable DateTime range and cannot overflow/panic the sweep.
+    // Cap the single advance (interval × skipped periods) so it stays within a representable
+    // DateTime range and cannot overflow/panic the sweep.
     let add_secs = interval_secs.saturating_mul(to_skip).min(MAX_PERIOD_SECS);
     let next = next
         .checked_add_signed(ChronoDuration::seconds(add_secs))
@@ -1376,10 +1259,9 @@ fn next_periodic_fire(now: &str, next_fire: &str, interval_secs: i64) -> Result<
     Ok(next.to_rfc3339())
 }
 
-/// The automations a sweep pass may start, up to `batch_limit`: those due and not
-/// already running here. A running check is skipped before the batch is cut, so
-/// a long check never takes a slot from a waiting automation; the automation's own slot
-/// ([`claim_attempt_slot`]) stays the authority on never starting twice.
+/// The automations a sweep pass may start, up to `batch_limit`: those due and not already running
+/// here. A running check is skipped before the batch is cut, so a long check never takes a slot
+/// from a waiting automation.
 fn startable(due: Vec<Automation>, batch_limit: usize) -> Vec<Automation> {
     due.into_iter()
         .filter(|automation| !attempt_in_flight(&automation.id))
@@ -1387,8 +1269,8 @@ fn startable(due: Vec<Automation>, batch_limit: usize) -> Vec<Automation> {
         .collect()
 }
 
-/// Fire up to `batch_limit` due automations, continuing past individual failures so
-/// one bad automation cannot block the rest of the sweep.
+/// Fire up to `batch_limit` due automations, continuing past individual failures so one bad
+/// automation cannot block the rest of the sweep.
 async fn run_automation_sweep(batch_limit: usize) -> Result<()> {
     let due = startable(due_automations(&db::now()).await?, batch_limit);
     let mut fired = 0usize;
@@ -1409,7 +1291,6 @@ async fn run_automation_sweep(batch_limit: usize) -> Result<()> {
 }
 
 /// Cancellable automation-sweep loop: sleep, then fire due automations on each tick.
-/// The first tick acts as the boot-time overdue scan.
 pub async fn run_automation_sweep_loop() {
     loop {
         if !crate::shutdown::sleep_or_shutdown_or_drain(SWEEP_TICK).await {
@@ -1425,10 +1306,6 @@ pub async fn run_automation_sweep_loop() {
 mod tests {
     use super::*;
 
-    /// A firing is MISSED only when it lands well past its scheduled time: a
-    /// routine tick's own delay never counts, and a scheduled time that cannot
-    /// be read is not a miss either — that would fail the firing of an automation
-    /// that stays due, re-firing it every tick.
     #[test]
     fn missed_firing_needs_a_firing_far_past_its_scheduled_time() {
         let scheduled = "2026-09-04T12:00:00+00:00";
@@ -1447,10 +1324,6 @@ mod tests {
         assert!(!is_missed_firing("2026-09-04T11:00:00+00:00", scheduled));
     }
 
-    /// The sweep's one-step advance: 25s past a 10s-periodic fire lands on the
-    /// next whole period (not per-period looping, so long downtime costs one
-    /// step), and an interval near `i64::MAX` saturates to a far-future fire time
-    /// instead of panicking the sweep on a `DateTime` add.
     #[test]
     fn next_periodic_fire_advances_in_one_step_and_saturates_absurd_interval() {
         let out = next_periodic_fire("2026-08-28T00:00:25Z", "2026-08-28T00:00:00Z", 10).unwrap();
@@ -1529,8 +1402,6 @@ mod tests {
         }
     }
 
-    /// A finished run as the wake decision and the notice see it: `output` is
-    /// what survives the ANSI strip, `has_output` what the raw streams emitted.
     fn ran(success: bool, detail: &str, output: &str, has_output: bool) -> ProgramOutcome {
         ProgramOutcome {
             success,
@@ -1541,18 +1412,15 @@ mod tests {
         }
     }
 
-    /// The retry rule is applied where the verdict is formed, not in each branch that reaches it: a
-    /// built-in that reports its own failure and a run the machine stopped are both *not* verdicts
-    /// about the check, so the automation survives them. Only a check's own exit status or a name
-    /// it no longer has takes it with it.
+    /// The retry rule is applied where the verdict is formed: a built-in reporting its own failure
+    /// and a run the machine stopped are both *not* verdicts about the check, so the automation
+    /// survives.
     #[tokio::test]
     async fn a_check_that_failed_to_run_is_retried_rather_than_deleted() {
         crate::util::test::init_management_test_stores().await;
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let ws = crate::workspace::test_ws(tmp.path());
 
-        // A built-in reporting its own failure — a file that is not there — says nothing about
-        // whether the check works.
         let trigger = Trigger {
             tool: "read".to_string(),
             args: serde_json::Map::from_iter([(
@@ -1570,8 +1438,6 @@ mod tests {
             "a built-in's own failure must not delete the automation"
         );
 
-        // Every stop is the machine's word, never the check's — the ceiling, the memory watchdog,
-        // and a process that would not start.
         for stop in [
             crate::tools::shell::Stop::Timeout,
             crate::tools::shell::Stop::Spawn,
@@ -1590,16 +1456,12 @@ mod tests {
             );
         }
 
-        // A check's own non-zero exit is its verdict, and still wakes the owner and removes it.
         assert!(matches!(
             TriggerOutcome::from_run("check", ran(false, "exit status 2", "boom", true)),
             TriggerOutcome::Ran(_)
         ));
     }
 
-    /// A trigger may name a built-in tool: it resolves through the registry, fires with its own
-    /// arguments, and its answer is what the check reported — never a fabricated program status for
-    /// a tool that ran no program.
     #[tokio::test]
     async fn a_registry_tool_runs_as_a_trigger_and_answers_in_words() {
         crate::util::test::init_management_test_stores().await;
@@ -1618,7 +1480,6 @@ mod tests {
         };
         assert!(answer.contains("Zzz"), "got: {answer}");
 
-        // The notice says what happened: the tool reported, and no exit status is invented.
         let content = trigger_notification(
             &trigger_automation(),
             &StoredTrigger::Tool(trigger),
@@ -1632,8 +1493,6 @@ mod tests {
         assert!(!content.contains("exit status"), "got: {content}");
     }
 
-    /// A built-in trigger is entitled at fire time as well: a check whose owner no longer holds the
-    /// tool is refused rather than run.
     #[tokio::test]
     async fn a_builtin_the_owner_does_not_hold_is_refused_at_fire_time() {
         crate::util::test::init_management_test_stores().await;
@@ -1641,7 +1500,6 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let ws = crate::workspace::test_ws(tmp.path());
 
-        // `say` is the admin Assistant's own voice: a guest's role never grants it.
         let trigger = Trigger {
             tool: "say".to_string(),
             args: serde_json::Map::new(),
@@ -1657,10 +1515,8 @@ mod tests {
         }
     }
 
-    /// The recorded bit is what keeps the two namespaces apart: a check armed as a script stays a
-    /// script, so one that has gone reports itself broken instead of quietly firing the built-in of
-    /// the same name. A script whose header became unusable is refused at arming time
-    /// (`tools::automations::arming_refuses_a_broken_script_instead_of_the_builtin_of_the_same_name`).
+    /// The recorded bit keeps the two namespaces apart: a check armed as a script stays a script,
+    /// so one that has gone reports itself broken instead of firing the built-in of the same name.
     #[tokio::test]
     async fn a_gone_script_check_does_not_become_the_builtin_of_the_same_name() {
         crate::util::test::init_management_test_stores().await;
@@ -1675,10 +1531,6 @@ mod tests {
             entitled_by_role: None,
         };
 
-        // `image_gen` is a built-in the admin's Assistant holds, and no script of that name exists:
-        // the bit is the only thing keeping the gone script's trigger from reaching it. A script
-        // whose header is unusable is a separate question, refused when it is armed (see
-        // `tools::automations::arming_refuses_a_broken_script_instead_of_the_builtin_of_the_same_name`).
         match run_trigger(&ws, crate::users::ADMIN_USER_NAME, &script("image_gen")).await {
             TriggerOutcome::Broken(reason) => {
                 assert!(reason.contains("no longer usable"), "got: {reason}");
@@ -1687,9 +1539,6 @@ mod tests {
         }
     }
 
-    /// A row written before the bit was recorded carries no such field, and a script was the only
-    /// thing a trigger could name then: it decodes as a script, which is what keeps it firing as the
-    /// script it named.
     #[test]
     fn a_stored_trigger_without_the_bit_is_a_script() {
         let stored: Trigger = serde_json::from_str(r#"{"tool":"weather","args":{}}"#)
@@ -1700,9 +1549,6 @@ mod tests {
         assert!(builtin.builtin);
     }
 
-    /// The set that entitled a trigger at arming is the set it fires under: a custom role's own
-    /// narrower grants, never the owner's wider Assistant set — the check runs with the owner's
-    /// identity, so a tool the role does not hold would run with privileges it never had.
     #[tokio::test]
     async fn a_custom_roles_trigger_is_fired_under_its_own_grants() {
         crate::util::test::init_management_test_stores().await;
@@ -1717,7 +1563,6 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let ws = crate::workspace::test_ws(tmp.path());
 
-        // `say` is the admin Assistant's own voice and no custom role is ever offered it.
         let trigger = Trigger {
             tool: "say".to_string(),
             args: serde_json::Map::from_iter([(
@@ -1737,9 +1582,6 @@ mod tests {
             _ => panic!("a tool the arming role does not hold must not run"),
         }
 
-        // The account's own Assistant holds it, so the refusal above is the role's narrower record
-        // and not the tool: the same check is entitled there, and the test says so without running
-        // the voice aloud.
         let account = crate::automations::Entitlement::of(crate::users::ADMIN_USER_NAME, None)
             .await
             .expect("the account's entitlement can be read")
@@ -1751,8 +1593,6 @@ mod tests {
         );
     }
 
-    /// A grant withdrawn from the role that armed the check is honoured at fire time: the check is
-    /// refused rather than run under the owner's identity.
     #[tokio::test]
     async fn a_grant_withdrawn_from_the_arming_role_refuses_the_check() {
         crate::util::test::init_management_test_stores().await;
@@ -1790,7 +1630,6 @@ mod tests {
         }
     }
 
-    /// The reversal the trigger exists for: only a clean run that reported nothing stays silent.
     #[test]
     fn wake_decision_reads_only_whether_the_run_reported_anything() {
         let silent = |outcome| matches!(outcome, TriggerOutcome::Silent);
@@ -1801,7 +1640,6 @@ mod tests {
             )),
             "a clean run that said nothing must not wake"
         );
-        // Any output wakes — including output that merely resembles a credential.
         assert!(!silent(TriggerOutcome::from_run(
             "check",
             ran(true, "exit status 0", "key: sk-live-1234", true)
@@ -1816,9 +1654,6 @@ mod tests {
         )));
     }
 
-    /// A broken check's notice reads as it always has, even when it settles an occurrence that
-    /// waited through retries: no lateness note. Only a delivered result can be late, and the
-    /// moment it names is the occurrence's own scheduled time, never the retry instant.
     #[test]
     fn a_broken_check_after_retries_is_not_late_and_names_its_scheduled_time() {
         let automation = Automation {
@@ -1841,8 +1676,6 @@ mod tests {
         }
     }
 
-    /// An automations row's status, for the fire-time assertions that a non-clean
-    /// check took the automation out of service.
     async fn automation_status(id: &str) -> String {
         store()
             .conn
@@ -1859,8 +1692,6 @@ mod tests {
             .expect("automation row must exist")
     }
 
-    /// The moment the automation's retried occurrence may run, `None` when nothing
-    /// is waiting — read straight from the row, as the sweep's own filter is.
     async fn automation_retry_at(id: &str) -> Option<String> {
         store()
             .conn
@@ -1877,7 +1708,6 @@ mod tests {
             .flatten()
     }
 
-    /// The row as the next sweep would read it.
     async fn active_automation(session_id: &str, id: &str) -> Automation {
         list_automations(session_id)
             .await
@@ -1902,7 +1732,6 @@ mod tests {
             .num_seconds()
     }
 
-    /// Make the automation's occurrence overdue, as a sweep's read would find it.
     async fn make_overdue(id: &str) {
         store()
             .conn
@@ -1914,10 +1743,6 @@ mod tests {
             .unwrap();
     }
 
-    /// One attempt at a time, and a waiting automation holds back nothing but itself:
-    /// an automation whose check is running has no second attempt, a deferred
-    /// occurrence is not due before its cool-down, and every other automation keeps
-    /// firing at its own due time meanwhile.
     #[tokio::test]
     async fn one_attempt_at_a_time_and_a_waiting_automation_waits_only_for_itself() {
         let session = "assistant:automation-one-attempt-it";
@@ -1946,8 +1771,6 @@ mod tests {
             "both occurrences are due"
         );
 
-        // The attempt in flight holds the automation's only slot: a second one never
-        // starts, however long the check runs.
         let slot =
             claim_attempt_slot(&waiting.id).expect("the attempt takes the automation's slot");
         assert!(
@@ -1987,8 +1810,6 @@ mod tests {
             "a waiting automation must not hold back the others"
         );
 
-        // Once the cool-down has passed the occurrence is due again — with no
-        // state but the row's, so a restart in between changes nothing.
         store()
             .conn
             .execute(
@@ -2004,8 +1825,6 @@ mod tests {
         crate::agent::message_router::unregister_agent(session);
     }
 
-    /// A failed run is a broken check, not a check that did not finish: it
-    /// removes the automation, says FAILED, and leaves nothing due to re-fire.
     #[tokio::test]
     async fn a_failed_check_removes_the_automation_and_never_refires() {
         let session = "assistant:automation-failed-it";
@@ -2043,8 +1862,6 @@ mod tests {
         crate::agent::message_router::unregister_agent(session);
     }
 
-    /// A check that answered is a delivered result, not a broken check: the answer reaches the
-    /// assistant and the automation stays armed on its own schedule.
     #[tokio::test]
     async fn an_answered_check_delivers_its_answer_and_keeps_the_automation() {
         let session = "assistant:automation-answered-it";
@@ -2085,17 +1902,12 @@ mod tests {
         crate::agent::message_router::unregister_agent(session);
     }
 
-    /// A periodic automation whose check completes resumes its normal schedule from
-    /// the occurrence the retries settled: no burst of the occurrences missed
-    /// while it waited, and no stale retry state left behind.
     #[tokio::test]
     async fn a_completed_check_resumes_the_periodic_schedule() {
         let session = "assistant:automation-resume-it";
         let automation = arm_periodic_trigger_automation(session, "automation-resume", 60).await;
         let mut rx = crate::agent::message_router::register_agent(session);
         let trigger = StoredTrigger::Tool(weather_trigger());
-        // Long overdue, as an occurrence that waited out retries is: the resume
-        // has to advance past every period missed meanwhile in one step.
         make_overdue(&automation.id).await;
         let due = active_automation(session, &automation.id).await;
         let due_at = due.next_fire_at.clone();
@@ -2135,8 +1947,6 @@ mod tests {
         crate::agent::message_router::unregister_agent(session);
     }
 
-    /// Arm a periodic trigger automation for `owner`, firing every `period_secs`,
-    /// under the agent `session_id`.
     async fn arm_periodic_trigger_automation(
         session_id: &str,
         owner: &str,
@@ -2156,8 +1966,6 @@ mod tests {
         .expect("arm a periodic trigger automation")
     }
 
-    /// Arm one one-shot trigger automation for `owner` under the agent `session_id`
-    /// and return it with the receiver its notification will be routed to.
     async fn arm_trigger_automation(
         session_id: &str,
         owner: &str,
@@ -2188,8 +1996,6 @@ mod tests {
         (automation, rx)
     }
 
-    /// The initialized user store with a row for `name`: availability is settled
-    /// against it, so every automation owner needs one.
     async fn seed_owner(name: &str) -> &'static crate::users::UserStore {
         crate::util::test::init_management_test_stores().await;
         let store = crate::users::USER_STORE
@@ -2210,13 +2016,9 @@ mod tests {
             .expect("the notice must route")
     }
 
-    /// Fire-time integration: a plain automation routes its notice into the
-    /// assistant's session and terminalizes the one-shot.
     #[tokio::test]
     async fn fire_plain_automation_delivers_its_text_and_terminalizes_the_one_shot() {
         crate::util::test::init_management_test_stores().await;
-        // A registered receiver captures the routed job deterministically —
-        // no consumer loop (and no agent run) is spawned.
         let mut rx = crate::agent::message_router::register_agent("assistant:automation-plain-it");
         let automation = add_automation(
             "assistant:automation-plain-it",
@@ -2249,10 +2051,6 @@ mod tests {
         );
     }
 
-    /// Fire-time integration: an automation the sweep reaches long after its
-    /// scheduled time — a start after the product was down, a machine that was
-    /// suspended — reaches the user as missed, naming the occurrence that was
-    /// due rather than the next one the state advance has already written.
     #[tokio::test]
     async fn fire_late_automation_says_the_firing_was_missed() {
         crate::util::test::init_management_test_stores().await;
@@ -2269,8 +2067,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Make it due with its scheduled time long past, and fire the row the
-        // sweep's own read selects.
         store()
             .conn
             .execute(
@@ -2302,7 +2098,6 @@ mod tests {
         );
     }
 
-    /// A role target with no branch and no workspace.
     fn role_target(role: &str) -> AutomationTarget {
         AutomationTarget {
             role: role.to_string(),
@@ -2311,9 +2106,6 @@ mod tests {
         }
     }
 
-    /// Fire-time integration: an automation addressed to a custom role launches that
-    /// role's branch with the automation's text as its launch message, then
-    /// terminalizes the one-shot.
     #[tokio::test]
     async fn fire_role_automation_launches_the_role_and_terminalizes_the_automation() {
         crate::util::test::init_management_test_stores().await;
@@ -2353,7 +2145,6 @@ mod tests {
         );
     }
 
-    /// `delete_automations_for_role` soft-deletes exactly the role's ACTIVE automations.
     #[tokio::test]
     async fn delete_automations_for_role_soft_deletes_only_its_active_automations() {
         crate::util::test::init_management_test_stores().await;
@@ -2376,7 +2167,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // A plain automation of another owner must survive.
         let plain = add_automation(
             "assistant:automation-cleanup-it",
             "automation-cleanup-user",
@@ -2397,7 +2187,6 @@ mod tests {
         );
         assert_eq!(automation_status(&automation.id).await, "removed");
         assert_eq!(automation_status(&plain.id).await, "active");
-        // Idempotent: nothing left to remove.
         assert_eq!(
             delete_automations_for_role("automation_cleanup")
                 .await

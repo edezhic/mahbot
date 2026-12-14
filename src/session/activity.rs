@@ -1,22 +1,15 @@
-//! The user-activity line at the head of the admin Assistant's messages: where
-//! the user is now, shown only when that differs from what that assistant was
-//! last shown ([`prepend`]).
+//! The user-activity line at the head of the admin Assistant's messages, shown only when the
+//! location differs from the last one shown.
 //!
-//! The reference is a `session_metadata` column of the session, so it survives a
-//! restart and goes with the session when that is cleared; a session's first
-//! message sets it silently. The line never travels on its own and nothing about
-//! activity is logged — it rides the head of a message that is being sent anyway.
+//! The reference is a `session_metadata` column, so it survives a restart and the first message
+//! sets it silently; nothing about activity is logged.
 
 use crate::Role;
 use crate::prompt::{load_prompt, substitute};
 use crate::user_activity::{self, Location, State};
 
-/// Prepend the current activity state when it differs from the one the admin
-/// Assistant was last shown, returning the state to record once the message
-/// carrying it is persisted.
-///
-/// Only the admin Assistant is told: a guest assistant, any other role and a
-/// machine that cannot tell never get a line.
+/// Prepend the state when it differs from the last shown; returns what to record once the message
+/// is persisted. Only the admin Assistant is told.
 pub(crate) async fn prepend(
     msg: &str,
     agent_id: &str,
@@ -33,9 +26,7 @@ pub(crate) async fn prepend(
     line(shown.as_deref(), current, msg)
 }
 
-/// The rule: the line rides the message only when the location moved since the
-/// assistant was last shown one, and the state is recorded whenever it is known
-/// — silently, without a line, when nothing was shown yet.
+/// Records the state even without a line.
 fn line(shown: Option<&str>, current: State, msg: &str) -> (String, Option<Location>) {
     if shown == Some(current.location.as_str()) {
         return (msg.to_string(), None);

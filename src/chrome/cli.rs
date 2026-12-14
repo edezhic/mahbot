@@ -1,22 +1,15 @@
-//! `mahbot chrome` — browser automation CLI over the shared core.
+//! `mahbot chrome` — browser automation CLI over the shared core. It runs before temp-root/lock
+//! init, so it needs no initialized config; its `mahbot-chrome-*` sessions can never collide with
+//! the interactive tool's `agent-tab-*`.
 //!
-//! Runs before temp-root/lock init, alongside the daemon, so it needs no
-//! initialized config. Sessions are namespaced `mahbot-chrome-*` and can never
-//! collide with the interactive tool's `agent-tab-*`.
+//! stdout is exactly ONE line of JSON (the [`OutEnvelope`]); stderr carries diagnostics. Exit
+//! codes: 0 success, 1 site/data step failure, 2 environment failure (fix it, don't blind-retry), 3
+//! usage error, 128+signal when interrupted — then no envelope. Steps run to the two clocks of the
+//! [chrome policy](crate::chrome).
 //!
-//! stdout is exactly ONE line of JSON (the [`OutEnvelope`]); stderr carries
-//! diagnostics. Exit codes: 0 success, 1 site/data step failure (schedulable),
-//! 2 environment failure (fix it, don't blind-retry), 3 usage error, 128+signal
-//! when interrupted or terminated — then no envelope. Steps run to the two
-//! clocks of the [chrome policy](crate::chrome), as [`StepClocks`] derives them.
-//! A tab an `open`/`click` step creates in a NAMED session leaves chrome-use's
-//! group before the envelope, silently skipped when the browser will not answer
-//! ([`crate::tools::chrome_groups`]).
-//!
-//! Without `--session` a call runs in a throwaway session, closed right after the
-//! envelope. A named session's lifetime, `--keep` and its sweeps are
-//! [`crate::chrome::cli_sessions`]'s; this module records each call's use and
-//! holds its in-flight mark (an hour) while the call runs.
+//! Without `--session` a call runs in a throwaway session, closed right after the envelope. A named
+//! session's lifetime, `--keep` and its sweeps are [`crate::chrome::cli_sessions`]'s; this module
+//! records each call's use and holds its in-flight mark while the call runs.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -59,28 +52,23 @@ use crate::tools::chrome_groups::{self, Opened};
 use crate::util::{TOOL_OUTPUT_BUDGET_BYTES, truncate_sandwich};
 use serde_json::{Value, json};
 
-/// Product-side bound on the daemon-free `session list` enumerate: it only asks
-/// the daemon what sessions exist, so it stays well under chrome-use's budget.
+/// Product-side bound on the daemon-free `session list` enumerate, well under chrome-use's budget.
 const SESSION_LIST_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// `session status` probe bound: the product's own bounded liveness question,
-/// declared to chrome-use ([`probe_clocks`]) rather than a longer bound it would
-/// never let run. No answer within it is [`Liveness::Unresponsive`]. Opt-in.
+/// `session status` probe bound; no answer within it is [`Liveness::Unresponsive`].
 const SESSION_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The manual recovery flow for a wedged named session, naming only verbs that
-/// exist in the mahbot surface.
+/// The manual recovery flow for a wedged named session: only verbs the mahbot surface has.
 const SESSION_RECOVERY_FLOW: &str = "`mahbot chrome session stop <name>`, then re-run the action with \
      `--session <name>` to re-create it (cookies persist in the profile; open \
      tabs do not)";
 
-/// The sentence appended to a wedge-shaped envelope: what the automatic recovery
-/// did, or the manual flow that remains. Shares the tool's own summary.
+/// The sentence appended to a wedge-shaped envelope: what recovery did or what remains.
 fn wedge_recovery_note(recovery: SessionRecovery) -> String {
     match recovery {
         SessionRecovery::Stopped => recovery.summary().to_string(),
         SessionRecovery::Unanswered | SessionRecovery::NotStarted => {
-            // The summary says what happened; this appends the manual flow left.
+            // Appends the manual flow the summary leaves out.
             format!(
                 "{} If it is still wedged, recover with {SESSION_RECOVERY_FLOW}.",
                 recovery.summary()
@@ -89,24 +77,17 @@ fn wedge_recovery_note(recovery: SessionRecovery) -> String {
     }
 }
 
-/// What [`recover_session_wedge`] should do for one envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WedgeAction {
-    /// chrome-use's own session-unresponsive verdict: recover directly.
     Recover,
-    /// The product's own clock ended the step: confirm liveness first, so a
-    /// merely slow site never costs its session.
     Probe,
-    /// No wedge evidence: leave the session (and the envelope) alone.
     Leave,
 }
 
-/// The wedge fact is WHO ended the step, not the envelope's kind: chrome-use's
-/// own session-unresponsive verdict is a diagnosis, so it recovers directly, while
-/// a deadline label counts only when the PRODUCT's clock ended the step
-/// ([`CLI_STEP_KILLED_BY_CLOCK`]) — otherwise it is chrome-use's honest timeout,
-/// which must never cost a session its tabs. Ephemeral sessions are left to the
-/// caller. Pure so tests pin the keying.
+/// The wedge fact is WHO ended the step: chrome-use's own session-unresponsive verdict recovers
+/// directly, a deadline label only when the PRODUCT's clock ended the step — otherwise it is
+/// chrome-use's honest timeout, which must never cost a session its tabs. Ephemeral sessions are
+/// left to the caller.
 #[must_use]
 fn wedge_action(env: &OutEnvelope, named: bool, killed_by_clock: bool) -> WedgeAction {
     if !named {
@@ -127,7 +108,6 @@ fn envelope_error(env: &OutEnvelope) -> Option<&str> {
     env.payload.get("error").and_then(Value::as_str)
 }
 
-/// Append a sentence to an envelope's `error` text; a no-op when it carries none.
 fn append_error_note(env: &mut OutEnvelope, note: &str) {
     if let Some(obj) = env.payload.as_object_mut()
         && let Some(err) = obj.get("error").and_then(Value::as_str)
@@ -136,8 +116,7 @@ fn append_error_note(env: &mut OutEnvelope, note: &str) {
     }
 }
 
-/// Recover a wedge the envelope points at (bounded), putting what was done into its
-/// error text ([`wedge_action`] says which envelopes count).
+/// Recover a wedge the envelope points at (bounded), recording what was done in its error.
 async fn recover_session_wedge(
     env: &mut OutEnvelope,
     session: &str,
@@ -148,8 +127,7 @@ async fn recover_session_wedge(
         WedgeAction::Leave => return,
         WedgeAction::Recover => wedge_recovery_note(recover_unresponsive_session(session).await),
         WedgeAction::Probe => {
-            // The product's kill preempted chrome-use's verdict: confirm with the same bounded
-            // `get url` probe the `session status` verb uses.
+            // The product's kill preempted chrome-use's verdict: confirm with the same probe.
             match probe_session_liveness(session).await {
                 Liveness::Unresponsive => {
                     wedge_recovery_note(recover_unresponsive_session(session).await)
@@ -171,21 +149,14 @@ async fn recover_session_wedge(
     append_error_note(env, &note);
 }
 
-/// What one bounded liveness probe of a named session established.
 #[derive(Debug, Clone, Copy)]
 enum Liveness {
-    /// The session produced a normal answer: it is alive, so a clock-killed step
-    /// was a slow call rather than a wedge.
     Answered,
-    /// No answer within [`SESSION_PROBE_TIMEOUT`]: the session is wedged.
     Unresponsive,
-    /// The probe could not run or establish anything (no binary, spawn failure,
-    /// unparseable envelope): nothing is recovered on its account.
     Inconclusive,
 }
 
 /// Bounded liveness probe of a named session (read-only `get url`).
-/// [`Liveness::Inconclusive`] is neither answered nor unresponsive: no recovery.
 async fn probe_session_liveness(session: &str) -> Liveness {
     let Some(path) = cli_path() else {
         return Liveness::Inconclusive;
@@ -205,7 +176,6 @@ async fn probe_session_liveness(session: &str) -> Liveness {
     }
 }
 
-/// Top-level `mahbot chrome -h` — rendered from the shared action registry.
 #[must_use]
 fn top_help() -> String {
     let mut out = String::from("mahbot chrome — browser automation CLI\n\n");
@@ -241,7 +211,6 @@ fn top_help() -> String {
     out.push_str(
         "  {\"schema\":1,\"action\":\"...\",\"ok\":true|false,\"kind\":\"...\",...payload}\n\n",
     );
-    // The profile fields are not in the schema's own line because only a pinned call carries them.
     out.push_str(
         "  A call in a pinned session also reports \"profile\" and \"profile_dir\": the Chrome \
          profile\n  the helper reported for that session, which is what actually served the call.\n\n",
@@ -258,7 +227,6 @@ fn top_help() -> String {
     out
 }
 
-/// Per-action `mahbot chrome <action> -h`.
 #[must_use]
 fn action_help(name: &str) -> String {
     let Some(d) = actions::desc(name) else {
@@ -306,7 +274,6 @@ fn action_help(name: &str) -> String {
     out
 }
 
-/// Print flag rows, one per line, descriptions aligned under the widest flag.
 fn print_flags<'a>(out: &mut String, rows: impl Iterator<Item = (&'a str, &'a str)>) {
     let rows: Vec<(&str, &str)> = rows.collect();
     let width = rows.iter().map(|(flag, _)| flag.len()).max().unwrap_or(0);
@@ -315,9 +282,8 @@ fn print_flags<'a>(out: &mut String, rows: impl Iterator<Item = (&'a str, &'a st
     }
 }
 
-/// A per-action help request: the first positional names a CLI action and a later
-/// token is `-h`/`--help`; flags before the action word are skipped, and from `--`
-/// on every token is literal text, never help. Returns the action's registry name.
+/// A per-action help request: the first positional names an action, a later `-h`/`--help`; from
+/// `--` on every token is literal text. Returns the action's registry name.
 fn action_help_request(args: &[String]) -> Option<&'static str> {
     let (i, word) = first_positional(args)?;
     let d = actions::desc(word)?;
@@ -332,15 +298,12 @@ fn action_help_request(args: &[String]) -> Option<&'static str> {
         .then_some(d.name)
 }
 
-/// A session the CLI resolved for an action that runs in one.
 #[derive(Clone)]
 struct CliSession {
     name: String,
-    /// `true` when the call owns a throwaway session — anonymous and browser-driving —
-    /// whose tabs are closed when the call ends (or, interrupted, before it exits).
+    /// `true` when the call owns a throwaway session, closed when the call ends.
     ephemeral: bool,
-    /// The global `--keep` request: mark the session as having no lifetime. Only the
-    /// call that creates the record can set it ([`cli_sessions::note_use`]).
+    /// The global `--keep` request; only the creating call can set it.
     keep: bool,
 }
 
@@ -349,12 +312,8 @@ struct Invocation {
     session: Option<String>,
 }
 
-/// One parsed `mahbot chrome` action.
-///
-/// `timeout` (on `Open`/`Wait`/`Expect`) is the deadline declared for the step;
-/// `bound` on the rest is the user's own `--timeout`, or `None` — those verbs
-/// forward nothing chrome-use honours, so a bound below the declared clock is
-/// refused and a longer one widens only the product's kill ([`StepClocks`]).
+/// One parsed `mahbot chrome` action. `timeout` (on `Open`/`Wait`/`Expect`) is the deadline
+/// declared for the step; `bound` elsewhere is the user's own `--timeout`, refused below it.
 enum Action {
     Status,
     Open {
@@ -421,19 +380,16 @@ enum Action {
     SessionStatus {
         name: String,
     },
-    /// The sessions this CLI created, their mark and time since last use.
     SessionList,
 }
 
 impl Action {
-    /// Whether this action drives the browser in a session; the report/repair verbs
-    /// (`status`, `session …`) run in none — the parser and the help both read it.
+    /// Whether this action drives the browser; `status` and `session …` do not.
     fn runs_in_session(&self) -> bool {
         global_refusal_for(self.name()).is_none()
     }
 
-    /// The shared-registry name of this action — the envelope's `action` field and the
-    /// help lookup key; the `session` subcommands emit as `"session"`.
+    /// The shared-registry name: the envelope's `action` field and help key.
     fn name(&self) -> &'static str {
         match self {
             Action::Status => "status",
@@ -463,8 +419,7 @@ enum TextInput {
 }
 
 impl TextInput {
-    /// The chrome-use argv suffix carrying the value (leading-dash inline
-    /// text shielded with `--`; see [`forms::text_value_argv`]).
+    /// The chrome-use argv suffix carrying the value, `--`-shielded when dash-leading.
     fn argv(&self) -> Vec<String> {
         match self {
             Self::Inline(t) => text_value_argv(t),
@@ -474,8 +429,6 @@ impl TextInput {
     }
 }
 
-/// A failed chrome-use step: the classified [`OutKind`] plus its error text (empty
-/// for a mahbot-side kill); wedge recovery is applied later ([`recover_session_wedge`]).
 #[derive(Debug)]
 struct StepFailure {
     kind: OutKind,
@@ -483,10 +436,8 @@ struct StepFailure {
 }
 
 impl StepFailure {
-    /// The failure envelope for `action`, layering the failure detail onto `base`: a
-    /// deadline kill reports the product's own `timeout_ms` plus a factual `error`; any
-    /// other failure the chrome-use error with remediation layered on, and a Network
-    /// failure its net error token as `error_code` when there is one.
+    /// The failure envelope for `action`: a deadline kill reports the product's own `timeout_ms`,
+    /// any other failure the chrome-use error, a Network one its net code.
     fn envelope(self, action: &str, base: Value, clocks: StepClocks) -> OutEnvelope {
         let mut obj = match base {
             Value::Object(m) => m,
@@ -525,28 +476,22 @@ impl StepFailure {
 
 type StepOutcome = Result<ChromeResponse, StepFailure>;
 
-/// Whether any session-scoped chrome-use spawn was attempted this process: a
-/// throwaway can exist only after one, so cleanup is skipped (no stderr noise).
+/// Whether any session-scoped chrome-use spawn was attempted this process.
 static CHROME_USE_SPAWNED: AtomicBool = AtomicBool::new(false);
 
-/// Whether a step this process ran exited while a process it left behind still held
-/// the output channel ([`CliOutput::leftover_pipes`]). ONE invocation per process, so
-/// this is its record; [`run_action`] turns it into a note
-/// ([`chrome_leftover_pipe_note`]), even on failure, never a failure.
+/// Whether a step exited while a process it left behind still held the output channel. ONE
+/// invocation per process, so this is its record; [`run_action`] turns it into a note, even on
+/// failure, never a failure.
 static CHROME_USE_LEFTOVER_PIPES: AtomicBool = AtomicBool::new(false);
 
-/// Whether the PRODUCT's own clock ended a step whose outcome IS the caller's verdict
-/// ([`CliRun::TimedOut`]) above the `chrome_side` clock chrome-use was working to — so
-/// chrome-use was cut off before classifying anything, which is what
-/// [`recover_session_wedge`] keys on. Only a step that may run the relay self-heal
-/// ([`CliRecovery::Allowed`]) attributes; probes and best-effort sub-steps
-/// ([`CliRecovery::Suppressed`]) never can. [`run_action`] resets the mark before the
-/// step and reads it right after, so a later step cannot erase a decisive one's mark.
+/// Whether the PRODUCT's own clock ended a step whose outcome IS the caller's verdict above the
+/// `chrome_side` clock chrome-use worked to, which is what [`recover_session_wedge`] keys on.
+/// Only a step that may run the relay self-heal attributes; probes and best-effort sub-steps never
+/// can.
 static CLI_STEP_KILLED_BY_CLOCK: AtomicBool = AtomicBool::new(false);
 
-/// Whether this call created the session's record. Read through [`record_materialized`]
-/// by every early exit to drop a record whose session never reached the browser — a
-/// kept one would otherwise never be reaped.
+/// Whether this call created the session's record; an early exit drops one whose session never
+/// reached the browser — a kept one would otherwise never be reaped.
 static SESSION_RECORD_CREATED: AtomicBool = AtomicBool::new(false);
 
 /// `mahbot chrome` CLI entry — returns the process exit code.
@@ -563,10 +508,8 @@ pub async fn run_cli(args: &[String]) -> i32 {
         print!("{}", top_help());
         return 0;
     }
-    // A `-h`/`--help` after the action word is per-action help, anywhere before the first
-    // `--` (`open <url> --help`, `--session x open -h`); from that `--` on the tokens are
-    // the action's text (`type '#q' -- --help` types it) and nowhere else. A `-h` before
-    // any action word falls through to top-level help.
+    // A `-h`/`--help` after the action word is per-action help, anywhere before the first `--`;
+    // from there the tokens are the action's text. A `-h` before any action word is top-level help.
     if let Some(action) = action_help_request(args) {
         print!("{}", action_help(action));
         return 0;
@@ -587,8 +530,7 @@ pub async fn run_cli(args: &[String]) -> i32 {
     };
 
     let session = call_session(&invocation, keep);
-    // The action's call races the interruption signals, so an interrupted call still
-    // closes the throwaway session it created.
+    // The action's call races the signals, so an interrupted call still closes its session.
     let mut call = Box::pin(dispatch(&invocation, &session, profile.as_deref()));
     let mut interrupted = Box::pin(wait_for_interruption());
     let outcome = tokio::select! {
@@ -601,10 +543,9 @@ pub async fn run_cli(args: &[String]) -> i32 {
         }
     };
     outcome.envelope.emit();
-    // The action is answered and its envelope is out: what is left is best-effort cleanup,
-    // raced against a second interruption, which must end the process at once. A record
-    // left by an aborted close is closed by the lifetime sweep; a record this call created
-    // that never reached the browser is dropped here.
+    // What is left is best-effort cleanup, raced against a second interruption. A record left by an
+    // aborted close is closed by the lifetime sweep; one this call created that never reached the
+    // browser is dropped here.
     let materialized = record_materialized();
     if !materialized && let Some(s) = outcome.session.as_ref() {
         cli_sessions::forget(&s.name);
@@ -623,8 +564,7 @@ pub async fn run_cli(args: &[String]) -> i32 {
         && CHROME_USE_SPAWNED.load(Ordering::Relaxed)
     {
         if s.ephemeral {
-            // The close runs after the envelope, so a helper it leaves behind can only be
-            // reported here, like every other diagnostic of that close.
+            // The close runs after the envelope, so a helper it leaves behind is reported here.
             CHROME_USE_LEFTOVER_PIPES.store(false, Ordering::Relaxed);
             if close_ephemeral_unless_interrupted(&s.name).await
                 && CHROME_USE_LEFTOVER_PIPES.load(Ordering::Relaxed)
@@ -635,22 +575,19 @@ pub async fn run_cli(args: &[String]) -> i32 {
         } else if !outcome.tail_ran
             && let Some(cli) = tail_cli(&outcome.envelope, s)
         {
-            // A named session outlives the command, so the groups this step used are still there
-            // to leave collapsed — unless the step failed on its environment, where the tail
-            // cannot reach the browser either ([`tail_cli`]). Cosmetic and silent.
+            // A named session outlives the command, so its groups can be left collapsed — unless
+            // the step failed on its environment, where the tail cannot reach the browser either.
             chrome_groups::collapse_own_groups(&cli, &s.name).await;
         }
     }
-    // The call is over: its in-flight mark goes, so a sweep may now close the session on
-    // the ordinary clock. A forgotten session has nothing to clear.
+    // The call is over: its in-flight mark goes, so a sweep may close the session now.
     if let Some(s) = outcome.session.as_ref() {
         cli_sessions::note_end(&s.name);
     }
     outcome.envelope.kind.exit_code()
 }
 
-/// The session this call runs in, resolved once for the interrupt path and the action
-/// alike; only a browser-driving action owns a throwaway session.
+/// The session this call runs in, resolved once for the interrupt path and the action.
 fn call_session(invocation: &Invocation, keep: bool) -> CliSession {
     let (name, ephemeral) = resolve_session(invocation.session.as_deref());
     CliSession {
@@ -660,8 +597,7 @@ fn call_session(invocation: &Invocation, keep: bool) -> CliSession {
     }
 }
 
-/// What `dispatch` produced: the envelope, the session it ran in (for the close and
-/// collapse tails), whether this call set `--keep`, and whether the tab tail ran.
+/// What `dispatch` produced: the envelope, the session, whether `--keep` was set, tab tail.
 struct DispatchOutcome {
     envelope: OutEnvelope,
     session: Option<CliSession>,
@@ -681,8 +617,7 @@ impl DispatchOutcome {
     }
 }
 
-/// The wait an action's own call races against: an interrupt ends the CLI, whose
-/// throwaway session must be closed first. Resolves to the `128+signal` exit code.
+/// The wait an action's call races against: an interrupt ends the CLI, exit `128+signal`.
 async fn wait_for_interruption() -> i32 {
     #[cfg(unix)]
     {
@@ -707,9 +642,8 @@ async fn wait_for_interruption() -> i32 {
     }
 }
 
-/// An interrupted call still closes the throwaway session it created (a named one is
-/// not its to close), then exits `128+signal`; a second interruption ends the process
-/// at once instead of waiting the close out. Unmaterialized records are dropped.
+/// An interrupted call still closes the throwaway session it created, then exits `128+signal`; a
+/// second interruption ends the process at once. Unmaterialized records drop.
 async fn close_throwaway_then_exit(session: &CliSession, code: i32) -> ! {
     if session.ephemeral && CHROME_USE_SPAWNED.load(Ordering::Relaxed) {
         CHROME_USE_LEFTOVER_PIPES.store(false, Ordering::Relaxed);
@@ -718,20 +652,17 @@ async fn close_throwaway_then_exit(session: &CliSession, code: i32) -> ! {
         cli_sessions::forget(&session.name);
         crate::chrome::profile::forget(&session.name);
     }
-    // The process is going: its mark must not outlive it (a sweep calls a dead pid's mark
-    // stale); a named session stays alive on the ordinary clock.
+    // The process is going: its mark must not outlive it; a named session stays on its clock.
     cli_sessions::note_end(&session.name);
     std::process::exit(code);
 }
 
-/// Whether this call's record describes a session that reached the browser: no record
-/// was created, or a session-scoped step of this call was attempted.
+/// Whether this call's record describes a session that reached the browser.
 fn record_materialized() -> bool {
     !SESSION_RECORD_CREATED.load(Ordering::Relaxed) || CHROME_USE_SPAWNED.load(Ordering::Relaxed)
 }
 
-/// [`close_ephemeral`], abandoned when a second interruption arrives: an answered call
-/// must not keep the process alive for its bound. `true` when it completed.
+/// [`close_ephemeral`], abandoned on a second interruption. `true` when it completed.
 async fn close_ephemeral_unless_interrupted(name: &str) -> bool {
     tokio::select! {
         () = close_ephemeral(name) => true,
@@ -739,22 +670,19 @@ async fn close_ephemeral_unless_interrupted(name: &str) -> bool {
     }
 }
 
-/// The flags `word` declares — the same rows its help prints. The session-wide flags are not
-/// here: [`global_refusal_for`] carries that decision.
+/// The flags `word` declares — the same rows its help prints; session-wide flags are not here.
 fn declared_flags(word: &str) -> &'static [CliFlag] {
     actions::desc(word)
         .and_then(|d| d.cli.as_ref())
         .map_or(&[], |c| c.declared.as_slice())
 }
 
-/// The phrase naming the actions that refuse the session-wide flags, or `None` when `word` takes
-/// them.
+/// The phrase naming the actions that refuse the session-wide flags, or `None`.
 fn global_refusal_for(word: &str) -> Option<&'static str> {
     actions::desc(word)?.cli.as_ref()?.global_refusal
 }
 
-/// Parse one command line into the action invocation, the global `--keep` request (which needs a
-/// session name and is applied when the call resolves its session) and the optional `--profile`.
+/// Parse one command line into the invocation, the global `--keep` request and `--profile`.
 fn parse_invocation(args: &[String]) -> Result<(Invocation, bool, Option<String>), String> {
     let GlobalFlags {
         session,
@@ -767,8 +695,7 @@ fn parse_invocation(args: &[String]) -> Result<(Invocation, bool, Option<String>
         .ok_or_else(|| "no action given".to_string())?;
     let rest = &remaining[1..];
     let allowed: Vec<&CliFlag> = declared_flags(action_word).iter().collect();
-    // The one declaration decision on which actions take the session-wide flags; only the flags
-    // this call actually supplied are named.
+    // The one declaration deciding which actions take the session-wide flags.
     if let Some(phrase) = global_refusal_for(action_word) {
         let supplied: Vec<&str> = [
             session.as_ref().map(|_| "--session"),
@@ -819,7 +746,7 @@ fn parse_invocation(args: &[String]) -> Result<(Invocation, bool, Option<String>
 }
 
 /// The global flags one command line carries, and the rest of the arguments with everything from
-/// `--` on kept verbatim. Named fields, so `--session` and `--profile` cannot be transposed.
+/// `--` on kept verbatim; named fields, so `--session` and `--profile` cannot be transposed.
 struct GlobalFlags {
     session: Option<String>,
     profile: Option<String>,
@@ -827,8 +754,7 @@ struct GlobalFlags {
     remaining: Vec<String>,
 }
 
-/// Pull the global `--session`, `--profile` (both last wins) and `--keep` out of anywhere before
-/// `--`, returning the rest with everything from `--` on kept verbatim.
+/// Pull `--session`, `--profile` (last wins) and `--keep` out of anywhere before `--`.
 fn extract_global_flags(args: &[String]) -> Result<GlobalFlags, String> {
     let mut session: Option<String> = None;
     let mut profile: Option<String> = None;
@@ -862,8 +788,7 @@ fn extract_global_flags(args: &[String]) -> Result<GlobalFlags, String> {
             let val = args
                 .get(i)
                 .ok_or_else(|| "missing value for --profile".to_string())?;
-            // An empty name is a request like any other: the profile module refuses it as a bad
-            // argument and lists the profiles, exactly as the tool does.
+            // An empty name is refused by the profile module as a bad argument.
             profile = Some(val.trim().to_string());
             i += 1;
         } else if let Some(val) = a.strip_prefix("--profile=") {
@@ -885,8 +810,8 @@ fn extract_global_flags(args: &[String]) -> Result<GlobalFlags, String> {
     })
 }
 
-/// Index and token of the first positional argument: skips `--session <name>` /
-/// `--profile <name>` (with their values), the `=` forms, and any other `-`-prefixed flag.
+/// Index and token of the first positional argument: skips `--session <name>` / `--profile <name>`
+/// (with their values), and any other `-`-prefixed flag.
 fn first_positional(args: &[String]) -> Option<(usize, &str)> {
     let mut i = 0;
     while i < args.len() {
@@ -902,8 +827,6 @@ fn first_positional(args: &[String]) -> Option<(usize, &str)> {
     None
 }
 
-/// The action word to put on a usage envelope — the first non-flag token when
-/// it is a recognized action, else `"usage"`.
 fn recognized_action(args: &[String]) -> String {
     match first_positional(args) {
         Some((_, a)) if actions::is_cli_action(a) => a.to_string(),
@@ -911,14 +834,12 @@ fn recognized_action(args: &[String]) -> String {
     }
 }
 
-/// Split action args into positionals and a `--flag` map (`--flag value` and
-/// `--flag=value`); `accepted` is the action's declaration deciding values.
+/// Split action args into positionals and a `--flag` map (`--flag value` and `--flag=value`);
+/// `accepted` is the action's declaration deciding values.
 fn parse_flags(args: &[String], accepted: &[&CliFlag]) -> Result<(Vec<String>, Flags), String> {
     parse_flags_impl(args, accepted, false)
 }
 
-/// [`parse_flags`] for fill/type: a single-dash token is literal positional text (they
-/// have no single-dash flags), so `fill '#q' -tail` needs no `--` shield.
 fn parse_flags_text(
     args: &[String],
     accepted: &[&CliFlag],
@@ -936,7 +857,6 @@ fn parse_flags_impl(
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        // `--` ends option parsing: the rest are positionals verbatim (dash-leading text).
         if a == "--" {
             positionals.extend(args[i + 1..].iter().cloned());
             break;
@@ -998,7 +918,6 @@ impl Flags {
 }
 
 fn parse_status(rest: &[String], allowed: &[&CliFlag]) -> Result<Invocation, String> {
-    // `status` declares no flag of its own, so anything flag-shaped here is refused.
     let (positionals, _) = parse_flags(rest, allowed)?;
     reject_extra_positionals(&positionals, 0)?;
     Ok(Invocation {
@@ -1080,10 +999,7 @@ fn parse_expect(
     })
 }
 
-/// chrome-use 1.5.101 selector-first expect grammar, validated against the safe
-/// allowlist: `<sel> <visible|hidden|present>`, `count <sel> <op> <n>`,
-/// `text|value <sel> <pred> <value>`, `attr <sel> <name> <pred> <value>`,
-/// `url <pred> <pattern>`; trailing payload words join with spaces.
+/// chrome-use 1.5.101 selector-first expect grammar, validated against the safe allowlist.
 #[expect(clippy::too_many_lines)]
 fn parse_expect_cond(ps: &[String]) -> Result<ExpectCond, String> {
     let usage = "expect <selector> <visible|hidden|present> | count <sel> <op> <n> | text|value <sel> <equals|contains|matches> <value> | attr <sel> <name> <pred> <value> | url <pred> <pattern>";
@@ -1336,8 +1252,7 @@ fn parse_press(
     })
 }
 
-/// `upload <selector> <path...>` — the paths are resolved at dispatch against this
-/// command's directory, so a bad path reports why it failed, not a shape error.
+/// `upload <selector> <path...>`; paths stay unresolved until dispatch, so a bad one says why.
 fn parse_upload(
     session: Option<&str>,
     rest: &[String],
@@ -1363,8 +1278,7 @@ fn parse_upload(
     })
 }
 
-/// `screenshot [--output-dir <dir>]` — the destination is resolved at dispatch
-/// ([`crate::cli::resolve_output_dir`]): existing, the caller's own, never overwritten.
+/// `screenshot [--output-dir <dir>]`; the destination is resolved at dispatch, never overwritten.
 fn parse_screenshot(
     session: Option<&str>,
     rest: &[String],
@@ -1389,7 +1303,6 @@ fn parse_session(rest: &[String], allowed: &[&CliFlag]) -> Result<Invocation, St
             "unknown session subcommand '{sub}' (expected 'stop', 'status' or 'list')"
         ));
     }
-    // A flag scoped to one subcommand belongs to that subcommand alone.
     let accepted: Vec<&CliFlag> = allowed
         .iter()
         .copied()
@@ -1437,11 +1350,8 @@ fn reject_extra_positionals(positionals: &[String], expected: usize) -> Result<(
     Ok(())
 }
 
-/// The value of a forwarded `--timeout` — the deadline this verb IS given (`wait`,
-/// `expect`, `open`'s `--expect` wait), so chrome-use honours it in full. At or above
-/// [`CHROME_USE_OWN_BUDGET`] it is refused: chrome-use would run out of tolerance and
-/// its session-unresponsive verdict (losing the tabs) would replace the honest one.
-/// `None` when the user gave none (the verb's own default then applies).
+/// The value of a forwarded `--timeout` — the deadline this verb IS given. At or above
+/// [`CHROME_USE_OWN_BUDGET`] it is refused, since chrome-use would lose the session's tabs.
 fn parse_forwarded_timeout(flags: &Flags) -> Result<Option<Duration>, String> {
     let Some(secs) = parse_timeout_secs(flags)? else {
         return Ok(None);
@@ -1459,13 +1369,9 @@ fn parse_forwarded_timeout(flags: &Flags) -> Result<Option<Duration>, String> {
     Ok(Some(Duration::from_secs(secs)))
 }
 
-/// The value of a bound `--timeout` — every verb chrome-use takes no per-call deadline
-/// for (count, eval, extract, click, fill, type, press, upload). A bound below the clock
-/// the product declares to chrome-use ([`CHROME_USE_DECLARED_BUDGET`]) cannot be
-/// honoured and is refused rather than discarded; at or above it the call is never cut
-/// off below it, and above it only the product's own kill widens
-/// ([`StepClocks::tool_clock`]). No upper limit: the in-flight mark keeps the session
-/// alive for an hour.
+/// The value of a bound `--timeout` — for verbs chrome-use takes no per-call deadline for. Below
+/// [`CHROME_USE_DECLARED_BUDGET`] it is refused; above it only the product's kill widens. No upper
+/// limit: the in-flight mark keeps the session alive for an hour.
 fn parse_bound_timeout(flags: &Flags) -> Result<Option<Duration>, String> {
     let Some(secs) = parse_timeout_secs(flags)? else {
         return Ok(None);
@@ -1484,11 +1390,9 @@ fn parse_bound_timeout(flags: &Flags) -> Result<Option<Duration>, String> {
     Ok(Some(Duration::from_secs(secs)))
 }
 
-/// The user's own `--timeout` in seconds, or `None`: the one parser behind
-/// [`parse_forwarded_timeout`] and [`parse_bound_timeout`]. There is no per-step default
-/// — the declared clock is [`CHROME_USE_DECLARED_BUDGET`] unless the verb forwards a
-/// deadline (`wait`/`expect`), and `wait`/`expect`/`open` apply their own default at
-/// their parse site.
+/// The user's own `--timeout` in seconds, or `None`: one parser behind both forms. There is no
+/// per-step default — the declared clock is [`CHROME_USE_DECLARED_BUDGET`] unless the verb
+/// forwards a deadline, and `wait`/`expect`/`open` apply their own default at their parse site.
 fn parse_timeout_secs(flags: &Flags) -> Result<Option<u64>, String> {
     match flags.value("timeout") {
         Some(v) => {
@@ -1517,8 +1421,8 @@ fn parse_limit_flag(flags: &Flags) -> Result<Option<usize>, String> {
 }
 
 /// Resolve the session name and whether it is ephemeral: a named `--session` becomes
-/// `mahbot-chrome-<name>` (idempotent); no flag yields an ephemeral
-/// `mahbot-chrome-ephemeral-<suffix>`. The value is validated at extraction.
+/// `mahbot-chrome-<name>` (idempotent), no flag an ephemeral
+/// `mahbot-chrome-ephemeral-<suffix>`; the value is validated at extraction.
 fn resolve_session(flag: Option<&str>) -> (String, bool) {
     match flag {
         Some(name) => (physical_session_name(name), false),
@@ -1528,11 +1432,10 @@ fn resolve_session(flag: Option<&str>) -> (String, bool) {
         ),
     }
 }
-/// Validate a caller-supplied session name. It becomes part of a command recipe the
-/// agent is told to run (`session stop <name> --force` in a leftover note), so it is
-/// restricted to chrome-use's own alphabet (`validation::is_valid_session_name`:
-/// alphanumerics, '-' and '_'). A '.' is refused because chrome-use refuses it on
-/// `session stop`, leaving a session neither cleared by hand nor recovered.
+/// Validate a caller-supplied session name against chrome-use's own alphabet. It becomes part of a
+/// command recipe the agent is told to run (`session stop <name> --force`), so only letters,
+/// digits, '-' and '_' pass; a '.' cannot be stopped, leaving a session neither cleared nor
+/// recovered.
 fn validate_session_name(name: &str) -> Result<(), String> {
     let plain = !name.is_empty()
         && name
@@ -1547,9 +1450,6 @@ fn validate_session_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// Resolve a session name for a session-word subcommand: a bare name is prefixed like
-/// `--session`, while another agent's protected namespace passes through as-is (status may probe
-/// protected sessions read-only; only stop gates on `--force`).
 fn resolve_session_target(name: &str) -> String {
     if is_protected_session(name) {
         return name.to_string();
@@ -1557,7 +1457,6 @@ fn resolve_session_target(name: &str) -> String {
     physical_session_name(name)
 }
 
-/// `session stop` gating on top of [`resolve_session_target`].
 fn resolve_stop_target(name: &str, force: bool) -> Result<String, String> {
     let target = resolve_session_target(name);
     if !force && is_protected_session(&target) {
@@ -1568,9 +1467,8 @@ fn resolve_stop_target(name: &str, force: bool) -> Result<String, String> {
     Ok(target)
 }
 
-/// The caller-operand checks the pre-action arm runs BEFORE the readiness gate, so a
-/// usage error is never buried under an environment refusal: `open`'s URL and
-/// `--expect`, an attach's paths, a capture's destination. Each verb re-runs them.
+/// The caller-operand checks the pre-action arm runs BEFORE the readiness gate, so a usage error is
+/// never buried under an environment refusal; each verb re-runs them.
 fn validate_action_args(action: &Action) -> Option<OutEnvelope> {
     match action {
         Action::Open { url, expect, .. } => open_args(url, expect.as_deref()).err(),
@@ -1593,8 +1491,6 @@ fn validate_action_args(action: &Action) -> Option<OutEnvelope> {
     }
 }
 
-/// Resolve an attach's paths against this command's directory — run by the pre-flight
-/// (before any environment probe) and again by the verb itself.
 fn resolve_upload_files(files: &[String]) -> Result<Vec<std::path::PathBuf>, (OutKind, String)> {
     let cwd = std::env::current_dir().map_err(|e| {
         (
@@ -1611,8 +1507,6 @@ fn resolve_upload_files(files: &[String]) -> Result<Vec<std::path::PathBuf>, (Ou
         .collect()
 }
 
-/// One parsed call: the verbs that run in no session are answered as they are; every
-/// other action drives the browser in the call's session via [`run_action`].
 async fn dispatch(
     invocation: &Invocation,
     session: &CliSession,
@@ -1621,7 +1515,6 @@ async fn dispatch(
     if invocation.action.runs_in_session() {
         run_action(&invocation.action, session, requested_profile).await
     } else {
-        // Still clocked for their envelope; none opens a page, so no tab report is kept.
         let started = Instant::now();
         let (mut env, _) = execute(&invocation.action, &session.name).await;
         stamp_elapsed(&mut env, started);
@@ -1629,52 +1522,33 @@ async fn dispatch(
     }
 }
 
-/// One action that drives the browser in its session: the pre-flight, the record of
-/// this call's use, the step, and the envelope's post-step facts. `elapsed_ms` covers
-/// the pre-flight, `open`'s baseline read and the step.
 async fn run_action(
     action: &Action,
     session: &CliSession,
     requested_profile: Option<&str>,
 ) -> DispatchOutcome {
-    // The action's own clock: every envelope it returns is stamped with it.
     let started = Instant::now();
     let (use_outcome, resolved_profile) =
         match preflight(action, session, requested_profile, started).await {
             Ok(outcome) => outcome,
             Err(refused) => return *refused,
         };
-    // The session exists from here on: chrome-use is handed the lifetime as its cleanup
-    // backstop, or the cleanup switched off for a kept one.
     set_group_cleanup_backstop(cli_sessions::backstop_ms(use_outcome.kept));
     CLI_STEP_KILLED_BY_CLOCK.store(false, Ordering::Relaxed);
-    // `open` names no tab in its reply, so the tabs the session already had are read
-    // before the step; an unreadable answer only costs the moving. The pre-flight already
-    // refused a step its own arguments reject, so no listing is spent on one.
+    // `open` names no tab in its reply, so the session's tabs are read before the step.
     let tabs_before = match action {
         Action::Open { .. } if !session.ephemeral => tabs_before_open(&session.name).await,
         _ => None,
     };
     let (mut env, opened_tab) = execute(action, &session.name).await;
-    // Read the kill attribution before ANY recovery: the probe's own steps cannot
-    // re-attribute this action's ending.
     let killed_by_clock = CLI_STEP_KILLED_BY_CLOCK.load(Ordering::Relaxed);
-    // The resolved session and the call's wall time ride every envelope ([`situate`]).
     situate(&mut env, &session.name, started);
-    // A process chrome-use left behind holding a step's output channel is a NOTE whatever
-    // the outcome, alongside `error`, never changing the kind or the exit code.
     if CHROME_USE_LEFTOVER_PIPES.load(Ordering::Relaxed) {
         surface_leftover_note(&mut env, &session.name);
     }
-    // A session that stopped answering is RECOVERED here — the one place the resolved name
-    // is in scope. It runs before the profile read and the group tail: a wedged session answers no
-    // listing, so either would spend its bound on a daemon about to be replaced.
+    // A session that stopped answering is RECOVERED here, before the profile read and tail.
     recover_session_wedge(&mut env, &session.name, !session.ephemeral, killed_by_clock).await;
-    // The profile that ACTUALLY served the call, from the helper's own report — never echoed
-    // from the request. A helper that reports another profile than the pinned one is the conflict
-    // refusal, not a quiet success. It is decided here but applied AFTER the group tail below, so
-    // the tab this step created still leaves chrome-use's group. A step that failed on its
-    // environment never reached the browser, so its report is not read.
+    // The profile that ACTUALLY served the call; another than the pinned one is the conflict.
     let conflict = if let Some(pinned) = resolved_profile.as_ref()
         && env.kind != OutKind::Environment
         && let Some(cli) = cli_path()
@@ -1698,9 +1572,9 @@ async fn run_action(
     } else {
         None
     };
-    // The tab this step created leaves chrome-use's group here, before the caller sees the
-    // result, and the session's groups are collapsed ([`chrome_groups`]). Best-effort and
-    // silent; a step with no established tab leaves it to the post-envelope tail.
+    // The tab this step created leaves chrome-use's group here, before the caller sees the result,
+    // and the session's groups are collapsed ([`chrome_groups`]). Best-effort and silent; a step
+    // with no established tab leaves it to the post-envelope tail.
     let opened = match (tabs_before.as_ref(), opened_tab.as_deref()) {
         (Some(before), _) => Some(Opened::Baseline(before)),
         (None, Some(tab)) => Some(Opened::Tab(tab)),
@@ -1712,7 +1586,6 @@ async fn run_action(
         chrome_groups::leave_command_line_tabs(cli, &session.name, opened).await;
     }
     if let Some(refused) = conflict {
-        // The conflict replaces the step's answer, not the facts around it.
         apply_profile_refusal(&mut env, &refused);
     }
     DispatchOutcome {
@@ -1723,15 +1596,13 @@ async fn run_action(
     }
 }
 
-/// The tabs the session held before an `open` step: its baseline. `None` when there is
-/// nothing to compare against (the browser would not answer, no helper).
+/// The tabs the session held before an `open` step; `None` when nothing can be compared.
 async fn tabs_before_open(session: &str) -> Option<std::collections::BTreeSet<i64>> {
     let cli = cli_path()?;
     chrome_groups::created_tabs(&cli, session).await
 }
 
-/// The chrome-use binary a step's group tail drives, when the step's session can be
-/// reached at all: a named session whose step ran and whose helper spawned.
+/// The chrome-use binary a step's group tail drives, when the session can be reached.
 fn tail_cli(env: &OutEnvelope, session: &CliSession) -> Option<std::path::PathBuf> {
     if env.kind == OutKind::Environment
         || !CHROME_USE_SPAWNED.load(Ordering::Relaxed)
@@ -1742,8 +1613,7 @@ fn tail_cli(env: &OutEnvelope, session: &CliSession) -> Option<std::path::PathBu
     cli_path()
 }
 
-/// Every action's own work in one place. `opened` is the tab a verb's reply named as one
-/// its page opened — the caller's own local, never process state.
+/// Every action's own work; `opened` is the tab the verb's reply named.
 async fn execute(action: &Action, name: &str) -> (OutEnvelope, Option<String>) {
     let mut opened = None;
     let env = match action {
@@ -1802,11 +1672,10 @@ async fn execute(action: &Action, name: &str) -> (OutEnvelope, Option<String>) {
     (env, opened)
 }
 
-/// The action's pre-flight: the pure argument checks, the keep contract, the helper's
-/// presence, this call's record of use, the profile resolution/bring-up and the readiness gate.
-/// An `Err` is the refusal envelope; the argument and keep refusals come before anything is
-/// recorded. The outcome is boxed because `preserve_order` grows every `serde_json::Value` it
-/// carries, which put it past the size clippy accepts in a `Result`'s error.
+/// The action's pre-flight: argument checks, the keep contract, the helper's presence, this call's
+/// record of use, the profile bring-up and the readiness gate; `Err` is the refusal, boxed because
+/// `preserve_order` grows every `Value` it carries. The argument and keep refusals come before
+/// anything is recorded.
 async fn preflight(
     action: &Action,
     session: &CliSession,
@@ -1820,14 +1689,10 @@ async fn preflight(
     Box<DispatchOutcome>,
 > {
     let name = session.name.as_str();
-    // A malformed URL or `--expect` selector is a usage error whatever the environment, so
-    // it is answered without a readiness probe that would bury it.
     if let Some(mut refused) = validate_action_args(action) {
         situate(&mut refused, name, started);
         return Err(Box::new(DispatchOutcome::plain(refused)));
     }
-    // A session's lifetime contract is fixed at creation: `--keep` on an existing unmarked
-    // session is a usage error, answered before any environment probe.
     let recorded = match cli_sessions::check_keep(name, session.keep) {
         Ok(recorded) => recorded,
         Err(error) => {
@@ -1840,10 +1705,7 @@ async fn preflight(
             )));
         }
     };
-    // The pre-action gate: no action is dispatched until the connection to the owner's REAL
-    // browser is established, so work never lands in a browser chrome-use launched itself.
-    // The probe/cleanup verbs are answered before it. A missing helper is checked BEFORE the
-    // gate, so it reports its own precise refusal rather than the long readiness one.
+    // The pre-action gate: nothing is dispatched until the owner's REAL browser is connected.
     let Some(path) = cli_path() else {
         return Err(Box::new(refusal(
             action,
@@ -1853,9 +1715,7 @@ async fn preflight(
             started,
         )));
     };
-    // `--keep` on an unseen session creates only if chrome-use is not already running it:
-    // one predating the record keeps the idle cleanup its daemon started with. This is a usage
-    // check, answered before the profile is resolved or anything is launched.
+    // `--keep` on an unseen session creates only if chrome-use is not already running it.
     if session.keep && !recorded && session_running(&path, name).await {
         return Err(Box::new(refusal(
             action,
@@ -1865,9 +1725,7 @@ async fn preflight(
             started,
         )));
     }
-    // This call's use restarts the lifetime, applies `--keep` and adds the in-flight mark BEFORE
-    // the profile bring-up: a sweep must not close the session while a profile is being started,
-    // which can take the bring-up's whole bound.
+    // This call's use restarts the lifetime, applies `--keep` and marks it in-flight first.
     let use_outcome = match cli_sessions::note_use(name, session.keep) {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -1881,10 +1739,9 @@ async fn preflight(
         }
     };
     SESSION_RECORD_CREATED.store(use_outcome.created, Ordering::Relaxed);
-    // The profile is resolved, refused and brought up BEFORE the readiness gate: a bad name must
-    // be a bad argument (nothing opened, nothing launched), and a named profile must not be
-    // refused by a profile-blind preflight. The session's pin is read once here and handed to
-    // `prepare`, which refuses a damaged record only for a call that named a profile.
+    // The profile is brought up BEFORE the readiness gate, so a bad name is a bad argument. The
+    // session's pin is read once here and handed to `prepare`, which refuses a damaged record only
+    // for a call that named a profile.
     let resolved = crate::chrome::profile::prepare(
         &path,
         name,
@@ -1897,8 +1754,7 @@ async fn preflight(
     let resolved = match resolved {
         Ok(profile) => profile,
         Err(refused) => {
-            // No step: the mark goes, and a record this call created is dropped as every
-            // unmaterialized tail does.
+            // No step: the mark goes and an unmaterialized record is dropped.
             if use_outcome.created {
                 cli_sessions::forget(name);
             } else {
@@ -1914,9 +1770,7 @@ async fn preflight(
             )));
         }
     };
-    // A named profile was brought up above, so the profile-blind relay gate is skipped: it would
-    // refuse a working named profile because ANOTHER profile is not connected, and its recovery
-    // restarts every session's daemon.
+    // A named profile was brought up, so the profile-blind relay gate is skipped.
     if resolved.is_none()
         && let Err(why) = ensure_ready_for_actions().await
     {
@@ -1937,9 +1791,7 @@ async fn preflight(
     Ok((use_outcome, resolved))
 }
 
-/// An action's refusal envelope: printed on stderr, carrying the resolved session (so a
-/// swallowed or defaulted `--session` is observable), the action's own clock and, for a profile
-/// conflict, the profile the tab is actually in.
+/// An action's refusal envelope: printed on stderr with the resolved session.
 fn refusal(
     action: &Action,
     name: &str,
@@ -1950,9 +1802,7 @@ fn refusal(
     refusal_envelope(action, name, kind, error, started, None)
 }
 
-/// Replace a step's answer with a profile conflict: the envelope keeps the facts about the CALL
-/// (session, wall time, a leftover note) and the profile the tab is in, and drops the step's own
-/// answer — that answer came from the wrong profile.
+/// Replace a step's answer with a profile conflict, keeping the CALL's facts.
 fn apply_profile_refusal(env: &mut OutEnvelope, refused: &crate::chrome::profile::Refusal) {
     eprintln!("mahbot chrome: {}", refused.message());
     if let Some(payload) = env.payload.as_object_mut() {
@@ -1983,16 +1833,13 @@ fn refusal_envelope(
     DispatchOutcome::plain(env)
 }
 
-/// The facts every action's envelope carries: the resolved session (so a defaulted
-/// `--session` is observable) and the wall time; `timeout_ms` stays separate.
+/// The facts every action's envelope carries: the resolved session and the wall time.
 fn situate(env: &mut OutEnvelope, name: &str, started: Instant) {
     surface_session(env, name);
     stamp_elapsed(env, started);
 }
 
-/// Insert the leftover-helper note as a top-level field. It carries a `session stop`
-/// recipe, so it names the session the way a person writes it
-/// ([`cli_sessions::display_name`]) — which `session stop` resolves.
+/// Insert the leftover-helper note as a top-level field.
 fn surface_leftover_note(env: &mut OutEnvelope, name: &str) {
     if let Some(obj) = env.payload.as_object_mut() {
         let name = cli_sessions::display_name(name);
@@ -2000,8 +1847,7 @@ fn surface_leftover_note(env: &mut OutEnvelope, name: &str) {
     }
 }
 
-/// Insert the profile that actually served the call as top-level envelope fields. It is the
-/// helper's own report, never echoed from the request, and it carries no e-mail address.
+/// Insert the profile that actually served the call.
 fn surface_profile(env: &mut OutEnvelope, profile: &crate::chrome::profile::Profile) {
     if let Some(obj) = env.payload.as_object_mut() {
         obj.insert("profile".into(), json!(profile.display));
@@ -2009,37 +1855,29 @@ fn surface_profile(env: &mut OutEnvelope, profile: &crate::chrome::profile::Prof
     }
 }
 
-/// Insert the session's name as a top-level envelope field: the name a person reads
-/// ([`cli_sessions::display_name`]), never the record's own key.
+/// Insert the session's name as a person reads it.
 fn surface_session(env: &mut OutEnvelope, name: &str) {
     if let Some(obj) = env.payload.as_object_mut() {
         obj.insert("session".into(), json!(cli_sessions::display_name(name)));
     }
 }
 
-/// Stamp one action envelope with how long the call took, from the instant its clock
-/// started: every envelope of an action that RAN carries it, because a duration is a
-/// fact about the call. The one exception is a usage refusal of a command line that
-/// never parsed ([`run_cli`]).
+/// Stamp one action envelope with how long the call took; a usage refusal has none.
 fn stamp_elapsed(env: &mut OutEnvelope, started: Instant) {
     if let Some(obj) = env.payload.as_object_mut() {
         obj.insert("elapsed_ms".into(), json!(started.elapsed().as_millis()));
     }
 }
 
-/// The clocks one CLI step runs to. The two-clock rule is
-/// [the chrome policy](crate::chrome)'s; each constructor states which shape a step of
-/// this surface takes. A product kill reports its own `kill` as `timeout_ms`.
+/// The clocks one CLI step runs to; the rule is [the chrome policy](crate::chrome)'s.
 #[derive(Debug, Clone, Copy)]
 struct StepClocks {
     call: ChromeCallClocks,
-    /// Whether chrome-use's own relay self-heal may run inside this step.
     recovery: CliRecovery,
 }
 
 impl StepClocks {
-    /// Assemble a step's clocks once for the step — the derived pair plus that same
-    /// binding, so a step's kill and the policy it spawns with can never disagree.
+    /// Assemble a step's clocks once, so its kill and the policy it spawns with agree.
     fn of(declared: Option<Duration>, recovery: CliRecovery) -> Self {
         Self {
             call: clocks(declared, recovery),
@@ -2047,17 +1885,14 @@ impl StepClocks {
         }
     }
 
-    /// `wait`/`expect`: the step forwards its declared deadline as `--timeout`, which
-    /// chrome-use honours in full, so that value IS the chrome-side clock.
+    /// `wait`/`expect`: the forwarded deadline IS the chrome-side clock.
     fn forwarded(deadline: Duration) -> Self {
         Self::of(Some(deadline), CliRecovery::Allowed)
     }
 
-    /// Every other agent-facing verb (click, count, eval, extract, fill, type, press,
-    /// upload): no `--timeout` chrome-use honours is forwarded, so
-    /// [`CHROME_USE_DECLARED_BUDGET`] is the clock it is given. `own_bound` is the caller's
-    /// `--timeout`, accepted only at or above that clock; a larger one widens the kill
-    /// alone, since declaring it to chrome-use would make it fail as a wedged session.
+    /// Every other agent-facing verb: no `--timeout` chrome-use honours is forwarded, so
+    /// [`CHROME_USE_DECLARED_BUDGET`] is the clock it is given; `own_bound` is the caller's
+    /// `--timeout`, accepted only at or above that clock.
     fn tool_clock(own_bound: Option<Duration>) -> Self {
         let recovery = CliRecovery::Allowed;
         let bound = own_bound.unwrap_or(CHROME_USE_DECLARED_BUDGET);
@@ -2070,18 +1905,17 @@ impl StepClocks {
         }
     }
 
-    /// The composite operation's OWN step (`open`'s navigation): chrome-use runs it to its
-    /// own tolerance, so the declared clock is [`CHROME_USE_DECLARED_BUDGET`] and the kill
-    /// rides [`crate::chrome::kill_bound`] above it — the operation may outlive `--timeout`.
+    /// The composite operation's OWN step (`open`'s navigation): chrome-use runs it to its own
+    /// tolerance, so the declared clock is [`CHROME_USE_DECLARED_BUDGET`] and the kill rides
+    /// [`crate::chrome::kill_bound`] above it.
     fn operation() -> Self {
         Self::of(None, CliRecovery::Allowed)
     }
 
-    /// A step of an operation the product bounds itself: `bound` is the product-side budget,
-    /// `chrome_side` the clock declared to chrome-use. A probe in all but name (see the
-    /// [chrome policy](crate::chrome)): the relay self-heal is suppressed and the kill rides
-    /// [`KILL_SLACK`] above `bound`, so a product bound ends it, never chrome-use's verdict.
-    /// Its failure never fails the operation.
+    /// A step the product bounds itself: `bound` is the product-side budget, `chrome_side` the
+    /// clock declared to chrome-use; the relay self-heal is suppressed and the kill rides
+    /// [`KILL_SLACK`] above `bound`, so a product bound ends it. Its failure never fails the
+    /// operation.
     fn bounded(chrome_side: Duration, bound: Duration) -> Self {
         let recovery = CliRecovery::Suppressed;
         Self {
@@ -2093,9 +1927,8 @@ impl StepClocks {
         }
     }
 
-    /// The product's own probe (`session stop`, `session status`): `bound` IS the kill and
-    /// [`probe_clocks`] declares it to chrome-use (capped at [`CHROME_USE_DECLARED_BUDGET`]);
-    /// the relay self-heal is suppressed — the documented exception.
+    /// The product's own probe (`session stop`, `session status`): `bound` IS the kill, and the
+    /// relay self-heal is suppressed — the documented exception.
     fn probe(bound: Duration) -> Self {
         let recovery = CliRecovery::Suppressed;
         Self {
@@ -2106,9 +1939,9 @@ impl StepClocks {
 }
 
 /// Run one product-internal chrome-use step under `clocks` and classify its output: a probe, a
-/// settle, a capture or a recovery read. `session` scopes the call; `None` leaves it unscoped;
-/// `input` pipes a stdin payload. An internal step never opens an unfocused window for the pinned
-/// profile — only the caller's own action may ([`spawn_action_step`]).
+/// settle, a capture or a recovery read. `session` scopes the call, `None` leaving it unscoped;
+/// `input` pipes a stdin payload. It never opens an unfocused window for the pinned profile —
+/// only the caller's own action may ([`spawn_action_step`]).
 async fn spawn_step(
     path: &Path,
     args: &[&str],
@@ -2131,8 +1964,7 @@ async fn spawn_action_step(
     spawn_step_kind(path, args, session, clocks, ProfileWindow::Caller, input).await
 }
 
-/// The one spawn funnel: [`spawn_step`] and [`spawn_action_step`] differ only in whether the
-/// extension may open an unfocused window for the pinned profile.
+/// The one spawn funnel; the forms differ only in whether the extension may open a window.
 async fn spawn_step_kind(
     path: &Path,
     args: &[&str],
@@ -2141,16 +1973,13 @@ async fn spawn_step_kind(
     window: ProfileWindow,
     input: Option<&[u8]>,
 ) -> StepOutcome {
-    // A session-scoped spawn attempt may materialize the ephemeral session (a
-    // vanished-binary race still sets this; the close is then a harmless no-op).
+    // A session-scoped spawn attempt may materialize the ephemeral session.
     if session.is_some() {
         CHROME_USE_SPAWNED.store(true, Ordering::Relaxed);
     }
     let failed = |kind: OutKind, message: String| Err(StepFailure { kind, message });
-    // The session's pin rides EVERY session-scoped page call, internal ones included, so nothing
-    // re-binds the session to another profile behind the caller's back. Read per step rather than
-    // threaded through every action body: it is one small local file, read without the lock, and a
-    // process-wide copy could carry a pin another process has already dropped.
+    // The session's pin rides EVERY session-scoped page call, so nothing re-binds the session to
+    // another profile; read per step, since a process-wide copy could carry a dropped pin.
     let browser = crate::chrome::profile::browser_arg(args, session);
     match spawn_cli(CliSpawn {
         path,
@@ -2173,10 +2002,9 @@ async fn spawn_step_kind(
             "chrome-use CLI could not be spawned/found".to_string(),
         ),
         CliRun::TimedOut => {
-            // The product's own clock ended this step: wedge evidence only when the step's outcome
-            // IS the caller's verdict ([`CliRecovery::Allowed`]) and its kill rode above the clock
-            // chrome-use worked to — otherwise chrome-use did not answer its own deadline
-            // (see [`CLI_STEP_KILLED_BY_CLOCK`]).
+            // The product's clock ended this step: wedge evidence only when its outcome IS the
+            // caller's verdict and the kill rode above chrome-use's own clock — otherwise
+            // chrome-use did not answer its own deadline.
             if matches!(clocks.recovery, CliRecovery::Allowed)
                 && clocks.call.kill > clocks.call.chrome_side
             {
@@ -2188,8 +2016,7 @@ async fn spawn_step_kind(
             })
         }
         CliRun::Output(out) => {
-            // The child's exit decides the step; a process it left behind holding the
-            // output channel is recorded here as a NOTE, never a failure. OR-ed, not stored.
+            // The child's exit decides the step; a leftover holding the channel is a NOTE.
             CHROME_USE_LEFTOVER_PIPES.fetch_or(out.leftover_pipes, Ordering::Relaxed);
             classify_step_output(
                 args.first() == Some(&"expect"),
@@ -2204,11 +2031,10 @@ async fn spawn_step_kind(
     }
 }
 
-/// Classify one chrome-use output into a step outcome. `expect` is the one action whose
-/// envelope can succeed on a non-zero exit (the verdict rides in `data`), so there — and
-/// nowhere else — envelope-success is trusted over the code. `truncated` names an answer
-/// the product cut off; `profile` is `Some` when this step carried a session profile pin, so a
-/// profile diagnostic is rewritten and classified and a profile-blind step is not.
+/// Classify one chrome-use output into a step outcome. `expect` is the one action whose envelope
+/// can succeed on a non-zero exit, so there envelope-success is trusted over the code. `truncated`
+/// names an answer the product cut off; `profile` is `Some` when the step carried a session profile
+/// pin, so a profile diagnostic is rewritten and a profile-blind step is not.
 fn classify_step_output(
     expect_style: bool,
     truncated: bool,
@@ -2239,9 +2065,7 @@ fn classify_step_output(
             Some(resp) => classified(resp),
             None if truncated => failed(OutKind::Error, truncated_output_error()),
             None => {
-                // The stderr fallback can carry a timeout phrasing plus the canned hint
-                // (chrome-use prints diagnostics there when stdout is non-JSON), so it is
-                // classified like stdout's.
+                // The stderr fallback can carry a timeout phrasing plus the canned hint.
                 let (kind, message) = classify_call_failure(None, &fallback(), profile);
                 failed(kind, message)
             }
@@ -2263,10 +2087,10 @@ fn classify_step_output(
     }
 }
 
-/// A successful step whose envelope carries chrome-use's browser-replacement note is a
-/// plain failure: the command ran in a browser chrome-use launched ITSELF, so the page
-/// state the caller assumed is not there. [`OutKind::Environment`] (rc 2), and
-/// deliberately not the daemon-down path — only the real-browser connection was lost.
+/// A successful step carrying chrome-use's browser-replacement note is a plain failure: the command
+/// ran in a browser chrome-use launched ITSELF, so the page state is not there.
+/// [`OutKind::Environment`] (rc 2), deliberately not the daemon-down path — only the real-browser
+/// connection was lost.
 fn self_launched_failure(resp: &ChromeResponse) -> Option<StepFailure> {
     self_launched_browser_note(resp).map(|note| StepFailure {
         kind: OutKind::Environment,
@@ -2286,9 +2110,7 @@ fn fallback_step_message(status_code: Option<i32>, stderr: &str) -> String {
     }
 }
 
-/// The `out_env` kind contract: a kind emitted for a registered CLI action must be
-/// declared in that action's kind list, so help cannot drift. Pure, so it is testable in
-/// every profile; the `"usage"` pseudo-action is exempt.
+/// The `out_env` kind contract: a kind emitted for a CLI action must be in its kind list.
 fn kind_contract_holds(action: &str, kind: OutKind) -> bool {
     match actions::desc(action) {
         None => true,
@@ -2311,9 +2133,7 @@ fn out_env(action: &str, ok: bool, kind: OutKind, payload: Value) -> OutEnvelope
     }
 }
 
-/// Resolve the chrome-use CLI path, or build the environment-failure envelope. Only the
-/// product's own copy is resolved ([`crate::tools::chrome_daemon::cli_path`]), never one
-/// on the owner's PATH, so a foreign copy is never run.
+/// Resolve the chrome-use CLI path — only the product's own copy, never one on PATH.
 fn require_cli(
     action: &str,
     request: serde_json::Map<String, Value>,
@@ -2325,8 +2145,7 @@ fn require_cli(
     })
 }
 
-/// The request fields an action reports when its own envelope cannot be built. Pairs make
-/// the payload an object by construction, so a refusal loses neither half.
+/// The request fields an action reports when its own envelope cannot be built.
 fn request(
     fields: impl IntoIterator<Item = (&'static str, Value)>,
 ) -> serde_json::Map<String, Value> {
@@ -2336,13 +2155,10 @@ fn request(
         .collect()
 }
 
-/// `status` — pure preflight: the readiness report and RAW probes only (never the verbs
-/// and the gate that recover). It states the `verdict` the report amounts to: `ready`
-/// (rc 0), `blocked` (rc 2 — a fact established the connection cannot work), `not-proven`
-/// (rc 0 — nothing established, and the gate would still dispatch).
+/// `status` — pure preflight: the readiness report and RAW probes only. `verdict` is `ready` (rc
+/// 0), `blocked` (rc 2) or `not-proven` (rc 0).
 async fn status() -> OutEnvelope {
-    // One `--version` spawn in the happy path: a parsed version proves the CLI is
-    // available; `cli_probe` only re-runs to classify WHY it didn't.
+    // One `--version` spawn in the happy path; `cli_probe` only re-runs to classify why not.
     let (chrome_use, version_ok) = match cli_version().await {
         Some(v) => (v.to_string(), true),
         None => match cli_path() {
@@ -2354,8 +2170,7 @@ async fn status() -> OutEnvelope {
             },
         },
     };
-    // One bounded, daemon-free readiness snapshot (cached for HEALTH_TTL), every fact
-    // tri-state, the display fact included.
+    // One bounded, daemon-free readiness snapshot (cached for HEALTH_TTL).
     let readiness = readiness().await;
 
     let mut payload = serde_json::Map::new();
@@ -2367,8 +2182,7 @@ async fn status() -> OutEnvelope {
         "ready_for_actions".into(),
         json!(readiness.ready_for_actions()),
     );
-    // The three-way state in one word, so a machine read does not infer it from the report
-    // text: `ready` is PROVEN, `blocked` ruled out, `not-proven` neither.
+    // The three-way state in one word: `ready` is PROVEN, `blocked` ruled out.
     payload.insert(
         "verdict".into(),
         json!(if readiness.ready_for_actions() {
@@ -2384,9 +2198,8 @@ async fn status() -> OutEnvelope {
     if readiness.ready_for_actions() {
         return out_env("status", true, OutKind::Ok, Value::Object(payload));
     }
-    // Three states, mirroring the pre-action gate. A CLI that cannot state its version, and a
-    // fact RULING the connection out, are environment failures; a snapshot that established
-    // nothing is a reporting gap, not a broken environment.
+    // Three states, mirroring the pre-action gate: no version or a ruling-out fact is an
+    // environment failure; a snapshot that established nothing is a reporting gap.
     let error = if !version_ok {
         Some(format!(
             "chrome-use CLI: {chrome_use}. {}",
@@ -2410,8 +2223,7 @@ async fn status() -> OutEnvelope {
     )
 }
 
-/// The honest `error` text for a committed Chrome error page: the specific cause when a net
-/// error code was extracted, the generic reason otherwise.
+/// The honest `error` text for a committed Chrome error page.
 fn network_failure_error(code: Option<&str>) -> String {
     match code {
         Some(c) => {
@@ -2424,10 +2236,8 @@ fn network_failure_error(code: Option<&str>) -> String {
     }
 }
 
-/// The factual `error` text for a product-side deadline kill; `what` names the step. It
-/// says the PRODUCT's bound ended the call, never that chrome-use timed out, and on a step
-/// whose outcome is the caller's verdict it adds that the kill rode above the declared
-/// clock, so a truncated call is not mistaken for chrome-use's verdict.
+/// The factual `error` text for a product-side deadline kill; `what` names the step. It says the
+/// PRODUCT's bound ended the call, never that chrome-use timed out.
 fn deadline_error(chrome_side: Duration, kill: Duration, what: &str) -> String {
     let kill = kill.as_millis();
     if kill > chrome_side.as_millis() {
@@ -2448,8 +2258,7 @@ fn deadline_error(chrome_side: Duration, kill: Duration, what: &str) -> String {
     }
 }
 
-/// Post-navigation settle cap for `open`'s plain path: a best-effort
-/// `wait --load networkidle`, so the next step is not racing a settling SPA.
+/// Post-navigation settle cap for `open`'s plain path: a best-effort `wait --load networkidle`.
 const SETTLE_CAP: Duration = Duration::from_secs(10);
 
 /// Budget reserved for content capture, so the settle cannot drop the snapshot.
@@ -2458,16 +2267,15 @@ const CAPTURE_RESERVE: Duration = Duration::from_millis(2500);
 /// Below this a settle spawn is not worth its startup cost — skipped.
 const MIN_SETTLE_BUDGET: Duration = Duration::from_secs(1);
 
-/// Settle budget for `open`'s plain path: capped at [`SETTLE_CAP`], leaving
-/// [`CAPTURE_RESERVE`], `None` when the remainder is too small for both. Pure.
+/// Settle budget for `open`'s plain path: [`SETTLE_CAP`] minus [`CAPTURE_RESERVE`].
 fn settle_budget(remaining: Duration) -> Option<Duration> {
     let budget = remaining.saturating_sub(CAPTURE_RESERVE).min(SETTLE_CAP);
     (budget >= MIN_SETTLE_BUDGET).then_some(budget)
 }
 
-/// The pure argument checks of `open`, run by [`preflight`] (before the readiness gate)
-/// and by [`open`] itself: the URL must be one this product may navigate to, and
-/// `--expect` goes through the shared wait-target policy — both before navigating.
+/// The pure argument checks of `open`, run by [`preflight`] (before the readiness gate) and again
+/// by [`open`]: the URL must be one this product may navigate to, and `--expect` goes through the
+/// shared wait-target policy — both before navigating.
 fn open_args(url: &str, expect: Option<&str>) -> Result<Option<WaitTarget>, OutEnvelope> {
     if let Err(e) = crate::util::http::validate_url(url) {
         return Err(out_env(
@@ -2490,10 +2298,8 @@ fn open_args(url: &str, expect: Option<&str>) -> Result<Option<WaitTarget>, OutE
         })
 }
 
-/// `open` — navigate to `url`, optionally wait for `--expect` (redesign-aware via
-/// `--structural`), report the committed URL and best-effort attach the content. On the
-/// plain path a best-effort settle follows, capped at [`SETTLE_CAP`]. `timeout` bounds the
-/// waits the operation drives, NOT the navigation: the operation may outlive it.
+/// `open` — navigate to `url`, optionally wait for `--expect`, report the committed URL and
+/// best-effort attach the content. `timeout` bounds the waits it drives, NOT the navigation.
 #[expect(clippy::too_many_lines)]
 async fn open(
     url: &str,
@@ -2513,11 +2319,7 @@ async fn open(
 
     let started = Instant::now();
     let total = timeout + KILL_SLACK;
-    // The operation's own step: neither `timeout` nor `total` bounds the NAVIGATION —
-    // chrome-use runs it to the clock mahbot declares, and killing it on the operation's
-    // budget would lose chrome-use's own reason for the failure. The kill rides `kill_bound`
-    // above that budget; `total` (`timeout` plus the error-page slack) is the operation's own
-    // bookkeeping for the probe, the settle and the capture.
+    // The operation's own step: neither `timeout` nor `total` bounds the NAVIGATION.
     let operation = StepClocks::operation();
     let resp = match spawn_action_step(&path, &["open", url], Some(session), operation, None).await
     {
@@ -2542,9 +2344,7 @@ async fn open(
             }),
         );
     }
-    // One of the operation's best-effort sub-steps (the policy exception): reserved up to the
-    // 2 s slack so it runs even when the navigation spent the deadline, its kill riding that
-    // slack above it. One eval yields the error-page verdict and the net error code.
+    // A best-effort sub-step (the policy exception), reserved up to the 2 s slack.
     let probe_budget = total.saturating_sub(started.elapsed()).min(KILL_SLACK);
     if probe_budget >= Duration::from_millis(500)
         && let Ok(probe) = spawn_step(
@@ -2572,8 +2372,7 @@ async fn open(
     if let Some(target) = wait_for {
         let target_desc = target.describe();
         let mut payload = json!({ "url": final_url, "target": target_desc });
-        // A missed `--expect` after a committed navigation is a suspected redesign when
-        // `--structural` was declared, a plain timeout otherwise.
+        // A missed `--expect` after a commit: a suspected redesign when `--structural` is declared.
         let (timeout_kind, hint) = if structural {
             (
                 OutKind::Redesign,
@@ -2585,12 +2384,9 @@ async fn open(
                 "selector not found — may be structural change, empty region, or content-dependent",
             )
         };
-        // The wait's declared deadline is what REMAINS of the caller's `--timeout`, never the
-        // bookkeeping `total`, whose slack belongs to the error-page probe. A declaration at or
-        // above chrome-use's tolerance is already refused at parse time.
+        // The wait's deadline is what REMAINS of the caller's `--timeout`, never `total`.
         let wait_budget = timeout.saturating_sub(started.elapsed());
-        // No budget left for the wait (or its capture): the same timeout envelope, reporting the
-        // OPERATION's own budget, since no deadline was ever declared to chrome-use for it.
+        // No budget left for the wait: the timeout envelope, reporting the OPERATION's budget.
         if wait_budget < Duration::from_millis(250) {
             payload["timeout_ms"] = json!(timeout.as_millis());
             payload["error"] = json!(format!(
@@ -2604,14 +2400,12 @@ async fn open(
             payload["hint"] = json!(hint);
             return out_env("open", false, timeout_kind, payload);
         }
-        // The wait forwards its remaining budget as `--timeout`, so that IS the step's chrome-side
-        // clock, and its failure IS the caller's verdict: relay self-heal allowed.
+        // The wait forwards its remaining budget as `--timeout`: that IS its chrome-side clock.
         let wait_clocks = StepClocks::forwarded(wait_budget);
         let wargs = wait_args(&target, wait_budget.as_millis());
         let refs: Vec<&str> = wargs.iter().map(String::as_str).collect();
         let waited = spawn_step(&path, &refs, Some(session), wait_clocks, None).await;
-        // The page is open regardless of the wait outcome, so content rides on failure envelopes
-        // too — it is what diagnoses a redesign. Slow waits simply exhaust it.
+        // The page is open regardless, so content rides on failure envelopes too.
         let content =
             capture_open_content(&path, session, total.saturating_sub(started.elapsed())).await;
         if let Some(content) = content {
@@ -2620,16 +2414,14 @@ async fn open(
         return match waited {
             Ok(_) => out_env("open", true, OutKind::Ok, payload),
             Err(f) if f.kind == OutKind::Timeout => {
-                // chrome-use's verdict reports the deadline it was given; a product kill
-                // reports its own bound.
+                // chrome-use's verdict reports its deadline; a product kill its own bound.
                 let reported = if f.message.is_empty() {
                     wait_clocks.call.kill
                 } else {
                     wait_clocks.call.chrome_side
                 };
                 payload["timeout_ms"] = json!(reported.as_millis());
-                // The chrome-side message when chrome-use phrased it; a factual deadline
-                // text on a product kill.
+                // chrome-use's own phrasing, or a factual deadline text on a product kill.
                 if f.message.is_empty() {
                     payload["error"] = json!(deadline_error(
                         wait_clocks.call.chrome_side,
@@ -2645,11 +2437,10 @@ async fn open(
             Err(f) => f.envelope("open", payload, wait_clocks),
         };
     }
-    // Best-effort settle: heavy SPAs keep the network busy right after the navigation commits,
-    // so the next step would otherwise race a still-settling page. Raw argv (the `wait` action
-    // does not expose `--load`); its clock is the declared AGENT_BROWSER_DEFAULT_TIMEOUT and
-    // the product's own bound the remaining budget, so the kill rides `KILL_SLACK` above it.
-    // Discarded: a settle timeout never downgrades a committed navigation.
+    // Best-effort settle: heavy SPAs keep the network busy right after the navigation commits, so
+    // the next step would otherwise race a still-settling page. Its clock is the declared
+    // AGENT_BROWSER_DEFAULT_TIMEOUT, the product's own bound the remaining budget; a settle timeout
+    // never downgrades a committed navigation.
     if let Some(budget) = settle_budget(total.saturating_sub(started.elapsed())) {
         let _ = spawn_step(
             &path,
@@ -2660,9 +2451,7 @@ async fn open(
         )
         .await;
     }
-    // Content capture is best-effort and bounded: a failure, exhaustion or content-free page
-    // simply omits `content`, never downgrading a successful navigation. Its product bound is
-    // the remaining budget, the kill riding `KILL_SLACK` above it.
+    // Content capture is best-effort: a failure or content-free page simply omits `content`.
     let mut payload = json!({ "url": final_url });
     let budget = total.saturating_sub(started.elapsed());
     if let Some(content) = capture_open_content(&path, session, budget).await {
@@ -2671,10 +2460,8 @@ async fn open(
     out_env("open", true, OutKind::Ok, payload)
 }
 
-/// Best-effort compact page snapshot for the `open` envelope, the content form the
-/// interactive chrome tool surfaces: bounded ([`StepClocks::bounded`]), skipped under 500 ms,
-/// and a failed step or content-free page yields none. Byte-truncated so the single-line
-/// envelope stays valid (`TOOL_OUTPUT_BUDGET_BYTES`, plus its marker).
+/// Best-effort compact page snapshot for the `open` envelope, the form the interactive tool
+/// surfaces: bounded, skipped under 500 ms, byte-truncated so the envelope stays valid.
 async fn capture_open_content(path: &Path, session: &str, budget: Duration) -> Option<String> {
     if budget < Duration::from_millis(500) {
         return None;
@@ -2700,8 +2487,7 @@ async fn capture_open_content(path: &Path, session: &str, budget: Duration) -> O
     ))
 }
 
-/// Run the count-eval shim for `selector`, shared by `count` and the `extract` honest-empty
-/// gate: a step of the action that called it, so it runs to its clocks.
+/// The count-eval shim for `selector`, shared by `count` and the `extract` honest-empty gate.
 async fn count_via_eval(
     path: &Path,
     selector: &str,
@@ -2739,9 +2525,7 @@ async fn count(selector: &str, bound: Option<Duration>, session: &str) -> OutEnv
     }
 }
 
-/// `wait` — bounded wait for a safe [`WaitTarget`] (the numeric sleep form is rejected at
-/// parse). `--timeout` IS chrome-use's deadline, so its honest error surfaces at the declared
-/// clock; the kill rides the relay-recovery window above it.
+/// `wait` — bounded wait for a safe [`WaitTarget`]; `--timeout` IS chrome-use's deadline.
 async fn wait(target: &WaitTarget, timeout: Duration, session: &str) -> OutEnvelope {
     let base = request([("target", json!(target.describe()))]);
     let path = match require_cli("wait", base.clone()) {
@@ -2765,8 +2549,7 @@ async fn wait(target: &WaitTarget, timeout: Duration, session: &str) -> OutEnvel
     }
 }
 
-/// Map a parsed expect verdict to the envelope: pass → rc 0, deadline expiration →
-/// timeout, plain false → error.
+/// Map a parsed expect verdict to the envelope: pass → rc 0, deadline → timeout, else error.
 fn expect_envelope(condition: &str, outcome: ExpectOutcome) -> OutEnvelope {
     let mut payload = json!({ "condition": condition });
     if let Some(actual) = outcome.actual {
@@ -2790,8 +2573,7 @@ fn expect_envelope(condition: &str, outcome: ExpectOutcome) -> OutEnvelope {
     out_env("expect", false, kind, payload)
 }
 
-/// `expect` — assert a condition with a bounded wait. The envelope, not the exit code, is
-/// authoritative: a failed assertion arrives as `success:true` (see [`spawn_step`]).
+/// `expect` — assert a condition with a bounded wait; the envelope, not the exit code, counts.
 async fn expect(cond: &ExpectCond, timeout: Duration, session: &str) -> OutEnvelope {
     let condition = describe(cond);
     let base = request([("condition", json!(condition))]);
@@ -2820,8 +2602,7 @@ async fn expect(cond: &ExpectCond, timeout: Duration, session: &str) -> OutEnvel
     }
 }
 
-/// `eval` — run JS and emit the unwrapped result as a JSON value (number, string, object,
-/// or null).
+/// `eval` — run JS and emit the unwrapped result as a JSON value.
 async fn eval(js: &str, bound: Option<Duration>, session: &str) -> OutEnvelope {
     let path = match require_cli("eval", request([("js", json!(js))])) {
         Ok(p) => p,
@@ -2837,8 +2618,7 @@ async fn eval(js: &str, bound: Option<Duration>, session: &str) -> OutEnvelope {
     }
 }
 
-/// `extract` — schema-driven rows extraction, gated by a count so an empty region is
-/// reported honestly (rows-mode `extract` returns phantom rows on a 0 match).
+/// `extract` — schema-driven rows extraction, gated by a count so an empty region is honest.
 async fn extract(
     schema_file: &str,
     limit: Option<usize>,
@@ -2877,8 +2657,7 @@ async fn extract(
     };
 
     let clocks = StepClocks::tool_clock(bound);
-    // Honest-empty gate: when the rows selector matches 0, report empty without invoking
-    // chrome-use's phantom-row `extract`.
+    // Honest-empty gate: a 0-match selector reports empty without chrome-use's phantom rows.
     if let Some(rows_sel) = schema.get("rows").and_then(Value::as_str) {
         let count = count_via_eval(&path, rows_sel, session, clocks).await;
         match extract_gate(count) {
@@ -2895,8 +2674,7 @@ async fn extract(
         }
     }
 
-    // `--schema-file` is the installed chrome-use's own documented form; rows-mode answers
-    // `{extracted, count, origin, meta}`, single-object mode the bare object.
+    // `--schema-file` is the installed chrome-use's own documented form.
     let args = [
         "extract".to_string(),
         "--schema-file".to_string(),
@@ -2914,8 +2692,7 @@ async fn extract(
     }
 }
 
-/// `click` — click a selector, forwarding `--if-present` verbatim when set (chrome-use
-/// treats an `--if-present` miss as a no-op success).
+/// `click` — click a selector, forwarding `--if-present` (a miss is a no-op success).
 async fn click(
     selector: &str,
     if_present: bool,
@@ -2934,8 +2711,7 @@ async fn click(
     let clocks = StepClocks::tool_clock(bound);
     match spawn_action_step(&path, &refs, Some(session), clocks, None).await {
         Ok(resp) => {
-            // A page the click opens is reported by chrome-use (its reply names the tab); the tail
-            // takes it out of the group, which is why the id rides back with the envelope.
+            // A page the click opens is named in the reply, which is why the id rides back.
             let opened = resp
                 .data
                 .as_ref()
@@ -2954,8 +2730,7 @@ async fn click(
     }
 }
 
-/// Read this process's stdin to EOF for `fill --stdin`, capped so an oversized or
-/// accidental stream is a usage error, not a memory event.
+/// Read stdin to EOF for `fill --stdin`, capped so a runaway stream is a usage error.
 const STDIN_TEXT_CAP: usize = 10 * 1024 * 1024;
 async fn read_stdin_capped() -> Result<Vec<u8>, String> {
     use tokio::io::AsyncReadExt;
@@ -2979,10 +2754,10 @@ async fn read_stdin_capped() -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// The fill/type/press success handling, pure for tests: a success carrying chrome-use's
-/// degraded-success `warning` ([`chrome_use_warning`]) is kind error (rc 1) with the warning
-/// surfaced — the action may not have taken effect. A clean success emits kind ok. Browser
-/// replacement never reaches here ([`classify_step_output`] already failed it).
+/// The fill/type/press success handling, pure for tests: a degraded-success `warning`
+/// ([`chrome_use_warning`]) is kind error (rc 1) with the warning surfaced — the action may not
+/// have taken effect. Browser replacement never reaches here ([`classify_step_output`] already
+/// failed it).
 fn text_input_ok_envelope(action: &str, base: &Value, resp: ChromeResponse) -> OutEnvelope {
     let warning = chrome_use_warning(&resp);
     let mut payload = base.as_object().cloned().unwrap_or_default();
@@ -2996,8 +2771,7 @@ fn text_input_ok_envelope(action: &str, base: &Value, resp: ChromeResponse) -> O
     out_env(action, true, OutKind::Ok, Value::Object(payload))
 }
 
-/// `fill` — clear + verified fill. Exactly one text source (inline text, --file
-/// passthrough, or mahbot-piped --stdin).
+/// `fill` — clear + verified fill. Exactly one text source (inline, --file, --stdin).
 async fn fill(
     selector: &str,
     source: &TextInput,
@@ -3073,8 +2847,7 @@ async fn r#type(
     }
 }
 
-/// `press` — press a key at the focused element, optionally focusing `--selector` first
-/// (a no-op for non-focusable elements) and holding `--hold` ms before release.
+/// `press` — press a key at the focused element, optionally focusing `--selector` first.
 async fn press(
     key: &str,
     selector: Option<&str>,
@@ -3111,9 +2884,7 @@ async fn press(
     }
 }
 
-/// The delivery verdict a failed attach carries: a kill at the step's clock learned nothing,
-/// and a reported failure may have streamed part of a file — so neither claims the files
-/// are on the input.
+/// The delivery verdict a failed attach carries: it never claims the files are on the input.
 const ATTACH_INCOMPLETE_NOTE: &str =
     "the attach did not complete — treat the files as not attached";
 const DELIVERY_UNCONFIRMED_NOTE: &str =
@@ -3133,9 +2904,8 @@ fn upload_refusal(selector: &str, files: &[String], kind: OutKind, error: &str) 
     out_env("upload", false, kind, Value::Object(payload))
 }
 
-/// An attach's envelope from chrome-use's answer: the `uploaded`/`attached` counts, the
-/// absolute files read, and its `warning` verbatim when it could not confirm the input still
-/// holds them. A stated zero upload is the failure envelope.
+/// An attach's envelope from chrome-use's answer: the `uploaded`/`attached` counts and the absolute
+/// files read; a stated zero upload is the failure envelope.
 fn upload_ok_envelope(
     selector: &str,
     files: &[String],
@@ -3183,10 +2953,8 @@ fn upload_ok_envelope(
     out_env("upload", true, OutKind::Ok, Value::Object(payload))
 }
 
-/// `upload` — attach local files to the page's file input, the label that pairs with it, or
-/// the container holding it. Paths resolve against this command's directory and are handed
-/// to chrome-use absolute, which is what the result reports. A `warning` it raises is a
-/// degraded success, never a claim about the page's own validation.
+/// `upload` — attach local files to the page's file input, the label that pairs with it or the
+/// container holding it; paths resolve against this directory and are handed absolute.
 async fn upload(
     selector: &str,
     files: &[String],
@@ -3195,8 +2963,8 @@ async fn upload(
 ) -> OutEnvelope {
     let action = "upload";
     let base = upload_base(selector, files);
-    // The pre-flight has already refused a path the caller cannot read (usage,
-    // whatever the environment); this is the resolved list it hands chrome-use.
+    // The pre-flight has already refused a path the caller cannot read (usage, whatever the
+    // environment); this is the resolved list it hands chrome-use.
     let resolved = match resolve_upload_files(files) {
         Ok(resolved) => resolved,
         Err((kind, reason)) => return upload_refusal(selector, files, kind, &reason),
@@ -3205,8 +2973,8 @@ async fn upload(
         Ok(p) => p,
         Err(e) => return e,
     };
-    // Several files at a one-file input is a state a real selection can never
-    // produce: the page would see a FileList no user could have chosen.
+    // Several files at a one-file input is a state a real selection can never produce: the page
+    // would see a FileList no user could have chosen.
     let mut unchecked = false;
     match probe_one_file_target(&path, selector, resolved.len(), session).await {
         OneFileTarget::Refused(reason) => {
@@ -3233,8 +3001,8 @@ async fn upload(
     }
 }
 
-/// Ask the page the one-file question the files module puts to a several-file attach. It is
-/// the product's own bounded question, so it runs to [`DEFAULT_STEP_TIMEOUT`].
+/// Ask the page the one-file question the files module puts to a several-file attach. It is the
+/// product's own bounded question, so it runs to [`DEFAULT_STEP_TIMEOUT`].
 async fn probe_one_file_target(
     path: &Path,
     selector: &str,
@@ -3261,8 +3029,7 @@ async fn probe_one_file_target(
     )
 }
 
-/// A screenshot's reserved file: removed on every path that is not a reported capture —
-/// spawn failure, corrupt write, interrupted call. [`ReservedPicture::commit`] hands it over.
+/// A screenshot's reserved file: removed on every path that is not a reported capture.
 struct ReservedPicture {
     path: std::path::PathBuf,
     keep: bool,
@@ -3282,10 +3049,8 @@ impl Drop for ReservedPicture {
     }
 }
 
-/// `screenshot` — capture the visible page into a produced PNG. The destination is the
-/// caller's own directory ([`crate::cli::resolve_output_dir`]), resolved here, and the
-/// picture is written under a name nothing occupies yet. The result reports the absolute
-/// path written, in the platform's own spelling.
+/// `screenshot` — capture the visible page into a produced PNG, written under a name nothing
+/// occupies yet and reported by absolute path.
 async fn screenshot(output_dir: Option<&str>, session: &str) -> OutEnvelope {
     let action = "screenshot";
     let dir = match crate::cli::resolve_output_dir(output_dir) {
@@ -3311,8 +3076,8 @@ async fn screenshot(output_dir: Option<&str>, session: &str) -> OutEnvelope {
         }
     };
     drop(file);
-    // The reservation is removed on every path that does not become a reported capture —
-    // including a call interrupted mid-step, whose future is dropped here.
+    // The reservation is removed on every path that does not become a reported capture — including
+    // a call interrupted mid-step, whose future is dropped here.
     let picture = ReservedPicture {
         path: file_path.clone(),
         keep: false,
@@ -3346,13 +3111,12 @@ async fn screenshot(output_dir: Option<&str>, session: &str) -> OutEnvelope {
             payload.insert("width".into(), json!(width));
             payload.insert("height".into(), json!(height));
             payload.insert("bytes".into(), json!(bytes));
-            // The page the pixels came from: an unaddressed throwaway tab captures
-            // `about:blank`, and the caller must see that rather than trust success.
+            // The page the pixels came from: an unaddressed throwaway tab captures `about:blank`,
+            // and the caller must see that rather than trust success.
             if let Some(origin) = resp.data.as_ref().and_then(|d| d.get("origin")) {
                 payload.insert("origin".into(), origin.clone());
             }
-            // chrome-use warns when the pixels did not come from the page the caller thinks it
-            // captured; the file is written, so the capture stands and the warning is repeated.
+            // chrome-use warns when the pixels did not come from the page; the capture stands.
             if let Some(warning) = chrome_use_warning(&resp) {
                 payload.insert("warning".into(), warning);
             }
@@ -3363,8 +3127,8 @@ async fn screenshot(output_dir: Option<&str>, session: &str) -> OutEnvelope {
     }
 }
 
-/// `session stop` — name-gated stop of a CLI session (protects `agent-tab-*` unless
-/// `--force`). The envelope echoes the name the owner wrote.
+/// `session stop` — name-gated stop of a CLI session (protects `agent-tab-*` unless `--force`). The
+/// envelope echoes the name the owner wrote.
 async fn session_stop(name: &str, force: bool) -> OutEnvelope {
     let target = match resolve_stop_target(name, force) {
         Ok(t) => t,
@@ -3397,8 +3161,8 @@ async fn session_stop(name: &str, force: bool) -> OutEnvelope {
     }
 }
 
-/// Whether chrome-use is running this session right now: the daemon-free `session list`
-/// read. `false` when the list cannot be read — an unknown answer must not refuse.
+/// Whether chrome-use is running this session right now: the daemon-free `session list` read.
+/// `false` when the list cannot be read — an unknown answer must not refuse.
 async fn session_running(path: &std::path::Path, name: &str) -> bool {
     match spawn_step(
         path,
@@ -3415,7 +3179,6 @@ async fn session_running(path: &std::path::Path, name: &str) -> bool {
 }
 
 /// `session list` — the sessions this CLI created: name, keep mark, time since last use.
-/// Reads the local record only, never the browser.
 fn session_list() -> OutEnvelope {
     let rows = cli_sessions::list();
     let sessions: Vec<Value> = rows
@@ -3436,11 +3199,9 @@ fn session_list() -> OutEnvelope {
     )
 }
 
-/// `session status <name>` — opt-in liveness probe: a daemon-free preflight reports a stopped
-/// session as `empty` (rc 0), a listed one is probed with a real bounded `get url`. A timeout
-/// there is wedge evidence, so it re-classifies as Environment (rc 2) and names the recovery.
-/// This verb stops nothing; the action verbs and the watchdog recover such a session
-/// themselves ([`recover_unresponsive_session`]).
+/// `session status <name>` — opt-in liveness probe: a stopped session reports `empty` (rc 0), a
+/// listed one is probed with a real bounded `get url`, and a timeout there re-classifies as
+/// Environment (rc 2). This verb stops nothing.
 async fn session_status(name: &str) -> OutEnvelope {
     let target = resolve_session_target(name);
     // What the envelopes echo: the name the owner wrote, as `session list` shows it.
@@ -3449,8 +3210,7 @@ async fn session_status(name: &str) -> OutEnvelope {
         Ok(p) => p,
         Err(e) => return e,
     };
-    // A diagnostic is still a later call with the same name: it restarts the lifetime and
-    // spawns the daemon with the backstop its mark asks for. Foreign sessions are left alone.
+    // A diagnostic is still a later call with the same name: it restarts the lifetime.
     if let Some(kept) = cli_sessions::touch(&target) {
         set_group_cleanup_backstop(cli_sessions::backstop_ms(kept));
     }
@@ -3491,10 +3251,7 @@ async fn session_status(name: &str) -> OutEnvelope {
             )
         }
         Err(mut f) => {
-            // Any timeout on the probe is wedge evidence (it reads the current URL, never
-            // navigates): re-classify as Environment with chrome-use's own phrasing. It does
-            // NOT auto-recover — it is the diagnostic — so its text names the manual flow.
-            // Other causes pass through.
+            // A timeout on the probe is wedge evidence: re-classify as Environment.
             if f.kind == OutKind::Timeout {
                 f = StepFailure {
                     kind: OutKind::Environment,
@@ -3507,17 +3264,16 @@ async fn session_status(name: &str) -> OutEnvelope {
                     ),
                 };
             }
-            // A protected-namespace wedge needs `--force` to stop: make the recovery flow
-            // actionable for that edge. Only wedges, and only protected ones, get the note.
+            // A protected-namespace wedge needs `--force`: make the recovery actionable.
             append_protected_stop_note(&mut f.message, &target);
             f.envelope("session", json!({ "session": shown }), probe)
         }
     }
 }
 
-/// Append the protected-namespace `--force` note to a message that reads as a wedge on a
-/// protected (`agent-tab-*` / `link-enricher-*`) target: the recovery flow's
-/// `session stop <name>` is only actionable with `--force` there. Pure.
+/// Append the protected-namespace `--force` note to a wedge message on a protected
+/// (`agent-tab-*` / `link-enricher-*`) target: the recovery flow's `session stop <name>` is only
+/// actionable with `--force` there.
 fn append_protected_stop_note(message: &mut String, target: &str) {
     if is_protected_session(target) && is_session_unresponsive_error(message) {
         write!(
@@ -3528,8 +3284,7 @@ fn append_protected_stop_note(message: &mut String, target: &str) {
     }
 }
 
-/// Best-effort close of an ephemeral session AFTER the envelope — never changes the exit
-/// code; diagnostics go to stderr. A successful close forgets the record.
+/// Best-effort close of an ephemeral session AFTER the envelope; never changes the exit code.
 async fn close_ephemeral(name: &str) {
     // Every line here is read by a person, so the session is named as its owner would.
     let display = cli_sessions::display_name(name);
@@ -3539,8 +3294,7 @@ async fn close_ephemeral(name: &str) {
         );
         return;
     };
-    // A lifecycle close, not agent work: [`run_cli_bounded_at`] bounds it with a product clock
-    // and suppresses the relay self-heal, like the CLI's other probes.
+    // A lifecycle close, not agent work: a product clock bounds it, self-heal suppressed.
     match run_cli_bounded_at(
         &path,
         &["session", "stop", name],
@@ -3550,8 +3304,7 @@ async fn close_ephemeral(name: &str) {
     .await
     {
         CliRun::Output(out) => {
-            // A helper the close leaves holding the call's channel is recorded for [`run_cli`] to
-            // report: the action envelope went out before this ran.
+            // A helper the close leaves holding the channel is recorded for [`run_cli`].
             CHROME_USE_LEFTOVER_PIPES.fetch_or(out.leftover_pipes, Ordering::Relaxed);
             if out.status.success() {
                 cli_sessions::forget(name);
@@ -3574,8 +3327,7 @@ async fn close_ephemeral(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // The clock arithmetic has one home; tests here derive their expectations
-    // from it instead of repeating its literals.
+    // The clock arithmetic has one home; tests derive their expectations from it.
     use crate::chrome::kill_bound;
 
     fn argv(s: &[&str]) -> Vec<String> {
@@ -3597,8 +3349,7 @@ mod tests {
             .collect()
     }
 
-    /// A bare session name is prefixed exactly once, and no name at all yields
-    /// an ephemeral CLI-namespaced session.
+    /// A bare session name is prefixed exactly once; no name yields an ephemeral session.
     #[test]
     fn resolve_session_prefixes_a_bare_name_once() {
         {
@@ -3629,10 +3380,7 @@ mod tests {
         }
     }
 
-    /// The alphabet is chrome-use's own for `session stop` (`is_valid_session_name`:
-    /// alphanumerics, '-' and '_'). A name with a '.' parses and opens fine, but chrome-use then
-    /// refuses to stop it, leaving a session nothing can clear — refused here, where the caller
-    /// can still choose another.
+    /// chrome-use's own alphabet; a '.' opens fine but chrome-use then refuses to stop it.
     #[test]
     fn session_names_stay_within_the_alphabet_chrome_use_can_stop() {
         for name in ["qa-2933", "qa_2933", "Qa2933"] {
@@ -3707,8 +3455,7 @@ mod tests {
                 json!({ "url": "https://x", "error": error }),
             )
         };
-        // chrome-use's own session-unresponsive classification (Environment) is the one
-        // wedge signal needing no confirmation: chrome-use diagnosed it, not cut off.
+        // chrome-use's own session-unresponsive classification needs no confirmation.
         let diagnosed = env(
             OutKind::Environment,
             "session unresponsive: no response within 45s",
@@ -3720,13 +3467,11 @@ mod tests {
         );
         assert_eq!(wedge_action(&cdp, true, false), WedgeAction::Recover);
 
-        // A Timeout chrome-use itself reported — what a failed `expect`/`wait` produces
-        // normally — is NOT a wedge: stopping that session would only lose its tabs.
+        // A Timeout chrome-use itself reported is NOT a wedge: stopping would only lose tabs.
         let verdict = env(OutKind::Timeout, "Wait timed out after 15000ms");
         assert_eq!(wedge_action(&verdict, true, false), WedgeAction::Leave);
 
-        // A Timeout the PRODUCT's own clock ended is only a candidate: chrome-use was cut
-        // off before classifying, so the bounded probe has to confirm it.
+        // A Timeout the PRODUCT's clock ended is only a candidate: the probe must confirm it.
         let killed = env(OutKind::Timeout, "deadline reached after 92000ms");
         assert_eq!(wedge_action(&killed, true, true), WedgeAction::Probe);
 
@@ -3748,8 +3493,7 @@ mod tests {
         assert_eq!(wedge_action(&killed, false, true), WedgeAction::Leave);
     }
 
-    /// The end of the keying: an envelope left for [`WedgeAction::Leave`] reaches the caller
-    /// untouched — no session stop, no annotation.
+    /// The end of the keying: a [`WedgeAction::Leave`] envelope reaches the caller untouched.
     #[tokio::test]
     async fn wedge_recovery_leaves_a_normal_timeout_alone() {
         let failure =
@@ -3765,8 +3509,7 @@ mod tests {
 
     #[test]
     fn step_failure_envelope_reports_timeout_vs_error() {
-        // A declared (forwarded) deadline kill: the envelope reports the product's own bound as
-        // `timeout_ms`, and the error names that bound and the clock chrome-use worked to.
+        // A declared deadline kill: `timeout_ms` is the product's bound, the error names both.
         let clocks = StepClocks::forwarded(Duration::from_secs(10));
         let env = StepFailure {
             kind: OutKind::Timeout,
@@ -3814,13 +3557,9 @@ mod tests {
         assert!(env.payload.get("error_code").is_none());
     }
 
-    /// The `--timeout` of a verb that DECLARES its value to chrome-use (`wait`/`expect`, and
-    /// `open` through its `--expect` wait) is capped below [`CHROME_USE_OWN_BUDGET`]: at or above
-    /// the tolerance chrome-use runs OUT of tolerance instead of answering, so its
-    /// session-unresponsive classification — which stops the session and loses its tabs —
-    /// replaces the honest "condition was not met". Refused at parse time, not silently
-    /// mis-reported. A verb forwarding nothing is refused the OTHER way: nothing can honour a
-    /// bound below the declared clock, while a bound at or above it is one the call really runs to.
+    /// The `--timeout` of a verb that DECLARES its value to chrome-use is capped below
+    /// [`CHROME_USE_OWN_BUDGET`]: at or above the tolerance chrome-use runs OUT of tolerance, and
+    /// its session-unresponsive verdict (losing the tabs) replaces the honest one.
     #[test]
     fn timeout_flag_is_capped_below_chrome_use_client_tolerance() {
         let err = parse_action(&["wait".into(), "#x".into(), "--timeout".into(), "45".into()])
@@ -3901,8 +3640,8 @@ mod tests {
         ));
     }
 
-    /// `--` stays a true end-of-options terminator: every token after it is
-    /// verbatim text, even one that names a flag.
+    /// `--` stays a true end-of-options terminator: every token after it is verbatim text, even one
+    /// that names a flag.
     #[test]
     fn parse_dash_separator_takes_text_verbatim() {
         // Post-`--` tokens are verbatim text, never scanned for `--session` by either layer.
@@ -3976,8 +3715,8 @@ mod tests {
                 .expect("open parses")
                 .1
         );
-        // The mark is not offered to the report/repair verbs: they refuse `--session`
-        // outright, and a bare `--keep` on one is refused for the action itself.
+        // The mark is not offered to the report/repair verbs: they refuse `--session` outright, and
+        // a bare `--keep` on one is refused for the action itself.
         assert!(parse_invocation(&argv(&["--keep", "--session", "docs", "status"])).is_err());
         let err = parse_invocation(&argv(&["--keep", "status"]))
             .err()

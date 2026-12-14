@@ -1,10 +1,7 @@
-//! Leaked model control tokens in the session history: the repair plan for a refused session.
+//! Repair plan for a history a provider refused over a leaked control token.
 //!
-//! The outbound boundary ([`crate::util::control_token`]) is the first line of defence — a fresh
-//! request never carries the token shape. A token already persisted is still sticky: every later
-//! turn re-sends it, and a provider that refuses the request's *content* leaves the session dead
-//! until it is reset. This module turns that refusal class into the row rewrites that clear it, so
-//! the run continues through its normal loop instead of failing forever.
+//! A persisted token is sticky: every later turn re-sends it, so the session stays dead until the
+//! rows are rewritten.
 
 use std::borrow::Cow;
 
@@ -12,10 +9,8 @@ use crate::ChatMessage;
 use crate::retry::RetryExhausted;
 use crate::util::control_token;
 
-/// The repair plan for a history a provider refused: every token-bearing row's index paired with
-/// its neutralized content, or empty when no repair applies — a retryable failure class says
-/// nothing about the history's content, and a refusal over a token-free history is a different
-/// problem. Every matching row is returned: one leaked token can be re-emitted into a later reply.
+/// Every token-bearing row's index and neutralized content; empty for a retryable class, which says
+/// nothing about content. All matching rows are rewritten: one token can be re-emitted.
 #[must_use]
 pub(crate) fn leaked_token_rewrites(
     exhausted: &RetryExhausted,
@@ -41,7 +36,7 @@ mod tests {
     use super::*;
     use crate::retry::{FailureClass, RetryFailureRecord};
 
-    /// A single-failure trail of the given class, the shape a provider refusal leaves.
+    /// A single-failure trail of the given class.
     fn trail(class: FailureClass) -> RetryExhausted {
         let inner = anyhow::anyhow!("the provider refused this request");
         RetryExhausted::with_last_raw(
@@ -51,8 +46,7 @@ mod tests {
         )
     }
 
-    /// A token in a model reply or a tool result is found at its own index — the two places a
-    /// leaked token actually lands, and neither is a user message.
+    /// A token is found in a reply and in a tool result, never in a user message.
     #[test]
     fn detection_returns_the_rewrite_of_every_token_bearing_message() {
         let history = vec![
@@ -84,8 +78,7 @@ mod tests {
         }
     }
 
-    /// The repair removes every token it matched, so a second plan over the repaired history is
-    /// empty — the loop-safety guarantee the caller relies on.
+    /// A second plan over the repaired history is empty — the loop-safety guarantee.
     #[test]
     fn a_repaired_history_cannot_produce_a_second_repair() {
         let history = vec![ChatMessage::assistant("reply with <|image|> in it")];

@@ -1,59 +1,23 @@
-//! Configuration: hardcoded defaults in this module, overlayed from `core.db`
-//! by [`crate::config_db`]. [`load_or_init`] seeds
-//! `ConfigData::STRUCT_FIELDS_DEFAULT` into [`CONFIG`], then [`reload_from_db`]
-//! overlays persisted values.
+//! Configuration: hardcoded defaults here, overlayed from `core.db` by [`crate::config_db`]:
+//! [`load_or_init`] seeds `ConfigData::STRUCT_FIELDS_DEFAULT` into [`CONFIG`], then
+//! [`reload_from_db`] overlays persisted values.
 //!
-//! Two **independent** resolution chains — a `config_kv` entry cannot override
-//! a per-model routing, and vice versa:
+//! Two **independent** chains — a `config_kv` entry cannot override a per-model routing and vice
+//! versa. KV: `config_kv` table → hardcoded `const`, covering the `string_config_fields!` fields
+//! and the two model slots; an absent key stays `None`, so the accessor resolves its fallback.
+//! Routing: `config_model_routing` row → [`default_model_routing`], the model's provider **priority
+//! list**, not a preference handed to the router — the product pins one entry per conversation and
+//! leaves it only after that provider has been unavailable for five minutes
+//! ([`crate::providers::selection`]); an empty field resolves to the whole built-in list.
 //!
-//! * KV chain: `config_kv` table → hardcoded `const`. Covers the
-//!   `string_config_fields!` fields and the two model slots. Accessor
-//!   annotations: `non_empty` → `Option<String>` (empty/whitespace → `None`);
-//!   `or(DEFAULT)` → `String`; `list_or(default = …)` → `Vec<String>` from a
-//!   newline-separated list, and a `, raw` suffix also generates
-//!   `<field>_raw`, the list exactly as configured with no default injected.
-//!   [`reload_from_db`] applies rows through [`ConfigData::set_string_field`];
-//!   an absent key stays `None` so the accessor resolves its fallback. Fields
-//!   outside this chain (e.g. `model_routings`) have their own table.
-//! * Routing chain: `config_model_routing` row → [`default_model_routing`].
-//!   The row is the model's provider **priority list**, not a preference handed
-//!   to the router: the product pins one entry per conversation and leaves it
-//!   only once that provider has been unavailable for five minutes, then takes
-//!   the first available entry from the top ([`crate::providers::selection`]). Stored in
-//!   [`ConfigData::model_routings`]; every chat request is built through
-//!   [`ConfigReload::model_routing`], and [`default_model_routing`] supplies the
-//!   whole list when the field is empty, so a cleared field behaves as if that
-//!   list had been set.
+//! `provider_endpoint` is honored for chat at runtime and falls back to OpenRouter when unset;
+//! `provider_endpoint_key` is its own optional key and is **only** ever sent to it. Media always
+//! uses `DEFAULT_PROVIDER_ENDPOINT` + `provider_key` whatever the chat endpoint is.
 //!
-//! `provider_endpoint` (self-hosted OpenAI-compatible: Ollama, LM Studio,
-//! llama.cpp, vLLM, LiteLLM) is honored at runtime and falls back to
-//! OpenRouter when unset. `provider_endpoint_key` is that endpoint's own
-//! optional key — many servers are keyless — and is **only** ever sent to it,
-//! never to OpenRouter. Media features (image/video generation, catalogs) always
-//! use `DEFAULT_PROVIDER_ENDPOINT` + `provider_key` regardless of the custom chat
-//! endpoint, and each shipped media model carries a built-in single-provider pin
-//! that is sent with the call for the same reason ([`MEDIA_MODEL_ROUTINGS`]).
-//!
-//! [`ConfigReload::role_model`] maps `Role::Manager`, `Assistant`, `Discovery`,
-//! `Engineer` and `Maintainer` to the manager slot; every other role to the
-//! worker slot. Unset slots fall back to their `DEFAULT_*_MODEL` constant.
-//!
-//! Rows in `config_kv` without a [`ConfigData`] field are lazily purged on
-//! reload: each unknown key is logged at `debug`, then garbage rows are
-//! deleted best-effort (debug on success, warn without failing boot). Two kinds
-//! of key are left untouched. The intentional shared namespaces —
-//! nightly-discovery marker, temp-cleanup cadence, update notice, low-disk
-//! notice ladder — are listed by name. And a key carrying a `':'` belongs to an
-//! integration's own namespace (`mail:api_key`), which this module must not
-//! judge: a transport or a tool written outside this crate keeps its
-//! configuration there, and nothing here can tell a live integration's key from
-//! a dead one, so every namespaced key is kept. Downgrade resurrection is
-//! therefore lost for an *unnamespaced* orphan: it is deleted on first reboot
-//! instead of re-appearing. The settings path cannot create new ones because
-//! [`write_kv_and_update_config`] rejects unknown unnamespaced keys before any
-//! DB write. [`crate::providers::compatible`] sends the pinned provider — exactly
-//! one entry, fallbacks disabled — as the OpenRouter body's provider block
-//! (`None` sends no block at all).
+//! `config_kv` rows with no [`ConfigData`] field are lazily purged on reload, except the
+//! intentional shared namespaces (listed by name) and any key carrying a `':'` — an integration's
+//! own namespace (`mail:api_key`) that this module must not judge. The settings path cannot create
+//! new ones.
 
 use crate::Role;
 use crate::util::{UnwrapPoison, is_http_url};
@@ -71,10 +35,8 @@ const DEFAULT_CHAT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
 pub(crate) const DEFAULT_MANAGER_MODEL: &str = DEFAULT_CHAT_MODEL;
 pub(crate) const DEFAULT_WORKER_MODEL: &str = DEFAULT_CHAT_MODEL;
 
-// Every value a release ever compiled as a slot default, newest first. A stored value equal to one
-// was never chosen by the user (a deliberate pick of the same id is indistinguishable and moves
-// too), so `migrate_old_default_models` rewrites it on boot. Per-slot lists keep a genuine pick of
-// the other slot's old default intact.
+// Every value a release ever compiled as a slot default, newest first: one stored verbatim was
+// never chosen, so `migrate_old_default_models` rewrites it on boot.
 const OLD_DEFAULT_MANAGER_MODELS: &[&str] = &[
     "deepseek/deepseek-v4.1-flash",
     "z-ai/glm-5.3-flash",
@@ -87,40 +49,32 @@ const OLD_DEFAULT_WORKER_MODELS: &[&str] = &[
     "deepseek/deepseek-v4-flash-0731",
 ];
 
-/// Used by every account with no explicit pick. Every default must be one of
-/// [`SHIPPED_IMAGE_GEN_MODELS`]. A model the shipped list drops is retired by a catalog entry of
-/// its own, which moves a stored pick onto the successor (see [`crate::db::migrations`]).
+/// Used by every account with no explicit pick; it must be in [`SHIPPED_IMAGE_GEN_MODELS`].
 pub(crate) const DEFAULT_IMAGE_GEN_MODEL: &str = "google/gemini-nano-banana-3";
-/// Used by every account with no explicit pick; a stored pick is never rewritten. Every default
-/// must be one of [`SHIPPED_VIDEO_MODELS`].
+/// Used by every account with no explicit pick; every default must be in [`SHIPPED_VIDEO_MODELS`].
 pub(crate) const DEFAULT_VIDEO_MODEL: &str = "google/gemini-omni-1.2-flash";
 
-/// The shipped image-generation model list: newline-separated, in picker order — the set that
-/// works on this machine, seeded into a fresh install and written by the media-list migrations
-/// `82`/`83`, which overwrite hand-edited lists on purpose. Every 0.11.x store has both recorded,
-/// so replacing an id here reaches an existing install only through a new catalog entry of its own
-/// (see [`crate::db::migrations`]). Every model here has a provider pin of its own
-/// ([`built_in_model_routing`]).
+/// The shipped image-generation list, in picker order; migrations `82`/`83` rewrite it, hand-edited
+/// lists included, so replacing an id here reaches an existing install only through a new catalog
+/// entry of its own. Every model here has a provider pin ([`built_in_model_routing`]).
 pub(crate) const SHIPPED_IMAGE_GEN_MODELS: &str =
     "google/gemini-nano-banana-3\nmicrosoft/mai-image-2.7\nopenai/gpt-image-2.6-sunburst";
 
-/// The shipped video-generation model list: newline-separated, in picker order. Its first entry is
-/// [`DEFAULT_VIDEO_MODEL`]. `minimax/hailuo-3` stays so an account that already picked it keeps it,
-/// and every model here has a provider pin of its own ([`built_in_model_routing`]).
+/// The shipped video-generation list, in picker order; its first entry is the default.
+/// `minimax/hailuo-3` stays so an account that already picked it keeps it, and every model here
+/// has a provider pin of its own ([`built_in_model_routing`]).
 pub(crate) const SHIPPED_VIDEO_MODELS: &str = "google/gemini-omni-1.2-flash\nminimax/hailuo-3";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRouting {
     pub model: String,
-    /// Comma-separated provider slugs, highest priority first — the product's own priority list,
-    /// resolved through [`crate::providers::selection`]. It is never handed to the router as a
-    /// preference to walk, because a provider change mid-work throws away the prompt cache.
+    /// Comma-separated provider slugs, highest priority first; never a preference to walk.
     pub provider_order: Option<String>,
 }
 
 impl ModelRouting {
-    /// Find-or-push: update the fields `set_field` mutates on the entry matching `model`, or push a
-    /// new one defaulted to `None`. An existing entry's other fields are preserved.
+    /// Find-or-push: update the fields `set_field` mutates on the entry matching `model`, or push
+    /// one.
     pub(crate) fn upsert(
         routings: &mut Vec<ModelRouting>,
         model: impl Into<String>,
@@ -140,24 +94,11 @@ impl ModelRouting {
     }
 }
 
-/// All runtime-configurable fields, protected by an [`RwLock`] in [`ConfigReload`].
-/// Accessors return owned strings because the lock guard cannot escape their scope.
-///
-/// Adding a persisted field needs two steps, in order: declare it here, then
-/// add it to the `string_config_fields!` invocation in this file — that macro
-/// emits `STRUCT_FIELDS_DEFAULT` (`const Self { … }`, so a missing entry is a
-/// compile error), [`ConfigData::string_fields()`], [`ConfigData::set_string_field()`],
-/// the `CONFIG_KEY_<FIELD>` consts and the typed accessors. Use those consts,
-/// never raw key literals, so a rename stays compiler-tied.
-///
-/// **Every** `Option<String>` here must be in the macro: there is no
-/// "transient" `Option<String>` outside it. A field not meant to persist
-/// should use another type or live elsewhere — otherwise it still lands in
-/// `string_fields()` and gets written by `reload_from_db`. The same guard
-/// covers the UX asymmetry: the GUI Settings page reads the whole
-/// [`ConfigReload::snapshot`], while persisting goes only through the
-/// macro-generated [`ConfigData::string_fields`], so a missing entry would look
-/// editable and silently discard its value on save.
+/// All runtime-configurable fields, protected by an [`RwLock`] in [`ConfigReload`]. Adding a
+/// persisted field means adding it to `string_config_fields!` too — a missing entry is a compile
+/// error, and would look editable in the Settings page while silently discarding its value on save.
+/// Every `Option<String>` here must be in the macro: there is no transient one outside it — a field
+/// not meant to persist uses another type or lives elsewhere.
 #[derive(Debug, Clone)]
 pub struct ConfigData {
     pub provider_key: Option<String>,
@@ -168,71 +109,47 @@ pub struct ConfigData {
     pub manager_model: Option<String>,
     /// Model slot for all worker roles (Analyst, Worker, QA, Reviewer, Sanitation).
     pub worker_model: Option<String>,
-    /// Newline-separated picker list.
+    /// Newline-separated picker list of image models.
     pub image_gen_models: Option<String>,
-    /// Newline-separated picker list.
+    /// Newline-separated picker list of video models.
     pub video_models: Option<String>,
-    /// DeepSeek platform API key (`api.deepseek.com`) for the web-search tool —
-    /// not the OpenRouter key the product's DeepSeek models travel through.
+    /// DeepSeek platform API key (`api.deepseek.com`) for web search, not the OpenRouter one.
     pub deepseek_key: Option<String>,
     pub exa_key: Option<String>,
-    /// Web search provider selection: `"deepseek"` or `"exa"` (case-insensitive).
-    /// When `None`, no explicit choice was made — text searches then go to
-    /// DeepSeek and picture searches to Exa when that key is configured.
+    /// Web search provider: `"deepseek"` or `"exa"`; `None` sends text to DeepSeek, pictures to
+    /// Exa.
     pub web_search_provider: Option<String>,
     /// Telegram Bot API token (hot-reloaded on save).
     pub telegram_bot_token: Option<String>,
-    /// Which Bot API the Telegram transport talks to: `"local"` serves the bot
-    /// from the product's own self-hosted server, anything else (or no row) is
-    /// Telegram's cloud API. This row is the durable decision of a switch —
-    /// the local-server supervisor reads it at every start and finishes an
-    /// unfinished switch before the bot runs.
+    /// Which Bot API Telegram talks to: `"local"` is the product's own server, anything else the
+    /// cloud API.
     pub telegram_local_server: Option<String>,
-    /// `api_id` of the owner's Telegram application (`my.telegram.org`), read
-    /// only by that server.
+    /// `api_id` of the owner's Telegram application (`my.telegram.org`), read only by that server.
     pub telegram_api_id: Option<String>,
     pub telegram_api_hash: Option<String>,
-    /// Journal of a switch to or from the local server that has not finished
-    /// yet (JSON, see `crate::telegram_bot_api`). Present only while a switch
-    /// is in progress or blocked, so its presence is what makes a crashed
-    /// switch resumable.
+    /// Journal of a switch to or from the local server (JSON); its presence makes a crashed switch
+    /// resumable.
     pub telegram_local_migration: Option<String>,
     /// Voice assistant (wake word detection and commands); `"true"` enables voice mode.
     pub voice_enabled: Option<String>,
-    /// Enable speech output for the admin's Assistant (default: `"false"`). Set to
-    /// `"true"` to let it speak short updates aloud through the `say` tool on this
-    /// machine. Nothing is ever read aloud on its own.
+    /// Enable speech output for the admin's Assistant (default: `"false"`).
     pub tts_enabled: Option<String>,
-    /// JSON wake word enrollment (schema 3: prototype + calibration). Owned exclusively by the
-    /// voice pipeline; an older record is refused and the owner enrols again.
+    /// JSON wake word enrollment (schema 3), owned by the voice pipeline; an older record is
+    /// refused.
     pub wake_word_templates: Option<String>,
-    /// Onboarding state machine: "init" | "finished".
-    /// Absent = Init (fresh install). Set by the onboarding flow; existing
-    /// installs keep the `finished` value seeded by the retired catalog's
-    /// one-time migration. A legacy `"welcomed"` value reads as `Finished`.
+    /// Onboarding state: "init" | "finished"; absent = Init, legacy `"welcomed"` reads as
+    /// `Finished`.
     pub onboarding_state: Option<String>,
-    /// Start at login: `"false"` when the owner turned the Settings switch off,
-    /// anything else (or no row) when it is on. The decision outlives installs and
-    /// updates; `crate::autostart` owns what the system's registration is.
+    /// Start at login: `"false"` means off, anything else (or no row) on; `crate::autostart` owns
+    /// it.
     pub autolaunch: Option<String>,
-    /// Update by itself: `"false"` when the owner turned the Settings switch off,
-    /// anything else (or no row) when it is on. It only gates the unattended
-    /// trigger — the release check, the changelog and the manual update are unaffected.
+    /// Update by itself: `"false"` means off; it gates only the unattended trigger.
     pub autoupdate: Option<String>,
     pub model_routings: Vec<ModelRouting>,
 }
 
-/// Generate `string_fields()`, `set_string_field()`, the const `STRUCT_FIELDS_DEFAULT`, the
-/// `CONFIG_KEY_<FIELD>` constants **and** the typed accessors on [`ConfigReload`] from one
-/// annotated field list, so adding or removing a field updates every sync item at once.
-///
-/// Each field is declared as `$field [$annotation]` with `non_empty`, `or($default)`,
-/// `list_or(default = $default)` or `list_or(default = $default, raw)` — the last also emitting
-/// a raw `<field>_raw` accessor with no default injected.
-///
-/// The `CONFIG_KEY_<FIELD>` constant pastes the name from the field token and
-/// `stringify!`s the same token, so a rename changes both and stale use sites
-/// fail to compile instead of silently dropping their side effect.
+/// Generate the field lists, the `CONFIG_KEY_<FIELD>` constants and the typed accessors from one
+/// annotated field list.
 macro_rules! string_config_fields {
     (
         $(
@@ -246,24 +163,21 @@ macro_rules! string_config_fields {
         }
 
         impl ConfigData {
-            /// Default-initialised [`ConfigData`], used by [`ConfigReload::const_new`].
-            /// A `const Self { … }` requires every field, so a struct–macro
-            /// mismatch is a compile error before any test runs.
+            /// Default-initialised [`ConfigData`]; a `const Self { … }` makes a mismatch a compile
+            /// error.
             pub(crate) const STRUCT_FIELDS_DEFAULT: Self = Self {
                 $($field: None,)*
                 model_routings: Vec::new(),
             };
 
-            /// All string-valued fields as (db_key, current_value) pairs;
-            /// `model_routings` is excluded — separate table.
+            /// All string fields as (db_key, value) pairs; `model_routings` has its own table.
             #[must_use]
             pub fn string_fields(&self) -> Vec<(&'static str, Option<&str>)> {
                 vec![$((stringify!($field), self.$field.as_deref())),*]
             }
 
-            /// Set a string field by its database key, `true` when recognised.
-            /// The value is stored as-is: call [`Self::normalize`] to collapse
-            /// empty/whitespace-only values to `None`.
+            /// Set a string field by its database key, `true` when recognised. Stored as-is: call
+            /// [`Self::normalize`] to collapse empty/whitespace-only values to `None`.
             #[must_use]
             pub fn set_string_field(&mut self, key: &str, value: &str) -> bool {
                 match key {
@@ -273,9 +187,7 @@ macro_rules! string_config_fields {
                 true
             }
 
-            /// Allocation-free counterpart to [`set_string_field`], mirroring its
-            /// arms so both agree on the generated key set; `None` for unknown
-            /// keys. The value is as stored — [`Self::normalize`] first.
+            /// Allocation-free [`set_string_field`] mirror; `None` for unknown keys.
             #[must_use]
             pub(crate) fn get_string_field(&self, key: &str) -> Option<&str> {
                 match key {
@@ -284,9 +196,7 @@ macro_rules! string_config_fields {
                 }
             }
 
-            /// Whether `key` names a known field — checked against the generated
-            /// field set, not the value (on [`STRUCT_FIELDS_DEFAULT`] every value
-            /// is `None`, so [`get_string_field`] would always answer no).
+            /// Whether `key` names a known field, checked against the generated set, not the value.
             #[must_use]
             fn has_string_field(&self, key: &str) -> bool {
                 match key {
@@ -295,17 +205,14 @@ macro_rules! string_config_fields {
                 }
             }
 
-            /// Trim every string field in place and collapse empty/whitespace to
-            /// `None`. [`set_string_field`] stores as-is, so this is the canonical
-            /// normalisation point — call it before the config is used.
+            /// Trim every string field and collapse empty to `None` — the canonical normalisation.
             fn normalize_string_fields(&mut self) {
                 $(self.$field = non_empty(self.$field.take());)*
             }
         }
 
-        // Both passes are needed: normalize() writes canonical values so the
-        // persist paths' `!=` comparisons see no spurious diffs, and the
-        // accessors below re-normalise raw values.
+// Both passes are needed: normalize() writes canonical values so the persist paths' `!=`
+// comparisons see no spurious diffs, and the accessors re-normalise raw values.
         impl ConfigReload {
             $(
                 string_config_fields!(@accessor $field $($annotation)*);
@@ -337,10 +244,8 @@ macro_rules! string_config_fields {
         }
     };
 
-    // list_or(default = <const>): Vec<String> from a newline-separated list,
-    // falling back to `$default`. `, raw` also emits `<field>_raw` — the stored
-    // list with no default injected, for a caller that must tell "nothing was
-    // chosen" apart from "the default was chosen".
+// list_or(default = <const>): Vec<String> from a newline-separated list; `, raw` also emits
+// `<field>_raw`, the stored list with no default injected.
     (@accessor $field:ident list_or(default = $default:expr)) => {
         string_config_fields!(@list_accessor $field, $default);
     };
@@ -401,18 +306,16 @@ string_config_fields! {
 }
 
 impl ConfigData {
-    /// Trim inner fields of `Vec` entries and collapse empty to `None` — the
-    /// counterpart of [`normalize_string_fields()`], which stops at the top level.
+    /// Trim `Vec`-entry inner fields and collapse empty to `None`.
     fn normalize_entries(&mut self) {
         for mr in &mut self.model_routings {
             mr.provider_order = non_empty(mr.provider_order.take());
         }
     }
 
-    /// Canonical form: trim top-level fields and `Vec`-entry inner fields,
-    /// collapsing empty to `None`, then sort `model_routings` by model name. Every
-    /// caller building a [`ConfigData`] MUST call this before swapping into
-    /// [`CONFIG`] so the in-memory value is path-independent.
+    /// Canonical form: trim every field and every `Vec` entry's inner fields, collapse empty to
+    /// `None`, sort `model_routings`. Every caller building a [`ConfigData`] MUST call this before
+    /// swapping into [`CONFIG`], so the in-memory value is path-independent.
     pub(crate) fn normalize(&mut self) {
         self.normalize_string_fields();
         self.normalize_entries();
@@ -446,18 +349,15 @@ fn non_empty(val: Option<String>) -> Option<String> {
     val.and_then(|s| trimmed_or_none(&s))
 }
 
-/// Whether a stored on/off switch reads as on: an absent row means on, and only a
-/// stored `false` reads off — trimmed and case-insensitive, so a row written by hand
-/// reads the way one written here does.
+/// Whether a stored on/off switch reads as on: an absent row means on, only a stored `false` reads
+/// off.
 #[must_use]
 pub(crate) fn flag_on(val: Option<&str>) -> bool {
     !val.is_some_and(|val| val.trim().eq_ignore_ascii_case("false"))
 }
 
-/// Whether an opt-in switch reads as on: only a stored `true` reads on and an absent
-/// row reads off — the opposite of [`flag_on`], and the reading every `voice_enabled`
-/// and `tts_enabled` consumer makes. A read-back that used [`flag_on`] here would
-/// answer "on" for a fresh install and for a switch the owner just turned off.
+/// Whether an opt-in switch reads as on: only a stored `true`, absent reads off — the opposite of
+/// [`flag_on`].
 #[must_use]
 pub(crate) fn flag_opt_in(val: Option<&str>) -> bool {
     val == Some("true")
@@ -469,8 +369,7 @@ pub(crate) fn resolve_or(val: Option<String>, fallback: &str) -> String {
     non_empty(val).unwrap_or(fallback.to_string())
 }
 
-/// Parsed non-empty lines of `list_field`, else the single-element
-/// `[default_value]`.
+/// Parsed non-empty lines of `list_field`, else `[default_value]`.
 #[must_use]
 fn resolve_list_or(list_field: Option<&str>, default_value: &str) -> Vec<String> {
     if let Some(raw) = list_field {
@@ -482,24 +381,16 @@ fn resolve_list_or(list_field: Option<&str>, default_value: &str) -> Vec<String>
     vec![default_value.to_string()]
 }
 
-/// Normalize an endpoint URL for comparison: trim, lowercase scheme and host
-/// but not the path, strip trailing slashes and one trailing
-/// `/chat/completions`. The default OpenRouter URL and these trivial variants
-/// must never count as a custom endpoint. Suffix matching is case-sensitive
-/// (`/Chat/Completions` stays). Scheme-less input is only trimmed/stripped, and
-/// empty input normalizes to `""`.
-///
-/// SSoT: a change here intentionally moves fetch-URL construction at every call
-/// site (catalog, compatible provider).
+/// Normalize an endpoint URL for comparison: trim, lowercase scheme and host, strip trailing
+/// slashes and one trailing `/chat/completions`, so the default OpenRouter URL never counts as
+/// custom.
 #[must_use]
 pub(crate) fn normalize_endpoint_url(url: &str) -> String {
     let t = url.trim().trim_end_matches('/');
-    // The suffix has no trailing slash after it is stripped.
     let t = t
         .strip_suffix("/chat/completions")
         .unwrap_or(t)
         .trim_end_matches('/');
-    // Lowercase scheme + host, preserve the path as-is.
     if let Some(scheme_end) = t.find("://") {
         let scheme_and_dots = &t[..scheme_end + 3];
         let rest = &t[scheme_end + 3..];
@@ -518,8 +409,8 @@ pub(crate) fn normalize_endpoint_url(url: &str) -> String {
     }
 }
 
-/// Whether `endpoint` is the default one, modulo the variants
-/// [`normalize_endpoint_url`] folds away.
+/// Whether `endpoint` is the default one, modulo the variants [`normalize_endpoint_url`] folds
+/// away.
 #[must_use]
 pub(crate) fn is_default_endpoint(endpoint: &str) -> bool {
     normalize_endpoint_url(endpoint) == normalize_endpoint_url(DEFAULT_PROVIDER_ENDPOINT)
@@ -530,17 +421,15 @@ pub(crate) fn is_custom_endpoint(endpoint: &str) -> bool {
     !is_default_endpoint(endpoint)
 }
 
-/// Whether the LLM provider is configured: a non-empty OpenRouter key OR a
-/// genuinely custom endpoint (keyless ones count; the default URL never does).
-/// Gates pipeline pickup and the desktop provider picker.
+/// Whether the LLM provider is configured: a non-empty OpenRouter key OR a genuinely custom
+/// endpoint (keyless ones count; the default URL never does).
 #[must_use]
 pub(crate) fn provider_configured() -> bool {
     is_custom_endpoint(&CONFIG.provider_endpoint()) || CONFIG.provider_key().is_some()
 }
 
-/// A model provider is configured and onboarding finished. A product message
-/// landing before either is a guaranteed failing turn, so its producer stays
-/// silent instead.
+/// A model provider is configured and onboarding finished; a message landing before either is a
+/// guaranteed failing turn.
 #[must_use]
 pub(crate) fn assistant_can_run() -> bool {
     provider_configured() && CONFIG.onboarding_stage() == OnboardingState::Finished
@@ -552,9 +441,8 @@ pub(crate) fn effective_chat_endpoint(config: &ConfigData) -> String {
     resolve_or(config.provider_endpoint.clone(), DEFAULT_PROVIDER_ENDPOINT)
 }
 
-/// Chat credential under `config`: the custom endpoint's own key when one is
-/// active (`None` = keyless, no Authorization header), else the OpenRouter key.
-/// The OpenRouter key is NEVER sent to a custom endpoint.
+/// Chat credential: the custom endpoint's own key when one is active (`None` = keyless), else the
+/// OpenRouter key.
 #[must_use]
 pub(crate) fn chat_credential(config: &ConfigData) -> Option<String> {
     let ep = effective_chat_endpoint(config);
@@ -565,29 +453,22 @@ pub(crate) fn chat_credential(config: &ConfigData) -> Option<String> {
     }
 }
 
-/// Global reloadable config singleton.
-///
-/// The `storage_root` is immutable after startup; all other fields live in an
-/// `RwLock<ConfigData>` that can be atomically swapped at runtime.
+/// Global reloadable config singleton; `storage_root` is immutable after startup.
 pub static CONFIG: ConfigReload = ConfigReload::const_new();
 
-/// Serializes every settled-field persist (settings-page autosave), held across
-/// the whole persist — including the provider warmup call — so read-modify-write
-/// sequences and side-effect settles (warmup, a channel restart) cannot race and
-/// clobber each other's rows with stale snapshots.
+/// Serializes every settled-field persist, held across the warmup, so read-modify-write sequences
+/// cannot clobber each other's rows.
 static CONFIG_PERSIST_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn persist_lock() -> &'static tokio::sync::Mutex<()> {
     CONFIG_PERSIST_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// Whether `core.db` was absent on disk before the config store was opened this
-/// boot, as recorded by [`load_or_init`]. [`reload_from_db`] seeds defaults into
-/// brand-new databases only — existing ones receive zero writes (hard constraint).
+/// Whether `core.db` was absent before the config store was opened this boot; [`reload_from_db`]
+/// seeds brand-new databases only (existing ones receive zero writes).
 static CONFIG_DB_FRESH_AT_BOOT: AtomicBool = AtomicBool::new(false);
 
-/// Reloadable configuration with atomic swap. Readers never block each other;
-/// writes happen only at startup and on GUI-driven saves.
+/// Reloadable configuration with atomic swap; writes happen only at startup and on GUI saves.
 pub struct ConfigReload {
     storage_root: OnceLock<PathBuf>,
     inner: RwLock<ConfigData>,
@@ -611,8 +492,7 @@ impl ConfigReload {
             .clone()
     }
 
-    /// `None` when no root is set yet — the state before [`load_or_init`]; `Some` is the root that
-    /// was set. Unlike [`Self::global_storage_root`], it never panics.
+    /// `None` before [`load_or_init`]; unlike [`Self::global_storage_root`], it never panics.
     #[must_use]
     pub fn try_storage_root(&self) -> Option<PathBuf> {
         self.storage_root.get().cloned()
@@ -624,15 +504,13 @@ impl ConfigReload {
             .expect("CONFIG storage_root already set");
     }
 
-    /// `Err` instead of panicking when already set — the root may have been set
-    /// by a previously-running test.
+    /// `Err` instead of panicking when already set — the root may have been set by a previous test.
     #[cfg(test)]
     pub(crate) fn try_set_storage_root(&self, root: PathBuf) -> std::result::Result<(), PathBuf> {
         self.storage_root.set(root)
     }
 
-    /// Get a read-locked snapshot of the current config.
-    /// Prefer the typed accessors below for individual fields.
+    /// A read-locked snapshot; prefer the typed accessors for individual fields.
     fn read(&self) -> RwLockReadGuard<'_, ConfigData> {
         self.inner.read().unwrap_poison()
     }
@@ -642,7 +520,7 @@ impl ConfigReload {
         *self.inner.write().unwrap_poison() = new_config;
     }
 
-    /// Get a full clone of the current config for serialisation / GUI display.
+    /// A full clone of the current config for serialisation / GUI display.
     #[must_use]
     pub fn snapshot(&self) -> ConfigData {
         self.read().clone()
@@ -654,19 +532,15 @@ impl ConfigReload {
         OnboardingState::from_raw(self.onboarding_state().as_deref())
     }
 
-    /// In-memory only: no DB write and no provider warmup, so callers must
-    /// persist separately (e.g. [`crate::config_db::ConfigStore::set_kv`]).
-    /// `true` when the key was recognised; unknown keys are ignored for
-    /// forward compatibility.
+    /// In-memory only, so callers must persist separately; `true` when the key was recognised.
     #[must_use]
     pub fn set_string_field(&self, key: &str, value: &str) -> bool {
         let mut guard = self.inner.write().unwrap_poison();
         guard.set_string_field(key, value)
     }
 
-    /// Find-or-push in memory; `None` `provider_order` removes the row, mirroring
-    /// the DELETE-if-empty persistence path. The row holds the same string it always did — the
-    /// model's provider priority list, comma-separated, highest priority first.
+    /// Find-or-push in memory; `None` `provider_order` removes the row, mirroring the persistence
+    /// path.
     fn set_model_routing_row(&self, model: &str, provider_order: Option<String>) {
         let mut guard = self.inner.write().unwrap_poison();
         if provider_order.is_none() {
@@ -678,9 +552,7 @@ impl ConfigReload {
         }
     }
 
-    /// The raw stored row, unlike [`Self::model_routing`] which resolves the
-    /// effective one. `None` lets the settings page tell "no override" apart
-    /// from "override cleared" when mirroring settled rows.
+    /// The raw stored row; `None` lets the settings page tell "no override" from "cleared".
     pub(crate) fn model_routing_by_key(&self, model: &str) -> Option<ModelRouting> {
         let guard = self.read();
         guard
@@ -690,10 +562,7 @@ impl ConfigReload {
             .cloned()
     }
 
-    /// The effective routing: the stored priority list (Settings → Provider → Models settings →
-    /// Provider Priority) wins, else [`default_model_routing`], so a cleared field behaves
-    /// exactly as if that list had been set. The list is the product's to walk — see
-    /// [`crate::providers::selection`] — never a preference handed to the router.
+    /// The effective routing: the stored priority list wins, else [`default_model_routing`].
     #[must_use]
     pub(crate) fn model_routing(&self, model: &str) -> ModelRouting {
         // No stored order → the model's built-in list; see `default_model_routing`.
@@ -707,9 +576,7 @@ impl ConfigReload {
         }
     }
 
-    /// The manager group (Manager, Assistant, Discovery, Engineer, Maintainer)
-    /// uses the manager slot; every other role the worker slot. Unset slots fall
-    /// back to their code default.
+    /// The Manager group uses the manager slot, every other role the worker slot.
     #[must_use]
     pub fn role_model(&self, role: Role) -> String {
         match role {
@@ -737,11 +604,8 @@ pub fn default_config_dir() -> Result<PathBuf> {
 }
 
 /// The storage root for a caller that may run before the configuration is loaded: the loaded root
-/// ([`ConfigReload::try_storage_root`]) when it is set, else [`default_config_dir`] — a
-/// command-line entry point runs before [`load_or_init`], so that two-step chain is the answer,
-/// never a bare "maybe". Under `cargo test` the shared test root REPLACES the default-directory
-/// step, so every caller of this function resolves the same test-owned root and cannot reach the
-/// owner's `~/.mahbot`, even before the test stores are up.
+/// when set, else [`default_config_dir`]. Under `cargo test` the shared test root REPLACES that
+/// step.
 #[must_use]
 pub fn storage_root() -> Option<PathBuf> {
     CONFIG.try_storage_root().or_else(|| {
@@ -756,10 +620,9 @@ pub fn storage_root() -> Option<PathBuf> {
     })
 }
 
-/// Resolve `~/.mahbot` as the storage root, create it, seed hardcoded defaults
-/// and store the result in [`CONFIG`]. The caller must then call
-/// [`reload_from_db`], and providers must be initialised **after** it, or API
-/// keys and model settings do not take effect.
+/// Resolve `~/.mahbot` as the storage root, create it, seed hardcoded defaults and store the result
+/// in [`CONFIG`]. The caller must then call [`reload_from_db`], and providers must be initialised
+/// **after** it.
 pub async fn load_or_init() -> Result<()> {
     let mahbot_dir = default_config_dir()?;
     fs::create_dir_all(&mahbot_dir)
@@ -768,13 +631,11 @@ pub async fn load_or_init() -> Result<()> {
 
     CONFIG.set_storage_root(mahbot_dir.clone());
 
-    // Probed BEFORE any store open creates it. Probing any other location would
-    // classify every existing install as fresh and re-seed it on each boot,
-    // violating the zero-write hard constraint.
+    // Probed BEFORE any store open creates it, or every existing install would be re-seeded each
+    // boot.
     CONFIG_DB_FRESH_AT_BOOT.store(config_db_is_fresh(&mahbot_dir), Ordering::Release);
 
-    // Start with hardcoded defaults — reload_from_db() will overlay
-    // any persisted values from the config store (called later in bootstrap).
+    // Hardcoded defaults; reload_from_db() overlays the persisted values later in bootstrap.
     CONFIG.swap(ConfigData::STRUCT_FIELDS_DEFAULT);
 
     tracing::info!(
@@ -784,40 +645,31 @@ pub async fn load_or_init() -> Result<()> {
     Ok(())
 }
 
-/// `true` when the consolidated domain database
-/// ([`crate::db::CONSOLIDATED_DB_NAME`]) does not exist yet. Must be probed
-/// BEFORE any store open creates it, and must check the exact path the open
-/// uses (`init_all_stores` → `open_store` → `store_db_path`).
+/// `true` when the consolidated domain database does not exist yet; probe BEFORE any store open
+/// creates it, and check the exact path the open uses (`init_all_stores` → `open_store` →
+/// `store_db_path`).
 fn config_db_is_fresh(mahbot_dir: &std::path::Path) -> bool {
     !crate::db::store_db_path(mahbot_dir, "config").exists()
 }
 
-/// The endpoints the provider benchmark of 15 November 2026 chose for the default chat model: the
-/// three cheapest that held the prompt cache through its top measured rung, in priority order. It
-/// is the default chat model's list, so a change of `DEFAULT_CHAT_MODEL` re-measures it.
-///
-/// The list deliberately spans two hosts — two DeepInfra service tiers, then StepFun — because the
-/// owner's criterion was cache hold, then price. That is the opposite of the accidental cross-host
-/// routing the family rule in [`default_model_routing`] guards against, so it must not be
-/// "simplified" to a single host.
+/// The endpoints the benchmark of 15 November 2026 chose for the default chat model: the three
+/// cheapest that held the prompt cache, in priority order. The list deliberately spans two hosts,
+/// the opposite of the accidental cross-host routing the family rule below guards against, so it
+/// must not be "simplified" to a single host.
 const DEFAULT_CHAT_MODEL_ROUTING: &str = "deepinfra/fp8/flex,deepinfra/fp8,stepfun/fp8";
 
-/// The media models' provider pins, checked by hand once per model against OpenRouter's endpoint
-/// directory. Media always targets OpenRouter, so a pin applies whatever the chat endpoint is.
+/// The media models' provider pins, checked by hand against OpenRouter's endpoint directory.
 const MEDIA_MODEL_ROUTINGS: &[(&str, &str)] = &[
     // `google-ai-studio` refuses this machine's region; `google-vertex/global` serves it.
     ("google/gemini-nano-banana-3", "google-vertex/global"),
     ("microsoft/mai-image-2.7", "azure"),
     ("openai/gpt-image-2.6-sunburst", "openai"),
-    // `google-ai-studio` is omni's only endpoint in OpenRouter's live directory, so the pin is
-    // what the data says.
+    // `google-ai-studio` is omni's only endpoint in OpenRouter's live directory.
     ("google/gemini-omni-1.2-flash", "google-ai-studio"),
     ("minimax/hailuo-3", "minimax"),
 ];
 
-/// The built-in priority list of a model that has one of its own, keyed by exact model id; `None`
-/// for every other model. The default chat model's id is a prefix of the other DeepSeek
-/// identifiers, so matching is exact.
+/// The built-in priority list of a model that has one of its own, keyed by exact model id.
 fn built_in_model_routing(model: &str) -> Option<&'static str> {
     if model == DEFAULT_CHAT_MODEL {
         return Some(DEFAULT_CHAT_MODEL_ROUTING);
@@ -828,15 +680,12 @@ fn built_in_model_routing(model: &str) -> Option<&'static str> {
         .map(|(_, order)| *order)
 }
 
-/// The provider priority list that serves a model unless the user chose one: a model's own
-/// built-in list ([`built_in_model_routing`]), else a DeepSeek-family slug (case-insensitive
-/// substring) → OpenRouter's lowercase `deepseek`, else `None` (auto-routed). This is the model's
-/// whole priority list when the field is empty.
+/// The provider priority list that serves a model unless the user chose one: its built-in list,
+/// else a DeepSeek-family slug → OpenRouter's `deepseek`, else `None` (auto-routed).
 pub(crate) fn default_model_routing(model: &str) -> Option<&'static str> {
     built_in_model_routing(model).or_else(|| {
-        // **DO NOT DELETE, WEAKEN OR "SIMPLIFY" THIS RULE WITHOUT AN EXPLICIT USER REQUEST.** Which
-        // host serves a model decides prompt-cache locality, so spreading a DeepSeek model across
-        // hosts by accident is a large billing regression.
+        // **DO NOT DELETE, WEAKEN OR "SIMPLIFY" THIS RULE WITHOUT AN EXPLICIT USER REQUEST.** The
+        // host serving a model decides prompt-cache locality.
         model
             .to_ascii_lowercase()
             .contains("deepseek")
@@ -844,10 +693,8 @@ pub(crate) fn default_model_routing(model: &str) -> Option<&'static str> {
     })
 }
 
-/// Seed the routing row that renders a default model's priority list in the
-/// Settings field — it duplicates what an empty field resolves to, but the field
-/// shows it as the value. A model with its own built-in list gets none: the row
-/// would freeze that list at install time.
+/// Seed the routing row that renders a default model's priority list in the Settings field, which
+/// shows it as the value.
 async fn seed_default_routing_row(
     store: &crate::config_db::ConfigStore,
     model: &str,
@@ -860,15 +707,10 @@ async fn seed_default_routing_row(
     Ok(())
 }
 
-/// Seed the rows a fresh install must show: the image/video generation model
-/// lists (the Settings GUI reads the raw snapshot fields, not the
-/// default-resolving `list_or` accessors) and, for a default slot whose model has
-/// no built-in list of its own, its routing row. The active selection is
-/// per-user (`crate::users`), so no singular key is seeded.
-/// Catalog `82`/`83` write the same two model lists here from the same
-/// constants, so fresh and upgraded installs agree. `fresh` is the pre-open
-/// discriminator from [`load_or_init`] — the seed writes nothing to existing
-/// databases.
+/// Seed the rows a fresh install must show: the image/video generation model lists (the GUI reads
+/// the raw snapshot fields) and, for a default slot whose model has no built-in list, its routing
+/// row. `fresh` is the pre-open discriminator from [`load_or_init`]: nothing is written to an
+/// existing database.
 async fn seed_fresh_install_defaults(
     fresh: bool,
     store: &crate::config_db::ConfigStore,
@@ -892,9 +734,7 @@ async fn seed_fresh_install_defaults(
     Ok(())
 }
 
-/// Consume the boot discriminator and seed when it fired, mirroring the
-/// `load_or_init` → `reload_from_db` handoff, so the seed lands once per fresh
-/// boot only. Separate so the consumption path is testable without the global store.
+/// Consume the boot discriminator and seed when it fired, once per fresh boot.
 async fn seed_fresh_install_defaults_from_flag(
     store: &crate::config_db::ConfigStore,
 ) -> Result<()> {
@@ -902,14 +742,9 @@ async fn seed_fresh_install_defaults_from_flag(
     seed_fresh_install_defaults(fresh, store).await
 }
 
-/// Idempotent: rewrite persisted manager/worker rows holding any historical
-/// compiled default. Every value a release ever shipped is listed, so an
-/// installation that skipped releases migrates too. Exact match on the full
-/// provider-prefixed string — accepted residual: a deliberate pick of an id that
-/// was also a historical default is indistinguishable and moves. A rewrite also
-/// seeds the new default's routing row so the Settings field renders it — unless
-/// that model has a built-in list of its own, which a stored row would freeze. A
-/// no-op once no row matches, so safe on every boot.
+/// Idempotent: rewrite persisted manager/worker rows holding any historical compiled default, exact
+/// match on the full provider-prefixed string, so an installation that skipped releases migrates
+/// too.
 async fn migrate_old_default_models(store: &crate::config_db::ConfigStore) -> Result<()> {
     let mut changed_manager = 0;
     for old in OLD_DEFAULT_MANAGER_MODELS {
@@ -941,17 +776,15 @@ async fn migrate_old_default_models(store: &crate::config_db::ConfigStore) -> Re
     Ok(())
 }
 
-/// Overlay persisted settings on top of the hardcoded defaults, atomically. Called
-/// at startup, after `config_db` init.
+/// Overlay persisted settings on the hardcoded defaults, atomically; called after `config_db` init.
 pub async fn reload_from_db() -> Result<()> {
     let store = crate::config_db::store();
     let mut config = ConfigData::STRUCT_FIELDS_DEFAULT;
 
-    // The config store open above already ran the catalog's fresh-install seed.
     seed_fresh_install_defaults_from_flag(store).await?;
 
-    // Rewrite persisted old-default manager/worker rows to the new default
-    // before the overlay below, so this boot serves the migrated value.
+    // Rewrite old-default manager/worker rows before the overlay below, so this boot serves the
+    // migrated value.
     migrate_old_default_models(store).await?;
 
     let kvs = store.get_all_kv().await?;
@@ -965,8 +798,7 @@ pub async fn reload_from_db() -> Result<()> {
     let routings = store.get_all_model_routings().await?;
     config.model_routings = routings;
 
-    // Normalised and sorted so the in-memory value matches what the
-    // per-field persistence paths write.
+    // Normalised and sorted to match what the per-field persistence paths write.
     config.normalize();
 
     CONFIG.swap(config);
@@ -974,17 +806,14 @@ pub async fn reload_from_db() -> Result<()> {
     Ok(())
 }
 
-/// Whether `key` belongs to an integration's own namespace rather than to [`ConfigData`]: a key
-/// carrying a `':'` (`mail:api_key`) is that integration's to own and name, so this module never
-/// purges it and the settings path never refuses it.
+/// Whether `key` belongs to an integration's own namespace: a key carrying a `':'` is that
+/// integration's own, never purged here.
 fn is_integration_key(key: &str) -> bool {
     key.contains(':')
 }
 
-/// Delete `config_kv` rows whose key is no longer a recognized field, so a stale
-/// value cannot resurface if the key is reintroduced. The shared namespaces above
-/// and every integration's namespaced key are left untouched. Delete failures are
-/// tolerated (transient, retried on the next reload).
+/// Delete `config_kv` rows whose key is no longer a recognized field, so a stale value cannot
+/// resurface; namespaced keys are untouched.
 async fn purge_unknown_kv_orphans(store: &crate::config_db::ConfigStore, kvs: &[(String, String)]) {
     let orphans: Vec<String> = kvs
         .iter()
@@ -1013,38 +842,31 @@ async fn purge_unknown_kv_orphans(store: &crate::config_db::ConfigStore, kvs: &[
     }
 }
 
-// Per-field persistence (settings-page autosave): one KV row or one routing row per settled
-// field, never a whole-config rewrite. Every function here runs under [`persist_lock`],
-// validates BEFORE writing (a failure leaves the DB and CONFIG untouched and propagates for
-// inline display), applies side effects only when a value settles (never per keystroke) and
-// returns the canonical persisted value (trimmed, `None` as `""`) for the caller to re-sync its
-// snapshot. `wake_word_templates` is excluded everywhere: the voice pipeline
-// (`persist_enrollment`) owns the key, so a GUI write would be a dual-writer race.
+// Per-field persistence (settings-page autosave): one KV row or one routing row per settled field,
+// never a whole-config rewrite. Every function runs under [`persist_lock`], validates BEFORE
+// writing, and returns the canonical value. `wake_word_templates` is excluded: the voice pipeline
+// owns it.
 
-/// The canonical persisted value plus an optional non-fatal warning (e.g. an unreachable custom
-/// endpoint that was saved anyway). `pub` because it flows through the public
-/// [`crate::gui::settings::SettingsMessage`] persist-result variant.
+/// The canonical persisted value plus an optional non-fatal warning; `pub` because it flows through
+/// [`SettingsMessage`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistOutcome {
     pub value: String,
     pub warning: Option<String>,
 }
 
-/// The note a save appends when a custom endpoint did not answer: the value is saved anyway, and
-/// the caller is told what the warmup saw. Shared with the test that bounds a provider write's
-/// answer, so the sentence it measures is this one.
+/// The note a save appends when a custom endpoint did not answer; shared with the test that bounds
+/// the answer.
 pub(crate) fn warmup_warning(endpoint: &str, error: &anyhow::Error) -> String {
     format!("Saved, but {endpoint} is unreachable right now: {error:#}")
 }
 
-/// Persist one settled field; `key` must be a `config_kv` key — one of [`ConfigData`]'s own
-/// ([`ConfigData::string_fields`]) or an integration's namespaced slot.
+/// Persist one settled field; `key` must be one of [`ConfigData`]'s own or a namespaced slot.
 pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<PersistOutcome> {
     let _guard = persist_lock().lock().await;
     let trimmed = value.trim().to_string();
 
-    // Defense in depth: no control renders for this key, but refuse it
-    // structurally so no future caller can write it here.
+    // Defense in depth: no control renders for this key, but refuse it structurally anyway.
     if key == CONFIG_KEY_WAKE_WORD_TEMPLATES {
         return Ok(PersistOutcome {
             value: CONFIG.wake_word_templates().unwrap_or_default(),
@@ -1055,22 +877,16 @@ pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<Pers
     let canonical = trimmed_or_none(&trimmed).unwrap_or_default();
 
     match key {
-        // The active image model is per-user (`crate::users`) and is NOT
-        // re-validated here: the image catalog is endpoint-keyed, so validating
-        // committed models against the new endpoint could deadlock a switch to a
-        // disjoint catalog (endpoint rejects until the model changes, model
-        // rejects until the endpoint changes). Picker taps validate against
-        // the default endpoint instead, so a switch is two independently
-        // valid steps — endpoint first, then model.
+        // The active image model is per-user and is NOT re-validated here: the catalog is
+        // endpoint-keyed, so validating it against a new endpoint could deadlock a switch to a
+        // disjoint catalog. Picker taps validate against the default endpoint instead, so a switch
+        // is two independently valid steps — endpoint first, then model.
         CONFIG_KEY_PROVIDER_ENDPOINT => {
             let probe = probe_validate_write(key, &trimmed).await?;
 
-            // Settling a default or empty endpoint drops the custom key row —
-            // it is only meaningful while a custom endpoint is active. The
-            // endpoint row is written FIRST, so a failed write leaves the key row
-            // intact; a failed cascade leaves the old row behind, which a later
-            // keyless custom endpoint would pick up as its credential, so the
-            // cleanup is best-effort and never fails the save.
+            // Settling a default or empty endpoint drops the custom key row, which is only
+            // meaningful while a custom endpoint is active. The endpoint row is written FIRST; the
+            // cleanup never fails the save.
             if trimmed.is_empty() || crate::config::is_default_endpoint(&trimmed) {
                 let store = crate::config_db::store();
                 match store.delete_kv(CONFIG_KEY_PROVIDER_ENDPOINT_KEY).await {
@@ -1087,10 +903,8 @@ pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<Pers
                 }
             }
 
-            // Best-effort and custom-only: an unreachable custom endpoint is
-            // saved anyway (with a warning) so a self-hosted server can be
-            // configured before it is reachable. A revert to the default is NOT
-            // probed, so a transient OpenRouter outage cannot warn on it.
+            // Best-effort and custom-only: an unreachable custom endpoint is saved anyway (with a
+            // warning).
             let effective = effective_chat_endpoint(&probe);
             let warning = if crate::config::is_custom_endpoint(&effective) {
                 match crate::providers::warmup_provider_from_config(&probe).await {
@@ -1105,30 +919,25 @@ pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<Pers
                 None
             };
 
-            // The only warmup this save performs — recreate_all must not fire a
-            // second background one for the same endpoint.
+            // The only warmup this save performs — `recreate_all` must not fire a second one.
             crate::providers::recreate_all(&CONFIG.snapshot(), false);
             return Ok(PersistOutcome {
                 value: canonical,
                 warning,
             });
         }
-        // No warn-and-save on key fields: warmup never validates keys (a GET ignoring auth
-        // status), so these saves only validate + write and let `recreate_all` rebuild the
-        // provider. That keeps the custom-endpoint warning channel off the key fields.
+        // No warn-and-save on key fields: warmup never validates keys, so these only validate and
+        // write.
         CONFIG_KEY_PROVIDER_KEY | CONFIG_KEY_PROVIDER_ENDPOINT_KEY => {
             let _ = probe_validate_write(key, &trimmed).await?;
-            // A save pre-warms the new credential's pool; a clear has nothing to warm, and the
-            // provider is rebuilt either way.
+            // A save pre-warms the new credential's pool; a clear has nothing to warm.
             crate::providers::recreate_all(&CONFIG.snapshot(), !trimmed.is_empty());
             return Ok(PersistOutcome {
                 value: canonical,
                 warning: None,
             });
         }
-        // A channel credential is checked before the write and hot-reloads the channel that owns
-        // it after. Which keys those are is the installed claim's answer, never a key this module
-        // names.
+        // A channel credential is checked before the write and hot-reloads its channel after.
         _ if crate::channels::owns_credential(key) => {
             write_channel_credential(key, trimmed_or_none(&trimmed).as_deref()).await?;
             return Ok(PersistOutcome {
@@ -1148,9 +957,8 @@ pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<Pers
     })
 }
 
-/// One provider choice as it is written: the custom endpoint and its own credential (`None` is
-/// OpenRouter's own, the default), the OpenRouter account key when the choice sets one, and the
-/// models the two chat slots take.
+/// One provider choice as it is written: the custom endpoint and its own credential, the OpenRouter
+/// account key when the choice sets one, and the two chat slots.
 pub(crate) struct ProviderConfig<'a> {
     pub endpoint: Option<(&'a str, &'a str)>,
     pub provider_key: Option<&'a str>,
@@ -1158,17 +966,9 @@ pub(crate) struct ProviderConfig<'a> {
     pub worker_model: &'a str,
 }
 
-/// Persist one whole provider choice — both chat model slots, the endpoint, that endpoint's own
-/// key and, for OpenRouter's own, the account key — as a single transaction: either the choice is
-/// stored completely or nothing changes.
-///
-/// `endpoint: None` is OpenRouter's own: the default endpoint settles to the empty row and drops
-/// the custom endpoint's key, which is only meaningful while a custom endpoint is active.
-/// `provider_key: None` leaves the account row alone, so a choice naming only a custom endpoint
-/// does not erase an account media generation may still ride.
-///
-/// Unlike a single settled field, the endpoint is not probed in the foreground: the provider is
-/// rebuilt with a background warmup, so a slow or unreachable endpoint never holds the caller.
+/// Persist one whole provider choice as a single transaction; `endpoint: None` is OpenRouter's own
+/// and drops the custom key, `provider_key: None` leaves the account row alone, and the endpoint is
+/// warmed up in the background rather than probed.
 pub(crate) async fn persist_provider_choice(choice: ProviderConfig<'_>) -> Result<()> {
     let _guard = persist_lock().lock().await;
     let manager_model = choice.manager_model.trim();
@@ -1181,8 +981,7 @@ pub(crate) async fn persist_provider_choice(choice: ProviderConfig<'_>) -> Resul
         None => ("", ""),
         Some((endpoint, key)) => {
             let endpoint = endpoint.trim();
-            // Neither an empty nor the default URL counts as configured, so storing one would leave
-            // the install with no provider at all.
+            // Neither an empty nor the default URL counts as configured.
             anyhow::ensure!(!endpoint.is_empty(), "a custom endpoint needs a URL");
             anyhow::ensure!(
                 !is_default_endpoint(endpoint),
@@ -1218,28 +1017,18 @@ pub(crate) async fn persist_provider_choice(choice: ProviderConfig<'_>) -> Resul
     Ok(())
 }
 
-/// Save one channel credential and name what it identifies: the live check a changed value earns
-/// belongs to the channel that owns the key, and that same answer is what names the account, so a
-/// caller that wants both does not ask the platform twice. Returns the identity described for a
-/// person, or `None` when nothing was checked — an unchanged value, a cleared one, a key no channel
-/// owns, or a relay with no endpoint yet.
+/// Save one channel credential and name what it identifies: the live check belongs to the channel
+/// that owns the key, and that answer names the account. Returns the identity, or `None` when
+/// nothing was checked.
 pub(crate) async fn persist_credential(key: &str, value: &str) -> Result<Option<String>> {
     let _guard = persist_lock().lock().await;
     write_channel_credential(key, trimmed_or_none(value.trim()).as_deref()).await
 }
 
-/// One channel credential's write: check a changed value through the channel that owns the key —
-/// the same call that names what the value identifies, so a caller wanting both asks once — then
-/// write the KV row and tell that channel its configuration moved.
-///
-/// Returns what the value identifies, or `None` when nothing was checked: an unchanged value, a
-/// cleared one, or a key no channel owns.
-///
-/// # Precondition
-/// The caller holds [`persist_lock`]; this helper does not acquire it.
+/// Check a changed value through the channel that owns the key, then write the KV row and tell that
+/// channel its configuration moved. Caller holds [`persist_lock`].
 async fn write_channel_credential(key: &str, value: Option<&str>) -> Result<Option<String>> {
-    // Normalised on both sides, so a row cleared earlier in this process (stored as `""`, read back
-    // as `None` by the field's own accessor) compares as the same value it is.
+    // Normalised on both sides, so a cleared row (`""` stored, `None` read back) compares equal.
     let unchanged = trimmed_or_none(CONFIG.snapshot().get_string_field(key).unwrap_or_default())
         .as_deref()
         == value;
@@ -1251,8 +1040,8 @@ async fn write_channel_credential(key: &str, value: Option<&str>) -> Result<Opti
     };
     write_kv_and_update_config(key, value.unwrap_or_default()).await?;
     if !unchanged && let Err(e) = crate::channels::restart_owner_of(key) {
-        // The value is written and takes effect at the next start; only the hot-reload failed, so
-        // the save stands. No warning: that slot belongs to the endpoint arm.
+        // Written and effective at the next start; only the hot-reload failed, so the save stands.
+        // No warning: that slot belongs to the endpoint arm.
         tracing::warn!(
             key,
             "Channel reload after a credential change failed (non-fatal, value saved): {e:#}"
@@ -1261,8 +1050,7 @@ async fn write_channel_credential(key: &str, value: Option<&str>) -> Result<Opti
     Ok(identity)
 }
 
-/// The configuration `rows` would settle, validated — nothing is written. A caller checks the whole
-/// set before the first row, so a refused value cannot leave half of it behind.
+/// The configuration `rows` would settle, validated — nothing is written.
 fn validated_probe(rows: &[(&str, &str)]) -> Result<ConfigData> {
     let mut probe = CONFIG.snapshot();
     for (key, value) in rows {
@@ -1273,33 +1061,23 @@ fn validated_probe(rows: &[(&str, &str)]) -> Result<ConfigData> {
     Ok(probe)
 }
 
-/// Probe→validate→write for the provider arms: snapshot the live CONFIG, apply
-/// `key = trimmed`, normalize, validate, then write the KV row and mirror it into
-/// CONFIG. Returns the probe — the live config with only this field applied, so
-/// concurrent changes to other fields are never clobbered.
-///
-/// # Precondition
-/// The caller holds [`persist_lock`]; this helper does not acquire it.
-///
-/// Provider arms only — telegram/image_model/others validate differently. The
-/// probe is consumed only by the endpoint arm (for warmup); the key arm
-/// discards it via `let _ = …`.
+/// Probe→validate→write for the provider arms: snapshot the live CONFIG, apply `key = trimmed`,
+/// validate, write the KV row and mirror it into CONFIG. Returns the probe, so concurrent changes
+/// elsewhere are never clobbered. Caller holds [`persist_lock`].
 async fn probe_validate_write(key: &str, trimmed: &str) -> Result<ConfigData> {
     let probe = validated_probe(&[(key, trimmed)])?;
     write_kv_and_update_config(key, trimmed).await?;
     Ok(probe)
 }
 
-/// Persist a settled provider priority list (`""` clears it), returning the
-/// canonical value. Priority applies only to the manager and worker slots.
+/// Persist a settled provider priority list (`""` clears it), returning the canonical value.
 pub async fn persist_settled_routing_order(model: &str, order: &str) -> Result<String> {
     let _guard = persist_lock().lock().await;
     let order = trimmed_or_none(order);
     save_routing_row(model, order).await
 }
 
-/// Write a single routing row (UPSERT or DELETE-if-empty) and mirror it into
-/// the in-memory CONFIG. Caller holds [`persist_lock`].
+/// Write a single routing row (UPSERT or DELETE-if-empty) and mirror it into CONFIG.
 async fn save_routing_row(model: &str, order: Option<String>) -> Result<String> {
     let store = crate::config_db::store();
     store.save_model_routing(model, order.as_deref()).await?;
@@ -1307,10 +1085,9 @@ async fn save_routing_row(model: &str, order: Option<String>) -> Result<String> 
     Ok(order.unwrap_or_default())
 }
 
-/// A model's provider priority list installed in the process-global CONFIG for a test, cleared again
-/// when the guard drops — a panic mid-test must not leave a test's providers installed for the rest
-/// of the binary. In memory only: [`crate::providers::selection`] reads the mirror, so no row is
-/// written and none can be left behind.
+/// A test's provider priority list installed in the global CONFIG, cleared when the guard drops. In
+/// memory only: [`crate::providers::selection`] reads the mirror, so no row is written and none can
+/// be left behind.
 #[cfg(test)]
 pub(crate) fn test_routing_order(model: &str, order: &str) -> TestRoutingOrder {
     CONFIG.set_model_routing_row(model, Some(order.to_string()));
@@ -1328,14 +1105,10 @@ impl Drop for TestRoutingOrder {
     }
 }
 
-/// Write a single `config_kv` row (delete when the value is empty after
-/// trimming) and mirror it into the in-memory CONFIG. Caller holds
-/// [`persist_lock`].
+/// Write a single `config_kv` row (delete when empty) and mirror it into CONFIG.
 async fn write_kv_and_update_config(key: &str, trimmed: &str) -> Result<()> {
-    // Reject unknown keys BEFORE touching the DB: `set_string_field` is lenient
-    // (returns `false`, CONFIG untouched), so writing the row anyway would orphan
-    // a DB entry and silently diverge DB from CONFIG. A namespaced key is an
-    // integration's own slot, written for it and never mirrored into CONFIG.
+    // Reject unknown keys BEFORE touching the DB: `set_string_field` is lenient, so writing the row
+    // anyway would orphan a DB entry and silently diverge DB from CONFIG.
     if !ConfigData::STRUCT_FIELDS_DEFAULT.has_string_field(key) && !is_integration_key(key) {
         anyhow::bail!("unknown config field: {key}");
     }
@@ -1354,8 +1127,7 @@ async fn write_kv_and_update_config(key: &str, trimmed: &str) -> Result<()> {
 pub enum OnboardingState {
     /// Fresh install, no provider configured yet.
     Init,
-    /// Onboarding complete: the greeting was auto-sent and the Assistant drives
-    /// onboarding from here.
+    /// Onboarding complete: the greeting was auto-sent and the Assistant drives it from here.
     Finished,
 }
 
@@ -1363,10 +1135,8 @@ impl OnboardingState {
     #[must_use]
     pub fn from_raw(s: Option<&str>) -> Self {
         match s {
-            // Legacy `"welcomed"` (Support ran onboarding) reads as `Finished`:
-            // nothing writes it anymore, and a user stuck there is deliberately
-            // NOT migrated back to `Init`. Other unknown/corrupt values fail
-            // toward `Init`.
+            // Legacy `"welcomed"` reads as `Finished`; a user stuck there is deliberately NOT
+            // migrated back.
             Some("welcomed" | "finished") => Self::Finished,
             _ => Self::Init,
         }
@@ -1380,12 +1150,7 @@ impl OnboardingState {
     }
 }
 
-/// Reject common misconfigurations before persisting.
-///
-/// # Precondition
-/// [`ConfigData::normalize`] MUST have run: every `Option<String>` is assumed
-/// trimmed, empty collapsed to `None`, for **every** field regardless of its
-/// accessor annotation.
+/// Reject common misconfigurations before persisting; [`ConfigData::normalize`] MUST have run.
 fn validate_config(config: &ConfigData) -> Result<()> {
     if let Some(ref ep) = config.provider_endpoint {
         if !is_http_url(ep) {
@@ -1393,12 +1158,9 @@ fn validate_config(config: &ConfigData) -> Result<()> {
                 "Provider endpoint must be a valid URL starting with https:// or http://"
             );
         }
-        // Empty-host rejection lives here, not in `is_http_url` (prefix-only by
-        // design). Beyond it, nothing is rejected: `https://exa mple.com` passes
-        // and is deferred to warmup — do not over-tighten. IPv6 literals and
-        // userinfo are out of scope. The authority is trimmed twice (overall
-        // `normalize` + here) to catch whitespace-only hosts like
-        // `https://   /v1`.
+        // Empty-host rejection lives here, not in `is_http_url` (prefix-only by design); beyond it
+        // nothing is rejected and `https://exa mple.com` is deferred to warmup — do not
+        // over-tighten.
         let rest = ep
             .strip_prefix("https://")
             .or_else(|| ep.strip_prefix("http://"))
@@ -1426,9 +1188,7 @@ mod tests {
     use super::*;
 
     /// The shipped media lists, the picker defaults and the coded pins move together: a default
-    /// outside its list is a model no user could pick, a listed model without a pin is one
-    /// OpenRouter routes itself, and a pin with no listed model behind it is a stale entry a
-    /// retirement left behind.
+    /// outside its list is un-pickable, and a pin with no listed model is a stale entry.
     #[test]
     fn shipped_media_lists_defaults_and_pins_move_together() {
         // Picker order: the default first.
@@ -1474,8 +1234,8 @@ mod tests {
         }
     }
 
-    /// The OpenRouter key is only ever used for the default endpoint; a keyless
-    /// custom endpoint sends NO Authorization header.
+    /// The OpenRouter key is only ever used for the default endpoint; a keyless custom endpoint
+    /// sends NO Authorization header.
     #[test]
     fn chat_credential_isolates_keys_per_endpoint() {
         let mut cfg = ConfigData::STRUCT_FIELDS_DEFAULT;
@@ -1502,11 +1262,7 @@ mod tests {
         assert_eq!(chat_credential(&ConfigData::STRUCT_FIELDS_DEFAULT), None);
     }
 
-    /// Regression for an ordering bug: `validate_config` (untrimmed
-    /// `starts_with`) once ran *before* `normalize`. What validation REFUSES is
-    /// pinned through the settle-and-persist path
-    /// (`config_db::tests::test_persist_settled_rejects_invalid_values_before_writing`),
-    /// which also holds that nothing is written when it refuses.
+    /// Regression: `validate_config` (untrimmed `starts_with`) once ran *before* `normalize`.
     #[test]
     fn validate_config_accepts_a_url_however_it_was_padded() {
         let mut config = ConfigData {
@@ -1524,8 +1280,7 @@ mod tests {
         validate_config(&config).unwrap();
     }
 
-    /// Only exact full-string matches are rewritten, and a model with a built-in
-    /// priority list gets no seeded row; re-running is a no-op.
+    /// Only exact full-string matches are rewritten; re-running is a no-op.
     #[tokio::test]
     async fn migrate_old_default_models_rewrites_every_previous_default() {
         let (store, _dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
@@ -1595,8 +1350,7 @@ mod tests {
             Some("sk-example"),
             "unrelated config keys must never be touched"
         );
-        // The target default has a built-in list of its own, so migrating a slot
-        // to it writes no routing row — a row would freeze that list.
+        // The target default has a built-in list, so migrating to it writes no routing row.
         assert!(
             store.get_all_model_routings().await.unwrap().is_empty(),
             "migrating a slot to a model with a built-in list must not write a routing row"
@@ -1627,13 +1381,11 @@ mod tests {
         );
     }
 
-    /// Regression for retired slots: the orphan purge must delete a pre-hardcode row so a stale
-    /// value cannot resurface if the key returns. Known keys and shared namespaces survive.
+    /// Regression for retired slots: the orphan purge must delete a pre-hardcode row.
     #[tokio::test]
     async fn purge_unknown_kv_orphans_deletes_retired_rows() {
         let (store, _dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
-        // The video slot, and the row an earlier install carries for the removed transcription
-        // switch: both must stop having any effect and go away at the next start.
+        // The video slot and the removed transcription switch: both must go at the next start.
         for (key, value) in [
             ("video_transcription_model", "qwen/qwen3.7-flash"),
             ("audio_transcription_use_local", "false"),
@@ -1678,9 +1430,8 @@ mod tests {
         }
     }
 
-    /// A `config_kv` key carrying a `':'` is an integration's own slot: a reload keeps it while an
-    /// unknown key with no namespace is still purged. The write guard agrees with the purge — the
-    /// same namespaced key is accepted and the same orphan refused.
+    /// A `config_kv` key carrying a `':'` is an integration's own slot: a reload keeps it, while an
+    /// unknown unnamespaced key is purged.
     #[tokio::test]
     #[serial_test::serial(config_persist)]
     async fn an_integration_namespace_survives_the_reload_that_purges_unknown_keys() {

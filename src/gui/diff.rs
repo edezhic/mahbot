@@ -1,16 +1,12 @@
 //! Diff dashboard page — view git diff against HEAD with syntax highlighting.
 //!
-//! Shows staged + unstaged changes and untracked files from the worktree snapshot both the footer
-//! and this window draw from, with per-file tree-sitter syntax highlighting. Files are parsed in
-//! their entirety for correct multi-line token coloring; working-tree diffs read the old version
-//! from HEAD and the new version from disk, while commit views read both sides via git
-//! (`run_git_show`).
+//! Shows staged, unstaged and untracked changes from the worktree snapshot, with per-file
+//! tree-sitter highlighting: files are parsed in their entirety for correct multi-line token
+//! coloring. Working-tree diffs read the old version from HEAD and the new one from disk; commit
+//! views read both sides via git (`run_git_show`).
 //!
-//! The page layout splits into an auto-sizing directory tree sidebar (left) and a scrollable diff
-//! panel (right, filling the remaining width). Click a file in the tree to filter the diff to just
-//! that file; click again to show all files.
-//!
-//! Auto-refreshes every 5 seconds when a workspace is selected.
+//! An auto-sizing tree on the left filters the scrollable diff panel on the right; it
+//! auto-refreshes every 5 seconds when a workspace is selected.
 use super::diff_widget::{self, DiffBufferWidget, DiffFileBuffer};
 use super::highlight::{FileHighlights, HighlightLanguage, parse_highlights};
 
@@ -39,35 +35,20 @@ use super::widgets::{self, FileTree, TreeNavDirection};
 const MAX_DIFF_LINES: usize = 20000;
 const MAX_HUNKS: usize = 1000;
 
-/// Returns `true` if `file` matches the optional `selected_file` path.
+/// `None` matches every file.
 ///
-/// When `selected_file` is `None`, every file matches (no filter is active). When `selected_file`
-/// is `Some(path)`, only the file whose `.path` equals `path` matches.
-///
-/// # Behavioural invariant
-///
-/// This filter must be applied identically in `compute_truncation_index`, `build_diff_content`, and
-/// `diff_widget::build_file_buffers` so that truncation boundaries and rendered content agree. This
-/// function is the single point of truth.
+/// Applied identically in `compute_truncation_index`, `build_diff_content` and
+/// `diff_widget::build_file_buffers`, so truncation boundaries and rendered content agree.
 pub(super) fn file_matches_selection(file: &DiffFile, selected_file: Option<&str>) -> bool {
     selected_file.is_none_or(|sel| file.path == sel)
 }
 
-/// Compute the index of the first [`DiffFile`] to exclude due to truncation limits.
+/// The first [`DiffFile`] that would exceed either `max_hunks` or `max_lines`, or `None` when all
+/// files fit or `limits` is `None`.
 ///
-/// Iterates over `diff_files`, applying the same `selected_file` filter and binary/too-large
-/// skipping as the rendering functions. Returns `Some(idx)` where `idx` is the first file that
-/// would exceed either `max_hunks` or `max_lines`, or `None` if all files fit within the limits.
-///
-/// When `limits` is `None`, always returns `None` (no truncation).
-///
-/// # Behavioural contract
-///
-/// - Truncation is **file-boundary only**: no mid-hunk or mid-file cut-off.
-/// - Binary and too-large files consume no hunk/line capacity but occupy
-///   array positions — the returned index accounts for them.
-/// - File filtering delegates to [`file_matches_selection`] — the single
-///   source of truth.
+/// Truncation is **file-boundary only** — no mid-hunk or mid-file cut-off. Binary and too-large
+/// files consume no capacity but occupy array positions, which the index accounts for. The
+/// `selected_file` filter is the renderers' own, through [`file_matches_selection`].
 pub(super) fn compute_truncation_index(
     diff_files: &[DiffFile],
     selected_file: Option<&str>,
@@ -105,9 +86,7 @@ const RENAME_COLOR: Color = theme::ACCENT_LIGHT;
 
 #[derive(Debug, Clone)]
 pub enum DiffMessage {
-    /// The workspace the dashboard resolved for the current selection, as the filesystem path every
-    /// git operation of this view runs against. The diff view never resolves a workspace by name;
-    /// the dashboard sends [`DiffMessage::WorkspaceUnresolved`] instead while nothing resolves.
+    /// The path every git operation runs against; the view never resolves a workspace by name.
     WorkspaceSelected(String),
     WorkspaceUnresolved,
     DiffLoaded(u64, Result<LoadedDiff, String>),
@@ -119,7 +98,6 @@ pub enum DiffMessage {
     CommitResult(Result<CommitInfo, String>),
     CloseModal,
     Toast(super::ToastMessage),
-    /// Ctrl+B toggled tree keyboard focus on/off.
     TreeFocusToggled,
     TreeNavUp,
     TreeNavDown,
@@ -139,8 +117,7 @@ pub enum DiffMessage {
     DiscardResult(Result<(), String>),
 }
 
-/// Everything one diff load produced: the files to display and, for the working tree, the note
-/// describing what the bounded read left out.
+/// The files to display and, for the working tree, what the bounded read left out.
 #[derive(Debug, Clone)]
 pub struct LoadedDiff {
     pub files: Vec<DiffFile>,
@@ -152,8 +129,7 @@ pub struct DiffFile {
     dfile: crate::git::diff_parse::DiffFile,
     pub old_highlights: Option<FileHighlights>,
     pub new_highlights: Option<FileHighlights>,
-    /// Added lines for display. Worktree entries carry the manifest's count; only commit views
-    /// derive it from the hunks.
+    /// Worktree entries carry the manifest's count; only commit views derive it from the hunks.
     pub add_count: usize,
     pub remove_count: usize,
 }
@@ -238,9 +214,7 @@ pub struct DiffState {
     committing: bool,
     current_commit_ref: Option<String>,
     current_commit_message: Option<String>,
-    /// When true, the next successful [`DiffMessage::DiffLoaded`] recursively expands all directory
-    /// nodes in the file tree (nested folders included). Cleared after expansion. Not set on
-    /// periodic auto-refresh ticks.
+    /// The next successful [`DiffMessage::DiffLoaded`] expands every directory, then clears this.
     tree_auto_expand_pending: bool,
 }
 
@@ -272,11 +246,8 @@ impl DiffState {
         self.current_commit_ref.is_some()
     }
 
-    /// Reset all diff view state fields that could render stale data during the async loading
-    /// window after a context switch.
-    ///
-    /// Handlers that also need to update `resolved_workspace_path`, `diff_loading`,
-    /// `diff_has_loaded`, or `generation` should call this first, then set those fields.
+    /// Callers that also set `resolved_workspace_path`, `diff_loading`, `diff_has_loaded` or
+    /// `generation` do so after this.
     fn clear_diff_state(&mut self) {
         self.error = None;
         self.status_message = None;
@@ -310,13 +281,9 @@ impl DiffState {
         if self.resolved_workspace_path.is_some() {
             subs.push(iced::time::every(Duration::from_secs(5)).map(|_| DiffMessage::Tick));
         }
-        // Keyboard: Ctrl+B toggles tree focus; arrow/Enter messages are ignored by update handlers
-        // unless the tree is currently focused. This closure must stay non-capturing because iced
-        // validates that in release builds. NOTE: Escape-dismiss of tree focus is deliberately NOT
-        // wired here. `DiffMessage::Escape` was removed as dead code (the Dashboard never forwards
-        // Escape to the diff modal, and this subscription maps only Ctrl+B plus the arrow/Enter nav
-        // keys). If Escape-dismiss is ever desired, wire it into this subscription first — do not
-        // re-add the variant without the key mapping.
+        // Ctrl+B toggles tree focus; arrow/Enter are ignored unless it is focused. The closure must
+        // stay non-capturing: iced validates that in release builds. Escape-dismiss is deliberately
+        // NOT wired, so do not re-add the variant without mapping it here.
         subs.push(keyboard::listen().filter_map(|event| {
             use keyboard::Key;
             let (key, modifiers, physical_key) = super::parse_key_press(event)?;
@@ -339,12 +306,8 @@ impl DiffState {
         iced::Subscription::batch(subs)
     }
 
-    /// Start loading a diff. Returns a [`Task`] that will produce a [`DiffMessage::DiffLoaded`]
-    /// when complete. Guards against stale results via the generation counter.
-    ///
-    /// Sets `diff_loading = true` and increments the generation counter. Callers are responsible
-    /// for setting `diff_has_loaded` as appropriate before calling this (it should be `false` on
-    /// context switches, left unchanged on auto-refresh ticks).
+    /// Sets `diff_loading` and increments the generation counter, which drops stale results. The
+    /// caller sets `diff_has_loaded` itself: `false` on a context switch, unchanged on a refresh.
     fn spawn_diff_load(&mut self, commit_ref: Option<String>) -> Task<DiffMessage> {
         self.diff_loading = true;
         self.generation = self.generation.wrapping_add(1);
@@ -355,22 +318,16 @@ impl DiffState {
         })
     }
 
-    /// Show `hash` as the commit this view displays, against the workspace it already resolves:
-    /// loads the commit's diff and fetches its message.
-    ///
-    /// The callers own the resolved path — [`DiffMessage::NavigateToCommit`] keeps the one this
-    /// view has, [`DiffMessage::CommitInWorkspace`] points it at another project first.
+    /// Callers own the resolved path: [`DiffMessage::CommitInWorkspace`] points it at another
+    /// project first.
     fn show_commit(&mut self, hash: String) -> Task<DiffMessage> {
         self.clear_diff_state();
-        // clear_diff_state() resets all viewing state (file tree, buffers, error, etc.) including
-        // current_commit_ref. We re-establish current_commit_ref below; the rest stays cleared for
-        // the new commit's diff to load into. Set commit ref before spawning task (prevents Tick
-        // race: subscription checks .is_some() to skip).
+        // `clear_diff_state()` resets `current_commit_ref` too. Setting it before the spawn
+        // prevents a Tick race: the subscription skips on `.is_some()`.
         self.current_commit_ref = Some(hash.clone());
         self.diff_has_loaded = false;
 
-        // Load the diff and fetch the commit message in parallel — both against the workspace this
-        // view resolves, which it keeps across the navigation.
+        // Both against the workspace this view resolves, which it keeps across the navigation.
         let msg_path = self.resolved_workspace_path.clone();
         let msg_hash = hash.clone();
         let msg_hash_for_git = hash.clone();
@@ -401,8 +358,8 @@ impl DiffState {
                 self.resolved_workspace_path = None;
                 self.diff_has_loaded = false;
                 self.diff_loading = false;
-                // Invalidate a load still in flight, so its result cannot land over the workspace
-                // that was just cleared.
+                // Invalidate a load in flight, so its result cannot land over the cleared
+                // workspace.
                 self.generation = self.generation.wrapping_add(1);
                 Task::none()
             }
@@ -426,8 +383,7 @@ impl DiffState {
                             };
                         }
                         self.file_tree.nodes = build_tree(&files);
-                        // Expand all directories recursively on first load for this
-                        // workspace/commit context. Periodic refreshes do not reset this.
+                        // First load for this workspace/commit context; refreshes do not reset it.
                         if self.tree_auto_expand_pending {
                             collect_dir_paths(
                                 &self.file_tree.nodes,
@@ -468,8 +424,7 @@ impl DiffState {
             }
             DiffMessage::NavigateToCommit(hash) => self.show_commit(hash),
             DiffMessage::CommitInWorkspace { path, hash } => {
-                // `show_commit` clears the viewing state but not the resolved path, which is what
-                // this arm is here to point.
+                // `show_commit` clears the viewing state but not the resolved path.
                 self.resolved_workspace_path = Some(PathBuf::from(path));
                 self.show_commit(hash)
             }
@@ -482,7 +437,6 @@ impl DiffState {
                 self.spawn_diff_load(None)
             }
             DiffMessage::CommitMessageFetched(hash, msg) => {
-                // Only accept if we're still viewing the same commit.
                 if self.current_commit_ref.as_deref() == Some(&hash) {
                     self.current_commit_message = msg;
                 }
@@ -507,8 +461,7 @@ impl DiffState {
                 Task::none()
             }
             DiffMessage::SelectFile(path) => {
-                // Clicking a file tree row transfers keyboard focus to the tree so that arrow keys
-                // navigate the tree instead of the editor.
+                // Focus the tree, so arrow keys navigate it instead of the editor.
                 self.file_tree.tree_focused = true;
                 self.file_tree.focus_path(&path);
                 if self.selected_file.as_deref() == Some(&path) {
@@ -585,7 +538,6 @@ impl DiffState {
             DiffMessage::CloseModal | DiffMessage::Toast(_) => Task::none(),
 
             DiffMessage::DiscardPath(path, target) => {
-                // Guard: no discard from historical commit view.
                 if self.current_commit_ref.is_some() {
                     return Task::none();
                 }
@@ -791,8 +743,7 @@ impl DiffState {
         } else if self.diff_loading && !self.diff_has_loaded {
             diff_pane_container(widgets::loading_text())
         } else if self.resolved_workspace_path.is_none() {
-            // Defensive: the modal is gated on a resolution, so this is not reached in production;
-            // it keeps an unresolved view from claiming a clean working tree.
+            // Defensive: an unresolved view must not claim a clean working tree.
             diff_pane_container(
                 text("Select a workspace to view its diff.")
                     .size(theme::TEXT_13)
@@ -819,8 +770,7 @@ impl DiffState {
             .style(theme::base_container_style)
             .into()
         } else if self.diff_files.is_empty() {
-            // Every uncommitted file was left out by the read cap; the note strip above says so,
-            // and this must not claim a clean tree.
+            // Every file was left out by the read cap; the note strip above says so.
             diff_pane_container(
                 text("Nothing to display.")
                     .size(theme::TEXT_13)
@@ -850,10 +800,8 @@ impl DiffState {
             .enumerate()
             .map(|(i, n)| self.render_tree_node(n, 0, 0, i == count - 1))
             .collect();
-        // Natural width of every rendered row, in render order, for the auto-sizing tree panel.
-        // Replicates the exact row composition: guide (depth*2 box-drawing chars at 14px) + lucide
-        // icon (TREE_ICON_SIZE for dirs and files) + 4px gap + name at 14px, plus the ± change
-        // counts at 10px with a 6px trailing gap on file rows.
+        // Natural width of every row: guide (depth*2 chars at 14px) + icon + 4px gap + name, plus
+        // the ± counts.
         let row_widths = widgets::collect_tree_row_widths(
             &self.file_tree.nodes,
             &self.file_tree.expanded_dirs,
@@ -869,8 +817,7 @@ impl DiffState {
                         None,
                     )
                 } else {
-                    // File rows always render a counts slot (empty when the file has no changes or
-                    // is not in the diff list) plus a 6px trailing gap.
+                    // File rows always render a counts slot, even when it is empty.
                     let (add_label, rem_label) = match counts_slot(
                         self.diff_files.iter().find(|f| f.path == node.full_path),
                     ) {
@@ -1079,7 +1026,6 @@ impl DiffState {
                 continue;
             }
 
-            // Truncation check — stop before the first file that would exceed caps
             if let Some(limit) = truncate_at {
                 if idx >= limit {
                     truncated = true;
@@ -1118,8 +1064,7 @@ impl DiffState {
                 )
             };
 
-            // The tinted band spans the wrapper's content width, so it sits at the uniform 8px
-            // inset from the panel edge instead of touching it.
+            // The band spans the content width, so it sits at the uniform 8px inset.
             rows.push(
                 container(
                     row![
@@ -1287,8 +1232,7 @@ async fn load_worktree_diff(repo_path: &Path) -> Result<LoadedDiff, String> {
                 )
             })
         };
-        // The manifest is the rename authority, so the entry keeps the old path the patch would
-        // have carried and is rendered as one renamed file.
+        // The manifest is the rename authority, so the entry keeps the old path the patch carried.
         if let Some(old_path) = &change.old_path {
             dfile.old_path = Some(old_path.clone());
             dfile.status = DiffFileStatus::Renamed;
@@ -1331,8 +1275,7 @@ async fn untracked_diff_file(
             crate::git::diff_parse::DiffFile::placeholder(path.to_owned(), DiffContent::Binary)
         }
         UntrackedKind::Text => {
-            // The snapshot already confirmed this file is text; this read only fetches the content
-            // the manifest does not retain.
+            // The snapshot already confirmed this is text; this read only fetches the content.
             match read_untracked_file(&root.join(path)).await {
                 UntrackedFileRead::Text(text) => make_untracked_diff_file(path, &text),
                 UntrackedFileRead::TooLarge(size) => crate::git::diff_parse::DiffFile::placeholder(
@@ -1378,9 +1321,8 @@ async fn compute_highlights(
         return (None, None);
     };
 
-    // Build parsers for this file (created in the async task, not on UI thread). Run old and new
-    // highlight computation concurrently to overlap I/O (git subprocess for old version, git/disk
-    // read for new version).
+    // Parsers are built in the async task, off the UI thread; old and new run concurrently to
+    // overlap I/O.
     let (old_hl, new_hl) = tokio::join!(
         compute_old_highlights(dfile, repo_root, lang, commit_ref),
         compute_new_highlights(dfile, repo_root, lang, commit_ref),
@@ -1420,8 +1362,7 @@ async fn compute_new_highlights(
     }
 
     let content = if let Some(hash) = commit_ref {
-        // Historical commit: read file content from git, NOT from disk. The working-tree path may
-        // not match the commit version.
+        // Historical commit: read from git, NOT from disk — the working-tree path may not match.
         run_git_show(repo_root, &dfile.path, Some(hash)).await?
     } else {
         let full_path = repo_root.join(&dfile.path);
@@ -1431,8 +1372,7 @@ async fn compute_new_highlights(
     parse_highlights(&content, lang)
 }
 
-/// Wrap a tree-row button in the "Discard changes" context menu; commit views return the button
-/// unchanged (discarding only applies to the working tree).
+/// Commit views return the button unchanged: discarding only applies to the working tree.
 fn discard_menu_button(
     btn: Element<'_, DiffMessage>,
     full_path: String,
@@ -1515,8 +1455,8 @@ fn build_tree(files: &[DiffFile]) -> Vec<widgets::TreeNode> {
                     }
                 }
                 if let Some(idx) = current.children.iter().position(|c| c.name == *comp) {
-                    // Safe: we just checked/added this child. Need to split the borrow — use index
-                    // after the loop.
+                    // Safe: the child was just checked. Split the borrow by indexing after the
+                    // loop.
                     current = &mut current.children[idx];
                 } else {
                     break;
@@ -1543,9 +1483,6 @@ fn collect_dir_paths(nodes: &[widgets::TreeNode], paths: &mut HashSet<String>) {
 mod tests {
     use super::*;
 
-    /// The diff window's file set and line totals must be exactly the snapshot's change manifest:
-    /// modified + staged + untracked (including files inside a new folder), binary placeholders,
-    /// and empty files.
     #[tokio::test]
     async fn load_diff_working_tree_matches_snapshot_manifest() {
         let (_dir, repo_path) = crate::util::test::init_temp_repo();

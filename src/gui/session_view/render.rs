@@ -1,6 +1,5 @@
-//! Shared rendering components for the agent-session ledger — the tool block, the one-line
-//! key-value pairs summary, and boundary-aware truncation — used by both the Sessions page (full
-//! view) and the Running Agents page (compact).
+//! Shared rendering for the agent-session ledger: the tool block, the pairs summary and
+//! boundary-aware truncation, full or compact.
 
 use iced::widget::{Column, Row, container, text, tooltip};
 use iced::{Alignment, Element, Length};
@@ -9,26 +8,21 @@ use crate::agent::registry::RunningTool;
 use crate::gui::theme;
 use crate::gui::widgets;
 
-/// Max display length (Unicode chars) of a single argument VALUE in the pairs summary; the tooltip
-/// always shows the full value.
+/// Max chars of one argument value; the tooltip shows the full value.
 const MAX_TOOL_VALUE_CHARS: usize = 104;
 
-/// Max display length of the whole pairs line (values already truncated per value), cut at a pair
-/// boundary.
+/// Max chars of the whole pairs line, cut at a pair boundary.
 const MAX_TOOL_PAIRS_LINE_CHARS: usize = 208;
 
-/// Max width (px) of hover tooltip content; long values wrap within it.
 pub(crate) const MAX_TOOL_TOOLTIP_WIDTH: f32 = 560.0;
 
-/// A boundary at which wrapped/truncated text may be cut: whitespace (word wrap) and `/`, `_`, `-`
-/// (paths, URLs, identifiers).
+/// Where text may be cut: whitespace, `/`, `_`, `-`.
 fn is_delim(c: char) -> bool {
     c.is_whitespace() || matches!(c, '/' | '_' | '-')
 }
 
-/// Truncate `s` to at most `max_chars` Unicode chars, cutting at a word or path/URL delimiter
-/// (whitespace, `/`, `_`, `-`) rather than mid-token, with "…" appended when truncated. With no
-/// delimiter inside the cap
+/// Truncate `s` to `max_chars` chars at a word or path/URL delimiter (whitespace, `/`, `_`, `-`),
+/// appending "…"; with no delimiter inside the cap, a hard cut.
 pub(crate) fn truncate_at_boundary(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
@@ -38,13 +32,11 @@ pub(crate) fn truncate_at_boundary(s: &str, max_chars: usize) -> String {
         .nth(max_chars)
         .map(|(byte_idx, _)| byte_idx)
         .expect("char count exceeds max_chars, so a char exists at index max_chars");
-    // The cut lands right before a delimiter: the first `max_chars` chars already end a complete
-    // segment.
+    // A delimiter right after the cap: those chars end a complete segment.
     if s[hard_end..].chars().next().is_some_and(is_delim) {
         return format!("{}…", s[..hard_end].trim_end());
     }
-    // Otherwise back up to the last delimiter strictly inside the cap, so the cut lands at a wrap
-    // boundary (the delimiter is the wrapped segment's final char) instead of mid-word.
+    // Back up to the last delimiter strictly inside the cap, so the cut lands at a wrap boundary.
     let mut cut = None;
     for (char_pos, (byte_idx, c)) in s.char_indices().enumerate() {
         if char_pos >= max_chars {
@@ -58,9 +50,8 @@ pub(crate) fn truncate_at_boundary(s: &str, max_chars: usize) -> String {
     format!("{}…", s[..end].trim_end())
 }
 
-/// Single-line display form of `s`: control characters collapsed to spaces, collecting at most
-/// `max_chars + 1` chars — all [`truncate_at_boundary`] can need — so a long source is never fully
-/// scanned per render.
+/// Control chars collapsed to spaces, at most `max_chars + 1` chars so a long source is never fully
+/// scanned.
 fn collapse_control_chars(s: &str, max_chars: usize) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -68,9 +59,8 @@ fn collapse_control_chars(s: &str, max_chars: usize) -> String {
         .collect()
 }
 
-/// Single-line display form of a value: control characters collapsed to spaces, then truncated to
-/// [`MAX_TOOL_VALUE_CHARS`] at a delimiter boundary with "…" when cut. The bool reports whether the
-/// value was char-cut (it drives the hover tooltip).
+/// One-line form of a value: control chars collapsed, then truncated to [`MAX_TOOL_VALUE_CHARS`];
+/// the bool reports a char cut.
 fn value_display(value: &str) -> (String, bool) {
     let single_line = collapse_control_chars(value, MAX_TOOL_VALUE_CHARS);
     let was_char_cut = single_line.chars().count() > MAX_TOOL_VALUE_CHARS;
@@ -78,12 +68,8 @@ fn value_display(value: &str) -> (String, bool) {
     (display, was_char_cut)
 }
 
-/// One-line args summary plus whether it omits any information (drives the tooltip): a per-value
-/// char cut, the whole-line cap cut, or — in the compact view — a hidden single argument name.
-/// Renders `name: value` pairs, comma-separated, each value collapsed to one line and truncated at
-/// a delimiter boundary to [`MAX_TOOL_VALUE_CHARS`]; the whole line is capped at
-/// [`MAX_TOOL_PAIRS_LINE_CHARS`], cut at a pair boundary with "…". In the compact view a single
-/// argument renders just its value.
+/// The one-line `name: value` pairs summary, plus whether it omits anything — which drives the
+/// tooltip.
 fn tool_pairs_summary(tool: &RunningTool, view: ToolBlockView) -> (String, bool) {
     let compact = view == ToolBlockView::Compact;
     if tool.args.is_empty() {
@@ -107,8 +93,7 @@ fn tool_pairs_summary(tool: &RunningTool, view: ToolBlockView) -> (String, bool)
     if joined.chars().count() <= MAX_TOOL_PAIRS_LINE_CHARS {
         return (joined, omits);
     }
-    // Over budget: keep whole pairs while they fit (leaving room for the trailing "…"), then mark
-    // the cut.
+    // Over budget: keep whole pairs while they fit, leaving room for the trailing "…".
     let mut out = String::new();
     for pair in &rendered {
         let sep = if out.is_empty() { "" } else { ", " };
@@ -120,8 +105,7 @@ fn tool_pairs_summary(tool: &RunningTool, view: ToolBlockView) -> (String, bool)
         out.push_str(pair);
     }
     if out.is_empty() {
-        // Even the first pair alone does not fit — truncate at a delimiter so the cut lands at a
-        // wrap point.
+        // The first pair alone does not fit: truncate at a delimiter.
         (
             truncate_at_boundary(&rendered[0], MAX_TOOL_PAIRS_LINE_CHARS),
             true,
@@ -131,10 +115,8 @@ fn tool_pairs_summary(tool: &RunningTool, view: ToolBlockView) -> (String, bool)
     }
 }
 
-/// The hover tooltip: the tool name header (bold white) followed by every argument pair on its own
-/// line, sorted by FULL value length ascending (stable, so equal-length pairs keep registration
-/// order) — the shortest pairs stay visible even when the longest values extend past the viewport.
-/// Values are full and untruncated, including secrets.
+/// The hover tooltip: the name, then every pair on its own line, shortest value first; values are
+/// full, secrets included.
 fn tool_tooltip<Message: 'static>(tool: &RunningTool) -> Element<'static, Message> {
     let mut pairs = tool.args.clone();
     pairs.sort_by_key(|(_, v)| v.chars().count());
@@ -157,18 +139,15 @@ fn tool_tooltip<Message: 'static>(tool: &RunningTool) -> Element<'static, Messag
     container(content).max_width(MAX_TOOL_TOOLTIP_WIDTH).into()
 }
 
-/// Which session surface renders a tool block. `Compact` is the Running Agents card line (plain
-/// text, glyph-wrapped so long unbroken values fold; a single argument renders just its value).
-/// `Full` is the Sessions transcript bubble (selectable text, word/glyph wrapping).
+/// Which surface renders a block: `Compact` the Running Agents card line, `Full` the transcript
+/// bubble.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolBlockView {
     Compact,
     Full,
 }
 
-/// One shared tool block: bold tool name plus the one-line pairs summary, with a hover tooltip
-/// showing the cap cut, or a hidden argument name in the compact view. Zero-arg tools and fully
-/// visible full-view lines get none.
+/// Bold name plus the pairs summary, with a tooltip when the summary omits something.
 pub(crate) fn tool_block<Message: 'static>(
     tool: &RunningTool,
     view: ToolBlockView,
@@ -202,8 +181,7 @@ pub(crate) fn tool_block<Message: 'static>(
                 .width(Length::Fill)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .into(),
-            // Wrap at glyph level so a long unbroken value (path, URL) folds instead of overflowing
-            // the card.
+            // WordOrGlyph: a long unbroken value must fold, not overflow the card.
             ToolBlockView::Compact => text(args_text)
                 .size(theme::TEXT_11)
                 .color(theme::TEXT_SECONDARY)
@@ -234,8 +212,7 @@ mod tests {
         }
     }
 
-    /// Every cut happens at the last delimiter at or before the cap, falls back to a hard char cut,
-    /// and reports omission.
+    /// Cuts land at the last delimiter at or before the cap, else hard-cut, and report omission.
     #[test]
     fn truncation_cases() {
         let boundary: &[(&str, &str, usize, &str)] = &[

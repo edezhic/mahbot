@@ -1,21 +1,14 @@
-//! The record of a message that arrived and could not be read.
+//! The record of a message that arrived and could not be read: the fixed line ([`NOTICE`]) lands in
+//! the transcript, and the fact — when, who, of what kind, never any content — reaches the next
+//! turn.
 //!
-//! When a recognised person sends something the product cannot read, two things are owed: the
-//! fixed line the sender received ([`NOTICE`]) has to land in the conversation's transcript, so the
-//! owner sees that something arrived and was not read, and the fact — when, who, of what kind,
-//! never any content — has to reach that conversation's next turn. Both wait for that turn, which
-//! is the conversation's only writer: a row appended from the listener would sit outside the turn's
-//! own append, so a live session's `history[..persisted_len]` would no longer mirror its rows in
-//! `id` order, and a trailing `system` row would make an interrupted turn look finished to the
-//! dead-session recovery. The turn writes the line as a row of its own, ahead of its message, in
-//! the same transaction as that message. The row is a `system` row — the product speaking, not the
-//! person, the same shape the compaction summary already takes — and it needs no answer. A
-//! conversation that never speaks again keeps its chat line and its warning but writes no row: the
-//! turn is the one place a row can be added without breaking either guarantee above.
+//! Both wait for that turn, the conversation's only writer: a row appended from the listener would
+//! break a live session's `history[..persisted_len]` mirror in `id` order, and a trailing `system`
+//! row would make an interrupted turn look finished to the dead-session recovery. The turn writes
+//! the line as a `system` row ahead of its message, in the same transaction.
 //!
-//! The queue is in memory, like the product's other show-once bridges: it survives until the turn
-//! that carries it, and a restart loses a fact that no turn was ever told about. It is bounded per
-//! conversation and forgotten when the conversation ends, like the announced-media-failure notes.
+//! The queue is in memory, bounded per conversation and forgotten when it ends; a restart loses a
+//! fact no turn was ever told about.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
@@ -23,43 +16,37 @@ use std::sync::{LazyLock, Mutex};
 use crate::prompt::{load_prompt, substitute};
 use crate::util::UnwrapPoison;
 
-/// The one line a sender whose message could not be read receives, and the one line the transcript
-/// keeps. Fixed and the same for every unreadable kind: it names no kind, promises no retry, and
-/// never repeats what the message said.
+/// The one line the sender and the transcript get: fixed, naming no kind, never the content.
 pub(crate) const NOTICE: &str = "MahBot could not read that message.";
 
-/// How many facts one conversation remembers. Past this the oldest is forgotten.
+/// Facts kept per conversation; past this the oldest is dropped.
 const PENDING_PER_CONVERSATION: usize = 64;
 
-/// One unreadable message as the conversation's next turn is told about it.
+/// One unreadable message, as the next turn is told.
 struct Fact {
-    /// When it arrived, rendered by [`crate::session::render_timestamp`].
     at: String,
-    /// The account that sent it.
     person: String,
-    /// What kind of thing arrived — never any of its content.
     kind: &'static str,
 }
 
-/// The facts queued per conversation, keyed by agent id, in arrival order.
+/// Queued facts per conversation, in arrival order.
 static PENDING: LazyLock<Mutex<HashMap<String, VecDeque<Fact>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// What a conversation's next turn carries from here.
+/// What a conversation's next turn carries.
 pub(crate) struct Pending {
-    /// One transcript row per unreadable message, to be written ahead of the turn's message.
+    /// Written ahead of the turn's message.
     pub(crate) lines: Vec<crate::ChatMessage>,
-    /// The note to attach to that message; empty when nothing is queued.
+    /// Attached to that message; empty when nothing is queued.
     pub(crate) note: String,
 }
 
-/// Whether this row is the fixed line an unreadable message left behind.
+/// Whether this row is the fixed line an unreadable message left.
 pub(crate) fn is_notice(message: &crate::ChatMessage) -> bool {
     message.role == crate::ChatRole::System && message.content == NOTICE
 }
 
-/// Queue a message that could not be read for `agent_id`'s next turn. Nothing is written here: the
-/// turn owns the conversation's history (see the module header).
+/// Queue an unreadable message for `agent_id`'s next turn; nothing is written here.
 pub(crate) fn record(agent_id: &str, person: &str, kind: &'static str) {
     let mut pending = PENDING.lock().unwrap_poison();
     let facts = pending.entry(agent_id.to_string()).or_default();
@@ -73,16 +60,13 @@ pub(crate) fn record(agent_id: &str, person: &str, kind: &'static str) {
     }
 }
 
-/// Forget what `agent_id`'s conversation has been told but no turn has carried yet: the session
-/// store calls it when a conversation's session ends (deleted or reset, including the bulk purge),
-/// so a fact never rides a new conversation's first turn.
+/// Called when a conversation's session ends, so a fact never rides a new conversation's turn.
 pub(crate) fn forget(agent_id: &str) {
     PENDING.lock().unwrap_poison().remove(agent_id);
 }
 
-/// The lines a conversation is owed but its next turn has not written yet, oldest first. The
-/// Sessions page shows them, so the owner does not have to wait for a turn to see that something
-/// arrived and was not read; the turn replaces them with their rows.
+/// What the conversation is owed and no turn has written yet, oldest first; the Sessions page shows
+/// them.
 pub(crate) fn pending_lines(agent_id: &str) -> Vec<crate::ChatMessage> {
     PENDING
         .lock()
@@ -92,13 +76,12 @@ pub(crate) fn pending_lines(agent_id: &str) -> Vec<crate::ChatMessage> {
         .unwrap_or_default()
 }
 
-/// One transcript row per unreadable message, for the turn that writes them.
+/// One row per unreadable message.
 fn notice_lines(count: usize) -> Vec<crate::ChatMessage> {
     vec![crate::ChatMessage::system(NOTICE); count]
 }
 
-/// Take what `agent_id`'s conversation has not been told yet, oldest first: one transcript row per
-/// fact, and the note the turn's message carries.
+/// Take what the conversation has not been told: one row per fact, plus the note.
 pub(crate) fn drain(agent_id: &str) -> Pending {
     let Some(facts) = PENDING.lock().unwrap_poison().remove(agent_id) else {
         return Pending {

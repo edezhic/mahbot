@@ -36,42 +36,32 @@ pub(crate) enum BoardMessage {
         tickets: Vec<Ticket>,
         generation: u64,
     },
-    /// A failed board read. Carries the board generation captured at dispatch,
-    /// mirroring [`BoardMessage::Refreshed`], so a stale failure is dropped.
+    /// A failed board read, carrying the board generation captured at dispatch so a stale failure
+    /// is dropped.
     RefreshError {
         error: String,
         generation: u64,
     },
-    /// A ticket change delivered by the CDC change stream (see
-    /// [`crate::db::cdc`]). The board applies the delta idempotently by ticket id.
+    /// A ticket change delivered by the CDC change stream; the board applies it idempotently by
+    /// ticket id.
     TicketChanged(Box<crate::db::cdc::ChangeEvent>),
-    /// The change stream lagged — force a full board refresh (the delta was
-    /// lost, so the snapshot is the only safe way to recover).
+    /// The change stream lagged — force a full board refresh, since the delta was lost.
     BoardRefreshNeeded,
     TicketUpserted(Ticket),
     TicketDetails(Box<Ticket>),
     DetailError(String),
-    /// CDC-driven re-fetch of the open ticket detail (see
-    /// [`BoardState::refresh_selected_ticket`]). Carries the comment
-    /// generation captured at dispatch so stale callbacks (modal closed
-    /// or ticket switched while in flight) are dropped. Unlike
-    /// `TicketDetails`, this is non-destructive: an in-progress comment draft survives.
+    /// CDC-driven re-fetch of the open ticket detail ([`BoardState::refresh_selected_ticket`]).
+    /// Unlike `TicketDetails`, it is non-destructive: an in-progress comment draft survives.
     TicketDetailsRefreshed(u64, Box<Ticket>),
-    /// CDC-driven re-fetch of the open ticket detail failed. Carries the
-    /// generation for the same stale-callback detection as
-    /// `TicketDetailsRefreshed`. Kept separate from `DetailError` so a
-    /// stale refresh error cannot clear `selected_loading` mid-open.
+    /// The CDC-driven detail refresh failed. Kept separate from `DetailError` so a stale error
+    /// cannot clear `selected_loading` mid-open.
     TicketDetailsRefreshError(u64, String),
     PerformAction(String, String), // ticket_id, new_phase
     ActionResult(Result<(), String>),
 
-    /// User clicked the cancel action on a ticket. Checks the freshest
-    /// cached ticket state synchronously
-    /// ([`BoardState::cancel_confirmation_needed`]): a mid-pipeline
-    /// (implementation-phase) ticket opens the confirmation modal
-    /// ([`BoardMessage::ConfirmCancel`]); otherwise the cancel executes
-    /// directly (non-pipeline phases stay single-click). `PerformAction`
-    /// re-checks at execution, so the real pause decision is always authoritative.
+    /// The cancel action on a ticket: a mid-pipeline (implementation-phase) ticket opens the
+    /// confirmation modal, otherwise the cancel executes directly. `PerformAction` re-checks at
+    /// execution, so the real pause decision is always authoritative.
     RequestCancel(String),
     ConfirmCancel(String),
     DismissCancel,
@@ -106,14 +96,10 @@ pub(crate) enum BoardMessage {
 
     CommentInputChanged(super::editor_widget::EditorAction),
     SendComment,
-    /// Result of adding a comment via the backend. Carries the generation
-    /// counter captured at send-time for stale-callback detection.
     CommentSent(u64, Result<(), String>),
 
     SearchInputChanged(super::editor_widget::EditorAction),
     SearchResults(Vec<Ticket>, u64),
-    /// The async FTS query failed. Carries the generation counter so a stale
-    /// failure cannot replace the results of a newer search.
     SearchError(String, u64),
     SearchCleared,
 }
@@ -126,26 +112,20 @@ pub struct BoardState {
     action_loading: Option<String>,
     description_md: Option<Vec<markdown::Item>>,
     comments_md: Vec<(usize, Vec<markdown::Item>)>,
-    /// Bumped on every refresh request by [`Self::refresh`]. A read outcome is
-    /// applied only while its generation still matches, so an older in-flight
-    /// read cannot overwrite the newest one (see [`Self::applied_read`]).
+    /// Bumped on every refresh request by [`Self::refresh`]; a read outcome applies only while its
+    /// generation still matches, so an older read cannot overwrite the newest.
     board_generation: u64,
-    /// Ticket ids a CDC delta archived/removed since the last baseline. A
-    /// baseline snapshot read before such a delta must not re-add the ticket,
-    /// so `apply_refreshed` skips these ids from the snapshot.
+    /// Ticket ids a CDC delta archived since the last baseline, so a snapshot read before it cannot
+    /// re-add them.
     pub(crate) delta_removed_ids: HashSet<String>,
-    /// True on a lag recovery ([`BoardMessage::BoardRefreshNeeded`]) so the
-    /// recovery snapshot is authoritative and replaces the board, dropping
-    /// tickets a lost removal delta would have removed. Cleared on the first
-    /// snapshot; subsequent refreshes merge.
+    /// True on a lag recovery, so the snapshot replaces the board. Cleared on the first snapshot.
     pub(crate) replace_on_refresh: bool,
     commit_stats: Option<CommitStats>,
     commit_stats_error: Option<String>,
     commit_stats_loading: bool,
     commit_stats_generation: u64,
-    /// Ticket awaiting mid-pipeline cancel confirmation. `Some(ticket_id)`
-    /// while the cancel-confirmation modal is shown; the cancel only runs
-    /// on [`BoardMessage::ConfirmCancel`].
+    /// Ticket awaiting mid-pipeline cancel confirmation; the cancel only runs on
+    /// [`BoardMessage::ConfirmCancel`].
     pending_cancel: Option<String>,
     expanded_comments: HashSet<usize>,
     detail_error: Option<String>,
@@ -153,17 +133,12 @@ pub struct BoardState {
 
     comment_input: super::editor_widget::EditorBuffer,
     sending_comment: bool,
-    /// Whether the comment input is focused (for Escape-key blur behavior).
-    ///
-    /// Note: tracking is imperfect — clicking elsewhere (natural focus loss)
-    /// won't clear this flag, so the first Escape after a natural blur still
-    /// acts as "blur" instead of "close". A second Escape always closes the
-    /// modal, which is acceptable UX for Iced 0.14's widget focus API limits.
+    /// Whether the comment input is focused (for Escape-key blur). Tracking is imperfect: a natural
+    /// focus loss does not clear it, so the first Escape blurs instead of closing — a second one
+    /// always closes, the limit of Iced 0.14's widget focus API.
     comment_focused: bool,
-    /// Monotonic counter incremented when the modal context changes
-    /// (modal close via `reset_modal()`, or ticket switch via
-    /// `TicketDetails`). Captured in `SendComment` and verified in
-    /// `CommentSent` to detect stale async callbacks.
+    /// Bumped when the modal context changes (close or ticket switch), so a stale comment callback
+    /// is detected in `CommentSent`.
     comment_generation: u64,
     undo_stack: super::common::UndoStack,
 
@@ -210,22 +185,17 @@ impl BoardState {
         }
     }
 
-    /// Dismiss an open mid-pipeline cancel confirmation without touching
-    /// the ticket. Shared by the Escape key and the modal's own dismiss actions
-    /// (`DismissCancel`), so both paths stay in sync.
+    /// Dismiss the mid-pipeline cancel confirmation without touching the ticket, shared by Escape
+    /// and the modal's own dismiss actions.
     fn dismiss_pending_cancel(&mut self) {
         self.pending_cancel = None;
     }
 
-    /// Whether `ticket_id` is in a mid-pipeline (implementation) phase, using
-    /// the freshest synchronous state available: the open detail modal's
-    /// `selected_ticket` (a fresh DB fetch, refreshed on change/periodic
-    /// detail refresh), then the search results (the exact cards the user
-    /// sees while a search is active), then the board list (CDC-driven,
-    /// paused during search). Decides between the confirmation
-    /// modal and a single-click cancel in `RequestCancel`. `PerformAction`
-    /// re-checks the phase at execution, so the real
-    /// pause decision is always authoritative regardless of staleness here.
+    /// Whether `ticket_id` sits in a mid-pipeline (implementation) phase, read from the freshest
+    /// synchronous state: the open detail modal's `selected_ticket`, then the search results (the
+    /// cards the user sees), then the board list. Decides between the confirmation modal and a
+    /// single-click cancel; `PerformAction` re-checks the phase at execution, so the pause decision
+    /// is authoritative regardless of staleness here.
     fn cancel_confirmation_needed(&self, ticket_id: &str) -> bool {
         self.selected_ticket
             .as_ref()
@@ -258,16 +228,15 @@ impl BoardState {
         self.undo_stack.clear();
     }
 
-    /// Whether a read outcome carrying `generation` is the board's current read
-    /// — the shape both [`BoardMessage::Refreshed`] and
-    /// [`BoardMessage::RefreshError`] apply through, so a caller can tell an
-    /// applied read from one that lost its race.
+    /// Whether a read outcome carrying `generation` is the board's current read — the shape both
+    /// [`BoardMessage::Refreshed`] and [`BoardMessage::RefreshError`] apply through, so a caller
+    /// can tell an applied read from one that lost its race.
     pub(crate) fn applied_read(&self, generation: u64) -> bool {
         generation == self.board_generation
     }
 
-    /// Request a full board snapshot — every workspace's non-archived
-    /// tickets. Bumps [`Self::board_generation`] so only the newest request's snapshot applies.
+    /// Request a full board snapshot; bumps [`Self::board_generation`] so only the newest one
+    /// applies.
     pub fn refresh(&mut self) -> Task<BoardMessage> {
         self.board_generation += 1;
         let generation = self.board_generation;
@@ -288,9 +257,8 @@ impl BoardState {
         )
     }
 
-    /// Non-archived queued tickets in the listed board — the bulk pause's
-    /// scope. The search never narrows it: the bulk actions cover the list,
-    /// not what a query matched.
+    /// Non-archived queued tickets in the listed board — the bulk pause's scope, never narrowed by
+    /// a search.
     fn queued_tickets(&self) -> impl Iterator<Item = &Ticket> {
         self.tickets
             .iter()
@@ -301,22 +269,19 @@ impl BoardState {
         self.queued_tickets().next().is_some()
     }
 
-    /// Whether the board has been read successfully and holds no ticket to show
-    /// — the one state in which the Home page omits its ticket column. A board
-    /// that has not loaded yet and a failed read are not empty: each renders in
-    /// the column instead of hiding it.
+    /// Whether the board has been read and holds no ticket — the one state in which the Home page
+    /// omits its ticket column.
     pub(crate) fn has_nothing_to_show(&self) -> bool {
         self.load_state.has_loaded() && self.load_state.error().is_none() && self.tickets.is_empty()
     }
 
-    /// Escape: dismiss the pending cancel confirmation, then the focused comment input, then the
-    /// ticket modal. `true` when one of them was dismissed — nothing else counts as handled.
+    /// Escape: dismiss the cancel confirmation, then the focused comment input, then the ticket
+    /// modal; `true` when one of them was dismissed.
     pub(crate) fn escape(&mut self) -> (bool, Task<BoardMessage>) {
         if self.pending_cancel.is_some() {
             self.dismiss_pending_cancel();
             (true, Task::none())
         } else if self.comment_focused {
-            // The first Escape only blurs the comment input, so a second one closes the modal.
             self.comment_focused = false;
             (true, Task::none())
         } else if self.is_modal_open() {
@@ -337,15 +302,12 @@ impl BoardState {
         workspaces
     }
 
-    /// Apply a CDC ticket change delta to the board, idempotently by ticket id.
+    /// Apply a CDC ticket change delta, idempotently by ticket id.
     ///
-    /// A DELETE (or an archived row) removes the ticket and records it in `delta_removed_ids`, so a
-    /// stale baseline snapshot cannot re-add it. An INSERT/UPDATE re-fetches the ticket by id (with
-    /// the board's own parsing, so the delta carries a consistent snapshot) and upserts it, and the
-    /// render path re-sorts each frame. There is deliberately no global `change_id` watermark:
-    /// `change_id` is a WAL `NewRowid` that restarts after `turso_cdc` is fully pruned, so a
-    /// watermark would silently drop deltas. A change to the open detail modal's ticket whose
-    /// `updated_at` moved re-refreshes the modal.
+    /// A DELETE (or archived row) removes the ticket and records it in `delta_removed_ids`, so a
+    /// stale snapshot cannot re-add it; an INSERT/UPDATE re-fetches the ticket by id and upserts
+    /// it. There is deliberately no global `change_id` watermark: it is a WAL `NewRowid` that
+    /// restarts after `turso_cdc` is fully pruned, so a watermark would silently drop deltas.
     /// Comment inserts bump `tickets.updated_at`, so a tickets delta fires for comment activity;
     /// the board LIST does not load comment content (`LoadComments::No`).
     fn apply_ticket_change(&mut self, event: &crate::db::cdc::ChangeEvent) -> Task<BoardMessage> {
@@ -388,9 +350,8 @@ impl BoardState {
             Task::none()
         } else {
             self.delta_removed_ids.remove(&id);
-            // Re-fetch current state: the render path re-sorts each frame, so no
-            // manual sort maintenance is needed, and a re-fetch always returns the
-            // freshest snapshot (so an out-of-order delta cannot clobber the board).
+            // Re-fetch current state: the render path re-sorts each frame, so a re-fetch always
+            // returns the freshest snapshot.
             Task::perform(
                 async move {
                     let board = crate::pipeline::board::store();
@@ -412,22 +373,12 @@ impl BoardState {
         Task::batch([upsert, detail_refresh])
     }
 
-    /// Apply a baseline snapshot.
+    /// Apply a baseline snapshot: authoritative on a lag recovery (`replace_on_refresh`), which
+    /// also clears `delta_removed_ids`; otherwise merged per ticket by `updated_at` freshness, so
+    /// an out-of-order snapshot never clobbers a newer delta and a newer one recovers a lost delta.
     ///
-    /// - On a lag recovery (`replace_on_refresh`) the snapshot is authoritative and replaces the
-    ///   board, so a ticket a lost removal delta would have removed cannot linger. It also clears
-    ///   `delta_removed_ids` — the recovery snapshot carries its own removal history.
-    /// - Otherwise it merges by per-ticket `updated_at` freshness: a snapshot ticket older than the
-    ///   cached one is left alone (so a newer delta already applied is never clobbered), while a
-    ///   newer snapshot ticket updates the board (recovering a lost delta). This is correct even if
-    ///   two snapshots arrive out of order, and — unlike a global `change_id` watermark — is immune
-    ///   to `change_id` restarting after `turso_cdc` is fully pruned.
-    /// - Tickets a delta archived/removed (`delta_removed_ids`) are never re-added by a stale
-    ///   snapshot. A board ticket **absent** from the snapshot is kept: with no guaranteed
-    ///   snapshot/delta ordering an omission is ambiguous (the snapshot may predate the ticket's
-    ///   creation/delta). Dropping it risks a permanent loss (a live ticket that never changes
-    ///   again), while keeping it is self-healing — a removal delta arrives and removes it, or a lag
-    ///   recovery snapshot replaces the board.
+    /// A ticket `delta_removed_ids` holds is never re-added, and a board ticket **absent** from the
+    /// snapshot is kept: an omission is ambiguous, and dropping it risks a permanent loss.
     fn apply_refreshed(&mut self, tickets: Vec<Ticket>) {
         if self.replace_on_refresh {
             self.tickets = tickets;
@@ -459,10 +410,8 @@ impl BoardState {
         self.load_state.finish_loading();
     }
 
-    /// Whether `cached` is at least as fresh as `snap` by parsed RFC 3339
-    /// `updated_at` (each tickets write bumps it, so it is a sound per-ticket
-    /// freshness signal). Falls back to lexicographic comparison so a malformed
-    /// timestamp cannot panic.
+    /// Whether `cached` is at least as fresh as `snap` by parsed RFC 3339 `updated_at`, falling
+    /// back to lexicographic comparison so a malformed timestamp cannot panic.
     fn is_at_least_as_fresh(cached: &Ticket, snap: &Ticket) -> bool {
         let a = crate::db::parse_utc_timestamp(&cached.updated_at);
         let b = crate::db::parse_utc_timestamp(&snap.updated_at);
@@ -475,7 +424,6 @@ impl BoardState {
     fn apply_ticket_upsert(&mut self, ticket: Ticket) {
         if ticket.is_archived {
             self.tickets.retain(|t| t.id != ticket.id);
-            // Track the removal so a stale snapshot read before the archive cannot re-add it.
             self.delta_removed_ids.insert(ticket.id.clone());
             return;
         }
@@ -486,19 +434,12 @@ impl BoardState {
         }
     }
 
-    /// Re-fetch the currently open ticket detail (CDC-driven refresh).
-    ///
-    /// Fired alongside the ticket-list refresh so an open ticket window
-    /// always shows the latest phase/comments without close/reopen.
-    /// No-ops while the initial modal load is in flight, while a comment
-    /// send is in progress (the DB snapshot would predate the optimistic
-    /// comment push — `CommentSent` refetches on completion), or while a
-    /// previous refresh is still in flight (so an older snapshot cannot
-    /// land after a newer one on slow reads).
-    ///
-    /// Carries the comment generation captured at dispatch; the
-    /// [`BoardMessage::TicketDetailsRefreshed`] handler drops stale
-    /// callbacks (modal closed or ticket switched while in flight).
+    /// Apply fresh ticket detail to the modal. A changed (project, commit) pair triggers a stats
+    /// fetch, gated on the hash being `Some`; an unchanged pair keeps the loaded stats, since an
+    /// unconditional fetch would hammer the git CLI.
+    /// Re-fetch the open ticket detail (CDC-driven). No-ops while the initial modal load is in
+    /// flight, while a comment send is in progress (its snapshot would predate the optimistic
+    /// push — `CommentSent` refetches on completion), or while a previous refresh is in flight.
     fn refresh_selected_ticket(&mut self) -> Task<BoardMessage> {
         if self.selected_loading || self.sending_comment || self.detail_refresh_in_flight {
             return Task::none();
@@ -534,15 +475,14 @@ impl BoardState {
             .collect()
     }
 
-    /// Apply fresh ticket detail to the modal display state: clears the stale error, rebuilds the
-    /// description/comment markdown caches, replaces the selected ticket, and reconciles commit
-    /// stats. A (project, commit) pair that appeared or changed triggers a fresh stats fetch, gated
-    /// on the hash being `Some` so a hash can never leave the loading state stuck; an unchanged
-    /// pair keeps the loaded stats, because the refresh is event-driven and unconditional fetches
-    /// would hammer the git CLI and flash "Loading commit stats" each time; no hash clears stale
-    /// stats and any stuck loading flag. Returns the task to run (stats fetch or none). Callers
-    /// must have verified the incoming ticket belongs to the open modal (id + generation guards).
-    /// The comment input, undo stack and generation counter stay the caller's.
+    /// Apply fresh ticket detail to the modal: rebuild the markdown caches, replace the selected
+    /// ticket, and reconcile commit stats — an unchanged (project, commit) pair keeps the loaded
+    /// stats (the refresh is event-driven, so an unconditional fetch would hammer the git CLI and
+    /// flash "Loading commit stats"), a changed or new one refetches, gated on the hash being
+    /// `Some` so a hash can never leave the loading state stuck.
+    ///
+    /// Callers must have verified the incoming ticket belongs to the open modal (id + generation
+    /// guards); the comment input, undo stack and generation counter stay the caller's.
     fn apply_ticket_display(&mut self, ticket: Ticket) -> Task<BoardMessage> {
         self.detail_error = None;
         self.description_md = if ticket.description.is_empty() {
@@ -551,9 +491,7 @@ impl BoardState {
             Some(markdown::parse(&ticket.description).collect())
         };
         self.comments_md = Self::parse_comments_md(&ticket.comments);
-        // Commit statistics belong to a (project, commit) pair: two projects can
-        // share git history, so the hash alone cannot say whether what is
-        // loaded still describes the ticket being shown.
+        // Commit statistics belong to a (project, commit) pair: two projects can share git history.
         let stats_current = self.selected_ticket.as_ref().is_some_and(|t| {
             t.workspace_name == ticket.workspace_name && t.commit_hash == ticket.commit_hash
         });
@@ -599,14 +537,8 @@ impl BoardState {
         }
     }
 
-    /// Map an action label to its lucide icon (16px) and tooltip text.
-    ///
-    /// Keyed off the action label. The keyword chain
-    /// (Cancel → Pause → Queued → Backlog) drives both the icon and the
-    /// tooltip, so the two can never drift apart. Rework is automatic via a
-    /// bounce — there is no manual rework action anymore.
-    /// The trailing `circle_check`/"move phase" pair is a defensive
-    /// catch-all for labels outside [`Self::available_actions`].
+    /// Map an action label to its lucide icon (16px) and tooltip. The keyword chain drives both, so
+    /// the two cannot drift; the trailing pair is a defensive catch-all.
     fn action_icon_and_tooltip<'a>(
         label: &str,
     ) -> (
@@ -626,14 +558,9 @@ impl BoardState {
         }
     }
 
-    /// Build a row of icon-only action buttons for the given ticket and actions.
-    /// Icons are 16px with 4px spacing. Cancel buttons render by phase: while the
-    /// ticket is not pipeline-occupied ([`TicketPhase::is_pipeline_occupied`] —
-    /// backlog/analysis/planning/queued/failed) the cancel is the shared compact
-    /// gray [`widgets::compact_x_button`]; once the ticket occupies the pipeline
-    /// it keeps the red 16px `circle_x` with [`theme::button_text_danger`].
-    /// All others use [`theme::button_text`]. When `is_disabled` is true all
-    /// buttons dim to [`theme::TEXT_MUTED`] and become non-interactive.
+    /// Build a row of icon-only action buttons, 16px icons with 4px spacing. Cancel renders by
+    /// phase: the shared compact gray button while the ticket is not pipeline-occupied, the red
+    /// `circle_x` once it is. `is_disabled` dims every button to [`theme::TEXT_MUTED`].
     fn action_icon_row<'a>(
         ticket_id: &str,
         current_phase: TicketPhase,
@@ -686,10 +613,7 @@ impl BoardState {
                 if is_disabled {
                     None
                 } else if is_cancel {
-                    // Cancels go through the eligibility gate first
-                    // (`RequestCancel`): mid-pipeline (implementation-phase)
-                    // cancels require explicit confirmation; other cancels
-                    // execute directly, exactly as before.
+                    // Cancels go through the eligibility gate first (`RequestCancel`).
                     Some(BoardMessage::RequestCancel(ticket_id.to_string()))
                 } else {
                     Some(BoardMessage::PerformAction(
@@ -751,10 +675,8 @@ impl BoardState {
         Some(tooltip_hint(indicator, tooltip_text))
     }
 
-    /// Compute how many of this ticket's prerequisites are still unfulfilled.
-    /// A prerequisite is considered fulfilled if its ticket cannot be found in the
-    /// loaded set (per manager clarification: missing = archived = fulfilled) or if
-    /// its phase passes [`TicketPhase::is_unblocking()`].
+    /// How many of this ticket's prerequisites are still unfulfilled. A missing prerequisite counts
+    /// as fulfilled (missing = archived = fulfilled).
     fn unfulfilled_prereq_count(&self, ticket: &Ticket) -> (usize, Vec<String>) {
         if ticket.prerequisites.is_empty() {
             return (0, Vec::new());
@@ -799,17 +721,14 @@ impl BoardState {
                 tickets,
                 generation,
             } => {
-                // Stale-generation guard: drop a snapshot whose refresh was
-                // superseded by a newer one so it cannot clobber the current list.
+                // Stale-generation guard: a superseded snapshot must not clobber the current list.
                 if self.applied_read(generation) {
                     self.apply_refreshed(tickets);
                 }
                 Task::none()
             }
             BoardMessage::RefreshError { error, generation } => {
-                // Stale-result guard, mirroring `Refreshed`: a failed read for a
-                // refresh the board has since superseded must not paint its
-                // failure over the current list.
+                // Stale-result guard, mirroring `Refreshed`.
                 if self.applied_read(generation) {
                     self.load_state.fail(error);
                 }
@@ -817,11 +736,8 @@ impl BoardState {
             }
             BoardMessage::TicketChanged(event) => self.apply_ticket_change(&event),
             BoardMessage::BoardRefreshNeeded => {
-                // The CDC stream lagged (a delta was lost). Our delta-derived
-                // state may be wrong (e.g. a removal delta was dropped, leaving
-                // a resurrected ticket), so the recovery snapshot is
-                // authoritative: mark a replace so the next Refreshed drops a
-                // ticket a lost removal delta would have removed.
+                // The CDC stream lagged, so our delta-derived state may be wrong: mark a replace so
+                // the recovery snapshot is authoritative.
                 self.replace_on_refresh = true;
                 self.refresh()
             }
@@ -855,8 +771,6 @@ impl BoardState {
                 if self.sending_comment || self.selected_ticket.is_none() {
                     return Task::none();
                 }
-                // Display state only — the comment input, undo stack, and
-                // generation counter stay untouched so a draft survives.
                 self.apply_ticket_display(ticket)
             }
             BoardMessage::TicketDetailsRefreshError(generation, e) => {
@@ -864,9 +778,8 @@ impl BoardState {
                 if generation != self.comment_generation {
                     return Task::none();
                 }
-                // Keep the last known good detail visible; the next
-                // refresh retries. Unlike `DetailError`, this
-                // never clears `selected_loading`.
+                // Keep the last known good detail visible; unlike `DetailError`, this never clears
+                // `selected_loading`.
                 self.detail_error = Some(e);
                 Task::none()
             }
@@ -889,13 +802,9 @@ impl BoardState {
                             .map_err(|e| e.to_string())?
                             .ok_or_else(|| format!("Ticket {ticket_id} not found"))?;
                         let source = ticket.phase;
-                        // Cancelling a ticket in an implementation phase pauses
-                        // the workspace so queued development tickets don't
-                        // cascade. This is the phase-based gate
-                        // (`is_pipeline_occupied`), independent of whether an
-                        // agent is currently in flight. Supersede auto-cancels
-                        // and Manager-tool cancels don't go through here;
-                        // shutdown and already-paused are handled inside the helper.
+                        // Cancelling an implementation-phase ticket pauses the workspace so queued
+                        // development tickets don't cascade — a phase gate, independent of whether
+                        // an agent is in flight.
                         if phase == TicketPhase::Cancelled && source.is_pipeline_occupied() {
                             crate::pipeline::pause_workspace_on_failure(
                                 &ticket,
@@ -903,11 +812,9 @@ impl BoardState {
                             )
                             .await;
                         }
-                        // This is the authoritative user-cancel signal: stop any
-                        // in-flight ticket agents so their work ends promptly.
-                        // The GUI-path `transition_to(Cancelled)` below is the
-                        // single source of the terminal state (the agent-side
-                        // failure tail no longer drives a user cancel).
+                        // The authoritative user-cancel signal: stop any in-flight ticket agents.
+                        // The `transition_to(Cancelled)` below is the single source of the terminal
+                        // state.
                         if phase == TicketPhase::Cancelled {
                             crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(&ticket_id);
                         }
@@ -936,12 +843,8 @@ impl BoardState {
                 Task::done(BoardMessage::Toast(super::ToastMessage::Error(e)))
             }
             BoardMessage::RequestCancel(ticket_id) => {
-                // Synchronous eligibility check against the freshest cached
-                // state (`cancel_confirmation_needed`): a mid-pipeline ticket
-                // requires explicit confirmation; otherwise the cancel stays
-                // single-click, exactly as before. There is no async fetch
-                // to race with, so no stale-callback machinery is needed —
-                // `PerformAction` re-checks the phase at execution.
+                // Synchronous eligibility check against the freshest cached state; `PerformAction`
+                // re-checks the phase at execution, so no async fetch is needed.
                 if self.cancel_confirmation_needed(&ticket_id) {
                     self.pending_cancel = Some(ticket_id);
                     Task::none()
@@ -1057,8 +960,8 @@ impl BoardState {
             BoardMessage::LinkClicked(_)
             | BoardMessage::Toast(_)
             | BoardMessage::ViewCommitDiff { .. } => {
-                // Intercepted by the Dashboard before reaching board_state.update().
-                // Arms must remain for match exhaustiveness even though functionally dead.
+                // Intercepted by the Dashboard before reaching board_state.update(); the arms stay
+                // for match exhaustiveness.
                 Task::none()
             }
             BoardMessage::ArchiveAllCompleted => Task::perform(
@@ -1178,9 +1081,6 @@ impl BoardState {
                 }
                 let changes_text = action.changes_text();
                 self.search_query.apply_action(action);
-                // The shared widget emits every action (cursor moves too);
-                // only re-run the search/debounce pipeline on actual text
-                // changes (edits and undo/redo).
                 if !changes_text {
                     return Task::none();
                 }
@@ -1196,18 +1096,9 @@ impl BoardState {
                 let generation = self.search_generation;
                 Task::perform(
                     async move {
-                        // Debounce: wait 300ms before executing the FTS query
-                        // so rapid typing doesn't trigger per-keystroke DB hits.
-                        //
-                        // Effective latency is ~300ms plus the render after
-                        // results arrive — the results render as soon as their
-                        // message is delivered, so the debounce is the dominant
-                        // wait. In-flight tasks from earlier
-                        // keystrokes are NOT cancelled — they run to completion
-                        // and their results are discarded by the generation
-                        // counter guard below. For typical typing speeds this
-                        // creates at most a handful of short-lived sleep-only
-                        // tasks, which is acceptably cheap.
+                        // Debounce 300 ms so rapid typing doesn't trigger per-keystroke DB hits.
+                        // In-flight tasks from earlier keystrokes are NOT cancelled — they run to
+                        // completion and their results are discarded by the generation guard.
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                         let board = crate::pipeline::board::store();
                         board
@@ -1223,7 +1114,6 @@ impl BoardState {
             }
             BoardMessage::SearchResults(tickets, generation) => {
                 if generation == self.search_generation {
-                    // Apply only if still the latest generation (stale callback guard)
                     self.search_results = tickets;
                     self.search_error = None;
                 }
@@ -1291,7 +1181,6 @@ impl BoardState {
             let Some(deletions) = entry.deletions else {
                 continue;
             };
-            // Skip rename-only (0 additions, 0 deletions)
             if additions == 0 && deletions == 0 {
                 continue;
             }
@@ -1350,9 +1239,7 @@ impl BoardState {
             badge_row = badge_row.push(tooltip_hint(indicator, tooltip_text));
         }
 
-        // Inline commit stats: +added/−removed with color coding,
-        // positioned after prereq indicator and before fill spacer.
-        // Zero-valued sides are hidden; only the non-zero side displays.
+        // Inline commit stats: +added/−removed, zero-valued sides hidden.
         if let Some(hash) = &ticket.commit_hash {
             let added = ticket.lines_added.unwrap_or(0);
             let removed = ticket.lines_removed.unwrap_or(0);
@@ -1436,13 +1323,12 @@ impl BoardState {
             .into()
     }
 
-    /// Whether the ticket modal is open over the board.
     pub(crate) const fn is_modal_open(&self) -> bool {
         self.selected_ticket.is_some() || self.selected_loading || self.detail_error.is_some()
     }
 
-    /// Whether the mid-pipeline cancel confirmation is up: it is raised from a board card, so it
-    /// can be open with no ticket modal behind it.
+    /// Whether the mid-pipeline cancel confirmation is up — raised from a board card, so it can be
+    /// open with no ticket modal behind it.
     pub(crate) const fn cancel_confirm_open(&self) -> bool {
         self.pending_cancel.is_some()
     }
@@ -1456,15 +1342,9 @@ impl BoardState {
         widgets::modal_backdrop(dialog, BoardMessage::CloseModal, 0.5)
     }
 
-    /// Render the modal overlay for ticket detail.
-    ///
-    /// Always a two-layer `Stack`: the ticket detail modal (or a
-    /// type-stable placeholder) at child 0 and the cancel-confirmation
-    /// layer (or a type-stable placeholder) at child 1. Both slots keep a
-    /// `Stack` shape whether empty or populated, so the outer widget's
-    /// shape never changes when the confirmation is shown or dismissed —
-    /// child 0's tag stays stable and the detail subtree's transient
-    /// widget state (e.g. scroll position) survives the confirm cycle.
+    /// Render the ticket-detail modal overlay. Always a two-layer `Stack`, both slots type-stable,
+    /// so the outer shape never changes when the confirmation is shown: child 0's tag stays stable
+    /// and the detail subtree keeps its transient widget state.
     #[must_use]
     pub fn render_modal_overlay(&self) -> Element<'_, BoardMessage> {
         let detail_layer = if self.is_modal_open() {
@@ -1518,26 +1398,18 @@ impl BoardState {
             iced::widget::stack([widgets::empty_stack_placeholder()]).into()
         };
 
-        // Stack sizes from its first child: when the details modal is closed
-        // `detail_layer` is a zero-size placeholder, so without explicit Fill
-        // sizing the confirm layer collapses to 0x0 and is invisible. Pin the
-        // stack to the full content area so the confirm dialog renders from
-        // the sidebar-card path too.
+        // Stack sizes from its first child: with the modal closed `detail_layer` is a zero-size
+        // placeholder, so the stack needs explicit Fill sizing or the confirm layer collapses to
+        // 0x0.
         iced::widget::stack([detail_layer, confirm_layer])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }
 
-    /// Build the mid-pipeline cancel confirmation dialog for a ticket.
-    ///
-    /// Shown when the eligibility check (`RequestCancel` →
-    /// [`BoardState::cancel_confirmation_needed`]) reports a mid-pipeline
-    /// (implementation-phase) ticket; the listed consequences are real as of
-    /// that check. If the ticket leaves the pipeline before the user confirms,
-    /// `PerformAction` re-pauses authoritatively at execution, so the pause
-    /// decision is always made there; the cancel transition itself is
-    /// unconditional (no expected-phase guard).
+    /// Build the mid-pipeline cancel confirmation dialog. The listed consequences are real as of
+    /// the eligibility check; `PerformAction` re-pauses authoritatively at execution, so the cancel
+    /// transition itself is unconditional.
     fn cancel_confirm_dialog(ticket_id: &str) -> Element<'_, BoardMessage> {
         widgets::modal_backdrop(
             dialog::confirm_dialog(
@@ -1621,10 +1493,8 @@ impl BoardState {
             .into()
     }
 
-    /// Relative timestamp label falling back to the absolute format when the
-    /// stored timestamp is unparseable ([`theme::format_relative_time`]
-    /// yields an empty string then). Callers comparing multiple labels should
-    /// pass one shared `now` so the outcome is deterministic within a render.
+    /// Relative timestamp label, falling back to the absolute format when the stored value is
+    /// unparseable. Callers comparing labels should pass one shared `now`.
     fn relative_timestamp(ts: &str, now: chrono::DateTime<chrono::Local>) -> String {
         let relative = theme::format_relative_time(ts, now);
         if relative.is_empty() {
@@ -1646,8 +1516,6 @@ impl BoardState {
         let created = Self::relative_timestamp(&ticket.created_at, now);
         let updated = Self::relative_timestamp(&ticket.updated_at, now);
 
-        // Hide the updated label only when created renders non-empty and both
-        // display strings are identical (same relative bucket).
         let show_updated = created.is_empty() || created != updated;
 
         let mut meta_els: Vec<Element<'_, BoardMessage>> = vec![
@@ -1733,8 +1601,7 @@ impl BoardState {
                 }
                 badges.push(Space::new().width(Length::Fill).into());
                 badges.push(icon_row.into());
-                // `Fill` on the row, not just the spacer: a `Shrink` row sizes from its
-                // children, which leaves the spacer at zero and the actions after the chips.
+                // `Fill` on the row, not just the spacer: a `Shrink` row sizes from its children.
                 Row::from_vec(badges)
                     .width(Length::Fill)
                     .align_y(Alignment::Center)
@@ -1879,8 +1746,7 @@ impl BoardState {
                 min_height: 44.0,
                 max_height: 132.0,
                 controls: Vec::new(),
-                // Board keeps its legacy always-active send button look
-                // (Home greys it out on empty input).
+                // Board keeps its legacy always-active send button; Home greys it on empty input.
                 grey_on_empty: false,
                 send_tooltip: "send comment",
                 id: Some(iced::widget::Id::new("board_comment_composer")),
@@ -1891,10 +1757,8 @@ impl BoardState {
         .into()
     }
 
-    /// A comment's author mark: the custom role that wrote it by name, or the shipped role's icon
-    /// — and the bare name for a user comment or a label with no icon. A custom role's name is
-    /// always text: names like `engineer` or `reviewer` are legal, so an icon lookup would draw a
-    /// built-in role's badge in place of the name.
+    /// A comment's author mark: the custom role by name, the shipped role's icon, or the bare name.
+    /// A custom role is always text, since names like `engineer` are legal.
     fn comment_author(
         comment: &crate::pipeline::board::TicketComment,
     ) -> Element<'_, BoardMessage> {
@@ -1927,7 +1791,6 @@ impl BoardState {
 
         let mut cmt_col = Column::new().spacing(theme::SPACE_12);
         for (i, comment) in ticket.comments.iter().enumerate().rev() {
-            // For diagnostics comments, optionally show only the summary
             let is_diag = comment.role == crate::agent::role::DIAGNOSTICS_ROLE;
             let is_expanded = expanded.contains(&i);
 
@@ -2123,8 +1986,8 @@ mod tests {
             let mut state = make_board_state();
             state.tickets = tickets;
             if searching {
-                // The bulk pause covers the listed board: the workspace set
-                // comes from `state.tickets`, never the search results.
+                // The bulk pause covers the listed board: the workspace set comes from
+                // `state.tickets`, never the search results.
                 state.search_query = super::super::common::SingleLineEditorState::new("foo");
                 state.search_results = vec![
                     ticket_in("ws1", "t2", TicketPhase::Queued, false),

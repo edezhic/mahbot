@@ -1,12 +1,9 @@
 //! Core pipeline flow tests — the job-per-phase single-puller orchestration, claims, bounce/reset
 //! failure semantics, and the phase machine.
 //!
-//! The deterministic store + orchestrator tests exercise claim/bounce/reset and phase
-//! classification without agent rounds. The end-to-end behavioral-oracle tests drive the real phase
-//! bodies (analysis / development / verification / sanitation) and the puller through a scripted
-//! [`FakeProvider`](crate::util::test::FakeProvider), so they are isolated from the live model.
-//! Global-DB tests are serialized behind [`STORE_LOCK`](crate::util::test::STORE_LOCK) because
-//! every global store shares one test root; isolated-store tests run freely.
+//! End-to-end tests drive the real phase bodies through a scripted
+//! [`FakeProvider`](crate::util::test::FakeProvider); global-DB tests are serialized behind
+//! [`STORE_LOCK`](crate::util::test::STORE_LOCK).
 
 use crate::pipeline::board::{BoardStore, Ticket, TicketPhase};
 use crate::util::test::{
@@ -25,8 +22,7 @@ async fn held_folder(profile: &Profile) -> super::FolderHold {
     super::FolderHold::resolve(profile, true).await
 }
 
-/// The tick's reading of a free folder: nothing waits, but the staffing is still resolved, so a
-/// stage whose role cannot be read is known to run nothing.
+/// The tick's reading of a free folder: nothing waits, the staffing is resolved.
 async fn free_folder(profile: &Profile) -> super::FolderHold {
     super::FolderHold::resolve(profile, false).await
 }
@@ -55,9 +51,8 @@ async fn claim_queued_blocks_on_pipeline_occupancy() {
     );
 }
 
-/// Queued → InDevelopment is parked while a sibling ticket is failed and awaiting Manager triage.
-/// The park is part of the claim predicate itself, so the read-only probe agrees, and it lifts by
-/// itself once the failed ticket is cancelled (leaves `Failed`).
+/// Queued → InDevelopment is parked while a sibling ticket is failed; the park is part of the claim
+/// predicate, so the read-only probe agrees, and it lifts once the failed ticket leaves `Failed`.
 #[tokio::test]
 async fn claim_queued_blocked_by_failed_sibling_until_cancelled() {
     let (store, _dir) = crate::open_test_store!(BoardStore, "board");
@@ -97,10 +92,7 @@ async fn claim_queued_blocked_by_failed_sibling_until_cancelled() {
     );
 }
 
-/// A finished ticket's phase is immutable on every writer: the manual/GUI transition, the
-/// pipeline's transactional finalization and supersede all refuse it with the finished-ticket
-/// reason, `done → done` is not a transition, and archiving (of a non-archived or already-archived
-/// ticket) still works.
+/// A finished ticket's phase is immutable on every writer, while archiving still works.
 #[tokio::test]
 async fn done_ticket_phase_is_immutable() {
     let (store, _dir) = crate::open_test_store!(BoardStore, "board");
@@ -138,8 +130,7 @@ async fn done_ticket_phase_is_immutable() {
         .to_string();
     assert!(err.contains("finished (phase 'done')"), "{err}");
 
-    // The pipeline's transactional finalizer refuses identically (it would otherwise report a
-    // benign external move).
+    // The transactional finalizer refuses identically.
     let err = crate::db::with_tx_outcome(&store.conn, &id, "transition", async |tx| {
         BoardStore::transition_to_tx(
             tx,
@@ -194,9 +185,8 @@ async fn done_ticket_phase_is_immutable() {
     assert_eq!(expect_ticket_phase(&store, &id).await, TicketPhase::Done);
 }
 
-/// A phase job is unique per (kind, ticket_id); creating a duplicate is a no-op error, and
-/// completing the job removes it. Runs on the consolidated test DB because `jobs.ticket_id`
-/// references the `tickets` table.
+/// A phase job is unique per (kind, ticket_id); a duplicate is a no-op error, and completing it
+/// removes it. Runs on the consolidated test DB because `jobs.ticket_id` references `tickets`.
 #[tokio::test]
 async fn phase_job_is_unique_and_terminalizes() {
     let _guard = STORE_LOCK.lock().await;
@@ -226,7 +216,7 @@ async fn phase_job_is_unique_and_terminalizes() {
     .await
     .unwrap();
 
-    // The (kind, ticket_id) index makes a second job for the same phase a no-op.
+    // The (kind, ticket_id) index makes a second job a no-op.
     crate::jobs::spawn_job(
         conn,
         &crate::generate_id(),
@@ -333,12 +323,10 @@ async fn bounce_breaker_trips_to_failed() {
 }
 
 /// `reset_phase_attempt` destroys the current attempt: it cancels orphaned agents, pauses the
-/// workspace for an implementation phase, and deletes the phase job so the puller creates a fresh
-/// one — with no ticket comment.
+/// workspace for an implementation phase, and deletes the phase job — with no ticket comment.
 ///
-/// Serialized on `drain`: the auto-pause goes through `pause_workspace_on_failure`, which
-/// short-circuits while the process-global drain flag is set — a test that drives a drain (see
-/// `session::dead_session`) must not overlap with this assertion.
+/// Serialized on `drain`: the auto-pause short-circuits while the process-global drain flag is set,
+/// so a test that drives a drain (see `session::dead_session`) must not overlap with this.
 #[serial_test::serial(drain)]
 #[tokio::test]
 async fn reset_phase_attempt_destroys_attempt_and_pauses() {
@@ -405,8 +393,7 @@ async fn reset_phase_attempt_destroys_attempt_and_pauses() {
     );
 }
 
-/// Analysis is not an implementation phase: a hard-failure reset there must NOT pause the
-/// workspace, while still deleting the phase job.
+/// Analysis is not an implementation phase: a hard-failure reset must not pause the workspace.
 #[tokio::test]
 async fn reset_phase_attempt_analysis_does_not_pause() {
     let _guard = STORE_LOCK.lock().await;
@@ -462,9 +449,8 @@ async fn reset_phase_attempt_analysis_does_not_pause() {
     );
 }
 
-/// A parallel round member that died on its very first request never became a resumable session:
-/// its empty per-attempt session is discarded. A slot whose session already holds an assistant row
-/// keeps it — the discard is only for a session that never got past its first request.
+/// A round member that died on its first request never became a resumable session: its empty
+/// session is discarded.
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
 async fn first_request_failure_discards_only_empty_round_sessions() {
@@ -580,10 +566,9 @@ async fn first_request_failure_discards_only_empty_round_sessions() {
     );
 }
 
-/// The workspace-stop notices recorded for a workspace: `(stage, cause, stopped_workspace)`, in
-/// the order they were recorded. The death sites only record; the delivery loop renders and
-/// routes, so a phase body driven directly here never reaches a Manager.
-/// The stage, the recorded death and whether it stopped the workspace, per notice.
+/// The workspace-stop notices recorded for a workspace, in order: `(stage, cause, stopped)`. The
+/// death sites only record; delivery renders and routes, so a phase body driven here directly never
+/// reaches a Manager.
 async fn recorded_notices(ws_name: &str) -> Vec<(String, crate::pipeline::notice::Cause, bool)> {
     crate::session::store()
         .conn
@@ -606,8 +591,7 @@ async fn recorded_notices(ws_name: &str) -> Vec<(String, crate::pipeline::notice
         .collect()
 }
 
-/// Create a phase job row without spawning a body — the test drives the phase body directly so the
-/// provider script is consumed deterministically.
+/// Create a phase job row without spawning a body.
 async fn spawn_phase_job(
     job_id: &str,
     ws: &Workspace,
@@ -645,10 +629,7 @@ async fn expect_phase_job(
         .unwrap()
 }
 
-/// A provider script for a round with `count` participants: every response is the same clean
-/// verdict, so it does not matter which of the round's concurrent participants pops which one — a
-/// turn reads it as the assistant's message and the extraction that follows reads it as the
-/// verdict.
+/// A provider script for a round of `count` participants: every response is the same clean verdict.
 fn fake_clean_participants(count: usize) -> crate::util::test::FakeProvider {
     let mut fake = crate::util::test::FakeProvider::new();
     for _ in 0..count {
@@ -659,8 +640,7 @@ fn fake_clean_participants(count: usize) -> crate::util::test::FakeProvider {
     fake
 }
 
-/// Poll (tightly) until an agent for `ticket_id` is registered in the global registry, or panic
-/// after `timeout`.
+/// Poll until an agent for `ticket_id` is registered, or panic after `timeout`.
 async fn wait_for_agent_registered(ticket_id: &str, timeout: std::time::Duration) {
     tokio::time::timeout(timeout, async {
         loop {
@@ -691,8 +671,7 @@ async fn assert_workspace_paused(ws: &Workspace, expected: bool) {
     );
 }
 
-/// Probe then claim Queued→InDevelopment, asserting the probe decision equals the claim outcome
-/// (the differential invariant).
+/// Probe then claim Queued→InDevelopment, asserting the probe agrees with the claim.
 async fn probe_then_claim_queued(store: &BoardStore, ws: &Workspace) -> (bool, Option<Ticket>) {
     let probe = store.queued_claim_candidate_exists(&ws.name).await.unwrap();
     let claimed = store
@@ -707,11 +686,8 @@ async fn probe_then_claim_queued(store: &BoardStore, ws: &Workspace) -> (bool, O
     (probe, claimed)
 }
 
-/// Slot-resume: an interrupted analysis round whose roster already carries a Done slot must
-/// reconstruct that slot from its stored outcome and re-run ONLY the not-Done slot with its stored
-/// task. A fresh rebuild (the pre-fix behavior) would re-run every slot with a new suffix and grow
-/// the roster with duplicate-idx rows; here the Done slot is provably NOT re-run (its stored
-/// verdict is reconstructed without an LLM call).
+/// Slot-resume reconstructs the Done slot from its stored outcome and re-runs only the not-Done
+/// one.
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
 async fn analysis_resume_reconstructs_done_slots_and_reruns_not_done() {
@@ -735,9 +711,7 @@ async fn analysis_resume_reconstructs_done_slots_and_reruns_not_done() {
     )
     .await;
 
-    // Seed a partially-completed round: idx 0 Done (a stored clean verdict), idx 1 Failed
-    // (interrupted before it produced a verdict). The stored per-slot task is what the resume
-    // re-runs it with.
+    // Seed a partially-completed round: idx 0 Done, idx 1 Failed.
     let conn = &crate::session::store().conn;
     let done_outcome = super::serialize_verdict_outcome(&super::ParallelVerdict::Analysis(
         crate::AnalysisVerdict {
@@ -779,8 +753,7 @@ async fn analysis_resume_reconstructs_done_slots_and_reruns_not_done() {
     }
 
     {
-        // Only the not-Done slot is re-run: it consumes a turn response and a verdict extraction.
-        // The Done slot is reconstructed (0 calls).
+        // Only the not-Done slot is re-run; the Done slot is reconstructed (0 calls).
         let fake: std::sync::Arc<crate::util::test::FakeProvider> = std::sync::Arc::new(
             crate::util::test::FakeProvider::new()
                 .ok("analyst one")
@@ -793,10 +766,9 @@ async fn analysis_resume_reconstructs_done_slots_and_reruns_not_done() {
             job_id.clone(),
         )
         .await;
-        // The not-Done slot is re-run from its STORED task (the only prompt that may appear), while
-        // the Done slot's stored task is never dispatched. An exact call count would be racy here:
-        // a slot's verdict extraction can fail and retry — retries still carry only the stored
-        // task.
+        // The not-Done slot re-runs from its STORED task, while the Done slot's stored task is
+        // never dispatched. An exact call count would be racy: a verdict extraction can fail and
+        // retry, and retries still carry only the stored task.
         let fps = fake.request_fingerprints.lock().unwrap();
         assert!(
             fps.iter().any(|f| f.contains("resume task 1")),
@@ -846,8 +818,7 @@ async fn cancel_requested_engineer_goes_to_cancelled() {
     .await;
 
     {
-        // The engineer's first provider outcome is a tool call (empty-args read errors), keeping
-        // the agent in-flight until the test cancels it.
+        // The engineer's first outcome is a tool call, keeping it in-flight until the cancel.
         let mut fake = crate::util::test::FakeProvider::new().ok_tool_call("read");
         for _ in 0..9 {
             fake = fake.ok_tool_call("read");
@@ -862,9 +833,7 @@ async fn cancel_requested_engineer_goes_to_cancelled() {
         ));
         wait_for_agent_registered(&id, std::time::Duration::from_secs(2)).await;
 
-        // Reproduce the GUI cancel path: pause the workspace, stop in-flight ticket agents, then
-        // transition the ticket to the terminal Cancelled phase (which completes its phase job).
-        // The GUI path, not the agent's failure tail, is the source of the terminal state.
+        // The GUI cancel path: pause, stop in-flight agents, transition to Cancelled.
         crate::pipeline::pause_workspace_on_failure(
             &expect_ticket(store, &id).await,
             "user cancelled a ticket in the development pipeline",
@@ -896,8 +865,7 @@ async fn cancel_requested_engineer_goes_to_cancelled() {
 #[tokio::test]
 async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
     let _guard = STORE_LOCK.lock().await;
-    // The pause lands while the leader's first call is in flight, so the followers would wait
-    // out the whole production stagger bound. A short one keeps the round's shape.
+    // A short stagger keeps the round's shape while the pause lands.
     let _stagger = crate::util::test::stagger_wait(std::time::Duration::from_millis(50));
     init_management_test_stores().await;
     let store = crate::pipeline::board::store();
@@ -906,8 +874,7 @@ async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
         .set_status(&ws.name, &WorkspaceStatus::Ready)
         .await
         .unwrap();
-    // Not a git repo: the churn cannot be measured, so the round is the 3 reviewer-base fallback
-    // plus the single functional tester.
+    // Not a git repo: the 3 reviewer-base fallback plus the functional tester.
     let id = make_ticket(store, &ws, "PauseVerification", TicketPhase::Verification).await;
     let job_id = crate::generate_id();
     spawn_phase_job(
@@ -921,8 +888,7 @@ async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
     .await;
 
     {
-        // The round's first outcome is a tool call (errors), holding every participant in-flight
-        // until the workspace pause lands.
+        // The first outcome is a tool call, holding every participant until the pause.
         let mut fake = crate::util::test::FakeProvider::new().ok_tool_call("read");
         for _ in 0..39 {
             fake = fake.ok_tool_call("read");
@@ -950,9 +916,7 @@ async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
         );
         assert_workspace_paused(&ws, true).await;
 
-        // The interrupted round's whole roster is preserved in place (the reviewers plus the
-        // tester), carrying the stored tasks the resume re-runs them with — a fresh dispatch would
-        // have re-derived a new suffix instead.
+        // The roster is preserved with the stored tasks the resume re-runs.
         let roster = crate::jobs::list_agents_for_job(&crate::session::store().conn, &job_id)
             .await
             .unwrap();
@@ -969,8 +933,7 @@ async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
         );
     }
 
-    // Resume and re-drive the same round with a clean script: it completes to InSanitation and does
-    // NOT re-pause the workspace.
+    // Resume with a clean script: it completes to InSanitation without re-pausing.
     crate::workspace::store()
         .set_paused(&ws.name, false)
         .await
@@ -993,9 +956,8 @@ async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
     assert_workspace_paused(&ws, false).await;
 }
 
-/// A sanitation agent that produces no output at all is a stage death with no result behind it:
-/// the attempt is reset, the workspace frozen, and the Manager told which participant failed and
-/// how.
+/// A sanitation agent that produces no output is a stage death: the attempt is reset and the
+/// workspace frozen.
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
 async fn a_sanitation_agent_with_no_output_records_a_stage_death() {
@@ -1009,7 +971,7 @@ async fn a_sanitation_agent_with_no_output_records_a_stage_death() {
         .await
         .unwrap();
     let id = make_ticket(store, &ws, "SanitationNoOutput", TicketPhase::InSanitation).await;
-    // The round must reach the agent: an empty untracked list skips it and commits straight to Done.
+    // An empty untracked list commits straight to Done.
     std::fs::write(repo_path.join("unexpected.txt"), b"x\n").unwrap();
 
     let job_id = crate::generate_id();
@@ -1073,11 +1035,8 @@ async fn a_sanitation_agent_with_no_output_records_a_stage_death() {
     drop(repo_dir);
 }
 
-/// A persistent commit failure (a rejecting hook, a broken index, a missing git identity, an
-/// unreadable repository) must STOP the sanitation round instead of leaving its job behind for the
-/// puller to re-drive every poll tick: the full cause reaches the Manager notice and the log, the
-/// workspace is frozen, the phase job is deleted, and the ticket stays in sanitation with its
-/// changes uncommitted — with no failure comment on the ticket.
+/// A persistent commit failure must STOP the round: the cause reaches the Manager, the workspace is
+/// frozen, the job deleted, and the ticket stays uncommitted.
 #[cfg(unix)]
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
@@ -1198,10 +1157,9 @@ async fn sanitation_commit_failure_stops_round_and_freezes_workspace() {
     drop(repo_dir);
 }
 
-/// A pending workspace the owner froze is still claimed into its first discovery: reading is
-/// outside the freeze, so a re-analysis that returned the row to `pending` restarts itself under a
-/// pause, and a row that has never been analysed is analysed. The pause stays in force and holds
-/// the ticket pipeline once the discovery is done.
+/// A frozen pending workspace is still claimed into its first discovery: reading is outside the
+/// freeze, a re-analysis that returned the row to `pending` restarts itself under the pause, and
+/// the pause then holds the ticket pipeline.
 #[serial_test::serial(provider, config_persist)]
 #[tokio::test]
 async fn a_paused_pending_workspace_is_still_picked_up_for_its_first_discovery() {
@@ -1230,7 +1188,7 @@ async fn a_paused_pending_workspace_is_still_picked_up_for_its_first_discovery()
         "a workspace waits in pending for its first discovery",
     );
 
-    // The freeze does not reach discovery: a paused pending workspace is claimed and analysed.
+    // The freeze does not reach discovery: a paused pending workspace is claimed.
     assert!(
         super::pickup_claim(&live().await).await.is_some(),
         "a paused pending workspace is claimed into its first discovery — reading is outside the freeze",
@@ -1246,9 +1204,8 @@ async fn a_paused_pending_workspace_is_still_picked_up_for_its_first_discovery()
     );
 }
 
-/// A model control token must not survive into the board: the ticket description and every comment
-/// are masked at the one insert each passes through, because both are read back into other agents'
-/// prompts.
+/// A model control token must not survive into the board: description and comments are masked at
+/// the insert.
 #[tokio::test]
 async fn board_text_masks_model_control_tokens_on_write() {
     let _guard = STORE_LOCK.lock().await;
@@ -1267,8 +1224,7 @@ async fn board_text_masks_model_control_tokens_on_write() {
         .await
         .unwrap();
 
-    // Read the stored columns directly: the read paths mask too, so going through them would pass
-    // even with the write-side mask deleted.
+    // Read the stored columns directly: the read paths mask too.
     let placeholder = crate::util::control_token::PLACEHOLDER;
     let ticket_row = store
         .conn
@@ -1304,15 +1260,14 @@ async fn board_text_masks_model_control_tokens_on_write() {
     assert!(comment.contains(placeholder), "comment stored unmasked");
 }
 
-/// Comments recorded before the mask existed are still poisoned, so the read masks too — this is
-/// the one read the GUI board, the phase prompts and the resume catch-up all go through.
+/// Comments recorded before the mask existed are still poisoned, so the read masks too.
 #[tokio::test]
 async fn board_comments_mask_model_control_tokens_on_read() {
     let (store, _dir) = crate::open_test_store!(BoardStore, "board");
     let ws = ws_named("token-read-ws");
     let id = make_ticket(&store, &ws, "pre-mask ticket", TicketPhase::Backlog).await;
 
-    // Write a poisoned row the way the pre-mask product did: straight to the table.
+    // Write a poisoned row the way the pre-mask product did.
     store
         .conn
         .execute(
@@ -1336,7 +1291,7 @@ async fn board_comments_mask_model_control_tokens_on_read() {
             .contains(crate::util::control_token::PLACEHOLDER)
     );
 
-    // The ticket's own text is rendered into every phase prompt, so the same read-time mask applies.
+    // The ticket's text reaches every phase prompt, so the same mask applies.
     store
         .conn
         .execute(
@@ -1372,11 +1327,8 @@ async fn poll_once(name: &str) {
     super::process_single_workspace(live).await;
 }
 
-/// The symmetric rule's second half, from the pipeline's side: a writing stage is not dispatched
-/// while another editor holds the folder — two editors in one folder overwrite each other's edits.
-/// A reading stage is dispatched regardless; its side of the gate is
-/// [`a_reading_stage_is_dispatched_beside_a_held_folder`]'s, because dispatching one here would run
-/// a real round.
+/// A writing stage is not dispatched while another editor holds the folder: two editors would
+/// overwrite each other.
 #[tokio::test]
 async fn a_writing_stage_is_not_dispatched_onto_a_held_folder() {
     let _guard = STORE_LOCK.lock().await;
@@ -1408,9 +1360,7 @@ async fn a_writing_stage_is_not_dispatched_onto_a_held_folder() {
     crate::agent::registry::AGENT_REGISTRY.deregister(&branch, generation);
 }
 
-/// The reading half of the dispatch gate: while an editor holds the folder, a reading stage's phase
-/// job is still created — analysis and verification work beside the holder — and only a writing
-/// stage waits for the folder to be free.
+/// While an editor holds the folder, a reading stage's job is still created.
 #[tokio::test]
 async fn a_reading_stage_is_dispatched_beside_a_held_folder() {
     let held = held_folder(&Profile::default()).await;
@@ -1454,8 +1404,7 @@ async fn a_reading_stage_is_dispatched_beside_a_held_folder() {
     );
 }
 
-/// A ticket-transition notification is durable: it rides the one outbox before it is routed, so a
-/// restart between the transition and the Manager's turn cannot lose it.
+/// A ticket-transition notification is durable: it rides the one outbox.
 #[tokio::test]
 async fn a_manager_notification_rides_the_durable_outbox() {
     let _guard = STORE_LOCK.lock().await;
@@ -1515,8 +1464,7 @@ async fn staffed_role(prompt: &str, tools: &[&str]) -> String {
     name
 }
 
-/// A stage staffed by a custom role runs as that role: its own instructions and tools, under a
-/// launch of its own, while the session stays a staffed stage rather than a branch.
+/// A stage staffed by a custom role runs as that role, under its own launch.
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
 async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
@@ -1583,9 +1531,7 @@ async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
     crate::agent::message_router::unregister_agent(&agent_id);
 }
 
-/// The stage gate itself: an editing role waits while another editor holds the folder, a reading
-/// role runs beside one, and a slot that runs nothing waits whatever the folder says — an
-/// unreadable assignment never falls back to the shipped role.
+/// The stage gate: an editing role waits, a reading role runs beside the holder.
 #[tokio::test]
 async fn the_stage_gate_waits_only_for_an_editing_role_behind_a_writer() {
     let _guard = STORE_LOCK.lock().await;
@@ -1636,8 +1582,7 @@ async fn the_stage_gate_waits_only_for_an_editing_role_behind_a_writer() {
     crate::agent::registry::AGENT_REGISTRY.deregister(&holder, generation);
 }
 
-/// A roster written by another staffing is not this round's: resuming it would continue sessions
-/// whose instructions the stage no longer runs.
+/// A roster written by another staffing is not this round's.
 #[test]
 fn a_roster_written_by_another_staffing_is_not_resumed() {
     let row = |role_name: Option<&str>| crate::jobs::AgentRow {

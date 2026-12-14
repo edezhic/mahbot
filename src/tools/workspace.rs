@@ -1,16 +1,9 @@
-//! The admin's own view into the managed workspaces: list them, add one (which activates
-//! it), inspect one, delete one, freeze/unfreeze their pipelines, switch maintenance on or
-//! off, restart discovery, write their diagnostics commands, read and change
-//! their profile, make one the active project, read a board and a single ticket, and leave a
-//! clarification note on a ticket.
+//! The admin's view of the managed workspaces: list, add (which activates), show, delete,
+//! pause/resume, maintenance, rediscovery, diagnostics commands, profile, `use`, board, ticket and
+//! comment.
 //!
-//! The detail of that surface is not here: every action and every field is documented in the
-//! `reference` action ([`crate::settings::reference`], the same text `mahbot config reference`
-//! prints), so the standing description stays small and every field's description stays short.
-//!
-//! It manages no board. Adding a managed workspace activates it; the desktop itself moves
-//! the active project when the active one is deleted, and onto a project at start-up
-//! whenever the stored one no longer exists.
+//! Action and field detail lives in the `reference` action ([`crate::settings::reference`], the
+//! text `mahbot config reference` prints).
 use anyhow::anyhow;
 use async_trait::async_trait;
 use serde_json::json;
@@ -25,38 +18,28 @@ use crate::workspace_profile;
 use crate::workspace_profile::{Profile, Runs, Slot, SlotRole};
 use crate::{Role, Tool, Workspace, WorkspaceStatus};
 
-/// The tool's own byte budget, needed because the framework's ~5 KB tool-output truncation is
-/// off for it (see [`WorkspaceTool::preserve_full_output`]): the `board` listing and the
-/// shortened `ticket` view bound themselves, and a byte cap is required alongside
-/// `BOARD_LINE_LIMIT` because a title, a description and a comment are all unbounded.
-/// `ticket` with `full: true` is deliberately exempt.
+/// The tool's own byte budget, because the framework's ~5 KB truncation is off for it: `board` and
+/// the shortened `ticket` view bound themselves, and a byte cap is needed alongside
+/// [`BOARD_LINE_LIMIT`] since a title, a description and a comment are all unbounded. `ticket` with
+/// `full: true` is exempt.
 const OUTPUT_BYTE_LIMIT: usize = 24_000;
 const BOARD_LINE_LIMIT: usize = 100;
 
-/// The most of one criteria text the profile read-back prints. A longer text is omitted whole with
-/// a pointer to where the owner reads it, rather than cut short. The answer itself is delivered
-/// whole on every surface, so this is a context-cost choice, not a truncation guard: one answer
-/// should not carry two lists at their 20 KB bound.
+/// The most of one criteria text the read-back prints; a longer one is omitted with a pointer.
 const CRITERIA_SHOWN_BYTES: usize = 1_800;
 
-/// What an action that covers the whole managed set answers when there is none — one
-/// wording, so `list` and a fleet-wide pause say the same thing.
+/// The one wording for an empty managed set, so `list` and a fleet-wide pause agree.
 const NO_WORKSPACE: &str = "No managed workspaces exist.";
 
-/// The `workspace` tool: the admin's project view and the settings of each project —
-/// `reference`, `list`, `show`, `add`, `delete`, `pause`, `resume`, `maintenance`,
-/// `rediscover`, `rediscover_diagnostics`, `set_diagnostics`, `use`, `profile`,
-/// `confirm_profile`, `set_profile`, `reset_profile`, `board`, `ticket`, `comment`.
+/// The `workspace` tool: the admin's project view and each project's settings.
 pub(crate) struct WorkspaceTool;
 
-/// This tool's schema, built once: [`Tool::parameters_schema`] hands out a copy, and the
-/// unknown-field guard reads the same list without rebuilding it on every call.
+/// This tool's schema, built once and shared with the unknown-field guard.
 fn schema() -> &'static serde_json::Value {
     static SCHEMA: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(build_schema);
     &SCHEMA
 }
 
-/// Every action the tool serves, in the order the struct doc lists them.
 const ACTIONS: [&str; 19] = [
     "reference",
     "list",
@@ -79,9 +62,8 @@ const ACTIONS: [&str; 19] = [
     "comment",
 ];
 
-/// The profile fields' descriptions, shared by the `workspace` and `config` schemas: one text for
-/// the one setting, whichever tool the assistant reaches it through. The stage field names the
-/// staffable stages themselves, so the schema cannot advertise one the profile does not have.
+/// The profile fields' descriptions, shared by the `workspace` and `config` schemas so one setting
+/// has one text.
 pub(crate) fn stage_field() -> String {
     format!(
         "The stage whose staffing changes: {} — passed with `role` or `criteria`.",
@@ -188,8 +170,7 @@ impl Tool for WorkspaceTool {
     }
 
     fn preserve_full_output(&self) -> bool {
-        // A `ticket` answer can carry hundreds of KB of comments, so the fixed ~5 KB
-        // truncation is wrong for the whole tool; the read paths bound themselves.
+        // A `ticket` answer can carry hundreds of KB, so the read paths bound themselves.
         true
     }
 
@@ -207,13 +188,10 @@ impl Tool for WorkspaceTool {
 }
 
 impl WorkspaceTool {
-    /// The one action dispatch both faces of the tool go through: `execute` renders it to its
-    /// text, and [`Tool::execute_answer`] hands it over with the partiality flag a command-line
-    /// caller reads. There is no second code path to drift from this one.
+    /// The one action dispatch both faces go through, so no second path can drift.
     async fn answer(&self, args: serde_json::Value) -> anyhow::Result<ToolAnswer> {
-        // Before anything is read: a field the schema does not declare is a usage error naming
-        // the reference, never silently ignored — a misspelled `workspace` would otherwise act
-        // on the whole fleet.
+        // Before anything is read: an undeclared field is a usage error naming the reference, never
+        // silently ignored — a misspelled `workspace` would otherwise act on the whole fleet.
         super::refuse_unknown_fields(schema(), &args, super::REFERENCE_ACTION_HINT)?;
         match super::get_str(&args, "action")? {
             "reference" => Ok(ToolAnswer::done(crate::settings::reference())),
@@ -278,19 +256,11 @@ impl WorkspaceTool {
     }
 }
 
-/// The workspace a `pause` / `resume` was pointed at: the `workspace` argument, or `None`
-/// for every managed workspace when none is named.
+/// The workspace a `pause` / `resume` was pointed at, or `None` for every managed workspace.
 ///
-/// The one action pair that can act on a single workspace or on all of them must never widen
-/// because the address was spelled some other way — a folder path, a ticket id, or `add`'s
-/// `name` — so with no `workspace` argument such a call may name nothing else at all. An
-/// extra declared field is a usage error phrased around that rule, never around the key that
-/// carried it; a key no schema declares is refused earlier, for every action
-/// ([`super::refuse_unknown_fields`]). The read actions take the same address but ignore a
-/// stray declared field; only a write that would cover the fleet has to say so.
-///
-/// A JSON `null` counts as absent, as everywhere in the product (providers fill omitted
-/// arguments with nulls).
+/// Without a `workspace` argument such a call may name no other declared field — a folder path, a
+/// ticket id or `add`'s `name` — so it can never widen to the whole fleet by accident. A JSON
+/// `null` counts as absent.
 fn write_address<'a>(args: &'a serde_json::Value, action: &str) -> anyhow::Result<Option<&'a str>> {
     if let Some(address) = super::get_opt_str_strict(args, "workspace")? {
         return Ok(Some(address));
@@ -308,9 +278,8 @@ fn write_address<'a>(args: &'a serde_json::Value, action: &str) -> anyhow::Resul
     Ok(None)
 }
 
-/// Resolve `name` to a managed workspace — never a personal space, including a legacy
-/// `personal:*` row. Matching is exact, and a miss names the live set because the admin names
-/// workspaces from a session-start context block that may predate an add or a delete.
+/// Resolve `name` to a managed workspace — never a personal or `personal:*` row. A miss names the
+/// live set, since the admin's context block may predate an add or a delete.
 async fn managed_workspace(name: &str) -> anyhow::Result<Workspace> {
     let name = name.trim();
     let workspaces = crate::users::managed_workspaces().await?;
@@ -338,11 +307,11 @@ async fn managed_workspace(name: &str) -> anyhow::Result<Workspace> {
     })
 }
 
-/// Resolve a full `<workspace>-<number>` ticket id, refusing every other spelling with the
-/// expected form, and an id whose workspace prefix is not a managed workspace.
+/// Resolve a full `<workspace>-<number>` ticket id, refusing other spellings with the expected
+/// form.
 async fn managed_ticket_id(raw: &str) -> anyhow::Result<String> {
-    // Only the full spelling addresses a ticket here: the manager's own ticket tools resolve a
-    // bare number against the workspace they are bound to, and this tool is bound to none.
+    // Only the full spelling works here: this tool is bound to no workspace, unlike the manager's
+    // own ticket tools.
     let Ok((Some(prefix), full)) = crate::tools::ticket::parse_ticket_id(raw) else {
         return Err(anyhow!(
             "Ticket id '{}' is not a full '<workspace>-<number>' id — `ticket` and `comment` \
@@ -350,22 +319,18 @@ async fn managed_ticket_id(raw: &str) -> anyhow::Result<String> {
             raw.trim()
         ));
     };
-    // An id naming a workspace that is not managed is refused as an unknown workspace, with
-    // the managed set named.
+    // A prefix that is not a managed workspace is refused as an unknown workspace.
     managed_workspace(prefix).await?;
     Ok(full.to_string())
 }
 
 /// The managed workspaces, one line each, with the admin's active one marked.
 ///
-/// The active workspace is the stored selection and counts only when it is one of the managed
-/// names: a personal value, or a name no longer managed, means nothing is active — while the
-/// resolver's `None` is a failed read, reported as such. The desktop repairs such a selection
-/// at start-up and after a deletion, so the two surfaces agree in the steady state.
+/// The active one counts only when it is managed; the resolver's `None` is a failed read.
 async fn list_workspaces(only: Option<&str>) -> anyhow::Result<String> {
     let workspaces = crate::users::managed_workspaces().await?;
-    // A named workspace is answered about itself: with none managed at all, that is the not-found
-    // refusal naming the name, not a report on the empty fleet.
+    // With nothing managed, a named workspace is the not-found refusal, not a report on the empty
+    // fleet.
     if workspaces.is_empty() && only.is_none() {
         return Ok(NO_WORKSPACE.to_string());
     }
@@ -408,19 +373,15 @@ async fn list_workspaces(only: Option<&str>) -> anyhow::Result<String> {
     Ok(listing.trim_end().to_string())
 }
 
-/// Add a managed workspace and make it the admin's active one — adding and activating are one
-/// rule on every path (the desktop's own add form does the same).
-///
-/// PARTIAL exactly when the add succeeded but the activation write did not.
+/// Add a managed workspace and activate it. PARTIAL exactly when the add succeeded but the
+/// activation write did not.
 async fn add_workspace(args: &serde_json::Value) -> anyhow::Result<ToolAnswer> {
     let name = super::get_str(args, "name")?;
     let path = super::get_str(args, "path")?;
-    // The stored path, not the caller's spelling: the store canonicalises it, and an answer that
-    // echoed `./proj` back would read as a different folder from the one `list` shows.
+    // The stored path, not the caller's spelling, which would read as a different folder.
     let added = crate::workspace::store().add(name, path).await?;
     let path = added.path;
-    // Adding activates: the row exists by now, so a failed selection write is reported as the
-    // partial outcome it is rather than as an add that did not happen.
+    // Adding activates: the row exists, so a failed selection write is the partial outcome.
     match crate::users::store()
         .set_selected_workspace(crate::users::ADMIN_USER_NAME, Some(name))
         .await
@@ -439,12 +400,9 @@ async fn add_workspace(args: &serde_json::Value) -> anyhow::Result<ToolAnswer> {
     }
 }
 
-/// The `- pipeline:` line of [`show_workspace`]: paused, then the one reason nothing advances —
-/// [`crate::workspace::status_reason`]'s, the same sentence the listing line carries — then a
-/// workspace that claims nothing by its status, then running. A folder an agent edits is a reason
-/// of that first kind: it holds back the `Queued -> InDevelopment` claim and the dispatch of every
-/// stage whose staffed role can edit the tree, and nothing else — a stage staffed by a reading role
-/// runs beside it.
+/// The `- pipeline:` line of [`show_workspace`]: paused, then the one reason nothing advances
+/// ([`crate::workspace::status_reason`]'s sentence), then a status that claims nothing, then
+/// running.
 fn pipeline_line(ws: &crate::Workspace, read: &workspace_profile::ProfileRead) -> String {
     if ws.paused {
         return "paused".to_string();
@@ -458,32 +416,24 @@ fn pipeline_line(ws: &crate::Workspace, read: &workspace_profile::ProfileRead) -
     ) {
         return format!("nothing to claim while the workspace is {}", ws.status);
     }
-    // Ready, or re-analysing: a pass over the folder is reading, so it never holds the pipeline
-    // out.
+    // Ready or re-analysing: a pass over the folder only reads, so it never holds the pipeline out.
     "running".to_string()
 }
 
-/// One workspace in full: what `list` shows, plus the diagnostics commands, so the admin can see
-/// what verification will run.
-///
-/// The commands come out label by label, an absent one spelled "not discovered".
+/// One workspace in full: what `list` shows plus the diagnostics commands, so the admin sees what
+/// verification will run.
 async fn show_workspace(name: &str) -> anyhow::Result<String> {
     let ws = managed_workspace(name).await?;
-    // The read's two negatives are different facts: for the admin a successful read always yields
-    // `Some` (the personal workspace at worst), so `None` is a failed read and is reported as
-    // unknown — never as "not active".
+    // The two negatives differ: `None` is a failed read, reported as unknown, never as "not
+    // active".
     let active = crate::users::resolve_selected_workspace_name(crate::users::ADMIN_USER_NAME).await;
     let commands = crate::workspace::store().get_diagnostics(&ws.name).await?;
     let read = workspace_profile::read(&ws);
     let mut out = format!("Workspace '{}':\n", ws.name);
     let _ = writeln!(out, "- path: {}", ws.path);
     let _ = writeln!(out, "- status: {}", ws.status);
-    // One line, not two: what the pipeline is doing, and the one thing it is waiting for inside
-    // itself. A folder's hold does not stop the pipeline — a reader neither waits for a writer nor
-    // keeps one out — so a hold names the stages that edit the folder waiting for it, not a
-    // stopped pipeline.
+    // One line: what the pipeline is doing and the one thing it waits for.
     let _ = writeln!(out, "- pipeline: {}", pipeline_line(&ws, &read));
-    // The parse error stays out of the listing line and is spelled here, where the owner asked.
     if let workspace_profile::ProfileState::Invalid(error) = &read.state {
         let _ = writeln!(out, "  (what cannot be read: {error})");
     }
@@ -513,10 +463,8 @@ async fn show_workspace(name: &str) -> anyhow::Result<String> {
     Ok(out.trim_end().to_string())
 }
 
-/// Render the effective profile for a read-back: one line per slot, then verification's criteria.
-/// A staffing name whose custom role did not run reads as the shipped role, because that is what
-/// runs, with a note saying why. Every slot is resolved once — the criteria lines reuse the same
-/// resolution rather than reading the role store again.
+/// Render the effective profile: one line per slot, then verification's criteria. A staffing whose
+/// custom role did not run reads as the shipped role, with a note why.
 async fn render_profile(profile: &Profile) -> String {
     let mut out = String::new();
     let mut resolved: BTreeMap<Slot, SlotRole> = BTreeMap::new();
@@ -532,8 +480,7 @@ async fn render_profile(profile: &Profile) -> String {
     out.trim_end().to_string()
 }
 
-/// The staffing as the read-back prints it: the role's name, the shipped role's word, or the word
-/// for nobody — with a note when the named role did not run.
+/// The staffing as printed, plus a note when the named custom role did not run.
 fn staffing_line(role: &SlotRole) -> String {
     let builtin = workspace_profile::BUILTIN;
     match role.runs() {
@@ -548,10 +495,8 @@ fn staffing_line(role: &SlotRole) -> String {
     }
 }
 
-/// The criteria a verification slot judges by, as the read-back prints them: the list in force from
-/// the one resolution the round's prompt also uses ([`Profile::criteria_read`]), and why there is
-/// none when there is not one. A slot that is not running — dropped, or waiting for a role it could
-/// not read — says so beside a list it keeps for later.
+/// The criteria a verification slot judges by, from the one resolution the round's prompt also uses
+/// ([`Profile::criteria_read`]), and why there is none when there is not.
 fn criteria_line(profile: &Profile, slot: Slot, role: &SlotRole) -> String {
     use workspace_profile::CriteriaSource;
 
@@ -572,7 +517,6 @@ fn criteria_line(profile: &Profile, slot: Slot, role: &SlotRole) -> String {
         CriteriaSource::Owner => None,
     };
     let head = from.map(|from| format!(" ({from})")).unwrap_or_default();
-    // A list starts a line of its own under the label; prose stays beside it.
     let rendered = if !read.text.contains('\n') && !read.text.starts_with("- ") {
         format!("- {} criteria{head}: {}", slot.token(), read.text)
     } else {
@@ -583,8 +527,7 @@ fn criteria_line(profile: &Profile, slot: Slot, role: &SlotRole) -> String {
         }
         out
     };
-    // Never cut a list short: one too long for an answer is omitted, and the owner is told where to
-    // read it whole.
+    // Never cut a list short: one too long is omitted, with a pointer to where it reads whole.
     if rendered.len() > CRITERIA_SHOWN_BYTES {
         return format!(
             "- {} criteria{head}: omitted — {} bytes, too long for this answer; read it in full in \
@@ -596,8 +539,7 @@ fn criteria_line(profile: &Profile, slot: Slot, role: &SlotRole) -> String {
     rendered
 }
 
-/// The workspace profile as the owner's assistant reads it: what is in force, and the project's
-/// checks — the check list keeps its own column and its own writers.
+/// The profile as the owner's assistant reads it: what is in force plus the project's checks.
 pub(crate) async fn show_profile(name: &str) -> anyhow::Result<String> {
     use crate::workspace_profile::ProfileState;
     let ws = managed_workspace(name).await?;
@@ -624,8 +566,7 @@ pub(crate) async fn show_profile(name: &str) -> anyhow::Result<String> {
             let _ = writeln!(out, "- status: confirmed");
         }
     }
-    // For an unconfirmed workspace the staffing below is what confirmation would put in force, so
-    // the header says so rather than reading as what the pipeline runs on.
+    // For an unconfirmed workspace the staffing below is what confirmation would put in force.
     if matches!(state, ProfileState::Unconfirmed) {
         let _ = writeln!(out, "staffing (what confirmation puts in force):");
     } else {
@@ -646,8 +587,8 @@ pub(crate) async fn show_profile(name: &str) -> anyhow::Result<String> {
     Ok(out.trim_end().to_string())
 }
 
-/// Accept the workspace's profile. Confirmation records that the owner saw and accepted the
-/// workspace's settings; it copies no value, so an unpinned field keeps following the default.
+/// Accept the workspace's profile. It records that the owner saw and accepted the settings and
+/// copies no value, so an unpinned field keeps following the default.
 pub(crate) async fn confirm_profile(name: &str) -> anyhow::Result<String> {
     use crate::workspace_profile::Profile;
     let ws = managed_workspace(name).await?;
@@ -656,8 +597,7 @@ pub(crate) async fn confirm_profile(name: &str) -> anyhow::Result<String> {
         .as_deref()
         .and_then(|profile| Profile::resolve(Some(profile)).err());
     // Confirming is the one moment the owner is told, and the workspace then runs on the default
-    // until the profile is repaired. The owner action returns the same information, so this is one
-    // warning beside it, not a record the poll round has to remember.
+    // until the profile is repaired; the owner action returns the same information.
     if let Some(error) = &unreadable {
         tracing::warn!(
             workspace_name = ws.name,
@@ -684,14 +624,11 @@ pub(crate) async fn confirm_profile(name: &str) -> anyhow::Result<String> {
     ))
 }
 
-/// Change part of the workspace's profile: one slot's staffing, one verification role's criteria,
-/// or both. A field the call does not name is untouched; naming a role or criteria without its
-/// stage is a usage error, because neither names a slot on its own.
-///
-/// Staffing is `builtin` (the entry is removed, so a later shipped default reaches the slot),
-/// `none` (only the reviewer may be dropped), or an existing custom role's name. Criteria belong
-/// to the reviewer and tester alone; empty text restores the shipped list. An invalid edit is
-/// refused and nothing is stored.
+/// Change part of the profile: one slot's staffing, one verification role's criteria, or both. An
+/// unnamed field is untouched; a role or criteria without its stage is a usage error. Staffing is
+/// `builtin` (the entry is removed, so a later shipped default reaches the slot), `none` (reviewer
+/// only), or a custom role's name. Criteria belong to the reviewer and tester alone; empty text
+/// restores the shipped list.
 pub(crate) async fn set_profile(args: &serde_json::Value) -> anyhow::Result<String> {
     use crate::workspace_profile::{Edit, EditError, Slot};
     let ws = managed_workspace(super::get_str(args, "workspace")?).await?;
@@ -747,8 +684,8 @@ pub(crate) async fn set_profile(args: &serde_json::Value) -> anyhow::Result<Stri
             // A store fault is not the owner's argument: it keeps its own message.
             EditError::Store(error) => anyhow!("{error} — the profile was not changed"),
         })?;
-    // An unconfirmed workspace's pipeline is not waiting for the next round — it is not running at
-    // all, and this edit is not what lifts that.
+    // An unconfirmed workspace's pipeline is not running at all, and this edit is not what lifts
+    // that.
     Ok(if ws.profile_confirmed {
         format!(
             "Workspace '{}' profile updated — it takes effect from the next stage round; a round \
@@ -779,12 +716,9 @@ pub(crate) async fn reset_profile(name: &str) -> anyhow::Result<String> {
     })
 }
 
-/// Delete a managed workspace: its row, its jobs and its research runs go; the project on disk
-/// is untouched, which the answer names so the admin knows the folder can be added back.
-///
-/// The active project afterwards is the store's own answer — the deletion resolves the admin's
-/// selection inside its transaction — so the reply reports where the product stands rather than
-/// a derivation of it.
+/// Delete a managed workspace: its row, jobs and research runs go; the folder on disk is untouched,
+/// which the answer names. The active project afterwards is the store's own answer, which the
+/// deletion resolves inside its transaction.
 async fn delete_workspace(name: &str) -> anyhow::Result<String> {
     let ws = managed_workspace(name).await?;
     let active = match crate::workspace::store().delete(&ws.name).await? {
@@ -800,8 +734,7 @@ async fn delete_workspace(name: &str) -> anyhow::Result<String> {
     ))
 }
 
-/// What a deleted workspace left on disk, as far as the folder itself can prove: a folder removed
-/// by hand is not reported as still there, and one that is no repository has none to name.
+/// What a deleted workspace left on disk, as far as the folder can prove.
 fn folder_note(path: &str) -> String {
     let folder = std::path::Path::new(path);
     if !folder.exists() {
@@ -813,11 +746,8 @@ fn folder_note(path: &str) -> String {
     }
 }
 
-/// Turn the background maintainer on or off for one workspace.
-///
-/// Both effects are the store's own write: enabling clears the debounce so the maintainer runs
-/// on the next poll, and disabling cancels a maintainer agent already running there — so the
-/// answer reports the state, never a second implementation of either.
+/// Turn the background maintainer on or off for one workspace. Both effects are the store's write,
+/// so the answer reports the state rather than a second implementation.
 async fn set_maintenance(args: &serde_json::Value) -> anyhow::Result<String> {
     // The argument is judged before a store is read, so a bad call touches nothing.
     let Some(on) = super::get_opt_bool(args, "maintenance")? else {
@@ -845,10 +775,9 @@ async fn set_maintenance(args: &serde_json::Value) -> anyhow::Result<String> {
     })
 }
 
-/// Re-analyse a workspace: the store sets it back to `analyzing`, clears the per-role contexts
-/// and spawns a fresh discovery. Nothing refuses it — reading is outside the freeze and the
-/// folder's hold — and the answer says the pipeline keeps running beside the pass and that the
-/// owner's pause is untouched.
+/// Re-analyse a workspace: the store sets it to `analyzing`, clears the per-role contexts and
+/// spawns a fresh discovery. Nothing refuses it — reading is outside the freeze and the folder's
+/// hold — so the answer says the pipeline keeps running beside the pass.
 async fn rediscover(name: &str) -> anyhow::Result<String> {
     let ws = managed_workspace(name).await?;
     crate::workspace::store().rediscover(&ws.name).await?;
@@ -859,8 +788,8 @@ async fn rediscover(name: &str) -> anyhow::Result<String> {
     ))
 }
 
-/// Re-detect only the project's commands: the store leaves the status, the pause and the
-/// per-role contexts alone, which is the whole difference from [`rediscover`].
+/// Re-detect only the commands: status, pause and per-role contexts are left alone, unlike
+/// [`rediscover`].
 async fn rediscover_diagnostics(name: &str) -> anyhow::Result<String> {
     let ws = managed_workspace(name).await?;
     crate::workspace::store()
@@ -873,16 +802,14 @@ async fn rediscover_diagnostics(name: &str) -> anyhow::Result<String> {
     ))
 }
 
-/// Apply one given command field over the stored one: absent keeps it, an empty string clears
-/// it, a value sets it.
+/// Apply one command field over the stored one: absent keeps it, an empty string clears it.
 fn apply_command(slot: &mut Option<String>, given: Option<&str>) {
     if let Some(value) = given {
         *slot = crate::util::none_if_empty(value);
     }
 }
 
-/// One line per diagnostics command, an absent one spelled "not discovered", indented under
-/// whatever header the caller printed.
+/// One line per diagnostics command, an absent one spelled "not discovered".
 fn write_commands(out: &mut String, commands: &crate::DiagnosticsCommands, indent: &str) {
     for (label, command) in commands.commands() {
         let _ = writeln!(
@@ -893,14 +820,10 @@ fn write_commands(out: &mut String, commands: &crate::DiagnosticsCommands, inden
     }
 }
 
-/// Write the project's diagnostics commands by hand.
-///
-/// The stored blob is read first and the given fields applied over it, so a partial call can
-/// never blank the commands it did not name. A call naming no command field at all is refused
-/// before the store: it would re-write the identical blob and bump `diagnostics_generation`,
-/// cancelling an in-flight discovery for nothing. The store bumps that generation on a real write,
-/// which is what invalidates a discovery already in flight; the answer says so, because a
-/// hand-written command would otherwise seem to vanish when the stale discovery landed.
+/// Write the project's diagnostics commands by hand. The stored blob is read first and the given
+/// fields applied over it, so a partial call cannot blank what it did not name. A call naming no
+/// command field is refused before the store: it would rewrite the identical blob and bump
+/// `diagnostics_generation`, cancelling an in-flight discovery for nothing.
 async fn set_diagnostics(args: &serde_json::Value) -> anyhow::Result<String> {
     let format = super::get_opt_str_strict(args, "format")?;
     let format_check = super::get_opt_str_strict(args, "format_check")?;
@@ -950,9 +873,8 @@ async fn set_diagnostics(args: &serde_json::Value) -> anyhow::Result<String> {
     Ok(out)
 }
 
-/// Make one managed workspace the admin's active project — the same stored selection the
-/// desktop's own switcher writes, so it takes effect without a restart: the dashboard reads the
-/// selection back on a users change.
+/// Make one managed workspace the active project — the same stored selection the desktop's switcher
+/// writes, so it takes effect without a restart.
 async fn use_workspace(name: &str) -> anyhow::Result<String> {
     let ws = managed_workspace(name).await?;
     crate::users::store()
@@ -965,10 +887,9 @@ async fn use_workspace(name: &str) -> anyhow::Result<String> {
     ))
 }
 
-/// What a pause/resume request does to one workspace — the rule both forms follow, so the
-/// named and the fleet-wide answer can never disagree about which rows are written. A pause is
-/// written for any status: every workspace has work a freeze holds, and one whose first discovery
-/// has not run is held out of the pipeline by the `pending` status until it has.
+/// What a pause/resume does to one workspace — the rule both forms follow, so named and fleet-wide
+/// answers cannot disagree about which rows are written. A pause is written for any status: one
+/// whose first discovery has not run is held out by `pending`.
 enum PipelineChange {
     /// Already in the requested state: reported as such, never written again.
     Already,
@@ -983,8 +904,7 @@ fn pipeline_change(ws: &Workspace, paused: bool) -> PipelineChange {
     }
 }
 
-/// Pause or resume the named workspace's pipeline, or every managed workspace at once when no
-/// name was given.
+/// Pause or resume the named workspace's pipeline, or every managed one when no name was given.
 async fn pause_or_resume(name: Option<&str>, paused: bool) -> anyhow::Result<ToolAnswer> {
     match name {
         Some(name) => Ok(ToolAnswer::done(
@@ -1015,15 +935,10 @@ async fn set_one_pipeline_paused(name: &str, paused: bool) -> anyhow::Result<Str
     }
 }
 
-/// Pause or resume every workspace of `workspaces` where the write is honest — see
-/// [`pipeline_change`] — one line per workspace, or [`NO_WORKSPACE`] for an empty set.
-///
-/// Takes the store the writes go to and the set they cover, so the fleet-wide form is not
-/// hardwired to the process-global store: a fleet-wide write can then never reach a row a test
-/// created.
-///
-/// PARTIAL exactly when the requested state was not reached for a workspace: a write that failed.
-/// A workspace already in the requested state leaves the operation whole.
+/// Pause or resume every workspace of `workspaces` where the write is honest (see
+/// [`pipeline_change`]), one line each, or [`NO_WORKSPACE`] for an empty set. Takes the store, so a
+/// fleet-wide write can never reach a row a test created. PARTIAL exactly when the requested state
+/// was not reached for a workspace.
 async fn set_pipelines_paused(
     store: &WorkspaceStore,
     workspaces: &[Workspace],
@@ -1046,8 +961,7 @@ async fn set_pipelines_paused(
             PipelineChange::Write => match store.set_paused(&ws.name, paused).await {
                 Ok(()) if paused => format!("- {}: paused", ws.name),
                 Ok(()) => format!("- {}: resumed", ws.name),
-                // Reported like every other outcome: the rows written before a failure are real, so
-                // the report must cover each workspace.
+                // Reported like every other outcome: rows written before a failure are real.
                 Err(e) => {
                     incomplete = true;
                     format!("- {}: failed — {e}", ws.name)
@@ -1064,14 +978,13 @@ async fn set_pipelines_paused(
     })
 }
 
-/// Every managed workspace at once: the global store and the set it must cover.
 async fn set_all_pipelines_paused(paused: bool) -> anyhow::Result<ToolAnswer> {
     let workspaces = crate::users::managed_workspaces().await?;
     set_pipelines_paused(crate::workspace::store(), &workspaces, paused).await
 }
 
-/// List the live tickets of the managed workspaces, optionally narrowed to one workspace
-/// and/or one phase.
+/// List the live tickets of the managed workspaces, optionally narrowed to one workspace and/or
+/// phase.
 async fn list_board(only: Option<&str>, phase: Option<&str>) -> anyhow::Result<String> {
     let workspaces = crate::users::managed_workspaces().await?;
     let phase_filter = match phase {
@@ -1089,7 +1002,6 @@ async fn list_board(only: Option<&str>, phase: Option<&str>) -> anyhow::Result<S
         None => None,
     };
     let mut tickets = board_store().list_all_tickets(None, phase_filter).await?;
-    // A ticket of a workspace that no longer exists is never listed.
     tickets.retain(|t| {
         workspaces.iter().any(|ws| ws.name == t.workspace_name)
             && only.as_ref().is_none_or(|name| name == &t.workspace_name)
@@ -1107,8 +1019,8 @@ async fn list_board(only: Option<&str>, phase: Option<&str>) -> anyhow::Result<S
         {
             break;
         }
-        // The first line is always shown — the notice must never read "the first 0 of N
-        // tickets" — so a line larger than the whole budget is cut.
+        // The first line is always shown — never "the first 0 of N tickets" — so a line over the
+        // whole budget is cut.
         line = crate::util::cut_bytes(&line, OUTPUT_BYTE_LIMIT);
         bytes += line.len() + 1;
         lines.push(line);
@@ -1128,8 +1040,7 @@ async fn list_board(only: Option<&str>, phase: Option<&str>) -> anyhow::Result<S
     Ok(out)
 }
 
-/// Read one ticket by its full id. The default is the shortened form for every ticket,
-/// whoever filed it.
+/// Read one ticket by its full id. The default is the shortened form, whoever filed it.
 async fn show_ticket(ticket_id: &str, full: bool) -> anyhow::Result<String> {
     let id = managed_ticket_id(ticket_id).await?;
     let Some(ticket) = board_store().get_ticket(&id).await? else {
@@ -1143,8 +1054,8 @@ async fn show_ticket(ticket_id: &str, full: bool) -> anyhow::Result<String> {
         GET_TICKET_COMMENT_MAX,
         GET_TICKET_LAST_N_FULL,
     );
-    // The newest comments come back in full, so a ticket carrying a huge one is still bounded
-    // here — `full: true` is the unbounded read.
+    // The newest comments come back in full, so this still bounds a huge one; `full: true` is the
+    // unbounded read.
     if shortened.len() <= OUTPUT_BYTE_LIMIT {
         return Ok(shortened);
     }
@@ -1154,8 +1065,7 @@ async fn show_ticket(ticket_id: &str, full: bool) -> anyhow::Result<String> {
     ))
 }
 
-/// Leave a clarification note on a ticket. Refused when the ticket does not exist, so a note
-/// is never stored for a missing ticket.
+/// Leave a clarification note on a ticket. Refused when the ticket does not exist.
 async fn add_note(ticket_id: &str, content: &str) -> anyhow::Result<String> {
     anyhow::ensure!(
         !content.trim().is_empty(),
@@ -1248,12 +1158,9 @@ mod tests {
         );
     }
 
-    /// The unnamed form of `pause` / `resume` is the fleet-wide write, so it may only be
-    /// reached by a call that names nothing else: any other *declared* field — whether it names
-    /// a place (`name` and `path` belong to `add`, a ticket id to the ticket actions) or the
-    /// ticket id the product's argument repair makes of a mistaken `id` — is a usage error. A key
-    /// no schema declares is refused earlier, for every action. The read actions take the same
-    /// address and ignore a declared field they do not use.
+    /// The unnamed form is the fleet-wide write, so it may only be reached by a call naming nothing
+    /// else: any other declared field — `add`'s `name`/`path`, a ticket id, or the `ticket_id` the
+    /// argument repair makes of a mistaken `id` — is a usage error.
     #[tokio::test]
     async fn a_misspelled_address_never_escalates_to_the_fleet() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -1284,8 +1191,6 @@ mod tests {
             assert!(err.contains("usage:"), "for {call}: {err}");
         }
 
-        // A key no schema declares never reaches the address rule at all: the one unknown-field
-        // check every action goes through refuses it first, naming the reference.
         for call in [
             json!({ "action": "pause", "workspace_name": "ws_address" }),
             json!({ "action": "list", "workspace": "ws_address", "folder": "/tmp/ws_address" }),
@@ -1326,9 +1231,7 @@ mod tests {
             "a refused address must not pause anything"
         );
 
-        // A stray *declared* field on a read action is ignored rather than refused: the answer is
-        // the listing the call gives without it, neither widened nor dropped. (Narrowed to this
-        // one workspace, so a test running beside this one cannot change what is listed.)
+        // A stray declared field on a read action is ignored, not refused.
         for args in [
             json!({ "action": "list", "workspace": "ws_address" }),
             json!({ "action": "list", "workspace": "ws_address", "phase": "done" }),
@@ -1340,7 +1243,6 @@ mod tests {
             );
         }
 
-        // The named form still reaches exactly the workspace it names.
         let reply = tool
             .execute(&ws, json!({ "action": "pause", "workspace": "ws_address" }))
             .await
@@ -1351,7 +1253,6 @@ mod tests {
         );
     }
 
-    /// `comment` on a ticket that does not exist leaves no note.
     #[tokio::test]
     async fn comment_refuses_a_missing_ticket() {
         crate::util::test::init_test_stores().await;
@@ -1391,8 +1292,6 @@ mod tests {
         );
     }
 
-    /// `board` refuses the archived phase, lists finished tickets of managed workspaces and
-    /// never a ticket of one that is not managed.
     #[tokio::test]
     async fn board_refuses_archived_and_skips_workspaces_that_are_not_managed() {
         crate::util::test::init_test_stores().await;
@@ -1405,7 +1304,6 @@ mod tests {
             TicketPhase::Done,
         )
         .await;
-        // A ticket of a workspace that is not managed.
         let ghost = crate::workspace::test_ws_named("/tmp/ws_ghost", "ws_ghost");
         let ghost_id =
             crate::util::test::make_ticket(board_store(), &ghost, "ghost done", TicketPhase::Done)
@@ -1433,8 +1331,6 @@ mod tests {
             !listing.contains(&ghost_id),
             "a ticket of a workspace that is not managed must never be listed: {listing}"
         );
-        // The default listing keeps finished tickets — deliberately unlike the manager's own
-        // listing, which hides them.
         let listing = tool
             .execute(&ws, json!({ "action": "board" }))
             .await
@@ -1445,8 +1341,6 @@ mod tests {
         );
     }
 
-    /// `show` is the one read that carries a workspace's own settings: its address and state and
-    /// the commands verification will run.
     #[tokio::test]
     async fn show_reports_a_workspaces_settings() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -1486,7 +1380,6 @@ mod tests {
             assert!(reply.contains(expected), "missing {expected:?} in: {reply}");
         }
 
-        // No commands yet: spelled out rather than left blank.
         crate::util::test::create_test_workspace("/tmp/ws_show_bare", "ws_show_bare").await;
         let reply = tool
             .execute(&ws, tool_args("show", Some("ws_show_bare")))
@@ -1499,8 +1392,6 @@ mod tests {
         assert!(reply.contains("- maintenance: off"), "got: {reply}");
     }
 
-    /// An absent command keeps what the row holds and an empty string clears it, so a partial
-    /// `set_diagnostics` can never blank the commands it did not name.
     #[tokio::test]
     async fn set_diagnostics_keeps_an_omitted_field_and_clears_an_empty_one() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -1529,7 +1420,6 @@ mod tests {
         );
         assert!(reply.contains("invalidated"), "got: {reply}");
 
-        // `format` cleared by the empty string, `unit_test` kept by its absence.
         let reply = tool
             .execute(
                 &ws,
@@ -1547,8 +1437,6 @@ mod tests {
         assert_eq!(stored.unit_test.as_deref(), Some("cargo test"));
     }
 
-    /// `maintenance` judges its switch before it reads a workspace, and reports the state the
-    /// store itself wrote.
     #[tokio::test]
     async fn maintenance_needs_its_switch_before_a_workspace() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -1590,8 +1478,6 @@ mod tests {
         );
     }
 
-    /// `delete` removes the row and names what it left behind, so the admin knows the folder can
-    /// be added back and the tickets are still there.
     #[tokio::test]
     #[serial_test::serial(gui_admin_workspace)] // writes the shared seeded admin row
     async fn delete_names_what_remains_on_disk() {
@@ -1624,8 +1510,6 @@ mod tests {
                 "got: {reply}"
             );
             assert!(reply.contains("/tmp/ws_del_gone"), "got: {reply}");
-            // The answer names a repository only when the folder really has one — a deleted
-            // project that is no repository has none to keep.
             assert_eq!(
                 reply.contains("git repository"),
                 crate::git::commands::is_git_repo(std::path::Path::new("/tmp/ws_del_gone")),
@@ -1659,7 +1543,6 @@ mod tests {
                 "the active project must not stay on the deleted workspace"
             );
 
-            // A second delete is refused with the live set named.
             let err = tool
                 .execute(&ws, tool_args("delete", Some("ws_del_gone")))
                 .await
@@ -1670,8 +1553,6 @@ mod tests {
         .await;
     }
 
-    /// `use` writes the admin's stored selection — the same row the desktop's switcher writes —
-    /// so it takes effect without a restart.
     #[tokio::test]
     #[serial_test::serial(gui_admin_workspace)] // writes the shared seeded admin row
     async fn use_makes_a_workspace_the_active_project() {
@@ -1697,7 +1578,6 @@ mod tests {
                     Some("ws_use")
                 );
 
-                // A name that is not managed is refused, and the selection is left alone.
                 let err = WorkspaceTool
                     .execute(&ws, tool_args("use", Some("ws_ghost")))
                     .await
@@ -1715,8 +1595,6 @@ mod tests {
         .await;
     }
 
-    /// A document that still staffs the retired stages reads as if those entries were absent, and
-    /// the next write drops them — through the tool, not just the parser.
     #[tokio::test]
     async fn a_stored_profile_that_still_staffs_the_retired_stages_reads_as_absent() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -1775,8 +1653,7 @@ mod tests {
         );
     }
 
-    /// An edit on an unconfirmed workspace promises no next round: the pipeline is not running at
-    /// all, and neither the edit nor the reset is what lifts that.
+    /// An edit on an unconfirmed workspace promises no next round: the pipeline is not running.
     #[tokio::test]
     async fn an_edit_on_an_unconfirmed_workspace_says_its_pipeline_still_waits() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -1815,9 +1692,6 @@ mod tests {
         );
     }
 
-    /// A criteria text at the new bound is accepted and used, two of them fit one profile, and the
-    /// read-back never cuts one short: a text too long for the answer is omitted with a pointer to
-    /// where the owner reads it whole.
     #[tokio::test]
     async fn criteria_at_the_bound_are_stored_and_an_oversized_read_back_points_at_the_editor() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -1829,7 +1703,6 @@ mod tests {
             .await
             .expect("confirm");
 
-        // Multi-line, so the JSON escaping the document cap must absorb is exercised.
         let mut text = String::new();
         while text.len() + 101 <= crate::workspace_profile::MAX_CRITERIA_BYTES {
             text.push_str(&"x".repeat(100));

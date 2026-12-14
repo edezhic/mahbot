@@ -1,15 +1,10 @@
-//! Capturing the service's own standard output and error into the trace file.
+//! Capturing the service's own standard output and error into the trace file: a pipe drained into a
+//! bounded queue, so forwarding never blocks, and every line becomes one `output` event. Drops are
+//! counted and reported through the ordinary activity log, never the same sink. A normal exit hands
+//! over what is queued before the process goes on unix; a Windows process exits without that drain.
 //!
-//! The service replaces its standard streams with a pipe and forwards every line as one `output`
-//! event. Forwarding never blocks the writing thread: the reader drains the pipe into a bounded
-//! queue and drops (and counts) lines when the file writer falls behind. Drops are reported through
-//! the ordinary activity log, never through the same sink. A normal exit hands over what is still
-//! queued before the process goes on unix, so the last lines are not lost with the forwarding
-//! threads; a Windows process exits without running that drain.
-//!
-//! The original standard streams are saved before the swap so [`super::fallback_write`] and
-//! [`super::fallback_write_stdout`] still have a stream the launch originally had when the file
-//! itself cannot be written.
+//! The original streams are saved before the swap, so a fallback write still has the stream the
+//! launch originally had when the file itself cannot be written.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,18 +13,16 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use super::Event;
 
-/// How many lines wait between the pipe reader and the file writer. With [`MAX_LINE`] this bounds
-/// the queue at two megabytes: enough for a burst, never a growing one.
+/// Bounds the queue at two megabytes with [`MAX_LINE`].
 const QUEUE_LINES: usize = 256;
 
-/// A line longer than this is forwarded cut: a progress bar must not grow one event without bound.
+/// Longer lines are forwarded cut: a progress bar must not grow one event.
 const MAX_LINE: usize = 8 * 1024;
 
-/// How many forwarded lines were dropped because the file writer fell behind.
+/// Forwarded lines dropped when the writer fell behind.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Install the capture. Called once, before anything is printed: a second call would install a
-/// second pipe, so there is no idempotence to keep.
+/// Install the capture, once, before anything prints.
 #[cfg(unix)]
 pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
@@ -39,24 +32,24 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
     if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: both descriptors are open and owned by this process.
+    // SAFETY: both descriptors are open and ours.
     let (reader, writer) = unsafe {
         (
             std::fs::File::from_raw_fd(fds[0]),
             std::fs::File::from_raw_fd(fds[1]),
         )
     };
-    // The reading end must not leak into a child; the writing end becomes fds 1 and 2, which
-    // cannot be marked close-on-exec (every spawn site must therefore set its own stdio).
+    // The reading end must not leak into a child; fds 1 and 2 cannot be close-on-exec, so spawn
+    // sites set their own stdio.
     // SAFETY: `fcntl` with F_SETFD on an open descriptor.
     unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
 
-    // The streams the launch originally had, for a report or a launcher's line that cannot reach the
-    // file. A failed `dup` leaves that fallback pointed at what is about to become the capture pipe;
-    // `-1` makes the write nothing instead of blocking a dying process on a pipe.
-    // SAFETY: `dup` on an open descriptor returns a new one owned by this process.
+    // The launch's original streams, for a report that cannot reach the file; `-1` makes the write
+    // nothing rather than block a dying process.
+    // SAFETY: `dup` on an open descriptor returns a new
+    // one owned by this process.
     let original_err = unsafe { libc::dup(libc::STDERR_FILENO) };
-    // SAFETY: as above.
+    // SAFETY: `dup` on an open descriptor returns a new one owned by this process.
     let original_out = unsafe { libc::dup(libc::STDOUT_FILENO) };
     for original in [original_err, original_out] {
         if original >= 0 {
@@ -66,8 +59,7 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
     }
     super::save_fallback_fds(original_out, original_err);
 
-    // The reader must exist before the standard streams become a pipe nobody drains: a failed
-    // spawn here leaves the process's own output untouched.
+    // The reader must exist before the streams become a pipe nobody drains.
     let capture_fd = reader.as_raw_fd();
     super::CAPTURE_STATE.store(super::CaptureState::Arming);
     if let Err(error) = spawn_threads(reader, root.to_path_buf()) {
@@ -75,9 +67,7 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
         return Err(error);
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    // The reader may already have ended — a read error before the streams became the pipe. Then the
-    // capture is not installed and the launch's own streams stay in place, but it is a failure: a
-    // detached launch's own streams are discarded, so nothing else would ever say it.
+    // A reader that ended first is still a failure: a detached launch discards its streams.
     if super::CAPTURE_STATE.load() == super::CaptureState::Abandoned {
         return Err(std::io::Error::other(
             "the output capture's reader ended before the standard streams became its pipe",
@@ -91,20 +81,14 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
             libc::dup2(writer_fd, libc::STDERR_FILENO),
         )
     };
-    // A capture that never took effect must not leave a stream on a pipe nobody drains, and must
-    // not be silenced later as though it had: the launch's own streams go back and the failure is
-    // reported. The state stays `Arming`, so the reader's end is not read and not silenced.
+    // A capture that never took effect must not leave a stream on a pipe nobody drains.
     if out == -1 || err == -1 {
         let error = std::io::Error::last_os_error();
         super::restore_launch_streams();
         return Err(error);
     }
-    // Only fds 1 and 2 hold the writing end from here on.
     drop(writer);
-    // The descriptor is published before the state that arms it, because the state is what gates
-    // it: `capture_read_fd` answers nothing until it is `Live`, so a fault in between reads nothing
-    // rather than a descriptor the reader may have closed. A reader that ended first is seen here:
-    // the pipe it left is silenced, and the capture is reported as the failure it is.
+    // Published before the state that arms it: `capture_read_fd` answers nothing until `Live`.
     super::set_capture_read_fd(capture_fd);
     if !super::CAPTURE_STATE
         .compare_exchange(super::CaptureState::Arming, super::CaptureState::Live)
@@ -129,7 +113,7 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
 
     let mut read: HANDLE = std::ptr::null_mut();
     let mut write: HANDLE = std::ptr::null_mut();
-    // Non-inheritable: a child is given the pipe only when a spawn site says so, never by default.
+    // Non-inheritable: a child gets the pipe only when a spawn site says so.
     let attributes = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
         nLength: u32::try_from(std::mem::size_of::<
             windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
@@ -142,8 +126,7 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
     if unsafe { CreatePipe(&raw mut read, &raw mut write, &raw const attributes, 0) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // The original standard handles, for a report that cannot reach the file and for a reader that
-    // ends: the launch's own, or none where it never had one.
+    // The launch's original handles, for a report that cannot reach the file.
     // SAFETY: `GetStdHandle` only returns the current handles.
     let (original_out, original_err) = unsafe {
         (
@@ -159,9 +142,8 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
             std::fs::File::from_raw_handle(write),
         )
     };
-    // The reader must exist before the standard handles become a pipe nobody drains. It must also
-    // precede the first write: Rust's standard streams cache the handle on first use, so the
-    // capture has to be installed before anything prints at all.
+    // The reader must exist before the handles become the pipe, and before the first write: the
+    // streams cache their handle on first use.
     super::CAPTURE_STATE.store(super::CaptureState::Arming);
     if let Err(error) = spawn_threads(reader, root.to_path_buf()) {
         super::CAPTURE_STATE.store(super::CaptureState::Idle);
@@ -172,8 +154,7 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
         SetStdHandle(STD_OUTPUT_HANDLE, writer.as_raw_handle());
         SetStdHandle(STD_ERROR_HANDLE, writer.as_raw_handle());
     }
-    // A reader that ended before the handles became the pipe leaves no drainer: the launch's own
-    // handles go back, the write end closes with the failure, and the capture is reported.
+    // A reader that ended first leaves no drainer: the launch's handles go back.
     if !super::CAPTURE_STATE
         .compare_exchange(super::CaptureState::Arming, super::CaptureState::Live)
     {
@@ -183,7 +164,7 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
             "the output capture's reader ended before the standard handles became its pipe",
         ));
     }
-    // The handle stays open for the life of the process: leak it rather than close it.
+    // Leaked on purpose: it must stay open for the process's life.
     let _ = writer.into_raw_handle();
     Ok(())
 }
@@ -207,7 +188,7 @@ fn spawn_threads(reader: std::fs::File, root: PathBuf) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Drain the pipe into the queue. Never blocks on the file: a full queue drops the line.
+/// Drain the pipe into the queue; a full queue drops the line.
 fn reader_loop(mut reader: std::fs::File, tx: &SyncSender<Vec<u8>>) {
     let mut buffer = [0_u8; 8192];
     let mut lines = Lines::new();
@@ -219,22 +200,18 @@ fn reader_loop(mut reader: std::fs::File, tx: &SyncSender<Vec<u8>>) {
     if let Some(line) = lines.finish() {
         send(tx, line);
     }
-    // Nothing will drain the pipe again — end of stream, or an error that is not a signal. The
-    // standard streams must not stay a pipe nobody reads (a printing thread would block once its
-    // buffer filled), and the fault recorder must stop reading it. Two things make a number it has
-    // already loaded harmless: the state gate refuses it from here on, and this end stays open for
-    // the process's life, so the number can only ever be the pipe and never a descriptor the
-    // process has since reused.
+    // Nothing will drain the pipe again: the streams must not stay a pipe nobody reads (a printing
+    // thread would block once its buffer filled), and the state gate refuses this number from here
+    // on. This end stays open for the process's life, so the number can only ever be the pipe,
+    // never a descriptor the process has since reused.
     abandon_capture();
     #[cfg(unix)]
     std::mem::forget(reader);
 }
 
-/// Point the standard streams at a sink that cannot block, and stop the fault recorder reading the
-/// capture pipe. Called once the drain has ended for good — and only when the capture was installed:
-/// a capture that failed to start left the launch's own streams in place. The capture state is what
-/// tells a drain that ended before the `dup2` apart from one that ended after it, and it is what
-/// makes the descriptor unreadable from here on.
+/// Point the standard streams at a sink that cannot block and stop the fault recorder reading the
+/// capture pipe. Called once the drain has ended for good — and only when the capture was
+/// installed, since a capture that failed to start left the launch's own streams in place.
 #[cfg(any(unix, windows))]
 fn abandon_capture() {
     if super::CAPTURE_STATE.swap(super::CaptureState::Abandoned) == super::CaptureState::Live {
@@ -245,11 +222,8 @@ fn abandon_capture() {
 #[cfg(not(any(unix, windows)))]
 fn abandon_capture() {}
 
-/// Put the launch's own standard handles back once the capture is given up: the install's failure
-/// window, where nothing has printed yet, and any handle a child is given later. A handle the
-/// launch never had is cleared. The running service's own prints are not redirected — the standard
-/// streams cache their handle at first use — but the pipe's reader has closed its end by then, so a
-/// write fails rather than waits.
+/// Put the launch's own handles back once the capture is given up; a handle it never had is
+/// cleared.
 #[cfg(windows)]
 fn silence_standard_streams() {
     use windows_sys::Win32::Foundation::HANDLE;
@@ -271,17 +245,13 @@ fn silence_standard_streams() {
     }
 }
 
-/// Point the standard streams at `/dev/null`, so a print after the capture's drain has ended cannot
-/// block on a pipe nobody reads. The launch's own streams are not wanted here — the capture was in
-/// force — so this is the restore with no preferred stream.
+/// Point the standard streams at `/dev/null`: a later print must not block.
 #[cfg(unix)]
 fn silence_standard_streams() {
     super::point_standard_streams(-1, -1);
 }
 
-/// One read that a signal cannot end: `Interrupted` is retried, because std's `read` does not, and a
-/// drain thread that stopped would let the printing thread block on a full pipe. `None` at the end
-/// of the stream or on a real error.
+/// One read a signal cannot end: `Interrupted` is retried, because std's `read` does not.
 fn read_chunk(reader: &mut impl std::io::Read, buffer: &mut [u8]) -> Option<usize> {
     loop {
         match reader.read(buffer) {
@@ -293,8 +263,7 @@ fn read_chunk(reader: &mut impl std::io::Read, buffer: &mut [u8]) -> Option<usiz
     }
 }
 
-/// The lines a chunk of the pipe completed, in order. The framing lives in one place so the CRLF
-/// rule and the length cut are testable without a pipe.
+/// The lines a chunk completed, in order; framing lives here so it is testable without a pipe.
 struct Lines {
     partial: Vec<u8>,
 }
@@ -306,7 +275,6 @@ impl Lines {
         }
     }
 
-    /// Feed one chunk; return every line it completed.
     fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
         let mut done = Vec::new();
         let mut start = 0;
@@ -326,13 +294,12 @@ impl Lines {
         done
     }
 
-    /// The last line, which the stream never terminated.
     fn finish(self) -> Option<Vec<u8>> {
         (!self.partial.is_empty()).then_some(self.partial)
     }
 }
 
-/// Keep at most [`MAX_LINE`] bytes: a progress bar must not grow one event without bound.
+/// Keep at most [`MAX_LINE`] bytes.
 fn append(line: &mut Vec<u8>, bytes: &[u8]) {
     let room = MAX_LINE.saturating_sub(line.len());
     line.extend_from_slice(&bytes[..bytes.len().min(room)]);
@@ -341,19 +308,17 @@ fn append(line: &mut Vec<u8>, bytes: &[u8]) {
 fn send(tx: &SyncSender<Vec<u8>>, line: Vec<u8>) {
     match tx.try_send(line) {
         Ok(()) => {}
-        // A full queue or a writer that has gone both mean the line was not forwarded: count it.
+        // Full or gone: the line was not forwarded.
         Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-/// How long the writer waits for a line before reporting the drops it has not yet mentioned: a sink
-/// that fell behind and then went quiet must still say so.
+/// How long the writer waits before reporting drops it has not mentioned.
 const REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Write the queued lines into the file, one event each, and report drops through the log — on the
-/// line that follows them, and on an idle interval, so a burst that stopped does not hide them.
+/// Write queued lines into the file, one event each, reporting drops through the log.
 fn writer_loop(rx: &Receiver<Vec<u8>>, root: &Path) {
     let mut reported = 0_u64;
     loop {
@@ -371,9 +336,8 @@ fn writer_loop(rx: &Receiver<Vec<u8>>, root: &Path) {
     DRAINED.store(true, Ordering::Release);
 }
 
-/// Say how many lines were dropped since the last report, through the ordinary activity log — never
-/// through the sink that is falling behind. Returns the running total it has reported up to; a
-/// warning raised before records can be written is not counted as said.
+/// Report the drops since the last report through the ordinary activity log, never the sinking one;
+/// returns the total reported.
 fn report_dropped_lines(reported: u64) -> u64 {
     let dropped = DROPPED.load(Ordering::Relaxed);
     if dropped <= reported || !crate::boot::tracing_initialized() {
@@ -386,16 +350,15 @@ fn report_dropped_lines(reported: u64) -> u64 {
     dropped
 }
 
-/// How long a process exit waits for the forwarding threads to hand over what is still queued.
+/// How long an exit waits for the queued lines.
 #[cfg(unix)]
 const FLUSH_MS: u64 = 500;
 
-/// Set by [`writer_loop`] once the queue is empty and the pipe is closed.
 static DRAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// At exit, close the pipe's writing ends and wait (bounded) for the writer to hand over what is
-/// still queued. `std::process::exit` kills the forwarding threads, and the last lines — the reason
-/// a launch was refused, the runtime's own last words — must still reach the file.
+/// At exit, close the pipe's writing ends and wait (bounded) for the writer: `exit` kills the
+/// forwarding threads, and the last lines — the reason a launch was refused — must still reach the
+/// file.
 #[cfg(unix)]
 fn register_exit_flush() {
     // SAFETY: `atexit` stores the function; it runs in ordinary context on `exit`.
@@ -404,7 +367,6 @@ fn register_exit_flush() {
 
 #[cfg(unix)]
 extern "C" fn flush_at_exit() {
-    // Closing the writing ends makes the reader see end-of-stream once it has drained the buffer.
     silence_standard_streams();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(FLUSH_MS);
     while !DRAINED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
@@ -412,8 +374,7 @@ extern "C" fn flush_at_exit() {
     }
 }
 
-/// The standard handles as they were before the capture: `0` while no capture is installed (the
-/// standard stream itself is then the original), `-1` once it is and there was no original to keep.
+/// The handles as before the capture: `0` while none is installed, `-1` with no original kept.
 #[cfg(windows)]
 static FALLBACK_HANDLE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 #[cfg(windows)]
@@ -428,7 +389,7 @@ fn save_fallback_handles(
     FALLBACK_HANDLE.store(handle_value(err), Ordering::Relaxed);
 }
 
-/// A handle as the statics above keep it: its address, or `-1` for a stream the launch never had.
+/// A handle as the statics keep it: its address, or `-1` when there was none.
 #[cfg(windows)]
 fn handle_value(handle: windows_sys::Win32::Foundation::HANDLE) -> isize {
     if handle.is_null() {
@@ -438,9 +399,8 @@ fn handle_value(handle: windows_sys::Win32::Foundation::HANDLE) -> isize {
     }
 }
 
-/// Write a line to the original standard error, bypassing the captured streams. Never re-reads the
-/// current standard handle: once the capture is installed that is the pipe, and a dying process must
-/// not write into one.
+/// Write to the original standard error, bypassing the capture. Never re-reads the current handle:
+/// once the capture is installed that is the pipe, and a dying process must not write into one.
 #[cfg(windows)]
 pub(super) fn write_fallback(bytes: &[u8]) {
     use std::io::Write as _;
@@ -449,8 +409,7 @@ pub(super) fn write_fallback(bytes: &[u8]) {
     let handle = match FALLBACK_HANDLE.load(Ordering::Relaxed) {
         -1 => return,
         0 => {
-            // SAFETY: `GetStdHandle` only returns the current handle, and no capture has replaced
-            // it yet.
+            // SAFETY: no capture has replaced the handle yet.
             unsafe {
                 windows_sys::Win32::System::Console::GetStdHandle(
                     windows_sys::Win32::System::Console::STD_ERROR_HANDLE,
@@ -462,7 +421,7 @@ pub(super) fn write_fallback(bytes: &[u8]) {
     if handle.is_null() {
         return;
     }
-    // SAFETY: the handle is open and belongs to the process; forgetting the `File` keeps it open.
+    // SAFETY: the handle is open and ours; forgetting the `File` keeps it open.
     let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
     let _ = file.write_all(bytes);
     std::mem::forget(file);
