@@ -1,10 +1,8 @@
-//! The `document` tool: create `.docx`/`.xlsx`/`.pptx`/`.pdf` files, fill a user's own sample, edit
-//! an existing Office file, edit PDF pages, and render a drawing, one page of a document, an HTML
-//! page or an address into a PNG.
+//! The document engine behind the `edit` tool: create `.docx`/`.xlsx`/`.pptx`/`.pdf` files, fill a
+//! user's own sample, and edit an existing Office file or a PDF's pages.
 //!
 //! All work is data — never code — handed to the document engine ([`document_engine::operation`]),
-//! which runs it in this process. `render` is the one action that runs no operation: it draws
-//! through [`crate::tools::render`], which the `read` tool shares.
+//! which runs it in this process. Drawing a page is not here: `read` owns it.
 //!
 //! Every model-supplied input path is resolved with [`crate::tools::path::resolve_read_target`]
 //! under the caller's [`PathAccess`] — workspace-only for a guest's Assistant, anywhere the shell
@@ -20,11 +18,10 @@
 //! An edit never modifies its input: the result is a new file carrying every part the edit does not
 //! name, and the engine's `notes` report what it could not keep.
 
+use crate::Workspace;
 use crate::tools::path::PathAccess;
 use crate::util::UnwrapPoison;
-use crate::{Tool, Workspace};
 use anyhow::{Context as _, Result};
-use async_trait::async_trait;
 use chrono::{Datelike as _, Timelike as _};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -56,7 +53,7 @@ const MAX_MERGE_BYTES: u64 = 200 * 1024 * 1024;
 const UNSUPPORTED_NOTE_MAX: usize = 10;
 
 /// The fixed operation set, in the schema's order.
-const ACTIONS: [&str; 14] = [
+pub(crate) const ACTIONS: [&str; 13] = [
     "create",
     "fill_template",
     "docx_edit",
@@ -70,8 +67,49 @@ const ACTIONS: [&str; 14] = [
     "pdf_text",
     "pdf_image",
     "pdf_form_fill",
-    "render",
 ];
+
+/// Whether `op` of `action` takes a string to find, so the tool's one replacement vocabulary
+/// reaches it. A paragraph-scoped op finds a paragraph rather than an occurrence: it takes the
+/// vocabulary, but not the occurrence count.
+pub(crate) fn edit_takes_find(action: &str, op: &str) -> bool {
+    let family = match action {
+        "docx_edit" => Family::Docx,
+        "pptx_edit" => Family::Pptx,
+        _ => return false,
+    };
+    edit_op_fields(family)
+        .iter()
+        .any(|(name, fields)| *name == op && fields.contains(&"find"))
+}
+
+/// Whether `op` changes text one occurrence of the find at a time, so the occurrences of the find
+/// are exactly the changes it makes — the ops the exact-one rule holds to.
+pub(crate) fn edit_finds_each_occurrence(op: &str) -> bool {
+    matches!(
+        op,
+        "replace_text"
+            | "insert_text"
+            | "remove_text"
+            | "format_text"
+            | "replace_notes"
+            | "remove_notes"
+            // A paragraph op is counted by the occurrences of its find, which is never fewer than
+            // the paragraphs it touches, so a count of one still means exactly one paragraph.
+            | "remove_paragraph"
+            | "format_paragraph"
+    )
+}
+
+/// The op whose replacement counts the occurrences of a find: the notes ops find in the notes
+/// part, every other one in the body.
+pub(crate) fn edit_counting_op(op: &str) -> &'static str {
+    if op.ends_with("_notes") {
+        "replace_notes"
+    } else {
+        "replace_text"
+    }
+}
 
 /// One family's edit vocabulary, in the order the description states it: the `op` enum, the fields
 /// text and both field refusals read this one table.
@@ -360,8 +398,9 @@ impl DocumentTool {
         Self { access }
     }
 
-    /// Where inputs may be read from, in the access level's own wording.
-    const fn input_location(&self) -> &'static str {
+    /// Where inputs may be read from, in the access level's own wording. Shared with the `edit`
+    /// door, which states the same boundary in its own description.
+    pub(super) const fn input_location(&self) -> &'static str {
         match self.access {
             PathAccess::Unrestricted => {
                 "readable from anywhere on this machine (the product's own live databases excepted)"
@@ -371,42 +410,9 @@ impl DocumentTool {
     }
 }
 
-#[async_trait]
-impl Tool for DocumentTool {
-    fn name(&self) -> &'static str {
-        "document"
-    }
-
-    /// Advertises the `[FILE:…]` marker kind: the reply must name it to deliver the file.
-    fn media_marker(&self) -> Option<&'static str> {
-        Some(FILE_MARKER)
-    }
-
-    /// A rendered picture is delivered as a picture — the `[IMAGE:…]` marker.
-    fn format_media_result(&self, output_path: &Path) -> String {
-        super::document::produced_file_marker(output_path)
-    }
-
-    /// A reply can carry many markers (`pdf_split` lists one per range): never truncated.
-    fn preserve_full_output(&self) -> bool {
-        true
-    }
-
-    /// The standing asset, which carries the rules the schema cannot state.
-    fn description(&self) -> String {
-        let input_mb = megabytes(crate::util::FILE_MAX_BYTES).to_string();
-        let pairs: Vec<(&str, &str)> = vec![
-            ("{{input_location}}", self.input_location()),
-            ("{{input_mb}}", &input_mb),
-        ];
-        crate::tools::tool_reference::standing(
-            self.name(),
-            &crate::prompt::substitute(&crate::prompt::load_prompt("tool/document.md"), &pairs),
-        )
-    }
-
+impl DocumentTool {
     /// The per-action contract, in `chrome`'s shape: one `oneOf` entry per action.
-    fn parameters_schema(&self) -> Value {
+    pub(crate) fn parameters_schema() -> Value {
         super::tool_params_schema(
             &json!({
                 "action": {
@@ -419,11 +425,11 @@ impl Tool for DocumentTool {
         )
     }
 
-    async fn execute(&self, ws: &Workspace, args: Value) -> Result<String> {
-        Ok(self.dispatch(ws, args).await?.text)
-    }
-
-    async fn execute_answer(&self, ws: &Workspace, args: Value) -> Result<super::ToolAnswer> {
+    pub(crate) async fn execute_answer(
+        &self,
+        ws: &Workspace,
+        args: Value,
+    ) -> Result<super::ToolAnswer> {
         self.dispatch(ws, args).await
     }
 }
@@ -855,7 +861,7 @@ fn edits_arg(family: Family, fields: &Value) -> Value {
 
 /// The schema's `oneOf` entry for one action: the arguments it requires and those it takes.
 #[expect(clippy::too_many_lines)] // the one place every action's arguments are stated
-fn action_schema(action: &str) -> Value {
+pub(crate) fn action_schema(action: &str) -> Value {
     match action {
         "create" => super::action_entry_schema(
             "create",
@@ -1182,26 +1188,6 @@ fn action_schema(action: &str) -> Value {
                 "metadata": metadata_entry(),
             }),
         ),
-        "render" => super::action_entry_schema(
-            "render",
-            "Turn an SVG, one page of a PDF or Office document, an HTML file or an http(s) address \
-             into a PNG.",
-            &["path"],
-            &json!({
-                "path": text_arg(
-                    "The file or address to render: an SVG, a PDF, a Word document, a workbook, a \
-                     deck, an HTML file, or an http(s) address"
-                ),
-                "page": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "The 1-based page to render: required for a Word document, a \
-                                    workbook or a deck (a deck's slides are its pages), and for a \
-                                    PDF of more than one page — naming a page for any other input \
-                                    is refused"
-                },
-            }),
-        ),
         other => unreachable!("the schema lists exactly the dispatched actions: {other}"),
     }
 }
@@ -1261,7 +1247,6 @@ impl DocumentTool {
             "pdf_text" => self.pdf_text(ws, &args, &output).await,
             "pdf_image" => self.pdf_image(ws, &args, &output).await,
             "pdf_form_fill" => self.pdf_form_fill(ws, &args, &output).await,
-            "render" => self.render(ws, &args, &output).await,
             other => anyhow::bail!(
                 "usage: unknown action \"{other}\" — hint: use {}",
                 ACTIONS.join(", ")
@@ -1726,21 +1711,6 @@ impl DocumentTool {
             .await
     }
 
-    /// `render` — an SVG, a page of a document, an HTML page or an address as a PNG picture.
-    async fn render(
-        &self,
-        ws: &Workspace,
-        args: &Value,
-        _output: &Path,
-    ) -> Result<super::ToolAnswer> {
-        let path = super::get_str(args, "path")?;
-        let page = super::get_opt_u64(args, "page")?;
-        // The renderer holds its own 10 MB input gate, not this tool's 50 MB ceiling.
-        let picture = super::render::picture(ws, self.access, path, page, None).await?;
-        let output = super::save_generated_file(ws, &picture, "rendered", "png").await?;
-        Ok(super::ToolAnswer::done(self.format_media_result(&output)))
-    }
-
     /// Run one prepared operation and turn its result into the reply: verify every output exists,
     /// describe it and list its `[FILE:…]` markers. The outputs are held by a [`Claim`], and a
     /// failure removes only files this call made; a caller-fixable refusal is the tool's own
@@ -1826,7 +1796,7 @@ impl DocumentTool {
         }
         for path in outputs {
             text.push('\n');
-            text.push_str(&self.format_media_result(path));
+            text.push_str(&file_marker(path));
         }
         // `missing`, `unsupported`, `placeholders == Some(0)` and a reported loss are what make
         // part of the answer a shortfall.
@@ -3695,8 +3665,9 @@ fn listed<T: std::fmt::Display>(values: &[T]) -> String {
     crate::util::listed(values, "or")
 }
 
-/// Whole megabytes of `bytes`, the unit the tool's messages state a size in.
-fn megabytes(bytes: u64) -> u64 {
+/// Whole megabytes of `bytes`, the unit the tool's messages state a size in. Shared with the
+/// `edit` door, which states the same ceiling in its own description.
+pub(super) fn megabytes(bytes: u64) -> u64 {
     bytes / (1024 * 1024)
 }
 
@@ -4718,8 +4689,9 @@ mod tests {
                 args["area"] = area;
             }
             let err = confined_document()
-                .execute(&ws, args)
+                .execute_answer(&ws, args)
                 .await
+                .map(|answer| answer.text)
                 .expect_err("an area the tool cannot crop must be refused");
             let message = err.to_string();
             assert!(message.starts_with("usage:"), "got: {message}");
@@ -4760,7 +4732,7 @@ mod tests {
             let secret = write_fixture(&ws, name, &encrypted_package());
 
             let err = confined_document()
-                .execute(
+                .execute_answer(
                     &ws,
                     json!({
                         "action": "docx_edit", "path": secret.to_string_lossy(),
@@ -4768,6 +4740,7 @@ mod tests {
                     }),
                 )
                 .await
+                .map(|answer| answer.text)
                 .expect_err("an encrypted package cannot be edited");
             let message = err.to_string();
             assert!(
@@ -4780,7 +4753,7 @@ mod tests {
             );
 
             let err = confined_document()
-                .execute(
+                .execute_answer(
                     &ws,
                     json!({
                         "action": "fill_template", "file_name": "copy",
@@ -4788,6 +4761,7 @@ mod tests {
                     }),
                 )
                 .await
+                .map(|answer| answer.text)
                 .expect_err("an encrypted package cannot be filled");
             let message = err.to_string();
             assert!(
@@ -4801,106 +4775,12 @@ mod tests {
         }
     }
 
-    fn produced_path(text: &str) -> PathBuf {
-        for marker in [FILE_MARKER, "[IMAGE:"] {
-            if let Some(path) = text
-                .split(marker)
-                .nth(1)
-                .and_then(|rest| rest.split(']').next())
-            {
-                return PathBuf::from(path);
-            }
-        }
-        panic!("the answer names the file it produced: {text}");
-    }
-
-    async fn produce(ws: &Workspace, call: Value) -> PathBuf {
-        let text = confined_document()
-            .execute(ws, call)
-            .await
-            .unwrap_or_else(|error| panic!("{error:#}"));
-        produced_path(&text)
-    }
-
-    /// `render` draws one page of a Word document, a workbook or a deck as well as of a PDF.
-    #[tokio::test]
-    async fn render_draws_an_office_page() {
-        let (_dir, ws) = workspace();
-        let document = produce(
-            &ws,
-            json!({
-                "action": "create", "format": "docx", "file_name": "drawn",
-                "content": [{"type": "heading", "text": "Report", "level": 1},
-                            {"type": "paragraph", "text": "Body text."}],
-            }),
-        )
-        .await;
-        let deck = produce(
-            &ws,
-            json!({
-                "action": "create", "format": "pptx", "file_name": "drawn-deck",
-                "content": [{"type": "heading", "text": "One", "level": 1},
-                            {"type": "paragraph", "text": "First slide."},
-                            {"type": "heading", "text": "Two", "level": 1},
-                            {"type": "paragraph", "text": "Second slide."}],
-            }),
-        )
-        .await;
-        let workbook = produce(
-            &ws,
-            json!({
-                "action": "create", "format": "xlsx", "file_name": "drawn-sheet",
-                "sheets": [{"name": "Data", "rows": [["Item", "Qty"], ["Bolts", 12]]}],
-            }),
-        )
-        .await;
-
-        for (path, page) in [(&document, 1), (&deck, 1), (&deck, 2), (&workbook, 1)] {
-            let text = confined_document()
-                .execute(
-                    &ws,
-                    json!({ "action": "render", "path": path.to_string_lossy(), "page": page }),
-                )
-                .await
-                .unwrap_or_else(|error| panic!("{} page {page}: {error:#}", path.display()));
-            let drawn = produced_path(&text);
-            let bytes = std::fs::read(&drawn).expect("the picture is readable");
-            assert!(
-                bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
-                "{} page {page}: a page becomes an ordinary PNG",
-                path.display()
-            );
-        }
-
-        // A page no document has is refused with the count, and a document of several pages must be
-        // asked for one.
-        let error = confined_document()
-            .execute(
-                &ws,
-                json!({ "action": "render", "path": deck.to_string_lossy(), "page": 9 }),
-            )
-            .await
-            .expect_err("a deck has no ninth slide");
-        assert!(error.to_string().contains("no page 9"), "got: {error}");
-        let error = confined_document()
-            .execute(
-                &ws,
-                json!({ "action": "render", "path": deck.to_string_lossy() }),
-            )
-            .await
-            .expect_err("a deck of several slides must be asked for one");
-        assert!(
-            error.to_string().contains("page(s) — name the page"),
-            "got: {error}"
-        );
-    }
-
     #[tokio::test]
     async fn refuses_a_sample_outside_the_workspace() {
         let (_dir, ws) = workspace();
         let outside = tempfile::NamedTempFile::new().expect("temp file");
         let err = confined_document()
-            .execute(
+            .execute_answer(
                 &ws,
                 json!({
                     "action": "fill_template",
@@ -4909,6 +4789,7 @@ mod tests {
                 }),
             )
             .await
+            .map(|answer| answer.text)
             .expect_err("a sample outside the workspace must be refused");
         assert!(
             err.to_string().contains("outside the workspace"),
@@ -4997,7 +4878,7 @@ mod tests {
         for (name, bytes, action, expected) in cases {
             std::fs::write(ws.as_path().join(name), &bytes).expect("write input");
             let err = confined_document()
-                .execute(
+                .execute_answer(
                     &ws,
                     json!({
                         "action": action, "path": name,
@@ -5005,6 +4886,7 @@ mod tests {
                     }),
                 )
                 .await
+                .map(|answer| answer.text)
                 .expect_err("a wrong-family input must be refused");
             assert!(
                 err.to_string().contains(expected),
@@ -5021,7 +4903,7 @@ mod tests {
         ] {
             std::fs::write(ws.as_path().join(name), &bytes).expect("write input");
             let err = confined_document()
-                .execute(
+                .execute_answer(
                     &ws,
                     json!({
                         "action": "docx_edit", "path": name,
@@ -5029,6 +4911,7 @@ mod tests {
                     }),
                 )
                 .await
+                .map(|answer| answer.text)
                 .expect_err("a container is refused for what it really holds");
             assert!(
                 err.to_string().contains(expected),
@@ -5085,13 +4968,14 @@ mod tests {
         // does.
         let pdf = write_fixture(&ws, "base.pdf", &fillable_pdf());
         let err = confined_document()
-            .execute(
+            .execute_answer(
                 &ws,
                 json!({
                     "action": { "pdf_rotate": { "path": pdf.to_string_lossy(), "degrees": 45 } }
                 }),
             )
             .await
+            .map(|answer| answer.text)
             .expect_err("45 degrees is not a multiple of 90");
         assert!(err.to_string().contains("multiple of 90"), "got: {err}");
     }

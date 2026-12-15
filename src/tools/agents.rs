@@ -1,0 +1,3495 @@
+//! The `agents` tool: one surface onto every named agent — the async worker, a worker's branch, a
+//! custom role (a continuous one included), a workspace's Manager and another account's guest.
+//!
+//! Six actions. `dispatch` starts or continues a conversation with a named agent; `message` puts a
+//! note into an agent at its next step, starting a branch that is not running; `research` runs a
+//! research round without a cancel action (ending a round is `stop`); `list` shows every
+//! active agent and dispatched job with its latest action; `stop` ends a branch, a research round or
+//! a dispatched job cooperatively, withdrawing a report only when the caller names the record by its
+//! job id; `result` reads a branch's or a job's state and answer without waiting.
+//!
+//! The two engines stay where they were — [`SendTool`] and [`AnalyzeTool`] — and this tool is the
+//! single door onto them. Research, listing and reading a result report `side_effects` false, so
+//! they keep running in parallel with other read-only calls.
+
+use crate::agent::registry::AGENT_REGISTRY;
+use crate::db::Connection;
+use crate::jobs::DispatchKind;
+use crate::tools::analyze::{AnalyzeDepth, AnalyzeTool};
+use crate::tools::send::{Addressee, SendTool};
+use crate::util::json::{get_opt_str, get_str};
+use crate::{Role, Tool, Workspace};
+use anyhow::Result;
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+/// The tool's own name.
+pub(crate) const NAME: &str = "agents";
+
+/// One action of the tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentsAction {
+    Dispatch,
+    Message,
+    Research,
+    List,
+    Stop,
+    Result,
+}
+
+impl AgentsAction {
+    const ALL: [Self; 6] = [
+        Self::Dispatch,
+        Self::Message,
+        Self::Research,
+        Self::List,
+        Self::Stop,
+        Self::Result,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dispatch => "dispatch",
+            Self::Message => "message",
+            Self::Research => "research",
+            Self::List => "list",
+            Self::Stop => "stop",
+            Self::Result => "result",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|action| action.as_str() == value)
+    }
+
+    /// Whether the call can change what a sibling observes. Research, listing and reading a result
+    /// stay read-only, so those three run beside other read-only calls; `stop` writes job state.
+    const fn writes(self) -> bool {
+        matches!(self, Self::Dispatch | Self::Message | Self::Stop)
+    }
+}
+
+/// One kind a custom role's grant may name: a dispatch addressee, a research depth, or one of the
+/// watch actions. The grammar is the shared `tool:kind` one, and a kind may carry its own colon
+/// (`dispatch:worker`), so one entry states exactly the reach the holder is granted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentsKind {
+    Research,
+    ResearchQuick,
+    ResearchDeep,
+    Dispatch(Addressee),
+    Message,
+    List,
+    Stop,
+    Result,
+}
+
+impl AgentsKind {
+    /// Every kind a grant may name, with its spelling — the ONE declaration the parse and the
+    /// grant vocabulary both read, so a kind can never be grantable-but-unparsable. The first
+    /// entry is the narrowest — one quick research round — which is what a bare `agents` entry is
+    /// built as and displayed as: `grants::held_kinds` and [`AgentsTool::granted`] both read it, so
+    /// display and construction agree. The owner's own Assistant and the guest handover are absent:
+    /// neither is ever grantable.
+    pub(crate) const ALL: [(Self, &'static str); 11] = [
+        (Self::ResearchQuick, "research:quick"),
+        (Self::ResearchDeep, "research:deep"),
+        (Self::Research, "research"),
+        (Self::Dispatch(Addressee::Worker), "dispatch:worker"),
+        (
+            Self::Dispatch(Addressee::WorkerBranch),
+            "dispatch:worker_branch",
+        ),
+        (Self::Dispatch(Addressee::Manager), "dispatch:manager"),
+        (Self::Dispatch(Addressee::Role), "dispatch:role"),
+        (Self::Message, "message"),
+        (Self::List, "list"),
+        (Self::Stop, "stop"),
+        (Self::Result, "result"),
+    ];
+
+    /// The spellings, in interface order: the second half of every [`Self::ALL`] entry, so the
+    /// vocabulary a grant is validated against is exactly the one [`Self::parse`] reads.
+    pub(crate) const STRS: [&'static str; Self::ALL.len()] = {
+        let mut spellings = [""; Self::ALL.len()];
+        let mut index = 0;
+        while index < Self::ALL.len() {
+            spellings[index] = Self::ALL[index].1;
+            index += 1;
+        }
+        spellings
+    };
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .find(|(_, spelling)| *spelling == value)
+            .map(|(kind, _)| *kind)
+    }
+
+    /// Whether this kind lets the holder write the workspace's tree: a dispatch or a note starts a
+    /// worker that edits it.
+    pub(crate) const fn edits_tree(self) -> bool {
+        matches!(self, Self::Dispatch(_) | Self::Message)
+    }
+}
+
+/// A report waiting in `pending_jobs`: the conversation it waits for and the instant it was queued.
+struct Waiting {
+    asker: String,
+    queued_at: String,
+}
+
+impl Waiting {
+    /// Whether a turn of the asker in flight began after this report was queued. Such a turn may
+    /// already hold it, so the reply qualifies the drop rather than claiming one it cannot prove.
+    /// A turn takes one waiting item per go, so the timing is no proof either way: a report queued
+    /// while the turn runs cannot be in it, and one queued before it began may still be behind
+    /// another item.
+    fn races_a_running_turn(&self) -> bool {
+        let Ok(queued_at) = crate::db::parse_utc_timestamp(&self.queued_at) else {
+            // An instant that cannot be read is no proof that the drop happened.
+            return true;
+        };
+        AGENT_REGISTRY
+            .list()
+            .iter()
+            .any(|handle| handle.agent_id == self.asker && handle.started_at > queued_at)
+    }
+}
+
+/// What a record has queued, measured before anything is deleted so a stop that refuses has touched
+/// nothing: the `pending_jobs` ids to delete, the result or report waiting for its asker, and a
+/// handover under the record's own id.
+#[derive(Default)]
+struct Queued {
+    ids: Vec<String>,
+    report: Option<Waiting>,
+    handover: bool,
+}
+
+impl Queued {
+    /// Measure what is queued under `waiting_ids` — a produced result or report still waiting for
+    /// its asker — and, for a dispatched record, the handover under `handover_id`.
+    async fn measure(
+        conn: &Connection,
+        waiting_ids: &[String],
+        handover_id: Option<&str>,
+    ) -> Result<Self> {
+        let mut ids: Vec<String> = waiting_ids.to_vec();
+        ids.extend(handover_id.map(str::to_string));
+        if ids.is_empty() {
+            return Ok(Self::default());
+        }
+        let values: Vec<crate::db::Value> = ids
+            .iter()
+            .map(|id| crate::db::Value::from(id.as_str()))
+            .collect();
+        let rows = conn
+            .query(
+                &format!(
+                    "SELECT id, target_agent_id, created_at FROM pending_jobs WHERE id IN ({}) \
+                     ORDER BY created_at, id",
+                    crate::db::sql_in_placeholders(values.len())
+                ),
+                values,
+            )
+            .await?;
+        // A row that cannot be decoded is a broken store, never "nothing queued": it is logged and
+        // the stop fails rather than claim a withdrawal it did not make.
+        let measured = rows
+            .iter()
+            .map(|row| {
+                Ok::<_, turso::Error>((
+                    row.get::<String>(0)?,
+                    row.get::<String>(1)?,
+                    row.get::<String>(2)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "could not read a record's queued envelopes");
+            })?;
+        let mut queued = Self::default();
+        for (id, asker, queued_at) in measured {
+            if waiting_ids.contains(&id) {
+                queued.report.get_or_insert(Waiting { asker, queued_at });
+            } else {
+                queued.handover = true;
+            }
+            queued.ids.push(id);
+        }
+        Ok(queued)
+    }
+
+    /// The clause a reply adds for a result or report `stop` dropped, naming the `noun` it dropped.
+    fn clause(&self, noun: &str) -> String {
+        let Some(waiting) = &self.report else {
+            return String::new();
+        };
+        if waiting.races_a_running_turn() {
+            format!(
+                ", and its undelivered {noun} is dropped — unless the asker's running turn already \
+                 took it"
+            )
+        } else {
+            format!(", and its undelivered {noun} is dropped")
+        }
+    }
+
+    /// The clause a reply adds for a handover `stop` dropped before the work it would have started.
+    fn handover_clause(&self) -> &'static str {
+        if self.handover {
+            ", and the handover that would have started it is dropped"
+        } else {
+            ""
+        }
+    }
+}
+
+/// The `agents` tool.
+pub struct AgentsTool {
+    caller_role: Role,
+    /// The dispatch engine; absent for a holder that may only research or watch.
+    send: Option<SendTool>,
+    /// The research engine; absent for a holder granted dispatch alone.
+    research: Option<AnalyzeTool>,
+    /// Whether the holder sees only its own work (a guest, a pipeline role). The admin sees all.
+    own_work_only: bool,
+    /// The actions this holder may run, in interface order.
+    actions: Vec<AgentsAction>,
+}
+
+impl AgentsTool {
+    fn build(
+        caller_role: Role,
+        send: Option<SendTool>,
+        research: Option<AnalyzeTool>,
+        message: bool,
+        watch: &[AgentsAction],
+        own_work_only: bool,
+    ) -> Self {
+        let mut actions = Vec::new();
+        if send.is_some() {
+            actions.push(AgentsAction::Dispatch);
+        }
+        if message {
+            actions.push(AgentsAction::Message);
+        }
+        if research.is_some() {
+            actions.push(AgentsAction::Research);
+        }
+        actions.extend(watch.iter().copied());
+        Self {
+            caller_role,
+            send,
+            research,
+            own_work_only,
+            actions,
+        }
+    }
+
+    const WATCH: [AgentsAction; 3] = [AgentsAction::List, AgentsAction::Stop, AgentsAction::Result];
+
+    /// The owner's Assistant and its command-line twin: every action, every addressee.
+    #[must_use]
+    pub fn admin(caller_role: Role) -> Self {
+        Self::build(
+            caller_role,
+            Some(SendTool::admin(caller_role)),
+            Some(AnalyzeTool::admin()),
+            true,
+            &Self::WATCH,
+            false,
+        )
+    }
+
+    /// The Engineer: a synchronous worker dispatch, a research round, and the stop that ends one.
+    #[must_use]
+    pub fn engineer() -> Self {
+        Self::build(
+            Role::Engineer,
+            Some(SendTool::engineer()),
+            Some(AnalyzeTool::engineer()),
+            false,
+            &[AgentsAction::Stop],
+            true,
+        )
+    }
+
+    /// The Manager: a research round and the stop that ends one.
+    #[must_use]
+    pub fn manager() -> Self {
+        Self::build(
+            Role::Manager,
+            None,
+            Some(AnalyzeTool::manager()),
+            false,
+            &[AgentsAction::Stop],
+            true,
+        )
+    }
+
+    /// The Maintainer: a research round and the stop that ends one.
+    #[must_use]
+    pub fn maintainer() -> Self {
+        Self::build(
+            Role::Maintainer,
+            None,
+            Some(AnalyzeTool::maintainer()),
+            false,
+            &[AgentsAction::Stop],
+            true,
+        )
+    }
+
+    /// A guest's Assistant: research, list, result and stop over its own work — never dispatch or
+    /// message, and never another account's work.
+    #[must_use]
+    pub fn guest() -> Self {
+        Self::build(
+            Role::Assistant,
+            None,
+            Some(AnalyzeTool::guest()),
+            false,
+            &Self::WATCH,
+            true,
+        )
+    }
+
+    /// A custom role: exactly the granted kinds.
+    #[must_use]
+    pub fn granted(kinds: &[AgentsKind]) -> Self {
+        let kinds = if kinds.is_empty() {
+            // A bare `agents` entry takes the narrowest kind — the one `held_kinds` displays for it.
+            vec![AgentsKind::ALL[0].0]
+        } else {
+            kinds.to_vec()
+        };
+        let depths: Vec<AnalyzeDepth> = kinds
+            .iter()
+            .flat_map(|kind| match kind {
+                AgentsKind::Research => AnalyzeDepth::ALL.to_vec(),
+                AgentsKind::ResearchQuick => vec![AnalyzeDepth::Quick],
+                AgentsKind::ResearchDeep => vec![AnalyzeDepth::Deep],
+                _ => Vec::new(),
+            })
+            .collect();
+        let addressees: Vec<Addressee> = kinds
+            .iter()
+            .filter_map(|kind| match kind {
+                AgentsKind::Dispatch(addressee) => Some(*addressee),
+                _ => None,
+            })
+            .collect();
+        let research = (!depths.is_empty()).then(|| AnalyzeTool::granted(&depths));
+        let send = (!addressees.is_empty()).then(|| SendTool::granted(&addressees));
+        let message = kinds.contains(&AgentsKind::Message);
+        let watch: Vec<AgentsAction> = kinds
+            .iter()
+            .filter_map(|kind| match kind {
+                AgentsKind::List => Some(AgentsAction::List),
+                AgentsKind::Stop => Some(AgentsAction::Stop),
+                AgentsKind::Result => Some(AgentsAction::Result),
+                _ => None,
+            })
+            .collect();
+        Self::build(
+            Role::Custom,
+            send,
+            research,
+            message,
+            &watch,
+            // A custom role's watch is over its own work, like a guest's.
+            true,
+        )
+    }
+
+    fn actions(&self) -> Vec<&'static str> {
+        self.actions.iter().map(|action| action.as_str()).collect()
+    }
+
+    fn action_of(&self, args: &Value) -> Result<AgentsAction> {
+        let spelled = get_str(args, "action")?.trim();
+        let Some(action) = AgentsAction::parse(spelled) else {
+            return Err(super::refuse_choice("action", spelled, &self.actions()));
+        };
+        anyhow::ensure!(
+            self.actions.contains(&action),
+            "usage: this holder may not run `{spelled}` — it holds {}",
+            self.actions().join(", ")
+        );
+        Ok(action)
+    }
+
+    /// The call as the engine behind the action reads it: the `action` envelope is this tool's own.
+    fn without_action(args: &Value) -> Value {
+        let mut rest = args.clone();
+        if let Some(object) = rest.as_object_mut() {
+            object.remove("action");
+        }
+        rest
+    }
+
+    fn sender(&self) -> String {
+        self.caller_role.as_str().to_string()
+    }
+
+    /// The calling agent's id, when this holder is confined to its own work.
+    fn confined(&self) -> Option<String> {
+        if !self.own_work_only {
+            return None;
+        }
+        crate::agent::current_agent_id()
+    }
+
+    /// The agent ids this holder may see, stop or read: its own work only for a non-admin holder.
+    fn visible(&self, agent_id: &str) -> bool {
+        let Some(caller) = self.confined() else {
+            return true;
+        };
+        if agent_id == caller.as_str() {
+            return true;
+        }
+        let target = crate::address::AgentAddress::parse(agent_id);
+        // A custom role sees its own branches: `role_{name}` and `role_{name}:{branch}`.
+        if let (
+            Some(crate::address::AgentAddress::CustomRole { name: mine, .. }),
+            Some(crate::address::AgentAddress::CustomRole { name, .. }),
+        ) = (crate::address::AgentAddress::parse(&caller), target.clone())
+        {
+            return name == mine;
+        }
+        // A guest sees the work of its own account only.
+        let caller_user = caller_user(&caller);
+        !caller_user.is_empty()
+            && target
+                .and_then(|address| address.user_name().map(str::to_string))
+                .is_some_and(|user| user == caller_user)
+    }
+
+    /// Whether this holder may see, stop or read `agent_id`: the work [`Self::visible`] names, and
+    /// the work it dispatched — whose address carries no account of its own.
+    async fn mine(&self, agent_id: &str) -> Result<bool> {
+        if self.visible(agent_id) {
+            return Ok(true);
+        }
+        Ok(self
+            .own_work(&[agent_id.to_string()])
+            .await?
+            .contains(agent_id))
+    }
+
+    /// Which of `candidates` this holder owns beyond the ones its address names: the conversations
+    /// its own records target and the branches whose launch records it as the asker. Read once, so
+    /// a listing pays for them once instead of once per handle.
+    async fn own_work(&self, candidates: &[String]) -> Result<HashSet<String>> {
+        let Some(caller) = self.confined() else {
+            return Ok(HashSet::new());
+        };
+        let dispatched: HashSet<String> =
+            crate::jobs::dispatched_to(&crate::session::store().conn, &caller)
+                .await?
+                .into_iter()
+                .collect();
+        let mut owned: HashSet<String> = candidates
+            .iter()
+            .filter(|id| dispatched.contains(*id))
+            .cloned()
+            .collect();
+        owned.extend(
+            crate::session::store()
+                .branches_asked_by(&caller, candidates)
+                .await?,
+        );
+        Ok(owned)
+    }
+
+    /// Whether a dispatched job belongs to this holder: its own call started it, or its target is
+    /// this holder's work. A holder that sees every account is never filtered.
+    fn visible_job(&self, target_agent_id: &str, caller_agent_id: &str, user_name: &str) -> bool {
+        let Some(caller) = self.confined() else {
+            return true;
+        };
+        if caller_agent_id == caller || self.visible(target_agent_id) {
+            return true;
+        }
+        let caller_user = caller_user(&caller);
+        !caller_user.is_empty() && user_name == caller_user
+    }
+
+    /// Whether a non-agent call belongs to this holder. Only a holder confined to its own work is
+    /// filtered, and its own research runs in its personal workspace.
+    fn visible_workspace(&self, workspace: &str) -> bool {
+        let Some(caller) = self.confined() else {
+            return true;
+        };
+        let caller_user = caller_user(&caller);
+        !caller_user.is_empty()
+            && crate::users::personal_user_name(workspace).is_some_and(|user| user == caller_user)
+    }
+
+    /// Resolve an address a call names — a live agent id, a branch name, a custom role name — to the
+    /// conversation's agent id. A job id is read before this is asked, so it is not an address here.
+    async fn resolve_agent(&self, args: &Value) -> Result<Option<String>> {
+        let Some(spelled) = get_opt_str(args, "agent")
+            .or_else(|| get_opt_str(args, "branch"))
+            .map(str::trim)
+            .filter(|spelled| !spelled.is_empty())
+        else {
+            return Ok(None);
+        };
+        if AGENT_REGISTRY.list().iter().any(|h| h.agent_id == spelled) {
+            return Ok(Some(spelled.to_string()));
+        }
+        for id in [
+            crate::address::AgentAddress::worker_branch(spelled.to_string()).id(),
+            crate::address::AgentAddress::CustomRole {
+                name: spelled.to_string(),
+                identifier: None,
+            }
+            .id(),
+        ] {
+            if crate::session::store().session_exists(&id).await? {
+                return Ok(Some(id));
+            }
+        }
+        // A custom role's named branch spells its identifier alone only in prose; the caller may
+        // also pass the role's own name. An arbitrary pick is never a resolution: only one matching
+        // session is unambiguous.
+        let sessions = crate::session::store()
+            .custom_role_sessions(spelled)
+            .await?;
+        if let [only] = sessions.as_slice() {
+            return Ok(Some(only.clone()));
+        }
+        if crate::session::store().session_exists(spelled).await? {
+            return Ok(Some(spelled.to_string()));
+        }
+        // A custom role's branch is addressed by its bare identifier: the session table holds
+        // `role_{name}:{branch}`, so one identifier names one branch. Two roles spelling the same
+        // identifier are never guessed between.
+        if let Some(id) = crate::session::store().branch_named(spelled).await? {
+            return Ok(Some(id));
+        }
+        // A workspace's Manager or an Assistant that has never run has no session row yet, and its
+        // address is the whole record there is: a note to it waits in its queue for its first turn.
+        // The address must name something that exists — a note queued into a typo would be
+        // acknowledged and then dropped. A Manager runs a MANAGED workspace; a personal one is
+        // never staffed, so `manager_personal:{user}` names nothing.
+        let exists = match crate::address::AgentAddress::parse(spelled) {
+            Some(crate::address::AgentAddress::Manager { workspace }) => {
+                crate::workspace::get_by_name(&workspace).await?.is_some()
+            }
+            Some(crate::address::AgentAddress::Assistant { user }) => {
+                crate::users::store().user_exists(&user).await?
+            }
+            _ => false,
+        };
+        Ok(exists.then(|| spelled.to_string()))
+    }
+
+    /// `list` — every active agent and dispatched job with its latest action.
+    async fn list(&self) -> Result<String> {
+        let handles = AGENT_REGISTRY.list();
+        let live: HashSet<String> = handles
+            .iter()
+            .map(|handle| handle.agent_id.clone())
+            .collect();
+        // The latest action of every live agent that is not reporting activity of its own: a branch
+        // row names what it last did, exactly as a job row does, and one logs read covers both.
+        let quiet: Vec<String> = handles
+            .iter()
+            .filter(|handle| handle.activity.is_none())
+            .map(|handle| handle.agent_id.clone())
+            .collect();
+        let crate::jobs::ActiveJobs {
+            jobs: active,
+            latest: latest_calls,
+        } = crate::jobs::active_jobs(&quiet).await?;
+        // What this holder may own: the live agents and the conversations of the jobs that can
+        // still move. A confined holder reads its ownership once for all of them.
+        let mut candidates: Vec<String> = live.iter().cloned().collect();
+        candidates.extend(
+            active
+                .iter()
+                .flat_map(|job| job.conversations.iter().cloned()),
+        );
+        let owned = self.own_work(&candidates).await?;
+
+        let mut out = String::new();
+        let mut rows: Vec<String> = Vec::new();
+        for handle in &handles {
+            if !self.visible(&handle.agent_id) && !owned.contains(&handle.agent_id) {
+                continue;
+            }
+            let label = handle
+                .role_name
+                .clone()
+                .unwrap_or_else(|| handle.role.clone());
+            let branch = crate::address::AgentAddress::parse(&handle.agent_id)
+                .and_then(|address| address.branch_identifier().map(str::to_string));
+            let last_call = latest_calls
+                .get(&handle.agent_id)
+                .map(|(_, line)| line.clone());
+            let latest = match (&handle.activity, branch) {
+                (Some(activity), _) => activity.clone(),
+                (None, Some(branch)) => last_call.unwrap_or_else(|| format!("branch {branch}")),
+                (None, None) => last_call.unwrap_or_else(|| "working".to_string()),
+            };
+            let board = handle
+                .ticket_id
+                .as_deref()
+                .map(|ticket| format!(" [ticket {ticket} — the board owns its life]"))
+                .unwrap_or_default();
+            rows.push(format!(
+                "- {label} `{}` in {} — {latest}{board}",
+                handle.agent_id, handle.workspace_name
+            ));
+        }
+        for call in crate::agent::registry::NON_AGENT_CALLS.list() {
+            // The command line's own call is the caller itself, not an agent or a job.
+            if call.kind == crate::agent::registry::COMMAND_LINE_CALL {
+                continue;
+            }
+            if !self.visible_workspace(&call.workspace) {
+                continue;
+            }
+            rows.push(format!(
+                "- {} — a model call in flight in {}",
+                crate::agent::registry::call_kind_label(call.kind),
+                call.workspace
+            ));
+        }
+        if !rows.is_empty() {
+            let _ = writeln!(out, "Active agents ({}):", rows.len());
+            for row in &rows {
+                let _ = writeln!(out, "{row}");
+            }
+        }
+        // A `turn` dispatch whose conversation is listed as a live agent is that agent, not a
+        // second entry beside it. A round keeps its row even while its analysts are live: its id is
+        // how `stop` and `result` reach it.
+        let jobs: Vec<&crate::jobs::ActiveJob> = active
+            .iter()
+            .filter(|job| {
+                self.visible_job(
+                    &job.row.target_agent_id,
+                    job.row.caller_agent_id.as_deref().unwrap_or_default(),
+                    &job.row.user_name,
+                ) && !job.is_live_agent(&live)
+            })
+            .collect();
+        if jobs.is_empty() {
+            if rows.is_empty() {
+                out.push_str("No agent and no dispatched job is active.");
+            }
+        } else {
+            let _ = writeln!(out, "\nDispatched jobs ({}):", jobs.len());
+            for job in &jobs {
+                let _ = writeln!(out, "{}", render_job_row(job));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `stop` — end a branch, a research round or a dispatched job at its next round boundary; a
+    /// `job_id` also withdraws what the record has not delivered.
+    async fn stop(&self, args: &Value) -> Result<String> {
+        if let Some(job_id) = get_opt_str(args, "job_id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return self.stop_job(job_id).await;
+        }
+        let Some(agent_id) = self.resolve_agent(args).await? else {
+            anyhow::bail!(match get_opt_str(args, "agent")
+                .or_else(|| get_opt_str(args, "branch"))
+                .map(str::trim)
+                .filter(|spelled| !spelled.is_empty())
+            {
+                Some(spelled) => format!(
+                    "usage: `{spelled}` names no agent or branch — hint: `list` shows the active \
+                     ones, and a job's result is read by its id"
+                ),
+                None => "usage: `stop` needs `agent` (a branch name or agent id) or `job_id`"
+                    .to_string(),
+            });
+        };
+        anyhow::ensure!(
+            self.mine(&agent_id).await?,
+            "usage: `{agent_id}` is not this holder's work"
+        );
+        // `stop` ends a branch, a research round or a dispatched job. A ticket's stage agent
+        // belongs to the board; a Manager's conversation is the workspace's own memory; an
+        // Assistant's, a direct chat's and a Maintainer's are their account's. Cancelling one of
+        // those would tear down whatever else its current run was doing.
+        anyhow::ensure!(
+            Self::record_owns(&agent_id),
+            "usage: {}",
+            Self::not_stoppable(&agent_id)
+        );
+        // The name ends the branch; it never withdraws a report the branch already queued — the job
+        // id is the handle for withdrawing, the name for ending.
+        let branch = crate::address::AgentAddress::parse(&agent_id)
+            .is_some_and(|address| address.is_branch());
+        let running = Self::is_running(&agent_id);
+        // Nothing to end is refused before anything is touched.
+        anyhow::ensure!(
+            running || branch,
+            "usage: `{agent_id}` names no running agent"
+        );
+        // A branch is stopped through its own launch: the run ends at its next round boundary and
+        // the branch is marked so no recovery restarts it.
+        Self::stop_conversation(&agent_id).await?;
+        Ok(if running {
+            format!(
+                "Stopped `{agent_id}` — it ends at its next round boundary; a report it already \
+                 queued still arrives."
+            )
+        } else {
+            format!(
+                "Stopped branch `{agent_id}` — it is marked stopped, so nothing restarts it; a \
+                 report it already queued still arrives."
+            )
+        })
+    }
+
+    /// `stop` by record id: the work ends, and the result or report it left undelivered is
+    /// withdrawn. A kind that is not a dispatch is refused, never treated as one.
+    async fn stop_job(&self, job_id: &str) -> Result<String> {
+        let conn = &crate::session::store().conn;
+        let Some(job) = crate::jobs::job_row(conn, job_id).await? else {
+            // A round that finished deletes its `jobs` row and leaves its result queued, so the
+            // queued envelope is all `stop` has left. Only a round's result may be dropped this
+            // way: with no row to ask, anything else — the engineer's synchronous worker round
+            // included — is refused rather than treated as a dispatch.
+            let Some((envelope, target)) = crate::jobs::pending_envelope(conn, job_id).await?
+            else {
+                anyhow::bail!("usage: no job is recorded under `{job_id}`");
+            };
+            anyhow::ensure!(
+                matches!(
+                    envelope.kind,
+                    crate::agent::message_router::MessageKind::AnalyzeToolResult
+                        | crate::agent::message_router::MessageKind::ResearchResult
+                ),
+                "usage: `{job_id}` is not a branch, a research round or a dispatched job — `stop` \
+                 ends only those"
+            );
+            anyhow::ensure!(
+                self.visible_job(&target, "", ""),
+                "usage: `{job_id}` is not this holder's work"
+            );
+            let queued = Queued::measure(conn, &[job_id.to_string()], None).await?;
+            anyhow::ensure!(
+                queued.report.is_some(),
+                "usage: research round `{job_id}` is over and nothing of it is left to deliver"
+            );
+            crate::jobs::withdraw_pending(conn, &queued.ids).await?;
+            return Ok(format!(
+                "Stopped research round `{job_id}`{}.",
+                queued.clause("result")
+            ));
+        };
+        let ticket = job.ticket_id.as_deref().unwrap_or_default();
+        anyhow::ensure!(
+            ticket.is_empty(),
+            "usage: job `{job_id}` belongs to ticket `{ticket}` — the board owns its life; cancel \
+             the ticket there"
+        );
+        // The id names a branch, a research round or a dispatched job, or it names nothing `stop`
+        // can end: the product's own maintenance, a ticket stage and the engineer's synchronous
+        // worker round are all refused here rather than ended as a dispatch.
+        let Some(dispatch) = DispatchKind::of(&job.kind) else {
+            anyhow::bail!(
+                "usage: job `{job_id}` is not a branch, a research round or a dispatched job — \
+                 `stop` ends only those"
+            );
+        };
+        anyhow::ensure!(
+            self.owns(conn, &job).await?,
+            "usage: `{job_id}` is not this holder's work"
+        );
+        match dispatch {
+            DispatchKind::QuickRound => Self::stop_round(job_id).await,
+            DispatchKind::DeepRound => Self::stop_deep_round(job_id).await,
+            DispatchKind::Cleanup => Self::stop_cleanup(job_id).await,
+            DispatchKind::Chain => Self::stop_chain(&job).await,
+            DispatchKind::Message => Self::stop_dispatch(conn, &job).await,
+        }
+    }
+
+    /// Stop a quick research round and drop the result it had queued, if it had one.
+    async fn stop_round(job_id: &str) -> Result<String> {
+        let conn = &crate::session::store().conn;
+        let caller = Self::stop_caller();
+        // Measured before the cancel deletes anything, so the reply states what was really dropped.
+        let queued = Queued::measure(conn, &[job_id.to_string()], None).await?;
+        match crate::analyze_cancel::cancel_round(job_id, &caller).await? {
+            crate::analyze_cancel::Cancelled::Stopped => {
+                Ok(format!("Stopped research round `{job_id}`."))
+            }
+            crate::analyze_cancel::Cancelled::Discarded => Ok(format!(
+                "Stopped research round `{job_id}`{}.",
+                queued.clause("result")
+            )),
+            crate::analyze_cancel::Cancelled::NotMine => {
+                anyhow::bail!("usage: research round `{job_id}` is not this holder's work")
+            }
+        }
+    }
+
+    /// Stop a deep research round: a live orchestrator ends at its next stage boundary and delivers
+    /// nothing, and with none alive the run's rows and its queued result are swept.
+    async fn stop_deep_round(job_id: &str) -> Result<String> {
+        // Measured before the cancel sweeps anything.
+        let queued =
+            Queued::measure(&crate::session::store().conn, &[job_id.to_string()], None).await?;
+        Ok(
+            match crate::research_cancel::cancel_research_run(job_id).await {
+                crate::research_cancel::ResearchStop::Cooperative => format!(
+                    "Stopped research round `{job_id}` — it ends at its next stage boundary and \
+                     delivers no report."
+                ),
+                crate::research_cancel::ResearchStop::Swept => {
+                    format!(
+                        "Stopped research round `{job_id}`{}.",
+                        queued.clause("result")
+                    )
+                }
+                crate::research_cancel::ResearchStop::SweepFailed => format!(
+                    "Stopped research round `{job_id}` — the run is signalled, but its rows could \
+                     not be swept and stay for the boot resume."
+                ),
+            },
+        )
+    }
+
+    /// Drop a finished round's undelivered result. The row under the id is the cleanup pass that
+    /// took the folder over, and that pass is not `stop`'s to end.
+    async fn stop_cleanup(job_id: &str) -> Result<String> {
+        let conn = &crate::session::store().conn;
+        // The run's result waits under the run's own id, which the cleanup pass reuses.
+        let queued = Queued::measure(
+            conn,
+            &[job_id.to_string(), crate::jobs::report_id(job_id)],
+            None,
+        )
+        .await?;
+        anyhow::ensure!(
+            queued.report.is_some(),
+            "usage: research round `{job_id}` is over and nothing of it is left to deliver"
+        );
+        crate::jobs::withdraw_pending(conn, &queued.ids).await?;
+        Ok(format!(
+            "Stopped research round `{job_id}` — the cleanup pass keeps running{}.",
+            queued.clause("result")
+        ))
+    }
+
+    /// End a chain: nothing of it is left to run, and the reports its steps queued are dropped. A
+    /// finished chain has nothing left to end, so a stop that would end nothing and drop nothing is
+    /// refused like its siblings; only a report still waiting makes it allowed.
+    async fn stop_chain(job: &crate::jobs::JobRow) -> Result<String> {
+        let job_id = job.id.as_str();
+        let conn = &crate::session::store().conn;
+        let queued = Queued::measure(conn, &crate::jobs::chain_report_ids(job_id), None).await?;
+        let settled = record_settled(&job.status);
+        anyhow::ensure!(
+            !settled || queued.report.is_some(),
+            "usage: job `{job_id}` is already {} — `stop` does not end a finished record",
+            state_phrase(&job.status)
+        );
+        // A finished chain has no step left to stop and nothing left to tear down: only the rows of
+        // a report still on its way are `stop`'s.
+        if settled {
+            crate::jobs::stop_record(job_id, "its holder stopped it").await?;
+        } else {
+            crate::tools::chain::stop(job_id).await?;
+        }
+        crate::jobs::withdraw_pending(conn, &queued.ids).await?;
+        Ok(format!(
+            "Stopped job `{job_id}` — the chain is over and nothing of it is left to run{}.",
+            queued.clause("report")
+        ))
+    }
+
+    /// Whether a record is this holder's. What it produced and has not delivered decides it first: a
+    /// queued envelope carries no caller, so the conversation it is addressed to is the whole
+    /// ownership it has — and that is the same before and after the record's row moves on to a
+    /// cleanup pass that names no asker.
+    async fn owns(&self, conn: &Connection, job: &crate::jobs::JobRow) -> Result<bool> {
+        for id in [job.id.clone(), crate::jobs::report_id(&job.id)] {
+            if let Some((_, target)) = crate::jobs::pending_envelope(conn, &id).await? {
+                return Ok(self.visible_job(&target, "", ""));
+            }
+        }
+        Ok(self.visible_job(
+            &job.target_agent_id,
+            job.caller_agent_id.as_deref().unwrap_or_default(),
+            &job.user_name,
+        ))
+    }
+
+    /// `stop` a dispatched message: the conversations its record names are what it ends — but only
+    /// the ones the record itself started. A shared conversation (a Manager, an Assistant, a direct
+    /// chat, a ticket stage) also runs messages that are not this record's, so `stop` never ends one:
+    /// a record whose work runs there is refused and left running, and a finished one only has its
+    /// waiting report dropped.
+    async fn stop_dispatch(conn: &Connection, job: &crate::jobs::JobRow) -> Result<String> {
+        let job_id = job.id.as_str();
+        let conversations = crate::jobs::conversations_of(conn, job).await?;
+        let stoppable: Vec<&String> = conversations
+            .iter()
+            .filter(|agent_id| Self::record_owns(agent_id))
+            .collect();
+        let settled = record_settled(&job.status);
+        let live: Vec<&String> = conversations
+            .iter()
+            .filter(|agent_id| Self::is_running(agent_id))
+            .collect();
+        // An unsettled record with no conversation running has not started: the handover still
+        // waiting is the thing that would have started its work.
+        let not_started = !settled && live.is_empty();
+        // Measured whole before anything is decided, so a refused stop has touched nothing and an
+        // allowed one deletes exactly what it measured.
+        let queued = Queued::measure(conn, &[crate::jobs::report_id(job_id)], Some(job_id)).await?;
+        // A settled record's own work is over, so a run in one of its conversations is a later
+        // dispatch that took the same branch — not this record's to end.
+        let running = !settled && stoppable.iter().any(|agent_id| live.contains(agent_id));
+        // A record whose work runs in a shared conversation is refused and left running, whatever
+        // its queue holds: `stop` cannot end that conversation.
+        if stoppable.is_empty() && !settled && !live.is_empty() {
+            anyhow::bail!(
+                "usage: job `{job_id}` runs in {} — `stop` ends a branch, a research round or a \
+                 dispatched job, and not that conversation",
+                conversations
+                    .iter()
+                    .map(|id| format!("`{id}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        // A finished record has nothing left to end: only a report waiting to be dropped is `stop`'s.
+        anyhow::ensure!(
+            !settled || queued.report.is_some(),
+            "usage: job `{job_id}` is already {} — `stop` does not end a finished record",
+            state_phrase(&job.status)
+        );
+        if !settled {
+            for agent_id in &stoppable {
+                Self::stop_conversation(agent_id).await?;
+            }
+        }
+        crate::jobs::stop_record(job_id, "its holder stopped it").await?;
+        // Withdrawn last, so a failure above leaves the record and its queue as they were: the
+        // deleted rows and the `stopped` record are both what a consumer refuses a copy by
+        // ([`crate::jobs::envelope_wanted`]). A handover the work already started is withdrawn too
+        // — the turn that took it holds its own copy — but it is not named as a dropped handover.
+        crate::jobs::withdraw_pending(conn, &queued.ids).await?;
+        let handover = if not_started {
+            queued.handover_clause()
+        } else {
+            ""
+        };
+        Ok(if running {
+            format!(
+                "Stopped job `{job_id}` — it ends at its next round boundary{}.",
+                queued.clause("report")
+            )
+        } else if stoppable.is_empty() {
+            let tense = if settled { "ran" } else { "never ran" };
+            format!(
+                "Stopped job `{job_id}` — it {tense} in conversations `stop` does not end, and \
+                 none of them is touched{}{handover}.",
+                queued.clause("report")
+            )
+        } else {
+            format!(
+                "Stopped job `{job_id}` — nothing of it that `stop` ends was running{}{handover}.",
+                queued.clause("report")
+            )
+        })
+    }
+
+    /// Whether a conversation is work the record itself started — a named branch, or a one-off
+    /// custom role's run — rather than a shared conversation that other messages also run in.
+    fn record_owns(agent_id: &str) -> bool {
+        use crate::address::AgentAddress;
+        AgentAddress::parse(agent_id).is_some_and(|address| {
+            address.is_branch() || matches!(address, AgentAddress::CustomRoleRun { .. })
+        })
+    }
+
+    /// Why `agent_id` is not work `stop` may end, when it is not one: `stop` ends a branch, a
+    /// research round and a dispatched job, and nothing else.
+    fn not_stoppable(agent_id: &str) -> String {
+        use crate::address::AgentAddress;
+        match AgentAddress::parse(agent_id) {
+            Some(AgentAddress::Ticket { ticket, .. }) => format!(
+                "`{agent_id}` is a stage agent of ticket `{ticket}` — the board owns its life; \
+                 cancel the ticket there"
+            ),
+            Some(AgentAddress::Manager { workspace }) => format!(
+                "`{agent_id}` is the Manager of `{workspace}` — its conversation is the \
+                 workspace's own memory; `stop` ends a branch, a research round or a dispatched job"
+            ),
+            Some(AgentAddress::Assistant { .. }) => format!(
+                "`{agent_id}` is an account's Assistant — its conversation is that account's own \
+                 memory; `stop` ends a branch, a research round or a dispatched job"
+            ),
+            Some(AgentAddress::Discovery { .. }) => format!(
+                "`{agent_id}` is a discovery pass of its workspace; `stop` ends a branch, a research \
+                 round or a dispatched job"
+            ),
+            Some(AgentAddress::Cleanup { .. }) => format!(
+                "`{agent_id}` is a cleanup pass; `stop` ends a branch, a research round or a \
+                 dispatched job"
+            ),
+            Some(
+                AgentAddress::AnalyzeVerifier { .. }
+                | AgentAddress::ResearchVerifier { .. }
+                | AgentAddress::ResearchOrchestrator { .. },
+            ) => format!(
+                "`{agent_id}` is a research round's own participant — the round is stopped by its \
+                 job id"
+            ),
+            _ => format!(
+                "`{agent_id}` is a conversation of its own, not a branch, a research round or a \
+                 dispatched job; `stop` ends only those"
+            ),
+        }
+    }
+
+    /// The identity a round's ownership is checked against. The command line has no session of its
+    /// own: it runs the owner's Assistant toolset, so it acts as that Assistant — the session a round
+    /// it dispatched reports to.
+    fn stop_caller() -> String {
+        if crate::agent::tool_command_line() {
+            return crate::jobs::target_agent_id(
+                None,
+                crate::users::ADMIN_USER_NAME,
+                Role::Assistant.as_str(),
+                &crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME).name,
+            );
+        }
+        crate::agent::current_agent_id().unwrap_or_default()
+    }
+
+    /// Whether the conversation has a run in flight. Read only, so a stop that decides to refuse
+    /// has touched nothing.
+    fn is_running(agent_id: &str) -> bool {
+        let launch = Some(crate::agent::registry::ParentKey::Launch(
+            agent_id.to_string(),
+        ));
+        AGENT_REGISTRY
+            .list()
+            .iter()
+            .any(|handle| handle.agent_id == agent_id || handle.parent_key == launch)
+    }
+
+    /// End the conversation: a branch through its own launch, anything else through the registry.
+    async fn stop_conversation(agent_id: &str) -> Result<()> {
+        if crate::address::AgentAddress::parse(agent_id).is_some_and(|address| address.is_branch())
+        {
+            crate::launch::stop(agent_id).await?;
+        } else {
+            AGENT_REGISTRY.cancel_by_agent_id(agent_id);
+        }
+        Ok(())
+    }
+
+    /// `result` — a branch's or a job's state, and the answer once it is finished. Never waits.
+    async fn result(&self, args: &Value) -> Result<String> {
+        if let Some(job_id) = get_opt_str(args, "job_id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return self.job_result(job_id).await;
+        }
+        let spelled = get_opt_str(args, "agent")
+            .or_else(|| get_opt_str(args, "branch"))
+            .map(str::trim)
+            .filter(|spelled| !spelled.is_empty());
+        let Some(agent_id) = self.resolve_agent(args).await? else {
+            anyhow::bail!(match spelled {
+                Some(spelled) => format!(
+                    "usage: `{spelled}` names no agent or branch — hint: `list` shows the active \
+                     ones, and a job's answer is read by its id"
+                ),
+                None => "usage: `result` needs `agent` (a branch name or agent id) or `job_id`"
+                    .to_string(),
+            });
+        };
+        anyhow::ensure!(
+            self.mine(&agent_id).await?,
+            "usage: `{agent_id}` is not this holder's work"
+        );
+        if let Some(handle) = AGENT_REGISTRY
+            .list()
+            .into_iter()
+            .find(|handle| handle.agent_id == agent_id)
+        {
+            return Ok(format!(
+                "`{agent_id}` is running in {} — {}.",
+                handle.workspace_name,
+                handle.activity.as_deref().unwrap_or("working")
+            ));
+        }
+        match crate::session::store()
+            .get_last_message_tail(&agent_id)
+            .await
+        {
+            Some((crate::ChatRole::Assistant, answer)) => Ok(format!(
+                "`{agent_id}` is idle; its last answer:\n\n{answer}"
+            )),
+            Some(_) => Ok(format!("`{agent_id}` is idle and has no answer yet.")),
+            None => Ok(format!(
+                "`{agent_id}`: no conversation is recorded under that name."
+            )),
+        }
+    }
+
+    async fn job_result(&self, job_id: &str) -> Result<String> {
+        let Some(crate::jobs::JobWithPayload {
+            row: job,
+            reason,
+            answer,
+        }) = crate::jobs::job_with_payload(&crate::session::store().conn, job_id).await?
+        else {
+            return Ok(format!(
+                "Job `{job_id}`: unknown — no record is kept under that id."
+            ));
+        };
+        anyhow::ensure!(
+            self.owns(&crate::session::store().conn, &job).await?,
+            "usage: `{job_id}` is not this holder's work"
+        );
+        let Some(dispatch) = DispatchKind::of(&job.kind) else {
+            anyhow::bail!(
+                "usage: job `{job_id}` is not a branch, a research round or a dispatched job — \
+                 `result` reads only those"
+            );
+        };
+        match dispatch {
+            DispatchKind::QuickRound | DispatchKind::DeepRound => {
+                return Ok(format!(
+                    "Job `{job_id}` is a research round ({}): its findings arrive on their own; \
+                     `result` does not read them.",
+                    state_phrase(&job.status)
+                ));
+            }
+            DispatchKind::Cleanup => {
+                return Ok(format!(
+                    "Job `{job_id}` — the round is over; its cleanup pass is {} (created {}).",
+                    state_phrase(&job.status),
+                    job.created_at
+                ));
+            }
+            DispatchKind::Message | DispatchKind::Chain => {}
+        }
+        let state = crate::outcome::Outcome::parse(&job.status);
+        if state == Some(crate::outcome::Outcome::Running) {
+            return Ok(format!(
+                "Job `{job_id}` is running (created {}).",
+                job.created_at
+            ));
+        }
+        // Only a settled record has a reason or an answer to report.
+        let answer = answer.unwrap_or_default();
+        let line = match state {
+            Some(crate::outcome::Outcome::Done) if answer.is_empty() => format!(
+                "Job `{job_id}` finished without an answer (settled {}).",
+                job.updated_at
+            ),
+            Some(crate::outcome::Outcome::Done) => format!(
+                "Job `{job_id}` finished with an answer (settled {}):\n\n{answer}",
+                job.updated_at
+            ),
+            _ => {
+                let reason = reason.unwrap_or_default();
+                let reason = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {reason}")
+                };
+                format!(
+                    "Job `{job_id}` {}{reason} (settled {}).",
+                    state_phrase(&job.status),
+                    job.updated_at
+                )
+            }
+        };
+        Ok(line)
+    }
+
+    /// `message` — a note into an agent that already exists, injected at its next step; a branch
+    /// that is not running starts with the note as its first step.
+    async fn message(&self, ws: &Workspace, args: &Value) -> Result<String> {
+        let note = crate::tools::get_dispatch_message(args)?;
+        let sender = self.sender();
+        let agent_id = if let Some(agent_id) = self.resolve_agent(args).await? {
+            agent_id
+        } else {
+            // Nothing resolved: a custom role that has never run is still a role, and the note
+            // starts it; any other spelling is refused rather than started as a branch named after
+            // a typo.
+            let spelled = get_opt_str(args, "agent")
+                .or_else(|| get_opt_str(args, "branch"))
+                .or_else(|| get_opt_str(args, "name"))
+                .map(str::trim)
+                .filter(|spelled| !spelled.is_empty());
+            let Some(spelled) = spelled else {
+                anyhow::bail!(
+                    "usage: `message` needs `agent` (a branch name or agent id) or `name` (a \
+                     custom role)"
+                );
+            };
+            anyhow::ensure!(
+                crate::custom_role::get(spelled).await?.is_some(),
+                "usage: `{spelled}` names no agent, branch or custom role — hint: `list` shows the \
+                 active ones, and `dispatch` starts a branch that has never run"
+            );
+            // A role that has never run has no conversation yet; its own memory is the address the
+            // note starts.
+            crate::address::AgentAddress::custom_role(spelled, None).id()
+        };
+        anyhow::ensure!(
+            self.mine(&agent_id).await?,
+            "usage: `{agent_id}` is not this holder's work"
+        );
+        let address = crate::address::AgentAddress::parse(&agent_id);
+        // Injected at the agent's next step, exactly as a ticket comment is: the queue a running
+        // conversation drains before each model call.
+        if crate::agent::message_router::route_note(&agent_id, &sender, note) {
+            return Ok(format!("Note delivered to `{agent_id}` at its next step."));
+        }
+        let framed = crate::agent::format_note_message(&sender, note);
+        match address {
+            // Not running: a branch — or a continuous role's own conversation — starts with the
+            // note as its first step, in the folder it already works in.
+            Some(
+                address @ (crate::address::AgentAddress::WorkerBranch { .. }
+                | crate::address::AgentAddress::CustomRole { .. }),
+            ) => {
+                crate::launch::note(
+                    ws,
+                    &address,
+                    &framed,
+                    crate::agent::tool_delegation_launch(),
+                )
+                .await
+            }
+            // A ticket's stage agent has no queue of its own to wait in — the board owns its life.
+            Some(crate::address::AgentAddress::Ticket { ticket, .. }) => anyhow::bail!(
+                "usage: `{agent_id}` is a stage agent of ticket `{ticket}` — the board owns its \
+                 life; comment on the ticket there"
+            ),
+            // Not a branch: the note waits in the conversation's own queue, exactly as any other
+            // message addressed to it does.
+            _ => {
+                anyhow::ensure!(
+                    crate::agent::message_router::queue_note(&agent_id, &sender, note).await,
+                    "usage: `{agent_id}` is not running and nothing is recorded for it, so a note \
+                     cannot reach it"
+                );
+                Ok(format!(
+                    "Note queued for `{agent_id}` — it runs as its next turn."
+                ))
+            }
+        }
+    }
+
+    /// One `if`/`then` clause per action the holder has: the arguments that action cannot run
+    /// without. `list` needs nothing beyond the action, so it states no clause.
+    fn action_requirements(actions: &[AgentsAction], schema: &Value) -> Vec<Value> {
+        let declared = |field: &str| schema["properties"].get(field).is_some();
+        let mut clauses: Vec<Value> = Vec::new();
+        for action in actions {
+            let then = match action {
+                AgentsAction::Dispatch => json!({ "required": ["message", "addressee"] }),
+                AgentsAction::Message => {
+                    let addresses: Vec<Value> = ["agent", "branch", "name"]
+                        .into_iter()
+                        .filter(|field| declared(field))
+                        .map(|field| json!({ "required": [field] }))
+                        .collect();
+                    json!({ "required": ["message"], "anyOf": addresses })
+                }
+                AgentsAction::Research => json!({ "required": ["message"] }),
+                AgentsAction::Stop | AgentsAction::Result => json!({
+                    "anyOf": [{ "required": ["agent"] }, { "required": ["job_id"] }]
+                }),
+                AgentsAction::List => continue,
+            };
+            clauses.push(json!({
+                "if": {
+                    "properties": { "action": { "const": action.as_str() } },
+                    "required": ["action"]
+                },
+                "then": then
+            }));
+        }
+        clauses
+    }
+}
+
+/// One dispatched job as `agents list` prints it: what it is, where it runs, when it was created,
+/// its latest recorded action and, for a stage, the board that owns its life.
+fn render_job_row(job: &crate::jobs::ActiveJob) -> String {
+    let board = job
+        .row
+        .ticket_id
+        .as_deref()
+        .map_or_else(String::new, |ticket| {
+            format!(" [ticket {ticket} — the board owns its life]")
+        });
+    let latest = if job.latest.is_empty() {
+        String::new()
+    } else {
+        format!(" — latest: {}", job.latest)
+    };
+    format!(
+        "- job `{}` — {} in {} — {}{latest}{board}",
+        job.row.id, job.label, job.row.workspace_name, job.row.created_at
+    )
+}
+
+/// Whether a record's status says its work is over — the states `stop` does not end.
+fn record_settled(status: &str) -> bool {
+    matches!(
+        crate::outcome::Outcome::parse(status),
+        Some(
+            crate::outcome::Outcome::Done
+                | crate::outcome::Outcome::Empty
+                | crate::outcome::Outcome::Failed
+                | crate::outcome::Outcome::Stopped
+        )
+    )
+}
+
+/// A job record's state in words a reader understands — never the stored token, which is the
+/// vocabulary's own spelling and not a message.
+fn state_phrase(status: &str) -> &'static str {
+    match crate::outcome::Outcome::parse(status) {
+        Some(crate::outcome::Outcome::Running) => "still running",
+        Some(crate::outcome::Outcome::Done) => "finished",
+        Some(crate::outcome::Outcome::Empty) => "finished without an answer",
+        Some(crate::outcome::Outcome::Stopped) => "stopped",
+        Some(crate::outcome::Outcome::Deferred) => "deferred",
+        Some(crate::outcome::Outcome::Superseded) => "superseded by another run",
+        Some(crate::outcome::Outcome::Failed) => "failed",
+        None => "in an unrecognised state",
+    }
+}
+
+/// The account segment an agent id belongs to: the owner's own, a guest's, or empty where the id
+/// does not decide it.
+fn caller_user(agent_id: &str) -> String {
+    crate::address::AgentAddress::parse(agent_id)
+        .and_then(|address| address.user_name().map(str::to_string))
+        .unwrap_or_default()
+}
+
+#[async_trait]
+impl Tool for AgentsTool {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    /// A dispatch and a note go into the calling turn's conversation.
+    fn runs_as_a_check(&self) -> bool {
+        false
+    }
+
+    fn description(&self) -> String {
+        crate::tools::tool_reference::standing(
+            self.name(),
+            &crate::prompt::load_prompt("tool/agents.md"),
+        )
+    }
+
+    fn parameters_schema(&self) -> Value {
+        let mut properties = serde_json::Map::new();
+        properties.insert(
+            "action".to_string(),
+            json!({
+                "type": "string",
+                "enum": self.actions(),
+                "description": "`dispatch` starts or continues a conversation; `message` puts a note into an agent at its next step; `research` runs a research round; `list` shows every active agent and job; `stop` ends a branch, a round or a job at its next round boundary; `result` reads a branch's or a job's state and answer."
+            }),
+        );
+        // The tool's own arguments, declared once here: a holder granted `agents:message` alone has
+        // no engine to bring them, and an engine's wording would read as one action's own.
+        let carries_text = self.actions.iter().any(|action| {
+            matches!(
+                action,
+                AgentsAction::Dispatch | AgentsAction::Message | AgentsAction::Research
+            )
+        });
+        if carries_text {
+            properties.insert(
+                "message".to_string(),
+                json!({
+                    "type": "string",
+                    "description": "The work of a `dispatch`, the note of a `message`, the question of a `research` — self-contained: the addressee sees this text and nothing of this conversation."
+                }),
+            );
+        }
+        let names_an_agent = self.actions.iter().any(|action| {
+            matches!(
+                action,
+                AgentsAction::Message | AgentsAction::Stop | AgentsAction::Result
+            )
+        });
+        let names_a_job = self
+            .actions
+            .iter()
+            .any(|action| matches!(action, AgentsAction::Stop | AgentsAction::Result));
+        if names_an_agent {
+            properties.insert(
+                "agent".to_string(),
+                json!({
+                    "type": "string",
+                    "description": "(message / stop / result) The branch name or the agent id, as `list` shows it."
+                }),
+            );
+            // A holder that cannot dispatch has no engine declaring `branch` or `name`: the watch
+            // actions read `branch` as the address `agent` spells, and `message` reads `name` as a
+            // custom role it starts.
+            if self.send.is_none() {
+                properties.insert(
+                    "branch".to_string(),
+                    json!({
+                        "type": "string",
+                        "description": "(message / stop / result) The branch name, when that is what the call addresses."
+                    }),
+                );
+                if self.actions.contains(&AgentsAction::Message) {
+                    properties.insert(
+                        "name".to_string(),
+                        json!({
+                            "type": "string",
+                            "description": "(message) The custom role to start with the note, when it has never run."
+                        }),
+                    );
+                }
+            }
+        }
+        if names_a_job {
+            properties.insert(
+                "job_id".to_string(),
+                json!({
+                    "type": "string",
+                    "description": "(stop / result) The id a dispatch's acknowledgement printed."
+                }),
+            );
+        }
+        // The engines' own parameters, so a holder's addressees and depths are exactly the ones it
+        // may name; what the tool declared above keeps its own wording.
+        if let Some(send) = &self.send
+            && let Some(props) = send.parameters_schema()["properties"].as_object()
+        {
+            for (key, value) in props {
+                properties
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        if let Some(research) = &self.research
+            && let Some(props) = research.parameters_schema()["properties"].as_object()
+        {
+            for (key, value) in props {
+                properties
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        if let Some(place) = properties.get_mut("place") {
+            *place = json!({
+                "type": "string",
+                "description": "The folder the work runs in: for `dispatch`, where the addressee works; for `research`, where the round runs. Omit to use your own workspace."
+            });
+        }
+        // What each action cannot run without, stated by the tool itself: the engines' `required`
+        // lists are not merged, and one action's needs are not another's.
+        let mut schema = super::tool_params_schema(&Value::Object(properties), &["action"]);
+        let clauses = Self::action_requirements(&self.actions, &schema);
+        if !clauses.is_empty() {
+            schema["allOf"] = Value::Array(clauses);
+        }
+        schema
+    }
+
+    fn side_effects(&self, args: &Value) -> bool {
+        get_str(args, "action")
+            .ok()
+            .and_then(|action| AgentsAction::parse(action.trim()))
+            .is_none_or(AgentsAction::writes)
+    }
+
+    /// A listing, a round's findings and an answer are cut only by the engines that bound them.
+    fn preserve_full_output(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, ws: &Workspace, args: Value) -> Result<String> {
+        match self.action_of(&args)? {
+            AgentsAction::Dispatch => {
+                let Some(send) = &self.send else {
+                    anyhow::bail!("usage: this holder may not dispatch");
+                };
+                send.execute(ws, Self::without_action(&args)).await
+            }
+            AgentsAction::Research => {
+                let Some(research) = &self.research else {
+                    anyhow::bail!("usage: this holder may not research");
+                };
+                // A round's acknowledgement names `stop` only to a holder that has it.
+                let stops = self.actions.contains(&AgentsAction::Stop);
+                research
+                    .execute(ws, Self::without_action(&args), stops)
+                    .await
+            }
+            AgentsAction::Message => self.message(ws, &args).await,
+            AgentsAction::List => self.list().await,
+            AgentsAction::Stop => self.stop(&args).await,
+            AgentsAction::Result => self.result(&args).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A workspace name may hold only ASCII letters and underscores; a generated suffix can hold
+    /// digits too.
+    fn letters() -> String {
+        crate::generate_suffix()
+            .chars()
+            .filter(char::is_ascii_alphabetic)
+            .collect()
+    }
+
+    fn actions(tool: &AgentsTool) -> Vec<String> {
+        tool.parameters_schema()["properties"]["action"]["enum"]
+            .as_array()
+            .expect("the action enum")
+            .iter()
+            .map(|value| value.as_str().expect("a string").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_owner_holds_six_actions_and_a_guest_four() {
+        assert_eq!(
+            actions(&AgentsTool::admin(Role::Assistant)),
+            ["dispatch", "message", "research", "list", "stop", "result"]
+        );
+        assert_eq!(
+            actions(&AgentsTool::guest()),
+            ["research", "list", "stop", "result"],
+            "a guest never gains dispatch or message"
+        );
+        assert_eq!(
+            actions(&AgentsTool::granted(&[AgentsKind::ResearchQuick])),
+            ["research"]
+        );
+        assert_eq!(
+            actions(&AgentsTool::granted(&[
+                AgentsKind::Dispatch(Addressee::Worker),
+                AgentsKind::List,
+            ])),
+            ["dispatch", "list"]
+        );
+    }
+
+    #[test]
+    fn research_listing_and_results_are_read_only() {
+        let tool = AgentsTool::admin(Role::Assistant);
+        for action in ["research", "list", "result"] {
+            assert!(
+                !tool.side_effects(&json!({ "action": action })),
+                "`{action}` runs beside other read-only calls"
+            );
+        }
+        for action in ["dispatch", "message", "stop"] {
+            assert!(
+                tool.side_effects(&json!({ "action": action })),
+                "`{action}` writes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guest_is_offered_no_addressee_and_no_place() {
+        let schema = AgentsTool::guest().parameters_schema();
+        let properties = schema["properties"].as_object().expect("properties");
+        assert!(!properties.contains_key("addressee"));
+        assert!(
+            !properties.contains_key("place"),
+            "a guest's round runs in its own workspace"
+        );
+        assert!(properties.contains_key("message"));
+    }
+
+    #[test]
+    fn the_research_action_no_longer_carries_a_cancel() {
+        let tool = AgentsTool::admin(Role::Assistant);
+        let schema = tool.parameters_schema();
+        let properties = schema["properties"].as_object().expect("properties");
+        assert!(properties.contains_key("depth"), "the depth stays");
+        assert!(
+            !properties["action"]["enum"]
+                .as_array()
+                .expect("enum")
+                .iter()
+                .any(|value| value == "cancel"),
+            "ending a round is `stop`, the only door"
+        );
+    }
+
+    /// A guest sees its own account's work and nothing else; a custom role sees its own branches.
+    /// A research round carries no account in its id, so a job is owned by the call that started it.
+    #[test]
+    fn a_holder_confined_to_its_own_work_sees_only_that() {
+        let guest = AgentsTool::guest();
+        let me = crate::address::AgentAddress::assistant("guest-one").id();
+        let other = crate::address::AgentAddress::assistant("someone").id();
+        crate::agent::CURRENT_TOOL_AGENT_ID.sync_scope(Some(me.clone()), || {
+            assert!(guest.visible(&me), "its own conversation");
+            assert!(!guest.visible(&other), "another account's Assistant");
+            assert!(!guest.visible("worker_some-branch"), "a worker branch");
+            assert!(
+                guest.visible_job("analyze_ws_round_analyst", &me, "guest-one"),
+                "a round this account dispatched"
+            );
+            assert!(
+                !guest.visible_job("analyze_ws_round_analyst", &other, "someone"),
+                "another account's round"
+            );
+            assert!(guest.visible_workspace("personal:guest-one"));
+            assert!(!guest.visible_workspace("personal:someone"));
+        });
+
+        let role = AgentsTool::granted(&[AgentsKind::List, AgentsKind::Result]);
+        crate::agent::CURRENT_TOOL_AGENT_ID.sync_scope(Some("role_writer".to_string()), || {
+            assert!(role.visible("role_writer:step-1"), "its own branch");
+            assert!(!role.visible("role_other:step-1"), "another role's branch");
+            assert!(role.visible_job("worker_x", "role_writer", "owner"));
+            assert!(!role.visible_job("worker_x", "role_other", "owner"));
+        });
+    }
+
+    /// A confined holder sees the branch its own dispatch started. The branch address carries no
+    /// account and an agent's dispatch opens no job record, so the asker its launch records is what
+    /// says whose work it is — the same record the production launch writes.
+    #[tokio::test]
+    async fn a_confined_holder_sees_the_branch_its_own_dispatch_started() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let store = crate::session::store();
+        let asker = crate::agent::message_router::Asker {
+            launch: crate::Launch {
+                role: Role::Custom,
+                name: "writer".to_string(),
+                identifier: None,
+                prompt: String::new(),
+                tools: Vec::new(),
+                agent_id: "role_writer".to_string(),
+                reply_to: None,
+                chain: None,
+                extract: None,
+            },
+            workspace: "agents_ws".to_string(),
+        };
+        store
+            .claim_worker_branch("own_branch")
+            .await
+            .expect("the branch's row");
+        store
+            .set_branch(
+                "worker_own_branch",
+                None,
+                Some("own_branch"),
+                Some(&asker),
+                None,
+                None,
+            )
+            .await
+            .expect("the branch records its asker");
+
+        let tool = AgentsTool::granted(&[AgentsKind::List, AgentsKind::Stop, AgentsKind::Result]);
+        crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some("role_writer".to_string()), async {
+                assert!(
+                    !tool.visible("worker_own_branch"),
+                    "the address alone says nothing about whose work it is"
+                );
+                assert!(
+                    tool.mine("worker_own_branch")
+                        .await
+                        .expect("read the record"),
+                    "the branch this holder dispatched is its own work"
+                );
+                assert!(
+                    !tool
+                        .mine("worker_someone_elses")
+                        .await
+                        .expect("read the record"),
+                    "another role's branch is not its own"
+                );
+            })
+            .await;
+    }
+
+    /// A branch is its asker's from the moment it is launched: before its first turn writes the
+    /// row's asker, the durable envelope it was launched with is the only record — and the row
+    /// itself may not exist yet.
+    #[tokio::test]
+    async fn a_branch_is_its_askers_before_its_first_turn() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let asker = crate::Launch {
+            role: Role::Custom,
+            name: "writer".to_string(),
+            identifier: None,
+            prompt: String::new(),
+            tools: Vec::new(),
+            agent_id: "role_writer".to_string(),
+            reply_to: None,
+            chain: None,
+            extract: None,
+        };
+        let branch_launch = crate::Launch {
+            role: Role::Worker,
+            name: String::new(),
+            identifier: Some("launched_not_run".to_string()),
+            prompt: String::new(),
+            tools: Vec::new(),
+            agent_id: "worker_launched_not_run".to_string(),
+            reply_to: Some(Box::new(crate::agent::message_router::Asker {
+                launch: asker,
+                workspace: "agents_ws".to_string(),
+            })),
+            chain: None,
+            extract: None,
+        };
+        let envelope = crate::agent::message_router::AgentJob {
+            content: "do the thing".to_string(),
+            workspace_name: "agents_ws".to_string(),
+            user_name: "owner".to_string(),
+            channel: "gui".to_string(),
+            kind: crate::agent::message_router::MessageKind::UserMessage,
+            role: Role::Worker,
+            reply_target: None,
+            pending_job_id: None,
+            pause_notice_id: None,
+            originating_workspace: None,
+            custom_role: Some(branch_launch),
+            reply_to_custom: None,
+            urgent: false,
+            extract: None,
+            suppressed: false,
+        };
+        conn.execute(
+            crate::jobs::PENDING_JOB_INSERT_SQL,
+            crate::db::params![
+                "agents_launched_not_run",
+                "worker_launched_not_run",
+                serde_json::to_string(&envelope).expect("the envelope encodes"),
+                crate::db::now()
+            ],
+        )
+        .await
+        .expect("the queued handover");
+
+        let tool = AgentsTool::granted(&[AgentsKind::List, AgentsKind::Stop, AgentsKind::Result]);
+        crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some("role_writer".to_string()), async {
+                assert!(
+                    tool.mine("worker_launched_not_run")
+                        .await
+                        .expect("read the record"),
+                    "the branch its launch records it for is its own before its first turn"
+                );
+                assert!(
+                    !tool
+                        .mine("worker_someone_elses")
+                        .await
+                        .expect("read the record"),
+                    "another role's branch is not its own"
+                );
+            })
+            .await;
+    }
+
+    /// `stop` ends a branch, a research round or a dispatched job — and nothing else: an account's
+    /// Assistant, a direct chat, a Manager and a ticket stage are somebody else's to end.
+    #[test]
+    fn stop_ends_only_a_branch_a_round_or_a_job() {
+        use crate::address::AgentAddress;
+        let not_stoppable = [
+            AgentAddress::assistant("admin").id(),
+            AgentAddress::manager("ws").id(),
+            AgentAddress::ticket("t1", "engineer").id(),
+            AgentAddress::maintainer("ws").id(),
+            AgentAddress::direct("admin", "assistant", "personal:admin").id(),
+            // The product's own passes and a round's own participants: a round is stopped by its
+            // job id, never through the work it started.
+            AgentAddress::discovery("ws", "analyst").id(),
+            AgentAddress::cleanup("job-1").id(),
+            AgentAddress::analyze_slot("ws", "round", 0, "analyst").id(),
+            AgentAddress::research("ws", "topic").id(),
+            AgentAddress::research_orchestrator("ws").id(),
+        ];
+        for address in not_stoppable {
+            assert!(
+                !AgentsTool::record_owns(&address),
+                "{address} is not `stop`'s to end by name"
+            );
+        }
+        let stoppable = [
+            AgentAddress::worker_branch("a-branch").id(),
+            AgentAddress::custom_role("writer", Some("step-1")).id(),
+        ];
+        for address in stoppable {
+            assert!(
+                AgentsTool::record_owns(&address),
+                "{address} is `stop`'s to end"
+            );
+        }
+    }
+
+    /// A workspace's Manager holds `agents` with `stop`: the round it dispatched is its own work,
+    /// recorded as its own so it can still be seen and ended.
+    #[tokio::test]
+    async fn a_manager_sees_the_round_it_dispatched() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let manager = crate::address::AgentAddress::manager("agents_ws").id();
+        let tool = AgentsTool::manager();
+        crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some(manager.clone()), async {
+                assert!(
+                    tool.visible_job("", &manager, ""),
+                    "the round it dispatched is its own work"
+                );
+                assert!(
+                    !tool.visible_job("", "role_someone_else", ""),
+                    "another holder's round is not"
+                );
+            })
+            .await;
+    }
+
+    /// A note to a conversation that is not running needs the folder and role it last ran with;
+    /// one with no record has none, so the note is refused rather than invented.
+    #[tokio::test]
+    async fn a_note_to_a_conversation_with_no_record_is_refused() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let manager = crate::address::AgentAddress::manager("agents_note_idle").id();
+        crate::util::test::seed_session_metadata(
+            &crate::session::store().conn,
+            &manager,
+            "manager",
+            "agents_ws",
+        )
+        .await;
+        let ctx = crate::session::store()
+            .note_context(&manager)
+            .await
+            .expect("the record names where it runs");
+        assert_eq!(ctx.workspace_name, "agents_ws");
+        assert_eq!(ctx.role, Role::Manager);
+        assert_eq!(ctx.user_name, crate::users::ADMIN_USER_NAME);
+        assert!(
+            crate::session::store()
+                .note_context("manager_agents_nothing_recorded")
+                .await
+                .is_none(),
+            "nothing recorded is nothing to queue a note in"
+        );
+    }
+
+    /// The grant vocabulary and the parse are one declaration: every spelling parses back to its
+    /// own kind, no spelling repeats, and nothing outside the table is grantable.
+    #[test]
+    fn one_declaration_produces_the_parse_and_the_grant_vocabulary() {
+        // What the tool publishes is exactly what a stored grant may hold: one list, read back.
+        assert_eq!(
+            crate::tools::grants::kinds_of("agents"),
+            Some(&AgentsKind::STRS[..]),
+            "the grant grammar reads this table, never a second copy of it"
+        );
+        let stored = format!("agents:{}", AgentsKind::STRS.join(","));
+        let parsed = crate::tools::grants::parse(std::slice::from_ref(&stored))
+            .expect("the grammar accepts every kind the tool publishes");
+        assert_eq!(
+            crate::tools::grants::held_kinds(&parsed[0]),
+            AgentsKind::STRS
+                .iter()
+                .map(|kind| (*kind).to_string())
+                .collect::<Vec<_>>(),
+            "no published kind is dropped or merged by the grammar"
+        );
+        let mut spellings = AgentsKind::STRS.to_vec();
+        spellings.sort_unstable();
+        spellings.dedup();
+        assert_eq!(
+            spellings.len(),
+            AgentsKind::STRS.len(),
+            "no spelling is listed twice"
+        );
+        for outside in ["dispatch:assistant", "dispatch:guest", "research:wide"] {
+            assert_eq!(AgentsKind::parse(outside), None, "{outside} is not a kind");
+        }
+        // A bare `agents` entry is the narrowest kind: one quick research round, and the tool it
+        // builds offers nothing but research.
+        assert_eq!(AgentsTool::granted(&[]).actions(), vec!["research"]);
+    }
+
+    /// A holder granted only `agents:message` advertises the note and its addressee, and a
+    /// research-only holder is offered no watch argument at all.
+    #[test]
+    fn the_schema_declares_each_actions_own_arguments_and_requirements() {
+        let properties = |tool: &AgentsTool| {
+            tool.parameters_schema()["properties"]
+                .as_object()
+                .cloned()
+                .expect("properties")
+        };
+        let note = properties(&AgentsTool::granted(&[AgentsKind::Message]));
+        assert!(note.contains_key("message"), "the note is declared");
+        assert!(note.contains_key("agent"), "a note names its addressee");
+        assert!(
+            !note.contains_key("job_id") && !note.contains_key("addressee"),
+            "a message-only holder watches and dispatches nothing: {note:?}"
+        );
+        let research = properties(&AgentsTool::granted(&[AgentsKind::ResearchDeep]));
+        assert!(research.contains_key("message"));
+        for watch in ["agent", "job_id", "branch"] {
+            assert!(
+                !research.contains_key(watch),
+                "a research-only holder is offered no `{watch}`: {research:?}"
+            );
+        }
+
+        let admin = AgentsTool::admin(Role::Assistant).parameters_schema();
+        assert_eq!(admin["required"], json!(["action"]));
+        let clauses = admin["allOf"].as_array().expect("per-action requirements");
+        let clause = |action: &str| {
+            clauses
+                .iter()
+                .find(|clause| clause["if"]["properties"]["action"]["const"] == action)
+                .unwrap_or_else(|| panic!("`{action}` states its requirements"))
+                .clone()
+        };
+        assert_eq!(
+            clause("dispatch")["then"]["required"],
+            json!(["message", "addressee"])
+        );
+        assert_eq!(clause("research")["then"]["required"], json!(["message"]));
+        assert_eq!(
+            clause("message")["then"]["anyOf"],
+            json!([
+                { "required": ["agent"] },
+                { "required": ["branch"] },
+                { "required": ["name"] }
+            ]),
+            "a note needs its text and an address"
+        );
+        assert_eq!(
+            clause("stop")["then"]["anyOf"],
+            json!([{ "required": ["agent"] }, { "required": ["job_id"] }]),
+            "a stop names the agent or the job"
+        );
+        assert_eq!(clause("result")["then"], clause("stop")["then"]);
+        assert!(
+            clauses
+                .iter()
+                .all(|clause| clause["if"]["properties"]["action"]["const"] != "list"),
+            "a listing needs nothing beyond the action"
+        );
+    }
+
+    /// The product's logs store, opened once for the tests that read a latest action from it: the
+    /// listing's one logs read, which the test stores do not otherwise initialise.
+    async fn open_test_log_store() {
+        static OPEN: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        OPEN.get_or_init(|| async {
+            if crate::logs::LOG_STORE.get().is_none() {
+                let store = crate::logs::LogStore::open(crate::util::test::test_root())
+                    .await
+                    .expect("the logs store");
+                let _ = crate::logs::LOG_STORE.set(store);
+            }
+        })
+        .await;
+    }
+
+    /// A queued envelope under `id`, addressed to `target` — what a completed round leaves behind
+    /// once its `jobs` row is gone.
+    async fn queue_result(id: &str, target: &str, kind: crate::agent::message_router::MessageKind) {
+        let envelope = crate::agent::message_router::AgentJob {
+            content: "the round's findings".to_string(),
+            workspace_name: "agents_ws".to_string(),
+            user_name: crate::users::ADMIN_USER_NAME.to_string(),
+            channel: "gui".to_string(),
+            kind,
+            role: Role::Assistant,
+            reply_target: None,
+            pending_job_id: Some(id.to_string()),
+            pause_notice_id: None,
+            originating_workspace: None,
+            custom_role: None,
+            reply_to_custom: None,
+            urgent: false,
+            extract: None,
+            suppressed: false,
+        };
+        crate::session::store()
+            .conn
+            .execute(
+                crate::jobs::PENDING_JOB_INSERT_SQL,
+                crate::jobs::pending_job_params(id, &envelope, Some(target), &crate::db::now())
+                    .expect("encode the queued envelope"),
+            )
+            .await
+            .expect("seed the queued result");
+    }
+
+    /// A worker's report queued exactly as the router queues one for the owner's Assistant: the
+    /// same envelope and the same id derivation, so the test asserts a shape production writes.
+    async fn queue_report(record: &str) {
+        let mut job = crate::agent::message_router::admin_assistant_job(
+            "<worker-report>the answer</worker-report>".to_string(),
+            crate::agent::message_router::MessageKind::ImplementResult,
+            None,
+        );
+        crate::agent::message_router::persist_and_stamp(&mut job, crate::jobs::report_id(record))
+            .await
+            .expect("the queued report");
+    }
+
+    /// The engineer's synchronous worker round as production writes it: an `implement` row in sync
+    /// mode, its caller pin set to the engineer's session, with the worker on the roster.
+    async fn seed_implement_record(id: &str) {
+        let caller = crate::address::AgentAddress::ticket("t-1", Role::Engineer.as_str()).id();
+        let worker = crate::address::AgentAddress::analyze("agents_ws", Role::Worker.as_str()).id()
+            + &crate::generate_suffix();
+        crate::jobs::spawn_job(
+            &crate::session::store().conn,
+            id,
+            "the work",
+            "agents_ws",
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            Role::Engineer,
+            &[crate::jobs::NewAgent {
+                agent_id: worker,
+                kind: crate::jobs::AgentKind::Worker,
+                idx: Some(0),
+                task: "the work".to_string(),
+            }],
+            &crate::jobs::SpawnChild::Implement,
+            crate::jobs::Dispatch {
+                caller: Some(&caller),
+                ..crate::jobs::Dispatch::default()
+            },
+        )
+        .await
+        .expect("the worker round's row");
+    }
+
+    /// A completed round deletes its `jobs` row and leaves its result queued: `stop` drops that
+    /// result instead of refusing the id, and nothing is delivered afterwards.
+    #[tokio::test]
+    async fn stop_drops_a_result_that_was_produced_but_not_delivered() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let me = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        queue_result(
+            "agents_stop_queued",
+            &me,
+            crate::agent::message_router::MessageKind::AnalyzeToolResult,
+        )
+        .await;
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job("agents_stop_queued")
+            .await
+            .expect("a queued result is stoppable");
+        assert!(
+            stopped.contains("its undelivered result is dropped"),
+            "got: {stopped}"
+        );
+        assert!(
+            crate::jobs::pending_envelope(&crate::session::store().conn, "agents_stop_queued")
+                .await
+                .unwrap()
+                .is_none(),
+            "the queued result is gone, so neither the replay nor the delivery finds it"
+        );
+
+        // A queued result that is not this holder's work stays refused.
+        queue_result(
+            "agents_stop_foreign",
+            &crate::address::AgentAddress::assistant("someone").id(),
+            crate::agent::message_router::MessageKind::AnalyzeToolResult,
+        )
+        .await;
+        let guest = AgentsTool::guest();
+        let err = crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some(me.clone()), async {
+                guest.stop_job("agents_stop_foreign").await
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not this holder's work"), "got: {err}");
+        assert!(
+            crate::jobs::pending_envelope(&crate::session::store().conn, "agents_stop_foreign")
+                .await
+                .unwrap()
+                .is_some(),
+            "a refused stop drops nothing"
+        );
+
+        // Nothing under the id at all keeps the refusal it always had.
+        let err = AgentsTool::admin(Role::Assistant)
+            .stop_job("agents_stop_unknown")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no job is recorded"), "got: {err}");
+    }
+
+    /// A deep research round stops through the one cancel: with no orchestrator alive to observe
+    /// the signal, its durable rows go with it.
+    #[tokio::test]
+    async fn stop_of_a_deep_round_leaves_no_rows_behind() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_stop_deep";
+        let conn = &crate::session::store().conn;
+        crate::jobs::spawn_job(
+            conn,
+            id,
+            "the round's question",
+            "agents_ws",
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            Role::Assistant,
+            &[],
+            &crate::jobs::SpawnChild::Research,
+            crate::jobs::Dispatch::default(),
+        )
+        .await
+        .expect("the round's row");
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("the round stops");
+        assert_eq!(
+            stopped,
+            format!("Stopped research round `{id}`."),
+            "nothing was queued, so the reply claims no drop"
+        );
+        assert!(
+            !crate::util::test::job_row_exists(id).await,
+            "the round's row is gone"
+        );
+        assert!(
+            crate::jobs::pending_envelope(&crate::session::store().conn, id)
+                .await
+                .unwrap()
+                .is_none(),
+            "its queued result is dropped"
+        );
+    }
+
+    /// A note addressed by a name a worker branch and a custom role share reaches the branch
+    /// `resolve_agent` picked, never the role of the same spelling.
+    #[tokio::test]
+    async fn a_note_never_crosses_to_a_custom_role_of_the_same_name() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let name = "agents_shared_spelling";
+        crate::custom_role::create(
+            name,
+            "Watch the machine.",
+            &[],
+            crate::custom_role::CustomRoleBehavior::OneOff,
+        )
+        .await
+        .expect("create the role");
+        // The branch has a conversation, so `resolve_agent` prefers it over the role's name.
+        let branch = crate::address::AgentAddress::worker_branch(name).id();
+        crate::util::test::seed_session_metadata(
+            &crate::session::store().conn,
+            &branch,
+            "worker",
+            "agents_ws",
+        )
+        .await;
+        // A running branch: its registry handle lets the note take the mid-work queue, and the
+        // inbox stands in for the turn that reads it.
+        let _running = crate::util::test::RunningAgent::register(
+            &branch,
+            Role::Worker,
+            &crate::workspace::test_ws("agents-note-branch"),
+            None,
+            None,
+        );
+        let mut inbox = crate::agent::message_router::register_agent(&branch);
+        let ws = crate::workspace::test_ws("agents-note");
+        let delivered = AgentsTool::admin(Role::Assistant)
+            .message(&ws, &json!({ "agent": name, "message": "a note" }))
+            .await;
+        let note = inbox.try_recv();
+        crate::agent::message_router::unregister_agent(&branch);
+        let _ = crate::jobs::delete_pending_jobs_for(&branch).await;
+
+        let delivered = delivered.expect("the note is delivered");
+        assert!(
+            delivered.contains("at its next step"),
+            "the running branch takes the note where it works: {delivered}"
+        );
+        let note = note.expect("the branch's own inbox got the note");
+        assert!(note.content.contains("a note"), "got: {}", note.content);
+    }
+
+    /// A note to a branch that is not running starts it in the folder the conversation already
+    /// works in: the sender's folder never becomes the branch's.
+    #[tokio::test]
+    async fn a_note_keeps_the_folder_the_conversation_already_works_in() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let branch = crate::address::AgentAddress::worker_branch("agents_noted_home").id();
+        crate::util::test::seed_session_metadata(
+            &crate::session::store().conn,
+            &branch,
+            "worker",
+            "personal:someone",
+        )
+        .await;
+        // An inbox with no running agent keeps the launch queued: the note is dispatched durably and
+        // nothing consumes it.
+        let mut inbox = crate::agent::message_router::register_agent(&branch);
+        let ws = crate::workspace::test_ws("agents-note-home");
+        AgentsTool::admin(Role::Assistant)
+            .message(
+                &ws,
+                &json!({ "agent": "agents_noted_home", "message": "a note" }),
+            )
+            .await
+            .expect("the note starts the branch");
+        let launch = inbox.try_recv().expect("the note's launch is routed");
+        crate::agent::message_router::unregister_agent(&branch);
+        let _ = crate::jobs::delete_pending_jobs_for(&branch).await;
+        assert_eq!(
+            launch.workspace_name, "personal:someone",
+            "the note runs in the branch's own folder, never the sender's"
+        );
+    }
+
+    /// A note to a spelling nothing resolves to is refused rather than started as a branch named
+    /// after the typo.
+    #[tokio::test]
+    async fn a_note_to_a_name_nothing_resolves_to_is_refused() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let ws = crate::workspace::test_ws("agents-note-typo");
+        let err = AgentsTool::admin(Role::Assistant)
+            .message(
+                &ws,
+                &json!({ "agent": "no_such_agent_or_role", "message": "a note" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("names no agent, branch or custom role"),
+            "got: {err}"
+        );
+    }
+
+    /// A note to a workspace's Manager is not refused before its first turn: the address is the
+    /// whole record there is, and the turn it starts is derived from it. An address naming no
+    /// workspace is not resolved at all — a note queued into a typo would be acknowledged and then
+    /// dropped.
+    #[tokio::test]
+    async fn a_manager_that_has_never_run_takes_a_note() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let (_dir, ws) = crate::util::test::temp_workspace(&[]);
+        let workspace = format!("never_run_{}", letters());
+        crate::workspace::store()
+            .add(&workspace, &ws.path)
+            .await
+            .expect("the managed workspace");
+        let manager = crate::address::AgentAddress::manager(&workspace).id();
+        let tool = AgentsTool::admin(Role::Assistant);
+        assert_eq!(
+            tool.resolve_agent(&json!({ "agent": manager }))
+                .await
+                .expect("resolve the address"),
+            Some(manager.clone()),
+            "the address resolves without a session row"
+        );
+        assert_eq!(
+            tool.resolve_agent(&json!({ "agent": "manager_no_such_workspace" }))
+                .await
+                .expect("resolve the address"),
+            None,
+            "an address naming no workspace is no agent"
+        );
+        let context = crate::session::NoteContext::of(&manager)
+            .expect("a Manager's turn is derived from its address");
+        assert_eq!(context.workspace_name, workspace);
+        assert_eq!(context.role, Role::Manager);
+        assert_eq!(context.user_name, crate::users::ADMIN_USER_NAME);
+    }
+
+    /// A custom role's branch is addressed by its bare identifier — and never guessed between two
+    /// roles spelling the same one.
+    #[tokio::test]
+    async fn a_custom_roles_branch_resolves_by_its_bare_identifier() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let seed = |role: &'static str| async move {
+            let id = crate::address::AgentAddress::custom_role(role, Some("step-1")).id();
+            crate::session::store()
+                .conn
+                .execute(
+                    "INSERT INTO session_metadata (agent_id, last_activity, message_count, \
+                     image_count, channel, user_name, workspace_name, role, custom_role, \
+                     created_at) VALUES (?1, ?2, 1, 0, 'gui', ?3, 'agents_ws', 'custom', ?4, ?2)",
+                    crate::db::params![
+                        id.clone(),
+                        crate::db::now(),
+                        crate::users::ADMIN_USER_NAME,
+                        role
+                    ],
+                )
+                .await
+                .expect("the branch's session");
+            id
+        };
+        let tool = AgentsTool::admin(Role::Assistant);
+        let branch = seed("agents_bare_role").await;
+        assert_eq!(
+            tool.resolve_agent(&json!({ "agent": "step-1" }))
+                .await
+                .unwrap(),
+            Some(branch)
+        );
+
+        seed("agents_second_role").await;
+        assert_eq!(
+            tool.resolve_agent(&json!({ "agent": "step-1" }))
+                .await
+                .unwrap(),
+            None,
+            "two roles spelling one identifier are never guessed between"
+        );
+    }
+
+    /// A ticket's stage agent belongs to the board: `stop` says so whether or not the agent is
+    /// running right now, so a stage between rounds is never reported as stopped.
+    #[tokio::test]
+    async fn stop_refuses_a_ticket_stage_agent_even_between_rounds() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let agent_id = crate::address::AgentAddress::ticket("t1", Role::Engineer.as_str()).id();
+        crate::util::test::seed_session_metadata(
+            &crate::session::store().conn,
+            &agent_id,
+            "engineer",
+            "agents_ws",
+        )
+        .await;
+        let err = AgentsTool::admin(Role::Assistant)
+            .stop(&json!({ "agent": agent_id }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("board owns its life"), "got: {err}");
+    }
+
+    /// A workspace's Manager is its permanent memory and the thing that runs the board, not a
+    /// branch, a round or a job: `stop` refuses it by its address, running or not.
+    #[tokio::test]
+    async fn stop_refuses_a_workspace_manager() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let (_dir, ws) = crate::util::test::temp_workspace(&[]);
+        let workspace = format!("stop_manager_{}", letters());
+        crate::workspace::store()
+            .add(&workspace, &ws.path)
+            .await
+            .expect("the managed workspace");
+        let manager = crate::address::AgentAddress::manager(&workspace).id();
+        let err = AgentsTool::admin(Role::Assistant)
+            .stop(&json!({ "agent": manager }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the workspace's own memory"), "got: {err}");
+    }
+
+    /// An account's Assistant is that account's own conversation, so `stop` refuses it by name and
+    /// says which conversation it is.
+    #[tokio::test]
+    async fn stop_refuses_an_accounts_assistant() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let assistant = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        let err = AgentsTool::admin(Role::Assistant)
+            .stop(&json!({ "agent": assistant }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("an account's Assistant"), "got: {err}");
+    }
+
+    /// A handover record (`turn`) names its work through its roster, not `target_agent_id`: stopping
+    /// it stops the branch the record started, marks that branch stopped, and settles the record —
+    /// never settles the record while the work runs on.
+    #[tokio::test]
+    async fn stop_of_a_handover_record_stops_the_branch_it_started() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_stop_turn";
+        let conn = &crate::session::store().conn;
+        let branch = crate::address::AgentAddress::worker_branch("stopped-by-record").id();
+        let dispatch = crate::util::test::seed_handover_record(
+            id,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            crate::outcome::Outcome::Running,
+        )
+        .await;
+        // The handover's own envelope is still queued: a stopped record must not be replayable.
+        crate::util::test::queue_handover(id, &dispatch).await;
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("the record stops");
+        assert_eq!(
+            stopped,
+            format!(
+                "Stopped job `{id}` — nothing of it that `stop` ends was running, and the handover that \
+                 would have started it is dropped."
+            ),
+            "the branch was not running, so the reply claims no round boundary"
+        );
+        assert!(
+            crate::session::store().get_launch_stopped(&branch).await,
+            "the branch the record started is marked stopped, so no recovery restarts it"
+        );
+        assert!(
+            crate::jobs::pending_envelope(conn, id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the record's queued envelope is dropped, so the boot replay cannot start it"
+        );
+        let row = crate::jobs::job_row(conn, id)
+            .await
+            .unwrap()
+            .expect("the row");
+        assert_eq!(row.status, crate::outcome::Outcome::Stopped.as_str());
+    }
+
+    /// A chain's record as `open_chain_record` opens it: one step, unsettled.
+    async fn seed_chain_record(id: &str) {
+        let chain = crate::launch::Chain {
+            id: id.to_string(),
+            task: "draft it".to_string(),
+            user: crate::users::ADMIN_USER_NAME.to_string(),
+            channel: "cli".to_string(),
+            workspace: "agents_ws".to_string(),
+            inherited: None,
+            current: crate::launch::Step::worker(),
+            step: 1,
+            next: Vec::new(),
+            suppressed: false,
+        };
+        crate::jobs::open_chain_record(&chain)
+            .await
+            .expect("the chain's row");
+    }
+
+    /// A finished chain with nothing waiting has nothing left to end: `stop` refuses the id and
+    /// leaves the record as it was. Only a report still on its way is `stop`'s to drop.
+    #[tokio::test]
+    async fn stop_of_a_finished_chain_refuses_until_a_report_is_waiting() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let id = "agents_stop_chain_done";
+        seed_chain_record(id).await;
+        crate::jobs::settle_record_answered(id, crate::outcome::Outcome::Done, Some("the answer"))
+            .await;
+
+        let err = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("is already finished — `stop` does not end a finished record"),
+            "got: {err}"
+        );
+        assert_eq!(
+            crate::jobs::job_row(conn, id)
+                .await
+                .unwrap()
+                .expect("the row stays")
+                .status,
+            crate::outcome::Outcome::Done.as_str(),
+            "a refused stop leaves the finished chain as it was"
+        );
+
+        // The last step's report is still on its way: that is `stop`'s to drop.
+        let step = crate::launch::record_id(id, 1);
+        queue_report(&step).await;
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("a waiting report is the holder's to drop");
+        assert_eq!(
+            stopped,
+            format!(
+                "Stopped job `{id}` — the chain is over and nothing of it is left to run, and its \
+                 undelivered report is dropped."
+            )
+        );
+        assert!(
+            crate::jobs::pending_envelope(conn, &crate::jobs::report_id(&step))
+                .await
+                .unwrap()
+                .is_none(),
+            "the waiting report is gone"
+        );
+    }
+
+    /// A chain still under way ends through `chain::stop`: its rows go and the reply says the chain
+    /// is over.
+    #[tokio::test]
+    async fn stop_of_a_running_chain_ends_it() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_stop_chain_running";
+        seed_chain_record(id).await;
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("a chain is a job `stop` ends");
+
+        assert_eq!(
+            stopped,
+            format!("Stopped job `{id}` — the chain is over and nothing of it is left to run.")
+        );
+        let row = crate::jobs::job_row(&crate::session::store().conn, id)
+            .await
+            .unwrap()
+            .expect("the row");
+        assert_eq!(row.status, crate::outcome::Outcome::Stopped.as_str());
+    }
+
+    /// A record of work `stop` does not own — the engineer's synchronous worker round, the
+    /// product's own maintenance — is refused, so its work is never settled while it runs on.
+    #[tokio::test]
+    async fn stop_refuses_a_record_that_is_not_a_dispatch() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_stop_implement";
+        let conn = &crate::session::store().conn;
+        seed_implement_record(id).await;
+        let err = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("is not a branch, a research round or a dispatched job"),
+            "the refusal names why it is not a door: {err}"
+        );
+        let row = crate::jobs::job_row(conn, id)
+            .await
+            .unwrap()
+            .expect("the row");
+        assert_eq!(
+            row.status,
+            crate::outcome::Outcome::Running.as_str(),
+            "the refused record is left exactly as it was"
+        );
+
+        // The guard does not depend on the row: with the record gone, a queued worker report is
+        // still not a round result, so `stop` refuses it rather than deleting the engineer's answer.
+        let orphan = "agents_stop_orphan";
+        queue_result(
+            orphan,
+            crate::users::ADMIN_USER_NAME,
+            crate::agent::message_router::MessageKind::ImplementResult,
+        )
+        .await;
+        let err = AgentsTool::admin(Role::Assistant)
+            .stop_job(orphan)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("is not a branch, a research round or a dispatched job"),
+            "got: {err}"
+        );
+        assert!(
+            crate::jobs::pending_envelope(conn, orphan)
+                .await
+                .unwrap()
+                .is_some(),
+            "a refused stop drops nothing"
+        );
+    }
+
+    /// A dispatch whose work runs in a shared conversation — a Manager, an Assistant, a direct
+    /// chat — is refused even while its handover row is still queued: the work runs on and its
+    /// answer arrives, so stopping the record would report a stop over work that carries on.
+    #[tokio::test]
+    async fn stop_refuses_a_dispatch_that_runs_in_a_shared_conversation() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let id = "agents_stop_shared";
+        // A handover records its conversation in the roster, never in `target_agent_id`.
+        let manager = crate::address::AgentAddress::manager("agents_ws").id();
+        let dispatch = crate::util::test::seed_handover_record(
+            id,
+            Role::Manager,
+            &manager,
+            "agents_ws",
+            crate::outcome::Outcome::Running,
+        )
+        .await;
+        // The turn holds the handover — its row survives until the turn confirms it — so the queue
+        // alone cannot make the record look like one that never started.
+        crate::util::test::queue_handover(id, &dispatch).await;
+        let (_dir, ws) = crate::util::test::temp_workspace(&[]);
+        let _running =
+            crate::util::test::RunningAgent::register(&manager, Role::Manager, &ws, None, None);
+
+        let err = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&manager),
+            "the refusal names the conversation: {err}"
+        );
+        let row = crate::jobs::job_row(conn, id)
+            .await
+            .unwrap()
+            .expect("the row");
+        assert_eq!(
+            row.status,
+            crate::outcome::Outcome::Running.as_str(),
+            "the record is left running, so the reply never claims a stop it did not make"
+        );
+        assert!(
+            crate::jobs::pending_envelope(conn, id)
+                .await
+                .unwrap()
+                .is_some(),
+            "a refused stop drops nothing"
+        );
+    }
+
+    /// A dispatch into a shared conversation that has not started is stopped all the same: its
+    /// handover is dropped, and the reply says it never ran there instead of claiming a run.
+    #[tokio::test]
+    async fn stop_of_a_never_started_shared_dispatch_says_it_never_ran() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let id = "agents_stop_shared_never_ran";
+        let manager = crate::address::AgentAddress::manager("agents_ws").id();
+        let dispatch = crate::util::test::seed_handover_record(
+            id,
+            Role::Manager,
+            &manager,
+            "agents_ws",
+            crate::outcome::Outcome::Running,
+        )
+        .await;
+        crate::util::test::queue_handover(id, &dispatch).await;
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("a record that has not run is the holder's to stop");
+
+        assert_eq!(
+            stopped,
+            format!(
+                "Stopped job `{id}` — it never ran in conversations `stop` does not end, and none \
+                 of them is touched, and the handover that would have started it is dropped."
+            )
+        );
+        assert!(
+            crate::jobs::pending_envelope(conn, id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the handover is dropped, so no consumer starts the stopped record"
+        );
+    }
+
+    /// A finished shared-conversation dispatch has only its undelivered report left to drop: the
+    /// reply says the conversation ran and was not touched, and the report is withdrawn.
+    #[tokio::test]
+    async fn stop_of_a_finished_shared_dispatch_drops_its_report() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let id = "agents_stop_shared_finished";
+        let manager = crate::address::AgentAddress::manager("agents_ws").id();
+        crate::util::test::seed_handover_record(
+            id,
+            Role::Manager,
+            &manager,
+            "agents_ws",
+            crate::outcome::Outcome::Done,
+        )
+        .await;
+        queue_report(id).await;
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("a waiting report is the holder's to drop");
+
+        assert_eq!(
+            stopped,
+            format!(
+                "Stopped job `{id}` — it ran in conversations `stop` does not end, and none of \
+                 them is touched, and its undelivered report is dropped."
+            )
+        );
+        assert!(
+            crate::jobs::pending_envelope(conn, &crate::jobs::report_id(id))
+                .await
+                .unwrap()
+                .is_none(),
+            "the waiting report is gone"
+        );
+    }
+
+    /// A dispatch whose branch is already running ends at a round boundary: the handover row the
+    /// turn took is withdrawn from the queue — no replay re-offers a stopped record — but the reply
+    /// does not call it a handover that would have started the work.
+    #[tokio::test]
+    async fn stop_of_a_running_branch_dispatch_does_not_call_its_taken_handover_dropped() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let id = "agents_stop_running_branch";
+        let branch = crate::address::AgentAddress::worker_branch("running-stop").id();
+        let dispatch = crate::util::test::seed_handover_record(
+            id,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            crate::outcome::Outcome::Running,
+        )
+        .await;
+        crate::util::test::queue_handover(id, &dispatch).await;
+        let (_dir, ws) = crate::util::test::temp_workspace(&[]);
+        let _running =
+            crate::util::test::RunningAgent::register(&branch, Role::Worker, &ws, None, None);
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("the branch is `stop`'s to end");
+
+        assert_eq!(
+            stopped,
+            format!("Stopped job `{id}` — it ends at its next round boundary."),
+            "the work had started, so no handover is claimed as dropped"
+        );
+        assert!(
+            crate::jobs::pending_envelope(conn, id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the taken handover is withdrawn, so a replay cannot re-offer a stopped record"
+        );
+        assert!(
+            crate::session::store().get_launch_stopped(&branch).await,
+            "the branch is marked stopped"
+        );
+    }
+
+    /// A finished deep run's row moves on to `research_cleanup` and keeps the run's id, so the
+    /// report it produced waits under an id that no longer reads as a round: `stop` still drops it.
+    #[tokio::test]
+    async fn stop_drops_a_result_that_waits_under_a_cleanup_row() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_stop_cleanup";
+        let conn = &crate::session::store().conn;
+        let asker = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        queue_result(
+            id,
+            &asker,
+            crate::agent::message_router::MessageKind::ResearchResult,
+        )
+        .await;
+        // The cleanup row as production opens it, asker included, so the same id does not change
+        // hands when the cleanup pass takes the row over.
+        let (_dir, ws) = crate::util::test::temp_workspace(&[]);
+        crate::research_cleanup::create_cleanup_job_row(id, &ws, Some(&asker))
+            .await
+            .expect("the cleanup row");
+        // The listing names what is really running, and `result` does not read the pass as the round.
+        let listed = AgentsTool::admin(Role::Assistant)
+            .list()
+            .await
+            .expect("the listing");
+        assert!(
+            listed.contains("cleanup pass"),
+            "the pass is named for what it is: {listed}"
+        );
+        let read = AgentsTool::admin(Role::Assistant)
+            .job_result(id)
+            .await
+            .expect("the record is readable");
+        assert!(
+            read.contains("the round is over; its cleanup pass is still running"),
+            "got: {read}"
+        );
+        // The same id behaves the same way for the same holder: ownership is the row's own asker,
+        // never the queued result that the row was read from.
+        assert!(
+            crate::agent::CURRENT_TOOL_AGENT_ID
+                .scope(Some(asker.clone()), async {
+                    AgentsTool::guest().stop_job(id).await
+                })
+                .await
+                .is_ok(),
+            "the round's own asker can still drop its produced result"
+        );
+        queue_result(
+            id,
+            &asker,
+            crate::agent::message_router::MessageKind::ResearchResult,
+        )
+        .await;
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("the waiting report is the holder's to drop");
+        assert_eq!(
+            stopped,
+            format!(
+                "Stopped research round `{id}` — the cleanup pass keeps running, and its \
+                 undelivered result is dropped."
+            )
+        );
+        assert!(
+            crate::jobs::pending_envelope(conn, id)
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing is delivered after the drop"
+        );
+        assert!(
+            crate::util::test::job_row_exists(id).await,
+            "the cleanup pass that took the folder over is not `stop`'s to delete"
+        );
+        // Ownership outlives the delivered result: the row still names the asker, so the same
+        // holder reads the same id after the drop as before it.
+        let after_delivery = crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some(asker.clone()), async {
+                AgentsTool::guest().job_result(id).await
+            })
+            .await
+            .expect("the asker still owns the id it dispatched");
+        assert!(
+            after_delivery.contains("cleanup pass"),
+            "got: {after_delivery}"
+        );
+    }
+
+    /// A dispatch whose work has already finished but whose report is still on its way: `stop`
+    /// withdraws that report, and says so. A settled record with nothing waiting is refused rather
+    /// than claimed.
+    #[tokio::test]
+    async fn stop_withdraws_a_settled_dispatchs_report() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_stop_settled";
+        let conn = &crate::session::store().conn;
+        let branch = crate::address::AgentAddress::worker_branch("settled").id();
+        crate::util::test::seed_handover_record(
+            id,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            crate::outcome::Outcome::Done,
+        )
+        .await;
+
+        // Nothing has been produced: the settled record has nothing left to end, and the refusal
+        // claims nothing about a delivery it did not touch.
+        let err = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("is already finished — `stop` does not end a finished record"),
+            "the reply states what is true rather than claiming a drop: {err}"
+        );
+        assert_eq!(
+            crate::jobs::job_row(conn, id)
+                .await
+                .unwrap()
+                .expect("the row stays")
+                .status,
+            crate::outcome::Outcome::Done.as_str(),
+            "a refused stop leaves the finished record reading done"
+        );
+        assert!(
+            !crate::session::store().get_launch_stopped(&branch).await,
+            "a refused stop does not mark the branch"
+        );
+
+        // The finished work queued its report for the asker: the stop withdraws it.
+        let report = crate::jobs::report_id(id);
+        queue_report(id).await;
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("a waiting report is the holder's to drop");
+        assert!(
+            stopped.contains("its undelivered report is dropped"),
+            "got: {stopped}"
+        );
+        assert!(
+            crate::jobs::pending_envelope(conn, &report)
+                .await
+                .unwrap()
+                .is_none(),
+            "the report is gone, so neither the replay nor a queued copy delivers it"
+        );
+        assert_eq!(
+            crate::jobs::job_row(conn, id)
+                .await
+                .unwrap()
+                .expect("the record stays readable")
+                .status,
+            crate::outcome::Outcome::Stopped.as_str()
+        );
+    }
+
+    /// A settled record's branch may have been taken by a later dispatch: stopping the settled
+    /// record drops only what it left undelivered, and never ends the run that took the branch.
+    #[tokio::test]
+    async fn a_settled_records_stop_leaves_a_later_dispatch_on_its_branch_running() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_stop_reused_branch";
+        let branch = crate::address::AgentAddress::worker_branch("reused").id();
+        crate::util::test::seed_handover_record(
+            id,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            crate::outcome::Outcome::Done,
+        )
+        .await;
+        queue_report(id).await;
+        // The branch now runs a later dispatch of its own.
+        let (_dir, ws) = crate::util::test::temp_workspace(&[]);
+        let _running =
+            crate::util::test::RunningAgent::register(&branch, Role::Worker, &ws, None, None);
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("the waiting report is the holder's to drop");
+        let still_running = AgentsTool::is_running(&branch);
+
+        assert!(
+            stopped.contains("its undelivered report is dropped"),
+            "got: {stopped}"
+        );
+        assert!(
+            still_running,
+            "the run that took the branch is not the settled record's to end"
+        );
+        assert!(
+            !crate::session::store().get_launch_stopped(&branch).await,
+            "the branch is not marked stopped by a record that already finished"
+        );
+    }
+
+    /// The reply qualifies the drop only when the asker has a turn in flight that began after the
+    /// report was queued, and claims it outright when that turn cannot hold it. What it never does
+    /// is assert the turn took the report: the row is deleted either way.
+    #[tokio::test]
+    async fn stop_says_when_the_askers_turn_may_already_hold_the_report() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let me = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        let (_dir, ws) = crate::util::test::temp_workspace(&[]);
+        let id = "agents_stop_report_before_turn";
+        let branch = crate::address::AgentAddress::worker_branch("before-turn").id();
+        crate::util::test::seed_handover_record(
+            id,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            crate::outcome::Outcome::Done,
+        )
+        .await;
+        queue_report(id).await;
+        // The asker's turn starts after the report was queued, so its batch may already hold it.
+        let taken = {
+            let _running =
+                crate::util::test::RunningAgent::register(&me, Role::Assistant, &ws, None, None);
+            AgentsTool::admin(Role::Assistant)
+                .stop_job(id)
+                .await
+                .expect("a waiting report is the holder's to drop")
+        };
+        assert!(
+            taken.contains("unless the asker's running turn already took it"),
+            "got: {taken}"
+        );
+
+        // Queued while that turn runs: it is still waiting, so the drop is the whole truth.
+        let id = "agents_stop_report_during_turn";
+        let branch = crate::address::AgentAddress::worker_branch("during-turn").id();
+        crate::util::test::seed_handover_record(
+            id,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            crate::outcome::Outcome::Done,
+        )
+        .await;
+        let _running =
+            crate::util::test::RunningAgent::register(&me, Role::Assistant, &ws, None, None);
+        queue_report(id).await;
+        let dropped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("a waiting report is the holder's to drop");
+        assert!(
+            dropped.contains("its undelivered report is dropped.") && !dropped.contains("unless"),
+            "got: {dropped}"
+        );
+    }
+
+    /// A branch stopped by name ends the branch and leaves the report it queued to arrive: the job
+    /// id is the handle for withdrawing, the name for ending.
+    #[tokio::test]
+    async fn stop_of_a_branch_ends_it_and_leaves_its_report() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_stop_named_branch";
+        let conn = &crate::session::store().conn;
+        let branch = crate::address::AgentAddress::worker_branch("named-stop").id();
+        crate::util::test::seed_session_metadata(
+            &crate::session::store().conn,
+            &branch,
+            Role::Worker.as_str(),
+            "agents_ws",
+        )
+        .await;
+        crate::util::test::seed_handover_record(
+            id,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            crate::outcome::Outcome::Done,
+        )
+        .await;
+        let report = crate::jobs::report_id(id);
+        queue_report(id).await;
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop(&json!({ "agent": "named-stop" }))
+            .await
+            .expect("the branch is the holder's to stop");
+        assert!(
+            !stopped.contains("dropped"),
+            "the name does not withdraw, so the reply claims nothing: {stopped}"
+        );
+        assert!(
+            crate::jobs::pending_envelope(conn, &report)
+                .await
+                .unwrap()
+                .is_some(),
+            "the report the branch queued still arrives"
+        );
+        assert!(
+            crate::session::store().get_launch_stopped(&branch).await,
+            "the branch itself is ended"
+        );
+    }
+
+    /// A finished one-off role run has nothing left to end, so the stop is refused before anything
+    /// is touched: the record still reads done and `result` still reads it as finished.
+    #[tokio::test]
+    async fn a_refused_stop_of_a_finished_role_run_touches_nothing() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_stop_finished_role";
+        let role = crate::address::AgentAddress::custom_role_run("auditor").id();
+        crate::util::test::seed_handover_record(
+            id,
+            Role::Custom,
+            &role,
+            "agents_ws",
+            crate::outcome::Outcome::Done,
+        )
+        .await;
+
+        let err = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("is already finished — `stop` does not end a finished record"),
+            "got: {err}"
+        );
+        assert!(
+            AgentsTool::admin(Role::Assistant)
+                .job_result(id)
+                .await
+                .expect("the record is still readable")
+                .contains("finished without an answer"),
+            "a refused stop leaves the record as it was"
+        );
+    }
+
+    /// `result` reads only a branch, a research round or a dispatched job — the records `list`
+    /// shows and `stop` ends.
+    #[tokio::test]
+    async fn result_refuses_a_record_that_is_not_a_dispatch() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_result_implement";
+        seed_implement_record(id).await;
+        let err = AgentsTool::admin(Role::Assistant)
+            .job_result(id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("is not a branch, a research round or a dispatched job"),
+            "got: {err}"
+        );
+    }
+
+    /// A round keeps its own row while its analysts run — its id is how `stop` and `result` reach
+    /// it. Only a `turn` dispatch is the conversation it runs in, which the listing already shows.
+    #[tokio::test]
+    async fn a_round_keeps_its_row_while_its_analysts_run() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let round = "agents_listed_round";
+        let analyst = crate::address::AgentAddress::analyze_slot(
+            "agents_ws",
+            round,
+            0,
+            Role::Analyst.as_str(),
+        )
+        .id();
+        crate::jobs::spawn_job(
+            conn,
+            round,
+            "the round's question",
+            "agents_ws",
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            Role::Assistant,
+            &[],
+            &crate::jobs::SpawnChild::Analyze,
+            crate::jobs::Dispatch::default(),
+        )
+        .await
+        .expect("the round's row");
+        crate::jobs::upsert_job_agent(
+            conn,
+            round,
+            &analyst,
+            crate::jobs::AgentKind::Analyst,
+            None,
+            crate::outcome::Outcome::Running,
+        )
+        .await
+        .expect("the round's analyst");
+
+        let jobs = crate::jobs::active_jobs(&[]).await.expect("the list").jobs;
+        let job = jobs
+            .iter()
+            .find(|job| job.row.id == round)
+            .expect("the round is listed");
+        let live: HashSet<String> = [analyst].into_iter().collect();
+        assert!(
+            !job.is_live_agent(&live),
+            "the round keeps its row while its analysts run, so its id stays reachable"
+        );
+
+        // A dispatched message is the conversation it runs in: once that conversation is live, the
+        // record is that agent and is not listed twice.
+        let dispatch = "agents_listed_dispatch";
+        let branch = crate::address::AgentAddress::worker_branch("listed").id();
+        crate::util::test::seed_handover_record(
+            dispatch,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            crate::outcome::Outcome::Running,
+        )
+        .await;
+        let jobs = crate::jobs::active_jobs(&[]).await.expect("the list").jobs;
+        let job = jobs
+            .iter()
+            .find(|job| job.row.id == dispatch)
+            .expect("the dispatch is listed");
+        let live: HashSet<String> = [branch].into_iter().collect();
+        assert!(
+            job.is_live_agent(&live),
+            "a running dispatch is its own agent's row, not a second entry"
+        );
+    }
+
+    /// A record that has not run yet — the row `open_handover_record` writes, with nothing queued
+    /// and nothing running — is stopped all the same: it never runs after its holder ended it.
+    #[tokio::test]
+    async fn stop_ends_a_record_that_never_ran_rather_than_refusing_it() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_stop_not_yet_run";
+        let conn = &crate::session::store().conn;
+        let branch = crate::address::AgentAddress::worker_branch("not-yet-run").id();
+        crate::util::test::seed_handover_record(
+            id,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            crate::outcome::Outcome::Running,
+        )
+        .await;
+
+        let stopped = AgentsTool::admin(Role::Assistant)
+            .stop_job(id)
+            .await
+            .expect("a record that has not run is the holder's to stop");
+        assert_eq!(
+            stopped,
+            format!("Stopped job `{id}` — nothing of it that `stop` ends was running."),
+            "nothing was produced and nothing was running: the reply claims neither"
+        );
+        let row = crate::jobs::job_row(conn, id)
+            .await
+            .unwrap()
+            .expect("the row stays as the record");
+        assert_eq!(row.status, crate::outcome::Outcome::Stopped.as_str());
+    }
+
+    /// The command line has no session of its own: it acts as the owner's Assistant, so a quick
+    /// research round it dispatched — whose target is that Assistant's routed session — is its to
+    /// stop.
+    #[tokio::test]
+    async fn the_command_line_stops_the_quick_round_it_dispatched() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let id = "agents_stop_cli_round";
+        let workspace = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME).name;
+        // The identity the command line hands the cancel is the one the round's own row derives —
+        // the owner's Assistant — so ownership matches without the command line having a session.
+        let owner = crate::jobs::target_agent_id(
+            None,
+            crate::users::ADMIN_USER_NAME,
+            Role::Assistant.as_str(),
+            &workspace,
+        );
+        assert_eq!(
+            owner,
+            crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id()
+        );
+        crate::jobs::spawn_job(
+            &crate::session::store().conn,
+            id,
+            "the round's question",
+            &workspace,
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            Role::Assistant,
+            &[],
+            &crate::jobs::SpawnChild::Analyze,
+            crate::jobs::Dispatch::default(),
+        )
+        .await
+        .expect("the round's row");
+
+        let stopped = crate::agent::CURRENT_TOOL_COMMAND_LINE
+            .scope(true, async {
+                AgentsTool::admin(Role::Assistant).stop_job(id).await
+            })
+            .await
+            .expect("the command line stops its own round");
+        assert!(
+            stopped.starts_with(&format!("Stopped research round `{id}`")),
+            "got: {stopped}"
+        );
+        assert!(
+            !crate::util::test::job_row_exists(id).await,
+            "the round's rows are gone, so it delivers nothing"
+        );
+    }
+
+    /// The listing shows a dispatched job and a live branch each with the latest action of its own
+    /// conversation — the roster's, not the empty `target_agent_id` a handover record carries.
+    #[tokio::test]
+    async fn the_listing_carries_every_rows_latest_action() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        open_test_log_store().await;
+        let id = "agents_list_job";
+        let branch = crate::address::AgentAddress::worker_branch("listed").id();
+        crate::util::test::seed_handover_record(
+            id,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            crate::outcome::Outcome::Running,
+        )
+        .await;
+        crate::logs::LOG_STORE
+            .get()
+            .expect("the logs store")
+            .conn
+            .execute(
+                "INSERT INTO tool_calls (agent_id, role, tool_name, recorded_at) \
+                 VALUES (?1, 'Worker', 'shell', ?2)",
+                crate::db::params![branch, crate::db::now()],
+            )
+            .await
+            .expect("the call record");
+
+        let listed = AgentsTool::admin(Role::Assistant)
+            .list()
+            .await
+            .expect("the listing");
+        assert!(listed.contains(&format!("- job `{id}`")), "got: {listed}");
+        assert!(
+            listed.contains("latest: shell"),
+            "the roster conversation's latest action is carried: {listed}"
+        );
+
+        // A live branch row carries its latest action too, not only a job row: the listing shows
+        // active agents and jobs together.
+        let live_branch = crate::address::AgentAddress::worker_branch("listing-live").id();
+        let _running = crate::util::test::RunningAgent::register(
+            &live_branch,
+            Role::Worker,
+            &crate::workspace::test_ws("agents-listing-live"),
+            None,
+            None,
+        );
+        crate::logs::LOG_STORE
+            .get()
+            .expect("the logs store")
+            .conn
+            .execute(
+                "INSERT INTO tool_calls (agent_id, role, tool_name, recorded_at) \
+                 VALUES (?1, 'Worker', 'edit', ?2)",
+                crate::db::params![live_branch.clone(), crate::db::now()],
+            )
+            .await
+            .expect("the branch's call record");
+        let listed = AgentsTool::admin(Role::Assistant)
+            .list()
+            .await
+            .expect("the listing");
+        assert!(
+            listed.contains(&format!("`{live_branch}`")) && listed.contains("edit at "),
+            "a live branch row names what it last did: {listed}"
+        );
+    }
+
+    /// The command line's own operation is the caller itself, never a row; a model call in flight
+    /// reads as words, never as its stored snake_case kind.
+    #[tokio::test]
+    async fn the_listing_never_shows_the_callers_own_call() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let caller = crate::agent::registry::NON_AGENT_CALLS.register(
+            crate::agent::registry::COMMAND_LINE_CALL,
+            "agents_ws",
+            None,
+            false,
+            None,
+        );
+        let listed = AgentsTool::admin(Role::Assistant)
+            .list()
+            .await
+            .expect("the listing");
+        drop(caller);
+        assert!(
+            !listed.contains(crate::agent::registry::COMMAND_LINE_CALL),
+            "the command line's own call is neither an agent nor a job: {listed}"
+        );
+
+        // A non-agent call reads as words, never as its stored snake_case kind.
+        let call = crate::agent::registry::NON_AGENT_CALLS.register(
+            "research_orchestrator",
+            "agents_ws",
+            None,
+            false,
+            None,
+        );
+        let listed = AgentsTool::admin(Role::Assistant)
+            .list()
+            .await
+            .expect("the listing");
+        drop(call);
+        assert!(
+            listed.contains(crate::agent::registry::call_kind_label(
+                "research_orchestrator"
+            )),
+            "the call reads as a label: {listed}"
+        );
+        assert!(
+            !listed.contains("research_orchestrator"),
+            "no raw snake_case kind leaks: {listed}"
+        );
+    }
+}

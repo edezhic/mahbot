@@ -170,6 +170,15 @@ fn custom_role_title(name: &str, identifier: Option<&str>) -> String {
     format!("{}{suffix}", crate::util::truncate(name, room))
 }
 
+/// The named branch an agent id spells — a worker branch's name, or a custom role's branch
+/// identifier — read through the one addressing type. The stored `custom_identifier` is written by
+/// the branch's own turn, so a row that never got one (a launch whose first turn has not landed, or
+/// one swept and restarted) still shows the name it runs under.
+fn branch_identifier_of(agent_id: &str) -> Option<String> {
+    crate::address::AgentAddress::parse(agent_id)
+        .and_then(|address| address.branch_identifier().map(str::to_string))
+}
+
 /// The session list's rows, in display order: working agents pinned into a leading block, both
 /// blocks ordered by last activity, with the agent id breaking ties. A registered agent whose first
 /// message is not stored yet gets a synthesised row from what the registry knows.
@@ -201,7 +210,10 @@ fn session_rows(
             title: crate::util::truncate(name, CARD_TITLE_MAX_CHARS),
             workspace_name: session.workspace_name.clone().filter(|n| !n.is_empty()),
             custom_role: session.custom_role.clone(),
-            custom_identifier: session.custom_identifier.clone(),
+            custom_identifier: session
+                .custom_identifier
+                .clone()
+                .or_else(|| branch_identifier_of(&session.agent_id)),
             msg_count_label: Some(format!("{} msgs", session.message_count)),
             token_label: session.token_length.map(theme::format_compact_tokens),
             last_activity: session.last_activity,
@@ -221,8 +233,10 @@ fn session_rows(
             role: handle.role.parse::<crate::Role>().ok(),
             title: crate::util::truncate(title, CARD_TITLE_MAX_CHARS),
             workspace_name,
-            custom_role: None,
-            custom_identifier: None,
+            // A running branch is named by the role it runs as and the branch it continues, which
+            // the id spells: the registry's own fields say nothing about the branch.
+            custom_role: handle.role_name.clone(),
+            custom_identifier: branch_identifier_of(&handle.agent_id),
             msg_count_label: None,
             token_label: None,
             last_activity: handle.started_at,

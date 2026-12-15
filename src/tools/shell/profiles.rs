@@ -181,12 +181,12 @@ pub(super) static GEN_FALLBACK: LazyLock<Profile> = LazyLock::new(|| {
 });
 
 /// The product's own answer surfaces — `mahbot chrome` (one line of JSON), `mahbot audio
-/// transcribe` (one line), `mahbot jobs status` (a whole answer) and every CLI family (prose, from
-/// the CLI registry, so a family added there cannot silently lose this profile). No cap: a per-line
-/// cap would truncate the envelope mid-JSON, head/tail cut it short.
+/// transcribe` (one line) and every CLI family (prose, from the CLI registry, so a family added
+/// there cannot silently lose this profile). No cap: a per-line cap would truncate the envelope
+/// mid-JSON, head/tail cut it short.
 fn product_surface_profile() -> Profile {
     let families = crate::cli::family_words().collect::<Vec<_>>().join("|");
-    Profile::new(&format!(r"^mahbot\s+(?:chrome|audio|jobs|{families})\b"))
+    Profile::new(&format!(r"^mahbot\s+(?:chrome|audio|{families})\b"))
 }
 
 pub(super) static PROFILES: LazyLock<Vec<Profile>> = LazyLock::new(|| {

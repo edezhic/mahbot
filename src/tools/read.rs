@@ -111,12 +111,47 @@ pub(super) struct Ask<'a> {
     pub(super) path: &'a str,
     pub(super) wanted: Wanted,
     pub(super) range: UnitRange,
+    /// The page to draw: a drawing ask, whatever `as` says.
+    pub(super) page: Option<u64>,
+    /// How a produced picture is written back: the format and the pixel size it is resized to.
+    pub(super) format: Option<PictureFormat>,
+    pub(super) size: Option<(u32, u32)>,
+}
+
+/// The picture format a drawing is written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PictureFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl PictureFormat {
+    fn parse(value: &str) -> anyhow::Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "png" => Ok(Self::Png),
+            "jpeg" | "jpg" => Ok(Self::Jpeg),
+            "webp" => Ok(Self::Webp),
+            other => {
+                anyhow::bail!("usage: `format` must be one of png, jpeg, webp — got \"{other}\"")
+            }
+        }
+    }
+
+    const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
 }
 
 /// Parse a call's arguments into an [`Ask`]. `as` is the three-value choice; an unknown value is
 /// refused naming the three. A `limit` of zero is refused here, once.
 pub(super) fn ask_of(args: &serde_json::Value) -> anyhow::Result<Ask<'_>> {
-    let range = UnitRange {
+    let page = super::get_opt_u64(args, "page")?;
+    let mut range = UnitRange {
         start: super::get_opt_u64(args, "offset")?,
         limit: super::get_opt_u64(args, "limit")?,
     };
@@ -126,11 +161,84 @@ pub(super) fn ask_of(args: &serde_json::Value) -> anyhow::Result<Ask<'_>> {
              by file — and at least 1"
         );
     }
+    // A page names a drawing: the one page is both the range and the ask.
+    if let Some(page) = page {
+        anyhow::ensure!(page >= 1, "usage: `page` is 1-based");
+        range = UnitRange {
+            start: Some(page),
+            limit: Some(1),
+        };
+    }
+    let format = super::get_opt_str(args, "format")
+        .map(PictureFormat::parse)
+        .transpose()?;
+    let size = super::get_opt_str(args, "size")
+        .map(parse_size)
+        .transpose()?;
     Ok(Ask {
         path: super::get_str(args, "path")?,
-        wanted: wanted_of(args)?,
+        wanted: if page.is_some() {
+            Wanted::Pictures
+        } else {
+            wanted_of(args)?
+        },
         range,
+        page,
+        format,
+        size,
     })
+}
+
+/// The largest edge a `size` may name, in pixels.
+const MAX_SIZE_EDGE: u32 = 8192;
+
+/// The largest picture a `size` may name, in pixels: 16 MP is still above a 300 dpi A4 page's
+/// 8.7 MP.
+const MAX_SIZE_PIXELS: u32 = 16 * 1024 * 1024;
+
+/// The working set one conversion may reach. `resize_exact` holds the decoded source (four bytes a
+/// pixel), its vertical pass in `f32` (sixteen bytes per source-width × target-height) and the
+/// result (four bytes a target pixel) at once, so the cost is set by the source as much as by the
+/// requested size: a 16 MP picture resized to 16 MP already peaks at ~400 MB. Past this the
+/// conversion refuses before the source is decoded, instead of asking for the allocation.
+const CONVERSION_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+/// The bytes one conversion of `source` to `target` holds at its peak. `resize_exact` samples
+/// vertically first, so its `f32` pass is `source.0` × `target.1`.
+fn conversion_bytes(source: (u32, u32), target: (u32, u32)) -> u64 {
+    let source_pixels = u64::from(source.0) * u64::from(source.1);
+    let pass = u64::from(source.0) * u64::from(target.1);
+    let target_pixels = u64::from(target.0) * u64::from(target.1);
+    source_pixels * 4 + pass * 16 + target_pixels * 4
+}
+
+/// `WxH`, both positive and within the pixel budget.
+fn parse_size(value: &str) -> anyhow::Result<(u32, u32)> {
+    let (width, height) = value
+        .split_once(['x', 'X'])
+        .ok_or_else(|| anyhow::anyhow!("usage: `size` is `<width>x<height>`, e.g. 1200x800"))?;
+    let width: u32 = width
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("usage: `size` width is not a whole number"))?;
+    let height: u32 = height
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("usage: `size` height is not a whole number"))?;
+    anyhow::ensure!(
+        width > 0 && height > 0,
+        "usage: `size` needs a positive width and height"
+    );
+    anyhow::ensure!(
+        width <= MAX_SIZE_EDGE && height <= MAX_SIZE_EDGE,
+        "usage: `size` is capped at {MAX_SIZE_EDGE} pixels in either dimension — {width}x{height} \
+         is over it"
+    );
+    anyhow::ensure!(
+        width.saturating_mul(height) <= MAX_SIZE_PIXELS,
+        "usage: `size` is capped at {} megapixels in total — {width}x{height} is over it",
+        MAX_SIZE_PIXELS / (1024 * 1024)
+    );
+    Ok((width, height))
 }
 
 const AS_CHOICES: &[&str] = &["words", "pictures", "both"];
@@ -780,6 +888,27 @@ async fn page_reading(
     })
 }
 
+/// Write one drawn page into `out_dir` as the picture a reading delivers: the renderer's PNG under
+/// the call's own file name, `source` naming which part of the product drew it.
+async fn page_picture(
+    out_dir: &Path,
+    name: String,
+    bytes: &[u8],
+    source: crate::tools::ImagePayloadSource,
+) -> anyhow::Result<Picture> {
+    ensure_out_dir(out_dir).await?;
+    let path = out_dir.join(name);
+    tokio::fs::write(&path, bytes)
+        .await
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(Picture {
+        path,
+        source,
+        note: None,
+        payload: None,
+    })
+}
+
 /// Draw `requested` — a markup file or an address — into `out_dir` as the picture a reading
 /// delivers. An address is captured in `chrome`'s run tab.
 pub(super) async fn rendered_page(
@@ -790,17 +919,13 @@ pub(super) async fn rendered_page(
     chrome: Option<&Arc<ChromeRunSessions>>,
 ) -> anyhow::Result<Picture> {
     let png = super::render::picture(ws, access, requested, None, chrome).await?;
-    let path = out_dir.join(rendered_name(requested));
-    ensure_out_dir(out_dir).await?;
-    tokio::fs::write(&path, &png)
-        .await
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(Picture {
-        path,
-        source: crate::tools::ImagePayloadSource::Generated,
-        note: None,
-        payload: None,
-    })
+    page_picture(
+        out_dir,
+        rendered_name(requested),
+        &png,
+        crate::tools::ImagePayloadSource::Generated,
+    )
+    .await
 }
 
 fn rendered_name(requested: &str) -> String {
@@ -829,6 +954,16 @@ fn artifact_dir(ws: &Workspace, access: PathAccess) -> PathBuf {
         crate::tools::shell::agent_temp_dir().unwrap_or_else(|| ws.as_path().join("uploads"))
     };
     parent.join(format!("read_{:016x}", rand::random::<u64>()))
+}
+
+/// Hand a call's scratch area to the run when it holds anything — a drawn page or a converted
+/// picture stays readable until the run ends — and remove it when the call wrote nothing.
+async fn keep_scratch(dir: PathBuf) -> PathBuf {
+    if tokio::fs::metadata(&dir).await.is_ok() {
+        crate::tools::shell::record_spill_owner(dir.clone());
+    }
+    let _ = tokio::fs::remove_dir(&dir).await;
+    dir
 }
 
 async fn find_recovery_candidates(ws: &Workspace, path: &str) -> Vec<String> {
@@ -923,6 +1058,22 @@ fn read_parameters_schema(path_desc: &str) -> serde_json::Value {
                 "type": "integer",
                 "description": "How many of the same unit to read; absent reads to the end.",
                 "minimum": 1
+            },
+            "page": {
+                "type": "integer",
+                "description": "Draw this page of a document or a PDF and return it as a picture; a deck's slides are its pages.",
+                "minimum": 1
+            },
+            "format": {
+                "type": "string",
+                "enum": ["png", "jpeg", "webp"],
+                "description": "The format a produced picture is written in (default: png)."
+            },
+            "size": {
+                "type": "string",
+                "description": "Resize a produced picture to `<width>x<height>`: at most 8192 in \
+                                either dimension and 16 megapixels in total, written into the \
+                                call's scratch area, never beside the picture read."
             }
         }),
         &["path"],
@@ -986,7 +1137,7 @@ impl Tool for ReadTool {
         Ok(Self::answer(reading, &ask, &args, None))
     }
 
-    fn side_effects(&self) -> bool {
+    fn side_effects(&self, _args: &serde_json::Value) -> bool {
         // Inspection: the pictures it writes go to a path unique to the call. Two address reads
         // share the run's tab but serialise on its lock.
         false
@@ -1065,22 +1216,29 @@ impl ReadTool {
     /// handed to the run when not, so a named picture stays readable until the run ends.
     async fn read(&self, ws: &Workspace, ask: &Ask<'_>) -> anyhow::Result<(Reading, PathBuf)> {
         let dir = artifact_dir(ws, self.access);
-        let reading = reading(
-            ws,
-            ask,
-            self.access,
-            &self.chrome,
-            &dir,
-            Delivery::Conversation {
-                picture_cap: crate::document::MAX_READ_PICTURES,
-            },
-        )
-        .await;
-        if tokio::fs::metadata(&dir).await.is_ok() {
-            crate::tools::shell::record_spill_owner(dir.clone());
-        }
-        let _ = tokio::fs::remove_dir(&dir).await;
-        Ok((reading?, dir))
+        // A page ask is a drawing: the renderer covers every family a page can be drawn from —
+        // SVG, HTML, an address, a PDF and every Office package — and the page comes back the way
+        // a picture does, written into the call's scratch area and nowhere near the project.
+        let mut reading = if let Some(page) = ask.page {
+            let drawn = drawn_page(ws, self.access, &self.chrome, ask.path, page, &dir).await?;
+            Reading::page_drawn(ask.path, drawn)
+        } else {
+            reading(
+                ws,
+                ask,
+                self.access,
+                &self.chrome,
+                &dir,
+                Delivery::Conversation {
+                    picture_cap: crate::document::MAX_READ_PICTURES,
+                },
+            )
+            .await?
+        };
+        // A conversion lands in the same scratch area, so it is asked for before the area is
+        // handed on: the run reclaims what it holds when it ends.
+        apply_picture_options(&mut reading, ask, &dir).await?;
+        Ok((reading, keep_scratch(dir).await))
     }
 
     /// The text one call answers with: the reading's own text, its notes, the line a retired
@@ -1140,6 +1298,118 @@ impl ReadTool {
             });
         }
     }
+}
+
+/// Draw one page of `requested` into `out_dir`, as the picture a reading delivers.
+pub(super) async fn drawn_page(
+    ws: &Workspace,
+    access: PathAccess,
+    chrome: &Arc<ChromeRunSessions>,
+    requested: &str,
+    page: u64,
+    out_dir: &Path,
+) -> anyhow::Result<Picture> {
+    // An address is drawn as one page and the renderer refuses a page number for it; a file goes
+    // through the renderer's own content classification, which takes the page for the families that
+    // have pages and ignores it for the rest.
+    let page = crate::util::http::address_of(requested)
+        .is_none()
+        .then_some(page);
+    let bytes = super::render::picture(ws, access, requested, page, Some(chrome)).await?;
+    page_picture(
+        out_dir,
+        format!("page_{}.png", page.unwrap_or(1)),
+        &bytes,
+        crate::tools::ImagePayloadSource::Read,
+    )
+    .await
+}
+
+/// Write each produced picture back in the format and size the call asked for, into the call's
+/// scratch area `out_dir` — never beside the picture that was read, which for a file on disk is the
+/// project's own file. A picture that cannot be converted keeps its own file and says so in its
+/// note: the reading is the answer, not the encoding.
+pub(super) async fn apply_picture_options(
+    reading: &mut Reading,
+    ask: &Ask<'_>,
+    out_dir: &Path,
+) -> anyhow::Result<()> {
+    // A format is what a conversion is for; `size` alone writes PNG, the format's default.
+    if ask.format.is_none() && ask.size.is_none() {
+        return Ok(());
+    }
+    let format = ask.format.unwrap_or(PictureFormat::Png);
+    for (index, picture) in reading.pictures.iter_mut().enumerate() {
+        match resize_picture(&picture.path, ask.size, format, out_dir, index).await {
+            Ok(converted) => picture.path = converted,
+            Err(error) => {
+                picture.note = Some(format!(
+                    "The requested {} conversion could not be produced — {error:#} — so the \
+                     picture was kept in its own format.",
+                    format.extension()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The name a conversion takes in the call's scratch area: the source's own stem, numbered by the
+/// picture's place in the reading past the first, so two pictures of one call never share a file.
+fn converted_name(path: &Path, format: PictureFormat, index: usize) -> String {
+    let stem =
+        super::document::sanitize_base(path.file_stem().and_then(|stem| stem.to_str()), "picture");
+    match index {
+        0 => format!("{stem}.{}", format.extension()),
+        index => format!("{stem}_{}.{}", index + 1, format.extension()),
+    }
+}
+
+/// Re-encode `path` in `format`, into the call's scratch area `out_dir` under the source's own
+/// stem, resized to `size` when the call named one. A resize whose working set would exceed
+/// [`CONVERSION_BUDGET_BYTES`] refuses before allocating it. The original is left in place and
+/// untouched; the caller's picture points at the new file.
+async fn resize_picture(
+    path: &Path,
+    size: Option<(u32, u32)>,
+    format: PictureFormat,
+    out_dir: &Path,
+    index: usize,
+) -> anyhow::Result<PathBuf> {
+    let source = path.to_path_buf();
+    let written = out_dir.join(converted_name(path, format, index));
+    ensure_out_dir(out_dir).await?;
+    let target = written.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        // From the header, before the source is decoded: the decode is part of the working set the
+        // budget bounds.
+        if let Some(target) = size {
+            let bytes = conversion_bytes(image::image_dimensions(&source)?, target);
+            anyhow::ensure!(
+                bytes <= CONVERSION_BUDGET_BYTES,
+                "the conversion would hold {} MB at once, over the {} MB a conversion may use",
+                bytes / (1024 * 1024),
+                CONVERSION_BUDGET_BYTES / (1024 * 1024)
+            );
+        }
+        let image = image::open(&source)?;
+        let image = match size {
+            Some((width, height)) => {
+                image.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
+            }
+            None => image,
+        };
+        let encoding = match format {
+            PictureFormat::Png => image::ImageFormat::Png,
+            PictureFormat::Jpeg => image::ImageFormat::Jpeg,
+            PictureFormat::Webp => image::ImageFormat::WebP,
+        };
+        image.save_with_format(&written, encoding)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the picture encoder failed"))??;
+    Ok(target)
 }
 
 /// The payloads a reading's pictures become, and how many could not be encoded — counted, not
@@ -1354,6 +1624,20 @@ mod tests {
     use crate::workspace::test_ws;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    /// `resize_exact` samples vertically first, so the pass that costs is source-width ×
+    /// target-height: the same two sizes are cheap one way round and over budget the other.
+    #[test]
+    fn a_conversion_is_priced_by_its_widest_pass() {
+        assert!(
+            conversion_bytes((8000, 2000), (2000, 8000)) > CONVERSION_BUDGET_BYTES,
+            "a wide source resized to a tall picture is the allocation the budget exists to refuse"
+        );
+        assert!(
+            conversion_bytes((2000, 8000), (8000, 2000)) < CONVERSION_BUDGET_BYTES,
+            "the same two sizes the other way round fit"
+        );
+    }
 
     fn tool() -> ReadTool {
         ReadTool::general()
@@ -1873,12 +2157,186 @@ mod tests {
         let editor = EditTool::confined();
         let edited = editor.execute(
             &ws,
-            json!({ "path": "nofifo.pipe", "old_string": "a", "new_string": "b" }),
+            json!({
+                "action": "replace",
+                "path": "nofifo.pipe",
+                "old_string": "a",
+                "new_string": "b"
+            }),
         );
         let err = edited.await.expect_err("an edit must refuse a channel");
         assert!(
             err.to_string().contains("not a regular file"),
             "the write side must refuse it too: {err}"
+        );
+    }
+
+    /// A page of every document family the engine writes is drawn through `read`, comes back the way
+    /// a picture does, and leaves nothing in the project.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_of_every_document_family_is_drawn_as_a_picture() {
+        let (_dir, ws_path) = temp_workspace(&[]);
+        let ws = Workspace::from_path(&ws_path);
+        let editor = EditTool::confined();
+        let mut produced = Vec::new();
+        for call in [
+            json!({
+                "action": "create", "path": "drawn.docx",
+                "content": [{"type": "heading", "text": "Report", "level": 1},
+                            {"type": "paragraph", "text": "Body text."}],
+            }),
+            json!({
+                "action": "create", "path": "drawn-deck.pptx",
+                "content": [{"type": "heading", "text": "One", "level": 1},
+                            {"type": "paragraph", "text": "First slide."},
+                            {"type": "heading", "text": "Two", "level": 1},
+                            {"type": "paragraph", "text": "Second slide."}],
+            }),
+            json!({
+                "action": "create", "path": "drawn-sheet.xlsx",
+                "sheets": [{"name": "Data", "rows": [["Item", "Qty"], ["Bolts", 12]]}],
+            }),
+        ] {
+            let text = editor
+                .execute(&ws, call)
+                .await
+                .unwrap_or_else(|error| panic!("{error:#}"));
+            let path = text
+                .split("[FILE:")
+                .nth(1)
+                .and_then(|rest| rest.split(']').next())
+                .expect("the create names the file it produced");
+            produced.push(PathBuf::from(path));
+        }
+        for (path, page) in [
+            (&produced[0], 1),
+            (&produced[1], 1),
+            (&produced[1], 2),
+            (&produced[2], 1),
+        ] {
+            let output = tool()
+                .execute_with_payloads(&ws, json!({"path": path.to_string_lossy(), "page": page}))
+                .await
+                .unwrap_or_else(|error| panic!("{} page {page}: {error:#}", path.display()));
+            assert_eq!(
+                output.image_payloads.len(),
+                1,
+                "{} page {page}: the page comes back the way a picture does",
+                path.display()
+            );
+            assert!(
+                !output.text.contains(".png"),
+                "{} page {page}: the reply names no file: {}",
+                path.display(),
+                output.text
+            );
+        }
+        // A drawing writes into the call's own scratch area: the project keeps the three documents
+        // and nothing else.
+        let kept = std::fs::read_dir(ws_path.join("generated"))
+            .expect("the documents folder")
+            .count();
+        assert_eq!(kept, 3, "a drawing adds no file to the project");
+        // A page no document has is refused with the count.
+        let error = tool()
+            .execute(
+                &ws,
+                json!({"path": produced[1].to_string_lossy(), "page": 9}),
+            )
+            .await
+            .expect_err("a deck has no ninth slide");
+        assert!(error.to_string().contains("no page 9"), "got: {error}");
+    }
+
+    /// A `format`/`size` conversion is the call's own artifact: the project's picture is left byte
+    /// for byte as it was, and the converted copy is written into the call's scratch area — the
+    /// workspace's `uploads/read_<hex>/` for a confined read, the temp area for a wider one.
+    #[tokio::test]
+    async fn a_picture_conversion_leaves_the_project_file_untouched() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([12, 34, 56, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode the fixture picture");
+        let (_dir, ws_path) =
+            crate::util::test::temp_workspace_path(&[("photo.png", png.get_ref().as_slice())]);
+        let ws = Workspace::from_path(&ws_path);
+        let source = ws_path.join("photo.png");
+        let before = std::fs::read(&source).expect("the picture read");
+
+        // A confined read writes its artifacts where it can reach them, under its own `uploads/`.
+        let guest = ReadTool::new(
+            PathAccess::Workspace,
+            Arc::new(ChromeRunSessions::default()),
+        );
+        let output = guest
+            .execute_with_payloads(
+                &ws,
+                json!({"path": "photo.png", "format": "jpeg", "size": "20x15"}),
+            )
+            .await
+            .expect("the picture converts");
+        assert_eq!(
+            output.image_payloads.len(),
+            1,
+            "the converted picture is the one delivered"
+        );
+        let converted = PathBuf::from(&output.image_payloads[0].path);
+        assert_ne!(converted, source, "the conversion is a file of its own");
+        assert!(
+            crate::util::is_within(&converted, &ws.as_path().join("uploads")),
+            "the conversion lands in the call's scratch area: {}",
+            converted.display()
+        );
+        assert_eq!(
+            image::image_dimensions(&converted).expect("the converted picture"),
+            (20, 15),
+            "the size asked for is the size written"
+        );
+
+        // `size` alone writes PNG, the format's default, into the temp area this call owns.
+        let output = tool()
+            .execute_with_payloads(&ws, json!({"path": "photo.png", "size": "20x15"}))
+            .await
+            .expect("the picture resizes");
+        let resized = PathBuf::from(&output.image_payloads[0].path);
+        assert_ne!(resized, source, "the resize is a file of its own");
+        assert!(
+            !crate::util::is_within(&resized, &ws_path),
+            "a conversion never lands in the project: {}",
+            resized.display()
+        );
+
+        assert_eq!(
+            std::fs::read(&source).expect("the picture is still there"),
+            before,
+            "the project's own picture is not written"
+        );
+        let beside: Vec<String> = std::fs::read_dir(&ws_path)
+            .expect("the workspace")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "photo.png" && name != "uploads")
+            .collect();
+        assert!(
+            beside.is_empty(),
+            "nothing is written beside the picture: {beside:?}"
+        );
+    }
+
+    /// A `size` past the pixel budget is refused before any decode: a conversion holds whole
+    /// buffers, so an unbounded ask would take the process with it.
+    #[test]
+    fn a_size_past_the_pixel_budget_is_refused_naming_the_cap() {
+        let edge = parse_size("8193x10").expect_err("an edge past the cap is refused");
+        assert!(edge.to_string().contains("8192"), "{edge}");
+        assert!(edge.to_string().starts_with("usage:"), "{edge}");
+        let pixels = parse_size("8000x8000").expect_err("a picture past the budget is refused");
+        assert!(pixels.to_string().contains("16 megapixels"), "{pixels}");
+        assert!(parse_size("0x10").is_err(), "a zero edge is refused");
+        assert_eq!(
+            parse_size("8192x2048").expect("within both caps"),
+            (8192, 2048)
         );
     }
 }

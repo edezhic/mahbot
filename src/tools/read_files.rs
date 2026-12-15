@@ -50,15 +50,42 @@ async fn write_reading(
     folder: &Path,
     chrome: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
 ) -> anyhow::Result<crate::tools::ToolAnswer> {
-    let reading = super::read::reading(
-        ws,
-        ask,
-        crate::tools::path::PathAccess::Unrestricted,
-        chrome,
-        folder,
-        super::read::Delivery::Files,
-    )
-    .await?;
+    // A page is drawn into a scratch folder, never the caller's: `delivered` copies the PNG in when
+    // no conversion was asked, and `apply_picture_options` writes the converted file into `folder`,
+    // so a `--page --format jpeg` ask leaves only the delivered `.jpg` there. `_scratch` is held to
+    // the end of the function for that copy.
+    let (mut reading, _scratch) = match ask.page {
+        Some(page) => {
+            let scratch = tempfile::TempDir::new()
+                .map_err(|e| anyhow::anyhow!("io: cannot create a scratch folder: {e}"))?;
+            let reading = super::read::Reading::page_drawn(
+                ask.path,
+                super::read::drawn_page(
+                    ws,
+                    crate::tools::path::PathAccess::Unrestricted,
+                    chrome,
+                    ask.path,
+                    page,
+                    scratch.path(),
+                )
+                .await?,
+            );
+            (reading, Some(scratch))
+        }
+        None => (
+            super::read::reading(
+                ws,
+                ask,
+                crate::tools::path::PathAccess::Unrestricted,
+                chrome,
+                folder,
+                super::read::Delivery::Files,
+            )
+            .await?,
+            None,
+        ),
+    };
+    super::read::apply_picture_options(&mut reading, ask, folder).await?;
 
     let mut produced: Vec<PathBuf> = Vec::new();
     if text_is_deliverable(&reading, ask.wanted) {
@@ -216,6 +243,9 @@ impl TurnReader {
                 start: None,
                 limit: None,
             },
+            page: None,
+            format: None,
+            size: None,
         };
         let reading = super::read::reading(
             ws,

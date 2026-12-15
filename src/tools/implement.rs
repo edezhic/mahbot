@@ -1,5 +1,5 @@
-//! The durable single-worker round body (`run_implement_with_job`): the worker sub-agent a `send`
-//! `worker` call dispatches, with full shell/read/edit/search access. The tool half lives in
+//! The durable single-worker round body (`run_implement_with_job`): the worker sub-agent a
+//! `dispatch` `worker` call starts, with full shell/read/edit/search access. The tool half lives in
 //! [`crate::tools::send`]; the jobs-row kind stays `implement`.
 
 use crate::agent::run_agent;
@@ -54,122 +54,6 @@ pub(crate) async fn spawn_implement_rows(
     )
     .await?;
     Ok(worker_agent_id)
-}
-
-struct RoundCaller<'a> {
-    job_id: &'a str,
-    caller_role: Role,
-    user_name: &'a str,
-    channel: &'a str,
-    chain: Option<&'a crate::launch::Chain>,
-    extract: Option<&'a crate::extract::Extract>,
-    /// The caller asked for no delivery — durable on the row, so a resume delivers nothing either.
-    suppressed: bool,
-}
-
-/// The COMMAND LINE's handover of a worker round.
-///
-/// The command line is gone the moment `spawn_dispatch` returns, so the durable rows are written
-/// FIRST (awaited) and the round then runs as a RESUME of its own rows — exactly the round a crash
-/// between the two would have started at the next boot, so a restart neither loses the handover nor
-/// repeats it. `Err` means nothing was dispatched; `Ok` is the id its acknowledgement names.
-pub(crate) async fn hand_over_worker_round(
-    delivery: &Workspace,
-    place: Option<&Workspace>,
-    task: &str,
-    caller_role: Role,
-    job_id: &str,
-    extract: Option<&crate::extract::Extract>,
-    suppressed: bool,
-) -> anyhow::Result<Option<String>> {
-    let user_name = crate::agent::tool_user_name();
-    let channel = crate::agent::tool_channel();
-    hand_over_round(
-        delivery,
-        place,
-        task,
-        RoundCaller {
-            job_id,
-            caller_role,
-            user_name: &user_name,
-            channel: &channel,
-            chain: None,
-            extract,
-            suppressed,
-        },
-    )
-    .await
-}
-
-/// A step runs outside any agent turn, so there are no task-locals; its record id is deterministic,
-/// and the chain's own record was opened where the chain started.
-pub(crate) async fn hand_over_chain_round(
-    origin: &Workspace,
-    place: Option<&Workspace>,
-    message: &str,
-    chain: &crate::launch::Chain,
-) -> anyhow::Result<()> {
-    hand_over_round(
-        origin,
-        place,
-        message,
-        RoundCaller {
-            job_id: &crate::launch::record_id(&chain.id, chain.step),
-            caller_role: Role::Assistant,
-            user_name: &chain.user,
-            channel: &chain.channel,
-            chain: Some(chain),
-            // A chain step's schema travels on the step itself.
-            extract: None,
-            // Only the chain's final answer is ever suppressed; a step runs and hands on.
-            suppressed: false,
-        },
-    )
-    .await
-    .map(|_| ())
-}
-
-/// The rows are written FIRST — the hand-off exists before anything runs.
-async fn hand_over_round(
-    delivery: &Workspace,
-    place: Option<&Workspace>,
-    task: &str,
-    caller: RoundCaller<'_>,
-) -> anyhow::Result<Option<String>> {
-    let exec = place.unwrap_or(delivery);
-    let args = crate::tools::CoreJobArgs {
-        job_id: caller.job_id,
-        caller_role: caller.caller_role,
-        user_name: caller.user_name,
-        channel: caller.channel,
-        spawn: Some(crate::tools::SpawnRecord {
-            delivery_name: &delivery.name,
-            exec_dir: place.map(|ws| ws.path.as_str()),
-            custom_launch: None,
-            suppressed: caller.suppressed,
-        }),
-        // No agent session behind the caller: no session pin, and the write is not a caller's
-        // retry.
-        caller_agent_id: None,
-        fail_on_checkpoint_error: false,
-        chain: caller.chain,
-        extract: caller.extract,
-    };
-    spawn_implement_rows(exec, task, &args).await?;
-
-    // The rows are down and the round not yet spawned: its record is the row itself, written
-    // `launched` above. Only a caller's own id is its to hold — a chain step's record belongs to
-    // the chain.
-    let opened = caller.chain.is_none();
-
-    // Run as a RESUME, so a restart landing between the two starts the very round this call
-    // promised.
-    crate::tools::SyncDurableCore::Worker.spawn_resume_round(
-        caller.job_id.to_string(),
-        delivery.clone(),
-        place.map(|ws| ws.path.clone()),
-    );
-    Ok(opened.then(|| caller.job_id.to_string()))
 }
 
 /// A resume (`spawn: None`) reuses the stored roster — ids are never regenerated, or the PK would
@@ -415,6 +299,47 @@ mod tests {
         assert_eq!(payload.content, "WORKER_RESPONSE");
     }
 
+    /// Drive one durable worker round the way production does: the fresh round through
+    /// [`run_implement_with_job`], its answer's delivery through the resume — the durable hand-over
+    /// a worker round has, and the only place the round's `extract` schema and its cancel signal are
+    /// consulted. Spawned so a test can stop it mid-flight.
+    fn spawn_round(
+        ws: &Workspace,
+        caller: &str,
+        job_id: &str,
+        extract: Option<crate::extract::Extract>,
+    ) -> tokio::task::JoinHandle<()> {
+        let ws = ws.clone();
+        let job_id = job_id.to_string();
+        let caller = caller.to_string();
+        tokio::spawn(async move {
+            let args = crate::tools::CoreJobArgs {
+                job_id: &job_id,
+                caller_role: Role::Assistant,
+                user_name: crate::users::ADMIN_USER_NAME,
+                channel: "gui",
+                spawn: Some(crate::tools::SpawnRecord {
+                    delivery_name: &ws.name,
+                    exec_dir: None,
+                    custom_launch: None,
+                    suppressed: false,
+                }),
+                caller_agent_id: Some(&caller),
+                fail_on_checkpoint_error: true,
+                chain: None,
+                extract: extract.as_ref(),
+            };
+            let outcome = run_implement_with_job(&ws, "do the work", args)
+                .await
+                .expect("the round runs");
+            assert!(
+                matches!(outcome, crate::tools::SyncCoreOutcome::Terminal(Ok(_))),
+                "the round answers before its delivery"
+            );
+            resume_implement_round(&job_id, &ws, None).await;
+        })
+    }
+
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_stop_during_the_transformation_delivers_nothing() {
@@ -448,52 +373,31 @@ mod tests {
         );
         let mut rx = crate::agent::message_router::register_agent(&caller);
 
-        crate::agent::CURRENT_TOOL_USER_NAME
-            .scope(crate::users::ADMIN_USER_NAME.to_string(), async {
-                crate::agent::CURRENT_TOOL_CHANNEL
-                    .scope("gui".to_string(), async {
-                        crate::tools::SyncDurableCore::Worker.spawn_dispatch(
-                            &ws,
-                            None,
-                            "do the work",
-                            Role::Assistant,
-                            stopped.to_string(),
-                            Some(schema()),
-                        );
-                        // The transformation is in flight: stop the round, then let it finish.
-                        wait_for_calls(&fake, 2).await;
-                        crate::stop::fire(stopped);
-                        gate.notify_one();
-                        assert!(
-                            tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-                                .await
-                                .is_err(),
-                            "a stopped round delivers nothing"
-                        );
+        let round = spawn_round(&ws, &caller, stopped, Some(schema()));
+        // The transformation is in flight: stop the round, then let it finish.
+        wait_for_calls(&fake, 2).await;
+        crate::stop::fire(stopped);
+        gate.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .is_err(),
+            "a stopped round delivers nothing"
+        );
+        round.await.expect("the stopped round finishes");
 
-                        // The control: the same dispatch, nobody stopping it, delivers its JSON.
-                        crate::tools::SyncDurableCore::Worker.spawn_dispatch(
-                            &ws,
-                            None,
-                            "do the work",
-                            Role::Assistant,
-                            "worker_extract_delivered".to_string(),
-                            Some(schema()),
-                        );
-                        let delivered =
-                            tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-                                .await
-                                .expect("the round's answer is delivered")
-                                .expect("the envelope");
-                        assert!(
-                            delivered.content.contains(r#"{"ok":true}"#),
-                            "{}",
-                            delivered.content
-                        );
-                    })
-                    .await;
-            })
-            .await;
+        // The control: the same round, nobody stopping it, delivers its JSON.
+        let round = spawn_round(&ws, &caller, "worker_extract_delivered", Some(schema()));
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the round's answer is delivered")
+            .expect("the envelope");
+        assert!(
+            delivered.content.contains(r#"{"ok":true}"#),
+            "{}",
+            delivered.content
+        );
+        round.await.expect("the delivered round finishes");
         crate::agent::message_router::unregister_agent(&caller);
     }
 

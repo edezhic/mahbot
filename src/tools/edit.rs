@@ -1,26 +1,55 @@
-//! The `edit` tool: replaces a string in an existing file, or creates one when no `old_string`
-//! anchor is given, within the caller's path access.
+//! The `edit` tool: everything that writes — plain text and documents — within the caller's path
+//! access.
+//!
+//! Fourteen actions. `create` and `replace` write plain text, and `create` produces a document when
+//! the target names one. The rest are the document actions (`fill_template`, the three Office
+//! editors and every PDF operation), whose structural vocabulary — runs, cells, sheets, slides,
+//! pages, ranges, metadata and the output name — stays their own.
+//!
+//! One replacement vocabulary everywhere a string is found: `old_string`/`new_string` with a single
+//! `multiple` flag. A replacement must match exactly once unless `multiple` is set; any other count
+//! refuses instead of replacing everything. Text counts the spans it splices; a document counts
+//! what the writing side produced by probing the same edit into a scratch copy, so neither is a
+//! guess over extracted text. Where a document's count cannot be established the call refuses.
+//!
+//! `create` never overwrites: an existing text file is refused, and a produced document gets a
+//! suffix. `replace` edits its target in place. A document action produces a new file and never
+//! touches its input.
 
+use super::document::{ACTIONS as DOCUMENT_ACTIONS, DocumentTool};
 use super::path::PathAccess;
+use crate::tools::ToolAnswer;
 use crate::{Tool, Workspace};
 use anyhow::Result;
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
-/// Edit a file by replacing a string match with new content.
-///
-/// Write mode (`old_string` omitted or empty) creates the file with `new_string` and refuses to
-/// overwrite. Edit mode replaces `old_string` in an existing file: `\r\n` and `\n` are
-/// interchangeable when matching, and the written text takes the ending of the file around the
-/// match, so an edit introduces none the file did not have. Matching is semi-insensitive to
-/// whitespace outside string literals for code files (.rs, .js, .ts, .c, .go, …). `old_string` must
-/// match exactly once unless `multiple` is set; an empty `new_string` deletes.
-///
-/// Where the write may land is `access`, fixed with the role's toolset: a pipeline role and a guest
-/// Assistant write inside their workspace, the admin Assistant anywhere the shell could.
+/// The fourteen actions, in the schema's order.
+pub(crate) const ACTIONS: [&str; 14] = [
+    "create",
+    "replace",
+    "fill_template",
+    "docx_edit",
+    "xlsx_edit",
+    "pptx_edit",
+    "pdf_merge",
+    "pdf_split",
+    "pdf_rotate",
+    "pdf_crop",
+    "pdf_resize",
+    "pdf_text",
+    "pdf_image",
+    "pdf_form_fill",
+];
+
+/// The one marker a probe writes so the count comes from the produced file, never from a reading of
+/// the input.
+const PROBE_MARKER: &str = "MAHBOTPROBE";
+
+/// Edit a file by replacing a string match with new content, or produce a document.
 pub struct EditTool {
     access: PathAccess,
 }
@@ -35,6 +64,28 @@ impl EditTool {
     pub fn confined() -> Self {
         Self::new(PathAccess::Workspace)
     }
+
+    fn document(&self) -> DocumentTool {
+        DocumentTool::new(self.access)
+    }
+}
+
+/// Extensions that name a document the engine cannot produce: a `create` at one of them refuses
+/// rather than handing back a plain-text file under a document's name.
+const FOREIGN_DOCUMENT_EXTENSIONS: &[&str] = &[
+    "doc", "docm", "dot", "dotm", "dotx", "xls", "xlsm", "xlt", "xltx", "ppt", "pptm", "pot",
+    "potx",
+];
+
+/// Whether a path names a document the engine produces.
+fn document_extension(path: &str) -> Option<&'static str> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase();
+    ["docx", "xlsx", "pptx", "pdf"]
+        .into_iter()
+        .find(|known| *known == extension)
 }
 
 #[async_trait]
@@ -43,60 +94,485 @@ impl Tool for EditTool {
         "edit"
     }
 
+    /// Advertises the `[FILE:…]` marker kind: a produced document must name it to be delivered.
+    fn media_marker(&self) -> Option<&'static str> {
+        Some(super::document::FILE_MARKER)
+    }
+
+    /// A reply can carry many markers (`pdf_split` lists one per range): never truncated.
+    fn preserve_full_output(&self) -> bool {
+        true
+    }
+
     /// The shared prompt skeleton with this write's path policy in, so the two cannot drift.
     fn description(&self) -> String {
         let path_policy = crate::prompt::load_prompt(match self.access {
             PathAccess::Unrestricted => "tool/edit_paths_admin.md",
             PathAccess::Workspace | PathAccess::Allowlisted => "tool/edit_paths_workspace.md",
         });
+        let input_location = self.document().input_location();
+        let input_mb = super::document::megabytes(crate::util::FILE_MAX_BYTES).to_string();
         crate::tools::tool_reference::standing(
             self.name(),
             &crate::prompt::substitute(
                 &crate::prompt::load_prompt("tool/edit.md"),
-                &[("{{path_policy}}", &path_policy)],
+                &[
+                    ("{{path_policy}}", &path_policy),
+                    ("{{input_location}}", input_location),
+                    ("{{input_mb}}", &input_mb),
+                ],
             ),
         )
     }
 
-    fn parameters_schema(&self) -> serde_json::Value {
-        super::tool_params_schema(
-            &json!({
-                "path": {
+    fn parameters_schema(&self) -> Value {
+        let mut schema = DocumentTool::parameters_schema();
+        let replacement = json!({
+            "old_string": {
+                "type": "string",
+                "description": "The text to find; it must match exactly once unless `multiple` is set."
+            },
+            "new_string": {
+                "type": "string",
+                "description": "The replacement text; empty deletes."
+            },
+            "multiple": {
+                "type": "boolean",
+                "description": "Replace every occurrence (default: false).",
+                "default": false
+            }
+        });
+        if let Some(properties) = schema["properties"].as_object_mut() {
+            properties.insert("path".to_string(), json!({
+                "type": "string",
+                "description": "The input to work on, or the file to create — a bare name lands in the documents folder."
+            }));
+            // `create` reads this one field for both faces: a string is a text file's whole
+            // content, an array is a document's blocks. `path`'s extension says which.
+            properties.insert("content".to_string(), json!({
+                "type": ["string", "array"],
+                "description": "(create) A text file's whole content as a string, or a document's blocks as an array."
+            }));
+            // The output name belongs to the document actions; `create` names its file by `path`.
+            if let Some(file_name) = properties.get_mut("file_name") {
+                *file_name = json!({
                     "type": "string",
-                    "description": "Path to the file."
-                },
-                "old_string": {
-                    "type": "string",
-                    "description": "Omit or leave empty to create; otherwise the text to replace."
-                },
-                "new_string": {
-                    "type": "string",
-                    "description": "Content when creating, or the replacement text (empty deletes)."
-                },
-                "multiple": {
-                    "type": "boolean",
-                    "description": "Replace every occurrence of `old_string` (default: false).",
-                    "default": false
-                }
-            }),
-            &["path", "new_string"],
-        )
-    }
-
-    async fn execute(&self, ws: &Workspace, args: serde_json::Value) -> Result<String> {
-        let path = super::get_str(&args, "path")?.to_string();
-        let new_string = super::get_str(&args, "new_string")?;
-        let old_string = super::get_opt_str(&args, "old_string");
-
-        match old_string {
-            None | Some("") => self.execute_write(ws, &path, new_string).await,
-            Some(old) => {
-                let multiple = super::get_bool(&args, "multiple", false)?;
-                self.execute_edit(ws, &path, old, new_string, multiple)
-                    .await
+                    "description": "(document actions) The name of the produced file; `create` takes its name from `path`."
+                });
             }
         }
+        if let Some(entries) = schema["properties"]["action"]["oneOf"].as_array_mut() {
+            for entry in entries.iter_mut() {
+                let Some(properties) = entry["properties"].as_object_mut() else {
+                    continue;
+                };
+                if let Some(create) = properties.get_mut("create") {
+                    create["properties"]["path"] = json!({
+                        "type": "string",
+                        "description": "The file to write: a text file, or the document to produce — a path, or a bare name under the documents folder; a name already taken gets a suffix."
+                    });
+                    // The action's own `content` is the document blocks; a text file's content is
+                    // the same field as a string, so both spellings are expressible here.
+                    let blocks = create["properties"]["content"].clone();
+                    create["properties"]["content"] = json!({
+                        "oneOf": [
+                            {
+                                "type": "string",
+                                "description": "A text file's whole content."
+                            },
+                            blocks
+                        ],
+                        "description": "A text file's whole content as a string, or a document's blocks as an array."
+                    });
+                    // The target's own extension says which family is written, so a `format`
+                    // argument could only contradict the path it was given.
+                    if let Some(fields) = create["properties"].as_object_mut() {
+                        fields.remove("format");
+                    }
+                    create["required"] = json!(["path"]);
+                    create["description"] = json!(
+                        "Write a new file at `path`: a text file with `content` as a string, or a docx/pptx/pdf document from `content` blocks, or an xlsx workbook from `sheets` — the path's extension says which."
+                    );
+                }
+                if (properties.contains_key("docx_edit") || properties.contains_key("pptx_edit"))
+                    && let Some(replacement) = replacement.as_object()
+                    && let Some(edit) = properties.iter_mut().find_map(|(name, value)| {
+                        matches!(name.as_str(), "docx_edit" | "pptx_edit").then_some(value)
+                    })
+                    && let Some(fields) = edit["properties"].as_object_mut()
+                {
+                    fields.extend(replacement.clone());
+                }
+                // A top-level replacement on a deck names its slide; on a document it need not.
+                if let Some(edit) = properties.get_mut("pptx_edit")
+                    && let Some(fields) = edit["properties"].as_object_mut()
+                {
+                    fields.insert(
+                        "slide".to_string(),
+                        json!({
+                            "type": "integer",
+                            "description": "The slide the replacement is on, 1-based."
+                        }),
+                    );
+                }
+            }
+            entries.push(super::action_entry_schema(
+                "replace",
+                "Edit a text file in place, replacing a string that matches exactly once unless `multiple` is set.",
+                &["path", "old_string", "new_string"],
+                &json!({
+                    "path": {"type": "string", "description": "The text file to edit in place."},
+                    "old_string": {"type": "string", "description": "The text to find; exactly once unless `multiple` is set."},
+                    "new_string": {"type": "string", "description": "The replacement text; empty deletes."},
+                    "multiple": {"type": "boolean", "default": false, "description": "Replace every occurrence."}
+                }),
+            ));
+        }
+        schema["properties"]["action"]["description"] = json!(
+            "`create` writes a text file or produces a document; `replace` edits a text file in place; every other action is a document operation."
+        );
+        schema
     }
+
+    async fn execute(&self, ws: &Workspace, args: Value) -> Result<String> {
+        Ok(self.execute_answer(ws, args).await?.text)
+    }
+
+    async fn execute_answer(&self, ws: &Workspace, args: Value) -> Result<ToolAnswer> {
+        // The schema advertises `oneOf` entries keyed by action, so the nested spelling must reach
+        // the dispatch as the flat call every action reads.
+        let args = super::flatten_action(&args)?;
+        let action = super::get_str(&args, "action")?.trim().to_string();
+        match action.as_str() {
+            "create" => self.create(ws, &args).await,
+            "replace" => self.replace(ws, &args).await,
+            other if DOCUMENT_ACTIONS.contains(&other) => self.document_action(ws, &args).await,
+            other => Err(super::refuse_choice("action", other, &ACTIONS)),
+        }
+    }
+}
+
+impl EditTool {
+    /// `create` — a text file at the given path, or a document at the given path (or under the
+    /// documents folder when only a name is given). Never overwrites.
+    async fn create(&self, ws: &Workspace, args: &Value) -> Result<ToolAnswer> {
+        let path = super::get_str(args, "path")?.trim();
+        anyhow::ensure!(
+            !path.is_empty(),
+            "usage: `path` must name the file to create"
+        );
+        // The target's own name is what is created, so an output name stated beside it could only
+        // be discarded.
+        anyhow::ensure!(
+            super::get_opt_str(args, "file_name").is_none_or(|name| name.trim().is_empty()),
+            "usage: `create` takes its name from `path` — `file_name` belongs to the document \
+             actions"
+        );
+        let Some(extension) = document_extension(path) else {
+            if FOREIGN_DOCUMENT_EXTENSIONS.iter().any(|foreign| {
+                Path::new(path)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case(foreign))
+            }) {
+                anyhow::bail!(
+                    "usage: `{path}` names a document this product cannot produce — name a \
+                     .docx, .xlsx, .pptx or .pdf, or a text file with its own extension"
+                );
+            }
+            let content = super::get_opt_str(args, "content")
+                .or_else(|| super::get_opt_str(args, "new_string"))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("usage: `create` needs `content` for a text file")
+                })?;
+            return Ok(ToolAnswer::done(
+                self.execute_write(ws, path, content).await?,
+            ));
+        };
+        // A document: the produced name is the target's stem, and its directory the target's own
+        // (or the tool's documents folder for a bare name).
+        let target = Path::new(path);
+        let stem = target
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("document");
+        let mut call = args.clone();
+        let object = call
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("usage: the call must be an object"))?;
+        object.insert("file_name".to_string(), json!(stem));
+        // The target's own extension decides the format and the produced name; a `format` the call
+        // still carries would silently rename what it asked for.
+        object.insert("format".to_string(), json!(extension));
+        object.remove("path");
+        // A bare name lands in the documents folder; a path names its own directory, resolved
+        // under the caller's access and created when it is not there yet.
+        let output = if target
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty())
+        {
+            let resolved =
+                super::path::resolve_write_target(ws.as_path(), path, true, self.access).await?;
+            resolved.parent().map_or_else(
+                || super::output_directory(ws, super::GENERATED_DIR),
+                std::path::Path::to_path_buf,
+            )
+        } else {
+            super::output_directory(ws, super::GENERATED_DIR)
+        };
+        tokio::fs::create_dir_all(&output)
+            .await
+            .map_err(|e| anyhow::anyhow!("io: cannot create {}: {e}", output.display()))?;
+        crate::agent::CURRENT_TOOL_OUTPUT_DIR
+            .scope(Some(output), async {
+                self.document().execute_answer(ws, call).await
+            })
+            .await
+    }
+
+    /// `replace` — a text file edited in place.
+    async fn replace(&self, ws: &Workspace, args: &Value) -> Result<ToolAnswer> {
+        let path = super::get_str(args, "path")?;
+        let old = super::get_str(args, "old_string")?;
+        let new = super::get_str(args, "new_string")?;
+        let multiple = super::get_bool(args, "multiple", false)?;
+        Ok(ToolAnswer::done(
+            self.execute_edit(ws, path, old, new, multiple).await?,
+        ))
+    }
+
+    /// A document action, with the one replacement vocabulary normalized into the engine's own
+    /// `edits` and the exact-one rule enforced from a probe write.
+    async fn document_action(&self, ws: &Workspace, args: &Value) -> Result<ToolAnswer> {
+        let action = super::get_str(args, "action")?.to_string();
+        let mut call = args.clone();
+        if matches!(action.as_str(), "docx_edit" | "pptx_edit") {
+            self.normalize_replacement(ws, &action, args, &mut call)
+                .await?;
+        }
+        self.document().execute_answer(ws, call).await
+    }
+
+    /// Move the tool's one replacement vocabulary into the engine's `edits`, and hold every edit
+    /// that changes text to the exact-one rule — in order, against the state the engine will see,
+    /// so an edit is counted after the ones before it have been applied.
+    #[expect(clippy::too_many_lines)] // the vocabulary, the exact-one rule and the probe writes meet here
+    async fn normalize_replacement(
+        &self,
+        ws: &Workspace,
+        action: &str,
+        args: &Value,
+        call: &mut Value,
+    ) -> Result<()> {
+        let mut edits: Vec<(Value, bool)> = call
+            .get("edits")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|edit| {
+                        let multiple = edit
+                            .get("multiple")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        (edit.clone(), multiple)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(old) = super::get_opt_str(args, "old_string").filter(|old| !old.is_empty()) {
+            let new = super::get_opt_str(args, "new_string").unwrap_or_default();
+            // `multiple` is the same one vocabulary as the strings: it decides whether the find
+            // must be unique, and never enters the engine's edit.
+            let multiple = super::get_opt_bool(args, "multiple")?.unwrap_or(false);
+            let mut edit = json!({
+                "op": "replace_text",
+                "find": old,
+                "replace": new,
+            });
+            if let Some(slide) = super::get_opt_u64(args, "slide")? {
+                edit["slide"] = json!(slide);
+            }
+            edits.push((edit, multiple));
+        }
+        if edits.is_empty() {
+            return Ok(());
+        }
+        // Every count is taken from, and every edit applied to, a scratch copy of the input: the
+        // engine applies the list sequentially, so a later count must see the earlier edits.
+        let input = super::path::resolve_read_target(
+            ws.as_path(),
+            super::get_str(args, "path")?,
+            self.access,
+        )
+        .await?;
+        let scratch = tempfile::tempdir()
+            .map_err(|e| anyhow::anyhow!("io: cannot create a scratch folder: {e}"))?;
+        let mut state = input;
+        let last = edits.len() - 1;
+        for (index, (edit, multiple)) in edits.iter_mut().enumerate() {
+            if let Some(op) = edit.get("op").and_then(Value::as_str).map(str::to_string)
+                && super::document::edit_takes_find(action, &op)
+            {
+                let replaces = matches!(op.as_str(), "replace_text" | "replace_notes");
+                let old = edit
+                    .get("old_string")
+                    .or_else(|| edit.get("find"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .filter(|old| !old.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("usage: `{op}` needs `old_string`, the text to find")
+                    })?;
+                anyhow::ensure!(
+                    replaces || edit.get("new_string").is_none(),
+                    "usage: `{op}` does not replace the text it finds, so it takes no `new_string`"
+                );
+                let new = edit
+                    .get("new_string")
+                    .or_else(|| edit.get("replace"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if !*multiple && super::document::edit_finds_each_occurrence(&op) {
+                    let count = Self::count_replacements(
+                        &state,
+                        scratch.path(),
+                        action,
+                        &op,
+                        &old,
+                        edit.get("slide").cloned(),
+                    )
+                    .await?;
+                    anyhow::ensure!(
+                        count == 1,
+                        "`old_string` matches {count} times; it must match exactly once (or pass \
+                         `multiple` to change every occurrence)"
+                    );
+                }
+                edit["find"] = json!(old);
+                if replaces {
+                    edit["replace"] = json!(new);
+                }
+                if let Some(object) = edit.as_object_mut() {
+                    for key in ["old_string", "new_string", "multiple"] {
+                        object.remove(key);
+                    }
+                }
+            }
+            // What this edit leaves is the next one's input.
+            if index < last {
+                state = Self::run_edit(&state, scratch.path(), action, edit).await?;
+            }
+        }
+        call["edits"] = Value::Array(edits.into_iter().map(|(edit, _)| edit).collect());
+        // The engine's own contract refuses an argument an action does not declare, so the
+        // replacement vocabulary is this tool's alone and leaves the call here.
+        if let Some(object) = call.as_object_mut() {
+            for key in ["old_string", "new_string", "multiple", "slide"] {
+                object.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    /// How many times the writing side replaces `old_string`: the counting op is run into a scratch
+    /// copy with a unique marker, and the marker is counted in the file that run produced.
+    async fn count_replacements(
+        input: &std::path::Path,
+        scratch: &std::path::Path,
+        action: &str,
+        op: &str,
+        old_string: &str,
+        slide: Option<Value>,
+    ) -> Result<usize> {
+        let marker = format!("{PROBE_MARKER}{}", rand::random::<u64>());
+        let mut edit = json!({
+            "op": super::document::edit_counting_op(op),
+            "find": old_string,
+            "replace": marker,
+        });
+        if let Some(slide) = slide {
+            edit["slide"] = slide;
+        }
+        let produced = Self::run_edit(input, scratch, action, &edit).await?;
+        tokio::task::spawn_blocking(move || count_in_parts(&produced, &marker))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "cannot establish how many times old_string occurs — the counting pass failed"
+                )
+            })?
+    }
+
+    /// Run one edit into the scratch folder, returning the file it produced.
+    async fn run_edit(
+        input: &std::path::Path,
+        scratch: &std::path::Path,
+        action: &str,
+        edit: &Value,
+    ) -> Result<std::path::PathBuf> {
+        let request = document_engine::operation::Request {
+            operation: action.to_string(),
+            values: serde_json::Map::from_iter([
+                ("input".to_string(), json!(input.to_string_lossy())),
+                ("edits".to_string(), json!([edit])),
+            ]),
+            destination: document_engine::operation::Destination {
+                directory: scratch.to_path_buf(),
+                base_name: format!("probe-{}", rand::random::<u64>()),
+            },
+        };
+        let outcome =
+            tokio::task::spawn_blocking(move || document_engine::operation::execute(&request))
+                .await
+                .map_err(|_| anyhow::anyhow!("the document engine failed on the scratch copy"))?;
+        if let Some(failure) = outcome.failure {
+            anyhow::bail!(
+                "{}{}",
+                if failure.is_usage() { "usage: " } else { "" },
+                failure.reason
+            );
+        }
+        outcome.outputs.into_iter().next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot establish how many times old_string occurs — the writing side produced \
+                 nothing to count"
+            )
+        })
+    }
+}
+
+/// How many times `marker` appears in the produced document's own parts: what the writer wrote,
+/// never a reading of the text, which can show fewer copies than the file holds. A file that is not
+/// a package of XML parts has no count, and the call refuses.
+fn count_in_parts(produced: &std::path::Path, marker: &str) -> Result<usize> {
+    let file = std::fs::File::open(produced)
+        .map_err(|e| anyhow::anyhow!("cannot establish how many times old_string occurs: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot establish how many times old_string occurs — the produced file could not be \
+             read back: {e}"
+        )
+    })?;
+    let mut count = 0;
+    for index in 0..archive.len() {
+        let mut part = archive.by_index(index).map_err(|e| {
+            anyhow::anyhow!("cannot establish how many times old_string occurs: {e}")
+        })?;
+        let name = part.name().unwrap_or_default().to_string();
+        let is_xml = std::path::Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"));
+        if !is_xml {
+            continue;
+        }
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut part, &mut text).map_err(|e| {
+            anyhow::anyhow!("cannot establish how many times old_string occurs: {e}")
+        })?;
+        count += text.matches(marker).count();
+    }
+    Ok(count)
 }
 
 /// Build the canonical `not-found` tool error for a failed `old_string` match; `detail` carries the
@@ -757,7 +1233,7 @@ mod tests {
         let result = EditTool::confined()
             .execute(
                 &test_ws(dir.path()),
-                json!({"path": "a/b/c/deep.txt", "new_string": "deep"}),
+                json!({ "action": "create","path": "a/b/c/deep.txt", "new_string": "deep"}),
             )
             .await;
         assert!(result.is_ok(), "write with parent dirs: {result:?}");
@@ -771,7 +1247,7 @@ mod tests {
             ("an empty old_string", Some("")),
         ] {
             let dir = TempDir::new().unwrap();
-            let mut args = json!({"path": "out.txt", "new_string": "written!"});
+            let mut args = json!({ "action": "create","path": "out.txt", "new_string": "written!"});
             if let Some(old) = old_string {
                 args["old_string"] = json!(old);
             }
@@ -803,7 +1279,7 @@ mod tests {
         let result = EditTool::confined()
             .execute(
                 &test_ws(dir.path()),
-                json!({"path": "MEMORY.md", "new_string": memory}),
+                json!({ "action": "create","path": "MEMORY.md", "new_string": memory}),
             )
             .await;
         assert!(
@@ -824,7 +1300,7 @@ mod tests {
             let result = EditTool::confined()
                 .execute(
                     &test_ws(&dir),
-                    json!({"path": "../../etc/passwd", "old_string": "root", "new_string": "x"}),
+                    json!({ "action": "replace","path": "../../etc/passwd", "old_string": "root", "new_string": "x"}),
                 )
                 .await;
             assert!(result.is_err(), "traversal should be blocked: {result:?}");
@@ -836,7 +1312,7 @@ mod tests {
             let result = EditTool::confined()
                 .execute(
                     &test_ws(&dir),
-                    json!({"path": "/etc/passwd", "old_string": "root", "new_string": "x"}),
+                    json!({ "action": "replace","path": "/etc/passwd", "old_string": "root", "new_string": "x"}),
                 )
                 .await;
             assert!(
@@ -860,7 +1336,7 @@ mod tests {
                 let workspace = root.join("workspace");
                 let result = EditTool::confined()
                     .execute(
-                        &test_ws(&workspace), json!({"path": "nested/target.txt", "old_string": "world", "new_string": "mahbot"}),
+                        &test_ws(&workspace), json!({ "action": "replace","path": "nested/target.txt", "old_string": "world", "new_string": "mahbot"}),
                     )
                     .await;
 
@@ -874,6 +1350,7 @@ mod tests {
                     .execute(
                         &test_ws(&workspace),
                         json!({
+                            "action": "replace",
                             "path": absolute_edit.to_string_lossy().to_string(),
                             "old_string": "mahbot",
                             "new_string": "absolute",
@@ -894,6 +1371,7 @@ mod tests {
                     .execute(
                         &test_ws(&workspace),
                         json!({
+                            "action": "create",
                             "path": absolute_write.to_string_lossy().to_string(),
                             "new_string": "written",
                         }),
@@ -933,6 +1411,7 @@ mod tests {
             .execute(
                 &test_ws(&workspace),
                 json!({
+                    "action": "replace",
                     "path": "linked.txt",
                     "old_string": "original",
                     "new_string": "hacked"
@@ -965,6 +1444,7 @@ mod tests {
                     .execute(
                         &test_ws(&dir),
                         json!({
+                            "action": "replace",
                             "path": "lib.rs",
                             "old_string": "let x = 1;",  // exact match not found, WS fallback
                             "new_string": "let x = 42;"
@@ -1012,6 +1492,7 @@ mod tests {
             .execute(
                 &test_ws(dir.path()),
                 json!({
+                    "action": "replace",
                     "path": "lib.rs",
                     "old_string": "let x = 1;\nlet y = 2;", // spacing and endings differ
                     "new_string": "let x = 42;\nlet y = 2;",
@@ -1023,5 +1504,524 @@ mod tests {
             file_bytes(dir.path(), "lib.rs").await,
             b"let x = 42;\r\nlet y = 2;\r\n".as_slice()
         );
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+    use crate::workspace::test_ws;
+    use tempfile::TempDir;
+
+    /// The file a document answer produced, read from its `[FILE:…]` marker.
+    fn produced_path(answer: &str) -> std::path::PathBuf {
+        let marker = crate::tools::document::FILE_MARKER;
+        let start = answer
+            .rfind(marker)
+            .unwrap_or_else(|| panic!("the answer names no produced file: {answer}"))
+            + marker.len();
+        let rest = &answer[start..];
+        let end = rest
+            .find(']')
+            .unwrap_or_else(|| panic!("the produced-file marker is unterminated: {answer}"));
+        std::path::PathBuf::from(&rest[..end])
+    }
+
+    /// `create` produces a document at the path it was given, never overwriting.
+    #[tokio::test]
+    async fn create_produces_a_document_at_the_given_path() {
+        let dir = TempDir::new().unwrap();
+        let ws = test_ws(dir.path());
+        let answer = EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "create",
+                    "path": "out/report.docx",
+                    "content": [{"type": "paragraph", "text": "ALPHA"}],
+                }),
+            )
+            .await
+            .expect("a document is produced");
+        assert!(
+            dir.path().join("out/report.docx").is_file(),
+            "the document lands at the given path: {answer}"
+        );
+        assert!(
+            answer.contains("[FILE:"),
+            "the produced file is delivered: {answer}"
+        );
+    }
+
+    /// The schema advertises `oneOf` entries keyed by action, so the nested spelling must reach
+    /// the dispatch — including a text file's content inside the `create` entry.
+    #[tokio::test]
+    async fn a_nested_action_call_is_flattened() {
+        let dir = TempDir::new().unwrap();
+        let ws = test_ws(dir.path());
+        EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": {"create": {"path": "nested.txt", "content": "nested"}}
+                }),
+            )
+            .await
+            .expect("the nested create runs");
+        assert_eq!(
+            tokio::fs::read_to_string(dir.path().join("nested.txt"))
+                .await
+                .unwrap(),
+            "nested"
+        );
+    }
+
+    /// A document replacement counts what the writing side replaced: two matches refuse without
+    /// `multiple`, and one match is replaced.
+    #[tokio::test]
+    async fn a_document_replacement_requires_exactly_one_match() {
+        let dir = TempDir::new().unwrap();
+        let ws = test_ws(dir.path());
+        EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "create",
+                    "path": "generated/twice.docx",
+                    "content": [
+                        {"type": "paragraph", "text": "ALPHA"},
+                        {"type": "paragraph", "text": "ALPHA"},
+                    ],
+                }),
+            )
+            .await
+            .expect("the sample is produced");
+        let refused = EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "docx_edit",
+                    "path": "generated/twice.docx",
+                    "old_string": "ALPHA",
+                    "new_string": "BETA",
+                }),
+            )
+            .await
+            .expect_err("two matches must refuse without `multiple`");
+        assert!(
+            refused.to_string().contains("matches 2 times"),
+            "the count comes from the writing side: {refused}"
+        );
+
+        let answer = EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "docx_edit",
+                    "path": "generated/twice.docx",
+                    "old_string": "ALPHA",
+                    "new_string": "BETA",
+                    "multiple": true,
+                }),
+            )
+            .await
+            .expect("`multiple` replaces every occurrence");
+        let produced = produced_path(&answer);
+        assert_eq!(
+            count_in_parts(&produced, "BETA").expect("the produced docx is a package"),
+            2,
+            "every occurrence is replaced: {answer}"
+        );
+        assert_eq!(
+            count_in_parts(&produced, "ALPHA").expect("the produced docx is a package"),
+            0,
+            "nothing is left unreplaced: {answer}"
+        );
+
+        EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "create",
+                    "path": "generated/once.docx",
+                    "content": [{"type": "paragraph", "text": "ALPHA"}],
+                }),
+            )
+            .await
+            .expect("the sample is produced");
+        let answer = EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "docx_edit",
+                    "path": "generated/once.docx",
+                    "old_string": "ALPHA",
+                    "new_string": "BETA",
+                }),
+            )
+            .await
+            .expect("one match is replaced");
+        assert!(
+            answer.contains("[FILE:"),
+            "the edited copy is delivered: {answer}"
+        );
+    }
+
+    /// The exact-one rule reaches a paragraph op: its find occurs once (in one paragraph), so the
+    /// removal is allowed, and the count is of the find — never fewer than the paragraphs it
+    /// touches.
+    #[tokio::test]
+    async fn a_paragraph_removal_is_held_to_the_same_exactly_one_match() {
+        let dir = TempDir::new().unwrap();
+        let ws = test_ws(dir.path());
+        EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "create",
+                    "path": "generated/paragraph.docx",
+                    "content": [
+                        {"type": "paragraph", "text": "KEEP"},
+                        {"type": "paragraph", "text": "GAMMA"},
+                    ],
+                }),
+            )
+            .await
+            .expect("the sample is produced");
+        let answer = EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "docx_edit",
+                    "path": "generated/paragraph.docx",
+                    "edits": [{"op": "remove_paragraph", "find": "GAMMA"}],
+                }),
+            )
+            .await
+            .expect("one occurrence is removed");
+        let produced = produced_path(&answer);
+        assert_eq!(
+            count_in_parts(&produced, "GAMMA").expect("the produced docx is a package"),
+            0,
+            "the matching paragraph is gone: {answer}"
+        );
+        assert_eq!(
+            count_in_parts(&produced, "KEEP").expect("the produced docx is a package"),
+            1,
+            "the other paragraph is kept: {answer}"
+        );
+
+        // The rule is the same one the text ops obey: two matching paragraphs refuse without
+        // `multiple`, and both go when it is set.
+        EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "create",
+                    "path": "generated/twice.docx",
+                    "content": [
+                        {"type": "paragraph", "text": "DELTA"},
+                        {"type": "paragraph", "text": "DELTA"},
+                        {"type": "paragraph", "text": "KEEP"},
+                    ],
+                }),
+            )
+            .await
+            .expect("the sample is produced");
+        let refused = EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "docx_edit",
+                    "path": "generated/twice.docx",
+                    "edits": [{"op": "remove_paragraph", "find": "DELTA"}],
+                }),
+            )
+            .await
+            .expect_err("two matching paragraphs must refuse without `multiple`");
+        assert!(
+            refused.to_string().contains("matches 2 times"),
+            "the count comes from the writing side: {refused}"
+        );
+        let answer = EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "docx_edit",
+                    "path": "generated/twice.docx",
+                    "edits": [{"op": "remove_paragraph", "find": "DELTA", "multiple": true}],
+                }),
+            )
+            .await
+            .expect("`multiple` removes every matching paragraph");
+        let produced = produced_path(&answer);
+        assert_eq!(
+            count_in_parts(&produced, "DELTA").expect("the produced docx is a package"),
+            0,
+            "both matching paragraphs are gone: {answer}"
+        );
+    }
+
+    /// A document this product cannot produce is refused, never written as text under its name.
+    #[tokio::test]
+    async fn create_refuses_a_document_it_cannot_produce() {
+        let dir = TempDir::new().unwrap();
+        let ws = test_ws(dir.path());
+        let refused = EditTool::confined()
+            .execute(
+                &ws,
+                json!({"action": "create", "path": "out/report.doc", "content": "text"}),
+            )
+            .await
+            .expect_err("a .doc cannot be produced");
+        assert!(refused.to_string().contains("cannot produce"), "{refused}");
+        assert!(
+            !dir.path().join("out/report.doc").exists(),
+            "nothing was written"
+        );
+    }
+
+    /// `create` never overwrites: an existing file is refused and left exactly as it was.
+    #[tokio::test]
+    async fn create_never_overwrites_a_file_that_exists() {
+        let dir = TempDir::new().unwrap();
+        tokio::fs::write(dir.path().join("keep.txt"), "original")
+            .await
+            .unwrap();
+        let refused = EditTool::confined()
+            .execute(
+                &test_ws(dir.path()),
+                json!({"action": "create", "path": "keep.txt", "new_string": "replacement"}),
+            )
+            .await
+            .expect_err("an existing file is never overwritten");
+        assert!(
+            refused.to_string().contains("File already exists"),
+            "{refused}"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(dir.path().join("keep.txt"))
+                .await
+                .unwrap(),
+            "original",
+            "the file is left exactly as it was"
+        );
+    }
+
+    /// The count is taken over the produced file's own parts, never over one reading of it: a
+    /// marker the writer left in two parts is two replacements.
+    #[test]
+    fn the_probe_counts_every_part_of_the_produced_file() {
+        use std::io::Write as _;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("probe.docx");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for part in [
+            "word/document.xml",
+            "word/header1.xml",
+            "word/media/image1.png",
+        ] {
+            zip.start_file(part, options).unwrap();
+            zip.write_all(b"MAHBOTPROBE1 MAHBOTPROBE1").unwrap();
+        }
+        zip.finish().unwrap();
+        assert_eq!(count_in_parts(&path, "MAHBOTPROBE1").unwrap(), 4);
+    }
+
+    /// The count is taken from the state the engine will see: an earlier edit that multiplies the
+    /// find is counted, so the second edit refuses instead of replacing both.
+    #[tokio::test]
+    async fn a_later_edit_is_counted_after_the_earlier_one() {
+        let dir = TempDir::new().unwrap();
+        let ws = test_ws(dir.path());
+        EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "create",
+                    "path": "generated/chain.docx",
+                    "content": [{"type": "paragraph", "text": "ALPHA"}],
+                }),
+            )
+            .await
+            .expect("the sample is produced");
+        let refused = EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "docx_edit",
+                    "path": "generated/chain.docx",
+                    "edits": [
+                        {"op": "replace_text", "old_string": "ALPHA", "new_string": "ALPHA ALPHA"},
+                        {"op": "replace_text", "old_string": "ALPHA", "new_string": "BETA"},
+                    ],
+                }),
+            )
+            .await
+            .expect_err("the first edit doubles the find, so the second sees two");
+        assert!(
+            refused.to_string().contains("matches 2 times"),
+            "the second count sees the first edit: {refused}"
+        );
+    }
+
+    /// A find-based edit that does not replace takes the same vocabulary: `old_string` is its find,
+    /// `multiple` its rule, and `new_string` is refused as meaningless.
+    #[tokio::test]
+    async fn every_find_based_edit_takes_the_one_vocabulary() {
+        let dir = TempDir::new().unwrap();
+        let ws = test_ws(dir.path());
+        EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "create",
+                    "path": "generated/remove.docx",
+                    "content": [
+                        {"type": "paragraph", "text": "ALPHA"},
+                        {"type": "paragraph", "text": "ALPHA"},
+                    ],
+                }),
+            )
+            .await
+            .expect("the sample is produced");
+        let refused = EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "docx_edit",
+                    "path": "generated/remove.docx",
+                    "edits": [{"op": "remove_text", "old_string": "ALPHA"}],
+                }),
+            )
+            .await
+            .expect_err("two matches refuse without `multiple`");
+        assert!(
+            refused.to_string().contains("matches 2 times"),
+            "a removal counts like a replacement: {refused}"
+        );
+        let refused = EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "docx_edit",
+                    "path": "generated/remove.docx",
+                    "edits": [{"op": "remove_text", "old_string": "ALPHA", "new_string": "BETA"}],
+                }),
+            )
+            .await
+            .expect_err("a removal takes no replacement text");
+        assert!(
+            refused.to_string().contains("takes no `new_string`"),
+            "{refused}"
+        );
+        EditTool::confined()
+            .execute(
+                &ws,
+                json!({
+                    "action": "docx_edit",
+                    "path": "generated/remove.docx",
+                    "edits": [{"op": "remove_text", "old_string": "ALPHA", "multiple": true}],
+                }),
+            )
+            .await
+            .expect("`multiple` lets a removal take every occurrence");
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn the_surface_is_the_fourteen_actions_and_render_is_gone() {
+        let schema = EditTool::confined().parameters_schema();
+        let mut declared: Vec<String> = schema["properties"]["action"]["oneOf"]
+            .as_array()
+            .expect("one entry per action")
+            .iter()
+            .flat_map(|entry| {
+                entry["properties"]
+                    .as_object()
+                    .expect("an action entry")
+                    .keys()
+                    .cloned()
+            })
+            .collect();
+        declared.sort();
+        let mut expected: Vec<String> =
+            ACTIONS.iter().map(|action| (*action).to_string()).collect();
+        expected.sort();
+        assert_eq!(declared, expected);
+        assert!(!declared.iter().any(|action| action == "render"));
+        assert!(declared.iter().any(|action| action == "replace"));
+        assert!(
+            schema["properties"]["path"].is_object(),
+            "`path` is a top-level argument"
+        );
+        // The replacement vocabulary belongs to the actions that take a string to find, never to
+        // all fourteen.
+        assert!(
+            !schema["properties"]["old_string"].is_object(),
+            "the vocabulary is not an argument of every action"
+        );
+        let entries = schema["properties"]["action"]["oneOf"]
+            .as_array()
+            .expect("one entry per action");
+        let fields = |action: &str| -> Vec<String> {
+            entries
+                .iter()
+                .filter_map(|entry| entry["properties"].as_object())
+                .find_map(|properties| properties.get(action))
+                .and_then(|value| value["properties"].as_object())
+                .map_or_else(Vec::new, |fields| fields.keys().cloned().collect())
+        };
+        for action in ["docx_edit", "pptx_edit", "replace"] {
+            let declared = fields(action);
+            for key in ["old_string", "new_string", "multiple"] {
+                assert!(
+                    declared.iter().any(|field| field == key),
+                    "`{action}` takes `{key}`"
+                );
+            }
+        }
+        assert!(
+            fields("pptx_edit").iter().any(|field| field == "slide"),
+            "a deck's replacement names its slide"
+        );
+        let create = entries
+            .iter()
+            .find_map(|entry| entry["properties"].get("create"))
+            .expect("the create entry");
+        assert_eq!(
+            create["required"],
+            json!(["path"]),
+            "`create` names the file it writes, and takes the format from its extension"
+        );
+        assert!(
+            create["properties"]["content"]["oneOf"].is_array(),
+            "a text file's content is expressible beside a document's blocks"
+        );
+    }
+
+    /// The description is the model's only statement of the surface: a placeholder left in it, or
+    /// an action the asset forgot to name, is a broken door.
+    #[test]
+    fn the_description_is_substituted_and_names_every_action() {
+        let description = EditTool::confined().description();
+        for placeholder in ["{{path_policy}}", "{{input_location}}", "{{input_mb}}"] {
+            assert!(
+                !description.contains(placeholder),
+                "the description still carries {placeholder}: {description}"
+            );
+        }
+        for action in ACTIONS {
+            assert!(
+                description.contains(action),
+                "the description does not name `{action}`: {description}"
+            );
+        }
     }
 }

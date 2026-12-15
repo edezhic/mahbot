@@ -1,5 +1,6 @@
-//! Indexed search over `fff-search`, with one engine instance per workspace shared by all agents
-//! ([`crate::workspace_index`]).
+//! Workspace search in exactly two modes: `fuzzy` over the shared `fff-search` index — file names
+//! and file contents in one answer — and `exact` over the working tree with a regular expression
+//! that may span lines. Both honour the same filters and cap; neither ranks, scores nor pages.
 
 use crate::Tool;
 use crate::workspace_index;
@@ -7,17 +8,20 @@ use async_trait::async_trait;
 use fff_search::file_picker::FuzzySearchOptions;
 use fff_search::grep::{GrepMode, GrepSearchOptions};
 use fff_search::parse_grep_query;
-use fff_search::{Constraint, GitStatusFilter};
+use grep_searcher::{Searcher, Sink, SinkContext, SinkContextKind, SinkMatch};
+use ignore::WalkBuilder;
 use serde_json::json;
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 const DEFAULT_MAX_RESULTS: usize = 50;
 const MAX_RESULTS_LIMIT: usize = 500;
+/// Matches collected before the display cap applies: enough to say how much a cut answer skipped.
+const COLLECT_CAP: usize = 5_000;
 
-/// Argument aliases for `"query"`, in priority order (the first present wins); the single source of
-/// truth for [`normalize_search_args`] and [`resolve_query`]. [`resolve_query`] intentionally
-/// excludes `grep_search`: do not change the ordering without updating both callers.
+/// Argument aliases for `"query"`, in priority order (the first present wins);
+/// [`normalize_search_args`] rewrites the first one into `"query"`.
 pub(crate) const QUERY_ALIAS_KEYS: &[&str] = &["pattern", "search", "search_term", "grep_search"];
 
 /// Valid parameter keys, for unknown-parameter detection; a new alias propagates via [`LazyLock`].
@@ -25,126 +29,80 @@ static KNOWN_KEYS: LazyLock<Vec<&str>> = LazyLock::new(|| {
     let mut keys = vec![
         "mode",
         "query",
-        "grep_mode",
         "case_sensitive",
         "max_results",
-        "offset",
         "context_lines",
+        "path",
+        "ext",
     ];
     keys.extend_from_slice(QUERY_ALIAS_KEYS);
-    keys.extend_from_slice(&["file_pattern", "path", "ext"]);
     keys
 });
 
-/// Repair common agent mistakes.
-fn normalize_search_args(args: &mut serde_json::Value) {
-    let Some(obj) = args.as_object_mut() else {
-        return;
-    };
+/// The two modes; anything else is a usage error rather than a silent fallback.
+#[derive(Debug)]
+enum Mode {
+    Fuzzy,
+    Exact,
+}
 
-    // Query aliases — only when canonical key is absent.
-    if !obj.contains_key("query") {
-        for alias in QUERY_ALIAS_KEYS {
-            if let Some(v) = obj.remove(*alias) {
-                obj.insert("query".to_string(), v);
-                break;
-            }
-        }
-    }
-
-    // file_pattern → files-mode query when obvious.
-    if !obj.contains_key("query")
-        && let Some(fp) = obj.remove("file_pattern")
-    {
-        obj.insert("query".to_string(), fp);
-        if !obj.contains_key("mode") {
-            obj.insert("mode".to_string(), json!("files"));
-        }
-    }
-
-    // Top-level mode conflated with grep_mode.
-    if let Some(mode) = obj.get("mode").and_then(|v| v.as_str()).map(str::to_string)
-        && matches!(mode.as_str(), "plain_text" | "regex" | "content" | "code")
-    {
-        obj.insert("mode".to_string(), json!("grep"));
-        match mode.as_str() {
-            "plain_text" => {
-                obj.entry("grep_mode".to_string())
-                    .or_insert(json!("plain_text"));
-            }
-            "regex" => {
-                obj.entry("grep_mode".to_string()).or_insert(json!("regex"));
-            }
-            "code" => {
-                obj.entry("grep_mode".to_string()).or_insert(json!("fuzzy"));
-            }
-            _ => {} // "content" — no grep_mode default
-        }
-    }
-
-    // Invalid grep_mode values observed in production telemetry.
-    if let Some(gm) = obj
-        .get("grep_mode")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-    {
-        match gm.as_str() {
-            "exact" => {
-                obj.insert("grep_mode".to_string(), json!("plain_text"));
-            }
-            "files" => {
-                obj.remove("grep_mode");
-                obj.insert("mode".to_string(), json!("files"));
-            }
-            _ => {}
+impl Mode {
+    fn parse(raw: Option<&str>) -> anyhow::Result<Self> {
+        match raw.unwrap_or("fuzzy") {
+            "fuzzy" => Ok(Self::Fuzzy),
+            "exact" => Ok(Self::Exact),
+            other => anyhow::bail!(
+                "usage: unknown mode '{other}'. Allowed values: 'fuzzy' (default), 'exact'."
+            ),
         }
     }
 }
 
-/// The effective query: `"pattern"` as an alias for `"query"`, a standalone `"path"` as a segment
-/// constraint, a standalone `"ext"` as an extension constraint.
+/// Repair the common agent mistake of naming the query after something else.
+fn normalize_search_args(args: &mut serde_json::Value) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if obj.contains_key("query") {
+        return;
+    }
+    for alias in QUERY_ALIAS_KEYS {
+        if let Some(value) = obj.remove(*alias) {
+            obj.insert("query".to_string(), value);
+            break;
+        }
+    }
+}
+
+/// The `path` filter as a relative prefix without surrounding slashes: `src/` becomes `src`.
+fn path_filter(args: &serde_json::Value) -> Option<String> {
+    let raw = super::get_opt_str(args, "path")?.trim().trim_matches('/');
+    let raw = raw.strip_prefix("./").unwrap_or(raw);
+    (!raw.is_empty()).then(|| raw.to_string())
+}
+
+/// The `ext` filter with the dots and asterisks agents copy from docs stripped: `*.rs` becomes `rs`.
+fn ext_filter(args: &serde_json::Value) -> Option<String> {
+    let raw = super::get_opt_str(args, "ext")?
+        .trim()
+        .trim_start_matches(['.', '*']);
+    (!raw.is_empty()).then(|| raw.to_string())
+}
+
+/// The fuzzy-mode query: the `"query"` text plus the `path`/`ext` filters spelled as the inline
+/// constraints `fff-search` understands, so one engine call sees all three.
 fn resolve_query(args: &serde_json::Value) -> Option<String> {
-    let raw_query = super::get_opt_str(args, "query").or_else(|| {
-        // grep_search is only a normalization alias, not one resolve_query recognizes.
-        QUERY_ALIAS_KEYS
-            .iter()
-            .filter(|k| **k != "grep_search")
-            .find_map(|alias| super::get_opt_str(args, alias))
-    });
-
-    let path_constraint = super::get_opt_str(args, "path")
-        .filter(|p| !p.is_empty() && *p != "/")
-        .map(|p| {
-            let trimmed = p.trim_end_matches('/');
-            format!("{trimmed}/")
-        });
-
-    let ext_constraint = super::get_opt_str(args, "ext")
-        .filter(|e| !e.is_empty())
-        .map(|e| {
-            // Strip leading dots and asterisks agents copy from docs.
-            let trimmed = e.trim_start_matches(['.', '*']);
-            format!("*.{trimmed}")
-        });
-
-    let mut query = String::new();
-    if let Some(q) = raw_query.filter(|q| !q.is_empty()) {
-        query.push_str(q);
+    let mut parts = Vec::new();
+    if let Some(query) = super::get_opt_str(args, "query").filter(|q| !q.is_empty()) {
+        parts.push(query.to_string());
     }
-    if let Some(ref p) = path_constraint {
-        if !query.is_empty() {
-            query.push(' ');
-        }
-        query.push_str(p);
+    if let Some(path) = path_filter(args) {
+        parts.push(format!("{path}/"));
     }
-    if let Some(ref e) = ext_constraint {
-        if !query.is_empty() {
-            query.push(' ');
-        }
-        query.push_str(e);
+    if let Some(ext) = ext_filter(args) {
+        parts.push(format!("*.{ext}"));
     }
-
-    if query.is_empty() { None } else { Some(query) }
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// A workspace's search engine, ensuring its background scan finished.
@@ -156,98 +114,110 @@ async fn resolve_workspace_engine(
         .map_err(|e| anyhow::anyhow!(e))
 }
 
-/// Workspace search: `files` matches names, `grep` matches contents.
+/// One content match as the answer renders it: the matched lines and their surrounding context.
+struct Hit {
+    before: Vec<(u64, String)>,
+    lines: Vec<(u64, String)>,
+    after: Vec<(u64, String)>,
+}
+
+/// A file with the matches found in it.
+struct FileHits {
+    path: String,
+    hits: Vec<Hit>,
+}
+
+/// File-name matches of one fuzzy search.
+struct NameMatches {
+    paths: Vec<String>,
+    /// Matches before the cap, so a cut answer can say how much it skipped.
+    total_matched: usize,
+    /// Files in the index, for a zero-result answer.
+    total_files: usize,
+}
+
+/// Collects one file's matches; `cap` is the room left in the whole collection.
+struct ExactSink {
+    hits: Vec<Hit>,
+    pending_before: Vec<(u64, String)>,
+    cap: usize,
+}
+
+impl Sink for ExactSink {
+    type Error = std::io::Error;
+
+    fn matched(
+        &mut self,
+        _searcher: &Searcher,
+        mat: &SinkMatch<'_>,
+    ) -> Result<bool, std::io::Error> {
+        let start = mat.line_number().unwrap_or(1);
+        let lines = sink_lines(mat.bytes())
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| (start + i as u64, text))
+            .collect();
+        self.hits.push(Hit {
+            before: std::mem::take(&mut self.pending_before),
+            lines,
+            after: Vec::new(),
+        });
+        Ok(self.hits.len() < self.cap)
+    }
+
+    fn context(
+        &mut self,
+        _searcher: &Searcher,
+        ctx: &SinkContext<'_>,
+    ) -> Result<bool, std::io::Error> {
+        let line = ctx.line_number().unwrap_or(0);
+        let Some(text) = sink_lines(ctx.bytes()).into_iter().next() else {
+            return Ok(true);
+        };
+        match ctx.kind() {
+            SinkContextKind::Before => self.pending_before.push((line, text)),
+            // After-context arrives once its match was sinked, so it belongs to the last hit.
+            SinkContextKind::After | SinkContextKind::Other => {
+                if let Some(hit) = self.hits.last_mut() {
+                    hit.after.push((line, text));
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Workspace search: `fuzzy` matches names and contents tolerantly, `exact` matches contents with a
+/// regular expression.
 #[derive(Default)]
 pub struct SearchTool;
 
 impl SearchTool {
-    fn search_files(
-        entry: &workspace_index::SearchEngineEntry,
-        query: &str,
-        max_results: usize,
-        offset: usize,
-        constraints: &[Constraint<'_>],
-    ) -> String {
-        let (paths, total_matched, total_files) =
-            Self::fuzzy_file_search(entry, query, max_results, offset);
-        if paths.is_empty() {
-            return Self::format_files_zero_result(
-                query,
-                max_results,
-                offset,
-                constraints,
-                total_matched,
-                total_files,
-            );
-        }
-
-        let mut output = paths.join("\n");
-        let total = paths.len();
-        let _ = write!(output, "\n\nTotal: {total} files");
-        output
-    }
-
-    /// One fuzzy file search: relative paths and counts. Path mapping happens here because
-    /// `SearchResult` borrows from the picker.
+    /// Fuzzy file-name search: relative paths and the counts a cut answer needs.
     fn fuzzy_file_search(
         entry: &workspace_index::SearchEngineEntry,
         query: &str,
-        max_results: usize,
-        offset: usize,
-    ) -> (Vec<String>, usize, usize) {
+        limit: usize,
+    ) -> NameMatches {
         let fff_query = parse_grep_query(query);
-        let search_opts = FuzzySearchOptions {
+        let options = FuzzySearchOptions {
             max_threads: 4,
-            pagination: fff_search::PaginationArgs {
-                offset,
-                limit: max_results,
-            },
+            pagination: fff_search::PaginationArgs { offset: 0, limit },
             ..Default::default()
         };
         let guard = entry.picker.read().unwrap();
         let picker = guard.as_ref().unwrap();
-        let result = picker.fuzzy_search(&fff_query, None, search_opts);
+        let result = picker.fuzzy_search(&fff_query, None, options);
         let paths = result
             .items
             .iter()
             .map(|file| file.relative_path(picker))
             .collect();
-        (paths, result.total_matched, result.total_files)
-    }
-
-    fn format_files_zero_result(
-        query: &str,
-        max_results: usize,
-        offset: usize,
-        constraints: &[Constraint<'_>],
-        total_matched: usize,
-        total_files: usize,
-    ) -> String {
-        let mut diag = format!("No files matching '{query}' found in workspace.\nTotal: 0 files");
-        let pagination_past_end = total_matched > 0 && total_matched <= offset;
-        diag.push_str("\n── diagnostics ──\n");
-        let _ = writeln!(diag, "  total_files: {total_files} (files in index)");
-        let _ = writeln!(
-            diag,
-            "  total_matched: {total_matched} (matches before pagination)"
-        );
-        let _ = writeln!(diag, "  offset: {offset}  limit: {max_results}");
-        if !constraints.is_empty() {
-            let _ = writeln!(diag, "  constraints: {}", format_constraints(constraints));
+        NameMatches {
+            paths,
+            total_matched: result.total_matched,
+            total_files: result.total_files,
         }
-        if pagination_past_end {
-            let _ = writeln!(
-                diag,
-                "  ⚠ offset={offset} exceeds total prefiltered files ({total_matched}) — no files to search. Try offset=0."
-            );
-        } else if total_files == 0 {
-            diag.push_str("  ℹ index has 0 files — results populate as files are added\n");
-        } else if total_matched == 0 {
-            diag.push_str(
-                "  ℹ 0 files matched before pagination — try broader query or remove constraints\n",
-            );
-        }
-        diag
     }
 
     /// Workspace file search for other tools, e.g. read path recovery.
@@ -260,46 +230,26 @@ impl SearchTool {
             return Ok(vec![]);
         }
         let entry = resolve_workspace_engine(ws).await?;
-        let (paths, _, _) = Self::fuzzy_file_search(&entry, query, max_results, 0);
-        Ok(paths)
+        Ok(Self::fuzzy_file_search(&entry, query, max_results).paths)
     }
 
-    fn search_greps(
+    /// Fuzzy content matches, grouped per file as the answer renders them.
+    fn fuzzy_contents(
         entry: &workspace_index::SearchEngineEntry,
         query: &str,
-        max_results: usize,
-        offset: usize,
-        args: &serde_json::Value,
-        constraints: &[Constraint<'_>],
-    ) -> anyhow::Result<String> {
-        let grep_mode_str = super::get_opt_str(args, "grep_mode").unwrap_or("fuzzy");
-
-        let grep_mode = match grep_mode_str {
-            "plain_text" => GrepMode::PlainText,
-            "regex" => GrepMode::Regex,
-            "fuzzy" => GrepMode::Fuzzy,
-            _ => {
-                anyhow::bail!(
-                    "Invalid grep_mode '{grep_mode_str}'. Allowed values: fuzzy, plain_text, regex."
-                );
-            }
-        };
-
-        let case_sensitive = super::get_bool(args, "case_sensitive", true)?;
-
-        let context_lines = super::get_usize(args, "context_lines", 0)?;
-
+        case_sensitive: bool,
+        context_lines: usize,
+    ) -> Vec<FileHits> {
         let fff_query = parse_grep_query(query);
-
-        let grep_opts = GrepSearchOptions {
-            mode: grep_mode,
+        let options = GrepSearchOptions {
+            mode: GrepMode::Fuzzy,
             smart_case: !case_sensitive,
             // The explicit case mode overrides `smart_case`, so this stays `None`.
             casing: None,
             max_file_size: super::MAX_FILE_SIZE_BYTES,
             max_matches_per_file: 100,
-            file_offset: offset,
-            page_limit: max_results,
+            file_offset: 0,
+            page_limit: COLLECT_CAP,
             time_budget_ms: 10_000, // 10 seconds
             // The budget stays dormant until something matches.
             enforce_time_budget: false,
@@ -312,77 +262,349 @@ impl SearchTool {
 
         let guard = entry.picker.read().unwrap();
         let picker = guard.as_ref().unwrap();
+        let result = picker.grep(&fff_query, &options);
 
-        let result = picker.grep(&fff_query, &grep_opts);
+        let mut files: Vec<FileHits> = Vec::new();
+        for matched in &result.matches {
+            let path = result.files[matched.file_index].relative_path(picker);
+            if files.last().is_none_or(|file| file.path != path) {
+                files.push(FileHits {
+                    path,
+                    hits: Vec::new(),
+                });
+            }
+            let before_count = matched.context_before.len() as u64;
+            let before = matched
+                .context_before
+                .iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let line = matched.line_number.saturating_sub(before_count - i as u64);
+                    (line, text.clone())
+                })
+                .collect();
+            let after = matched
+                .context_after
+                .iter()
+                .enumerate()
+                .map(|(i, text)| (matched.line_number + (i + 1) as u64, text.clone()))
+                .collect();
+            let file = files.last_mut().expect("a file group was just pushed");
+            file.hits.push(Hit {
+                before,
+                lines: vec![(matched.line_number, matched.line_content.clone())],
+                after,
+            });
+        }
+        files
+    }
 
-        let regex_note = match &result.regex_fallback_error {
-            Some(err) => format!(
-                "\n\nNote: Regex pattern had an error: {err}. Fell back to plain-text matching."
-            ),
-            None => String::new(),
+    /// Fuzzy mode: names and contents of one query in one answer.
+    async fn fuzzy(
+        ws: &crate::Workspace,
+        query: &str,
+        max_results: usize,
+        case_sensitive: bool,
+        context_lines: usize,
+    ) -> anyhow::Result<String> {
+        let entry = resolve_workspace_engine(ws).await?;
+        let names = Self::fuzzy_file_search(&entry, query, COLLECT_CAP);
+        let mut contents = Self::fuzzy_contents(&entry, query, case_sensitive, context_lines);
+        let content_total: usize = contents.iter().map(|file| file.hits.len()).sum();
+
+        if names.total_matched == 0 && content_total == 0 {
+            let mut output = format!("No matches for '{query}' in workspace '{}'.\n", ws.name);
+            output.push_str("── diagnostics ──\n");
+            let _ = writeln!(output, "  files_indexed: {}", names.total_files);
+            output.push_str(
+                "  ℹ fuzzy tolerates typos over names and contents; try a broader query, \
+                 the 'exact' mode, or drop the path/ext filters\n",
+            );
+            return Ok(output);
+        }
+
+        let total = names.total_matched + content_total;
+        // Both halves stay visible: names never take the whole cap when contents matched too.
+        let name_room = if content_total == 0 {
+            max_results
+        } else {
+            max_results.div_ceil(2)
         };
+        let mut shown_names = names.paths;
+        shown_names.truncate(name_room);
+        let shown_contents = cap_hits(&mut contents, max_results - shown_names.len());
+        let shown = shown_names.len() + shown_contents;
 
-        if result.matches.is_empty() {
-            return Ok(build_grep_zero_diag(
-                query,
-                &result,
-                max_results,
-                offset,
-                constraints,
-                &regex_note,
-            ));
-        }
-
-        // Output in rg style: file:line:content with context.
-        let mut output = String::new();
-
-        let mut last_file_index: Option<usize> = None;
-        for grep_match in &result.matches {
-            let rel_path = result.files[grep_match.file_index].relative_path(picker);
-
-            if let Some(last) = last_file_index
-                && last != grep_match.file_index
-            {
-                output.push('\n');
-            }
-            last_file_index = Some(grep_match.file_index);
-
-            let ctx_before_count = grep_match.context_before.len();
-            for (i, ctx_line) in grep_match.context_before.iter().enumerate() {
-                let offset_back = (ctx_before_count - i) as u64;
-                let line_num = grep_match.line_number.saturating_sub(offset_back);
-                let _ = writeln!(output, "{rel_path}-{line_num}-{ctx_line}");
-            }
-
-            let _ = writeln!(
-                output,
-                "{rel_path}:{}:{}",
-                grep_match.line_number, grep_match.line_content
-            );
-
-            for (i, ctx_line) in grep_match.context_after.iter().enumerate() {
-                let line_num = grep_match.line_number + (i + 1) as u64;
-                let _ = writeln!(output, "{rel_path}-{line_num}-{ctx_line}");
-            }
-        }
-
-        let _ = write!(
-            output,
-            "Total: {} matches in {} files{regex_note}",
-            result.matches.len(),
-            result.files_with_matches
-        );
-
-        if result.next_file_offset > 0 {
-            let _ = write!(
-                output,
-                "\n── pagination ──\n  next_file_offset: {} (pass as 'offset' for the next page)",
-                result.next_file_offset
-            );
-        }
-
+        let mut output = render_fuzzy(&shown_names, &contents);
+        let _ = write!(output, "\nTotal: {total} results");
+        output.push_str(&cut_line(
+            shown,
+            total,
+            content_total >= COLLECT_CAP,
+            "results",
+        ));
         Ok(output)
     }
+
+    /// Exact mode: a regular expression over file contents, spanning lines where it says so.
+    async fn exact(
+        ws: &crate::Workspace,
+        pattern: &str,
+        max_results: usize,
+        case_sensitive: bool,
+        context_lines: usize,
+        path_prefix: Option<String>,
+        ext: Option<String>,
+    ) -> anyhow::Result<String> {
+        let root = PathBuf::from(&ws.path);
+        let pattern_owned = pattern.to_string();
+        let (mut files, files_searched) = tokio::task::spawn_blocking(move || {
+            exact_search(
+                &root,
+                &pattern_owned,
+                case_sensitive,
+                context_lines,
+                path_prefix.as_deref(),
+                ext.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("search task failed: {e}"))??;
+
+        let total: usize = files.iter().map(|file| file.hits.len()).sum();
+        if total == 0 {
+            let mut output = format!("No matches for '{pattern}' in workspace '{}'.\n", ws.name);
+            output.push_str("── diagnostics ──\n");
+            let _ = writeln!(output, "  files_searched: {files_searched}");
+            output.push_str(
+                "  ℹ 'exact' matches a regular expression against file contents; \
+                 a plain literal is a valid pattern\n",
+            );
+            return Ok(output);
+        }
+
+        let files_count = files.len();
+        let shown = cap_hits(&mut files, max_results);
+        let mut output = render_hits(&files);
+        let _ = write!(output, "\nTotal: {total} matches in {files_count} files");
+        output.push_str(&cut_line(shown, total, total >= COLLECT_CAP, "matches"));
+        Ok(output)
+    }
+}
+
+/// Walk the workspace and run the multiline regex over every file, keeping up to [`COLLECT_CAP`]
+/// matches; returns them with the number of files actually searched.
+fn exact_search(
+    root: &Path,
+    pattern: &str,
+    case_sensitive: bool,
+    context_lines: usize,
+    path_prefix: Option<&str>,
+    ext: Option<&str>,
+) -> anyhow::Result<(Vec<FileHits>, usize)> {
+    if !root.is_dir() {
+        anyhow::bail!("workspace directory does not exist: {}", root.display());
+    }
+
+    let matcher = build_exact_matcher(pattern, case_sensitive)?;
+    let mut searcher = grep_searcher::SearcherBuilder::new()
+        // A binary is not text to search: a NUL byte ends the file, as the fuzzy half already does.
+        .binary_detection(grep_searcher::BinaryDetection::quit(b'\x00'))
+        // The whole file is one haystack, so a pattern may match across line boundaries.
+        .multi_line(true)
+        .line_number(true)
+        .before_context(context_lines)
+        .after_context(context_lines)
+        .build();
+
+    let mut walk = WalkBuilder::new(root);
+    // The index skips a file this large too; a multiline match reads the whole file.
+    walk.max_filesize(Some(super::MAX_FILE_SIZE_BYTES));
+    if let Some(prefix) = path_prefix {
+        let walk_root = root.to_path_buf();
+        let walk_prefix = prefix.to_string();
+        walk.filter_entry(move |entry| under_prefix(&walk_root, entry.path(), &walk_prefix));
+    }
+
+    let mut found = Vec::new();
+    let mut total = 0;
+    let mut files_searched = 0;
+    for entry in walk.build().flatten() {
+        if total >= COLLECT_CAP {
+            break;
+        }
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        // `filter_entry` prunes directories only: a walk with `max_filesize` never asks it about
+        // files, so the filter is applied to them here.
+        if let Some(prefix) = path_prefix
+            && !under_prefix(root, entry.path(), prefix)
+        {
+            continue;
+        }
+        if let Some(ext) = ext
+            && !entry
+                .path()
+                .extension()
+                .is_some_and(|found| found.eq_ignore_ascii_case(ext))
+        {
+            continue;
+        }
+
+        let mut sink = ExactSink {
+            hits: Vec::new(),
+            pending_before: Vec::new(),
+            cap: COLLECT_CAP - total,
+        };
+        // An unreadable file (permissions, a race with a rename) is skipped, not fatal.
+        if searcher
+            .search_path(&matcher, entry.path(), &mut sink)
+            .is_err()
+        {
+            continue;
+        }
+        files_searched += 1;
+        if sink.hits.is_empty() {
+            continue;
+        }
+        total += sink.hits.len();
+        found.push(FileHits {
+            path: relative_display(root, entry.path()),
+            hits: sink.hits,
+        });
+    }
+    Ok((found, files_searched))
+}
+
+/// Compile the exact-mode pattern: `^`/`$` anchor lines, and a `.` crosses lines only under `(?s)`.
+fn build_exact_matcher(
+    pattern: &str,
+    case_sensitive: bool,
+) -> anyhow::Result<grep_regex::RegexMatcher> {
+    let mut builder = grep_regex::RegexMatcherBuilder::new();
+    builder
+        .multi_line(true)
+        .case_smart(!case_sensitive)
+        .unicode(true);
+    builder.build(pattern).map_err(|e| {
+        anyhow::anyhow!(
+            "usage: '{pattern}' is not a valid regular expression: {e}. \
+             A plain literal is a valid pattern."
+        )
+    })
+}
+
+/// Whether a walk entry may hold the `path` filter: the prefix itself, something under it, or a
+/// directory the prefix lies under.
+fn under_prefix(root: &Path, path: &Path, prefix: &str) -> bool {
+    let relative = relative_display(root, path);
+    if relative.is_empty() {
+        return true;
+    }
+    let inside = relative == prefix
+        || relative
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'));
+    let ancestor = prefix
+        .strip_prefix(&relative)
+        .is_some_and(|rest| rest.starts_with('/'));
+    inside || ancestor
+}
+
+/// A workspace-relative path with forward slashes, as every answer spells it.
+fn relative_display(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// The lines of a searcher buffer without terminators; lossy, so a non-UTF-8 line still shows.
+fn sink_lines(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect()
+}
+
+/// Keep at most `limit` hits across `files`, dropping files left empty; returns how many stayed.
+fn cap_hits(files: &mut Vec<FileHits>, limit: usize) -> usize {
+    let mut room = limit;
+    let mut kept = 0;
+    for file in files.iter_mut() {
+        file.hits.truncate(room);
+        if file.hits.is_empty() {
+            break;
+        }
+        room -= file.hits.len();
+        kept += 1;
+        if room == 0 {
+            break;
+        }
+    }
+    files.truncate(kept);
+    limit - room
+}
+
+/// The line saying how much a cut answer carries; empty when nothing was cut.
+fn cut_line(shown: usize, total: usize, more: bool, noun: &str) -> String {
+    if shown >= total {
+        return String::new();
+    }
+    let plus = if more { "+" } else { "" };
+    format!("\nshowing {shown} of {total}{plus} {noun}")
+}
+
+/// The fuzzy answer: file-name matches, then content matches.
+fn render_fuzzy(names: &[String], contents: &[FileHits]) -> String {
+    let mut output = String::new();
+    if !names.is_empty() {
+        output.push_str("── file names ──\n");
+        for name in names {
+            let _ = writeln!(output, "{name}");
+        }
+    }
+    if !contents.is_empty() {
+        if !names.is_empty() {
+            output.push('\n');
+        }
+        output.push_str("── contents ──\n");
+        output.push_str(&render_hits(contents));
+    }
+    output
+}
+
+/// Content matches as `path:line:text`, context as `path-line-text`, files separated by a blank line.
+fn render_hits(files: &[FileHits]) -> String {
+    let mut output = String::new();
+    for (i, file) in files.iter().enumerate() {
+        if i > 0 {
+            output.push('\n');
+        }
+        for hit in &file.hits {
+            for (line, text) in &hit.before {
+                let _ = writeln!(output, "{}-{line}-{text}", file.path);
+            }
+            for (line, text) in &hit.lines {
+                let _ = writeln!(output, "{}:{line}:{text}", file.path);
+            }
+            for (line, text) in &hit.after {
+                let _ = writeln!(output, "{}-{line}-{text}", file.path);
+            }
+        }
+    }
+    output
+}
+
+/// The one missing-query error, naming the parameter and the filters that can stand alone.
+fn missing_query() -> anyhow::Error {
+    anyhow::anyhow!(
+        "usage: missing required field 'query' (not 'pattern' or 'search'). \
+         For 'fuzzy' it may be omitted when 'path'/'ext' alone are enough, \
+         e.g. {{\"query\": \"my_search\", \"path\": \"src\", \"ext\": \"rs\"}}."
+    )
 }
 
 #[async_trait]
@@ -396,48 +618,39 @@ impl Tool for SearchTool {
             &json!({
                 "mode": {
                     "type": "string",
-                    "enum": ["files", "grep"],
-                    "description": "'files' = fuzzy file/path name search; 'grep' = content search. Default: 'grep'."
+                    "enum": ["fuzzy", "exact"],
+                    "description": "'fuzzy' (default) matches file names and contents tolerantly; 'exact' matches contents with a regular expression that may span lines."
                 },
                 "query": {
                     "type": "string",
-                    "description": "The search query; may carry inline `*.rs`/`src/` constraints. For 'files': fuzzy text. For 'grep': the pattern."
-                },
-                "grep_mode": {
-                    "type": "string",
-                    "enum": ["fuzzy", "plain_text", "regex"],
-                    "description": "Grep only: 'fuzzy' (default), 'plain_text' or 'regex'; ignored in 'files' mode."
+                    "description": "What to look for. 'fuzzy': text, misspellings tolerated, may carry inline `*.rs`/`src/` constraints. 'exact': a regular expression, a plain literal included."
                 },
                 "case_sensitive": {
                     "type": "boolean",
-                    "description": "Grep only, default true; false is smart-case. Ignored in 'files' mode."
+                    "description": "Default true; false is smart-case: insensitive while the pattern is all lowercase."
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Max results (default 50, max 500)."
-                },
-                "offset": {
-                    "type": "integer",
-                    "description": "Pagination offset (default 0). In 'grep' mode it skips files, not matches."
+                    "description": "Max results (default 50, max 500). A cut answer says how many it showed."
                 },
                 "context_lines": {
                     "type": "integer",
-                    "description": "Context lines before and after each match (grep only, default 0)."
+                    "description": "Context lines before and after each content match (default 0)."
                 },
                 "path": {
                     "type": "string",
-                    "description": "Path segment filter; appends a trailing slash. Combines with inline `src/`."
+                    "description": "Path filter: a relative path prefix, e.g. `src/tools`."
                 },
                 "ext": {
                     "type": "string",
-                    "description": "File extension filter; appends a glob. Combines with inline `*.rs`."
+                    "description": "File extension filter, e.g. `rs` or `.rs`."
                 }
             }),
             &["query"],
         )
     }
 
-    fn side_effects(&self) -> bool {
+    fn side_effects(&self, _args: &serde_json::Value) -> bool {
         // The lazy git-init is idempotent and read-only, so search stays groupable.
         false
     }
@@ -460,33 +673,16 @@ impl Tool for SearchTool {
 
         normalize_search_args(&mut args);
 
-        let mode = super::get_opt_str(&args, "mode")
-            .unwrap_or("grep")
-            .to_string();
-
-        let query = resolve_query(&args).ok_or_else(|| {
-            anyhow::anyhow!(
-                "Missing required field: 'query'. \
-                 Note: the parameter is called 'query' (not 'pattern' or 'search'). \
-                 Use the 'ext'/'path' parameters or inline constraints like *.rs, src/, \
-                 e.g. {{\"query\": \"my_search\", \"path\": \"src\", \"ext\": \"rs\"}}."
-            )
-        })?;
-
-        // The Rust `regex` crate has no lookaround; detecting it prevents a silent plain-text
-        // fallback with wrong results.
-        if mode == "grep" {
-            let grep_mode = super::get_opt_str(&args, "grep_mode").unwrap_or("fuzzy");
-            if grep_mode == "regex"
-                && (query.contains("(?=")
-                    || query.contains("(?!")
-                    || query.contains("(?<=")
-                    || query.contains("(?<!"))
-            {
-                anyhow::bail!(
-                    "This regex pattern uses lookahead/lookbehind assertions which are not supported by the search tool's regex engine. Use plain_text or fuzzy mode instead, or reformulate the pattern without lookaround."
-                );
-            }
+        let mode = Mode::parse(super::get_opt_str(&args, "mode"))?;
+        let case_sensitive = super::get_bool(&args, "case_sensitive", true)?;
+        let context_lines = super::get_usize(&args, "context_lines", 0)?;
+        let max_results =
+            super::get_usize(&args, "max_results", DEFAULT_MAX_RESULTS)?.min(MAX_RESULTS_LIMIT);
+        if max_results == 0 {
+            anyhow::bail!(
+                "usage: max_results must be at least 1 (got 0). \
+                 Use the default ({DEFAULT_MAX_RESULTS}) or a positive value."
+            );
         }
 
         // Schema keys and aliases valid in args; any other top-level key is an agent mistake.
@@ -504,7 +700,6 @@ impl Tool for SearchTool {
                     .collect()
             })
             .unwrap_or_default();
-
         let unknown_param_warning = if unknown_keys.is_empty() {
             None
         } else {
@@ -516,34 +711,26 @@ impl Tool for SearchTool {
             ))
         };
 
-        let fff_query = parse_grep_query(&query);
-        let query_constraints: Vec<Constraint<'_>> = fff_query.constraints.clone();
-
-        let max_results =
-            super::get_usize(&args, "max_results", DEFAULT_MAX_RESULTS)?.min(MAX_RESULTS_LIMIT);
-
-        if max_results == 0 {
-            anyhow::bail!(
-                "max_results must be at least 1. Got 0. \
-                 Use the default (50) or a positive value."
-            );
-        }
-
-        let offset = super::get_usize(&args, "offset", 0)?;
-
-        let entry = resolve_workspace_engine(ws).await?;
-
-        let mut output = match mode.as_str() {
-            "files" => Self::search_files(&entry, &query, max_results, offset, &query_constraints),
-            "grep" => Self::search_greps(
-                &entry,
-                &query,
-                max_results,
-                offset,
-                &args,
-                &query_constraints,
-            )?,
-            _ => anyhow::bail!("Invalid mode '{mode}'. Allowed values: 'files', 'grep'."),
+        let mut output = match mode {
+            Mode::Fuzzy => {
+                let query = resolve_query(&args).ok_or_else(missing_query)?;
+                Self::fuzzy(ws, &query, max_results, case_sensitive, context_lines).await?
+            }
+            Mode::Exact => {
+                let pattern = super::get_opt_str(&args, "query")
+                    .filter(|q| !q.is_empty())
+                    .ok_or_else(missing_query)?;
+                Self::exact(
+                    ws,
+                    pattern,
+                    max_results,
+                    case_sensitive,
+                    context_lines,
+                    path_filter(&args),
+                    ext_filter(&args),
+                )
+                .await?
+            }
         };
 
         // Append the unknown-parameter warning after the main output.
@@ -553,117 +740,6 @@ impl Tool for SearchTool {
 
         Ok(output)
     }
-}
-
-/// Format a constraint for the agent: the enum's `Debug` is machine-oriented.
-fn format_constraint(constraint: &Constraint<'_>) -> String {
-    match constraint {
-        Constraint::Extension(s) => format!("*.{s}"),
-        Constraint::Glob(s) => format!("glob:{s}"),
-        Constraint::Parts(parts) => parts.join(" "),
-        Constraint::Text(s) => (*s).to_string(),
-        Constraint::Exclude(parts) => format!("!{}", parts.join(" ")),
-        Constraint::PathSegment(s) | Constraint::FilePath(s) => format!("{s}/"),
-        Constraint::FileType(s) => format!("type:{s}"),
-        Constraint::GitStatus(status) => {
-            let label = match status {
-                GitStatusFilter::Modified => "modified",
-                GitStatusFilter::Untracked => "untracked",
-                GitStatusFilter::Staged => "staged",
-                GitStatusFilter::Unmodified => "unmodified",
-            };
-            format!("status:{label}")
-        }
-        Constraint::Not(inner) => format!("!{}", format_constraint(inner)),
-    }
-}
-
-fn format_constraints(constraints: &[Constraint<'_>]) -> String {
-    constraints
-        .iter()
-        .map(|c| format_constraint(c))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Diagnostic output for a zero-result grep.
-fn build_grep_zero_diag(
-    query: &str,
-    result: &fff_search::grep::GrepResult<'_>,
-    max_results: usize,
-    offset: usize,
-    constraints: &[Constraint<'_>],
-    regex_note: &str,
-) -> String {
-    let mut diag =
-        format!("No matches found for '{query}'.\nTotal: 0 matches in 0 files{regex_note}");
-
-    let pagination_past_end =
-        result.next_file_offset == 0 && result.total_files_searched == 0 && offset > 0;
-
-    diag.push_str("\n── diagnostics ──\n");
-    let _ = writeln!(
-        diag,
-        "  total_files: {} (files in index)",
-        result.total_files
-    );
-    let _ = writeln!(
-        diag,
-        "  total_files_searched: {} (files searched this call)",
-        result.total_files_searched
-    );
-    let _ = writeln!(
-        diag,
-        "  filtered_file_count: {} (searchable files after filtering: \
-         excludes binary, too-large, etc.)",
-        result.filtered_file_count
-    );
-    let _ = writeln!(diag, "  files_with_matches: {}", result.files_with_matches);
-    let _ = writeln!(diag, "  offset: {offset}  limit: {max_results}");
-    let _ = writeln!(
-        diag,
-        "  next_file_offset: {} (0 = no more files to search)",
-        result.next_file_offset
-    );
-
-    if !constraints.is_empty() {
-        let _ = writeln!(diag, "  constraints: {}", format_constraints(constraints));
-    }
-
-    if pagination_past_end {
-        let _ = writeln!(
-            diag,
-            "  ⚠ offset={offset} exceeds total prefiltered files ({total}) — no files to search. Try offset=0.",
-            total = result.filtered_file_count
-        );
-    } else if result.next_file_offset > 0 {
-        // More files to search, but the offset landed in a gap between matching files.
-        let _ = writeln!(
-            diag,
-            "  ℹ offset={} covered the searched range but found no matches — \
-             try offset={} to continue searching further files",
-            offset, result.next_file_offset
-        );
-    } else if result.total_files == 0 {
-        diag.push_str("  ℹ index has 0 files — results populate as files are added\n");
-    } else if result.filtered_file_count == 0
-        && result.total_files_searched == 0
-        && result.total_files > 0
-    {
-        diag.push_str(
-            "  ℹ all files filtered out by constraints — try broader query or fewer constraints\n",
-        );
-    } else if offset > 0 && result.total_files_searched > 0 && result.next_file_offset == 0 {
-        diag.push_str(
-            "  ⚠ offset may be stale from a previous search — try offset=0 for a fresh search\n",
-        );
-    } else if result.files_with_matches == 0 {
-        diag.push_str(
-            "  ℹ 0 files matched — try broader query, different grep_mode, or remove constraints\n",
-        );
-    }
-
-    diag
 }
 
 #[cfg(test)]
@@ -682,57 +758,37 @@ mod tests {
         assert_eq!(result.as_deref(), expected, "case '{name}' failed");
     }
 
-    #[expect(clippy::too_many_lines)] // one row per alias, constraint and empty-query spelling
+    #[test]
+    fn mode_parse_cases() {
+        assert!(matches!(Mode::parse(None), Ok(Mode::Fuzzy)));
+        assert!(matches!(Mode::parse(Some("fuzzy")), Ok(Mode::Fuzzy)));
+        assert!(matches!(Mode::parse(Some("exact")), Ok(Mode::Exact)));
+        let err = Mode::parse(Some("grep")).unwrap_err().to_string();
+        assert!(err.starts_with("usage: "), "got: {err}");
+        assert!(err.contains("'fuzzy'"), "got: {err}");
+    }
+
+    #[test]
+    fn normalize_search_args_rewrites_the_first_alias() {
+        let mut args = json!({"pattern": "struct Foo"});
+        normalize_search_args(&mut args);
+        assert_eq!(args["query"], "struct Foo");
+        assert!(args.get("pattern").is_none());
+
+        let mut args = json!({"query": "primary", "search": "secondary"});
+        normalize_search_args(&mut args);
+        assert_eq!(args["query"], "primary");
+        assert_eq!(args["search"], "secondary");
+
+        // A call carrying only filters stays as it is.
+        let mut args = json!({"path": "src"});
+        normalize_search_args(&mut args);
+        assert_eq!(args, json!({"path": "src"}));
+    }
+
     #[test]
     fn resolve_query_cases() {
         let cases = [
-            ResolveCase {
-                name: "pattern alias resolves to query",
-                input: json!({"pattern": "struct Foo"}),
-                expected: Some("struct Foo"),
-            },
-            ResolveCase {
-                name: "search alias resolves to query",
-                input: json!({"search": "bar"}),
-                expected: Some("bar"),
-            },
-            ResolveCase {
-                name: "search_term alias resolves to query",
-                input: json!({"search_term": "baz"}),
-                expected: Some("baz"),
-            },
-            ResolveCase {
-                name: "grep_search is NOT recognized by resolve_query",
-                input: json!({"grep_search": "qux"}),
-                expected: None,
-            },
-            ResolveCase {
-                name: "canonical query overrides all aliases",
-                input: json!({
-                    "query": "primary",
-                    "pattern": "secondary",
-                    "search": "tertiary",
-                    "search_term": "quaternary",
-                }),
-                expected: Some("primary"),
-            },
-            ResolveCase {
-                name: "pattern overrides search and search_term",
-                input: json!({
-                    "pattern": "from_pattern",
-                    "search": "from_search",
-                    "search_term": "from_term",
-                }),
-                expected: Some("from_pattern"),
-            },
-            ResolveCase {
-                name: "search overrides search_term",
-                input: json!({
-                    "search": "from_search",
-                    "search_term": "from_term",
-                }),
-                expected: Some("from_search"),
-            },
             ResolveCase {
                 name: "path gets trailing slash",
                 input: json!({"path": "src"}),
@@ -741,6 +797,11 @@ mod tests {
             ResolveCase {
                 name: "path with trailing slash deduplicated",
                 input: json!({"path": "src/"}),
+                expected: Some("src/"),
+            },
+            ResolveCase {
+                name: "leading ./ stripped from path",
+                input: json!({"path": "./src"}),
                 expected: Some("src/"),
             },
             ResolveCase {
@@ -840,66 +901,181 @@ mod tests {
     }
 
     #[test]
-    fn format_files_zero_result_cases() {
-        struct ZeroResultCase {
-            name: &'static str,
-            query: &'static str,
-            max_results: usize,
-            offset: usize,
-            constraints: &'static [Constraint<'static>],
-            total_matched: usize,
-            total_files: usize,
-            expected: &'static str,
+    fn sink_lines_cases() {
+        assert_eq!(sink_lines(b"one\ntwo\n"), vec!["one", "two"]);
+        assert_eq!(sink_lines(b"one\ntwo"), vec!["one", "two"]);
+        assert_eq!(sink_lines(b"one\r\ntwo\r\n"), vec!["one", "two"]);
+        assert_eq!(sink_lines(b"only"), vec!["only"]);
+    }
+
+    #[test]
+    fn under_prefix_cases() {
+        let root = Path::new("/ws");
+        assert!(under_prefix(root, Path::new("/ws"), "src/tools"));
+        assert!(under_prefix(root, Path::new("/ws/src"), "src/tools"));
+        assert!(under_prefix(root, Path::new("/ws/src/tools"), "src/tools"));
+        assert!(under_prefix(
+            root,
+            Path::new("/ws/src/tools/x.rs"),
+            "src/tools"
+        ));
+        assert!(!under_prefix(root, Path::new("/ws/docs"), "src/tools"));
+        assert!(!under_prefix(
+            root,
+            Path::new("/ws/src/tools.rs"),
+            "src/tools"
+        ));
+        assert!(!under_prefix(root, Path::new("/ws/src/tool"), "src/tools"));
+    }
+
+    fn hit(line: u64) -> Hit {
+        Hit {
+            before: Vec::new(),
+            lines: vec![(line, format!("line {line}"))],
+            after: Vec::new(),
         }
-        let cases = [
-            ZeroResultCase {
-                name: "no match with a constraint",
-                query: "foo",
-                max_results: 50,
-                offset: 0,
-                constraints: &[Constraint::Extension("rs")],
-                total_matched: 0,
-                total_files: 123,
-                expected: concat!(
-                    "No files matching 'foo' found in workspace.\n",
-                    "Total: 0 files\n",
-                    "── diagnostics ──\n",
-                    "  total_files: 123 (files in index)\n",
-                    "  total_matched: 0 (matches before pagination)\n",
-                    "  offset: 0  limit: 50\n",
-                    "  constraints: *.rs\n",
-                    "  ℹ 0 files matched before pagination — try broader query or remove constraints\n",
-                ),
+    }
+
+    fn file(path: &str, lines: &[u64]) -> FileHits {
+        FileHits {
+            path: path.to_string(),
+            hits: lines.iter().copied().map(hit).collect(),
+        }
+    }
+
+    #[test]
+    fn cap_hits_keeps_the_limit_and_drops_emptied_files() {
+        let mut files = vec![file("a.rs", &[1, 2, 3]), file("b.rs", &[4, 5, 6])];
+        assert_eq!(cap_hits(&mut files, 4), 4);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].hits.len(), 3);
+        assert_eq!(files[1].hits.len(), 1);
+
+        let mut files = vec![file("a.rs", &[1, 2, 3]), file("b.rs", &[4, 5, 6])];
+        assert_eq!(cap_hits(&mut files, 3), 3);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "a.rs");
+
+        let mut files = vec![file("a.rs", &[1])];
+        assert_eq!(cap_hits(&mut files, 50), 1);
+        assert_eq!(files[0].hits.len(), 1);
+    }
+
+    #[test]
+    fn cut_line_cases() {
+        assert_eq!(cut_line(10, 10, false, "matches"), "");
+        assert_eq!(
+            cut_line(50, 213, false, "matches"),
+            "\nshowing 50 of 213 matches"
+        );
+        assert_eq!(
+            cut_line(50, 5000, true, "matches"),
+            "\nshowing 50 of 5000+ matches"
+        );
+    }
+
+    #[test]
+    fn render_hits_uses_the_path_line_text_shape() {
+        let mut with_context = hit(2);
+        with_context.before = vec![(1, "before".to_string())];
+        with_context.after = vec![(3, "after".to_string())];
+        let files = vec![
+            FileHits {
+                path: "src/a.rs".to_string(),
+                hits: vec![with_context],
             },
-            ZeroResultCase {
-                name: "pagination past the prefiltered matches",
-                query: "bar",
-                max_results: 50,
-                offset: 40,
-                constraints: &[],
-                total_matched: 30,
-                total_files: 200,
-                expected: concat!(
-                    "No files matching 'bar' found in workspace.\n",
-                    "Total: 0 files\n",
-                    "── diagnostics ──\n",
-                    "  total_files: 200 (files in index)\n",
-                    "  total_matched: 30 (matches before pagination)\n",
-                    "  offset: 40  limit: 50\n",
-                    "  ⚠ offset=40 exceeds total prefiltered files (30) — no files to search. Try offset=0.\n",
-                ),
-            },
+            file("src/b.rs", &[9]),
         ];
-        for case in cases {
-            let diag = SearchTool::format_files_zero_result(
-                case.query,
-                case.max_results,
-                case.offset,
-                case.constraints,
-                case.total_matched,
-                case.total_files,
-            );
-            assert_eq!(diag, case.expected, "{}", case.name);
-        }
+        assert_eq!(
+            render_hits(&files),
+            concat!(
+                "src/a.rs-1-before\n",
+                "src/a.rs:2:line 2\n",
+                "src/a.rs-3-after\n",
+                "\n",
+                "src/b.rs:9:line 9\n",
+            )
+        );
+    }
+
+    #[test]
+    fn exact_search_spans_lines_and_numbers_them() {
+        let (_dir, root) = crate::util::test::temp_workspace_path(&[
+            ("a.rs", b"fn one() {\n    let x = 1;\n}\n"),
+            ("nested/b.rs", b"alpha\nbeta\n"),
+            ("notes.txt", b"alpha\nbeta\n"),
+        ]);
+
+        let (files, searched) = exact_search(&root, "alpha\\s+beta", true, 0, None, None).unwrap();
+        assert_eq!(searched, 3);
+        let mut paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, vec!["nested/b.rs", "notes.txt"]);
+        // A match across the line break reports both lines with their own numbers.
+        let nested = files
+            .iter()
+            .find(|file| file.path == "nested/b.rs")
+            .unwrap();
+        assert_eq!(
+            nested.hits[0].lines,
+            vec![(1, "alpha".to_string()), (2, "beta".to_string())]
+        );
+    }
+
+    #[test]
+    fn exact_search_reports_context_and_honours_the_filters() {
+        let (_dir, root) = crate::util::test::temp_workspace_path(&[
+            ("a.rs", b"one\ntwo\nthree\n"),
+            ("nested/b.rs", b"one\ntwo\nthree\n"),
+        ]);
+
+        let (files, _) = exact_search(&root, "two", true, 1, None, None).unwrap();
+        assert_eq!(files.len(), 2);
+        let hit = &files[0].hits[0];
+        assert_eq!(hit.lines, vec![(2, "two".to_string())]);
+        assert_eq!(hit.before, vec![(1, "one".to_string())]);
+        assert_eq!(hit.after, vec![(3, "three".to_string())]);
+
+        let (files, _) = exact_search(&root, "two", true, 0, Some("nested"), None).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["nested/b.rs"]
+        );
+
+        let (files, _) = exact_search(&root, "two", true, 0, None, Some("rs")).unwrap();
+        assert_eq!(files.len(), 2);
+        let (files, _) = exact_search(&root, "two", true, 0, None, Some("txt")).unwrap();
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_pattern_is_a_usage_error() {
+        let err = build_exact_matcher("foo(", true).unwrap_err().to_string();
+        assert!(err.starts_with("usage: "), "got: {err}");
+        assert!(build_exact_matcher("foo", true).is_ok());
+    }
+
+    #[test]
+    fn render_fuzzy_labels_the_two_sections() {
+        let names = vec!["src/a.rs".to_string()];
+        let contents = vec![file("src/b.rs", &[9])];
+        assert_eq!(
+            render_fuzzy(&names, &contents),
+            concat!(
+                "── file names ──\n",
+                "src/a.rs\n",
+                "\n",
+                "── contents ──\n",
+                "src/b.rs:9:line 9\n",
+            )
+        );
+        assert_eq!(render_fuzzy(&names, &[]), "── file names ──\nsrc/a.rs\n");
+        assert_eq!(
+            render_fuzzy(&[], &contents),
+            "── contents ──\nsrc/b.rs:9:line 9\n"
+        );
     }
 }

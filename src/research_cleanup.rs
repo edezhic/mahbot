@@ -307,8 +307,8 @@ pub(crate) async fn research_cleanup_row_exists(
 ) -> Result<bool> {
     Ok(conn
         .query_optional(
-            "SELECT 1 FROM jobs WHERE id = ?1 AND kind = 'research_cleanup'",
-            params![job_id],
+            "SELECT 1 FROM jobs WHERE id = ?1 AND kind = ?2",
+            params![job_id, crate::jobs::RESEARCH_CLEANUP_KIND],
             |_| Ok::<(), anyhow::Error>(()),
         )
         .await?
@@ -323,10 +323,12 @@ pub(crate) async fn research_cleanup_row_exists(
 /// Spawning here would DOUBLE-run the same `cleanup_{run_id}` agent: the boot-scan arm registers
 /// the same id via AgentRegistry, replacing and cancelling this dispatch. The folder test is a
 /// replay discriminator only, never a dispatch condition. Called from `recover_from_restart`,
-/// before the envelope is routed.
+/// before the envelope is routed. `target` is the pending row's stored address — the asker the
+/// cleanup row names when no queued result is left to read it from.
 pub(crate) async fn dispatch_cleanup_for_pending_envelope(
     job_id: &str,
     envelope: &crate::agent::message_router::AgentJob,
+    target: &str,
 ) {
     let Ok(Some(ws)) = crate::workspace::store()
         .get_by_name(&envelope.workspace_name)
@@ -346,15 +348,21 @@ pub(crate) async fn dispatch_cleanup_for_pending_envelope(
         );
         return;
     }
-    if let Err(e) = create_cleanup_job_row(job_id, &ws).await {
+    if let Err(e) = create_cleanup_job_row(job_id, &ws, Some(target)).await {
         tracing::warn!(job = %job_id, error = %e, "Cleanup row creation for pending envelope failed");
     }
 }
 
 /// Create the durable `research_cleanup` jobs row for a run (dedup marker + folder-hold), shared by
-/// the fresh dispatch, the boot-replay hook and tests. `Ok(Some(prompt))` when the row was created,
-/// `Ok(None)` when it already exists. Idempotent.
-async fn create_cleanup_job_row(job_id: &str, ws: &Workspace) -> Result<Option<String>> {
+/// the fresh dispatch, the boot-replay hook and tests. `known_asker` is the delivery target the
+/// caller already computed — the asker the row takes when given, else the stored one
+/// ([`crate::jobs::cleanup_asker`]). `Ok(Some(prompt))` when the row was created, `Ok(None)` when it
+/// already exists. Idempotent.
+pub(crate) async fn create_cleanup_job_row(
+    job_id: &str,
+    ws: &Workspace,
+    known_asker: Option<&str>,
+) -> Result<Option<String>> {
     let conn = &crate::session::store().conn;
     // The row itself is the dedup marker: a surviving row means a cleanup is already pending.
     if research_cleanup_row_exists(conn, job_id).await? {
@@ -369,6 +377,11 @@ async fn create_cleanup_job_row(job_id: &str, ws: &Workspace) -> Result<Option<S
     let dump_path = run_root.join(COMMAND_DUMP_FILE);
     let prompt = build_cleanup_prompt(job_id, &run_root, &dump_path, ws);
 
+    // The run's asker, so the same id does not change hands when this row appears or when the result
+    // it was read from is delivered — the same rule the cancel path's
+    // `jobs::transition_research_to_cleanup` applies.
+    let asker =
+        crate::jobs::cleanup_asker(crate::jobs::AskSource::Conn(conn), job_id, known_asker).await;
     // Durable jobs row: id == run_id (folder name) → the row holds the folder.
     crate::jobs::spawn_job(
         conn,
@@ -385,7 +398,10 @@ async fn create_cleanup_job_row(job_id: &str, ws: &Workspace) -> Result<Option<S
             task: prompt.clone(),
         }],
         &crate::jobs::SpawnChild::ResearchCleanup,
-        crate::jobs::Dispatch::default(),
+        crate::jobs::Dispatch {
+            dispatcher: asker.as_deref(),
+            ..Default::default()
+        },
     )
     .await
     .map_err(|e| {
@@ -406,8 +422,9 @@ pub(crate) async fn dispatch_research_cleanup(
     job_id: &str,
     question: &str,
     ws: &Workspace,
+    known_asker: Option<&str>,
 ) -> Result<()> {
-    let Some(prompt) = create_cleanup_job_row(job_id, ws).await? else {
+    let Some(prompt) = create_cleanup_job_row(job_id, ws, known_asker).await? else {
         return Ok(());
     };
     spawn_cleanup_agent(job_id, question, ws, &prompt);
@@ -949,6 +966,148 @@ mod tests {
         assert!(orphan.exists(), "now-mentioned orphan kept");
     }
 
+    /// The cleanup row carries the run's asker, so the same id stays the same holder's work after
+    /// the result it was read from has been delivered.
+    #[tokio::test]
+    async fn the_cleanup_row_keeps_the_runs_asker_after_delivery() {
+        init_stores().await;
+        crate::util::test::create_test_workspace("/tmp/test_ws_cleanup_asker", "cleanup_asker_ws")
+            .await;
+        let ws = crate::workspace::test_ws_named("/tmp/test_ws_cleanup_asker", "cleanup_asker_ws");
+        let conn = &crate::session::store().conn;
+        let id = "run_asker";
+        let mut result = crate::agent::message_router::admin_assistant_job(
+            "the findings".to_string(),
+            crate::agent::message_router::MessageKind::ResearchResult,
+            None,
+        );
+        crate::agent::message_router::persist_and_stamp(&mut result, id.to_string())
+            .await
+            .expect("the run's result, still queued");
+        let asker = crate::jobs::pending_envelope(conn, id)
+            .await
+            .unwrap()
+            .expect("the queued result")
+            .1;
+
+        create_cleanup_job_row(id, &ws, None)
+            .await
+            .expect("the cleanup row");
+
+        let recorded = crate::jobs::job_row(conn, id)
+            .await
+            .unwrap()
+            .expect("the cleanup row")
+            .caller_agent_id;
+        assert_eq!(
+            recorded.as_deref(),
+            Some(asker.as_str()),
+            "the row names the run's asker, not the pass's own"
+        );
+        crate::jobs::delete_pending_job(conn, id).await.unwrap();
+        let recorded = crate::jobs::job_row(conn, id)
+            .await
+            .unwrap()
+            .expect("the cleanup row")
+            .caller_agent_id;
+        assert_eq!(
+            recorded.as_deref(),
+            Some(asker.as_str()),
+            "delivering the result does not change the id's hands"
+        );
+    }
+
+    /// The cleanup row names the completion's own delivery target when nothing is left to read an
+    /// asker from: a stop that deletes the queued result before the row is opened does not take the
+    /// id out of its holder's hands.
+    #[tokio::test]
+    async fn the_cleanup_row_keeps_the_completions_asker_when_no_result_is_queued() {
+        init_stores().await;
+        crate::util::test::create_test_workspace(
+            "/tmp/test_ws_cleanup_stopped",
+            "cleanup_stopped_ws",
+        )
+        .await;
+        let ws =
+            crate::workspace::test_ws_named("/tmp/test_ws_cleanup_stopped", "cleanup_stopped_ws");
+        let conn = &crate::session::store().conn;
+        let id = "run_asker_stopped";
+        let asker = crate::address::AgentAddress::assistant("guest-one").id();
+        create_cleanup_job_row(id, &ws, Some(&asker))
+            .await
+            .expect("the cleanup row");
+        assert_eq!(
+            crate::jobs::job_row(conn, id)
+                .await
+                .unwrap()
+                .expect("the cleanup row")
+                .caller_agent_id
+                .as_deref(),
+            Some(asker.as_str())
+        );
+    }
+
+    /// The cancel handoff's cleanup row names the same asker as the completion's: the target of the
+    /// run's queued result, never the command line that dispatched it, so the same id is the same
+    /// holder's whichever writer opened its cleanup row.
+    #[tokio::test]
+    async fn the_cancel_handoffs_cleanup_row_names_the_same_asker() {
+        init_stores().await;
+        let conn = &crate::session::store().conn;
+        let id = "run_asker_cancel";
+        // A command-line research call records the command line as the run's caller (the agent id
+        // of every CLI tool call), while the result it produces is addressed to the admin's
+        // Assistant — the two really differ on this path.
+        crate::jobs::spawn_job(
+            conn,
+            id,
+            "question?",
+            "cleanup_asker_ws",
+            crate::users::ADMIN_USER_NAME,
+            crate::cli::CHANNEL,
+            crate::Role::Assistant,
+            &[],
+            &crate::jobs::SpawnChild::Research,
+            crate::jobs::Dispatch {
+                dispatcher: Some(crate::cli::CHANNEL),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the run's row");
+        let mut result = crate::agent::message_router::admin_assistant_job(
+            "the findings".to_string(),
+            crate::agent::message_router::MessageKind::ResearchResult,
+            None,
+        );
+        crate::agent::message_router::persist_and_stamp(&mut result, id.to_string())
+            .await
+            .expect("the run's result, still queued");
+        let asker = crate::jobs::cleanup_asker(crate::jobs::AskSource::Conn(conn), id, None)
+            .await
+            .expect("the queued result's target");
+        assert_ne!(
+            asker,
+            crate::cli::CHANNEL,
+            "the queued result names the admin's Assistant, not the command line that dispatched it"
+        );
+
+        crate::jobs::transition_research_to_cleanup(conn, id, "clean up", "cleanup_asker_ws", None)
+            .await
+            .expect("the handoff");
+
+        assert_eq!(
+            crate::jobs::job_row(conn, id)
+                .await
+                .unwrap()
+                .expect("the cleanup row")
+                .caller_agent_id
+                .as_deref(),
+            Some(asker.as_str()),
+            "the handoff writes the same asker the completion's cleanup row does"
+        );
+    }
+
     #[tokio::test]
     async fn dispatch_research_cleanup_deduped_by_jobs_row() {
         init_stores().await;
@@ -976,14 +1135,14 @@ mod tests {
                 .unwrap(),
             "the pre-created row is the dedup marker"
         );
-        dispatch_research_cleanup("run_dedup", "test question", &ws)
+        dispatch_research_cleanup("run_dedup", "test question", &ws, None)
             .await
             .unwrap();
         let rows = crate::session::store()
             .conn
             .query(
-                "SELECT COUNT(*) FROM jobs WHERE id = 'run_dedup' AND kind = 'research_cleanup'",
-                (),
+                "SELECT COUNT(*) FROM jobs WHERE id = 'run_dedup' AND kind = ?1",
+                params![crate::jobs::RESEARCH_CLEANUP_KIND],
             )
             .await
             .unwrap();

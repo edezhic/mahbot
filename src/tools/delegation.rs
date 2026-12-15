@@ -1,5 +1,5 @@
-//! The optional `place` argument of the two dispatch tools (`analyze` and `send`): a holder that
-//! declares it can point a round at a chosen directory instead of its own workspace.
+//! The optional `place` argument of the dispatch and research engines behind `agents`: a holder
+//! that declares it can point a round at a chosen directory instead of its own workspace.
 //!
 //! Resolution is exact and every refusal is explicit — a place that resolves to nothing usable
 //! never falls back to the caller's own workspace. A value is either a managed workspace named

@@ -8,6 +8,18 @@ use crate::Workspace;
 use crate::agent::registry::ParentKey;
 use crate::research_cleanup::COMMAND_DUMP_FILE;
 
+/// What a cancel did to a deep round, so the caller can say what actually happened.
+pub(crate) enum ResearchStop {
+    /// An orchestrator is alive: it ends at its next stage boundary, and its cancelled exit never
+    /// delivers a report.
+    Cooperative,
+    /// No orchestrator was alive, so the run's durable rows — a queued report included — were
+    /// swept here.
+    Swept,
+    /// No orchestrator was alive and the sweep failed: the rows stay for the boot resume.
+    SweepFailed,
+}
+
 /// The manual cancel action, run from the GUI on confirm and the workspace abandon path. The run's
 /// cancel signal is fired FIRST, before any row deletion, so the orchestrator observes it at its
 /// next boundary and stops; every agent of the run is then cancelled as a group via its parent key,
@@ -15,17 +27,22 @@ use crate::research_cleanup::COMMAND_DUMP_FILE;
 /// Cancellation is cooperative, so an in-flight call may finish but no new sub-agents spawn. With
 /// no orchestrator alive to observe the signal, the durable rows are swept directly (the folder
 /// release is dump-guarded); otherwise its cancelled-exit handoff owns the rest. Infallible by
-/// design: some path always makes progress.
-pub(crate) async fn cancel_research_run(job_id: &str) {
+/// design: some path always makes progress, and the answer says which one.
+pub(crate) async fn cancel_research_run(job_id: &str) -> ResearchStop {
     crate::stop::fire(job_id);
     crate::agent::registry::AGENT_REGISTRY
         .cancel_by_parent_key(&ParentKey::Research(job_id.to_string()));
     crate::agent::registry::NON_AGENT_CALLS
         .remove_by_parent_key(&ParentKey::Research(job_id.to_string()));
-    if !crate::stop::is_registered(job_id)
-        && let Err(e) = sweep_cancelled_run(job_id).await
-    {
-        tracing::warn!(job = %job_id, error = %e, "cancel sweep failed — durable rows left for boot resume");
+    if crate::stop::is_registered(job_id) {
+        return ResearchStop::Cooperative;
+    }
+    match sweep_cancelled_run(job_id).await {
+        Ok(()) => ResearchStop::Swept,
+        Err(e) => {
+            tracing::warn!(job = %job_id, error = %e, "cancel sweep failed — durable rows left for boot resume");
+            ResearchStop::SweepFailed
+        }
     }
 }
 
@@ -60,8 +77,9 @@ pub(crate) async fn hand_off_cancelled_run(
     job_id: &str,
     ws: &Workspace,
     question: &str,
+    known_asker: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(prompt) = hand_off_rows(job_id, ws).await? {
+    if let Some(prompt) = hand_off_rows(job_id, ws, known_asker).await? {
         crate::research_cleanup::spawn_cleanup_agent(job_id, question, ws, &prompt);
     }
     Ok(())
@@ -69,7 +87,11 @@ pub(crate) async fn hand_off_cancelled_run(
 
 /// Extracted for testability: `Some(prompt)` when the row became a `research_cleanup` row, `None`
 /// when suppressed (a cleanup row already exists, so the boot-resumable tail owns the folder).
-async fn hand_off_rows(job_id: &str, ws: &Workspace) -> Result<Option<String>, String> {
+async fn hand_off_rows(
+    job_id: &str,
+    ws: &Workspace,
+    known_asker: Option<&str>,
+) -> Result<Option<String>, String> {
     let conn = &crate::session::store().conn;
     if crate::research_cleanup::research_cleanup_row_exists(conn, job_id)
         .await
@@ -100,7 +122,7 @@ async fn hand_off_rows(job_id: &str, ws: &Workspace) -> Result<Option<String>, S
         .map_err(|e| format!("{e:#}"))?;
     let dump_path = run_root.join(COMMAND_DUMP_FILE);
     let prompt = crate::research_cleanup::build_cleanup_prompt(job_id, &run_root, &dump_path, ws);
-    crate::jobs::transition_research_to_cleanup(conn, job_id, &prompt, &ws.name)
+    crate::jobs::transition_research_to_cleanup(conn, job_id, &prompt, &ws.name, known_asker)
         .await
         .map_err(|e| format!("{e:#}"))?;
     delete_results_archive(job_id).await;
@@ -372,7 +394,7 @@ mod tests {
         let ws = crate::workspace::test_ws("/tmp/test_ws_handoff_no_dump");
 
         assert!(
-            hand_off_rows(run.id, &ws).await.unwrap().is_none(),
+            hand_off_rows(run.id, &ws, None).await.unwrap().is_none(),
             "no dump → no cleanup prompt"
         );
         assert_eq!(run.rows("jobs").await, 0, "research row swept");

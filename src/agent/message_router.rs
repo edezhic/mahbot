@@ -31,9 +31,9 @@ pub enum MessageKind {
     TicketNotify,
     /// Async AnalyzeTool result, injected into the caller's session.
     AnalyzeToolResult,
-    /// Async single-run worker dispatch's result (`send` `worker`), into the caller's session.
+    /// Async single-run worker dispatch's result (`dispatch` `worker`), into the caller's session.
     ImplementResult,
-    /// Async deep `analyze` run's result — one envelope per run.
+    /// Async deep research run's result — one envelope per run.
     ResearchResult,
     /// Mid-work ticket comment: through the agent's inbox, never a consumer loop.
     TicketComment,
@@ -56,6 +56,9 @@ pub enum MessageKind {
     /// workspace, so it answers into his own channels. Not `UserMessage`, so a guest can never make
     /// the owner's phone flash a failure.
     GuestReport,
+    /// A note one agent sends into another's conversation: framed as a note from a named agent
+    /// ([`crate::agent::format_note_message`]), never as a request from the user.
+    AgentNote,
 }
 
 /// An unknown field makes the envelope unreadable rather than silently dropped.
@@ -94,7 +97,7 @@ pub struct AgentJob {
     pub urgent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract: Option<crate::extract::Extract>,
-    /// Delivered nowhere: no notice, no turn, no failure. Only the command line's `send` sets it.
+    /// Delivered nowhere: no notice, no turn, no failure. Only the command line's `dispatch` sets it.
     #[serde(default)]
     pub suppressed: bool,
 }
@@ -134,6 +137,18 @@ const URGENT_ARRIVAL_SECS: u64 = 600;
 struct Consumer {
     jobs: mpsc::UnboundedSender<AgentJob>,
     urgent: Arc<UrgentArrivals>,
+    /// The conversation's note inbox. `None` for a consumer-less registration, whose `jobs` sender
+    /// already is that inbox.
+    notes: Option<Arc<NoteInbox>>,
+}
+
+/// Notes addressed to a conversation whose turns run under a consumer loop. A running turn drains
+/// [`Self::pending`] before each model call; a note that arrives while no turn runs wakes the loop,
+/// which starts the next turn with it.
+#[derive(Default)]
+pub(crate) struct NoteInbox {
+    pub(crate) pending: std::sync::Mutex<Vec<AgentJob>>,
+    changed: tokio::sync::Notify,
 }
 
 /// Urgent messages announced for one agent and not yet queued, with the token that ends each wait.
@@ -191,8 +206,9 @@ pub fn announce_urgent(agent_id: &str) -> Option<UrgentAnnouncement> {
 }
 
 /// Route a job to `agent_id`'s consumer, spawning one under a write lock (double-checked) when it
-/// is not registered.
-pub fn route(agent_id: &str, job: AgentJob) {
+/// is not registered. `false` when a consumer exists but has already gone away — nothing took the
+/// job, which only a caller that must know its message landed reads.
+pub fn route(agent_id: &str, job: AgentJob) -> bool {
     // A chain step's group is visible from the moment it is enqueued — while it waits in another
     // queue and for a replayed step.
     if let Some(chain) = job.chain() {
@@ -206,8 +222,9 @@ pub fn route(agent_id: &str, job: AgentJob) {
         if let Some(consumer) = guard.get(agent_id) {
             if consumer.jobs.send(job).is_err() {
                 error!(agent_id = %agent_id, "Router: consumer dropped — failed to route job");
+                return false;
             }
-            return;
+            return true;
         }
     }
 
@@ -220,15 +237,29 @@ pub fn route(agent_id: &str, job: AgentJob) {
     if let Some(consumer) = guard.get(agent_id) {
         if consumer.jobs.send(job).is_err() {
             error!(agent_id = %agent_id, "Router: consumer dropped (double-check) — failed to route job");
+            return false;
         }
-        return;
+        return true;
     }
 
     let (tx, rx) = mpsc::unbounded_channel::<AgentJob>();
     let urgent = Arc::new(UrgentArrivals::default());
+    let inbox = Arc::new(NoteInbox::default());
     let urgent_for_consumer = Arc::clone(&urgent);
+    let inbox_for_consumer = Arc::clone(&inbox);
     let agent_id_for_consumer = agent_id.to_string();
     let agent_id_for_cleanup = agent_id_for_consumer.clone();
+
+    // Registered BEFORE the loop starts and before the first job is sent: the loop is handed this
+    // same inbox, and a turn must find it already in the table.
+    guard.insert(
+        agent_id.to_string(),
+        Consumer {
+            jobs: tx.clone(),
+            urgent,
+            notes: Some(inbox),
+        },
+    );
 
     tokio::spawn(async move {
         // catch_unwind, so a panic does not leave a dead sender in the table and lose this agent's
@@ -238,6 +269,7 @@ pub fn route(agent_id: &str, job: AgentJob) {
             agent_id_for_consumer,
             rx,
             urgent_for_consumer,
+            inbox_for_consumer,
         ))
         .catch_unwind()
         .await;
@@ -263,9 +295,9 @@ pub fn route(agent_id: &str, job: AgentJob) {
 
     if tx.send(job).is_err() {
         error!(agent_id = %agent_id, "Router: brand-new consumer dropped immediately — failed to route job");
+        return false;
     }
-
-    guard.insert(agent_id.to_string(), Consumer { jobs: tx, urgent });
+    true
 }
 
 /// The `UserMessage` envelope every owner-side producer builds; fields such a message never
@@ -346,7 +378,7 @@ pub async fn route_user_message(
 
 // Persist `job` to `pending_jobs` under `id` and stamp it — the at-least-once boundary. A chain
 // step passes its deterministic id, so a replay finds the same row.
-async fn persist_and_stamp(job: &mut AgentJob, id: String) -> anyhow::Result<()> {
+pub(crate) async fn persist_and_stamp(job: &mut AgentJob, id: String) -> anyhow::Result<()> {
     persist_pending(job, id.clone()).await?;
     job.pending_job_id = Some(id);
     Ok(())
@@ -369,7 +401,7 @@ pub(crate) enum AnsweredFor {
 // Returns the id the acknowledgement prints when this handover opened a record — the command
 // line's own, never an agent's, a chain step's or the one-way `guest` address's.
 pub(crate) async fn hand_over(
-    mut job: AgentJob,
+    job: AgentJob,
     target: &str,
     producer: &str,
     answered_for: AnsweredFor,
@@ -379,6 +411,28 @@ pub(crate) async fn hand_over(
     let id = job.chain().map_or_else(crate::generate_id, |chain| {
         crate::launch::record_id(&chain.id, chain.step)
     });
+    hand_over_as(job, target, producer, answered_for, id, true).await
+}
+
+/// [`hand_over`] for a produced report: queued under the id derived from the record it reports on,
+/// so `stop` withdraws it with the same id it ends the work by — on disk and, through
+/// [`crate::jobs::envelope_wanted`], in an inbox too. A report answers a record already open, so it
+/// opens none.
+async fn report_over(job: AgentJob, target: &str, record: &str) {
+    let id = crate::jobs::report_id(record);
+    if let Err(e) = hand_over_as(job, target, "report", AnsweredFor::Nobody, id, false).await {
+        warn!(error = %e, record, "a report could not be queued");
+    }
+}
+
+async fn hand_over_as(
+    mut job: AgentJob,
+    target: &str,
+    producer: &str,
+    answered_for: AnsweredFor,
+    id: String,
+    opens_record: bool,
+) -> anyhow::Result<Option<String>> {
     let persisted = match persist_and_stamp(&mut job, id.clone()).await {
         Ok(()) => true,
         Err(e) => {
@@ -402,13 +456,14 @@ pub(crate) async fn hand_over(
     // row, written after the durable row exists and before the work leaves, so a completion cannot
     // be missed. A chain and the one-way `guest` address open none.
     let opened = persisted
+        && opens_record
         && crate::agent::tool_command_line()
         && job.chain().is_none()
         && job.kind != MessageKind::GuestMessage;
     if opened && let Err(e) = crate::jobs::open_handover_record(&id, &job, target).await {
         // The handover must not fail for its record: the id still returns and the status reports
         // `unknown`.
-        warn!(id, error = %e, "Failed to open a command-line send's record row");
+        warn!(id, error = %e, "Failed to open a command-line dispatch's record row");
     }
     // Computed once: the id is the acknowledgement's however this handover ends.
     let acknowledged = opened.then_some(id);
@@ -615,6 +670,7 @@ pub fn register_agent(agent_id: &str) -> mpsc::UnboundedReceiver<AgentJob> {
         Consumer {
             jobs: tx,
             urgent: Arc::new(UrgentArrivals::default()),
+            notes: None,
         },
     );
     rx
@@ -637,6 +693,144 @@ pub fn try_route(agent_id: &str, job: AgentJob) -> bool {
     guard
         .get(agent_id)
         .is_some_and(|consumer| consumer.jobs.send(job).is_ok())
+}
+
+/// The note buffer of a conversation whose turns run under a consumer loop. `None` when the agent
+/// is not registered, or is registered consumer-less — its `jobs` sender already is its inbox.
+pub(crate) fn note_buffer(agent_id: &str) -> Option<Arc<NoteInbox>> {
+    let table = ROUTER.get()?.read().unwrap_poison();
+    table
+        .get(agent_id)
+        .and_then(|consumer| consumer.notes.clone())
+}
+
+/// The envelope a note becomes, whichever path delivers it: framed once here, so it reads as a note
+/// from its sender at a mid-work drain and in a turn of its own alike.
+fn note_job(
+    sender: &str,
+    content: &str,
+    workspace_name: String,
+    user_name: String,
+    channel: String,
+    role: Role,
+) -> AgentJob {
+    AgentJob {
+        content: crate::agent::format_note_message(sender, content),
+        workspace_name,
+        user_name,
+        channel,
+        kind: MessageKind::AgentNote,
+        role,
+        reply_target: None,
+        pending_job_id: None,
+        pause_notice_id: None,
+        originating_workspace: None,
+        custom_role: None,
+        reply_to_custom: None,
+        urgent: false,
+        extract: None,
+        suppressed: false,
+    }
+}
+
+/// Hand one agent's note into a conversation that reads its messages mid-work: `true` when the note
+/// was taken, `false` when the target is not running and the caller must start it through a launch
+/// instead.
+///
+/// The note is taken in arrival order, never deduplicated: the same note sent twice is two notes,
+/// because two identical notes are two things the sender meant to say.
+pub fn route_note(agent_id: &str, sender: &str, content: &str) -> bool {
+    // The job names a workspace and a role the turn must resolve; a conversation that is not
+    // running has neither to give, and `try_route` would refuse it anyway.
+    let Some(handle) = crate::agent::registry::AGENT_REGISTRY
+        .list()
+        .into_iter()
+        .find(|handle| handle.agent_id == agent_id)
+    else {
+        return false;
+    };
+    // A role this build cannot name is not a role to invent: the caller falls back to a launch.
+    let Ok(role) = handle.role.parse::<Role>() else {
+        return false;
+    };
+    let job = note_job(
+        sender,
+        content,
+        handle.workspace_name,
+        // The note runs as the conversation's OWN account — never its sender's, which is a role
+        // token and would re-pin a running Assistant to a phantom user's workspace.
+        crate::address::AgentAddress::parse(agent_id)
+            .and_then(|address| address.user_name().map(str::to_string))
+            .unwrap_or_default(),
+        "gui".to_string(),
+        role,
+    );
+    // A turn running under a consumer loop drains the buffer before its next model call, so the
+    // note is injected at that step rather than queued as a turn of its own.
+    match note_buffer(agent_id) {
+        Some(inbox) => {
+            inbox.pending.lock().unwrap_poison().push(job);
+            // A turn that is running drains the buffer at its next step; a loop waiting for work
+            // wakes and starts a turn with it. Either way the note is not left sitting.
+            inbox.changed.notify_one();
+            true
+        }
+        None => try_route(agent_id, job),
+    }
+}
+
+/// Move the notes that outlived their turn into the queue as the next turns of this conversation,
+/// each carrying the last turn's envelope — its role, folder, account, channel and launch — so a
+/// note to a branch runs as that branch instead of an anonymous turn. The chain and the extraction
+/// belong to the dispatch that ran here: a note is never a step of that chain and never answers
+/// into its schema, so both are cleared.
+fn adopt_notes(
+    inbox: &NoteInbox,
+    shape: Option<&AgentJob>,
+    waiting: &mut std::collections::VecDeque<AgentJob>,
+) {
+    for mut note in std::mem::take(&mut *inbox.pending.lock().unwrap_poison()) {
+        if let Some(turn) = shape {
+            note.role = turn.role;
+            note.workspace_name.clone_from(&turn.workspace_name);
+            note.user_name.clone_from(&turn.user_name);
+            note.channel.clone_from(&turn.channel);
+            note.custom_role = turn.custom_role.clone().map(|mut launch| {
+                launch.chain = None;
+                launch.extract = None;
+                launch
+            });
+        }
+        waiting.push_back(note);
+    }
+}
+
+/// Wait for a note addressed to a conversation that has nothing else queued.
+async fn note_arrived(inbox: &NoteInbox) {
+    inbox.changed.notified().await;
+}
+
+/// Queue a note as the next turn of a conversation that already exists but is not running — the
+/// same door every other message addressed to it takes. `false` when nothing is recorded for it, or
+/// when the consumer it was registered with has gone away. A ticket's stage agent never reaches
+/// here: the tool refuses it, because the board owns its life.
+pub async fn queue_note(agent_id: &str, sender: &str, content: &str) -> bool {
+    let record = match crate::session::store().note_context(agent_id).await {
+        Some(record) => record,
+        None => match crate::session::NoteContext::of(agent_id) {
+            Some(record) => record,
+            None => return false,
+        },
+    };
+    let job = note_job(
+        sender,
+        content,
+        record.workspace_name,
+        record.user_name,
+        record.channel,
+        record.role,
+    );
+    route(agent_id, job)
 }
 
 // The turn a queue forms: everything waiting up to and including the first urgent message, answered
@@ -714,6 +908,29 @@ async fn hold_for_urgent(
     true
 }
 
+/// What a consumer loop waiting on an empty queue gets next.
+#[expect(clippy::large_enum_variant)] // one job per pull, moved into the queue and never copied
+enum Next {
+    Job(AgentJob),
+    /// A note arrived and must become the next turn.
+    Note,
+    Stop,
+}
+
+/// The next job of a conversation with nothing queued: one from the queue, a wake for a note that
+/// arrived meanwhile, or the end of the loop.
+async fn next_job(
+    rx: &mut mpsc::UnboundedReceiver<AgentJob>,
+    inbox: &NoteInbox,
+    shutdown: &CancellationToken,
+) -> Next {
+    tokio::select! {
+        job = rx.recv() => job.map_or(Next::Stop, Next::Job),
+        () = shutdown.cancelled() => Next::Stop,
+        () = note_arrived(inbox) => Next::Note,
+    }
+}
+
 /// The consumer task for one agent: one turn at a time in queue order, an urgent message cutting
 /// the running turn and answered by the next one.
 #[expect(clippy::too_many_lines)]
@@ -721,10 +938,14 @@ async fn consumer_loop(
     agent_id: String,
     mut rx: mpsc::UnboundedReceiver<AgentJob>,
     urgent: Arc<UrgentArrivals>,
+    inbox: Arc<NoteInbox>,
 ) {
     let shutdown = crate::shutdown::shutdown_token();
     let urgent_hold = std::time::Duration::from_secs(URGENT_ARRIVAL_SECS);
     let mut waiting: std::collections::VecDeque<AgentJob> = std::collections::VecDeque::new();
+    // The last turn's envelope: a note that outlived its turn runs as the next turn of the SAME
+    // conversation — its branch, folder and account — never as an anonymous one.
+    let mut shape: Option<AgentJob> = None;
 
     loop {
         if shutdown.is_cancelled() {
@@ -737,18 +958,21 @@ async fn consumer_loop(
             break;
         }
 
+        // A note pushed while no turn was draining it becomes the next turn of this conversation,
+        // in arrival order.
+        adopt_notes(&inbox, shape.as_ref(), &mut waiting);
+
         if waiting.is_empty() {
-            let job = tokio::select! {
-                job = rx.recv() => match job {
-                    Some(job) => job,
-                    None => break,
-                },
-                () = shutdown.cancelled() => {
-                    info!(agent_id = %agent_id, "Message router: shutting down (global shutdown)");
+            match next_job(&mut rx, &inbox, &shutdown).await {
+                Next::Job(job) => waiting.push_back(job),
+                Next::Note => continue,
+                Next::Stop => {
+                    if shutdown.is_cancelled() {
+                        info!(agent_id = %agent_id, "Message router: shutting down (global shutdown)");
+                    }
                     break;
                 }
-            };
-            waiting.push_back(job);
+            }
         }
         while let Ok(job) = rx.try_recv() {
             waiting.push_back(job);
@@ -777,6 +1001,17 @@ async fn consumer_loop(
         // confirmed and dropped, so it cannot take the rest of the batch.
         let mut validated: Vec<AgentJob> = Vec::with_capacity(batch.len());
         for mut item in batch {
+            // A report whose record was stopped after it was routed is withdrawn: the durable row is
+            // the authority, and `stop` deleted it, so this copy must not arrive.
+            if !crate::jobs::envelope_wanted(&item).await {
+                info!(
+                    agent_id = %agent_id,
+                    pending_job = ?item.pending_job_id,
+                    "Message router: the envelope was withdrawn — discarding",
+                );
+                confirm_pending_delivery(&item).await;
+                continue;
+            }
             // TicketComment jobs NEVER reach the consumer loop — `try_route()` delivers them to
             // agents draining in `llm_loop`.
             if item.kind == MessageKind::TicketComment {
@@ -866,6 +1101,7 @@ async fn consumer_loop(
         let Some(job) = validated.pop() else {
             continue;
         };
+        shape = Some(job.clone());
         // One turn answers its whole batch with one answer, so a suppressed handover never rides a
         // turn that exists for another reason: a mixed batch is answered in two turns, the others
         // going back to the front of the queue, in order, for a turn of their own.
@@ -969,6 +1205,7 @@ async fn consumer_loop(
                     format!("{drained}\n{content}", content = job.content)
                 }
             }
+            // A note is already framed as a note from its sender by [`route_note`].
             _ => job.content.clone(),
         };
         let mut messages: Vec<String> = queued.iter().map(|item| item.content.clone()).collect();
@@ -1101,6 +1338,7 @@ async fn consumer_loop(
                             &job.workspace_name,
                             identifier,
                             asker.as_ref(),
+                            job.pending_job_id.as_deref(),
                         )
                         .await;
                     }
@@ -1110,6 +1348,7 @@ async fn consumer_loop(
                             crate::prompt::load_prompt("worker_failure.md").trim(),
                             launch,
                             &ws.path,
+                            job.pending_job_id.as_deref(),
                         )
                         .await;
                     }
@@ -1182,9 +1421,22 @@ async fn consumer_loop(
             match role {
                 Role::Manager => match job.reply_to_custom.clone() {
                     Some(reply) => {
-                        route_manager_reply_to_custom(&response, &job.workspace_name, &reply).await;
+                        route_manager_reply_to_custom(
+                            &response,
+                            &job.workspace_name,
+                            &reply,
+                            job.pending_job_id.as_deref(),
+                        )
+                        .await;
                     }
-                    None => route_manager_notify(&response, &job.workspace_name).await,
+                    None => {
+                        route_manager_notify(
+                            &response,
+                            &job.workspace_name,
+                            job.pending_job_id.as_deref(),
+                        )
+                        .await;
+                    }
                 },
                 Role::Custom => {
                     let launch = job.custom_role.as_ref();
@@ -1198,6 +1450,7 @@ async fn consumer_loop(
                             &job.workspace_name,
                             identifier,
                             asker.as_ref(),
+                            job.pending_job_id.as_deref(),
                         )
                         .await;
                     }
@@ -1207,7 +1460,13 @@ async fn consumer_loop(
                 Role::Worker => {
                     if let Some(launch) = worker_branch_launch(&job) {
                         if !response.is_empty() {
-                            route_worker_branch_message(&response, launch, &ws.path).await;
+                            route_worker_branch_message(
+                                &response,
+                                launch,
+                                &ws.path,
+                                job.pending_job_id.as_deref(),
+                            )
+                            .await;
                         }
                     } else {
                         error!(
@@ -1410,6 +1669,7 @@ async fn report_unrunnable_branch(job: &AgentJob) {
             crate::prompt::load_prompt("worker_failure.md").trim(),
             launch,
             &job.workspace_name,
+            job.pending_job_id.as_deref(),
         )
         .await;
     } else {
@@ -1420,6 +1680,7 @@ async fn report_unrunnable_branch(job: &AgentJob) {
             &job.workspace_name,
             launch.identifier.as_deref(),
             asker.as_ref(),
+            job.pending_job_id.as_deref(),
         )
         .await;
     }
@@ -1526,7 +1787,7 @@ async fn deliver_on_channel(
 // The one spelling of the admin-pinning rule: a job for the single admin's Assistant, in his
 // personal workspace, on `gui`, with no reply target and no branch. A constant identity, so no
 // account-store hiccup can drop an envelope.
-fn admin_assistant_job(
+pub(crate) fn admin_assistant_job(
     content: String,
     kind: MessageKind,
     originating_workspace: Option<&str>,
@@ -1569,14 +1830,14 @@ fn manager_message_content(response: &str, source_workspace: &str) -> Option<Str
 }
 
 /// Auto-delivery hook: EVERY Manager response is also routed as a durable `<manager-message>` into
-/// the admin's Assistant, with `source_workspace` so its markers stay authorized.
-async fn route_manager_notify(response: &str, source_workspace: &str) {
+/// the admin's Assistant, with `source_workspace` so its markers stay authorized. `record` is the
+/// record it reports on, so `stop` can withdraw it.
+async fn route_manager_notify(response: &str, source_workspace: &str, record: Option<&str>) {
     let Some(content) = manager_message_content(response, source_workspace) else {
         return;
     };
     let job = admin_assistant_job(content, MessageKind::ManagerNotify, Some(source_workspace));
-    let target = crate::jobs::envelope_target(&job);
-    stamp_and_route(job, &target, "manager notify envelope").await;
+    deliver_report(job, record, "manager notify envelope").await;
 }
 
 /// A job delivered into the conversation that asked for it: the destination from `asker`, the
@@ -1607,8 +1868,14 @@ fn branch_job(
 }
 
 /// Deliver a Manager's answer back into the custom-role branch that asked for it, tagged
-/// `<manager-message>` as `send`'s `manager` addressee promises.
-async fn route_manager_reply_to_custom(response: &str, source_workspace: &str, asker: &Asker) {
+/// `<manager-message>` as `dispatch`'s `manager` addressee promises. `record` is the record it
+/// reports on, so `stop` can withdraw it.
+async fn route_manager_reply_to_custom(
+    response: &str,
+    source_workspace: &str,
+    asker: &Asker,
+    record: Option<&str>,
+) {
     let Some(content) = manager_message_content(response, source_workspace) else {
         return;
     };
@@ -1618,8 +1885,7 @@ async fn route_manager_reply_to_custom(response: &str, source_workspace: &str, a
         MessageKind::ManagerNotify,
         Some(source_workspace),
     );
-    let target = crate::jobs::envelope_target(&job);
-    stamp_and_route(job, &target, "manager reply envelope").await;
+    deliver_report(job, record, "manager reply envelope").await;
 }
 
 /// The `<custom-role-message>` envelope — one shape for a role's answer, its failure notice and a
@@ -1650,13 +1916,14 @@ fn custom_role_envelope(
 /// Deliver a custom role's message — its answer, or the notice that its launch produced none — into
 /// the conversation that asked: the asking branch, else the admin Assistant. `source_workspace`
 /// travels in `originating_workspace`, so a file or media reference is validated against the folder
-/// it was produced in.
+/// it was produced in. `record` is the record it reports on, so `stop` can withdraw it.
 async fn route_custom_role_message(
     message: &str,
     role_name: &str,
     source_workspace: &str,
     identifier: Option<&str>,
     asker: Option<&Asker>,
+    record: Option<&str>,
 ) {
     let content = custom_role_envelope(role_name, source_workspace, identifier, message);
     let job = match asker {
@@ -1672,27 +1939,40 @@ async fn route_custom_role_message(
             Some(source_workspace),
         ),
     };
-    let target = crate::jobs::envelope_target(&job);
-    stamp_and_route(job, &target, "custom role envelope").await;
+    deliver_report(job, record, "custom role envelope").await;
 }
 
 /// Deliver a worker branch's message — its report, or the notice that its turn produced no answer —
 /// into the conversation that asked: the asking custom role's branch, else the admin Assistant.
-async fn route_worker_branch_message(message: &str, launch: &crate::Launch, folder: &str) {
+async fn route_worker_branch_message(
+    message: &str,
+    launch: &crate::Launch,
+    folder: &str,
+    record: Option<&str>,
+) {
     let content =
         crate::tools::build_worker_envelope(folder, launch.identifier.as_deref(), message);
-    route_worker_report(content, launch.reply_to.as_deref()).await;
+    route_worker_report(content, launch.reply_to.as_deref(), record).await;
 }
 
 /// Route one `<worker-report>` envelope to the conversation that asked for it — the asking branch,
 /// else the owner's Assistant. Neither arm sets `originating_workspace`.
-async fn route_worker_report(content: String, asker: Option<&Asker>) {
+async fn route_worker_report(content: String, asker: Option<&Asker>, record: Option<&str>) {
     let job = match asker {
         Some(asker) => branch_job(content, asker, MessageKind::ImplementResult, None),
         None => admin_assistant_job(content, MessageKind::ImplementResult, None),
     };
+    deliver_report(job, record, "worker branch report envelope").await;
+}
+
+/// Queue a report under its record, so a stop withdraws it; a report with no record to name is
+/// routed best-effort as any other envelope.
+async fn deliver_report(job: AgentJob, record: Option<&str>, producer: &str) {
     let target = crate::jobs::envelope_target(&job);
-    stamp_and_route(job, &target, "worker branch report envelope").await;
+    match record {
+        Some(record) => report_over(job, &target, record).await,
+        None => stamp_and_route(job, &target, producer).await,
+    }
 }
 
 /// Deliver a chain's message to the conversation the chain was started from — the owner's
@@ -1704,6 +1984,7 @@ pub(crate) async fn deliver_chain_message(
     message: &str,
     folder: &str,
     workspace: &str,
+    record: Option<&str>,
 ) {
     if step.addressee == crate::tools::send::Addressee::Role {
         // A role's answer is produced in its own folder, so its media markers resolve there.
@@ -1713,12 +1994,13 @@ pub(crate) async fn deliver_chain_message(
             workspace,
             step.branch.as_deref(),
             None,
+            record,
         )
         .await;
         return;
     }
     let content = crate::tools::build_worker_envelope(folder, step.branch.as_deref(), message);
-    route_worker_report(content, None).await;
+    route_worker_report(content, None, record).await;
 }
 
 /// The conversation that asked for a custom role's answer, when it still exists: the asking branch,
@@ -2593,6 +2875,7 @@ mod tests {
             "do the work",
             None,
             None,
+            None,
             crate::launch::BusyFolder::Chain(&chain),
             None,
             AnsweredFor::Nobody,
@@ -2851,6 +3134,7 @@ mod tests {
             Consumer {
                 jobs: dummy_tx,
                 urgent: Arc::new(UrgentArrivals::default()),
+                notes: None,
             },
         );
 
@@ -3066,6 +3350,257 @@ mod tests {
         }
     }
 
+    /// A note to a conversation that reads its own messages mid-work — a pipeline stage agent's
+    /// inbox — arrives in order, and the same note twice is two notes: nothing deduplicates them.
+    /// A conversation that is not running reads nothing.
+    #[tokio::test]
+    #[serial_test::serial(drain)]
+    async fn a_note_to_a_consumerless_conversation_arrives_in_order_and_is_never_deduplicated() {
+        crate::util::test::init_management_test_stores().await;
+        let (_dir, ws) = crate::util::test::temp_workspace(&[]);
+        let agent_id = crate::address::AgentAddress::ticket(
+            format!("note{}", crate::generate_suffix()),
+            Role::Engineer.as_str(),
+        )
+        .id();
+        let generation =
+            crate::util::test::register_running_agent(&agent_id, Role::Engineer, &ws, None, None);
+        let mut rx = register_agent(&agent_id);
+
+        assert!(
+            route_note(&agent_id, "analyst", "the ticket was re-scoped"),
+            "a running conversation takes the note"
+        );
+        assert!(
+            route_note(&agent_id, "analyst", "the ticket was re-scoped"),
+            "the same note twice is two notes"
+        );
+        assert!(
+            route_note(&agent_id, "reviewer", "and the tests pass"),
+            "the next note is taken too"
+        );
+
+        let first = rx.try_recv().expect("the first note is queued");
+        let second = rx.try_recv().expect("the repeat is queued as its own note");
+        let third = rx.try_recv().expect("the third note is queued");
+        for job in [&first, &second, &third] {
+            assert_eq!(job.kind, MessageKind::AgentNote);
+        }
+        assert_eq!(
+            first.content,
+            crate::agent::format_note_message("analyst", "the ticket was re-scoped"),
+            "the note reads as a note from its sender, framed once by the router"
+        );
+        assert_eq!(
+            second.content, first.content,
+            "no dedup: the repeat is kept"
+        );
+        assert!(
+            third.content.contains("reviewer"),
+            "each note carries its own sender"
+        );
+
+        // A conversation that is not running has nothing to read the note.
+        assert!(
+            !route_note(&format!("{agent_id}-gone"), "analyst", "a note"),
+            "nothing reads a note addressed to no one"
+        );
+
+        unregister_agent(&agent_id);
+        crate::agent::registry::AGENT_REGISTRY.deregister(&agent_id, generation);
+    }
+
+    /// A note that outlived the turn that would have drained it runs as the next turn of the SAME
+    /// conversation: its branch, folder, account and launch travel with it, so it is neither
+    /// refused as a launch-less custom role nor run as an anonymous worker turn. The chain and the
+    /// extraction that ran here do not travel: a note is no step of that chain and answers into no
+    /// schema.
+    #[tokio::test]
+    async fn a_note_that_outlives_its_turn_runs_as_the_branch_that_asked() {
+        let inbox = NoteInbox::default();
+        let extract = crate::extract::Extract::from_arg(&serde_json::json!({"type": "object"}))
+            .expect("a schema");
+        let launch = crate::Launch {
+            role: Role::Custom,
+            name: "writer".to_string(),
+            identifier: Some("draft".to_string()),
+            prompt: String::new(),
+            tools: Vec::new(),
+            agent_id: "role_writer:draft".to_string(),
+            reply_to: None,
+            chain: Some(Box::new(crate::launch::Chain {
+                id: "chain-1".to_string(),
+                task: "the task".to_string(),
+                user: "owner".to_string(),
+                channel: "gui".to_string(),
+                workspace: "myproj".to_string(),
+                inherited: None,
+                current: crate::launch::Step::worker(),
+                step: 0,
+                next: Vec::new(),
+                suppressed: false,
+            })),
+            extract: Some(extract.clone()),
+        };
+        let mut shape = make_job(Role::Custom, "myproj", "owner", "gui");
+        shape.custom_role = Some(launch);
+        shape.extract = Some(extract);
+        let note = note_job(
+            "analyst",
+            "keep going",
+            String::new(),
+            String::new(),
+            String::new(),
+            Role::Worker,
+        );
+        inbox.pending.lock().unwrap_poison().push(note);
+
+        let mut waiting = std::collections::VecDeque::new();
+        adopt_notes(&inbox, Some(&shape), &mut waiting);
+        let adopted = waiting.pop_front().expect("the note becomes the next turn");
+        assert_eq!(
+            adopted.role,
+            Role::Custom,
+            "it runs as the branch, not a worker"
+        );
+        assert_eq!(adopted.workspace_name, "myproj", "in the branch's folder");
+        assert_eq!(adopted.user_name, "owner", "as the branch's own account");
+        assert_eq!(adopted.channel, "gui");
+        assert!(
+            adopted.custom_role.is_some(),
+            "the launch travels, so the branch's report returns to its asker"
+        );
+        assert!(
+            adopted.chain().is_none(),
+            "a note is no step of the chain that ran here"
+        );
+        assert!(
+            adopted.answer_extract().is_none(),
+            "a note answers into no schema of the dispatch that ran here"
+        );
+        assert_eq!(adopted.kind, MessageKind::AgentNote);
+        assert!(
+            inbox.pending.lock().unwrap_poison().is_empty(),
+            "the buffer is drained, not copied"
+        );
+
+        // Nothing has run yet: the note keeps the shape the router gave it.
+        inbox.pending.lock().unwrap_poison().push(note_job(
+            "analyst",
+            "keep going",
+            "myproj".to_string(),
+            "owner".to_string(),
+            "gui".to_string(),
+            Role::Worker,
+        ));
+        let mut waiting = std::collections::VecDeque::new();
+        adopt_notes(&inbox, None, &mut waiting);
+        assert_eq!(waiting.pop_front().map(|job| job.role), Some(Role::Worker));
+    }
+
+    /// A note pushed while the loop has nothing queued wakes it, so it starts the next turn instead
+    /// of waiting for one.
+    #[tokio::test]
+    async fn a_note_wakes_a_loop_that_has_nothing_queued() {
+        crate::util::test::init_management_test_stores().await;
+        let (_dir, ws) = crate::util::test::temp_workspace(&[]);
+        let agent_id = crate::address::AgentAddress::worker_branch(format!(
+            "wake{}",
+            crate::generate_suffix()
+        ))
+        .id();
+        let generation =
+            crate::util::test::register_running_agent(&agent_id, Role::Worker, &ws, None, None);
+        let inbox = Arc::new(NoteInbox::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        ROUTER
+            .get()
+            .expect("ROUTER initialised")
+            .write()
+            .unwrap_poison()
+            .insert(
+                agent_id.clone(),
+                Consumer {
+                    jobs: tx,
+                    urgent: Arc::new(UrgentArrivals::default()),
+                    notes: Some(Arc::clone(&inbox)),
+                },
+            );
+
+        // Nothing is queued, so the loop is waiting on exactly this future; the note the router
+        // takes wakes it instead of waiting for a turn.
+        let shutdown = CancellationToken::new();
+        let waiting = Arc::clone(&inbox);
+        let wake = tokio::spawn(async move { next_job(&mut rx, &waiting, &shutdown).await });
+        assert!(route_note(&agent_id, "analyst", "wake up"));
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), wake)
+            .await
+            .expect("the note wakes a loop that has nothing queued")
+            .expect("the loop's own future");
+        assert!(matches!(next, Next::Note));
+        let mut waiting = std::collections::VecDeque::new();
+        adopt_notes(&inbox, None, &mut waiting);
+        assert_eq!(
+            waiting.pop_front().map(|job| job.content),
+            Some(crate::agent::format_note_message("analyst", "wake up")),
+            "the note the wake announced is the turn it starts"
+        );
+
+        unregister_agent(&agent_id);
+        crate::agent::registry::AGENT_REGISTRY.deregister(&agent_id, generation);
+    }
+
+    /// A conversation whose turns run under a consumer loop has no inbox of its own: the note waits
+    /// in its buffer for the running turn's next round, never in the turn queue.
+    #[tokio::test]
+    async fn a_note_to_a_loop_run_conversation_waits_in_its_buffer_for_the_next_round() {
+        crate::util::test::init_management_test_stores().await;
+        let (_dir, ws) = crate::util::test::temp_workspace(&[]);
+        let agent_id = crate::address::AgentAddress::worker_branch(format!(
+            "noted-buffer{}",
+            crate::generate_suffix()
+        ))
+        .id();
+        let generation =
+            crate::util::test::register_running_agent(&agent_id, Role::Worker, &ws, None, None);
+        let inbox = Arc::new(NoteInbox::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        ROUTER
+            .get()
+            .expect("ROUTER initialised")
+            .write()
+            .unwrap_poison()
+            .insert(
+                agent_id.clone(),
+                Consumer {
+                    jobs: tx,
+                    urgent: Arc::new(UrgentArrivals::default()),
+                    notes: Some(Arc::clone(&inbox)),
+                },
+            );
+
+        assert!(route_note(&agent_id, "analyst", "first"));
+        assert!(
+            route_note(&agent_id, "analyst", "first"),
+            "the same note twice is two notes"
+        );
+
+        let queued: Vec<AgentJob> = std::mem::take(&mut *inbox.pending.lock().unwrap_poison());
+        assert_eq!(queued.len(), 2, "both notes wait for the next round");
+        assert!(queued.iter().all(|job| job.kind == MessageKind::AgentNote));
+        assert_eq!(
+            queued[0].content,
+            crate::agent::format_note_message("analyst", "first")
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a note is injected at the next step, never queued as a turn"
+        );
+
+        unregister_agent(&agent_id);
+        crate::agent::registry::AGENT_REGISTRY.deregister(&agent_id, generation);
+    }
+
     /// A conversation's announcement memory ends with its session.
     #[tokio::test]
     #[serial_test::serial(provider)]
@@ -3114,9 +3649,9 @@ mod tests {
             .map(|r| r.id)
             .collect();
 
-        route_manager_notify("", "team_ws").await;
+        route_manager_notify("", "team_ws", None).await;
         let response = "FULL RESPONSE BODY — must survive verbatim §1 ✓";
-        route_manager_notify(response, "team_ws").await;
+        route_manager_notify(response, "team_ws", None).await;
 
         let conn = &crate::session::store().conn;
         let pending = crate::jobs::list_pending_jobs(conn)
@@ -3167,11 +3702,25 @@ mod tests {
             "a legacy row without the field must default to no originating workspace"
         );
 
+        // A Manager that answered a record files its message under that record, so the id the
+        // caller was given is the id `stop` withdraws the message by.
+        route_manager_notify(response, "team_ws", Some("manager_record")).await;
+        assert!(
+            crate::jobs::pending_envelope(conn, &crate::jobs::report_id("manager_record"))
+                .await
+                .expect("read the queued report")
+                .is_some(),
+            "the manager message waits under the record it reports on"
+        );
+
         for row in pending.iter().filter(|r| !before.contains(&r.id)) {
             crate::jobs::delete_pending_job(conn, &row.id)
                 .await
                 .expect("delete pending row");
         }
+        crate::jobs::delete_pending_job(conn, &crate::jobs::report_id("manager_record"))
+            .await
+            .expect("delete the record's report");
     }
 
     /// A user with no row still gets the reply: sent through the originating channel and persisted
@@ -3256,7 +3805,15 @@ mod tests {
         // The role's answer was produced in its own folder, which travels with the envelope: a
         // `[FILE:]` marker in it is validated there, not against the asking branch's folder.
         let produced_in = "personal:editor_place";
-        route_custom_role_message("the answer", "editor", produced_in, None, Some(&asker)).await;
+        route_custom_role_message(
+            "the answer",
+            "editor",
+            produced_in,
+            None,
+            Some(&asker),
+            None,
+        )
+        .await;
 
         let job = tokio::time::timeout(std::time::Duration::from_secs(2), asker_rx.recv())
             .await

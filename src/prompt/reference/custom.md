@@ -17,7 +17,7 @@ The script runs with the managed runtime, from your workspace root, never throug
 
 Beside its arguments, every script receives its caller's identity in three environment variables. Each is an independent fact about the turn that made the call, and each is empty when the turn does not have that fact — nothing is filled in from a default:
 
-- `MAHBOT_CALLER_ACCOUNT` — the account acting: the owner's name, or a guest's. It is the literal text `the command line` when the turn started from a shell (a message handed over by `mahbot send`), even though that turn acts with the owner's authority — the origin and the account are different facts, and the script gets the true one.
+- `MAHBOT_CALLER_ACCOUNT` — the account acting: the owner's name, or a guest's. It is the literal text `the command line` when the turn started from a shell (a message handed over by `mahbot agents dispatch`), even though that turn acts with the owner's authority — the origin and the account are different facts, and the script gets the true one.
 - `MAHBOT_CALLER_ROLE` — the role the turn runs as: `assistant`, or a custom role's own name. Empty for an automation's script, which is not an agent turn.
 - `MAHBOT_CALLER_AGENT_ID` — the id of the agent executing the turn. Empty for an automation's script.
 

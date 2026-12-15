@@ -458,6 +458,8 @@ async fn spawn_research_rows(
     custom: Option<&crate::Launch>,
     target: Option<&str>,
 ) -> anyhow::Result<()> {
+    // Who dispatched the run, so a confined holder sees and can stop its own.
+    let dispatcher = crate::agent::current_agent_id();
     crate::jobs::spawn_job(
         &crate::session::store().conn,
         job_id,
@@ -470,6 +472,7 @@ async fn spawn_research_rows(
         &crate::jobs::SpawnChild::Research,
         crate::jobs::Dispatch {
             target,
+            dispatcher: dispatcher.as_deref(),
             custom,
             ..Default::default()
         },
@@ -500,10 +503,10 @@ async fn write_terminalization_artifacts(
     answer
 }
 
-/// Real-terminalization tail shared by fresh dispatch and boot resume: artifacts before the
-/// exactly-once boundary, then completion, then cleanup dispatch (the cleanup row reuses id ==
-/// run_id, so the DELETE must free it first). `Some` on a real terminalization, `None` on a manual
-/// cancel, whose handoff dispatches the cleanup agent.
+/// Terminalization tail of every run: artifacts before the exactly-once boundary, then completion,
+/// then cleanup dispatch (the cleanup row reuses id == run_id, so the DELETE must free it first).
+/// `Some` on a real terminalization, `None` on a manual cancel, whose handoff dispatches the cleanup
+/// agent. `asker` is the conversation the run delivers to — the asker its cleanup row inherits.
 #[expect(clippy::too_many_arguments)]
 async fn terminalize_research(
     job_id: &str,
@@ -515,12 +518,13 @@ async fn terminalize_research(
     channel: &str,
     custom: Option<crate::Launch>,
     target: Option<&str>,
+    asker: &str,
 ) -> Option<AgentJob> {
     // Manual-cancel gate BEFORE any artifact: a cancel landing after the last boundary check must
     // not write artifacts, complete the job, dispatch cleanup or route anything.
     if crate::stop::cancelled(job_id) {
         tracing::info!(job = %job_id, "Research terminalization suppressed by manual cancel");
-        hand_off_cancelled_or_warn(job_id, ws, question).await;
+        hand_off_cancelled_or_warn(job_id, ws, question, asker).await;
         return None;
     }
     let state = ResearchState::load(job_id).await;
@@ -559,12 +563,14 @@ async fn terminalize_research(
     // route or dispatch the cleanup.
     if crate::stop::cancelled(job_id) {
         tracing::info!(job = %job_id, "Research completion suppressed by manual cancel — not routed");
-        hand_off_cancelled_or_warn(job_id, ws, question).await;
+        hand_off_cancelled_or_warn(job_id, ws, question, asker).await;
         return None;
     }
     // Cleanup dispatch AFTER the exactly-once boundary: the cleanup row reuses id == run_id as the
     // marker that holds the folder until it completes.
-    if let Err(e) = crate::research_cleanup::dispatch_research_cleanup(job_id, question, ws).await {
+    if let Err(e) =
+        crate::research_cleanup::dispatch_research_cleanup(job_id, question, ws, Some(asker)).await
+    {
         tracing::warn!(
             job = %job_id,
             error = %e,
@@ -575,8 +581,10 @@ async fn terminalize_research(
 }
 
 /// Dispatch the cancelled-run handoff, warning on failure — rows stay for boot resume.
-async fn hand_off_cancelled_or_warn(job_id: &str, ws: &Workspace, question: &str) {
-    if let Err(e) = crate::research_cancel::hand_off_cancelled_run(job_id, ws, question).await {
+async fn hand_off_cancelled_or_warn(job_id: &str, ws: &Workspace, question: &str, asker: &str) {
+    if let Err(e) =
+        crate::research_cancel::hand_off_cancelled_run(job_id, ws, question, Some(asker)).await
+    {
         tracing::warn!(job = %job_id, error = %e, "cancelled-run cleanup handoff failed — rows stay for boot resume");
     }
 }
@@ -597,6 +605,15 @@ pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
         return;
     };
     let custom = caller.custom_launch.as_deref().cloned();
+    // The conversation this run delivers to — the asker its cleanup row inherits even after a stop
+    // takes the queued result, and the one every handoff below names.
+    let asker = crate::jobs::delivery_asker(
+        caller.target_agent_id.as_deref(),
+        custom.as_ref(),
+        &caller.user_name,
+        caller_role,
+        &ws.name,
+    );
     let result = match run_deep_research(ws, &caller.task, job_id, true).await {
         ResearchExit::Aborted => {
             tracing::info!(
@@ -610,7 +627,7 @@ pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
                 job = %job_id,
                 "Research resume manually cancelled — permanent stop, nothing delivered",
             );
-            hand_off_cancelled_or_warn(job_id, ws, &caller.task).await;
+            hand_off_cancelled_or_warn(job_id, ws, &caller.task, &asker).await;
             return;
         }
         ResearchExit::Terminal(result) => result,
@@ -627,6 +644,7 @@ pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
         &caller.channel,
         custom,
         caller.target_agent_id.as_deref(),
+        &asker,
     )
     .await
     else {
@@ -3669,7 +3687,7 @@ mod tests {
         );
         assert_eq!(
             job_rows[0].get::<String>(0).unwrap(),
-            "research_cleanup",
+            crate::jobs::RESEARCH_CLEANUP_KIND,
             "the surviving row is the cleanup durability row, not the research job"
         );
         let pending = conn

@@ -185,6 +185,53 @@ pub(crate) struct SessionContext {
     pub extract: Option<crate::extract::Extract>,
 }
 
+/// What a note addressed to a conversation that is not running needs to become its next turn: the
+/// folder, role, account and channel it last ran with.
+#[derive(Debug, Clone)]
+pub(crate) struct NoteContext {
+    pub workspace_name: String,
+    pub role: crate::Role,
+    pub user_name: String,
+    pub channel: String,
+}
+
+impl NoteContext {
+    /// The turn a note starts for a conversation that has never run, so a note to a workspace's
+    /// Manager or to an Assistant is not refused before its first turn. The address is the whole
+    /// record there is; every other family needs the row [`SessionStore::note_context`] reads.
+    pub(crate) fn of(agent_id: &str) -> Option<Self> {
+        use crate::address::AgentAddress;
+        let (workspace_name, role, user_name) = match AgentAddress::parse(agent_id)? {
+            AgentAddress::Manager { workspace } => {
+                let user = crate::users::personal_user_name(&workspace)
+                    .unwrap_or(crate::users::ADMIN_USER_NAME)
+                    .to_string();
+                (workspace, crate::Role::Manager, user)
+            }
+            AgentAddress::Assistant { user } => (
+                crate::users::personal_workspace_name(&user),
+                crate::Role::Assistant,
+                user,
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            workspace_name,
+            role,
+            user_name,
+            channel: "gui".to_string(),
+        })
+    }
+}
+
+/// The conversation an [`Asker`](crate::agent::message_router::Asker) stored as JSON names; `None`
+/// when nothing is stored or it does not read.
+fn asker_of(stored: Option<String>) -> Option<String> {
+    serde_json::from_str::<crate::agent::message_router::Asker>(&stored?)
+        .ok()
+        .map(|asker| asker.launch.agent_id)
+}
+
 #[expect(clippy::too_many_arguments)]
 fn session_metadata_from_row(
     agent_id: &str,
@@ -835,11 +882,10 @@ impl SessionStore {
     }
 
     pub(crate) async fn delete(&self, agent_id: &str) -> Result<bool> {
-        // Every deletion path (`/clear`, the Sessions page, the maintainer's self-cleanup, a
-        // discarded pipeline session) goes through here, so a launch folder's search engine is
-        // released and the computer tool's session ended here, and where the conversation's
-        // in-memory memories (announced failures, unreadable facts) are forgotten with its rows.
-        // Read the recorded folder first.
+        // The single-conversation deletion path (`/clear`, the Sessions page, the maintainer's
+        // self-cleanup, a discarded pipeline session). Read the recorded folder first: the folder's
+        // search engine, the computer tool's session and the conversation's in-memory memories are
+        // released below, and the two bulk purges in this module release the same things.
         let workspace = self.session_workspace_name(agent_id).await;
         let tx = self.conn.begin_tx().await?;
         let deleted = tx
@@ -1389,6 +1435,56 @@ impl SessionStore {
         Ok(row.is_some())
     }
 
+    /// Claim `identifier` for a worker branch, reporting whether it was free. The one atomic step a
+    /// generated name needs: a custom role's branch of the same spelling is checked and this
+    /// family's row is inserted inside one transaction, so with the single writer connection no
+    /// branch of either family can appear between the two.
+    pub(crate) async fn claim_worker_branch(&self, identifier: &str) -> Result<bool> {
+        let tx = self.conn.begin_tx().await?;
+        // The prefix ends in `_`, which LIKE reads as a wildcard, so the match is deliberately
+        // loose: the parse below is what decides whether a row is a custom role's branch.
+        let taken = tx
+            .query(
+                "SELECT agent_id FROM session_metadata WHERE agent_id LIKE ?1",
+                params![format!("{}%", crate::address::CUSTOM_ROLE_AGENT_ID_PREFIX)],
+            )
+            .await
+            .context("read the custom roles' branch names")?
+            .iter()
+            .filter_map(|row| row.get::<String>(0).ok())
+            .any(|id| {
+                crate::address::AgentAddress::parse(&id)
+                    .is_some_and(|address| address.branch_identifier() == Some(identifier))
+            });
+        if taken {
+            tx.rollback().await.context("end a branch name claim")?;
+            return Ok(false);
+        }
+        let inserted = tx
+            .execute(
+                "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count, created_at) VALUES (?1, ?2, 0, 0, ?2) ON CONFLICT(agent_id) DO NOTHING",
+                params![crate::address::AgentAddress::worker_branch(identifier).id(), db::now()],
+            )
+            .await
+            .context("claim a generated branch name")?;
+        tx.commit().await.context("commit a branch name claim")?;
+        Ok(inserted > 0)
+    }
+
+    /// Give back a claimed name whose launch never happened: a row with no message in it is the
+    /// claim itself, not a conversation, so deleting it frees the name and keeps it off the session
+    /// list. A conversation that has run is never touched.
+    pub(crate) async fn release_branch_claim(&self, agent_id: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM session_metadata WHERE agent_id = ?1 AND message_count = 0",
+                params![agent_id],
+            )
+            .await
+            .context("release a claimed branch name")?;
+        Ok(())
+    }
+
     pub(crate) async fn get_launch_stopped(&self, agent_id: &str) -> bool {
         self.get_metadata_value(
             agent_id,
@@ -1410,6 +1506,105 @@ impl SessionStore {
             |row| row.get::<Option<String>>(0),
         )
         .await
+    }
+
+    /// Which of `agent_ids` this holder asked for: the branches whose launch records it as the
+    /// asker, so a holder confined to its own work sees the work it dispatched, whose address
+    /// carries no account of its own. A branch records its asker on its first turn; before that the
+    /// durable envelope it was launched with is the only copy. Both are read, for the ids asked
+    /// about only.
+    pub(crate) async fn branches_asked_by(
+        &self,
+        caller: &str,
+        agent_ids: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut asked = std::collections::HashSet::new();
+        if agent_ids.is_empty() {
+            return Ok(asked);
+        }
+        let params: Vec<Value> = agent_ids.iter().cloned().map(Value::Text).collect();
+        let placeholders = db::sql_in_placeholders(params.len());
+        let rows = self
+            .conn
+            .query(
+                &format!(
+                    "SELECT agent_id, reply_to FROM session_metadata \
+                     WHERE agent_id IN ({placeholders}) AND reply_to IS NOT NULL"
+                ),
+                params.clone(),
+            )
+            .await
+            .context("read the asker of the branches asked about")?;
+        for row in &rows {
+            if asker_of(row.get::<Option<String>>(1).ok().flatten()).as_deref() == Some(caller)
+                && let Ok(agent_id) = row.get::<String>(0)
+            {
+                asked.insert(agent_id);
+            }
+        }
+        let rows = self
+            .conn
+            .query(
+                &format!(
+                    "SELECT target_agent_id, envelope FROM pending_jobs \
+                     WHERE target_agent_id IN ({placeholders})"
+                ),
+                params,
+            )
+            .await
+            .context("read the asker of the queued handovers asked about")?;
+        for row in &rows {
+            let asked_by = row
+                .get::<Option<String>>(1)
+                .ok()
+                .flatten()
+                .and_then(|envelope| {
+                    serde_json::from_str::<crate::agent::message_router::AgentJob>(&envelope).ok()
+                })
+                .and_then(|job| job.custom_role)
+                .and_then(|launch| launch.reply_to)
+                .map(|asker| asker.launch.agent_id);
+            if asked_by.as_deref() == Some(caller)
+                && let Ok(agent_id) = row.get::<String>(0)
+            {
+                asked.insert(agent_id);
+            }
+        }
+        Ok(asked)
+    }
+
+    /// What a note addressed to a conversation that is not running needs to become its next turn:
+    /// the folder and role it last ran with. `None` when the row records neither.
+    pub(crate) async fn note_context(&self, agent_id: &str) -> Option<NoteContext> {
+        let rows = self
+            .conn
+            .query(
+                "SELECT workspace_name, role, user_name, channel FROM session_metadata \
+                 WHERE agent_id = ?1",
+                params![agent_id],
+            )
+            .await
+            .ok()?;
+        let row = rows.first()?;
+        Some(NoteContext {
+            workspace_name: row.get::<Option<String>>(0).ok().flatten()?,
+            role: row
+                .get::<Option<String>>(1)
+                .ok()
+                .flatten()?
+                .parse::<crate::Role>()
+                .ok()?,
+            user_name: row
+                .get::<Option<String>>(2)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            channel: row
+                .get::<Option<String>>(3)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        })
     }
 
     /// The leading context block length recorded for a launch session — what was WRITTEN when the
@@ -1440,6 +1635,45 @@ impl SessionStore {
         }
         Ok(agent_ids)
     }
+
+    /// Every custom role's NAMED branch conversation — `role_{name}:{identifier}` — read through the
+    /// address parser so a role's own conversation (`role_{name}`, no identifier) is never one.
+    async fn role_branch_conversations(&self) -> Result<Vec<String>> {
+        let rows = self
+            .conn
+            .query(
+                "SELECT agent_id FROM session_metadata WHERE agent_id LIKE ?1",
+                params![format!("{}%", crate::address::CUSTOM_ROLE_AGENT_ID_PREFIX)],
+            )
+            .await?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let agent_id: String = row.get(0)?;
+            if crate::address::AgentAddress::parse(&agent_id)
+                .is_some_and(|address| address.branch_identifier().is_some())
+            {
+                ids.push(agent_id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// The conversation a custom role's named branch `identifier` is, when exactly one role's branch
+    /// holds it: two roles spelling one identifier are never guessed between.
+    pub(crate) async fn branch_named(&self, identifier: &str) -> Result<Option<String>> {
+        let mut matching = self
+            .role_branch_conversations()
+            .await?
+            .into_iter()
+            .filter(|id| {
+                crate::address::AgentAddress::parse(id)
+                    .is_some_and(|address| address.branch_identifier() == Some(identifier))
+            });
+        match (matching.next(), matching.next()) {
+            (Some(id), None) => Ok(Some(id)),
+            _ => Ok(None),
+        }
+    }
 }
 
 /// Inactivity window of a transient session: one silent for longer is removed on the next pass. The
@@ -1447,6 +1681,80 @@ impl SessionStore {
 /// independent of the neighbouring windows — the stale-job purge keeps
 /// [`crate::jobs::PURGE_CUTOFF_HOURS`] and the log store its own.
 const TRANSIENT_SESSION_TTL_HOURS: i64 = 2;
+
+/// Inactivity window of a named branch: a branch silent for longer is removed on the next pass.
+/// Branches are user-facing, so they outlive the transient rounds by a wide margin — a week of
+/// silence, not two hours.
+const BRANCH_SESSION_TTL_DAYS: i64 = 7;
+
+/// The conversations this purge must never remove, spelled as an SQL predicate beside the transient
+/// prefix list rather than relying on it: the owner's and a guest's Assistant
+/// (`{user}_personal:assistant`), a Manager (`manager_%`) and a continuous custom role's OWN
+/// conversation (`role_{name}`, the form without a `:` identifier — its named branches
+/// `role_{name}:{identifier}` belong to [`cleanup_stale_branches`]).
+///
+/// Today none of them starts with a transient prefix; this guard is what keeps a future prefix
+/// change from sweeping a durable conversation.
+const PROTECTED_SESSION_PREDICATE: &str = "agent_id NOT LIKE 'manager_%' \
+     AND agent_id NOT LIKE '%_personal:assistant' \
+     AND NOT (agent_id LIKE 'role_%' AND agent_id NOT LIKE '%:%')";
+
+/// The protection both purges share: a conversation with a row in `agents` (the protection marker),
+/// with a launched job aimed at it, or with a deferred envelope waiting for it is never removed. The
+/// live-agent half is parameterized and appended by each caller
+/// ([`crate::agent::registry::AgentRegistry::live_agent_in`]).
+const PROTECTED_SESSION_GUARD: &str = "agent_id NOT IN (SELECT agent_id FROM agents) \
+     AND agent_id NOT IN (SELECT target_agent_id FROM jobs \
+       WHERE status = 'launched' AND target_agent_id IS NOT NULL) \
+     AND agent_id NOT IN (SELECT target_agent_id FROM pending_jobs \
+       WHERE target_agent_id IS NOT NULL)";
+
+/// The pair of deletes both purges share: a conversation's messages and its metadata, with the
+/// guard re-applied at the DELETE so a session that started running between the read and the
+/// delete survives. Returns the number of metadata rows removed.
+async fn delete_conversations_tx(
+    tx: &TxGuard<'_>,
+    ids: &[Value],
+    extra_params: &[Value],
+    guard: &str,
+) -> Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let mut params = ids.to_vec();
+    params.extend_from_slice(extra_params);
+    // The guard is re-applied through `session_metadata`, which carries every column it names
+    // (`sessions` has no `last_activity`); the id list is the same set the SELECT read.
+    tx.execute(
+        &format!(
+            "DELETE FROM sessions WHERE agent_id IN ({placeholders}) \
+             AND agent_id IN (SELECT agent_id FROM session_metadata WHERE {guard})"
+        ),
+        params.clone(),
+    )
+    .await?;
+    let deleted = tx
+        .execute(
+            &format!("DELETE FROM session_metadata WHERE agent_id IN ({placeholders}) AND {guard}"),
+            params,
+        )
+        .await?;
+    Ok(deleted)
+}
+
+/// Forget everything a purged conversation leaves behind in process memory. A sweep ends the
+/// conversation without `delete`, so the transcript snapshot — which `delete` leaves to the run's
+/// own deregistration — is dropped here.
+fn forget_swept(agent_id: &str, workspace: Option<&str>) {
+    crate::session::TRANSCRIPT_REGISTRY.forget(agent_id);
+    crate::tools::computer::end_session(agent_id);
+    crate::agent::message_router::forget_announced_media_failures(agent_id);
+    crate::session::unreadable::forget(agent_id);
+    if let Some(workspace) = workspace {
+        crate::workspace_index::release_path_named_engine(workspace);
+    }
+}
 
 /// Delete transient (background-only) sessions inactive past [`TRANSIENT_SESSION_TTL_HOURS`],
 /// returning the number of deleted metadata rows; both tables go in one transaction, and the purged
@@ -1479,14 +1787,11 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
     build_params.extend(live_params);
 
     // Both tables go in one transaction, and the purged rows' launch folders are released with
-    // them: the purge ends a conversation without `delete`, so it forgets the announced markers.
+    // them: the purge ends a conversation without `delete`, so it forgets everything `delete`
+    // forgets and the transcript snapshot `delete` leaves to the run.
     let safety_predicate = format!(
-        "last_activity < ? AND {prefix_patterns} \
-         AND agent_id NOT IN (SELECT agent_id FROM agents){live_predicate} \
-         AND agent_id NOT IN (SELECT target_agent_id FROM jobs \
-           WHERE status = 'launched' AND target_agent_id IS NOT NULL) \
-         AND agent_id NOT IN (SELECT target_agent_id FROM pending_jobs \
-           WHERE target_agent_id IS NOT NULL)"
+        "last_activity < ? AND {prefix_patterns} AND {PROTECTED_SESSION_PREDICATE} \
+         AND {PROTECTED_SESSION_GUARD}{live_predicate}"
     );
 
     // The launch folders of the rows about to go: a one-off custom-role run's engine is referenced
@@ -1507,30 +1812,125 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
         })
         .collect();
 
-    tx.execute(
-        &format!(
-            "DELETE FROM sessions WHERE agent_id IN ( \
-             SELECT agent_id FROM session_metadata WHERE {safety_predicate})"
-        ),
-        build_params.clone(),
-    )
-    .await?;
-
-    let deleted = tx
-        .execute(
-            &format!("DELETE FROM session_metadata WHERE {safety_predicate}"),
-            build_params,
-        )
-        .await?;
+    let ids: Vec<Value> = purged
+        .iter()
+        .map(|(agent_id, _)| Value::Text(agent_id.clone()))
+        .collect();
+    let deleted = delete_conversations_tx(&tx, &ids, &build_params, &safety_predicate).await?;
 
     tx.commit().await?;
 
     for (agent_id, workspace) in purged {
-        crate::agent::message_router::forget_announced_media_failures(&agent_id);
-        crate::session::unreadable::forget(&agent_id);
-        if let Some(workspace) = workspace {
-            crate::workspace_index::release_path_named_engine(&workspace);
+        forget_swept(&agent_id, workspace.as_deref());
+    }
+
+    Ok(deleted)
+}
+
+/// Delete named-branch conversations inactive past [`BRANCH_SESSION_TTL_DAYS`], returning the
+/// number of deleted metadata rows.
+///
+/// A branch is a worker branch (`worker_{name}`) or a custom role's NAMED branch
+/// (`role_{role}:{identifier}`); a custom role's own conversation (`role_{role}`, no identifier) is
+/// its durable memory and is never swept here. Both tables go in one transaction, and what the purge
+/// forgets afterwards is what `delete` forgets: the launch folder's engine, the computer tool's
+/// session, the announced media failures and the unreadable facts.
+///
+/// The safety predicate is the same one the transient purge uses: a conversation with a live agent,
+/// with a launched job aimed at it, or with a deferred envelope waiting for it is never removed.
+///
+/// `pub` rather than crate-visible: the binary's own cleanup loop (its `session-cleanup` task)
+/// calls it, and the binary is a separate crate.
+pub async fn cleanup_stale_branches() -> Result<u64> {
+    let cutoff = (Utc::now() - ChronoDuration::days(BRANCH_SESSION_TTL_DAYS)).to_rfc3339();
+    let session_store = store();
+    let tx = session_store.conn.begin_tx().await?;
+
+    // The two branch families as SQL prefilters — the exact shape is decided in Rust, through the
+    // one addressing type, so `role_{name}` (no identifier) can never be swept by a LIKE accident.
+    let (live_in, live_params) = crate::agent::registry::AgentRegistry::live_agent_in("agent_id");
+    let live_predicate = live_in.map_or_else(String::new, |p| format!(" AND NOT ({p})"));
+    let mut select_params = vec![Value::Text(cutoff)];
+    select_params.extend(live_params.iter().cloned());
+    let safety_predicate = format!(
+        "last_activity < ? AND (agent_id LIKE 'worker_%' OR agent_id LIKE 'role_%:%') \
+         AND {PROTECTED_SESSION_GUARD}{live_predicate}"
+    );
+
+    let stale: Vec<(String, Option<String>)> = tx
+        .query(
+            &format!(
+                "SELECT agent_id, workspace_name FROM session_metadata WHERE {safety_predicate}"
+            ),
+            select_params,
+        )
+        .await?
+        .iter()
+        .filter_map(|row| {
+            let agent_id = row.get::<String>(0).ok()?;
+            let is_branch = crate::address::AgentAddress::parse(&agent_id)
+                .is_some_and(|address| address.is_branch());
+            is_branch.then(|| (agent_id, row.get::<Option<String>>(1).ok().flatten()))
+        })
+        .collect();
+
+    let ids_params: Vec<Value> = stale
+        .iter()
+        .map(|(agent_id, _)| Value::Text(agent_id.clone()))
+        .collect();
+    // The row-based guard is re-applied at the DELETE, not only at the SELECT: a branch that
+    // started running between the two reads must not be removed from under its agent. The
+    // live-agent list is the snapshot taken above; an agent that registers later is caught by the
+    // `agents` row it writes. The guard also excludes a branch with a waiting envelope, so no
+    // `pending_jobs` delete is needed.
+    let guard = format!("{PROTECTED_SESSION_GUARD}{live_predicate}");
+    let deleted = delete_conversations_tx(&tx, &ids_params, &live_params, &guard).await?;
+    if !stale.is_empty() {
+        let ids = vec!["?"; stale.len()].join(", ");
+        // The swept branches' own records go with them; a launched row is never touched, so a
+        // round that started between the two reads keeps its record.
+        tx.execute(
+            &format!("DELETE FROM jobs WHERE target_agent_id IN ({ids}) AND status <> 'launched'"),
+            ids_params.clone(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+
+    // One read after the commit decides what to forget; a fault there must not turn a committed
+    // sweep into an error, so nothing is forgotten and the committed count is returned.
+    let surviving: std::collections::BTreeSet<String> = if stale.is_empty() {
+        std::collections::BTreeSet::new()
+    } else {
+        let ids = vec!["?"; stale.len()].join(", ");
+        match session_store
+            .conn
+            .query(
+                &format!("SELECT agent_id FROM session_metadata WHERE agent_id IN ({ids})"),
+                ids_params,
+            )
+            .await
+        {
+            Ok(rows) => rows
+                .iter()
+                .filter_map(|row| row.get::<String>(0).ok())
+                .collect(),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "stale-branch sweep could not read which conversations survived — forgetting none"
+                );
+                return Ok(deleted);
+            }
         }
+    };
+
+    for (agent_id, workspace) in stale {
+        // A conversation the guard kept is not swept, so nothing of it is forgotten either.
+        if surviving.contains(&agent_id) {
+            continue;
+        }
+        forget_swept(&agent_id, workspace.as_deref());
     }
 
     Ok(deleted)
@@ -1869,6 +2269,173 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// The transient TTL is for background rounds alone: an Assistant's, a Manager's and a
+    /// continuous custom role's OWN conversation are durable, and the purge's predicate excludes
+    /// them by name so a future prefix change cannot sweep them. A transient round of the same age
+    /// goes, which is what proves the purge ran.
+    #[tokio::test]
+    #[serial_test::serial(transient_purge)]
+    async fn the_transient_ttl_never_touches_a_durable_conversation() {
+        crate::util::test::init_test_stores().await;
+        let conn = &store().conn;
+        let assistant = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        let guest_assistant = crate::address::AgentAddress::assistant("guest-one").id();
+        let manager = crate::address::AgentAddress::manager(unique_key()).id();
+        // A continuous custom role's own conversation: `role_{name}`, no `:` identifier.
+        let role =
+            crate::address::AgentAddress::custom_role(&format!("cont{}", unique_key()), None).id();
+        // A transient round of the same age: it must go, so the purge provably ran.
+        let transient = crate::address::AgentAddress::analyze(&unique_key(), "").id();
+        for id in [&assistant, &guest_assistant, &manager, &role, &transient] {
+            store()
+                .batch_append_with_context(
+                    id,
+                    &[ChatMessage::user("a durable turn")],
+                    BatchMetadata::context("gui", "tester", "ttl_ws", "assistant"),
+                )
+                .await
+                .unwrap();
+            // Backdated past the TTL window: age is not what saves them.
+            let past = (Utc::now() - ChronoDuration::hours(3)).to_rfc3339();
+            conn.execute(
+                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
+                crate::db::params![past, id.as_str()],
+            )
+            .await
+            .unwrap();
+        }
+
+        cleanup_old_transient_sessions().await.unwrap();
+
+        let remaining = store().list_sessions_with_metadata().await;
+        assert!(
+            !remaining.iter().any(|s| s.agent_id == transient),
+            "the purge runs: a transient round of the same age is removed"
+        );
+        for id in [&assistant, &guest_assistant, &manager, &role] {
+            assert!(
+                remaining.iter().any(|s| &s.agent_id == id),
+                "the transient TTL must never remove a durable conversation ({id})"
+            );
+        }
+    }
+
+    /// The week sweep expires an idle branch and nothing else: a branch a live agent, a launched
+    /// job or a deferred envelope still holds is kept, and so is a continuous role's own
+    /// conversation — it is the role's memory, not a branch.
+    #[tokio::test]
+    #[serial_test::serial(transient_purge)]
+    async fn the_week_sweep_expires_an_idle_branch_but_not_a_held_one() {
+        crate::util::test::init_test_stores().await;
+        let conn = &store().conn;
+        let idle = crate::address::AgentAddress::worker_branch(unique_key()).id();
+        let live = crate::address::AgentAddress::worker_branch(unique_key()).id();
+        let queued = crate::address::AgentAddress::custom_role(
+            &format!("sweeper{}", unique_key()),
+            Some(&unique_key()),
+        )
+        .id();
+        let noted = crate::address::AgentAddress::worker_branch(unique_key()).id();
+        let own =
+            crate::address::AgentAddress::custom_role(&format!("keeper{}", unique_key()), None)
+                .id();
+        let branches = [&idle, &live, &queued, &noted, &own];
+        for id in branches {
+            store()
+                .batch_append_with_context(
+                    id,
+                    &[ChatMessage::user("branch work")],
+                    BatchMetadata::context("gui", "tester", "sweep_ws", "worker"),
+                )
+                .await
+                .unwrap();
+            // Backdated past the week window — the literal is deliberate, so a widened window
+            // fails here.
+            let past = (Utc::now() - ChronoDuration::days(8)).to_rfc3339();
+            conn.execute(
+                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
+                crate::db::params![past, id.as_str()],
+            )
+            .await
+            .unwrap();
+        }
+
+        // A running branch is never swept out from under its agent.
+        let (dir, ws) = crate::util::test::temp_workspace(&[]);
+        let generation = crate::util::test::register_running_agent(
+            &live,
+            crate::Role::Worker,
+            &ws,
+            None,
+            Some(crate::agent::registry::ParentKey::Launch(live.clone())),
+        );
+        // A branch a launched job targets is waiting for its round.
+        crate::jobs::spawn_job(
+            conn,
+            "sweep_launched_round",
+            "the round's task",
+            &ws.name,
+            "caller-user",
+            "gui",
+            crate::Role::Worker,
+            &[],
+            &crate::jobs::SpawnChild::Analyze,
+            crate::jobs::Dispatch {
+                target: Some(&queued),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // A branch with a deferred envelope still has a note waiting for it.
+        conn.execute(
+            crate::jobs::PENDING_JOB_INSERT_SQL,
+            crate::db::params![
+                "sweep_noted_pending",
+                noted.as_str(),
+                "{}",
+                crate::db::now()
+            ],
+        )
+        .await
+        .unwrap();
+
+        let deleted = cleanup_stale_branches().await.unwrap();
+        assert!(deleted >= 1, "the sweep must remove the idle branch");
+
+        let remaining = store().list_sessions_with_metadata().await;
+        assert!(
+            !remaining.iter().any(|s| s.agent_id == idle),
+            "an idle branch past the week must be swept"
+        );
+        for id in [&live, &queued, &noted, &own] {
+            assert!(
+                remaining.iter().any(|s| &s.agent_id == id),
+                "a held or durable conversation must survive the sweep ({id})"
+            );
+        }
+        let left = crate::jobs::list_pending_jobs(conn).await.unwrap();
+        assert!(
+            !left.iter().any(|row| row.target_agent_id == idle),
+            "a swept branch's deferred envelopes go with it"
+        );
+
+        crate::agent::registry::AGENT_REGISTRY.deregister(&live, generation);
+        conn.execute(
+            "DELETE FROM jobs WHERE id = 'sweep_launched_round'",
+            crate::db::params![],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "DELETE FROM pending_jobs WHERE id = 'sweep_noted_pending'",
+            crate::db::params![],
+        )
+        .await
+        .unwrap();
+        drop(dir);
     }
 
     /// A provider write must never create the metadata row: an upsert would give an empty session a

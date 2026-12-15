@@ -6,6 +6,11 @@
 - `as` — `words`, `pictures` or `both`. Absent is each kind's own answer, which is what the sections below describe; an unknown value is refused naming the three.
 - `offset` — the first unit to read, counted from 1 (a second is counted from 0): a line (text, source, markdown, an address's text), a page (PDF), a sheet (Excel), a slide (PowerPoint), a second (audio, video). `0` or absent is the beginning, and `1` is the first unit.
 - `limit` — how many of the same unit to read; absent reads to the end. `limit: 0` is refused everywhere: a range of no units is not a range.
+- `page` — draw this page of a document or a PDF and return it as a picture, whatever `as` says; a deck's slides are its pages. It selects the one page as the range, so `offset`/`limit` need not be repeated.
+- `format` — how a produced picture is written: `png` (default), `jpeg` or `webp`.
+- `size` — `<width>x<height>`: the produced picture is resized to it. At most 8192 pixels in either dimension and 16 megapixels in total; a bigger ask is refused, naming the cap. A resize whose working set would pass half a gigabyte — a very large source picture resized to a large size — is refused too, and the picture's note says so; `format` alone re-encodes without resizing.
+
+A drawn page is delivered the way every other picture is — attached to the conversation, never a PNG file named in the reply — and it lands in the call's scratch area, never in the project's own files. A `format`/`size` conversion is written the same way, into that scratch area: the picture that was read is left exactly as it was, byte for byte, and only the converted copy travels.
 
 ## The range
 
@@ -38,7 +43,7 @@ A picture of a file is delivered as a picture only when the file can be decoded:
 
 An image read's text is a claim about the picture, not the picture's content: the attachment note states the file's own pixel size and, when the copy handed to the model is smaller, that copy's size separately — the file's size is what the user receives. A second read of the same picture references the already-attached one.
 
-An SVG or an HTML file — by extension, or by what its first bytes open as — is markup: its source is the text, and `pictures` draws the page. `both` gives the source and the page. A gzip-compressed SVG (`.svgz`) is an archive to this reader, answered by its kind; only the `document` tool's `render` action draws one.
+An SVG or an HTML file — by extension, or by what its first bytes open as — is markup: its source is the text, and `pictures` draws the page. `both` gives the source and the page. A gzip-compressed SVG (`.svgz`) is an archive to an ordinary read, answered by its kind, but `page` draws one: the page path unwraps the gzip stream and renders the markup inside it.
 
 ## Addresses
 

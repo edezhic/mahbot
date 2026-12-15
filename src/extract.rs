@@ -1,4 +1,4 @@
-//! The `extract` schema of `send`: the answer comes back as JSON matching it.
+//! The `extract` schema of `agents` `dispatch`: the answer comes back as JSON matching it.
 //!
 //! A separate model call ([`transform`]) turns the finished answer into JSON matching the caller's
 //! schema, so the step's own request keeps its prompt-prefix cache. Only shape is enforced, over a
@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::agent::registry::ParentKey;
 
-/// `send`'s argument carrying the schema, declared by the Assistant and its CLI twin.
+/// `agents` `dispatch`'s argument carrying the schema, declared by the Assistant and its CLI twin.
 pub(crate) const ARG: &str = "extract";
 
 /// The longest schema text accepted: as supplied, or the canonical text of an object.

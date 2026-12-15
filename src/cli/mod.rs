@@ -1,10 +1,10 @@
 //! Command-line frontends onto the RUNNING product.
 //!
-//! A family here is no second implementation: `mahbot config …`, `workspace`, `send`, `mcp` and the
-//! file families carry the operation into the live instance, where the very tool an agent calls
-//! runs it. No store is opened or written here, so there is no second writer and no second copy of
-//! any rule. `debug`, `trace` and `jobs` read the product itself and are dispatched before the
-//! instance lock, so they answer with the product stopped.
+//! A family here is no second implementation: `mahbot config …`, `workspace`, `agents`, `edit`,
+//! `mcp` and the file families carry the operation into the live instance, where the very tool an
+//! agent calls runs it. No store is opened or written here, so there is no second writer and no
+//! second copy of any rule. `debug` and `trace` read the product itself and are dispatched before
+//! the instance lock, so they answer with the product stopped.
 //!
 //! A producing family adds a destination — the COMMAND LINE's own operand, never a tool argument
 //! ([`FlagKind::Destination`]) — refused where the product's cleanup would later empty it
@@ -20,7 +20,6 @@
 
 pub(crate) mod grammar;
 pub(crate) mod instance;
-pub mod jobs;
 pub mod trace;
 
 use std::fmt::Write as _;
@@ -53,34 +52,32 @@ Usage:
                          every action and field
   mahbot workspace <operation> [flags]
                          Work with the RUNNING product's workspaces, their
-                         tickets and board, and each workspace's own settings;
-                         'mahbot workspace reference' lists every action and field
-  mahbot send [flags]    Hand one message to an agent and finish — the answer
-                         arrives later in your assistant's conversation, and the
-                         acknowledgement prints the job id that 'mahbot jobs
-                         status --id <id>' reads; nothing comes back from the
-                         one-way address
+                         tickets and board, each workspace's own settings and
+                         commands, and its profile; 'mahbot workspace reference'
+                         lists every action and field
+  mahbot agents <operation> [flags]
+                         Hand work to any agent — dispatch a message, put a note
+                         into a running one, start a research round, list the
+                         active ones, stop one, or read a dispatch's result; the
+                         acknowledgement prints the branch name and the job id
+                         that 'mahbot agents result --job-id <id>' reads
   mahbot mcp <operation> [flags]
                          Add, connect and grant MCP servers — remote over HTTP or
                          local through bun or uvx — inspect what they offer, and
                          call one of their tools; 'mahbot mcp reference' lists
                          every action and field
-  mahbot document <operation> [flags]
-                         Produce a document with the RUNNING product's document
-                         tool — write, fill a template, edit an Office file,
-                         every PDF operation, and a rendered picture
+  mahbot edit <operation> [flags]
+                         Write plain text and produce a document with the RUNNING
+                         product's edit tool — create, replace, fill a template,
+                         edit an Office file, and every PDF operation
   mahbot read [flags]    Read a file, a folder or an http(s) address with the RUNNING
                          product's own reader — its text, its pictures, or both, in a
-                         folder of their own
+                         folder of their own, and a document's page drawn as a picture
   mahbot ask --turn <role>:<content> [--turn …] [--extract <schema>]
                          One conversation, one answer, from the command line — no
                          session, no agent, no tools; the turns are sent in the order
                          given, and --extract asks for the answer as JSON matching a
                          schema
-  mahbot jobs status --id <id> [--wait] [--timeout <secs>]
-                         A dispatched job's state and answer, read by the id the
-                         dispatch printed; 'mahbot jobs reference' has the whole
-                         surface
   mahbot image gen [flags]
                          Produce a picture with the RUNNING product's picture tool
   mahbot video gen [flags]
@@ -420,25 +417,142 @@ const PROFILE_RESET: Operation = Operation {
     }],
 };
 
+/// A dispatch's work: the same argument the old `send` family carried.
+const AGENTS_MESSAGE_FLAG: Flag = Flag {
+    arg: "message",
+    kind: FlagKind::Value,
+    purpose: "The work to hand over; make it self-contained — the addressee cannot \
+              see your conversation (required)",
+};
+
+const AGENTS_ADDRESSEE_FLAG: Flag = Flag {
+    arg: "addressee",
+    kind: FlagKind::Value,
+    purpose: crate::tools::send::ADDRESSEE_FLAG_HELP,
+};
+
+const AGENTS_PLACE_FLAG: Flag = Flag {
+    arg: "place",
+    kind: FlagKind::Value,
+    purpose: "The folder the addressee works in: for 'manager', the managed \
+              workspace to message, by its managed name or its own folder; for \
+              'role', a managed workspace, a folder path, or 'personal:<user>'; a \
+              worker or a worker branch works in a directory outside the managed \
+              workspaces (one inside is refused). A step that names no 'place' works \
+              in the folder the nearest earlier step named — with none named \
+              anywhere before it, in your own workspace — and a folder named here is \
+              the one the chain's later steps work in when they name none",
+};
+
+const AGENTS_BRANCH_FLAG: Flag = Flag {
+    arg: "branch",
+    kind: FlagKind::Value,
+    purpose: "The branch to continue or create — a worker branch's, or a custom \
+              role's own named branch (ASCII letters, digits, '_' and '-', at most \
+              32 chars)",
+};
+
+const AGENTS_NAME_FLAG: Flag = Flag {
+    arg: "name",
+    kind: FlagKind::Value,
+    purpose: "The name the chosen address takes: for 'role', the custom role to \
+              start (it must exist); for 'guest', the account name of the guest whose \
+              own assistant receives the message",
+};
+
+const AGENTS_FOR_FLAG: Flag = Flag {
+    arg: "for",
+    kind: FlagKind::Value,
+    purpose: "Where this step's answer goes next, so one call runs a whole chain: a \
+              JSON object with an 'addressee' ('worker', 'worker_branch' or 'role'), \
+              that address's own 'place', 'branch' or 'name', and its own 'for' for \
+              the step after it — at most ten steps including this call. A step that \
+              names no 'place' works in the folder the nearest earlier step named. \
+              Only the final answer arrives; requires an explicit '--addressee'",
+};
+
+const AGENTS_EXTRACT_FLAG: Flag = Flag {
+    arg: "extract",
+    kind: FlagKind::Value,
+    purpose: "The JSON schema the answer must come back as, inline or as @file: the \
+              answer then arrives as that JSON document instead of prose, and when \
+              it cannot be produced the whole answer is forwarded unchanged. \
+              Available for 'worker', 'worker_branch', 'manager' and 'role' only; \
+              requires an explicit '--addressee'",
+};
+
+const AGENTS_DELIVER_FLAG: Flag = Flag {
+    arg: crate::tools::send::DELIVER_ARG,
+    kind: FlagKind::Present,
+    purpose: "Deliver the result to its addressee; on by default — write \
+              '--deliver=false' to suppress it: nothing is delivered, no notice and no \
+              failure, and the answer is readable only with 'mahbot agents result \
+              --job-id <id>'. Refused for 'assistant' and 'guest', where the message is the \
+              work itself",
+};
+
+/// The note a `message` puts into an agent that already exists.
+const AGENTS_NOTE_FLAG: Flag = Flag {
+    arg: "message",
+    kind: FlagKind::Value,
+    purpose: "The note to put into the agent at its next step; make it self-contained — the \
+              agent cannot see your conversation (required)",
+};
+
+const AGENTS_AGENT_FLAG: Flag = Flag {
+    arg: "agent",
+    kind: FlagKind::Value,
+    purpose: "The branch name or the agent id, as 'mahbot agents list' shows it",
+};
+
+const AGENTS_ROLE_NAME_FLAG: Flag = Flag {
+    arg: "name",
+    kind: FlagKind::Value,
+    purpose: "The custom role to start, when the note names no live agent — it must exist",
+};
+
+const AGENTS_QUESTION_FLAG: Flag = Flag {
+    arg: "message",
+    kind: FlagKind::Value,
+    purpose: "The question for the analysts (required)",
+};
+
+const AGENTS_DEPTH_FLAG: Flag = Flag {
+    arg: "depth",
+    kind: FlagKind::Value,
+    purpose: "'quick' for one round or 'deep' for a multi-round research",
+};
+
+const AGENTS_RESEARCH_PLACE_FLAG: Flag = Flag {
+    arg: "place",
+    kind: FlagKind::Value,
+    purpose: "The folder the round runs in; omit it for your own workspace",
+};
+
+const AGENTS_JOB_ID_FLAG: Flag = Flag {
+    arg: "job_id",
+    kind: FlagKind::Value,
+    purpose: "The job id a dispatch's acknowledgement printed",
+};
+
 /// The command lines this file fronts: the admin Assistant's own toolset — the tool each family
 /// names, and nothing else the owner holds. Words are derived from here, so no surface keeps a
 /// stale list.
 pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "config",
-        tool: "mahbot_config",
+        tool: "config",
         reference: None,
-        // Its surface gained the staffable-stage vocabulary, so it carries the generation that
-        // knows it: an older product would staff a phase that no longer has a slot.
-        protocol: crate::db::ipc::CALL_STORE_PROFILE_STAGES,
+        // The profile actions left this surface for `workspace`, so it carries the generation that
+        // knows the settings alone: an older product would run a profile action here.
+        protocol: crate::db::ipc::CALL_STORE_CONFIG,
         purpose: "Read and write the running product's settings — provider and endpoint, models, \
-                  media, web search, Telegram, audio, updates, accounts, grants, custom roles, a \
-                  workspace's profile — and set it all up in one command",
+                  media, web search, Telegram, audio, updates, accounts, grants and custom roles — \
+                  and set it all up in one command",
         surface: Surface::Operations(&[
             Operation {
                 action: Some("reference"),
-                purpose: "Print every action and field of this surface, and of the workspace \
-                          settings — the same text `mahbot workspace reference` prints",
+                purpose: "Print every action and field of this surface",
                 flags: &[],
             },
             Operation {
@@ -600,7 +714,7 @@ pub(crate) const FAMILIES: &[Family] = &[
             },
             Operation {
                 action: Some("grant_tool"),
-                purpose: "Give a user a tool: `analyze`, `image_gen`, `video_gen`, or a script in \
+                purpose: "Give a user a tool: `agents`, `image_gen`, `video_gen`, or a script in \
                           your `shared` folder",
                 flags: &[USER_FLAG, GRANT_TOOL_FLAG],
             },
@@ -692,25 +806,22 @@ pub(crate) const FAMILIES: &[Family] = &[
                     purpose: "The custom role to delete",
                 }],
             },
-            PROFILE_READ,
-            PROFILE_CONFIRM,
-            PROFILE_SET,
-            PROFILE_RESET,
         ]),
     },
     Family {
         word: "workspace",
         tool: "workspace",
-        reference: None,
-        protocol: crate::db::ipc::CALL_STORE_PROFILE_STAGES,
+        reference: Some("workspace_reference.md"),
+        // A workspace's profile lives here and nowhere else now, so it carries the generation that
+        // knows the profile actions on this surface.
+        protocol: crate::db::ipc::CALL_STORE_WORKSPACE,
         purpose: "Work with the running product's workspaces — add, delete or re-analyse one, \
                   its commands, its profile, the active project and its maintenance — \
                   plus their tickets and board",
         surface: Surface::Operations(&[
             Operation {
                 action: Some("reference"),
-                purpose: "Print every action and field of this surface, and of the product's \
-                          settings — the same text `mahbot config reference` prints",
+                purpose: "Print every action and field of this surface",
                 flags: &[],
             },
             Operation {
@@ -873,10 +984,6 @@ pub(crate) const FAMILIES: &[Family] = &[
                     },
                 ],
             },
-            PROFILE_READ,
-            PROFILE_CONFIRM,
-            PROFILE_SET,
-            PROFILE_RESET,
             Operation {
                 action: Some("use"),
                 purpose: "Make a workspace the active project",
@@ -886,6 +993,10 @@ pub(crate) const FAMILIES: &[Family] = &[
                     purpose: "The managed workspace to make active",
                 }],
             },
+            PROFILE_READ,
+            PROFILE_CONFIRM,
+            PROFILE_SET,
+            PROFILE_RESET,
             Operation {
                 action: Some("board"),
                 purpose: "List the tickets of one workspace, or of every one, by phase",
@@ -940,109 +1051,103 @@ pub(crate) const FAMILIES: &[Family] = &[
         ]),
     },
     Family {
-        word: "send",
-        tool: "send",
-        reference: Some("reference/send.md"),
-        // The chain argument `for`, the schema argument `extract`, the id the acknowledgement
-        // names, the folder a chain step inherits and the delivery switch are this build's own: an
-        // older product would run step one as the final one, drop the schema, or ignore a request
-        // for no delivery.
-        protocol: crate::db::ipc::CALL_STORE_SEND_DELIVER,
-        purpose: "Hand one message to an agent and finish — the answer arrives later in your \
-                  assistant's conversation, and the acknowledgement prints the job id that \
-                  'mahbot jobs status --id <id>' reads; nothing comes back from the one-way \
-                  'guest' address",
-        surface: Surface::Standalone(&[
-            Flag {
-                arg: "message",
-                kind: FlagKind::Value,
-                purpose: "The work to hand over; make it self-contained — the addressee cannot \
-                          see your conversation (required)",
+        word: "agents",
+        tool: "agents",
+        reference: None,
+        // The family that replaced `send` and `analyze`: a product built before it serves no such
+        // tool, so the frame comes back as the environment's class — nothing ran — rather than as
+        // a failed operation.
+        protocol: crate::db::ipc::CALL_STORE_AGENTS,
+        purpose: "Hand work to any agent — dispatch a message, put a note into a running one, \
+                  start a research round, list the active ones, stop one, or read a dispatch's \
+                  result. A dispatch finishes at once: its answer arrives later in your \
+                  assistant's conversation, and its acknowledgement prints the branch name and \
+                  the job id 'mahbot agents result --job-id <id>' reads",
+        surface: Surface::Operations(&[
+            Operation {
+                action: Some("dispatch"),
+                purpose: "Hand one message to an agent and finish — the answer arrives later in \
+                          your assistant's conversation, and the acknowledgement prints the branch \
+                          name and the job id 'mahbot agents result --job-id <id>' reads",
+                flags: &[
+                    AGENTS_MESSAGE_FLAG,
+                    AGENTS_ADDRESSEE_FLAG,
+                    AGENTS_PLACE_FLAG,
+                    AGENTS_BRANCH_FLAG,
+                    AGENTS_NAME_FLAG,
+                    AGENTS_FOR_FLAG,
+                    AGENTS_EXTRACT_FLAG,
+                    AGENTS_DELIVER_FLAG,
+                ],
             },
-            Flag {
-                arg: "addressee",
-                kind: FlagKind::Value,
-                purpose: crate::tools::send::ADDRESSEE_FLAG_HELP,
+            Operation {
+                action: Some("message"),
+                purpose: "Put a note into an agent at its next step; a branch that is not running \
+                          starts with the note as its first step",
+                flags: &[AGENTS_NOTE_FLAG, AGENTS_AGENT_FLAG, AGENTS_ROLE_NAME_FLAG],
             },
-            Flag {
-                arg: "place",
-                kind: FlagKind::Value,
-                purpose: "The folder the addressee works in: for 'manager', the managed \
-                          workspace to message, by its managed name or its own folder; for \
-                          'role', a managed workspace, a folder path, or 'personal:<user>'; a \
-                          worker or a worker branch works in a directory outside the managed \
-                          workspaces (one inside is refused). A step that names no 'place' works \
-                          in the folder the nearest earlier step named — with none named \
-                          anywhere before it, in your own workspace — and a folder named here is \
-                          the one the chain's later steps work in when they name none",
+            Operation {
+                action: Some("research"),
+                purpose: "Run a research round over a question and report the findings",
+                flags: &[
+                    AGENTS_QUESTION_FLAG,
+                    AGENTS_DEPTH_FLAG,
+                    AGENTS_RESEARCH_PLACE_FLAG,
+                ],
             },
-            Flag {
-                arg: "branch",
-                kind: FlagKind::Value,
-                purpose: "The branch to continue or create — a worker branch's, or a custom \
-                          role's own named branch (ASCII letters, digits, '_' and '-', at most \
-                          32 chars)",
+            Operation {
+                action: Some("list"),
+                purpose: "List every active agent and dispatched job with its latest action",
+                flags: &[],
             },
-            Flag {
-                arg: "name",
-                kind: FlagKind::Value,
-                purpose: "The name the chosen address takes: for 'role', the custom role to \
-                          start (it must exist); for 'guest', the account name of the guest whose \
-                          own assistant receives the message",
+            Operation {
+                action: Some("stop"),
+                purpose: "Stop a branch, a research round or a dispatched job at its next round \
+                          boundary; a job id also drops the report it has not delivered",
+                flags: &[AGENTS_AGENT_FLAG, AGENTS_JOB_ID_FLAG],
             },
-            Flag {
-                arg: "for",
-                kind: FlagKind::Value,
-                purpose: "Where this step's answer goes next, so one call runs a whole chain: a \
-                          JSON object with an 'addressee' ('worker', 'worker_branch' or 'role'), \
-                          that address's own 'place', 'branch' or 'name', and its own 'for' for \
-                          the step after it — at most ten steps including this call. A step that \
-                          names no 'place' works in the folder the nearest earlier step named. \
-                          Only the final answer arrives; requires an explicit '--addressee'",
-            },
-            Flag {
-                arg: "extract",
-                kind: FlagKind::Value,
-                purpose: "The JSON schema the answer must come back as, inline or as @file: the \
-                          answer then arrives as that JSON document instead of prose, and when \
-                          it cannot be produced the whole answer is forwarded unchanged. \
-                          Available for 'worker', 'worker_branch', 'manager' and 'role' only; \
-                          requires an explicit '--addressee'",
-            },
-            Flag {
-                arg: crate::tools::send::DELIVER_ARG,
-                kind: FlagKind::Present,
-                purpose: "Deliver the result to its addressee; on by default — write \
-                          '--deliver=false' to suppress it: nothing is delivered, no notice and no \
-                          failure, and the answer is readable only with 'mahbot jobs status --id \
-                          <id>'. Refused for 'assistant' and 'guest', where the message is the work \
-                          itself",
+            Operation {
+                action: Some("result"),
+                purpose: "Read a branch's or a job's state and answer, without waiting",
+                flags: &[AGENTS_AGENT_FLAG, AGENTS_JOB_ID_FLAG],
             },
         ]),
     },
     Family {
-        word: "document",
-        tool: "document",
+        word: "edit",
+        tool: "edit",
         reference: None,
-        // This build's own families: a product built before them serves no such tool, so the call
-        // comes back as the environment's class — nothing ran — rather than as a failed operation.
-        protocol: crate::db::ipc::CALL_STORE,
-        purpose: "Produce a document with its document tool — write, fill a template, edit an \
-                  Office file, every PDF operation, and a rendered picture",
+        // The family that replaced `document`: a product built before it serves no such tool, so
+        // the call comes back as the environment's class — nothing ran — rather than as a failed
+        // operation.
+        protocol: crate::db::ipc::CALL_STORE_EDIT,
+        purpose: "Write with the running product's edit tool — plain text, and documents: create, \
+                  replace, fill a template, edit an Office file, and every PDF operation",
         surface: Surface::Operations(&[
             Operation {
                 action: Some("create"),
-                purpose: "Write a new file: docx/pptx/pdf blocks, or xlsx sheets",
+                purpose: "Write a new file: a text file, or docx/pptx/pdf blocks or xlsx sheets — \
+                          the path's own extension says which",
                 flags: &[
-                    DOCUMENT_FORMAT_FLAG,
+                    EDIT_CREATE_PATH_FLAG,
                     DOCUMENT_CONTENT_FLAG,
                     DOCUMENT_SHEETS_FLAG,
                     DOCUMENT_SLIDE_SIZE_FLAG,
                     DOCUMENT_HEADER_FLAG,
                     DOCUMENT_FOOTER_FLAG,
                     DOCUMENT_METADATA_FLAG,
-                    DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
+                ],
+            },
+            Operation {
+                action: Some("replace"),
+                purpose: "Edit a text file in place, replacing a string that matches exactly once \
+                          unless --multiple is given",
+                flags: &[
+                    DOCUMENT_PATH_FLAG,
+                    REPLACE_OLD_FLAG,
+                    REPLACE_NEW_FLAG,
+                    REPLACE_MULTIPLE_FLAG,
                 ],
             },
             Operation {
@@ -1061,6 +1166,9 @@ pub(crate) const FAMILIES: &[Family] = &[
                 flags: &[
                     DOCUMENT_PATH_FLAG,
                     IMAGE_EDITS_FLAG,
+                    REPLACE_OLD_FLAG,
+                    REPLACE_NEW_FLAG,
+                    REPLACE_MULTIPLE_FLAG,
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
@@ -1081,6 +1189,10 @@ pub(crate) const FAMILIES: &[Family] = &[
                 flags: &[
                     DOCUMENT_PATH_FLAG,
                     IMAGE_EDITS_FLAG,
+                    REPLACE_OLD_FLAG,
+                    REPLACE_NEW_FLAG,
+                    REPLACE_MULTIPLE_FLAG,
+                    DOCUMENT_SLIDE_FLAG,
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
@@ -1191,28 +1303,27 @@ pub(crate) const FAMILIES: &[Family] = &[
                     OUTPUT_DIR_FLAG,
                 ],
             },
-            Operation {
-                action: Some("render"),
-                purpose: "Draw a picture file: an SVG, a page of a PDF, of a Word document, of a \
-                          workbook or of a deck, an HTML file, or an http(s) address",
-                flags: &[RENDER_PATH_FLAG, RENDER_PAGE_FLAG, OUTPUT_DIR_FLAG],
-            },
         ]),
     },
     Family {
         word: READ_WORD,
         tool: "read",
         reference: None,
-        // The one family this build added whose surface is a reading: a product built before it
-        // serves no such family, so the frame is refused as an unknown store — nothing ran.
-        protocol: crate::db::ipc::CALL_STORE_READ,
+        // The family this build added whose surface is a reading, and since then a page drawn as
+        // a picture: a product built before that would answer a render request with plain text and
+        // write no picture, so the frame is refused as an unknown store — nothing ran.
+        protocol: crate::db::ipc::CALL_STORE_READ_RENDER,
         purpose: "Read a file, a folder or an http(s) address with the running product's own \
-                  reader — its text, its pictures, or both, written into a folder of their own",
+                  reader — its text, its pictures, or both, written into a folder of their own — \
+                  and draw a document's page as a picture",
         surface: Surface::Standalone(&[
             READ_PATH_FLAG,
             READ_OFFSET_FLAG,
             READ_LIMIT_FLAG,
             READ_AS_FLAG,
+            READ_PAGE_FLAG,
+            READ_FORMAT_FLAG,
+            READ_SIZE_FLAG,
             DOCUMENT_FILE_NAME_FLAG,
             OUTPUT_DIR_FLAG,
         ]),
@@ -1520,21 +1631,6 @@ const MCP_ROLE_FLAG: Flag = Flag {
     purpose: "The custom role that receives the connection",
 };
 
-const RENDER_PATH_FLAG: Flag = Flag {
-    arg: "path",
-    kind: FlagKind::Path,
-    purpose: "The file to render — an SVG, a PDF, a Word document, a workbook or a deck, or an \
-              HTML file — or an http(s) address; resolved where this command runs, and read with \
-              the owner's own authority",
-};
-
-const RENDER_PAGE_FLAG: Flag = Flag {
-    arg: "page",
-    kind: FlagKind::Number,
-    purpose: "The 1-based page to render: a PDF's page, or a Word document's, workbook's or \
-              deck's own page, sheet or slide",
-};
-
 const READ_PATH_FLAG: Flag = Flag {
     arg: "path",
     kind: FlagKind::AddressOrPath,
@@ -1565,6 +1661,26 @@ const READ_AS_FLAG: Flag = Flag {
               out; the folder this command writes has no such limit",
 };
 
+const READ_PAGE_FLAG: Flag = Flag {
+    arg: "page",
+    kind: FlagKind::Number,
+    purpose: "Draw this page of a document or a PDF and return it as a picture; a deck's slides \
+              are its pages",
+};
+
+const READ_FORMAT_FLAG: Flag = Flag {
+    arg: "format",
+    kind: FlagKind::Value,
+    purpose: "The format a produced picture is written in: `png`, `jpeg` or `webp`; left out is \
+              png",
+};
+
+const READ_SIZE_FLAG: Flag = Flag {
+    arg: "size",
+    kind: FlagKind::Value,
+    purpose: "Resize a produced picture to `<width>x<height>`",
+};
+
 const OUTPUT_DIR_FLAG: Flag = Flag {
     arg: "output_dir",
     kind: FlagKind::Destination,
@@ -1574,17 +1690,17 @@ const OUTPUT_DIR_FLAG: Flag = Flag {
               there instead",
 };
 
+const DOCUMENT_SLIDE_FLAG: Flag = Flag {
+    arg: "slide",
+    kind: FlagKind::Number,
+    purpose: "The slide a replacement outside the edits array is on, counted from 1",
+};
+
 const DOCUMENT_FILE_NAME_FLAG: Flag = Flag {
     arg: "file_name",
     kind: FlagKind::Value,
     purpose: "The base name of what is produced, without an extension where one is appended; a \
               free name is used, so nothing already there is overwritten",
-};
-
-const DOCUMENT_FORMAT_FLAG: Flag = Flag {
-    arg: "format",
-    kind: FlagKind::Value,
-    purpose: "The format to write: docx, pptx, xlsx or pdf",
 };
 
 const DOCUMENT_SLIDE_SIZE_FLAG: Flag = Flag {
@@ -1597,7 +1713,8 @@ const DOCUMENT_CONTENT_FLAG: Flag = Flag {
     arg: "content",
     kind: FlagKind::Structured(&["image"]),
     purpose: "The blocks to lay down, as a JSON array — one object per block, with the \
-              'text'/'table'/'image'/'...' kind it names beside its own fields",
+              'text'/'table'/'image'/'...' kind it names beside its own fields — or, for a text \
+              file, its whole content as one string",
 };
 
 const DOCUMENT_HEADER_FLAG: Flag = Flag {
@@ -1636,6 +1753,34 @@ const DOCUMENT_PATH_FLAG: Flag = Flag {
     purpose: "The input file to work on",
 };
 
+/// `create`'s target: the tool produces the file, so this is what it writes rather than what it
+/// reads — it need not exist yet, and `Path`'s readability check would refuse every new file.
+const EDIT_CREATE_PATH_FLAG: Flag = Flag {
+    arg: "path",
+    kind: FlagKind::UncheckedPath,
+    purpose: "The file to write — a text file, or the document to produce, named by its extension: \
+              it need not exist yet, and nothing already there is overwritten",
+};
+
+const REPLACE_OLD_FLAG: Flag = Flag {
+    arg: "old_string",
+    kind: FlagKind::Value,
+    purpose: "The text to find; it must match exactly once unless --multiple is given",
+};
+
+const REPLACE_NEW_FLAG: Flag = Flag {
+    arg: "new_string",
+    kind: FlagKind::Value,
+    purpose: "The replacement text; empty deletes",
+};
+
+const REPLACE_MULTIPLE_FLAG: Flag = Flag {
+    arg: "multiple",
+    kind: FlagKind::Present,
+    purpose: "Replace every occurrence; omitted, a text that does not match exactly once is \
+              refused instead",
+};
+
 const DOCUMENT_PATHS_FLAG: Flag = Flag {
     arg: "paths",
     kind: FlagKind::PathList,
@@ -1651,7 +1796,7 @@ const DOCUMENT_PAGES_FLAG: Flag = Flag {
               with '@<file>'; left out, every page",
 };
 
-/// The document tool's `edits`: its `add_image` names a reference file, resolved where it runs.
+/// The edit tool's `edits`: its `add_image` names a reference file, resolved where it runs.
 const IMAGE_EDITS_FLAG: Flag = Flag {
     arg: "edits",
     kind: FlagKind::Structured(&["image"]),
@@ -1928,7 +2073,7 @@ const USER_FLAG: Flag = Flag {
 const GRANT_TOOL_FLAG: Flag = Flag {
     arg: "tool",
     kind: FlagKind::Value,
-    purpose: "The tool's name — `analyze`, `image_gen`, `video_gen`, or a script in the 'shared' \
+    purpose: "The tool's name — `agents`, `image_gen`, `video_gen`, or a script in the 'shared' \
               folder of your personal workspace",
 };
 
@@ -1966,7 +2111,6 @@ pub enum EntryPoint {
     Audio,
     Chrome,
     Ask,
-    Jobs,
     Family(Cli),
 }
 
@@ -1998,7 +2142,6 @@ pub fn entry_point(word: Option<&str>) -> Option<EntryPoint> {
         Some("audio") => EntryPoint::Audio,
         Some("chrome") => EntryPoint::Chrome,
         Some(crate::ask::OPERATION) => EntryPoint::Ask,
-        Some("jobs") => EntryPoint::Jobs,
         Some(word) => EntryPoint::Family(family(word)?),
     })
 }
@@ -2011,7 +2154,7 @@ pub(crate) fn fronts_tool(tool: &str) -> bool {
     family_tools().any(|fronted| fronted == tool)
 }
 
-/// Every tool the families front, in registry order.
+/// Every tool the families front, in the families' own order.
 fn family_tools() -> impl Iterator<Item = &'static str> {
     FAMILIES.iter().map(|family| family.tool)
 }
@@ -2022,6 +2165,8 @@ pub(crate) fn family_words() -> impl Iterator<Item = &'static str> {
 
 /// The family words that make files ([`produces_files`]), backticked and slash-joined: derived here
 /// alone, so a family added to the registry is named by every read-only surface without an edit.
+/// `read` is left out on purpose — its reading reaches any path, so the read-only shell refuses it
+/// with a sentence of its own.
 pub(crate) fn producing_families() -> String {
     FAMILIES
         .iter()
@@ -2698,7 +2843,7 @@ fn operation_help(family: &Family, operation: &Operation) -> String {
 }
 
 /// The action whose answer is static text this command prints itself: the one embedded reference
-/// asset ([`crate::settings::reference`]).
+/// asset ([`crate::settings::config_reference`]).
 const REFERENCE: &str = "reference";
 
 const ABOUT: &str = "about";
@@ -2722,7 +2867,7 @@ impl StaticText {
     /// and the tool's the same, and lets them answer with the product stopped.
     fn text(self) -> String {
         match self {
-            Self::Reference => crate::settings::reference().to_string(),
+            Self::Reference => crate::settings::config_reference().to_string(),
             Self::About => crate::settings::about().to_string(),
             Self::Family(asset) => crate::prompt::load_prompt(asset),
         }
@@ -2791,8 +2936,8 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
             }
         }
         // The family word IS the operation and the tool takes no `action`, so the first token is
-        // already a flag: a bare `mahbot send` sends nothing and the product refuses it as the
-        // missing message.
+        // already a flag: a bare `mahbot read` reads nothing and the product refuses it as the
+        // missing path.
         Surface::Standalone(flags) => {
             // A lone `reference` is the family's own on-demand text, answered here the way `-h` is:
             // a word that stands where a flag must, so it can never be a value. Only a family that
@@ -3325,7 +3470,6 @@ mod tests {
             entry_point(Some("trace")),
             Some(EntryPoint::Trace)
         ));
-        assert!(matches!(entry_point(Some("jobs")), Some(EntryPoint::Jobs)));
         assert!(matches!(
             entry_point(Some("__grep-engine")),
             Some(EntryPoint::GrepEngine)
@@ -3358,7 +3502,6 @@ mod tests {
             "ask",
             "debug",
             "trace",
-            "jobs",
             "bench-openrouter",
         ] {
             let entry = format!("  mahbot {word} ");
@@ -3487,9 +3630,10 @@ mod tests {
             .filter(|(key, _)| key != "action" && !per_action.contains(&key.as_str()))
             .collect();
         args.extend(declared.clone());
-        // `render` is the one document action that names its output itself, so the command line
-        // must not offer a `file_name` flag the action would ignore.
-        if action == "render" {
+        // `replace` edits a text file in place and produces nothing, and `create` names its file by
+        // `path`, so the command line must not offer a `file_name` flag either action would
+        // discard.
+        if matches!(action, "replace" | "create") {
             args.remove("file_name");
         }
         args
@@ -3832,75 +3976,58 @@ mod tests {
         // Only a family whose surface this build added or changed carries a newer value: one the
         // channel has already served keeps the older value, so a product one build behind still
         // serves it.
-        let current: Vec<&str> = FAMILIES
-            .iter()
-            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE)
-            .map(|cli| cli.word)
-            .collect();
+        let carrying = |protocol: &str| -> Vec<&str> {
+            FAMILIES
+                .iter()
+                .filter(|cli| cli.protocol == protocol)
+                .map(|cli| cli.word)
+                .collect()
+        };
         assert_eq!(
-            current,
-            vec!["document", "image"],
+            carrying(crate::db::ipc::CALL_STORE),
+            vec!["image"],
             "the families the channel's second generation added"
         );
-        let named: Vec<&str> = FAMILIES
-            .iter()
-            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_SEND_DELIVER)
-            .map(|cli| cli.word)
-            .collect();
         assert_eq!(
-            named,
-            vec!["send"],
-            "the family whose surface gained the chain argument, the answer's schema, the id its \
-             acknowledgement names, the folder a chain step inherits and the delivery switch"
+            carrying(crate::db::ipc::CALL_STORE_AGENTS),
+            vec!["agents"],
+            "the family that replaced `send` and `analyze` — a product built before it serves no \
+             such tool"
         );
-        let changed: Vec<&str> = FAMILIES
-            .iter()
-            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_VIDEO)
-            .map(|cli| cli.word)
-            .collect();
         assert_eq!(
-            changed,
+            carrying(crate::db::ipc::CALL_STORE_EDIT),
+            vec!["edit"],
+            "the family that replaced `document`: `create`/`replace` and the document actions \
+             under one tool, with no `render`"
+        );
+        assert_eq!(
+            carrying(crate::db::ipc::CALL_STORE_CONFIG),
+            vec!["config"],
+            "the settings family after the workspace profile left it for `workspace`"
+        );
+        assert_eq!(
+            carrying(crate::db::ipc::CALL_STORE_WORKSPACE),
+            vec!["workspace"],
+            "the family that became the one place a workspace's profile is read and changed"
+        );
+        assert_eq!(
+            carrying(crate::db::ipc::CALL_STORE_READ_RENDER),
+            vec!["read"],
+            "the reading family since a page can be drawn as a picture — an older product would \
+             answer the request with plain text"
+        );
+        assert_eq!(
+            carrying(crate::db::ipc::CALL_STORE_VIDEO),
             vec!["video"],
             "the family whose surface changed after the channel had served it"
         );
-        let added: Vec<&str> = FAMILIES
-            .iter()
-            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_PHOTO)
-            .map(|cli| cli.word)
-            .collect();
         assert_eq!(
-            added,
+            carrying(crate::db::ipc::CALL_STORE_PHOTO),
             vec!["photocraft"],
             "the family added after the channel had served its second generation"
         );
-        let stages: Vec<&str> = FAMILIES
-            .iter()
-            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_PROFILE_STAGES)
-            .map(|cli| cli.word)
-            .collect();
         assert_eq!(
-            stages,
-            vec!["config", "workspace"],
-            "the families whose profile surface gained the staffable-stage vocabulary — a product \
-             built before it would accept `analysis` as a stage"
-        );
-        let reading: Vec<&str> = FAMILIES
-            .iter()
-            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_READ)
-            .map(|cli| cli.word)
-            .collect();
-        assert_eq!(
-            reading,
-            vec!["read"],
-            "the family this build added whose surface is a reading rather than a production"
-        );
-        let invoking: Vec<&str> = FAMILIES
-            .iter()
-            .filter(|cli| cli.protocol == crate::db::ipc::CALL_MCP_INVOKE)
-            .map(|cli| cli.word)
-            .collect();
-        assert_eq!(
-            invoking,
+            carrying(crate::db::ipc::CALL_MCP_INVOKE),
             vec!["mcp"],
             "the family whose surface gained `call` and `describe` — a product built before them \
              would answer a failed tool as a success and a large answer with a pointer file"
@@ -3914,6 +4041,9 @@ mod tests {
             crate::db::ipc::CALL_STORE_SEND,
             crate::db::ipc::CALL_STORE_WORKSPACE_PROFILE,
             crate::db::ipc::CALL_STORE_PROFILE_STAFFING,
+            crate::db::ipc::CALL_STORE_PROFILE_STAGES,
+            crate::db::ipc::CALL_STORE_READ,
+            crate::db::ipc::CALL_STORE_SEND_DELIVER,
             crate::db::ipc::CALL_MCP,
         ] {
             assert!(
@@ -4079,6 +4209,34 @@ mod tests {
         }
     }
 
+    /// Each family's `reference` operation prints its own surface and nothing else: the settings
+    /// text for `config`, the workspaces text for `workspace` — the same bytes each tool's
+    /// `reference` action answers with, since both are the one embedded asset.
+    #[test]
+    fn each_reference_operation_prints_its_own_surface() {
+        let reference = |word: &str| -> String {
+            let family = family_of(word);
+            static_text(family, operation(word, REFERENCE))
+                .unwrap_or_else(|| panic!("'mahbot {word} reference' must be answered here"))
+                .text()
+        };
+        assert_eq!(
+            reference("config"),
+            crate::settings::config_reference(),
+            "'mahbot config reference' must print the settings reference"
+        );
+        assert_eq!(
+            reference("workspace"),
+            crate::settings::workspace_reference(),
+            "'mahbot workspace reference' must print the workspaces reference"
+        );
+        assert_ne!(
+            reference("config"),
+            reference("workspace"),
+            "the two surfaces have one text each, never the other's"
+        );
+    }
+
     #[test]
     fn parsing_refuses_misuse_without_echoing_a_value() {
         /// One misuse case: the tokens, the flag its reason names, and the values never echoed.
@@ -4190,6 +4348,9 @@ mod tests {
         );
         assert_eq!(p.args["input"], relative("photos"));
         assert_eq!(p.args["output"], relative("out"));
+        // `edit create` writes its target, so a path that is not there yet is a call, not misuse.
+        let p = parsed("edit", "create", &["--path", "fresh.docx"]);
+        assert_eq!(p.args["path"], relative("fresh.docx"));
         let p = parsed(
             "photocraft",
             "inspect",
@@ -4217,13 +4378,9 @@ mod tests {
     #[test]
     #[expect(clippy::too_many_lines)] // one section per way a named file can be unusable
     fn the_file_the_caller_names_must_be_a_regular_file_it_can_read() {
-        let reason = parse(
-            "document",
-            "pdf-rotate",
-            &["--path", "./no-such-file-here.pdf"],
-        )
-        .err()
-        .expect("a missing reference file is misuse");
+        let reason = parse("edit", "pdf-rotate", &["--path", "./no-such-file-here.pdf"])
+            .err()
+            .expect("a missing reference file is misuse");
         assert!(reason.contains("--path"), "{reason}");
         assert!(
             !reason.contains("no-such-file-here"),
@@ -4231,7 +4388,7 @@ mod tests {
         );
 
         let reason = parse(
-            "document",
+            "edit",
             "pdf-merge",
             &[
                 "--paths",
@@ -4259,13 +4416,9 @@ mod tests {
         // Something that exists but is no regular file is misuse: only metadata is read.
         let dir = crate::util::test::test_root().join("cli-reference-not-a-file");
         std::fs::create_dir_all(&dir).expect("a directory that is no reference file");
-        let reason = parse(
-            "document",
-            "pdf-rotate",
-            &["--path", &dir.to_string_lossy()],
-        )
-        .err()
-        .expect("a directory is not a reference file");
+        let reason = parse("edit", "pdf-rotate", &["--path", &dir.to_string_lossy()])
+            .err()
+            .expect("a directory is not a reference file");
         assert!(reason.contains("--path"), "{reason}");
         assert!(reason.contains("regular file"), "{reason}");
         assert!(
@@ -4318,9 +4471,9 @@ mod tests {
                     fifo.to_string_lossy()
                 );
                 let reason = parse(
-                    "document",
+                    "edit",
                     "create",
-                    &["--format", "docx", "--content", &content],
+                    &["--path", "out.docx", "--content", &content],
                 )
                 .err()
                 .expect("a pipe inside a value is no reference file either");
@@ -4513,9 +4666,9 @@ mod tests {
             &["workspace", "list", "--nope", "x"],
             &["workspace", "list", "--workspace"],
             &["workspace", "list", "proj"],
-            &["send", "--nope"],
-            &["document"],
-            &["document", "no-such-operation"],
+            &["agents", "--nope"],
+            &["edit"],
+            &["edit", "no-such-operation"],
             &["image", "gen", "--nope"],
             &["video", "gen", "--prompt"],
             &[

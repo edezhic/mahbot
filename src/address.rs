@@ -10,7 +10,10 @@
 //! the kind alone and must never be rendered back.
 //!
 //! The invariant: the prefix families the SQL layers match (`LIKE 'prefix_%'` — the transient TTL
-//! purge, the dead-session filter, the user-name escaper) are projections of this enum's kinds.
+//! purge, the dead-session filter, the user-name escaper) are projections of this enum's kinds. The
+//! branch families ([`AgentAddress::is_branch`]) are the one shape the layers spell out in SQL: a
+//! worker branch (`worker_%`) and a custom role's NAMED branch (`role_%:%`) expire on their own
+//! week-long clock, while the role's own conversation (`role_{name}`) is durable memory.
 
 use std::borrow::Cow;
 
@@ -428,12 +431,58 @@ impl AgentAddress {
         }
     }
 
+    /// A worker branch's name, for the callers that ask whether the address is a worker branch at
+    /// all ([`Self::branch_identifier`] answers for every family that is a branch).
     #[must_use]
     pub(crate) fn branch_name(&self) -> Option<&str> {
         match self {
             Self::WorkerBranch { branch } => Some(branch),
             _ => None,
         }
+    }
+
+    /// The name of the named branch this address IS, whichever family spells it: a worker branch's
+    /// name, or a custom role's branch identifier. A custom role's own conversation
+    /// (`role_{name}`, no identifier) is its durable memory, not a branch, so it answers `None`.
+    #[must_use]
+    pub(crate) fn branch_identifier(&self) -> Option<&str> {
+        match self {
+            Self::WorkerBranch { branch } => Some(branch),
+            Self::CustomRole {
+                identifier: Some(identifier),
+                ..
+            } => Some(identifier),
+            _ => None,
+        }
+    }
+
+    /// The account an agent id belongs to, where the id decides it: a direct chat's or Assistant's
+    /// user, or the personal workspace a round runs in. `None` for the families that name no user.
+    #[must_use]
+    pub(crate) fn user_name(&self) -> Option<&str> {
+        match self {
+            Self::Direct { user, .. } | Self::Assistant { user } => Some(user),
+            Self::Analyze { workspace, .. }
+            | Self::Research { workspace, .. }
+            | Self::AnalyzeVerifier { workspace, .. }
+            | Self::ResearchVerifier { workspace, .. }
+            | Self::Discovery { workspace, .. } => workspace.strip_prefix("personal:"),
+            Self::Manager { .. }
+            | Self::Ticket { .. }
+            | Self::Maintainer { .. }
+            | Self::ResearchOrchestrator { .. }
+            | Self::Cleanup { .. }
+            | Self::CustomRole { .. }
+            | Self::CustomRoleRun { .. }
+            | Self::WorkerBranch { .. } => None,
+        }
+    }
+
+    /// Whether this address names a branch — the two families the week sweep
+    /// ([`crate::session::cleanup_stale_branches`]) expires and the display surfaces name.
+    #[must_use]
+    pub(crate) fn is_branch(&self) -> bool {
+        self.branch_identifier().is_some()
     }
 
     /// Whether a stored id names an agent a user never talks to directly.

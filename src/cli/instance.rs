@@ -202,7 +202,13 @@ async fn carry_out<T>(
 /// one operation is in flight, until its answer is written.
 pub(crate) fn hold_flight() -> crate::agent::registry::NonAgentCallGuard {
     let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
-    crate::agent::registry::NON_AGENT_CALLS.register("cli_command", &ws.name, None, false, None)
+    crate::agent::registry::NON_AGENT_CALLS.register(
+        crate::agent::registry::COMMAND_LINE_CALL,
+        &ws.name,
+        None,
+        false,
+        None,
+    )
 }
 
 /// The answer for a tool this command line does not serve: [`Unavailable`](CallReply::unavailable),
@@ -306,14 +312,14 @@ mod tests {
     #[test]
     fn a_recorded_row_reports_a_partial_answer_as_a_failure() {
         let call = |args: serde_json::Value| CallRequest {
-            tool: "document".to_string(),
+            tool: "edit".to_string(),
             args,
             output_dir: None,
         };
 
         let done = operation_record(
             &call(serde_json::json!({})),
-            "document",
+            "edit",
             None,
             5,
             &Ok(ToolAnswer::done("a document was produced")),
@@ -323,7 +329,7 @@ mod tests {
 
         let partial = operation_record(
             &call(serde_json::json!({})),
-            "document",
+            "edit",
             None,
             5,
             &Ok(ToolAnswer::partial("produced, but a placeholder stayed")),
@@ -336,7 +342,7 @@ mod tests {
 
         let refused = operation_record(
             &call(serde_json::json!({ "path": "missing.docx" })),
-            "document",
+            "edit",
             None,
             5,
             &Err("nothing named missing.docx".to_string()),
@@ -344,7 +350,7 @@ mod tests {
         assert!(!refused.success);
         assert_eq!(
             refused.error_message.as_deref(),
-            Some("Error executing document: nothing named missing.docx")
+            Some("Error executing edit: nothing named missing.docx")
         );
     }
 
@@ -394,6 +400,88 @@ mod tests {
         assert!(
             text.contains("first line") && text.contains("second line"),
             "the file's own text is written as the text: {text}"
+        );
+    }
+
+    /// `--page` draws a document's page into the destination, the way the tool answers one.
+    #[tokio::test]
+    async fn execute_draws_a_page_of_a_document_into_the_destination() {
+        crate::util::test::init_test_stores().await;
+        crate::cli::mark_ready();
+
+        let destination = crate::util::test::test_root().join("cli-read-page");
+        let _ = tokio::fs::remove_dir_all(&destination).await;
+        tokio::fs::create_dir_all(&destination)
+            .await
+            .expect("a destination of the caller's own");
+        let ws = crate::workspace::test_ws(&destination);
+        crate::Tool::execute(
+            &crate::tools::edit::EditTool::confined(),
+            &ws,
+            serde_json::json!({
+                "action": "create",
+                "path": "out/page.docx",
+                "content": [{"type": "paragraph", "text": "DRAWN PAGE"}],
+            }),
+        )
+        .await
+        .expect("a document to draw a page of");
+
+        let reply = execute(CallRequest {
+            tool: "read".to_string(),
+            args: serde_json::json!({
+                "path": destination.join("out/page.docx").to_string_lossy(),
+                "page": 1,
+            }),
+            output_dir: Some(destination.to_string_lossy().into_owned()),
+        })
+        .await;
+        assert_eq!(reply.outcome, CallOutcome::Done, "answer: {}", reply.answer);
+        assert!(
+            reply.answer.contains("wrote 1 picture"),
+            "the drawn page is a picture in the folder: {}",
+            reply.answer
+        );
+
+        // A format converts the drawn page into the destination: the scratch PNG it was drawn as
+        // must not be left beside the delivered JPEG.
+        let reply = execute(CallRequest {
+            tool: "read".to_string(),
+            args: serde_json::json!({
+                "path": destination.join("out/page.docx").to_string_lossy(),
+                "page": 1,
+                "format": "jpeg",
+            }),
+            output_dir: Some(destination.to_string_lossy().into_owned()),
+        })
+        .await;
+        assert_eq!(reply.outcome, CallOutcome::Done, "answer: {}", reply.answer);
+        let delivered = reply
+            .answer
+            .split("[FILE:")
+            .filter_map(|rest| rest.split(']').next())
+            .find(|path| path.ends_with(".jpg"))
+            .expect("the delivered JPEG is named");
+        let folder = std::path::Path::new(delivered)
+            .parent()
+            .expect("the picture has a folder");
+        let names: Vec<String> = std::fs::read_dir(folder)
+            .expect("the reading folder")
+            .map(|entry| {
+                entry
+                    .expect("a directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            !names.iter().any(|name| name.ends_with(".png")),
+            "the scratch PNG is not left beside the delivered picture: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.ends_with(".jpg")),
+            "the converted picture is delivered: {names:?}"
         );
     }
 }

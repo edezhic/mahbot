@@ -11,9 +11,8 @@
 
 use anyhow::Result;
 
-use crate::tools::analyze::AnalyzeDepth;
+use crate::tools::agents::AgentsKind;
 use crate::tools::custom::is_tool_name;
-use crate::tools::send::Addressee;
 
 /// Names one custom script rather than a tool.
 const SCRIPT_PREFIX: &str = "custom:";
@@ -124,8 +123,8 @@ pub(crate) fn scripts_of(entries: &[String]) -> Vec<String> {
 #[must_use]
 pub(crate) fn kinds_of(tool: &str) -> Option<&'static [&'static str]> {
     match tool {
-        "analyze" => Some(AnalyzeDepth::STRS),
-        "send" => Some(Addressee::STRS),
+        "agents" => Some(&AgentsKind::STRS),
+        "automations" => Some(&crate::tools::automations::ACTIONS),
         _ => None,
     }
 }
@@ -139,26 +138,29 @@ pub(crate) fn tool_name(entry: &str) -> &str {
 }
 
 /// Whether one entry lets the role change the workspace's files: the editor, a shell, `custom`,
-/// every tool that writes into the workspace, and `send`, whose dispatched worker can edit the
-/// tree. A reader's entry is not one — `analyze` dispatches read-only rounds, so a role that only
-/// analyses never writes here — and an unknown entry grants nothing.
+/// every tool that writes into the workspace, and an `agents` entry that can dispatch or leave a
+/// note (its worker edits the tree). A reader's entry is not one — an `agents` entry that only
+/// researches, lists, reads or stops never writes here — and an unknown entry grants nothing.
 #[must_use]
 pub(crate) fn edits_tree(entry: &str) -> bool {
-    matches!(
-        tool_name(entry),
+    match tool_name(entry) {
         "edit"
-            | "shell"
-            | "custom"
-            | "files"
-            | "document"
-            | "hyperframes"
-            | "image_gen"
-            | "video_gen"
-            | "photocraft"
-            | "send"
-            // An MCP server can do anything its author wrote, the same class as `custom`.
-            | "mcp"
-    )
+        | "shell"
+        | "custom"
+        | "files"
+        | "hyperframes"
+        | "image_gen"
+        | "video_gen"
+        | "photocraft"
+        // An MCP server can do anything its author wrote, the same class as `custom`.
+        | "mcp" => true,
+        "agents" => entry.split_once(':').is_some_and(|(_, kinds)| {
+            kinds
+                .split(',')
+                .any(|kind| AgentsKind::parse(kind.trim()).is_some_and(AgentsKind::edits_tree))
+        }),
+        _ => false,
+    }
 }
 
 fn canonical_kinds(tool: &str, kinds: &mut [String]) {
@@ -385,12 +387,10 @@ mod tests {
         assert_eq!(
             writers,
             [
-                "send",
                 "shell",
                 "edit",
                 "image_gen",
                 "video_gen",
-                "document",
                 "hyperframes",
                 "photocraft",
                 "files",
@@ -402,18 +402,16 @@ mod tests {
         assert_eq!(
             readers,
             [
-                "add_automation",
-                "list_automations",
-                "remove_automation",
-                "analyze",
+                "automations",
+                "agents",
                 "search",
                 "stray_processes",
                 "sleep",
                 "report_gap",
                 "computer",
                 "show_tab",
-                "mahbot_config",
-                "mahbot_debug",
+                "config",
+                "debug",
                 "workspace",
                 "say",
                 "search_archived_tickets",
@@ -459,13 +457,14 @@ mod tests {
         );
     }
 
-    /// The vocabulary is [`Addressee::STRS`], not the wider one [`Addressee::parse`] reads.
+    /// The vocabulary is [`AgentsKind::STRS`], which [`AgentsKind::parse`] reads too, so a kind
+    /// outside the grant grammar is never parsed into a holder's reach.
     #[test]
     fn a_grant_can_never_name_the_command_lines_own_assistant_or_the_guest_handover() {
-        assert!(parse(&entries(&["send:assistant"])).is_err());
-        assert!(parse(&entries(&["send:guest"])).is_err());
+        assert!(parse(&entries(&["agents:dispatch:assistant"])).is_err());
+        assert!(parse(&entries(&["agents:dispatch:guest"])).is_err());
         assert!(
-            parse(&entries(&["send:worker,assistant"])).is_err(),
+            parse(&entries(&["agents:dispatch:worker,dispatch:assistant"])).is_err(),
             "a known kind beside an unknown one does not make the entry valid"
         );
     }
@@ -533,5 +532,42 @@ mod tests {
         );
         // The grammar knows no tool names; the registry is what drops it.
         assert_eq!(parse_lossy(&entries(&["rasterize"])).len(), 1);
+    }
+
+    /// An `agents` entry writes the tree exactly when a dispatch or a note kind is granted — the
+    /// same vocabulary the grammar validates against, never a second spelling of it.
+    #[test]
+    fn an_agents_entry_writes_the_tree_only_for_a_dispatch_or_a_note() {
+        for entry in [
+            "agents:message",
+            "agents:dispatch:worker",
+            "agents:list,dispatch:role",
+        ] {
+            assert!(edits_tree(entry), "{entry} starts a worker");
+        }
+        for entry in [
+            "agents",
+            "agents:list",
+            "agents:research",
+            "agents:stop,result",
+        ] {
+            assert!(!edits_tree(entry), "{entry} starts no writer");
+        }
+    }
+
+    /// The automations vocabulary is the tool's own list, and a bare entry takes its first kind —
+    /// the read-only listing the tool builds for it.
+    #[test]
+    fn the_automations_vocabulary_is_the_tools_own_and_narrowest_first() {
+        assert_eq!(
+            kinds_of("automations"),
+            Some(&crate::tools::automations::ACTIONS[..])
+        );
+        let bare = parse(&entries(&["automations"])).expect("a bare entry parses");
+        assert_eq!(held_kinds(&bare[0]), entries(&["list"]));
+        assert_eq!(
+            describe_all(&entries(&["automations"])),
+            entries(&["automations:list"])
+        );
     }
 }

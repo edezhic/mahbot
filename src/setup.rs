@@ -1,5 +1,5 @@
 //! One setup path for a running instance: `mahbot config setup`, and the `setup` action of the
-//! `mahbot_config` tool that command line carries into the instance.
+//! `config` tool that command line carries into the instance.
 //!
 //! It is the whole of "put this install's credentials and its owner in place" in one call: the
 //! model provider (an OpenRouter key, or a custom OpenAI-compatible endpoint with an optional key),
@@ -618,7 +618,8 @@ mod tests {
         assert_eq!(longest.len(), MAX_ENDPOINT_BYTES);
         assert!(SetupArgs::parse(&json!({ "provider_endpoint": longest })).is_ok());
         assert!(
-            crate::settings::reference().contains(&format!("capped at {MAX_ENDPOINT_BYTES} bytes")),
+            crate::settings::config_reference()
+                .contains(&format!("capped at {MAX_ENDPOINT_BYTES} bytes")),
             "the reference never states the custom endpoint's {MAX_ENDPOINT_BYTES} bytes"
         );
     }
@@ -629,7 +630,7 @@ mod tests {
     fn the_terminal_flags_are_exactly_what_the_parser_reads() {
         let operation = crate::cli::FAMILIES
             .iter()
-            .find(|family| family.tool == "mahbot_config")
+            .find(|family| family.tool == "config")
             .and_then(|family| match family.surface {
                 crate::cli::Surface::Operations(operations) => operations
                     .iter()

@@ -1,0 +1,2 @@
+## Agents
+- **Agents** — the `agents` tool is one surface onto your own work: `research` a complex question with Analyst sub-agents; `list` what is running; `stop` a round or a job of your own; `result` the state and answer of one of them. Use `research` for a question that needs several sources weighed and cross-checked from multiple angles, not for something one search settles: the call returns an acknowledgement at once and the findings arrive in a later turn — dispatch early and keep working while they run.

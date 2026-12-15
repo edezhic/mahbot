@@ -7,12 +7,12 @@ use crate::util::TOOL_OUTPUT_BUDGET_BYTES;
 use crate::{Tool, Workspace};
 use anyhow::anyhow;
 
-pub(crate) struct MahbotDebugTool;
+pub(crate) struct DebugTool;
 
 #[async_trait::async_trait]
-impl Tool for MahbotDebugTool {
+impl Tool for DebugTool {
     fn name(&self) -> &'static str {
-        "mahbot_debug"
+        "debug"
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -34,7 +34,7 @@ impl Tool for MahbotDebugTool {
         )
     }
 
-    fn side_effects(&self) -> bool {
+    fn side_effects(&self, _args: &serde_json::Value) -> bool {
         false // read-only
     }
 

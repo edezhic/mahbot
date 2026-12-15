@@ -208,6 +208,25 @@ pub(crate) const CALL_STORE_SEND_DELIVER: &str = "cli17";
 /// failed tool as a success.
 pub(crate) const CALL_MCP_INVOKE: &str = "cli18";
 
+/// `agents` — the family that replaced `send`, `analyze` and the `jobs` reader. A product built
+/// before it serves no such tool, so the frame is refused as an unknown store and nothing runs.
+pub(crate) const CALL_STORE_AGENTS: &str = "cli19";
+
+/// `edit` since it replaced `document`: `create`/`replace` and every document action under one
+/// tool, with no `render`.
+pub(crate) const CALL_STORE_EDIT: &str = "cli20";
+
+/// `config` since the workspace profile left it for `workspace`: an older product would run a
+/// profile action under the settings surface.
+pub(crate) const CALL_STORE_CONFIG: &str = "cli21";
+
+/// `workspace` since it became the one place a workspace's profile is read and changed.
+pub(crate) const CALL_STORE_WORKSPACE: &str = "cli22";
+
+/// `read` since it gained `page`, `format` and `size`: an older product would answer a render
+/// request with a plain reading and write no picture.
+pub(crate) const CALL_STORE_READ_RENDER: &str = "cli23";
+
 /// Every protocol value this build serves.
 pub(crate) const CALL_STORES: &[&str] = &[
     CALL_STORE,
@@ -226,6 +245,11 @@ pub(crate) const CALL_STORES: &[&str] = &[
     CALL_MCP,
     CALL_STORE_SEND_DELIVER,
     CALL_MCP_INVOKE,
+    CALL_STORE_AGENTS,
+    CALL_STORE_EDIT,
+    CALL_STORE_CONFIG,
+    CALL_STORE_WORKSPACE,
+    CALL_STORE_READ_RENDER,
 ];
 
 /// A second launch's value: not a store, nothing queried — it asks this copy to raise its window

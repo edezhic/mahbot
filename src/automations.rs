@@ -1,8 +1,7 @@
-//! Automation persistence and fire routing for the Assistant session: the `add_automation` /
-//! `list_automations` / `remove_automation` tools and the periodic sweep that routes due
-//! automations back into the Assistant's own session as user-role messages. An automation
-//! optionally carries a [`StoredTrigger`] — one tool plus its arguments, run at fire time as the
-//! owner in the owner's personal workspace.
+//! Automation persistence and fire routing for the Assistant session: the `automations` tool's
+//! three actions and the periodic sweep that routes due automations back into the Assistant's own
+//! session as user-role messages. An automation optionally carries a [`StoredTrigger`] — one tool
+//! plus its arguments, run at fire time as the owner in the owner's personal workspace.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -304,7 +303,7 @@ async fn validate_automation_target(
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty());
     if let Some(id) = &identifier {
-        crate::custom_role::validate_identifier(id)?;
+        crate::custom_role::validate_branch(id, "a custom role branch")?;
     }
     let workspace = match target
         .workspace
@@ -425,7 +424,7 @@ pub(crate) async fn add_automation(
     let count: i64 = rows.first().map(|r| r.get(0)).transpose()?.unwrap_or(0);
     anyhow::ensure!(
         count < MAX_ACTIVE_AUTOMATIONS,
-        "Automation limit reached (maximum {MAX_ACTIVE_AUTOMATIONS} active automations): remove one with `remove_automation` before adding another"
+        "Automation limit reached (maximum {MAX_ACTIVE_AUTOMATIONS} active automations): remove one with the `automations` tool's `remove` action before adding another"
     );
 
     let id = crate::generate_id();
@@ -618,6 +617,7 @@ async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
                     &automation.text,
                     automation.identifier.as_deref(),
                     &workspace,
+                    None,
                     None,
                     crate::launch::BusyFolder::Refuse,
                     None,

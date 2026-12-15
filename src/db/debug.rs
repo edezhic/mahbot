@@ -525,35 +525,6 @@ async fn query_over_ipc(read: Read<'_>, root: &Path, physical: &str, sql: &str) 
     write_stdout(&out)
 }
 
-/// Run one read-only query against the CORE store: through the instance's diagnostic channel when
-/// it holds the store, a direct open otherwise; an unknown lock state opens nothing.
-pub(crate) async fn query_core(
-    root: &Path,
-    sql: &str,
-    budget: &Budget,
-    ending: Ending,
-) -> Result<Vec<Vec<String>>> {
-    validate_read_only(sql)?;
-    if route_via_channel(root)? {
-        let read = Read::over_channel("core", budget);
-        let _watchdog = (ending == Ending::Watchdog)
-            .then(|| read.arm())
-            .transpose()?;
-        let resp = ipc_query_readonly(read, root, "core", sql).await?;
-        Ok(resp
-            .rows
-            .iter()
-            .map(|row| row.iter().map(ipc::WireValue::format).collect())
-            .collect())
-    } else {
-        let path = turso_mod::store_db_path(root, "core");
-        let read = Read::direct("core", budget);
-        open_and_read(read, &path, ending, |read, io, db, path| {
-            rows_readonly(read, io, db, sql, path)
-        })
-    }
-}
-
 /// Schema dump through the instance's debug IPC endpoint, one watchdog for the whole walk.
 async fn dump_over_ipc(read: Read<'_>, root: &Path, physical: &str, label: &str) -> Result<()> {
     use std::fmt::Write as _;
@@ -678,7 +649,6 @@ fn open_and_query_readonly(read: Read<'_>, file_path: &Path, sql: &str) -> Resul
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ending {
     Watchdog,
-    Cooperative,
 }
 
 /// Open a store read-only and run `runner` against it — the one open+limit stack every direct read
@@ -710,10 +680,6 @@ fn open_and_read<T>(
     guard_panics(|| {
         let _watchdog = match ending {
             Ending::Watchdog => Some(read.arm()?),
-            Ending::Cooperative => {
-                read.check()?;
-                None
-            }
         };
         let (io, db) = open_readonly(file_path, turso_mod::experimental_database_opts())?;
         let out = runner(read, &io, &db, file_path)?;
@@ -768,17 +734,6 @@ fn table_readonly(
     })?;
 
     Ok((column_names, rows, has_more))
-}
-
-fn rows_readonly(
-    read: Read<'_>,
-    io: &std::sync::Arc<dyn turso::core::IO>,
-    db: &std::sync::Arc<turso::core::Database>,
-    sql: &str,
-    db_path: &Path,
-) -> Result<Vec<Vec<String>>> {
-    let conn = connect_readonly(db, db_path)?;
-    Ok(table_readonly(read, io, &conn, sql, db_path)?.1)
 }
 
 /// SQL selecting a store's user tables: `type='table'` with real DDL; the name-prefix exclusion

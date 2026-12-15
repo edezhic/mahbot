@@ -10,7 +10,7 @@ use crate::db::{self, Connection, IntoParams, Row, TxGuard, Value, params};
 use crate::outcome::Outcome;
 use crate::pipeline::board::{TicketPhase, WORKING_PHASES};
 use anyhow::{Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
@@ -56,7 +56,7 @@ pub(crate) enum AgentKind {
     Reviewer,
     Tester,
     Engineer,
-    /// Single worker sub-agent for `send`'s async worker round.
+    /// Single worker sub-agent for `agents` `dispatch`'s worker round.
     Worker,
     Sanitation,
     /// A handover's answering turn: the roster row naming the conversation holding its answer.
@@ -103,6 +103,12 @@ pub(crate) struct JobRow {
     pub exec_dir: Option<String>,
     /// `created_at` — compared with the caller's frame row to tell its round from a leftover.
     pub created_at: String,
+    pub updated_at: String,
+    pub status: String,
+    pub user_name: String,
+    /// The conversation a round reports to; empty for a handover record, which names its
+    /// conversations through the roster instead.
+    pub target_agent_id: String,
 }
 
 /// A row of the `agents` table, with the slot `idx` so resume can rebuild a round in place.
@@ -137,6 +143,10 @@ crate::columns! {
         MODE            => "mode",
         EXEC_DIR        => "exec_dir",
         CREATED_AT      => "created_at",
+        STATUS          => "status",
+        USER_NAME       => "user_name",
+        TARGET_AGENT_ID => "COALESCE(target_agent_id, '')",
+        UPDATED_AT      => "updated_at",
     }
 }
 
@@ -150,6 +160,10 @@ fn job_row_from(row: &Row) -> anyhow::Result<JobRow> {
         caller_agent_id: row.get(COL_JOB_CALLER_AGENT_ID)?,
         exec_dir: row.get(COL_JOB_EXEC_DIR)?,
         created_at: row.get(COL_JOB_CREATED_AT)?,
+        status: row.get(COL_JOB_STATUS)?,
+        user_name: row.get(COL_JOB_USER_NAME)?,
+        target_agent_id: row.get(COL_JOB_TARGET_AGENT_ID)?,
+        updated_at: row.get(COL_JOB_UPDATED_AT)?,
         // A NULL or bogus `jobs.mode` (nothing backfills it any more) reads as async, never a drop.
         mode: match row.get::<Option<String>>(COL_JOB_MODE)? {
             Some(s) => s.parse().unwrap_or_else(|e| {
@@ -159,6 +173,52 @@ fn job_row_from(row: &Row) -> anyhow::Result<JobRow> {
             None => JobMode::Async,
         },
     })
+}
+
+/// One job's row, or `None` when no job is recorded under `id`. The answer and the reason stay out
+/// of [`JOB_COLUMNS`], which the 1 Hz listing shares; a caller that reports them reads
+/// [`job_with_payload`].
+pub(crate) async fn job_row(conn: &Connection, id: &str) -> Result<Option<JobRow>> {
+    conn.query_optional(
+        &format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1"),
+        params![id],
+        job_row_from,
+    )
+    .await
+    .context("read a job's own row")
+}
+
+/// `reason` and `answer` are read by [`job_with_payload`] alone, appended after the shared list
+/// rather than widening the 1 Hz listing: `updated_at` is that list's last column, which
+/// `one_read_returns_the_row_its_reason_and_its_answer` catches if it moves.
+const COL_JOB_REASON: usize = COL_JOB_UPDATED_AT + 1;
+const COL_JOB_ANSWER: usize = COL_JOB_REASON + 1;
+
+/// A record's row with the reason it settled by and the answer it produced.
+pub(crate) struct JobWithPayload {
+    pub row: JobRow,
+    pub reason: Option<String>,
+    pub answer: Option<String>,
+}
+
+/// One job's row and payload in one read, for the caller that reports both.
+pub(crate) async fn job_with_payload(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<JobWithPayload>> {
+    conn.query_optional(
+        &format!("SELECT {JOB_COLUMNS}, reason, answer FROM jobs WHERE id = ?1"),
+        params![id],
+        |row| {
+            Ok::<_, anyhow::Error>(JobWithPayload {
+                row: job_row_from(row)?,
+                reason: row.get::<Option<String>>(COL_JOB_REASON)?,
+                answer: row.get::<Option<String>>(COL_JOB_ANSWER)?,
+            })
+        },
+    )
+    .await
+    .context("read a job's row and answer")
 }
 
 crate::columns! {
@@ -266,11 +326,11 @@ impl SpawnChild {
     #[must_use]
     pub fn kind_str(&self) -> &'static str {
         match self {
-            Self::Analyze => "analyze",
+            Self::Analyze => ANALYZE_KIND,
             Self::Implement => IMPLEMENT_KIND,
-            Self::Research => "research",
-            Self::ResearchCleanup => "research_cleanup",
-            Self::TempCleanup => "temp_cleanup",
+            Self::Research => RESEARCH_KIND,
+            Self::ResearchCleanup => RESEARCH_CLEANUP_KIND,
+            Self::TempCleanup => TEMP_CLEANUP_KIND,
             // Only working phases are spawnable, so anything else is a caller bug.
             Self::Phase { phase, .. } => {
                 assert!(
@@ -288,6 +348,9 @@ impl SpawnChild {
 pub(crate) struct Dispatch<'a> {
     /// Makes `mode = 'sync'`.
     pub caller: Option<&'a str>,
+    /// The session that dispatched an ASYNC job, recorded as `caller_agent_id` for provenance (the
+    /// confined `agents` holder sees the work it started) — never as a sync marker.
+    pub dispatcher: Option<&'a str>,
     /// The session a waiting stage records for its round's result (see [`is_awaited_session`]).
     pub target: Option<&'a str>,
     /// The round's execution directory, so a restart resumes there.
@@ -411,7 +474,7 @@ async fn insert_job_tx(
             role.as_str(),
             ticket_id,
             now.clone(),
-            dispatch.caller,
+            dispatch.caller.or(dispatch.dispatcher),
             mode.as_str(),
             dispatch.exec_dir,
             custom_launch_json,
@@ -463,6 +526,29 @@ pub(crate) const CHAIN_KIND: &str = "chain";
 
 /// A worker round's row: work a boot resume re-drives, and once settled the record.
 pub(crate) const IMPLEMENT_KIND: &str = "implement";
+
+/// A quick research round's row: deleted when its result is queued.
+pub(crate) const ANALYZE_KIND: &str = "analyze";
+
+/// A deep research run's row: deleted when its report is queued.
+pub(crate) const RESEARCH_KIND: &str = "research";
+
+/// A finished deep run's cleanup row. It reuses the run's id, so the run's report can wait under
+/// that id while the cleanup runs.
+pub(crate) const RESEARCH_CLEANUP_KIND: &str = "research_cleanup";
+
+/// A periodic temp cleaner's row (see `crate::temp`); a leftover is terminalized, never resumed.
+pub(crate) const TEMP_CLEANUP_KIND: &str = "temp_cleanup";
+
+/// The suffix of the id a record's produced report is queued under. Deriving it from the record
+/// is what lets `stop` withdraw a report with the same id it ends the work by.
+const REPORT_SUFFIX: &str = "#report";
+
+/// The `pending_jobs` id of the report `record` produced.
+#[must_use]
+pub(crate) fn report_id(record: &str) -> String {
+    format!("{record}{REPORT_SUFFIX}")
+}
 
 /// Kinds whose row is the durable record of one handover; the SQL list every read and write
 /// carries.
@@ -617,7 +703,7 @@ const RECORD_PURGE_PAUSE: std::time::Duration = std::time::Duration::from_millis
 /// How long one sweep may keep deleting before yielding, checked between batches.
 const RECORD_PURGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A handover's acknowledgement: its own words plus the id it printed. An agent's own `send` and
+/// A handover's acknowledgement: its own words plus the id it printed. An agent's own `dispatch` and
 /// the `guest` address open no record, so they print no id.
 #[must_use]
 pub(crate) fn acknowledged(answer: String, id: Option<&str>) -> String {
@@ -696,6 +782,28 @@ async fn settle_where(
 /// Settle the record row a handover's id names.
 pub(crate) async fn settle_record(id: &str, state: Outcome, reason: Option<&str>) {
     settle_where("id = ?1", id, state, reason, None).await;
+}
+
+/// End a record a holder deliberately stopped: settle the row and its roster as stopped — whatever
+/// a stop path already wrote, because a deliberate stop is the truth and a record that reads
+/// `failed` after one lies. The stopped status is what refuses a report queued after the stop and a
+/// handover never started; the caller withdraws the queued envelopes once this has succeeded
+/// ([`withdraw_pending`]), so a failure here leaves the queue as it was.
+pub(crate) async fn stop_record(id: &str, reason: &str) -> Result<()> {
+    let conn = &crate::session::store().conn;
+    let tx = conn.begin_tx().await?;
+    tx.execute(
+        "UPDATE jobs SET status = ?2, reason = ?3, updated_at = ?4 WHERE id = ?1",
+        params![id, Outcome::Stopped.as_str(), reason, db::now()],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE agents SET status = ?2 WHERE job_id = ?1 AND status = 'launched'",
+        params![id, Outcome::Stopped.as_str()],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Settle a record with the answer it produced; `None` means it finished with nothing to say.
@@ -807,7 +915,7 @@ pub async fn settle_interrupted_records() {
     {
         Ok(rows) => rows,
         Err(e) => {
-            warn!(error = %e, "Failed to read interrupted command-line send records");
+            warn!(error = %e, "Failed to read interrupted command-line dispatch records");
             return;
         }
     };
@@ -882,7 +990,7 @@ pub async fn purge_expired_records(cutoff: String) -> Result<u64> {
                 params![cutoff.as_str(), RECORD_PURGE_BATCH],
             )
             .await
-            .context("delete expired command-line send records")?;
+            .context("delete expired command-line dispatch records")?;
         total += deleted;
         if deleted == 0 || std::time::Instant::now() >= deadline {
             break;
@@ -1098,6 +1206,116 @@ pub(crate) async fn terminalize_job(conn: &Connection, job_id: &str) -> Result<(
     Ok(())
 }
 
+/// Delete the queued envelopes under `ids`, answering how many there were. A record's produced and
+/// undelivered result and report are withdrawn with it, so a consumer refuses the copy already in
+/// an inbox ([`envelope_wanted`]).
+pub(crate) async fn withdraw_pending(conn: &Connection, ids: &[String]) -> Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let values: Vec<Value> = ids.iter().map(|id| Value::from(id.as_str())).collect();
+    conn.execute(
+        &format!(
+            "DELETE FROM pending_jobs WHERE id IN ({})",
+            db::sql_in_placeholders(values.len())
+        ),
+        values,
+    )
+    .await
+    .context("withdraw queued envelopes")
+}
+
+/// The ids a chain's steps' reports are queued under — every step it could have run.
+#[must_use]
+pub(crate) fn chain_report_ids(chain_id: &str) -> Vec<String> {
+    (1..=crate::launch::MAX_STEPS)
+        .map(|step| report_id(&crate::launch::record_id(chain_id, step)))
+        .collect()
+}
+
+/// Whether an envelope still wants delivering: one made durable under a row is delivered only while
+/// that row exists, so a `stop` that deleted it withdraws the copy already sitting in an inbox. A
+/// record's own handover — the envelope made durable under the record's id — and the reports that
+/// name it are refused too once the record reads `stopped`, so one that outlives the withdrawal (a
+/// report queued after the stop, a handover that raced it) never arrives either. An envelope never
+/// made durable has no row to ask. A store read fault is a broken database, not a verdict: it is
+/// logged and the envelope is let through.
+pub(crate) async fn envelope_wanted(job: &AgentJob) -> bool {
+    let Some(id) = job.pending_job_id.as_deref() else {
+        return true;
+    };
+    let record = report_of(id).unwrap_or(id);
+    let record = crate::launch::record_parts(record).map_or(record, |(chain_id, _)| chain_id);
+    match crate::session::store()
+        .conn
+        .query_optional(
+            "SELECT EXISTS(SELECT 1 FROM pending_jobs WHERE id = ?1) \
+             AND NOT EXISTS(SELECT 1 FROM jobs WHERE id = ?2 AND status = ?3)",
+            params![id, record, Outcome::Stopped.as_str()],
+            |row| row.get::<i64>(0),
+        )
+        .await
+    {
+        Ok(wanted) => wanted.is_some_and(|wanted| wanted != 0),
+        Err(e) => {
+            error!(pending_job = %id, error = %e, "could not read a queued envelope — delivering it");
+            true
+        }
+    }
+}
+
+/// The record a report envelope reports on — the id [`report_id`] derived it from.
+#[must_use]
+fn report_of(id: &str) -> Option<&str> {
+    id.strip_suffix(REPORT_SUFFIX)
+}
+
+/// Where [`cleanup_asker`] reads a run's stored asker: the connection, or the guard inside the
+/// cancel handoff's own transaction, so the read is atomic with the handoff's delete and insert.
+pub(crate) enum AskSource<'a, 'b> {
+    Conn(&'a Connection),
+    Tx(&'a TxGuard<'b>),
+}
+
+impl AskSource<'_, '_> {
+    /// The stored asker of `run_id`: the target of a result still queued under its id, else the
+    /// run's own caller while its row stands.
+    async fn stored(&self, run_id: &str) -> anyhow::Result<Option<String>> {
+        const SQL: &str = "SELECT COALESCE((SELECT target_agent_id FROM pending_jobs WHERE id = ?1), \
+                           (SELECT caller_agent_id FROM jobs WHERE id = ?1))";
+        match self {
+            Self::Conn(conn) => conn
+                .query_optional(SQL, params![run_id], |row| row.get::<Option<String>>(0))
+                .await
+                .map(Option::flatten),
+            Self::Tx(tx) => tx
+                .query_map_strict(SQL, params![run_id], |row| row.get::<Option<String>>(0))
+                .await
+                .map(|mut rows| rows.pop().flatten()),
+        }
+    }
+}
+
+/// The asker a run's cleanup row inherits, so the same id stays the same holder's when the run's
+/// row gives way to its cleanup pass: `known` — the delivery target the caller already computed —
+/// else the run's stored asker ([`AskSource`]).
+pub(crate) async fn cleanup_asker(
+    source: AskSource<'_, '_>,
+    run_id: &str,
+    known: Option<&str>,
+) -> Option<String> {
+    if let Some(known) = known {
+        return Some(known.to_string());
+    }
+    match source.stored(run_id).await {
+        Ok(asker) => asker,
+        Err(e) => {
+            error!(job = %run_id, error = %e, "could not read a run's asker — its cleanup row names none");
+            None
+        }
+    }
+}
+
 /// The envelope queued for `id` with its address. An unparsable envelope answers `None`.
 pub(crate) async fn pending_envelope(
     conn: &Connection,
@@ -1181,7 +1399,7 @@ async fn cancel_rounds_for_session(target_agent_id: &str) -> Result<usize> {
         .collect();
     for (id, kind) in &rows {
         // A deep run owns its folder until its own cancelled-exit handoff.
-        if kind == "research" {
+        if kind == RESEARCH_KIND {
             crate::research_cancel::cancel_research_run(id).await;
             continue;
         }
@@ -1197,18 +1415,30 @@ async fn cancel_rounds_for_session(target_agent_id: &str) -> Result<usize> {
     Ok(rows.len())
 }
 
-/// The one delete of a durable record, by exact id, in the caller's transaction: its queued
-/// envelope first (the boot replay would otherwise deliver it), then its `jobs` row.
+/// The one delete of a durable record, by exact id, in the caller's transaction: the envelope
+/// queued under its own id first (the boot replay would otherwise deliver it), then its `jobs` row.
+/// A report queued for the record's asker is NOT dropped here — a chain deletes each step's row the
+/// moment that step's answer is handed on, so dropping reports here would withdraw the answer it
+/// just delivered. `stop` withdraws a report by its own id.
 pub(crate) async fn delete_records_tx(tx: &crate::db::TxGuard<'_>, ids: &[Value]) -> Result<()> {
-    let placeholders = db::sql_in_placeholders(ids.len());
-    for table in ["pending_jobs", "jobs"] {
-        tx.execute(
-            &format!("DELETE FROM {table} WHERE id IN ({placeholders})"),
-            ids.to_vec(),
-        )
-        .await
-        .with_context(|| format!("delete the durable record from {table}"))?;
-    }
+    tx.execute(
+        &format!(
+            "DELETE FROM pending_jobs WHERE id IN ({})",
+            db::sql_in_placeholders(ids.len())
+        ),
+        ids.to_vec(),
+    )
+    .await
+    .context("delete the durable record's queued envelope")?;
+    tx.execute(
+        &format!(
+            "DELETE FROM jobs WHERE id IN ({})",
+            db::sql_in_placeholders(ids.len())
+        ),
+        ids.to_vec(),
+    )
+    .await
+    .context("delete the durable record from jobs")?;
     Ok(())
 }
 
@@ -1245,14 +1475,19 @@ pub(crate) async fn abandon_session_jobs(caller_agent_id: &str) -> Result<usize>
 }
 
 /// Atomic cancel handoff: DELETE the research job row and its pending envelope, INSERT the
-/// `research_cleanup` row reusing id == run_id, in ONE tx — the folder cannot be orphaned.
+/// `research_cleanup` row reusing id == run_id, in ONE tx — the folder cannot be orphaned. The pass
+/// inherits the run's asker the way [`crate::research_cleanup::create_cleanup_job_row`] does
+/// ([`cleanup_asker`]), read inside that same tx, so the same id is the same holder's before and
+/// after the handoff.
 pub(crate) async fn transition_research_to_cleanup(
     conn: &Connection,
     run_id: &str,
     cleanup_task: &str,
     workspace_name: &str,
+    known_asker: Option<&str>,
 ) -> Result<()> {
     let tx = conn.begin_tx().await?;
+    let asker = cleanup_asker(AskSource::Tx(&tx), run_id, known_asker).await;
     delete_records_tx(&tx, &[Value::from(run_id)]).await?;
     insert_job_tx(
         &tx,
@@ -1269,7 +1504,10 @@ pub(crate) async fn transition_research_to_cleanup(
             task: cleanup_task.to_string(),
         }],
         &SpawnChild::ResearchCleanup,
-        Dispatch::default(),
+        Dispatch {
+            dispatcher: asker.as_deref(),
+            ..Default::default()
+        },
     )
     .await?;
     tx.commit().await?;
@@ -1283,8 +1521,8 @@ pub(crate) async fn abandon_workspace_research_runs(workspace_name: &str) -> Res
     let conn = &crate::session::store().conn;
     let research_rows = conn
         .query(
-            "SELECT id FROM jobs WHERE workspace_name = ?1 AND kind IN ('research','research_cleanup')",
-            params![workspace_name],
+            "SELECT id FROM jobs WHERE workspace_name = ?1 AND kind IN (?2, ?3)",
+            params![workspace_name, RESEARCH_KIND, RESEARCH_CLEANUP_KIND],
         )
         .await
         .context("list research jobs for workspace abandon")?;
@@ -1629,13 +1867,31 @@ pub(crate) fn target_agent_id(
     crate::address::AgentAddress::routed(user_name, role, workspace_name).id()
 }
 
+/// The address a round's result is delivered to, before its envelope exists: `recorded` when the
+/// run names one, otherwise the address the caller's role and workspace derive — the asker its
+/// cleanup row inherits even when a stop deletes the queued result before that row is opened.
+#[must_use]
+pub(crate) fn delivery_asker(
+    recorded: Option<&str>,
+    custom: Option<&crate::Launch>,
+    user_name: &str,
+    role: Role,
+    workspace_name: &str,
+) -> String {
+    recorded.map_or_else(
+        || target_agent_id(custom, user_name, role.as_str(), workspace_name),
+        str::to_string,
+    )
+}
+
 /// Resolve the consumer-loop agent id for an envelope. A custom-role launch's address rides in the
 /// envelope's `custom_role`, and boot replay uses the STORED `target_agent_id`.
 pub(crate) fn envelope_target(job: &AgentJob) -> String {
-    target_agent_id(
+    delivery_asker(
+        None,
         job.custom_role.as_ref(),
         &job.user_name,
-        job.role.as_str(),
+        job.role,
         &job.workspace_name,
     )
 }
@@ -1665,7 +1921,13 @@ pub(crate) fn is_awaited_result(envelope: &AgentJob, target: &str) -> bool {
 /// The address a completed round's result is delivered to.
 #[must_use]
 pub(crate) fn delivery_target(envelope: &AgentJob, recorded: Option<&str>) -> String {
-    recorded.map_or_else(|| envelope_target(envelope), str::to_string)
+    delivery_asker(
+        recorded,
+        envelope.custom_role.as_ref(),
+        &envelope.user_name,
+        envelope.role,
+        &envelope.workspace_name,
+    )
 }
 
 /// Hand a completed round's result over: a session that waits keeps the queued envelope, every
@@ -1997,8 +2259,8 @@ pub(crate) async fn analyze_round_owned_by(
     let row = conn
         .query_optional(
             "SELECT role, user_name, workspace_name, custom_launch, exec_dir, target_agent_id \
-             FROM jobs WHERE id = ?1 AND kind = 'analyze'",
-            params![job_id],
+             FROM jobs WHERE id = ?1 AND kind = ?2",
+            params![job_id, ANALYZE_KIND],
             |r| {
                 Ok::<_, anyhow::Error>((
                     r.get::<String>(0)?,
@@ -2093,8 +2355,9 @@ pub(crate) async fn job_retry_count(conn: &Connection, job_id: &str) -> i64 {
 /// `Outcome::Done` as this module's SQL spells it — one spelling, so it cannot drift.
 const DONE_STATUS: &str = Outcome::Done.as_str();
 
-/// Load every job that can still move — the boot scan's and the unpause re-drive's one set.
-async fn list_active_jobs(conn: &Connection) -> Result<Vec<JobRow>> {
+/// Load every job that can still move — the boot scan's, the unpause re-drive's and the `agents`
+/// listing's one set.
+pub(crate) async fn list_active_jobs(conn: &Connection) -> Result<Vec<JobRow>> {
     let rows = conn
         .query(
             &format!(
@@ -2105,6 +2368,231 @@ async fn list_active_jobs(conn: &Connection) -> Result<Vec<JobRow>> {
         .await
         .context("list active jobs")?;
     rows.iter().map(job_row_from).collect()
+}
+
+/// The conversations a holder dispatched: every branch a record under its own caller id targets, in
+/// one read for a whole listing.
+pub(crate) async fn dispatched_to(conn: &Connection, caller_agent_id: &str) -> Result<Vec<String>> {
+    let rows = conn
+        .query(
+            "SELECT DISTINCT target_agent_id FROM jobs WHERE caller_agent_id = ?1",
+            params![caller_agent_id],
+        )
+        .await
+        .context("list the conversations a holder dispatched")?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| row.get::<String>(0).ok())
+        .filter(|id| !id.is_empty())
+        .collect())
+}
+
+/// One active job as the running list shows it: the record's own row, the conversations it names,
+/// and the latest tool call recorded for them.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveJob {
+    pub row: JobRow,
+    /// The conversation the round reports to plus every one its roster names.
+    pub conversations: Vec<String>,
+    /// The latest recorded tool call, empty when the record names no conversation.
+    pub latest: String,
+    /// What the record stands for, in words — set where the record was chosen, so no caller
+    /// re-derives it from `jobs.kind`.
+    pub label: &'static str,
+}
+
+impl ActiveJob {
+    /// Whether a live agent *is* this record rather than a participant of it: a `turn` dispatch runs
+    /// in the conversation its roster names, which the listing already shows as that agent. A
+    /// round's analysts and a chain's steps are participants — the record keeps its own row, since
+    /// its id is how `stop` and `result` reach it.
+    pub(crate) fn is_live_agent(&self, live: &HashSet<String>) -> bool {
+        self.row.kind == TURN_KIND && self.conversations.iter().any(|id| live.contains(id))
+    }
+}
+
+/// The kind of dispatched work a record stands for, in words a reader understands; `None` for the
+/// kinds that are not a dispatch — the product's own maintenance, the engineer's synchronous worker
+/// round and a ticket stage, whose life the board owns. The one place `jobs.kind` is spelled for a
+/// reader, so `list`, `stop` and `result` cannot disagree about what is a dispatch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchKind {
+    /// A message handed to a conversation.
+    Message,
+    /// A chain of steps.
+    Chain,
+    /// A quick research round.
+    QuickRound,
+    /// A deep research round.
+    DeepRound,
+    /// The cleanup pass a finished deep run's record moved on to under the same id: `stop` and
+    /// `result` still answer for the round, and the listing says what is really running.
+    Cleanup,
+}
+
+impl DispatchKind {
+    #[must_use]
+    pub(crate) fn of(kind: &str) -> Option<Self> {
+        Some(match kind {
+            TURN_KIND => Self::Message,
+            CHAIN_KIND => Self::Chain,
+            ANALYZE_KIND => Self::QuickRound,
+            RESEARCH_KIND => Self::DeepRound,
+            RESEARCH_CLEANUP_KIND => Self::Cleanup,
+            _ => return None,
+        })
+    }
+
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Message => "dispatched message",
+            Self::Chain => "chain",
+            Self::QuickRound => "quick research round",
+            Self::DeepRound => "deep research round",
+            Self::Cleanup => "cleanup pass",
+        }
+    }
+}
+
+/// Every dispatched job that can still move, each with the conversations it names and the latest
+/// action of every row the listing shows — its own and `also`, the live agents beside it. One logs
+/// read covers them all, whatever the length of the list: the page polls it every second.
+pub(crate) struct ActiveJobs {
+    pub jobs: Vec<ActiveJob>,
+    /// The latest action of every conversation read, keyed by agent id — the live rows' half of the
+    /// same read, which the caller shows beside the jobs.
+    pub latest: HashMap<String, (i64, String)>,
+}
+
+pub(crate) async fn active_jobs(also: &[String]) -> Result<ActiveJobs> {
+    let conn = &crate::session::store().conn;
+    let rows = list_active_jobs(conn).await?;
+    let ids: Vec<String> = rows.iter().map(|job| job.id.clone()).collect();
+    let mut rosters = rosters_of(conn, &ids).await?;
+    let mut jobs: Vec<ActiveJob> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let label = DispatchKind::of(&row.kind)?.label();
+            let conversations = conversations(&row, rosters.remove(&row.id).unwrap_or_default());
+            Some(ActiveJob {
+                row,
+                conversations,
+                latest: String::new(),
+                label,
+            })
+        })
+        .collect();
+    let conversations: Vec<String> = jobs
+        .iter()
+        .flat_map(|job| job.conversations.iter().cloned())
+        .chain(also.iter().cloned())
+        .collect();
+    let latest = latest_calls(&conversations).await;
+    for job in &mut jobs {
+        job.latest = job
+            .conversations
+            .iter()
+            .filter_map(|id| latest.get(id.as_str()))
+            .max_by_key(|(id, _)| *id)
+            .map(|(_, line)| line.clone())
+            .unwrap_or_default();
+    }
+    Ok(ActiveJobs { jobs, latest })
+}
+
+/// Every conversation a record names: the one a round reports to, and every one its roster carries.
+pub(crate) async fn conversations_of(conn: &Connection, job: &JobRow) -> Result<Vec<String>> {
+    let roster = list_agents_for_job(conn, &job.id)
+        .await?
+        .into_iter()
+        .map(|row| row.agent_id)
+        .collect();
+    Ok(conversations(job, roster))
+}
+
+/// The conversations one record names, each once: a conversation can be both the target and a
+/// roster row. Sorted, so a caller that walks them does so in one stable order.
+fn conversations(job: &JobRow, roster: Vec<String>) -> Vec<String> {
+    let mut ids: Vec<String> = roster;
+    if !job.target_agent_id.is_empty() {
+        ids.push(job.target_agent_id.clone());
+    }
+    ids.retain(|id| !id.is_empty());
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// The roster agent ids of many jobs at once, keyed by job id.
+async fn rosters_of(conn: &Connection, job_ids: &[String]) -> Result<HashMap<String, Vec<String>>> {
+    let mut rosters: HashMap<String, Vec<String>> = HashMap::new();
+    if job_ids.is_empty() {
+        return Ok(rosters);
+    }
+    let params = job_ids.iter().cloned().map(Value::Text).collect::<Vec<_>>();
+    let placeholders = db::sql_in_placeholders(params.len());
+    let rows = conn
+        .query(
+            &format!(
+                "SELECT job_id, agent_id FROM agents WHERE job_id IN ({placeholders}) \
+                 ORDER BY job_id, idx"
+            ),
+            params,
+        )
+        .await
+        .context("list the roster of many jobs")?;
+    for row in &rows {
+        let (Ok(job_id), Ok(agent_id)) = (row.get::<String>(0), row.get::<String>(1)) else {
+            continue;
+        };
+        rosters.entry(job_id).or_default().push(agent_id);
+    }
+    Ok(rosters)
+}
+
+/// The newest tool call recorded for each of `ids`: its log row id and one line a reader
+/// understands. Empty when the logs store cannot be read — a listing is never refused for its least
+/// important column.
+pub(crate) async fn latest_calls(ids: &[String]) -> HashMap<String, (i64, String)> {
+    let Some(store) = crate::logs::LOG_STORE.get() else {
+        return HashMap::new();
+    };
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let params = ids.iter().cloned().map(Value::Text).collect::<Vec<_>>();
+    let placeholders = db::sql_in_placeholders(params.len());
+    // The newest call of every conversation in one read, whatever the number of conversations.
+    let Ok(rows) = store
+        .conn
+        .query_readonly(
+            &format!(
+                "SELECT id, agent_id, tool_name, recorded_at FROM tool_calls WHERE id IN \
+                 (SELECT MAX(id) FROM tool_calls WHERE agent_id IN ({placeholders}) GROUP BY agent_id)"
+            ),
+            params,
+            ids.len(),
+        )
+        .await
+    else {
+        return HashMap::new();
+    };
+    let mut newest: HashMap<String, (i64, String)> = HashMap::new();
+    for row in &rows.rows {
+        let (Some(Value::Integer(id)), Some(agent_id)) =
+            (row.first(), row.get(1).map(db::format_cell))
+        else {
+            continue;
+        };
+        let line = format!(
+            "{} at {}",
+            row.get(2).map(db::format_cell).unwrap_or_default(),
+            row.get(3).map(db::format_cell).unwrap_or_default()
+        );
+        newest.insert(agent_id, (*id, line));
+    }
+    newest
 }
 
 pub(crate) async fn list_agents_for_job(conn: &Connection, job_id: &str) -> Result<Vec<AgentRow>> {
@@ -2237,7 +2725,11 @@ pub(crate) async fn delete_pending_jobs_for(target_agent_id: &str) -> Result<usi
             .and_then(|job| job.chain().cloned());
         match chain {
             Some(chain) => crate::tools::chain::fail(&chain, DROPPED_BY_STOPPED_LAUNCH).await,
-            None => crate::jobs::settle_dropped(Some(id), DROPPED_BY_STOPPED_LAUNCH).await,
+            // A deliberate stop is not a failure: the record reads `stopped`, as it does when the
+            // same launch is stopped by its job id.
+            None => {
+                settle_record(id, Outcome::Stopped, Some(DROPPED_BY_STOPPED_LAUNCH)).await;
+            }
         }
     }
     info!(
@@ -2409,7 +2901,12 @@ async fn replay_pending_jobs(conn: &Connection, only_workspace: Option<&str>) ->
                 .await
                 .unwrap_or(true)
         {
-            crate::research_cleanup::dispatch_cleanup_for_pending_envelope(&row.id, &job).await;
+            crate::research_cleanup::dispatch_cleanup_for_pending_envelope(
+                &row.id,
+                &job,
+                &row.target_agent_id,
+            )
+            .await;
         }
         if is_awaited_result(&job, &row.target_agent_id) {
             settle_awaited_result(conn, row).await;
@@ -2546,14 +3043,13 @@ pub async fn purge_stale_jobs(cutoff: &str) -> Result<u64> {
     }
     // Paused workspace names: a frozen phase job must survive. A `workspaces` read failure falls
     // back to purging.
-    let paused_ws: std::collections::HashSet<String> = match crate::workspace::store().list().await
-    {
+    let paused_ws: HashSet<String> = match crate::workspace::store().list().await {
         Ok(list) => list
             .into_iter()
             .filter(|w| w.paused)
             .map(|w| w.name)
             .collect(),
-        Err(_) => std::collections::HashSet::new(),
+        Err(_) => HashSet::new(),
     };
     let mut purge_ids: Vec<String> = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -2648,10 +3144,10 @@ async fn resumable_of(conn: &Connection, job: &JobRow) -> ResumeDecision {
     }
     match job.kind.as_str() {
         // Resume at the roster/state level; always bump retry_count.
-        "research" | "analyze" => {
+        RESEARCH_KIND | ANALYZE_KIND => {
             // A round the previous build dispatched synchronously is settled once, here, never
             // resumed.
-            if job.kind == "analyze" && job.mode == JobMode::Sync {
+            if job.kind == ANALYZE_KIND && job.mode == JobMode::Sync {
                 info!(
                     job = %job.id,
                     "Settling an analyze round left by a previous build — never resumed",
@@ -2665,7 +3161,7 @@ async fn resumable_of(conn: &Connection, job: &JobRow) -> ResumeDecision {
                 return ResumeDecision::Skip;
             }
             let _ = checkpoint_job(conn, &job.id, job.retry_count + 1).await;
-            ResumeDecision::Resume(if job.kind == "research" {
+            ResumeDecision::Resume(if job.kind == RESEARCH_KIND {
                 ResumableJob::Research {
                     job_id: job.id.clone(),
                     workspace_name: job.workspace_name.clone(),
@@ -2692,7 +3188,7 @@ async fn resumable_of(conn: &Connection, job: &JobRow) -> ResumeDecision {
             })
         }
         // A cleanup agent: the folder stays held until the resumed tail releases it.
-        "research_cleanup" => {
+        RESEARCH_CLEANUP_KIND => {
             if workspace_unresolvable(job).await {
                 return ResumeDecision::Skip;
             }
@@ -2754,7 +3250,7 @@ pub(crate) async fn recover_from_restart() -> Result<Vec<ResumableJob>> {
                     "Failed to mark stale launched agents on ticket phase boot scan",
                 );
             }
-        } else if job.kind == "temp_cleanup" {
+        } else if job.kind == TEMP_CLEANUP_KIND {
             // A temp cleaner interrupted by a crash: the next due pass re-runs it, so a leftover
             // row is terminalized — its synthetic workspace has no `workspaces` row.
             info!(
@@ -3067,10 +3563,11 @@ mod tests {
         assert_eq!(status, Outcome::Done.as_str());
     }
 
-    /// A stopped launch's waiting envelopes are dropped unanswered, so every handover is failed.
+    /// A stopped launch's waiting envelopes are dropped unanswered, so every handover is settled —
+    /// as stopped, because a deliberate stop is not a failure.
     #[serial_test::serial(handover_records)]
     #[tokio::test]
-    async fn a_stopped_launch_fails_the_handovers_it_drops() {
+    async fn a_stopped_launch_settles_the_handovers_it_drops() {
         crate::util::test::init_management_test_stores().await;
         let conn = &crate::session::store().conn;
         let target = "dropped_handover_agent";
@@ -3113,7 +3610,7 @@ mod tests {
         let (status, reason, _) = crate::util::test::record_row(id)
             .await
             .expect("the handover opened one");
-        assert_eq!(status, Outcome::Failed.as_str());
+        assert_eq!(status, Outcome::Stopped.as_str());
         assert!(
             reason
                 .as_deref()
@@ -3210,11 +3707,20 @@ mod tests {
             ("resume_foreign_analyze", "resume_foreign_ws"),
             ("resume_live_analyze", "resume_scoped_ws"),
         ] {
-            crate::util::test::JobRowBuilder::new(conn, id, "analyze", "analyst", workspace)
-                .timestamps(db::now())
-                .insert()
-                .await
-                .expect("the round's row");
+            crate::jobs::spawn_job(
+                conn,
+                id,
+                "the round's question",
+                workspace,
+                crate::users::ADMIN_USER_NAME,
+                "gui",
+                Role::Assistant,
+                &[],
+                &SpawnChild::Analyze,
+                Dispatch::default(),
+            )
+            .await
+            .expect("the round's row");
         }
         // The live round's registration is the guard: it drops, and unregisters, at scope end.
         let _live = crate::stop::register("resume_live_analyze");
@@ -4135,5 +4641,204 @@ mod tests {
         )
         .await
         .expect("the round's row");
+    }
+
+    /// A report is withdrawn by deleting the row it was made durable under: the copy already in an
+    /// inbox is refused by the same fact, so a stop never claims a drop that still arrives.
+    #[tokio::test]
+    async fn a_withdrawn_report_is_refused_by_the_copy_in_an_inbox() {
+        crate::util::test::init_management_test_stores().await;
+        let id = report_id("withdrawn_record");
+        let mut job = crate::agent::message_router::admin_assistant_job(
+            "<worker-report>the answer</worker-report>".to_string(),
+            MessageKind::ImplementResult,
+            None,
+        );
+        crate::agent::message_router::persist_and_stamp(&mut job, id.clone())
+            .await
+            .expect("the queued report");
+        assert!(
+            envelope_wanted(&job).await,
+            "a queued report is delivered while its row stands"
+        );
+
+        let dropped = withdraw_pending(&crate::session::store().conn, std::slice::from_ref(&id))
+            .await
+            .expect("withdraw the report");
+        assert_eq!(dropped, 1, "the row was there to withdraw");
+        assert!(
+            !envelope_wanted(&job).await,
+            "the copy already routed is refused, so the report really does not arrive"
+        );
+
+        // An envelope never made durable has no row to ask: it is delivered best-effort.
+        let unpersisted = AgentJob {
+            pending_job_id: None,
+            ..job
+        };
+        assert!(envelope_wanted(&unpersisted).await);
+    }
+
+    /// The record's stop is the durable truth, so a report queued after it — the window between a
+    /// settled turn and its report — is refused too.
+    #[tokio::test]
+    async fn a_report_queued_after_its_record_was_stopped_is_refused() {
+        crate::util::test::init_management_test_stores().await;
+        let record = crate::generate_id();
+        let branch = crate::address::AgentAddress::worker_branch("asking").id();
+        crate::util::test::seed_handover_record(
+            &record,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            Outcome::Running,
+        )
+        .await;
+        stop_record(&record, "its holder stopped it")
+            .await
+            .expect("stop the record");
+
+        let mut job = crate::agent::message_router::admin_assistant_job(
+            "<worker-report>the answer</worker-report>".to_string(),
+            MessageKind::ImplementResult,
+            None,
+        );
+        crate::agent::message_router::persist_and_stamp(&mut job, report_id(&record))
+            .await
+            .expect("the queued report");
+        assert!(
+            !envelope_wanted(&job).await,
+            "a report queued after the stop is refused, so the stop's word holds"
+        );
+    }
+
+    /// A record's own handover is refused at delivery once the record reads `stopped`: the envelope
+    /// made durable under the record's id never starts the work a stop has ended.
+    #[tokio::test]
+    async fn a_handover_of_a_stopped_record_is_refused() {
+        crate::util::test::init_management_test_stores().await;
+        let record = crate::generate_id();
+        let branch = crate::address::AgentAddress::worker_branch("handed_over").id();
+        let dispatch = crate::util::test::seed_handover_record(
+            &record,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            Outcome::Running,
+        )
+        .await;
+        let job = crate::util::test::queue_handover(&record, &dispatch).await;
+        assert!(
+            envelope_wanted(&job).await,
+            "the handover is delivered while its record runs"
+        );
+        stop_record(&record, "its holder stopped it")
+            .await
+            .expect("stop the record");
+        assert!(
+            !envelope_wanted(&job).await,
+            "a handover that outlives the stop does not start the work it would have"
+        );
+    }
+
+    /// A branch stopped by name marks no record, so the report it already queued still arrives: the
+    /// job id is the handle for withdrawing, the name for ending.
+    #[tokio::test]
+    async fn a_branch_stop_leaves_its_queued_report_to_arrive() {
+        crate::util::test::init_management_test_stores().await;
+        let branch = crate::address::AgentAddress::worker_branch("branch_report").id();
+        let record = crate::generate_id();
+        crate::util::test::seed_handover_record(
+            &record,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            Outcome::Done,
+        )
+        .await;
+        crate::session::store()
+            .set_launch_stopped(&branch, true)
+            .await
+            .expect("the branch's stopped mark");
+        let mut report = crate::agent::message_router::admin_assistant_job(
+            "<worker-report>the branch's answer</worker-report>".to_string(),
+            MessageKind::ImplementResult,
+            None,
+        );
+        crate::agent::message_router::persist_and_stamp(&mut report, report_id(&record))
+            .await
+            .expect("the branch's queued report");
+        assert!(
+            envelope_wanted(&report).await,
+            "the branch's own report is not the name's to withdraw"
+        );
+    }
+
+    /// The one read `result` makes carries the row, the reason it settled by and the answer it
+    /// produced — never a neighbouring column.
+    #[tokio::test]
+    async fn one_read_returns_the_row_its_reason_and_its_answer() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let id = "payload_columns_round_trip";
+        let branch = crate::address::AgentAddress::worker_branch("payload").id();
+        // The handover record as the dispatch opens it, then settled with its answer and stopped by
+        // its holder — the two writers that leave both columns behind.
+        crate::util::test::seed_handover_record(
+            id,
+            Role::Worker,
+            &branch,
+            "agents_ws",
+            Outcome::Running,
+        )
+        .await;
+        settle_record_answered(id, Outcome::Done, Some("the answer")).await;
+        stop_record(id, "the reason").await.expect("the reason");
+
+        let read = job_with_payload(conn, id)
+            .await
+            .expect("the one read")
+            .expect("the record");
+        assert_eq!(read.row.id, id);
+        assert_eq!(read.reason.as_deref(), Some("the reason"));
+        assert_eq!(read.answer.as_deref(), Some("the answer"));
+    }
+
+    /// A chain consumes each step's row the moment that step's answer is handed on, so the answer
+    /// it queued for its asker must survive the delete: withdrawing reports with the row would drop
+    /// the very answer the chain just produced.
+    #[tokio::test]
+    async fn consuming_a_chain_step_leaves_the_answer_it_queued() {
+        crate::util::test::init_management_test_stores().await;
+        let step = crate::launch::record_id("consumed_chain", 1);
+        spawn_job(
+            &crate::session::store().conn,
+            &step,
+            "the step's task",
+            "report_ws",
+            "admin",
+            "gui",
+            Role::Worker,
+            &[],
+            &SpawnChild::Implement,
+            Dispatch::default(),
+        )
+        .await
+        .expect("the step's row");
+        let mut answer = crate::agent::message_router::admin_assistant_job(
+            "<worker-report>the chain's final answer</worker-report>".to_string(),
+            MessageKind::ImplementResult,
+            None,
+        );
+        crate::agent::message_router::persist_and_stamp(&mut answer, report_id(&step))
+            .await
+            .expect("the queued answer");
+
+        delete_chain_step(&step).await.expect("consume the step");
+
+        assert!(
+            envelope_wanted(&answer).await,
+            "the step's row is gone and its answer is still the asker's"
+        );
     }
 }

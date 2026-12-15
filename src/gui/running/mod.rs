@@ -2,7 +2,9 @@
 //! work, grouped by WORKSPACE, then by DIRECT PARENT INVOCATION.
 //!
 //! Read-only: it reads the in-memory registries and live transcript snapshots at render time, so it
-//! reflects the unpersisted tail. No database reads; re-renders follow coalesced runtime events.
+//! reflects the unpersisted tail. The one durable input is the dispatched-job list its caller
+//! re-reads on its own clock (`crate::jobs::active_jobs`); re-renders otherwise follow coalesced
+//! runtime events.
 //!
 //! Each trace group renders one line derived from its newest step ([`trace_line`]); a group with no
 //! text holds the line already on the card ([`visible_lines`]). Groups project the shared session
@@ -10,8 +12,8 @@
 //! over-approximation. The instrumentation is purely observational. Tool arguments are shown
 //! EXACTLY as passed, secrets included: the view is transient.
 //!
-//! The page is DB-free: the only extra input is the managed-workspace map, for the "(external)"
-//! marker.
+//! The page renders no store query of its own: the only extra inputs are the managed-workspace map,
+//! for the "(external)" marker, and that job list.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -46,8 +48,8 @@ const MAX_GROUP_LABEL_CHARS: usize = 104;
 /// Maximum width of a metric tooltip body.
 const MAX_METRIC_TOOLTIP_WIDTH: f32 = 360.0;
 
-/// What a stop action stops: a research run, one branch launch or one `send` chain; never rendered
-/// as text.
+/// What a stop action stops: a research run, one branch launch or one `dispatch` chain; never
+/// rendered as text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StopTarget {
     Research(String),
@@ -69,6 +71,10 @@ pub(crate) enum RunningMessage {
     /// Toggle a card's expansion, keyed by (agent_id, generation) so a recycled id inherits
     /// nothing.
     ToggleAgentExpanded { agent_id: String, generation: u64 },
+    /// Re-read the dispatched jobs the page lists, with each one's latest recorded action.
+    Tick,
+    /// The jobs the tick read.
+    Jobs(Vec<crate::jobs::ActiveJob>),
 }
 
 /// Render the live page. Its only self-emitted messages are the manual-stop flow and the card
@@ -77,13 +83,17 @@ pub(crate) fn view(
     workspaces: &HashMap<String, Workspace>,
     pending_stop: Option<&StopTarget>,
     expanded: &HashSet<(String, u64)>,
+    jobs: &[crate::jobs::ActiveJob],
 ) -> Element<'static, Message> {
     let agents = crate::agent::registry::AGENT_REGISTRY.list();
-    let calls = crate::agent::registry::NON_AGENT_CALLS.list();
+    let mut calls = crate::agent::registry::NON_AGENT_CALLS.list();
+    // The command line's own call is the caller itself, not an agent or a job; `agents list`
+    // skips it too.
+    calls.retain(|call| call.kind != crate::agent::registry::COMMAND_LINE_CALL);
 
     // Workspace-first sections, each holding its groups sorted by kind; sections sort
     // alphabetically.
-    let sections = build_sections(build_groups(&agents, &calls), workspaces);
+    let sections = build_sections(build_groups(&agents, &calls, jobs), workspaces);
 
     let body: Element<'_, RunningMessage> = if sections.is_empty() {
         // Shared empty-state pattern: large radar glyph + label, centered.
@@ -114,6 +124,7 @@ pub(crate) fn view(
 enum DisplayItem {
     Agent(Box<AgentCard>),
     Call(CallRow),
+    Job(Box<crate::jobs::ActiveJob>),
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +144,7 @@ enum GroupKind {
     Research,
     Launch,
     Chain,
+    Job,
     Singleton,
     Unattributed,
 }
@@ -169,8 +181,9 @@ impl DisplayGroup {
             GroupKind::Research => 2,
             GroupKind::Launch => 3,
             GroupKind::Chain => 4,
-            GroupKind::Singleton => 5,
-            GroupKind::Unattributed => 6,
+            GroupKind::Job => 5,
+            GroupKind::Singleton => 6,
+            GroupKind::Unattributed => 7,
         };
         (order, self.key.clone())
     }
@@ -188,13 +201,17 @@ fn parent_group_kind(parent: &ParentKey) -> GroupKind {
 }
 
 /// Group agents and non-agent calls by DIRECT PARENT INVOCATION: tickets, analyze rounds, research
-/// runs, branch launches, `send` chains, workspace singletons and unattributed calls.
+/// runs, branch launches, `dispatch` chains, workspace singletons and unattributed calls.
 ///
 /// Identity is (kind, key) plus the workspace for tickets/analyze rounds/singletons, closing
 /// cross-workspace collisions. Research, branch-launch and chain groups match on (kind, key) alone:
 /// a run or launch moves between workspaces, and its key is durable and unique, so the group's
 /// displayed workspace resolves to the REAL one.
-fn build_groups(agents: &[AgentHandle], calls: &[NonAgentCallHandle]) -> Vec<DisplayGroup> {
+fn build_groups(
+    agents: &[AgentHandle],
+    calls: &[NonAgentCallHandle],
+    jobs: &[crate::jobs::ActiveJob],
+) -> Vec<DisplayGroup> {
     let mut groups: Vec<DisplayGroup> = Vec::new();
 
     let find_group =
@@ -283,6 +300,26 @@ fn build_groups(agents: &[AgentHandle], calls: &[NonAgentCallHandle]) -> Vec<Dis
         }
     }
 
+    // A `turn` dispatch whose conversation is already listed as a live agent is that agent, not a
+    // second card beside it; a round keeps its card while its analysts run.
+    let live: std::collections::HashSet<String> = agents
+        .iter()
+        .map(|handle| handle.agent_id.clone())
+        .collect();
+    for job in jobs.iter().filter(|job| !job.is_live_agent(&live)) {
+        let (kind, key) = job
+            .row
+            .ticket_id
+            .as_deref()
+            .map_or((GroupKind::Job, job.row.id.as_str()), |ticket| {
+                (GroupKind::Ticket, ticket)
+            });
+        let idx = find_group(kind, key, &job.row.workspace_name, &mut groups);
+        groups[idx]
+            .items
+            .push(DisplayItem::Job(Box::new(job.clone())));
+    }
+
     groups
 }
 
@@ -356,13 +393,14 @@ fn group_title(group: &DisplayGroup) -> (String, Option<String>) {
         ),
         GroupKind::Chain => (
             group.label.as_deref().map_or_else(
-                || "Send chain".to_string(),
+                || "Dispatch chain".to_string(),
                 |l| truncate_at_boundary(l, MAX_GROUP_LABEL_CHARS),
             ),
             None,
         ),
         GroupKind::Singleton => ("Standalone".to_string(), None),
         GroupKind::Unattributed => ("Other LLM work".to_string(), None),
+        GroupKind::Job => ("Dispatched job".to_string(), None),
     }
 }
 
@@ -397,7 +435,8 @@ fn render_group(
         );
     }
     // Manual stop: danger button on research-run, branch-launch and chain headers. The group key is
-    // carried by the message, never rendered.
+    // carried by the message, never rendered. A job or ticket group has none: its card is shown only
+    // while nothing of the record is live, and a ticket's stage agents are stopped on the board.
     let stop = match group.kind {
         GroupKind::Research => Some(("Cancel run", StopTarget::Research(group.key.clone()))),
         GroupKind::Launch => Some(("Stop launch", StopTarget::Launch(group.key.clone()))),
@@ -424,6 +463,9 @@ fn render_group(
             }
             DisplayItem::Call(call) => {
                 items = items.push(render_call_row(call));
+            }
+            DisplayItem::Job(job) => {
+                items = items.push(render_job_row(job));
             }
         }
     }
@@ -539,6 +581,10 @@ fn render_agent_card(card: &AgentCard, expanded: bool) -> Element<'static, Runni
         .role_name
         .as_ref()
         .map(|name| text(name.clone()).size(theme::TEXT_13).color(fg));
+    // The branch this run continues, which neither the role token nor the custom name says: read
+    // from the agent id, so a worker branch and a custom role's branch are told apart at a glance.
+    let branch = crate::address::AgentAddress::parse(&h.agent_id)
+        .and_then(|address| address.branch_identifier().map(str::to_string));
     let elapsed = format_elapsed(h.started_at);
 
     // The live snapshot feeds the trace groups; the groups borrow the ledger, which outlives them
@@ -563,6 +609,13 @@ fn render_agent_card(card: &AgentCard, expanded: bool) -> Element<'static, Runni
         .push(icon);
     if let Some(role_name) = role_name {
         first_row = first_row.push(role_name);
+    }
+    if let Some(branch) = branch {
+        first_row = first_row.push(
+            text(format!("· {branch}"))
+                .size(theme::TEXT_13)
+                .color(theme::TEXT_SECONDARY),
+        );
     }
     content = content.push(first_row.push(render_metrics(token_count, &elapsed)));
     // The line each visible group renders, and the card-level placeholder while none has one.
@@ -959,6 +1012,31 @@ fn render_call_row(call: &CallRow) -> Element<'static, RunningMessage> {
             .color(theme::TEXT_SECONDARY),
         Space::new().width(Length::Fill),
         text(elapsed)
+            .size(theme::TEXT_11)
+            .color(theme::TEXT_SECONDARY),
+    ]
+    .spacing(theme::SPACE_6)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// One dispatched job: its kind, the latest tool call it recorded and its workspace — the record
+/// `agents` `list` also shows for it.
+fn render_job_row(job: &crate::jobs::ActiveJob) -> Element<'static, RunningMessage> {
+    let latest = if job.latest.is_empty() {
+        "no call recorded yet".to_string()
+    } else {
+        job.latest.clone()
+    };
+    row![
+        lucide::zap::<iced::Theme, iced::Renderer>()
+            .size(theme::TEXT_16)
+            .color(theme::ACCENT),
+        text(format!("{} — {}", job.label, latest))
+            .size(theme::TEXT_12)
+            .color(theme::TEXT_SECONDARY),
+        Space::new().width(Length::Fill),
+        text(job.row.workspace_name.clone())
             .size(theme::TEXT_11)
             .color(theme::TEXT_SECONDARY),
     ]

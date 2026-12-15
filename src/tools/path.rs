@@ -720,7 +720,7 @@ fn live_store_refusal(action: &str, path: &str) -> anyhow::Error {
          journal tail of one — hint: the service holds locks on them, and opening one from inside \
          the running service silently releases those locks for the rest of the process; the \
          product's own data is read through its debug surface (`mahbot debug`, or the admin's \
-         `mahbot_debug` tool) instead"
+         `debug` tool) instead"
     )
 }
 

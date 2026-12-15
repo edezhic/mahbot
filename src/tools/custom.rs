@@ -202,12 +202,14 @@ fn parse_header(source: &str) -> Option<(String, Vec<Param>)> {
 }
 
 /// The gated built-in tools, by the name a grant list uses.
-pub(crate) const GATED_ANALYZE: &str = "analyze";
+/// The `agents` built-in a guest account may be granted: research, list, result and stop over
+/// that guest's own work.
+pub(crate) const GATED_AGENTS: &str = "agents";
 pub(crate) const GATED_IMAGE_GEN: &str = "image_gen";
 pub(crate) const GATED_VIDEO_GEN: &str = "video_gen";
 
 /// The built-in tools a grant list acts on: the admin holds all, a guest only what is named.
-pub(crate) const GRANTED_BUILTINS: [&str; 3] = [GATED_ANALYZE, GATED_IMAGE_GEN, GATED_VIDEO_GEN];
+pub(crate) const GRANTED_BUILTINS: [&str; 3] = [GATED_AGENTS, GATED_IMAGE_GEN, GATED_VIDEO_GEN];
 
 /// Whether `name` is one of [`GRANTED_BUILTINS`], never a script of the same name.
 #[must_use]

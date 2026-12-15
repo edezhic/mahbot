@@ -922,6 +922,9 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)] // serializes the process-global fake provider (providers::PROVIDER) + shutdown drain flag
     async fn recovery_resumes_dangling_durable_job_end_to_end() {
+        // The shared management store is reset by other tests; hold it for the whole recovery so
+        // the poller is never starved of the rows this test seeded.
+        let _store = crate::util::test::STORE_LOCK.lock().await;
         let fake = std::sync::Arc::new(
             crate::util::test::FakeProvider::new()
                 .ok("Recovery round: analysis resumed and complete."),
@@ -994,9 +997,18 @@ mod tests {
                 .contains("Recovery round"),
             "recovery round reply persisted"
         );
+        // The durable resume sub-phase is LLM-free and the recovery round calls the model once. The
+        // fake is the process's, so the count is taken over the requests carrying THIS round's
+        // checkpoint: a task another test leaked into the runtime is not this round's call.
+        let ours = fake
+            .request_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|messages| messages.contains("WORKER_RAW"))
+            .count();
         assert_eq!(
-            fake.request_fingerprints.lock().unwrap().len(),
-            1,
+            ours, 1,
             "durable resume sub-phase was LLM-free; the recovery round called the model once"
         );
         let pending_jobs = conn

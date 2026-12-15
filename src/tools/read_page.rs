@@ -110,6 +110,9 @@ mod tests {
             path: "http://169.254.169.254/latest/meta-data/",
             wanted: Wanted::Default,
             range: crate::document::UnitRange::default(),
+            page: None,
+            format: None,
+            size: None,
         };
         let err = reading(
             &ws,

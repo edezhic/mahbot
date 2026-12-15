@@ -268,10 +268,13 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
                 // only after their job rows go.
                 let purged = mahbot::jobs::purge_stale_jobs(&cutoff).await?;
                 let cleaned = mahbot::session::cleanup_old_transient_sessions().await?;
+                // A named branch is user-facing: it expires on its own week-long clock, and only
+                // once no live agent, launched job or deferred envelope still holds it.
+                let branches = mahbot::session::cleanup_stale_branches().await?;
                 // Media keep-detection, after the purge so the jobs state is final. Research run
                 // folders are NOT swept here.
                 let media = mahbot::research_cleanup::sweep_media().await?;
-                Ok(purged + cleaned + media)
+                Ok(purged + cleaned + branches + media)
             },
         ),
     );
@@ -853,13 +856,6 @@ fn main() -> Result<()> {
         EntryPoint::Ask => {
             let rt = command_line_runtime()?;
             std::process::exit(rt.block_on(mahbot::cli::run_ask(&command_line_args())));
-        }
-
-        // A dispatched job's record, read whichever way the instance's lock allows — while it runs,
-        // or with the product stopped.
-        EntryPoint::Jobs => {
-            let rt = command_line_runtime()?;
-            std::process::exit(rt.block_on(mahbot::cli::jobs::run(&command_line_args())));
         }
 
         // Frontends onto the product's own tools: the operations run IN the instance.

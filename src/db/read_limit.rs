@@ -5,9 +5,8 @@
 //! limit.
 //!
 //! The limit is the COMMAND's, not one statement's: a spent budget fails that read and every later
-//! one, except `mahbot jobs status --wait`, which restarts it per poll. Zero is an immediate
-//! failure, never an unbounded read — the engine's "zero means no limit" governs the engine's
-//! limit, which this one never sees.
+//! one. Zero is an immediate failure, never an unbounded read — the engine's "zero means no limit"
+//! governs the engine's limit, which this one never sees.
 //!
 //! Two mechanisms, the second because the first cannot always run:
 //! - [`Read::check`] is the cooperative half: a read asks the budget before each step, before each

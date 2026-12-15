@@ -1,4 +1,4 @@
-# mahbot_debug — reference
+# debug — reference
 
 One read-only SQL statement against mahbot's live databases, answered as pipe-delimited text.
 

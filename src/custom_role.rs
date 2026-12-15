@@ -264,17 +264,82 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a branch identifier: the same rule, but any allowed first char and no namespace
-/// restriction.
-pub(crate) fn validate_identifier(identifier: &str) -> Result<()> {
-    validate_segment(identifier, MAX_ROLE_IDENTIFIER_CHARS, "an identifier")
-        .map_err(|e| anyhow::anyhow!("invalid custom role branch: {e}"))
+/// Validate a branch identifier — a worker branch's or a custom role's: ASCII alphanumerics, `_`
+/// and `-`, within the branch length. `what` names the caller's own kind of name in the refusal.
+pub(crate) fn validate_branch(value: &str, what: &str) -> Result<()> {
+    validate_segment(value, MAX_ROLE_IDENTIFIER_CHARS, what)
 }
 
-/// Validate a worker branch name: the same rule, worded for it.
-pub(crate) fn validate_worker_branch(branch: &str) -> Result<()> {
-    validate_segment(branch, MAX_ROLE_IDENTIFIER_CHARS, "a branch")
-        .map_err(|e| anyhow::anyhow!("invalid worker branch: {e}"))
+/// The adjectives a generated branch name is built from.
+const BRANCH_ADJECTIVES: [&str; 12] = [
+    "amber", "brisk", "clever", "dusty", "eager", "fleet", "gentle", "hollow", "ivory", "keen",
+    "lunar", "mellow",
+];
+
+/// The nouns a generated branch name is built from — [`BRANCH_ADJECTIVES`] × these is the whole
+/// name space a generation walks before numbering.
+const BRANCH_NOUNS: [&str; 12] = [
+    "badger", "comet", "delta", "ember", "falcon", "grove", "harbor", "island", "jetty", "kite",
+    "lantern", "meadow",
+];
+
+/// How many numbered names a generation tries once every word pair is taken.
+const NUMBERED_ATTEMPTS: u16 = 64;
+
+/// The `n`-th generated name, as two words joined by a hyphen: `amber-fox`. Deterministic, so a
+/// caller can walk the whole space — and a test can fill it.
+#[must_use]
+fn word_pair(n: usize) -> String {
+    let adjective = BRANCH_ADJECTIVES[n % BRANCH_ADJECTIVES.len()];
+    let noun = BRANCH_NOUNS[(n / BRANCH_ADJECTIVES.len()) % BRANCH_NOUNS.len()];
+    format!("{adjective}-{noun}")
+}
+
+/// A branch name no stored conversation holds: two human-readable words joined by a hyphen, walked
+/// from a random start until a free one is found, then numbered once every pair is taken.
+///
+/// The claim is the guarantee: a name is reserved in the session store as it is chosen — one
+/// transactional step, so neither a concurrent dispatch nor a custom role's branch of the same
+/// spelling can take it in between.
+pub(crate) async fn generated_branch_name() -> Result<String> {
+    let space = BRANCH_ADJECTIVES.len() * BRANCH_NOUNS.len();
+    let start = (rand::random::<u32>() as usize) % space;
+    for offset in 0..space {
+        let candidate = word_pair((start + offset) % space);
+        if crate::session::store()
+            .claim_worker_branch(&candidate)
+            .await?
+        {
+            return Ok(candidate);
+        }
+    }
+    // Every pair is taken — a store full of branches. A numbered name is still a name, and it is
+    // still claimed against the store.
+    for n in 2..=NUMBERED_ATTEMPTS {
+        let candidate = format!("{}-{n}", word_pair(start));
+        if crate::session::store()
+            .claim_worker_branch(&candidate)
+            .await?
+        {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!(
+        "every generated branch name is taken — name the branch explicitly with an `_`/`-` \
+         identifier of at most {MAX_ROLE_IDENTIFIER_CHARS} characters"
+    )
+}
+
+/// The name a branch dispatch runs on: the explicit one, validated, or a generated one no
+/// conversation holds. `None` and a blank name are the same thing — a caller that named no branch.
+pub(crate) async fn resolve_branch_name(explicit: Option<&str>) -> Result<String> {
+    match explicit.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => {
+            validate_branch(name, "a branch name")?;
+            Ok(name.to_string())
+        }
+        None => generated_branch_name().await,
+    }
 }
 
 /// Shared charset/length check for a name or an identifier.
@@ -369,6 +434,62 @@ mod tests {
                 validate_name(token).is_err(),
                 "'{token}' must not name a custom role"
             );
+        }
+    }
+
+    /// A generated branch name never lands on a branch that already exists — the claim is the
+    /// worker family's guarantee, the read is the custom-role family's check — and it always fits
+    /// the branch grammar. Every word pair but one is taken, half as a worker branch and half as a
+    /// named role branch, so the only name a generation may return is the free one.
+    #[tokio::test]
+    #[serial_test::serial(transient_purge)]
+    async fn a_generated_branch_name_never_lands_on_an_existing_branch() {
+        crate::util::test::init_test_stores().await;
+        let space = BRANCH_ADJECTIVES.len() * BRANCH_NOUNS.len();
+        let free = word_pair(space - 1);
+        for n in 0..space - 1 {
+            let pair = word_pair(n);
+            let agent_id = if n % 2 == 0 {
+                crate::address::AgentAddress::worker_branch(pair.clone()).id()
+            } else {
+                crate::address::AgentAddress::custom_role("namer", Some(&pair)).id()
+            };
+            crate::session::store()
+                .set_branch(&agent_id, None, Some(&pair), None, None, None)
+                .await
+                .expect("seed a taken branch name");
+        }
+
+        let generated = generated_branch_name()
+            .await
+            .expect("one pair is free, so a generation lands on it");
+        assert_eq!(
+            generated, free,
+            "a generation must skip every taken name, whichever family holds it"
+        );
+        validate_branch(&generated, "a branch name")
+            .expect("a generated name fits the branch grammar");
+    }
+
+    /// An explicit name is validated with the same grammar and used as it is; no name at all — or a
+    /// blank one — is a generated one.
+    #[tokio::test]
+    #[serial_test::serial(transient_purge)]
+    async fn an_explicit_branch_name_is_validated_and_a_missing_one_generated() {
+        crate::util::test::init_test_stores().await;
+        assert_eq!(
+            resolve_branch_name(Some("  night-shift ")).await.unwrap(),
+            "night-shift",
+            "an explicit name is trimmed and kept"
+        );
+        assert!(
+            resolve_branch_name(Some("no good")).await.is_err(),
+            "an explicit name the grammar refuses is refused"
+        );
+        for unnamed in [None, Some(""), Some("   ")] {
+            let generated = resolve_branch_name(unnamed).await.unwrap();
+            validate_branch(&generated, "a branch name")
+                .expect("an unnamed branch gets a generated name");
         }
     }
 

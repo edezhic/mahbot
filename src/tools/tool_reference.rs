@@ -13,7 +13,7 @@ const PREFIX: &str = "reference/";
 const POINTER_ASSET: &str = "tool/reference_pointer.md";
 
 /// Tools whose own `reference` action returns their detail.
-const SELF_SERVING: &[&str] = &["mahbot_config", "workspace", "hyperframes"];
+const SELF_SERVING: &[&str] = &["config", "workspace", "hyperframes"];
 
 #[must_use]
 pub(crate) fn text(tool: &str) -> Option<String> {
@@ -61,14 +61,14 @@ pub(crate) fn standing(tool: &str, body: &str) -> String {
 pub(crate) struct ReferenceTool {
     /// The tools the caller holds — the only references it may ask for.
     holders: Vec<&'static str>,
-    /// Whether this caller's `send` takes the owner's own `extract` and `for`.
+    /// Whether this caller's `agents` takes the owner's own `extract` and `for`.
     owner_arguments: bool,
 }
 
-/// The detail a holder of the owner's own `send` arguments may read on top.
+/// The detail a holder of the owner's own `agents` arguments may read on top.
 const ARGUMENT_DETAIL: &[(&str, &[&str])] = &[(
-    "send",
-    &["reference/send_extract.md", "reference/send_for.md"],
+    "agents",
+    &["reference/agents_extract.md", "reference/agents_for.md"],
 )];
 
 impl ReferenceTool {
@@ -135,7 +135,7 @@ impl Tool for ReferenceTool {
         )
     }
 
-    fn side_effects(&self) -> bool {
+    fn side_effects(&self, _args: &serde_json::Value) -> bool {
         false
     }
 
@@ -304,7 +304,7 @@ mod tests {
             .await
             .expect("the index");
         assert!(index.contains("read, edit, search, shell"));
-        for withheld in ["computer", "mahbot_debug", "photocraft"] {
+        for withheld in ["computer", "debug", "photocraft"] {
             assert!(
                 !index.contains(withheld),
                 "the index offers `{withheld}`, which this holder cannot call"
@@ -317,25 +317,33 @@ mod tests {
         assert!(engineer.is_advertised());
     }
 
-    /// The owner's argument detail reaches only a holder whose `send` takes those arguments.
+    /// The owner's argument detail reaches only a holder whose `agents` takes those arguments.
     #[tokio::test]
     async fn the_argument_detail_reaches_only_a_holder_that_can_use_it() {
         let ws = crate::workspace::test_ws("reference");
-        let plain = ReferenceTool::new(vec!["send"], false)
-            .execute(&ws, serde_json::json!({"tool": "send"}))
+        let plain = ReferenceTool::new(vec!["agents"], false)
+            .execute(&ws, serde_json::json!({"tool": "agents"}))
             .await
             .expect("a held tool's reference arrives");
-        for absent in ["extract", "`for`", "chain"] {
+        // The base reference states every argument once, for every holder; only the detail assets
+        // are withheld. Each one opens with its own heading, which is what a plain holder never
+        // reads.
+        for asset in ARGUMENT_DETAIL.iter().flat_map(|(_, assets)| *assets) {
+            let heading = crate::prompt::load_prompt(asset)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
             assert!(
-                !plain.contains(absent),
-                "a holder without the argument never reads {absent}: {plain}"
+                !heading.is_empty() && !plain.contains(&heading),
+                "a holder without the argument never reads `{asset}`: {plain}"
             );
         }
-        let full = ReferenceTool::new(vec!["send"], true)
-            .execute(&ws, serde_json::json!({"tool": "send"}))
+        let full = ReferenceTool::new(vec!["agents"], true)
+            .execute(&ws, serde_json::json!({"tool": "agents"}))
             .await
             .expect("a held tool's reference arrives");
-        // Every asset the table keeps for `send`, in order.
+        // Every asset the table keeps for `agents`, in order.
         let mut expected = plain;
         for asset in ARGUMENT_DETAIL.iter().flat_map(|(_, assets)| *assets) {
             expected.push_str("\n\n");

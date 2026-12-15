@@ -21,7 +21,7 @@
 //!   name carries a path a file supplies.
 //! - **A picture the answer does not deliver is removed.**
 //!
-//! Not the place to produce or edit a document (the `document` tool's own half); that half borrows
+//! Not the place to produce or edit a document (the `edit` tool's document half); that half borrows
 //! [`render_page_image`], [`page_count`], [`slide_of`], [`pdf_date_format`] and [`formula_input`].
 
 use document_engine::reading::{ImageArtifact, Kind, Reading, RenderError};

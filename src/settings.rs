@@ -8,8 +8,8 @@
 //! audio switches then move the pipelines, and start-at-login applies the OS registration, which
 //! can fail on its own and says which half landed.
 //!
-//! The reference and `about` are the exceptions: both print whole — the reference's size is pinned
-//! by a test, and the README is held identical to the shipped file.
+//! The references and `about` are the exceptions: each prints whole, and the README is held
+//! identical to the shipped file.
 use crate::config::{
     CONFIG, CONFIG_KEY_AUTOLAUNCH, CONFIG_KEY_AUTOUPDATE, CONFIG_KEY_DEEPSEEK_KEY,
     CONFIG_KEY_EXA_KEY, CONFIG_KEY_IMAGE_GEN_MODELS, CONFIG_KEY_MANAGER_MODEL,
@@ -20,9 +20,17 @@ use crate::config::{
 };
 use anyhow::{anyhow, bail};
 
-pub(crate) fn reference() -> &'static str {
+/// Every action and field of the `config` tool; `mahbot config reference` prints it.
+pub(crate) fn config_reference() -> &'static str {
     static REFERENCE: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| crate::prompt::load_prompt("config_reference.md"));
+    &REFERENCE
+}
+
+/// Every action and field of the `workspace` tool; `mahbot workspace reference` prints it.
+pub(crate) fn workspace_reference() -> &'static str {
+    static REFERENCE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| crate::prompt::load_prompt("workspace_reference.md"));
     &REFERENCE
 }
 

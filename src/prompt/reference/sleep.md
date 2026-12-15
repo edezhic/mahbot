@@ -6,7 +6,7 @@
 
 ## What it does
 
-A successful `sleep` ends the run silently and delivers nothing. The session is preserved and resumed automatically by the next event — a user message, an async sub-agent result (`analyze`, or `send` when available), or a fired automation.
+A successful `sleep` ends the run silently and delivers nothing. The session is preserved and resumed automatically by the next event — a user message, an async sub-agent result (an `agents` research round, or a dispatch when available), or a fired automation.
 
 ## When not to use it
 

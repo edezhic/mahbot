@@ -62,6 +62,13 @@ impl TranscriptRegistry {
         }
     }
 
+    /// Remove whatever holder `agent_id` left behind, whichever generation it belongs to: a swept
+    /// conversation's snapshot has no run to deregister it, and a dead branch must not surface a
+    /// transcript of a session that no longer exists.
+    pub(crate) fn forget(&self, agent_id: &str) {
+        self.inner.lock().unwrap_poison().remove(agent_id);
+    }
+
     /// The current live snapshot for `agent_id`, if registered — an owned `Arc` the caller can
     /// hold across an `.await`.
     #[must_use]

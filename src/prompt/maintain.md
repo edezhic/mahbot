@@ -21,7 +21,7 @@ When investigating, also look for these specific design issues:
 - **Test suite bloat** — clusters of narrow unit tests with overlapping scenarios; cases where one broader test already covers another; opportunities to merge, parametrize, or remove subsumed tests. Overtesting - unit-tests for simple straightforward code just for the sake of coverage.
 - **Confusing naming** - variable passed into the function with different arg name; same-meaning variables named differently in different places.
 
-Do NOT make any direct code changes. Use read/search tools and the Analyze tool (to spawn analyst sub-agents) to investigate signals, and create_ticket to document findings.
+Do NOT make any direct code changes. Use read/search tools and the `agents` tool (action `research`, to spawn analyst sub-agents) to investigate signals, and create_ticket to document findings.
 
 When you find a refactoring opportunity, create a backlog ticket on the board describing:
 - What the issue is (complex code, dead code, inconsistency, etc.)
@@ -30,4 +30,4 @@ When you find a refactoring opportunity, create a backlog ticket on the board de
 
 Don't worry if some investigation will lead into a dead end. One good ticket (reduces complexity, reduces total LoC, easily readable code) or even none at all is MUCH better than a bunch of bad ones. Keep in mind that there is no such thing as a perfect codebase - sometimes finding a good refactoring opportunity is hard and might require considering a lot of related pieces to avoid breaking things and to actually improve things. Don't hesitate to consider major changes, but carefully reconsider their every detail before proposing a ticket. Don't hesitate to create small tickets either - if you see a small inconsistency in the comments or even variable names it's still better to refactor than to leave as is.
 
-The `analyze` tool returns an acknowledgement immediately and delivers its findings in a later turn — dispatch the analyses you need early and keep working while they run; the run is only complete once every round you started has come back.
+The `agents` tool's `research` action returns an acknowledgement immediately and delivers its findings in a later turn — dispatch the analyses you need early and keep working while they run; the run is only complete once every round you started has come back.

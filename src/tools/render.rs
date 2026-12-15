@@ -1,13 +1,12 @@
 //! The product's renderer: a file or a page in, an ordinary picture out. An SVG, a PDF page, a Word
 //! document, a workbook or a deck, an HTML file or an http(s) address becomes a PNG, shared by the
-//! `read` tool's pictures and the `document` tool's `render` action. The drawing and every resource
-//! it refers to pass the same read gate as an ordinary read, and a drawing reaches only its own
-//! folder and below — a reference outside it is simply not drawn. Families come from the machine,
-//! the shipped font answering what it cannot supply (see [`fonts`]); a document page uses the
-//! engine's faces, so it can differ between machines. One page at a time: a PDF, a Word document, a
-//! workbook or a deck is rendered one named page at a time, and a `page` that is missing or past
-//! the end is refused with the count. Nothing interactive — form values, comments, links — reaches
-//! the picture.
+//! `read` tool's pictures and its `page`. The drawing and every resource it refers to pass the same
+//! read gate as an ordinary read, and a drawing reaches only its own folder and below — a reference
+//! outside it is simply not drawn. Families come from the machine, the shipped font answering what
+//! it cannot supply (see [`fonts`]); a document page uses the engine's faces, so it can differ
+//! between machines. One page at a time: a PDF, a Word document, a workbook or a deck is rendered
+//! one named page at a time, and a `page` that is missing or past the end is refused with the
+//! count. Nothing interactive — form values, comments, links — reaches the picture.
 
 use std::borrow::Cow;
 use std::io::Cursor;

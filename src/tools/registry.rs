@@ -17,11 +17,10 @@ use crate::util::UnwrapPoison;
 use super::path::PathAccess;
 use super::shell::ShellMode;
 use super::{
-    AddAutomationTool, AnalyzeTool, ComputerTool, CustomTool, DocumentTool, EditTool, FilesTool,
-    HyperframesTool, ImageGenTool, ListAutomationsTool, MahbotConfigTool, MahbotDebugTool, McpTool,
-    PhotocraftTool, RemoveAutomationTool, ReportGapTool, SayTool, SearchArchivedTicketsTool,
-    SearchTool, SendTool, ShellTool, ShowTabTool, SleepTool, StrayProcessesTool, VideoGenTool,
-    WorkspaceTool,
+    AgentsTool, AutomationsTool, ComputerTool, ConfigTool, CustomTool, DebugTool, EditTool,
+    FilesTool, HyperframesTool, ImageGenTool, McpTool, PhotocraftTool, ReportGapTool, SayTool,
+    SearchArchivedTicketsTool, SearchTool, ShellTool, ShowTabTool, SleepTool, StrayProcessesTool,
+    VideoGenTool, WorkspaceTool,
 };
 
 /// One tool the product can offer: the name the model calls and the factory that builds it.
@@ -42,16 +41,16 @@ pub enum ToolGrant {
     PathWorkspace,
     /// `read` under the general allowlist (pipeline roles).
     PathAllowlisted,
-    AnalyzeEngineer,
-    AnalyzeMaintainer,
-    AnalyzeManager,
-    /// `analyze`: both depths, `place`, cancellable.
-    AnalyzeAdmin,
-    AnalyzeGuest,
-    /// `send`: synchronous, the worker only.
-    SendEngineer,
-    /// `send`: asynchronous, every addressee.
-    SendAdmin,
+    /// `agents`: the Engineer's synchronous worker dispatch plus a research round.
+    AgentsEngineer,
+    /// `agents`: a research round only.
+    AgentsMaintainer,
+    /// `agents`: a research round plus the stop that ends one.
+    AgentsManager,
+    /// `agents`: every action, every addressee (the owner's Assistant).
+    AgentsAdmin,
+    /// `agents`: research, list, result and stop over the guest's own work.
+    AgentsGuest,
 }
 
 /// The registered tools, in registration order.
@@ -78,11 +77,8 @@ pub fn init_global() {
         fn add(name: &'static str, build: fn(ToolGrant) -> Box<dyn Tool>) {
             register(Registration { name, build });
         }
-        add("add_automation", |_| Box::new(AddAutomationTool));
-        add("list_automations", |_| Box::new(ListAutomationsTool));
-        add("remove_automation", |_| Box::new(RemoveAutomationTool));
-        add("analyze", build_analyze);
-        add("send", build_send);
+        add("automations", |_| Box::new(AutomationsTool::new()));
+        add("agents", build_agents);
         add("shell", build_shell);
         add("edit", build_edit);
         add("search", |_| Box::new(SearchTool));
@@ -90,7 +86,6 @@ pub fn init_global() {
         add("sleep", |_| Box::new(SleepTool));
         add("image_gen", |_| Box::new(ImageGenTool));
         add("video_gen", |_| Box::new(VideoGenTool));
-        add("document", build_document);
         add("hyperframes", build_hyperframes);
         add("photocraft", |_| Box::new(PhotocraftTool));
         add("files", |_| Box::new(FilesTool));
@@ -98,8 +93,8 @@ pub fn init_global() {
         add("custom", |_| Box::new(CustomTool::for_account()));
         add("computer", |_| Box::new(ComputerTool));
         add("show_tab", |_| Box::new(ShowTabTool));
-        add("mahbot_config", |_| Box::new(MahbotConfigTool));
-        add("mahbot_debug", |_| Box::new(MahbotDebugTool));
+        add("config", |_| Box::new(ConfigTool));
+        add("debug", |_| Box::new(DebugTool));
         add("workspace", |_| Box::new(WorkspaceTool));
         add("say", |_| Box::new(SayTool));
         add("search_archived_tickets", |_| {
@@ -128,11 +123,10 @@ pub fn build(name: &str, grant: ToolGrant) -> Option<Box<dyn Tool>> {
     Some(build(grant))
 }
 
-/// Every registered tool's name, in registration order. Read by the grant surface's built-in check
-/// ([`crate::agent::role::builtin_tool_names`]), which refuses an account grant naming any built-in
-/// outside [`crate::tools::custom::GRANTED_BUILTINS`], and by the two consistency tests
-/// ([`crate::tools::grants`]' classification of which tools write the tree, and this module's own
-/// order check).
+/// Every registered tool's name, in registration order. Read by
+/// [`crate::agent::role::builtin_tool_names`], which refuses an account grant naming any built-in
+/// outside [`crate::tools::custom::GRANTED_BUILTINS`], and by the grant surface's test that its
+/// classification covers the whole registry.
 pub(crate) fn names() -> Vec<&'static str> {
     init_global();
     REGISTRY
@@ -159,10 +153,6 @@ fn build_edit(grant: ToolGrant) -> Box<dyn Tool> {
     Box::new(tool)
 }
 
-fn build_document(grant: ToolGrant) -> Box<dyn Tool> {
-    Box::new(DocumentTool::new(path_access(grant)))
-}
-
 fn build_hyperframes(grant: ToolGrant) -> Box<dyn Tool> {
     Box::new(HyperframesTool::new(path_access(grant)))
 }
@@ -176,21 +166,13 @@ pub(crate) fn path_access(grant: ToolGrant) -> PathAccess {
     }
 }
 
-fn build_analyze(grant: ToolGrant) -> Box<dyn Tool> {
+fn build_agents(grant: ToolGrant) -> Box<dyn Tool> {
     let tool = match grant {
-        ToolGrant::AnalyzeEngineer => AnalyzeTool::engineer(),
-        ToolGrant::AnalyzeMaintainer => AnalyzeTool::maintainer(),
-        ToolGrant::AnalyzeManager => AnalyzeTool::manager(),
-        ToolGrant::AnalyzeAdmin => AnalyzeTool::admin(),
-        _ => AnalyzeTool::guest(),
-    };
-    Box::new(tool)
-}
-
-fn build_send(grant: ToolGrant) -> Box<dyn Tool> {
-    let tool = match grant {
-        ToolGrant::SendAdmin => SendTool::admin(Role::Assistant),
-        _ => SendTool::engineer(),
+        ToolGrant::AgentsEngineer => AgentsTool::engineer(),
+        ToolGrant::AgentsMaintainer => AgentsTool::maintainer(),
+        ToolGrant::AgentsManager => AgentsTool::manager(),
+        ToolGrant::AgentsAdmin => AgentsTool::admin(Role::Assistant),
+        _ => AgentsTool::guest(),
     };
     Box::new(tool)
 }

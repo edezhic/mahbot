@@ -1111,6 +1111,137 @@ pub fn register_running_agent(
     )
 }
 
+/// A running agent registered by [`register_running_agent`] and deregistered when the guard drops,
+/// so a panicking test never leaves its run in the shared registry for the next one to see.
+pub struct RunningAgent(String, u64);
+
+impl RunningAgent {
+    pub fn register(
+        agent_id: &str,
+        role: crate::Role,
+        ws: &crate::Workspace,
+        ticket: Option<&str>,
+        parent: Option<crate::agent::registry::ParentKey>,
+    ) -> Self {
+        Self(
+            agent_id.to_string(),
+            register_running_agent(agent_id, role, ws, ticket, parent),
+        )
+    }
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        crate::agent::registry::AGENT_REGISTRY.deregister(&self.0, self.1);
+    }
+}
+
+/// The envelope a dispatch of `role` hands to `conversation` in `workspace_name`, built as
+/// production builds it — a Manager's message or a launch addressed at the conversation — so the
+/// queued row's target is the conversation the record names, never the caller's own.
+fn dispatch_envelope(
+    role: crate::Role,
+    conversation: &str,
+    workspace_name: &str,
+) -> crate::agent::message_router::AgentJob {
+    let manager = role == crate::Role::Manager;
+    let mut job = crate::agent::message_router::admin_assistant_job(
+        "the dispatched work".to_string(),
+        if manager {
+            crate::agent::message_router::MessageKind::AgentMessage
+        } else {
+            crate::agent::message_router::MessageKind::UserMessage
+        },
+        None,
+    );
+    job.workspace_name = workspace_name.to_string();
+    job.role = role;
+    if !manager {
+        job.custom_role = Some(launch_at(role, conversation));
+    }
+    job
+}
+
+/// The launch a branch dispatch carries: addressed at `conversation`, its name and branch read off
+/// the address it names.
+fn launch_at(role: crate::Role, conversation: &str) -> crate::Launch {
+    use crate::address::AgentAddress;
+    let (name, identifier) = match AgentAddress::parse(conversation) {
+        Some(AgentAddress::CustomRole { name, identifier }) => (name, identifier),
+        Some(AgentAddress::CustomRoleRun { name, .. }) => (name, None),
+        Some(AgentAddress::WorkerBranch { branch }) => (String::new(), Some(branch)),
+        _ => (String::new(), None),
+    };
+    crate::Launch {
+        role,
+        name,
+        identifier,
+        prompt: String::new(),
+        tools: Vec::new(),
+        agent_id: conversation.to_string(),
+        reply_to: None,
+        chain: None,
+        extract: None,
+    }
+}
+
+/// A dispatched handover's record as production opens it — [`crate::jobs::open_handover_record`] over
+/// the dispatch's own envelope — settled with `state` unless it is still running. Returns that
+/// envelope, so a test queues the very row production queues ([`queue_handover`]).
+pub(crate) async fn seed_handover_record(
+    id: &str,
+    role: crate::Role,
+    conversation: &str,
+    workspace_name: &str,
+    state: crate::outcome::Outcome,
+) -> crate::agent::message_router::AgentJob {
+    let job = dispatch_envelope(role, conversation, workspace_name);
+    crate::jobs::open_handover_record(id, &job, conversation)
+        .await
+        .expect("open the handover record");
+    if state != crate::outcome::Outcome::Running {
+        crate::jobs::settle_record(id, state, None).await;
+    }
+    job
+}
+
+/// Queue a dispatch's handover envelope under its record's own id, as `hand_over` does. Returns the
+/// stamped envelope, so a caller can ask what a consumer asks of the queued copy.
+pub(crate) async fn queue_handover(
+    id: &str,
+    job: &crate::agent::message_router::AgentJob,
+) -> crate::agent::message_router::AgentJob {
+    let mut queued = job.clone();
+    crate::agent::message_router::persist_and_stamp(&mut queued, id.to_string())
+        .await
+        .expect("the queued handover");
+    queued
+}
+
+/// Seed a session's metadata row directly — `batch_append` is `session`-module private — so a
+/// conversation exists before any turn has run in it.
+pub(crate) async fn seed_session_metadata(
+    conn: &crate::db::Connection,
+    agent_id: &str,
+    role: &str,
+    workspace_name: &str,
+) {
+    conn.execute(
+        "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count, \
+         channel, user_name, workspace_name, role, created_at) \
+         VALUES (?1, ?2, 1, 0, 'gui', ?3, ?4, ?5, ?2)",
+        db::params![
+            agent_id,
+            crate::db::now(),
+            crate::users::ADMIN_USER_NAME,
+            workspace_name,
+            role
+        ],
+    )
+    .await
+    .expect("seed a session's metadata row");
+}
+
 /// Seed one session row directly: the store's `batch_append` is `session`-module private.
 pub(crate) async fn seed_session_row(
     conn: &crate::db::Connection,

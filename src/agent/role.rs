@@ -142,7 +142,7 @@ const UNTRANSCRIBED: (&str, &str) = ("{{untranscribed}}", crate::speech::UNTRANS
 pub(crate) const ASSISTANT_CAPABILITY_ASSETS: [(&str, &str); 3] = [
     (GATED_IMAGE_GEN, "role/assistant_image_gen.md"),
     (GATED_VIDEO_GEN, "role/assistant_video_gen.md"),
-    (GATED_ANALYZE, "role/assistant_analyze.md"),
+    (GATED_AGENTS, "role/assistant_agents.md"),
 ];
 
 impl Role {
@@ -223,12 +223,12 @@ impl Role {
 use crate::Tool;
 use crate::Workspace;
 use crate::config::CONFIG;
-use crate::tools::custom::{AccountTools, GATED_ANALYZE, GATED_IMAGE_GEN, GATED_VIDEO_GEN};
+use crate::tools::custom::{AccountTools, GATED_AGENTS, GATED_IMAGE_GEN, GATED_VIDEO_GEN};
 use crate::tools::registry::ToolGrant;
 use crate::tools::{
-    AddCommentTool, Addressee, AnalyzeDepth, AnalyzeTool, ChromeTool, CreateTicketTool, CustomTool,
-    GetTicketTool, ListTicketsTool, McpTool, ReadTool, ReferenceTool, SendTool, ShellMode,
-    UpdateTicketTool, WebSearchTool,
+    AddCommentTool, AgentsKind, AgentsTool, ChromeTool, CreateTicketTool, CustomTool,
+    GetTicketTool, ListTicketsTool, McpTool, ReadTool, ReferenceTool, ShellMode, UpdateTicketTool,
+    WebSearchTool,
 };
 
 /// Tools the admin Assistant holds that a custom role is never offered: `computer`, `say` and
@@ -333,17 +333,15 @@ impl Role {
         };
         let mut t: Vec<Box<dyn Tool>> = Vec::new();
         // `place` belongs to the admin's Assistant: a guest's round runs in its own workspace.
-        if account.holds(GATED_ANALYZE) {
+        if account.holds(GATED_AGENTS) {
             t.push(if is_admin {
-                Self::from_registry(GATED_ANALYZE, ToolGrant::AnalyzeAdmin)
+                Self::from_registry(GATED_AGENTS, ToolGrant::AgentsAdmin)
             } else {
-                Self::from_registry(GATED_ANALYZE, ToolGrant::AnalyzeGuest)
+                Self::from_registry(GATED_AGENTS, ToolGrant::AgentsGuest)
             });
         }
         t.extend([
-            Self::from_registry("add_automation", ToolGrant::Default),
-            Self::from_registry("list_automations", ToolGrant::Default),
-            Self::from_registry("remove_automation", ToolGrant::Default),
+            Self::from_registry("automations", ToolGrant::Default),
             Self::from_registry("edit", path),
             Self::from_registry("search", ToolGrant::Default),
             Self::from_registry("sleep", ToolGrant::Default),
@@ -356,9 +354,6 @@ impl Role {
             t.push(Self::from_registry(GATED_VIDEO_GEN, ToolGrant::Default));
         }
         t.extend([
-            // The document tool: outputs stay in the agent's workspace, input paths follow the
-            // access.
-            Self::from_registry("document", path),
             Self::from_registry("hyperframes", path),
             // PhotoCraft holds no path boundary, so it is built without one.
             Self::from_registry("photocraft", ToolGrant::Default),
@@ -377,9 +372,6 @@ impl Role {
         t.push(Self::read_tool(path, sessions));
         if is_admin {
             t.push(Self::from_registry("shell", ToolGrant::ShellFull));
-            // The worker and branch surface, the Manager/custom-role addressees, and the one-way
-            // handover to a guest's Assistant.
-            t.push(Self::from_registry("send", ToolGrant::SendAdmin));
             // The admin's session is trusted local, so the Assistant may observe/act on the GUI
             // beyond `is_admin`; macOS privacy grants belong to the daemon's terminal. A custom
             // role never holds it.
@@ -388,9 +380,9 @@ impl Role {
             // to anything that can run a command. The chrome tool never holds it, reaching guest
             // workspaces with no identity to refuse on.
             t.push(Self::from_registry("show_tab", ToolGrant::Default));
-            // The admin's settings surface: `mahbot_config` and the read-only DB query tool.
-            t.push(Self::from_registry("mahbot_config", ToolGrant::Default));
-            t.push(Self::from_registry("mahbot_debug", ToolGrant::Default));
+            // The admin's settings surface: `config` and the read-only DB query tool.
+            t.push(Self::from_registry("config", ToolGrant::Default));
+            t.push(Self::from_registry("debug", ToolGrant::Default));
             t.push(Self::from_registry("workspace", ToolGrant::Default));
             t.push(Self::from_registry("say", ToolGrant::Default));
         }
@@ -455,7 +447,7 @@ impl Role {
     /// operation is confined to it, except that archive search spans the installation and
     /// `get_ticket` opens a prefixed ID from any workspace. The admin flag widens the Assistant's
     /// set and drops the guest-only `files` and `report_gap`; every other role's set is
-    /// byte-identical. A guest's grants decide `analyze`, `image_gen` and `video_gen`;
+    /// byte-identical. A guest's grants decide `agents`, `image_gen` and `video_gen`;
     /// [`Tool::is_advertised`] drops what this machine cannot serve.
     #[must_use]
     pub(crate) fn tools(
@@ -467,8 +459,7 @@ impl Role {
         let mut tools: Vec<Box<dyn Tool>> = match self {
             Role::Engineer => {
                 let mut t = Self::full_core_tools(&chrome_sessions);
-                t.push(Self::from_registry("analyze", ToolGrant::AnalyzeEngineer));
-                t.push(Self::from_registry("send", ToolGrant::SendEngineer));
+                t.push(Self::from_registry("agents", ToolGrant::AgentsEngineer));
                 t
             }
             Role::Manager => {
@@ -480,7 +471,7 @@ impl Role {
                     Box::new(GetTicketTool::new(reporter, ws)),
                     Box::new(AddCommentTool::new(ws)),
                     Self::from_registry("search_archived_tickets", ToolGrant::Default),
-                    Self::from_registry("analyze", ToolGrant::AnalyzeManager),
+                    Self::from_registry("agents", ToolGrant::AgentsManager),
                     // The Manager often has nothing to say until a ticket advances or an async
                     // analysis lands.
                     Self::from_registry("sleep", ToolGrant::Default),
@@ -511,7 +502,7 @@ impl Role {
             }
             Role::Maintainer => {
                 let mut t = Self::inspector_core_tools(Some(ShellMode::ReadOnly), &chrome_sessions);
-                t.push(Self::from_registry("analyze", ToolGrant::AnalyzeMaintainer));
+                t.push(Self::from_registry("agents", ToolGrant::AgentsMaintainer));
                 t.push(Box::new(CreateTicketTool::new("maintainer", ws)));
                 t
             }
@@ -525,7 +516,7 @@ impl Role {
         // The reference entry point: every role's short descriptions point here. It is handed the
         // tools this machine serves, so a role is never told about a capability it cannot call.
         if self != Role::Custom {
-            // Only the admin Assistant's set holds `send`, so only its reference carries `extract`
+            // Only the admin Assistant's set holds `agents`, so only its reference carries `extract`
             // and `for` ([`Role::is_owner_assistant`]).
             let owner_arguments = account.is_admin() && self.is_owner_assistant();
             tools.push(Box::new(ReferenceTool::new(
@@ -541,8 +532,8 @@ impl Role {
     /// strength) minus [`CUSTOM_ROLE_WITHHELD_TOOLS`], as the record names them, plus the
     /// configured `web_search`, the granted dispatch tools with their kinds, the `custom`
     /// dispatcher holding the record's scripts, and the shared `reference`. An entry is `"tool"`
-    /// (its narrowest kind), `"tool:kind1,kind2"` or `"custom:<script>"`; `analyze` and `send` are
-    /// rebuilt from the grants, and an unparsable entry drops itself alone.
+    /// (its narrowest kind), `"tool:kind1,kind2"` or `"custom:<script>"`; `agents` is rebuilt from
+    /// the grants, and an unparsable entry drops itself alone.
     ///
     /// The dispatcher follows the record, not the folder: a deleted script still leaves `custom`
     /// held. The result is unfiltered — the caller applies `is_advertised()`.
@@ -586,18 +577,15 @@ impl Role {
                 continue;
             };
             match tool.as_str() {
-                "analyze" => tools.push(Box::new(AnalyzeTool::granted(
+                crate::tools::agents::NAME => tools.push(Box::new(AgentsTool::granted(
                     &kinds
                         .iter()
-                        .filter_map(|kind| AnalyzeDepth::parse(kind))
+                        .filter_map(|kind| AgentsKind::parse(kind))
                         .collect::<Vec<_>>(),
                 ))),
-                "send" => tools.push(Box::new(SendTool::granted(
-                    &kinds
-                        .iter()
-                        .filter_map(|kind| Addressee::parse(kind))
-                        .collect::<Vec<_>>(),
-                ))),
+                "automations" => {
+                    tools.push(Box::new(crate::tools::AutomationsTool::granted(kinds)));
+                }
                 _ => {}
             }
         }
@@ -673,7 +661,7 @@ mod tests {
             "computer",
             "say",
             "show_tab",
-            "mahbot_config",
+            "config",
             "workspace",
         ] {
             assert!(admin.contains(&name), "the admin holds `{name}`");
@@ -684,11 +672,8 @@ mod tests {
         }
         for absent in [
             // Acting on the calling session's own automations, or answering through its channel.
-            "add_automation",
-            "list_automations",
-            "remove_automation",
-            "send",
-            "analyze",
+            "automations",
+            "agents",
             CustomTool::NAME,
             ReferenceTool::NAME,
         ] {
@@ -704,6 +689,45 @@ mod tests {
             )),
             vec!["read"],
             "a custom role's checks are the tools its record grants, minus what cannot be a check"
+        );
+    }
+
+    /// The owner's Assistant serves exactly the surviving tree: one door per capability, the four
+    /// media tools included.
+    #[test]
+    fn the_owner_assistant_serves_the_surviving_tree() {
+        let ws = crate::workspace::test_ws("tree");
+        let mut names: Vec<&str> = Role::Assistant
+            .tools(&ws, &AccountTools::admin(), test_sessions())
+            .iter()
+            .map(|tool| tool.name())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "agents",
+                "automations",
+                "computer",
+                "config",
+                "custom",
+                "debug",
+                "edit",
+                "hyperframes",
+                "image_gen",
+                "mcp",
+                "photocraft",
+                "read",
+                "reference",
+                "say",
+                "search",
+                "shell",
+                "show_tab",
+                "sleep",
+                "video_gen",
+                "workspace",
+            ],
+            "`web_search` joins where a provider is configured"
         );
     }
 
@@ -786,8 +810,7 @@ mod tests {
             "report_gap",
             "custom",
             "sleep",
-            "add_automation",
-            "document",
+            "automations",
             "hyperframes",
             "photocraft",
         ] {
@@ -953,63 +976,63 @@ mod tests {
                     .cloned()
                     .unwrap_or_default()
             };
-        let deep = granted(&["analyze:deep"]);
-        let analyze = props(&deep, "analyze");
+        let deep = granted(&["agents:research:deep"]);
+        let research = props(&deep, "agents");
         assert!(
-            analyze.get("depth").is_none(),
-            "a one-depth analyze declares no choice: {analyze:?}"
+            research.get("depth").is_none(),
+            "a one-depth research round declares no choice: {research:?}"
         );
         assert!(
-            analyze.get("place").is_none(),
-            "the deep depth takes no folder: {analyze:?}"
+            research.get("place").is_none(),
+            "the deep depth takes no folder: {research:?}"
         );
-        let both = granted(&["analyze:quick,deep"]);
+        let both = granted(&["agents:research:quick,research:deep"]);
         assert_eq!(
-            props(&both, "analyze")["depth"]["enum"],
+            props(&both, "agents")["depth"]["enum"],
             serde_json::json!(["quick", "deep"])
         );
-        let workers = granted(&["send:worker,worker_branch"]);
-        let send = props(&workers, "send");
+        let workers = granted(&["agents:dispatch:worker,dispatch:worker_branch"]);
+        let agents = props(&workers, "agents");
         assert_eq!(
-            send["addressee"]["enum"],
+            agents["addressee"]["enum"],
             serde_json::json!(["worker", "worker_branch"]),
-            "only the granted addressees are offered: {send:?}"
+            "only the granted addressees are offered: {agents:?}"
         );
         assert!(
-            !send.contains_key("name"),
-            "no `role` kind, no `name`: {send:?}"
+            !agents.contains_key("name"),
+            "no `role` kind, no `name`: {agents:?}"
         );
         assert!(
-            send.contains_key("branch"),
-            "`worker_branch` takes a branch name: {send:?}"
+            agents.contains_key("branch"),
+            "`worker_branch` takes a branch name: {agents:?}"
         );
-        let branch_only = granted(&["send:worker_branch"]);
-        let send = props(&branch_only, "send");
+        let branch_only = granted(&["agents:dispatch:worker_branch"]);
+        let agents = props(&branch_only, "agents");
         assert_eq!(
-            send["addressee"]["enum"],
+            agents["addressee"]["enum"],
             serde_json::json!(["worker_branch"]),
-            "a worker_branch-only holder declares the choice it holds: {send:?}"
+            "a worker_branch-only holder declares the choice it holds: {agents:?}"
         );
         assert!(
-            send.contains_key("branch"),
-            "a worker_branch holder requires its branch — the continuing kind does \
-             not imply the single run: {send:?}"
+            agents.contains_key("branch"),
+            "a worker_branch holder takes its branch — the continuing kind does \
+             not imply the single run: {agents:?}"
         );
-        let manager = granted(&["send:manager"]);
-        let send = props(&manager, "send");
+        let manager = granted(&["agents:dispatch:manager"]);
+        let agents = props(&manager, "agents");
         assert_eq!(
-            send["addressee"]["enum"],
+            agents["addressee"]["enum"],
             serde_json::json!(["manager"]),
-            "a manager-only holder declares the choice it holds: {send:?}"
+            "a manager-only holder declares the choice it holds: {agents:?}"
         );
         assert!(
-            send.get("place").is_some(),
-            "a manager-only send requires its project: {send:?}"
+            agents.get("place").is_some(),
+            "a manager-only dispatch requires its project: {agents:?}"
         );
-        let bare = granted(&["send"]);
+        let bare = granted(&["agents"]);
         assert_eq!(
-            props(&bare, "send")["addressee"]["enum"],
-            serde_json::json!(["worker"]),
+            props(&bare, "agents")["action"]["enum"],
+            serde_json::json!(["research"]),
             "a bare entry is the narrowest kind, declared and required like any other"
         );
     }
@@ -1019,17 +1042,17 @@ mod tests {
         // The Assistant toolset must differ by whether the triggering account is the admin: a
         // guest's has no shell/send/computer, the admin's does.
         let ws = crate::workspace::test_ws("test");
-        // The guest holds `analyze` when granted, so the `place` comparison is between the two
+        // The guest holds `agents` when granted, so the `place` comparison is between the two
         // variants.
         let guest = crate::Role::Assistant.tools(
             &ws,
-            &AccountTools::new(false, vec!["analyze".to_string()]),
+            &AccountTools::new(false, vec!["agents".to_string()]),
             test_sessions(),
         );
         let admin = crate::Role::Assistant.tools(&ws, &AccountTools::admin(), test_sessions());
 
         // `computer` is admin-only wherever the platform can serve it.
-        for &name in &["shell", "send", "computer"] {
+        for &name in &["shell", "computer"] {
             assert!(
                 !guest.iter().any(|t| t.name() == name),
                 "a guest's Assistant toolset must not contain '{name}'"
@@ -1039,6 +1062,11 @@ mod tests {
                 "the admin's Assistant toolset must contain '{name}'"
             );
         }
+        // `agents` is the one dispatch surface: both Assistants hold it when granted.
+        assert!(
+            guest.iter().any(|t| t.name() == "agents"),
+            "a guest granted `agents` holds the research and watch actions"
+        );
         // `files` is the guest's alone: the admin's Assistant moves files with its shell.
         assert!(
             guest.iter().any(|t| t.name() == "files"),
@@ -1048,8 +1076,8 @@ mod tests {
             !admin.iter().any(|t| t.name() == "files"),
             "the admin's Assistant must not advertise `files` — its shell already moves files"
         );
-        // The `place` argument is the admin's alone: the admin's `analyze` and `send` advertise it,
-        // the guest's does not.
+        // The `place` argument is the admin's alone: the admin's `agents` advertises it, the
+        // guest's does not.
         let advertises_place = |tools: &[Box<dyn Tool>], name: &str| {
             tools.iter().find(|t| t.name() == name).is_some_and(|t| {
                 t.parameters_schema()["properties"]
@@ -1058,16 +1086,12 @@ mod tests {
             })
         };
         assert!(
-            advertises_place(&admin, "analyze"),
-            "the admin's Assistant analyze must advertise `place`"
+            advertises_place(&admin, "agents"),
+            "the admin's Assistant must advertise `place` on `agents`"
         );
         assert!(
-            advertises_place(&admin, "send"),
-            "the admin's Assistant send must advertise `place`"
-        );
-        assert!(
-            !advertises_place(&guest, "analyze"),
-            "a guest's Assistant analyze must not advertise `place`"
+            !advertises_place(&guest, "agents"),
+            "a guest's Assistant must not advertise `place`"
         );
     }
 
@@ -1092,12 +1116,11 @@ mod tests {
 
         let ws = crate::workspace::test_ws("test");
         let rules: Vec<Rule> = vec![
-            ("mahbot_config", admin_assistant),
-            ("mahbot_debug", admin_assistant),
+            ("config", admin_assistant),
+            ("debug", admin_assistant),
             ("workspace", admin_assistant),
             ("computer", admin_assistant),
             ("custom", any_assistant),
-            ("document", any_assistant),
             // PhotoCraft holds no path boundary, so its access rule is the whole gate: every
             // Assistant and no pipeline role.
             ("photocraft", any_assistant),
@@ -1140,5 +1163,27 @@ mod tests {
             Role::custom_role_tool_catalog().contains(&"photocraft"),
             "a custom role's base must hold `photocraft`"
         );
+        // `edit` reaches the writing roles: both Assistants and the Engineer/Worker core sets.
+        for role in Role::iter() {
+            for is_admin in [false, true] {
+                let holds = role
+                    .tools(
+                        &ws,
+                        &AccountTools::new(is_admin, Vec::new()),
+                        test_sessions(),
+                    )
+                    .iter()
+                    .any(|t| t.name() == "edit");
+                assert_eq!(
+                    holds,
+                    matches!(
+                        role,
+                        crate::Role::Assistant | crate::Role::Engineer | crate::Role::Worker
+                    ),
+                    "{} `edit` availability",
+                    role.as_str()
+                );
+            }
+        }
     }
 }

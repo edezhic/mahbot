@@ -167,11 +167,11 @@ pub(crate) fn tool_output_dir() -> Option<std::path::PathBuf> {
 tokio::task_local! {
     pub(crate) static CURRENT_TOOL_USER_NAME: String;
     pub(crate) static CURRENT_TOOL_CHANNEL: String;
-    /// Whether THIS call is the command line's own — `mahbot send …` in the instance with no agent
-    /// session behind it. Set ONLY by [`crate::cli::instance`]; never inferred from values a call
-    /// carries, since other executors carry the same ones.
+    /// Whether THIS call is the command line's own — `mahbot agents dispatch …` in the instance
+    /// with no agent session behind it. Set ONLY by [`crate::cli::instance`]; never inferred from
+    /// values a call carries, since other executors carry the same ones.
     pub(crate) static CURRENT_TOOL_COMMAND_LINE: bool;
-    /// The caller's DIRECT PARENT INVOCATION key, so tools that spawn sub-agents (`send`) land in
+    /// The caller's DIRECT PARENT INVOCATION key, so tools that spawn sub-agents (`agents`) land in
     /// the caller's Running Agents group. `None` = workspace singleton.
     pub(crate) static CURRENT_TOOL_PARENT_KEY: Option<crate::agent::registry::ParentKey>;
     pub(crate) static CURRENT_TOOL_PARENT_LABEL: Option<String>;
@@ -529,6 +529,7 @@ impl Agent {
             user_name,
             channel,
             incoming_rx: None,
+            note_inbox: None,
             provider: crate::providers::selection::ProviderSelection::default(),
             round_ts: None,
             first_call_notify: None,
@@ -559,10 +560,85 @@ impl Drop for Agent {
     }
 }
 
+/// Why a dangling call is settled rather than re-executed, or `None` when re-running it is safe.
+///
+/// A retired tool name is settled under its new home. So is a call whose re-run would duplicate
+/// work the product cannot take back: a dispatch (the async ones have no durable round to resume),
+/// a research round (acknowledged only after its round is durable), a note (it would arrive twice),
+/// a document action (the same file would be produced twice) and an automation being armed.
+fn settle_instead_of_rerun(name: &str, args: &serde_json::Value) -> Option<String> {
+    let replacement = match name {
+        "send" => Some("agents"),
+        // Page drawing moved to `read`, which has no action; every other `document` action writes.
+        "document" => Some(
+            if args.get("action").and_then(serde_json::Value::as_str) == Some("render") {
+                "read"
+            } else {
+                "edit"
+            },
+        ),
+        "add_automation" | "list_automations" | "remove_automation" => Some("automations"),
+        "mahbot_config" => Some("config"),
+        "mahbot_debug" => Some("debug"),
+        _ => None,
+    };
+    if let Some(replacement) = replacement {
+        return Some(format!(
+            "`{name}` no longer exists — it is `{replacement}` now; this recorded call was \
+             settled, not run again"
+        ));
+    }
+    let action = args.get("action").and_then(serde_json::Value::as_str);
+    match (name, action) {
+        ("agents", Some("research")) => Some(
+            "This research round was interrupted and settled rather than run again, so its \
+             findings may never arrive; dispatch it again if it is still needed."
+                .to_string(),
+        ),
+        ("agents", Some("dispatch")) => Some(
+            "This dispatch was interrupted and settled rather than run again, so its answer may \
+             never arrive; dispatch it again if it is still needed."
+                .to_string(),
+        ),
+        ("agents", Some("message")) => Some(
+            "This note was interrupted and settled rather than run again, so it may not have \
+             reached its agent; send it again if it is still needed."
+                .to_string(),
+        ),
+        ("edit", _) => Some(
+            "This edit was interrupted and settled rather than run again, so the file may be \
+             unchanged or already written; read it before repeating the edit."
+                .to_string(),
+        ),
+        ("automations", Some("add")) => Some(
+            "This automation was interrupted and settled rather than run again, so it may not be \
+             armed; list your automations before arming it again."
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
 /// Render a board ticket comment as a user-visible message, shared by live delivery and the resume
 /// catch-up.
 fn format_comment_message(user_name: &str, content: &str) -> String {
     format!("[Comment from {user_name} on ticket]: {content}")
+}
+
+/// Render a note another agent sent into this conversation, so the model reads it as what it is —
+/// a note from a named agent, not a request from the user. Shared by the mid-turn drain, the
+/// branch's next turn and a branch a note starts ([`crate::launch::note`]), so one note reads the
+/// same wherever it lands.
+pub(crate) fn format_note_message(sender: &str, content: &str) -> String {
+    // The asset is a sentence, not a document: its trailing newline is the file's, not the note's.
+    let frame = crate::prompt::load_prompt("agent_note.md");
+    // Masked like a ticket comment's text: a note is written by another agent, and a control token
+    // in it must not reach the receiving model's framing.
+    let content = crate::util::control_token::neutralize(content);
+    crate::prompt::substitute(
+        frame.trim_end(),
+        &[("{{sender}}", sender), ("{{content}}", content.as_ref())],
+    )
 }
 
 /// What a run records when a workspace pause cut it short: one sentence for every record that
@@ -733,8 +809,8 @@ impl Agent {
         // The freeze, read live at the one point every run it stops passes: a pause that landed
         // after this run was decided stops it here, before the work starts. The pause is wider than
         // the folder's hold — it stops every round on a ticket, the reading analysis and
-        // verification stages included, while a discovery pass, the `analyze` tool's rounds and a
-        // research run's analysts run on.
+        // verification stages included, while a discovery pass, a research round and a research
+        // run's analysts run on.
         //
         // A pause that cannot be read is no pause at all: nothing would lift it, so it is the fault
         // it is.
@@ -967,9 +1043,9 @@ impl Agent {
                         }
                     }
                 } else if call.name == "analyze" {
-                    // `analyze` is acknowledged only after its round is durable, so a call left
-                    // dangling was never acknowledged: it is settled with a note and never
-                    // dispatched again.
+                    // A recorded `analyze` call is acknowledged only after its round is durable, so
+                    // a call left dangling was never acknowledged: it is settled with a note and
+                    // never dispatched again.
                     let cancel = crate::tools::analyze::is_cancel_call(&call.arguments);
                     resumed_content = Some(if cancel {
                         "This analyze cancel was interrupted before it ran — the round it named \
@@ -1010,6 +1086,17 @@ impl Agent {
                     Self::failure_outcome(&call.name, &call.arguments, reason)
                         .0
                         .output
+                } else if let Some(reason) = settle_instead_of_rerun(&call.name, &call.arguments) {
+                    // A call that must never run twice is settled, never re-executed: nothing is
+                    // dispatched twice and no document is produced twice.
+                    self.push_tool_call_record(
+                        call.name.clone(),
+                        &call.arguments,
+                        0,
+                        false,
+                        Some(reason.clone()),
+                    );
+                    reason
                 } else {
                     let outcome = self
                         .in_tool_context(async {
@@ -1232,7 +1319,10 @@ impl Agent {
     ) -> Vec<Option<ToolExecutionOutcome>> {
         let side_flags: Vec<bool> = tool_calls
             .iter()
-            .map(|call| find_tool(&self.tools, &call.name).is_none_or(super::Tool::side_effects))
+            .map(|call| {
+                find_tool(&self.tools, &call.name)
+                    .is_none_or(|tool| tool.side_effects(&call.arguments))
+            })
             .collect();
 
         let mut outcomes: Vec<Option<ToolExecutionOutcome>> = Vec::with_capacity(tool_calls.len());
@@ -1924,29 +2014,40 @@ impl Agent {
         Ok(())
     }
 
-    /// Drain routed messages (ticket comments) into the session history, at the start of each tool
-    /// round before the LLM call. Persisted AND pushed to memory so they survive a crash.
+    /// Drain the messages routed into this run — ticket comments from its inbox, and the notes the
+    /// router pushed for it — into the session history, at the start of each tool round before the
+    /// LLM call. Persisted AND pushed to memory so they survive a crash.
     async fn drain_incoming_messages(&mut self) {
-        let Some(rx) = &mut self.incoming_rx else {
-            return;
-        };
-
         let mut messages = Vec::new();
-        loop {
-            match rx.try_recv() {
-                Ok(job) => {
-                    let content = match job.kind {
-                        crate::agent::message_router::MessageKind::TicketComment => {
-                            format_comment_message(&job.user_name, &job.content)
-                        }
-                        _ => job.content,
-                    };
-                    messages.push(crate::session::user_msg_with_ts(&content, None));
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    self.incoming_rx = None;
-                    break;
+        // A note the router pushed into this conversation's inbox: injected here, at the next step,
+        // in arrival order.
+        if let Some(inbox) = &self.note_inbox {
+            let pending: Vec<crate::agent::message_router::AgentJob> =
+                std::mem::take(&mut *inbox.pending.lock().unwrap_poison());
+            messages.extend(
+                pending
+                    .into_iter()
+                    .map(|job| crate::session::user_msg_with_ts(&job.content, None)),
+            );
+        }
+        if let Some(rx) = &mut self.incoming_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(job) => {
+                        // A note is already framed as a note from its sender by the router.
+                        let content = match job.kind {
+                            crate::agent::message_router::MessageKind::TicketComment => {
+                                format_comment_message(&job.user_name, &job.content)
+                            }
+                            _ => job.content,
+                        };
+                        messages.push(crate::session::user_msg_with_ts(&content, None));
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        self.incoming_rx = None;
+                        break;
+                    }
                 }
             }
         }
@@ -2498,6 +2599,9 @@ pub(crate) async fn run_agent(
     let _router_guard = incoming_rx
         .is_some()
         .then(|| UnregisterOnDrop(agent_id.clone()));
+    // A conversation whose turns run under a consumer loop has no inbox of its own: the router
+    // pushes a note into this inbox, which every tool round drains.
+    let note_inbox = crate::agent::message_router::note_buffer(&agent_id);
     // The account's grant list decides which of the gated built-in tools a guest holds.
     let account = if role == crate::Role::Assistant {
         AccountTools::of(&user_name).await
@@ -2506,6 +2610,7 @@ pub(crate) async fn run_agent(
     };
     let mut agent = Agent::new(agent_id, role, ws, work, user_name, channel, account, run);
     agent.incoming_rx = incoming_rx;
+    agent.note_inbox = note_inbox;
     if let Some(round) = round {
         agent.round_ts = Some(round.round_ts);
         agent.first_call_notify = round.first_call_notify;
@@ -2764,6 +2869,7 @@ mod tests {
             user_name: String::new(),
             channel: String::new(),
             incoming_rx: None,
+            note_inbox: None,
             provider: crate::providers::selection::ProviderSelection::default(),
             round_ts: None,
             first_call_notify: None,
@@ -2995,6 +3101,26 @@ mod tests {
         );
     }
 
+    /// A note reads as a note from a named agent, so a model never mistakes one for a request from
+    /// the user — the framing every delivery path shares.
+    #[test]
+    fn a_note_is_framed_as_a_note_from_its_sender() {
+        let note = format_note_message("analyst", "the ticket was re-scoped");
+        assert_eq!(
+            note, "[Note from analyst]: the ticket was re-scoped",
+            "one sentence, one shape: sender then content"
+        );
+        // Two senders are two notes, and the same text twice stays two notes.
+        assert_ne!(
+            note,
+            format_note_message("reviewer", "the ticket was re-scoped")
+        );
+        assert_eq!(
+            note,
+            format_note_message("analyst", "the ticket was re-scoped")
+        );
+    }
+
     #[tokio::test]
     async fn test_drain_incoming_messages_injects_the_job_as_a_user_message() {
         crate::util::test::init_management_test_stores().await;
@@ -3014,6 +3140,15 @@ mod tests {
                 "user",
                 "Hello agent",
                 None,
+            ),
+            (
+                "_test_drain_agent_note",
+                crate::agent::message_router::MessageKind::AgentNote,
+                crate::Role::Engineer,
+                // A note's sender rides in its own framing, which the router applies once.
+                "",
+                "[Note from analyst]: The ticket was re-scoped to the CLI",
+                Some("[Note from analyst]"),
             ),
         ];
         for (agent_id, kind, role, user_name, content, prefix) in cases {
@@ -3064,6 +3199,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A note the router pushed into the running turn's buffer is injected at the next step,
+    /// exactly like a ticket comment, and the buffer is left empty for the round after.
+    #[tokio::test]
+    async fn test_drain_injects_a_buffered_note_at_the_next_step() {
+        crate::util::test::init_management_test_stores().await;
+        let mut agent = make_agent(vec![]);
+        agent.agent_id = "_test_buffered_note".into();
+        let inbox = std::sync::Arc::new(crate::agent::message_router::NoteInbox::default());
+        inbox
+            .pending
+            .lock()
+            .unwrap_poison()
+            .push(crate::agent::message_router::AgentJob {
+                content: crate::agent::format_note_message("analyst", "the ticket was re-scoped"),
+                workspace_name: "test_ws".to_string(),
+                user_name: String::new(),
+                channel: String::new(),
+                kind: crate::agent::message_router::MessageKind::AgentNote,
+                role: crate::Role::Worker,
+                reply_target: None,
+                pending_job_id: None,
+                pause_notice_id: None,
+                originating_workspace: None,
+                custom_role: None,
+                reply_to_custom: None,
+                urgent: false,
+                extract: None,
+                suppressed: false,
+            });
+        agent.note_inbox = Some(std::sync::Arc::clone(&inbox));
+
+        agent.drain_incoming_messages().await;
+
+        let history = agent.session.history();
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content.contains("[Note from analyst]")),
+            "the note is a user message in the conversation"
+        );
+        assert!(
+            inbox.pending.lock().unwrap_poison().is_empty(),
+            "the inbox is drained by the round that read it"
+        );
     }
 
     async fn make_inject_agent(
@@ -4446,7 +4627,7 @@ mod tests {
             serde_json::json!({})
         }
 
-        fn side_effects(&self) -> bool {
+        fn side_effects(&self, _args: &serde_json::Value) -> bool {
             false
         }
 

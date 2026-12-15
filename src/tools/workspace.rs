@@ -2,8 +2,8 @@
 //! pause/resume, maintenance, rediscovery, diagnostics commands, profile, `use`, board, ticket and
 //! comment.
 //!
-//! Action and field detail lives in the `reference` action ([`crate::settings::reference`], the
-//! text `mahbot config reference` prints).
+//! Action and field detail lives in the `reference` action
+//! ([`crate::settings::workspace_reference`], the text `mahbot workspace reference` prints).
 use anyhow::anyhow;
 use async_trait::async_trait;
 use serde_json::json;
@@ -62,19 +62,18 @@ const ACTIONS: [&str; 19] = [
     "comment",
 ];
 
-/// The profile fields' descriptions, shared by the `workspace` and `config` schemas so one setting
-/// has one text.
-pub(crate) fn stage_field() -> String {
+/// The profile fields' descriptions, one text per setting.
+fn stage_field() -> String {
     format!(
         "The stage whose staffing changes: {} — passed with `role` or `criteria`.",
         Slot::staffable_words()
     )
 }
-pub(crate) const ROLE_FIELD: &str = "Who staffs the stage: `builtin` for the shipped role, \
-                                     `none` to drop the reviewer, or one of your custom roles by \
-                                     name.";
-pub(crate) const CRITERIA_FIELD: &str = "The criteria the reviewer or tester judges by — \
-                                         replaces the shipped list; empty restores it.";
+const ROLE_FIELD: &str = "Who staffs the stage: `builtin` for the shipped role, \
+                          `none` to drop the reviewer, or one of your custom roles by \
+                          name.";
+const CRITERIA_FIELD: &str = "The criteria the reviewer or tester judges by — \
+                              replaces the shipped list; empty restores it.";
 
 fn build_schema() -> serde_json::Value {
     let fields = json!({
@@ -194,7 +193,7 @@ impl WorkspaceTool {
         // silently ignored — a misspelled `workspace` would otherwise act on the whole fleet.
         super::refuse_unknown_fields(schema(), &args, super::REFERENCE_ACTION_HINT)?;
         match super::get_str(&args, "action")? {
-            "reference" => Ok(ToolAnswer::done(crate::settings::reference())),
+            "reference" => Ok(ToolAnswer::done(crate::settings::workspace_reference())),
             "list" => Ok(ToolAnswer::done(
                 list_workspaces(super::get_opt_str_strict(&args, "workspace")?).await?,
             )),
@@ -391,7 +390,7 @@ async fn add_workspace(args: &serde_json::Value) -> anyhow::Result<ToolAnswer> {
              The workspace is being picked up — if the model provider is configured its first \
              discovery pass will start shortly. Its pipeline does not run until you confirm its \
              profile, which is the profile as shipped unless you edit it first: confirm it with \
-             the `workspace` tool's `confirm_profile` action (or the `config` tool's)."
+             the `workspace` tool's `confirm_profile` action."
         ))),
         Err(e) => Ok(ToolAnswer::partial(format!(
             "Added managed workspace '{name}' at {path}, but making it your active workspace \
@@ -551,8 +550,7 @@ pub(crate) async fn show_profile(name: &str) -> anyhow::Result<String> {
             let _ = writeln!(
                 out,
                 "- status: waiting for confirmation — the pipeline does not run until the \
-                 profile is confirmed; the `confirm_profile` action (here, or on the `config` \
-                 tool) accepts it"
+                 profile is confirmed; the `confirm_profile` action accepts it"
             );
         }
         ProfileState::Invalid(error) => {

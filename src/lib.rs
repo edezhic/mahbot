@@ -22,7 +22,7 @@ pub(crate) mod custom_role;
 pub mod jobs;
 // Branch lifecycle for custom roles and worker branches.
 pub(crate) mod launch;
-// `send`'s extract schema: the answer returns as JSON matching it.
+// The `dispatch` extract schema: the answer returns as JSON matching it.
 pub(crate) mod extract;
 // `mahbot ask`: one conversation, one answer, from the command line.
 pub(crate) mod ask;
@@ -181,7 +181,7 @@ pub mod temp;
 // Who is at the computer right now: the machine-wide active/absent state and its input reader.
 pub(crate) mod user_activity;
 
-// The cancel action behind the `analyze` tool, confined to the caller's own runs.
+// The cancel behind a research round, confined to the caller's own runs.
 pub(crate) mod analyze_cancel;
 // Stopping a research run on request, and settling runs cancelled earlier.
 pub(crate) mod research_cancel;
@@ -315,9 +315,9 @@ pub struct Workspace {
     /// A strict freeze: no stage advances and every round stops at its next LLM round boundary
     /// until manual resume (nothing in flight is cancelled). Set on technical failures and by a
     /// `mahbot paused` launch. The Manager's triage is exempt so the notice explaining the pause
-    /// still lands. Reading outside a ticket — a discovery pass, the `analyze` tool, a research
-    /// run — is outside it: the workspace's `status`, not this flag, holds the pipeline out until
-    /// the first discovery has run.
+    /// still lands. Reading outside a ticket — a discovery pass, a research round — is outside it:
+    /// the workspace's `status`, not this flag, holds the pipeline out until the first discovery
+    /// has run.
     pub paused: bool,
     /// RFC 3339 timestamp of the last completed maintainer run; `None` means never.
     pub maintainer_last_run_at: Option<String>,
@@ -560,7 +560,7 @@ impl Role {
         launch.map_or(self, |launch| launch.role)
     }
 
-    /// The owner's own assistant: the one role whose toolset, with admin rights, holds `send` and
+    /// The owner's own assistant: the one role whose toolset, with admin rights, holds `agents` and
     /// its `for`/`extract` arguments. [`crate::tools::send`] and [`Self::tools`] both ask this.
     #[must_use]
     pub(crate) fn is_owner_assistant(self) -> bool {
@@ -631,6 +631,10 @@ pub struct Agent {
     /// session history.
     pub(crate) incoming_rx:
         Option<tokio::sync::mpsc::UnboundedReceiver<crate::agent::message_router::AgentJob>>,
+    /// The conversation's note inbox: a note pushed here by the router is injected before the next
+    /// model call, exactly like a ticket comment. `None` for a run whose registration carries its
+    /// own inbox ([`Self::incoming_rx`]).
+    pub(crate) note_inbox: Option<std::sync::Arc<crate::agent::message_router::NoteInbox>>,
     /// Round-fixed timestamp for the first user message, so parallel members send byte-identical
     /// task messages.
     pub(crate) round_ts: Option<String>,
@@ -938,10 +942,11 @@ pub trait Tool: Send + Sync {
         }
     }
 
-    /// Whether this tool's side effects would conflict with parallel execution. `true` by default;
+    /// Whether this call's side effects would conflict with parallel execution. `true` by default;
     /// `false` only when a sibling can neither change what this call observes nor target what it
-    /// writes.
-    fn side_effects(&self) -> bool {
+    /// writes. The arguments are the call's, so one tool can be read-only in some actions and a
+    /// writer in others.
+    fn side_effects(&self, _args: &serde_json::Value) -> bool {
         true
     }
 

@@ -107,7 +107,7 @@ pub(crate) fn store_names() -> Vec<&'static str> {
     names
 }
 
-/// Every accepted `--db` selector (the CLI argument and the `mahbot_debug` tool's `db`):
+/// Every accepted `--db` selector (the CLI argument and the `debug` tool's `db`):
 /// [`store_names`] plus the physical [`CONSOLIDATED_DB_NAME`]. The single derivation, so the
 /// validator, CLI usage text and tool schema cannot drift.
 pub(crate) fn debug_db_names() -> Vec<&'static str> {

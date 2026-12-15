@@ -848,8 +848,8 @@ fn own_work_groups(agents: &[crate::agent::registry::AgentHandle], ws: &Workspac
 }
 
 /// What a paused workspace does to the work in it: one clause, so a launch, a chain step and a run
-/// the freeze stopped all say the same thing. Reading outside a ticket (a discovery pass, the
-/// `analyze` tool, research analysts) runs in a paused workspace.
+/// the freeze stopped all say the same thing. Reading outside a ticket (a discovery pass, research
+/// analysts) runs in a paused workspace.
 pub(crate) const PAUSED_REFUSAL: &str =
     "is paused — ticket rounds, launches and chain steps wait here until it is resumed";
 

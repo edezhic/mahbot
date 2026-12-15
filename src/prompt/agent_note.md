@@ -1,0 +1,1 @@
+[Note from {{sender}}]: {{content}}

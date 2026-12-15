@@ -747,6 +747,8 @@ pub struct Dashboard {
     pending_stop: Option<running::StopTarget>,
     /// Expanded cards, keyed by (agent_id, generation) so a recycled id inherits no stale entry.
     running_expanded: HashSet<(String, u64)>,
+    /// The dispatched jobs the running-agents page lists, with their latest recorded action.
+    running_jobs: Vec<crate::jobs::ActiveJob>,
     logs_state: logs::LogsState,
     board_state: board::BoardState,
     sessions_state: sessions::SessionsState,
@@ -789,6 +791,7 @@ impl Dashboard {
             provider_picker: None,
             pending_stop: None,
             running_expanded: HashSet::new(),
+            running_jobs: Vec::new(),
             logs_state: logs::LogsState::new(),
             board_state: board::BoardState::new(),
             sessions_state: sessions::SessionsState::new(),
@@ -1023,8 +1026,9 @@ impl Dashboard {
             editor::EditorMessage::PageVisibilityChanged(self.page == Page::Editor),
         ));
         let refresh = match page {
-            // These three need no refresh: Logs keeps its own state, Editor receives
-            // WorkspaceSelected, Running Agents reads the registries.
+            // These three need no refresh on entry: Logs keeps its own state, Editor receives
+            // WorkspaceSelected, and Running Agents reads the registries live and re-reads its
+            // dispatched-job records on its own clock.
             Page::Logs | Page::Editor | Page::RunningAgents => Task::none(),
             Page::Home => {
                 let snap = iced::widget::operation::snap_to_end::<Message>(home::CHAT_SCROLL_ID);
@@ -1291,15 +1295,25 @@ impl Dashboard {
                 };
                 match target {
                     // Fire the run's signal and stop its agents, silently: only the GUI gets a
-                    // toast.
+                    // toast. What the sweep actually did is what the toast says.
                     running::StopTarget::Research(run_key) => Task::perform(
-                        async move { crate::research_cancel::cancel_research_run(&run_key).await },
-                        |()| {
-                            Message::RunningAgents(running::RunningMessage::StopFinished(Ok(
-                                "Research run cancelled — agents stopped; the run's temporary \
-                                 traces are being removed."
-                                    .to_string(),
-                            )))
+                        async move {
+                            Ok(
+                                match crate::research_cancel::cancel_research_run(&run_key).await {
+                                    crate::research_cancel::ResearchStop::SweepFailed => {
+                                        "Research run cancelled — its rows could not be swept and \
+                                         stay for the boot resume."
+                                    }
+                                    _ => {
+                                        "Research run cancelled — agents stopped; the run's \
+                                         temporary traces are being removed."
+                                    }
+                                }
+                                .to_string(),
+                            )
+                        },
+                        |result| {
+                            Message::RunningAgents(running::RunningMessage::StopFinished(result))
                         },
                     ),
                     // Stopping a chain: cancel the running step, drop the chain's rows, deliver
@@ -1346,6 +1360,17 @@ impl Dashboard {
                 Ok(text) => self.push_toast_msg(&ToastMessage::SuccessMsg(text)),
                 Err(text) => self.push_toast_msg(&ToastMessage::Error(text)),
             },
+            // The one list `agents` `list` prints, read on the page's own clock: the record of
+            // dispatched jobs is not in a live registry, so it cannot arrive by broadcast.
+            running::RunningMessage::Tick => Task::perform(crate::jobs::active_jobs(&[]), |jobs| {
+                Message::RunningAgents(running::RunningMessage::Jobs(
+                    jobs.map(|listed| listed.jobs).unwrap_or_default(),
+                ))
+            }),
+            running::RunningMessage::Jobs(jobs) => {
+                self.running_jobs = jobs;
+                Task::none()
+            }
             running::RunningMessage::ToggleAgentExpanded {
                 agent_id,
                 generation,
@@ -2232,6 +2257,7 @@ impl Dashboard {
                 &self.workspaces,
                 self.pending_stop.as_ref(),
                 &self.running_expanded,
+                &self.running_jobs,
             ),
         };
 
@@ -2593,6 +2619,10 @@ impl Dashboard {
             match self.page {
                 Page::Automations => iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL)
                     .map(|_| Message::Automations(automations::AutomationsMessage::Tick)),
+                // The dispatched jobs are records, not live registry entries: the page re-reads
+                // them on the same clock.
+                Page::RunningAgents => iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL)
+                    .map(|_| Message::RunningAgents(running::RunningMessage::Tick)),
                 Page::Settings => {
                     iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL).map(|_| {
                         Message::Settings(settings::SettingsMessage::CustomToolsMsg(

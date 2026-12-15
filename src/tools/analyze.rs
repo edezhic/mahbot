@@ -4,7 +4,7 @@
 //! Dispatch-only and always asynchronous: analysts are read-only, and every call returns an
 //! acknowledgement while its result arrives later as an `<analyze-tool-result>` message in the
 //! dispatching session. A session that waits for its rounds holds its answer until they arrive.
-//! Cancel dispatches nothing — it deletes the named round's rows.
+//! There is no cancel action: a round is ended through the `agents` tool's `stop`.
 //!
 //! A holder with both depths declares `depth`; a fixed-depth holder does not. The Engineer,
 //! Manager, Maintainer and a guest Assistant run `quick`; the admin Assistant runs both and alone
@@ -21,11 +21,9 @@ use crate::address::AgentAddress;
 use crate::agent::{run_agent, run_default_agent};
 use crate::outcome::Outcome;
 use crate::prompt::{load_prompt, load_prompt_sections, substitute};
-use crate::tools::Tool;
 use crate::tools::custom::AccountTools;
 use crate::{Agent, ChatMessage, DEFAULT_MAX_TOKENS, Role, Workspace};
 use anyhow::Result;
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt::Write as _;
@@ -46,8 +44,6 @@ impl AnalyzeDepth {
 
     pub const ALL: [Self; 2] = [Self::Quick, Self::Deep];
 
-    pub const STRS: &'static [&'static str] = &[Self::Quick.as_str(), Self::Deep.as_str()];
-
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -62,9 +58,9 @@ impl AnalyzeDepth {
     }
 }
 
-/// The cancel action's argument spellings, declared only where a quick round can be cancelled.
+/// The action a pre-update `analyze` call used to cancel its round. Ending a round is `agents`
+/// `stop` now, but a call recorded before the update is still settled by what it was.
 pub(crate) const ACTION_ARG: &str = "action";
-pub(crate) const JOB_ID_ARG: &str = "job_id";
 const ACTION_CANCEL: &str = "cancel";
 
 #[must_use]
@@ -82,50 +78,45 @@ pub struct AnalyzeTool {
     kinds: Vec<AnalyzeDepth>,
     /// Whether `place` is accepted — the admin Assistant and any custom role holding `quick`.
     accepts_place: bool,
-    /// Whether cancel is offered. Being asynchronous does not grant it: a stage's rounds end with
-    /// the stage, not by its holder.
-    cancel: bool,
 }
 
 impl AnalyzeTool {
-    fn quick_only(caller_role: Role, cancel: bool) -> Self {
+    fn quick_only(caller_role: Role) -> Self {
         Self {
             caller_role,
             kinds: vec![AnalyzeDepth::Quick],
             accepts_place: false,
-            cancel,
         }
     }
 
     #[must_use]
     pub fn engineer() -> Self {
-        Self::quick_only(Role::Engineer, false)
+        Self::quick_only(Role::Engineer)
     }
 
     #[must_use]
     pub fn maintainer() -> Self {
-        Self::quick_only(Role::Maintainer, false)
+        Self::quick_only(Role::Maintainer)
     }
 
     #[must_use]
     pub fn manager() -> Self {
-        Self::quick_only(Role::Manager, true)
+        Self::quick_only(Role::Manager)
     }
 
     #[must_use]
     pub fn guest() -> Self {
-        Self::quick_only(Role::Assistant, true)
+        Self::quick_only(Role::Assistant)
     }
 
-    /// Both depths plus `place` (honoured for `quick` only), cancellable. Only the admin Assistant
-    /// holds this form.
+    /// Both depths plus `place` (honoured for `quick` only). Only the admin Assistant holds this
+    /// form.
     #[must_use]
     pub fn admin() -> Self {
         Self {
             caller_role: Role::Assistant,
             kinds: vec![AnalyzeDepth::Quick, AnalyzeDepth::Deep],
             accepts_place: true,
-            cancel: true,
         }
     }
 
@@ -143,52 +134,12 @@ impl AnalyzeTool {
             caller_role: Role::Custom,
             kinds,
             accepts_place,
-            cancel: true,
         }
-    }
-
-    #[must_use]
-    fn cancels(&self) -> bool {
-        self.cancel && self.kinds.contains(&AnalyzeDepth::Quick)
     }
 }
 
-#[async_trait]
-impl Tool for AnalyzeTool {
-    fn name(&self) -> &'static str {
-        "analyze"
-    }
-
-    /// A round lives through the calling turn's session, which a check does not have.
-    fn runs_as_a_check(&self) -> bool {
-        false
-    }
-
-    /// Compose from shared fragments: base, quick, depth, `place`, and — only where offered —
-    /// cancel. The deep note carries the long-running warning and the scope-confirmation demand.
-    fn description(&self) -> String {
-        let mut parts = vec![load_prompt("tool/analyze.md")];
-        if self.kinds.contains(&AnalyzeDepth::Quick) {
-            parts.push(load_prompt("tool/analyze_quick.md"));
-        }
-        if self.kinds.contains(&AnalyzeDepth::Deep) {
-            let note = if self.kinds.contains(&AnalyzeDepth::Quick) {
-                "tool/analyze_depth.md"
-            } else {
-                "tool/analyze_deep.md"
-            };
-            parts.push(load_prompt(note));
-        }
-        if self.accepts_place {
-            parts.push(load_prompt("tool/analyze_place.md"));
-        }
-        if self.cancels() {
-            parts.push(load_prompt("tool/analyze_cancel.md"));
-        }
-        crate::tools::tool_reference::standing(self.name(), &parts.join("\n\n"))
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
+impl AnalyzeTool {
+    pub(crate) fn parameters_schema(&self) -> serde_json::Value {
         let mut properties = json!({
             "message": {
                 "type": "string",
@@ -211,62 +162,17 @@ impl Tool for AnalyzeTool {
                 "description": "Folder to run in; omit for your own"
             });
         }
-        if !self.cancels() {
-            return super::tool_params_schema(&properties, &dispatch);
-        }
-        // A second axis, not a second tool. A cancel carries no dispatch argument, so `required`
-        // cannot express the disjunction.
-        properties[ACTION_ARG] = json!({
-            "type": "string",
-            "enum": [ACTION_CANCEL],
-            "description": "`cancel` stops a round"
-        });
-        properties[JOB_ID_ARG] = json!({
-            "type": "string",
-            "description": "Round id from its acknowledgement"
-        });
-        let mut schema = super::tool_params_schema(&properties, &[]);
-        schema["oneOf"] = json!([
-            { "required": dispatch },
-            { "required": [ACTION_ARG, JOB_ID_ARG] },
-        ]);
-        schema
+        super::tool_params_schema(&properties, &dispatch)
     }
 
-    /// Analysts are read-only and this is coupled to that. A cancel deletes rows, but only of a
-    /// round acknowledged in an EARLIER tool round, so it never acts on a round dispatched beside
-    /// it.
-    fn side_effects(&self) -> bool {
-        false
-    }
-
-    /// Truncating would drop findings and verdicts — the analyst round bounds this, not the budget.
-    fn preserve_full_output(&self) -> bool {
-        true
-    }
-
-    async fn execute(&self, ws: &Workspace, args: serde_json::Value) -> Result<String> {
-        // Read first: a cancel carries no message, depth or place to refuse.
-        if self.cancels() {
-            match super::get_opt_str_strict(&args, ACTION_ARG)? {
-                None => {}
-                Some(action) if action == ACTION_CANCEL => {
-                    let job_id = super::get_str(&args, JOB_ID_ARG)?.trim();
-                    anyhow::ensure!(
-                        !job_id.is_empty(),
-                        "usage: `{JOB_ID_ARG}` must name the round to cancel"
-                    );
-                    // Ownership is the calling SESSION: a workspace-scoped Manager session is
-                    // driven by pipeline notifications, whose turns carry no user.
-                    let caller = crate::agent::tool_agent_id()?;
-                    let outcome = crate::analyze_cancel::cancel_round(job_id, &caller).await?;
-                    return Ok(crate::analyze_cancel::answer(&outcome, job_id));
-                }
-                Some(action) => {
-                    return Err(super::refuse_choice(ACTION_ARG, action, &[ACTION_CANCEL]));
-                }
-            }
-        }
+    /// Run one round. `stops` is whether the holder also has `agents` `stop` — the acknowledgement
+    /// names that door only to a caller that can use it.
+    pub(crate) async fn execute(
+        &self,
+        ws: &Workspace,
+        args: serde_json::Value,
+        stops: bool,
+    ) -> Result<String> {
         let message = super::get_dispatch_message(&args)?;
         let depth = super::chosen_kind(
             &args,
@@ -318,15 +224,15 @@ impl Tool for AnalyzeTool {
                         }
                     }
                 });
-                let cancel_note = if self.cancels() {
-                    " Cancel the round before it completes to discard it."
+                let stop_hint = if stops {
+                    " Stop it with `agents` `stop` on this job id to discard it."
                 } else {
                     ""
                 };
-                return Ok(format!(
+                Ok(format!(
                     "Analysis dispatched (job {job_id}). The consolidated answer follows as an \
-                     <analyze-tool-result> message in a later turn.{cancel_note}"
-                ));
+                     <analyze-tool-result> message in a later turn.{stop_hint}"
+                ))
             }
             AnalyzeDepth::Deep => {
                 super::research::dispatch_deep_analysis(ws, message, self.caller_role).await
@@ -381,6 +287,8 @@ async fn spawn_round(
         &crate::jobs::SpawnChild::Analyze,
         crate::jobs::Dispatch {
             target,
+            // Who dispatched the round, so a confined holder sees and can stop its own.
+            dispatcher: caller,
             // The round's execution directory, so a restart resumes there.
             exec_dir: place.map(|p| p.path.as_str()),
             // The custom role's launch, so a resume rebuilds its branch envelope.
@@ -1621,6 +1529,7 @@ fn render_extraction_failures(outcomes: &[AnalystResult]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyze_cancel::Cancelled;
     use crate::util::UnwrapPoison as _;
     use crate::util::test::{FakeProvider, install_fake_provider};
     use crate::workspace::test_ws;
@@ -1735,6 +1644,7 @@ mod tests {
                             .execute(
                                 &caller,
                                 json!({ "message": "what is here", "place": place_path }),
+                                false,
                             )
                             .await
                     })
@@ -1871,7 +1781,7 @@ mod tests {
         let tool = AnalyzeTool::guest();
         for place in ["not_a_managed_workspace", place_path.as_str()] {
             let ack = tool
-                .execute(&caller, json!({ "message": "q", "place": place }))
+                .execute(&caller, json!({ "message": "q", "place": place }), false)
                 .await
                 .expect("an inert place must not surface a new error");
             assert!(ack.contains("dispatched"), "{ack}");
@@ -1922,7 +1832,9 @@ mod tests {
         crate::agent::CURRENT_TOOL_USER_NAME
             .scope("admin".to_string(), async {
                 crate::agent::CURRENT_TOOL_CHANNEL
-                    .scope("gui".to_string(), async { tool.execute(ws, args).await })
+                    .scope("gui".to_string(), async {
+                        tool.execute(ws, args, false).await
+                    })
                     .await
             })
             .await
@@ -2087,7 +1999,7 @@ mod tests {
                     .scope("gui".to_string(), async {
                         crate::agent::CURRENT_TOOL_AGENT_ID
                             .scope(Some(caller_id.to_string()), async {
-                                tool.execute(ws, args).await
+                                tool.execute(ws, args, false).await
                             })
                             .await
                     })
@@ -2102,6 +2014,15 @@ mod tests {
         args: serde_json::Value,
     ) -> anyhow::Result<String> {
         run_as_caller(tool, ws, CANCEL_TEST_USER, &cancel_test_caller_id(), args).await
+    }
+
+    /// The cancel the tool used to dispatch, called directly: ending a round is the `agents` tool's
+    /// `stop` now, but the cancellation module still answers by the calling session's id.
+    async fn cancel_as(
+        caller_id: &str,
+        job_id: &str,
+    ) -> anyhow::Result<crate::analyze_cancel::Cancelled> {
+        crate::analyze_cancel::cancel_round(job_id, caller_id).await
     }
 
     #[derive(Clone, Default)]
@@ -2201,21 +2122,16 @@ mod tests {
         );
 
         let recorder = LevelRecorder::default();
-        let answer = {
+        let outcome = {
             use tracing_subscriber::layer::SubscriberExt as _;
             let _capture = tracing::subscriber::set_default(
                 tracing_subscriber::registry().with(recorder.clone()),
             );
-            run_as_cancel_test_caller(
-                &tool,
-                &caller,
-                json!({ "action": "cancel", "job_id": job_id }),
-            )
-            .await
-            .expect("the cancel is answered")
+            cancel_as(&cancel_test_caller_id(), &job_id)
+                .await
+                .expect("the cancel is answered")
         };
-        assert!(answer.contains("Cancelled the analysis round"), "{answer}");
-        assert!(answer.contains(&job_id), "{answer}");
+        assert_eq!(outcome, Cancelled::Stopped);
         // The cancel leaves no complaint behind: nothing it emits is a WARN or ERROR. `tracing`
         // orders levels by VERBOSITY, so "above WARN" means quieter. The capture must have seen the
         // path's own INFO record — an empty capture could only make the assertion pass vacuously.
@@ -2258,17 +2174,12 @@ mod tests {
 
         // A repeat cancel answers by whether the round's invocation is still registered: while it
         // unwinds the id answers as stopped again, once it exits it names nothing.
-        let answer = run_as_cancel_test_caller(
-            &tool,
-            &caller,
-            json!({ "action": "cancel", "job_id": job_id }),
-        )
-        .await
-        .expect("the repeat cancel is answered");
+        let outcome = cancel_as(&cancel_test_caller_id(), &job_id)
+            .await
+            .expect("the repeat cancel is answered");
         assert!(
-            answer.contains("Cancelled the analysis round")
-                || answer.contains("No analysis round of this session to cancel"),
-            "{answer}"
+            matches!(outcome, Cancelled::Stopped | Cancelled::NotMine),
+            "{outcome:?}"
         );
 
         gate_tx.send(true).unwrap();
@@ -2329,7 +2240,6 @@ mod tests {
         let mut rx = crate::agent::message_router::register_agent(&caller_id);
         let caller =
             crate::workspace::test_ws_named("/tmp/test_ws_analyze_cancel_discard", CANCEL_TEST_WS);
-        let tool = AnalyzeTool::guest();
         let job_id = "analyze_cancel_discard_job";
 
         seed_round_row(
@@ -2360,19 +2270,10 @@ mod tests {
             "the produced result waits in pending_jobs"
         );
 
-        let answer = run_as_cancel_test_caller(
-            &tool,
-            &caller,
-            json!({ "action": "cancel", "job_id": job_id }),
-        )
-        .await
-        .expect("the cancel is answered");
-        assert!(
-            answer.contains("had already produced its result"),
-            "{answer}"
-        );
-        assert!(answer.contains("discarded"), "{answer}");
-        assert!(answer.contains(job_id), "{answer}");
+        let outcome = cancel_as(&caller_id, job_id)
+            .await
+            .expect("the cancel is answered");
+        assert_eq!(outcome, Cancelled::Discarded);
         assert!(
             !cancel_row_exists("pending_jobs", job_id).await,
             "the discarded result's queued row is gone"
@@ -2392,17 +2293,10 @@ mod tests {
             "the pending replay of a discarded result delivers nothing"
         );
 
-        let answer = run_as_cancel_test_caller(
-            &tool,
-            &caller,
-            json!({ "action": "cancel", "job_id": job_id }),
-        )
-        .await
-        .expect("the second cancel is answered");
-        assert!(
-            answer.contains("No analysis round of this session to cancel"),
-            "{answer}"
-        );
+        let outcome = cancel_as(&caller_id, job_id)
+            .await
+            .expect("the second cancel is answered");
+        assert_eq!(outcome, Cancelled::NotMine);
     }
 
     async fn seed_round_row(
@@ -2439,17 +2333,18 @@ mod tests {
         let _provider = crate::util::test::refusing_provider();
         let ws = test_ws("/tmp/test_ws_analyze_ack_target");
         let stage = "ticket_ack_target_engineer";
+        // The Engineer holds `agents` with `stop`, so the ack names that door.
         let ack = crate::agent::CURRENT_TOOL_AGENT_ID
             .scope(
                 Some(stage.to_string()),
-                AnalyzeTool::engineer().execute(&ws, json!({"message": "what breaks?"})),
+                AnalyzeTool::engineer().execute(&ws, json!({"message": "what breaks?"}), true),
             )
             .await
             .expect("the acknowledgement");
         assert!(ack.starts_with("Analysis dispatched (job "), "{ack}");
         assert!(
-            !ack.contains("Cancel the round"),
-            "the engineer holds no cancel: {ack}"
+            ack.contains("`stop`"),
+            "the ack points at `agents` `stop` for ending the round: {ack}"
         );
         let job_id = ack["Analysis dispatched (job ".len()..]
             .split(')')
@@ -2501,17 +2396,13 @@ mod tests {
             &crate::jobs::SpawnChild::Analyze,
         )
         .await;
-        let manager_tool = AnalyzeTool::manager();
-        let answer = run_as_caller(
-            &manager_tool,
-            &ws,
-            "",
+        let outcome = cancel_as(
             &crate::address::AgentAddress::manager(&ws.name).id(),
-            json!({ "action": "cancel", "job_id": manager_job }),
+            manager_job,
         )
         .await
         .expect("the cancel is answered");
-        assert!(answer.contains("Cancelled the analysis round"), "{answer}");
+        assert_eq!(outcome, Cancelled::Stopped);
         assert!(
             !cancel_row_exists("jobs", manager_job).await,
             "the manager's own round is stopped"
@@ -2539,16 +2430,10 @@ mod tests {
             &crate::jobs::SpawnChild::Analyze,
         )
         .await;
-        let answer = run_as_caller(
-            &AnalyzeTool::guest(),
-            &ws,
-            "branch-user",
-            branch,
-            json!({ "action": "cancel", "job_id": branch_job }),
-        )
-        .await
-        .expect("the cancel is answered");
-        assert!(answer.contains("Cancelled the analysis round"), "{answer}");
+        let outcome = cancel_as(branch, branch_job)
+            .await
+            .expect("the cancel is answered");
+        assert_eq!(outcome, Cancelled::Stopped);
         assert!(
             !cancel_row_exists("jobs", branch_job).await,
             "the branch's own round is stopped"
@@ -2559,10 +2444,6 @@ mod tests {
     #[serial_test::serial(drain, recover_from_restart)]
     async fn a_cancel_releases_a_placed_rounds_workspace_index() {
         crate::util::test::init_management_test_stores().await;
-        let caller = crate::workspace::test_ws_named(
-            "/tmp/test_ws_analyze_cancel_place_release",
-            CANCEL_TEST_WS,
-        );
         let dir = tempfile::tempdir().unwrap();
         let place_path =
             crate::util::strip_verbatim_prefix(&std::fs::canonicalize(dir.path()).unwrap())
@@ -2602,14 +2483,10 @@ mod tests {
             "the fixture's directory must be gone before the cancel"
         );
 
-        let answer = run_as_cancel_test_caller(
-            &AnalyzeTool::guest(),
-            &caller,
-            json!({ "action": "cancel", "job_id": job_id }),
-        )
-        .await
-        .expect("the cancel is answered");
-        assert!(answer.contains("Cancelled the analysis round"), "{answer}");
+        let outcome = cancel_as(&cancel_test_caller_id(), job_id)
+            .await
+            .expect("the cancel is answered");
+        assert_eq!(outcome, Cancelled::Stopped);
         assert!(
             crate::workspace_index::get_engine_by_name(&place.name).is_none(),
             "a cancelled round must not leave its picker/watcher held for a resume that cannot happen"
@@ -2723,21 +2600,11 @@ mod tests {
             "/tmp/test_ws_analyze_cancel_refuse",
             CANCEL_SIBLING_WS,
         );
-        let tool = AnalyzeTool::guest();
 
-        let answer = run_as_caller(
-            &tool,
-            &caller,
-            CANCEL_SIBLING_USER,
-            &caller_id,
-            json!({ "action": "cancel", "job_id": "no_such_cancel_round" }),
-        )
-        .await
-        .expect("an unknown id is answered");
-        assert!(
-            answer.contains("No analysis round of this session to cancel"),
-            "{answer}"
-        );
+        let outcome = cancel_as(&caller_id, "no_such_cancel_round")
+            .await
+            .expect("an unknown id is answered");
+        assert_eq!(outcome, Cancelled::NotMine);
         assert!(
             !crate::stop::cancelled("no_such_cancel_round"),
             "a refused cancel must not fire a signal"
@@ -2757,19 +2624,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let answer = run_as_caller(
-            &tool,
-            &caller,
-            CANCEL_SIBLING_USER,
-            &caller_id,
-            json!({ "action": "cancel", "job_id": "deep_cancel_round" }),
-        )
-        .await
-        .expect("a deep round is answered");
-        assert!(
-            answer.contains("No analysis round of this session to cancel"),
-            "{answer}"
-        );
+        let outcome = cancel_as(&caller_id, "deep_cancel_round")
+            .await
+            .expect("a deep round is answered");
+        assert_eq!(outcome, Cancelled::NotMine);
         assert!(
             !crate::stop::cancelled("deep_cancel_round"),
             "a refused cancel must not fire a signal"
@@ -2793,19 +2651,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let answer = run_as_caller(
-            &tool,
-            &caller,
-            CANCEL_SIBLING_USER,
-            &caller_id,
-            json!({ "action": "cancel", "job_id": "someone_elses_analyze" }),
-        )
-        .await
-        .expect("another session's round is answered");
-        assert!(
-            answer.contains("No analysis round of this session to cancel"),
-            "{answer}"
-        );
+        let outcome = cancel_as(&caller_id, "someone_elses_analyze")
+            .await
+            .expect("another session's round is answered");
+        assert_eq!(outcome, Cancelled::NotMine);
         assert!(
             !crate::stop::cancelled("someone_elses_analyze"),
             "a refused cancel must not fire a signal"
@@ -2853,19 +2702,10 @@ mod tests {
                 false,
             )
             .await;
-            let answer = run_as_caller(
-                &tool,
-                &caller,
-                CANCEL_SIBLING_USER,
-                &caller_id,
-                json!({ "action": "cancel", "job_id": job_id }),
-            )
-            .await
-            .expect("other queued work is answered");
-            assert!(
-                answer.contains("No analysis round of this session to cancel"),
-                "{answer}"
-            );
+            let outcome = cancel_as(&caller_id, job_id)
+                .await
+                .expect("other queued work is answered");
+            assert_eq!(outcome, Cancelled::NotMine);
             assert!(
                 !crate::stop::cancelled(job_id),
                 "a refused cancel must not fire a signal"
@@ -2893,16 +2733,10 @@ mod tests {
         .await
         .unwrap();
         let mine_round = crate::stop::register("mine_cancel_round");
-        let answer = run_as_caller(
-            &tool,
-            &caller,
-            CANCEL_SIBLING_USER,
-            &caller_id,
-            json!({ "action": "cancel", "job_id": "mine_cancel_round" }),
-        )
-        .await
-        .expect("the caller's own round is answered");
-        assert!(answer.contains("Cancelled the analysis round"), "{answer}");
+        let outcome = cancel_as(&caller_id, "mine_cancel_round")
+            .await
+            .expect("the caller's own round is answered");
+        assert_eq!(outcome, Cancelled::Stopped);
         assert!(
             !cancel_row_exists("jobs", "mine_cancel_round").await,
             "the caller's own cancelled round is deleted"
@@ -2913,19 +2747,10 @@ mod tests {
         );
         drop(mine_round);
 
-        let answer = run_as_caller(
-            &tool,
-            &caller,
-            CANCEL_SIBLING_USER,
-            &caller_id,
-            json!({ "action": "cancel", "job_id": "mine_cancel_round" }),
-        )
-        .await
-        .expect("the second cancel is answered");
-        assert!(
-            answer.contains("No analysis round of this session to cancel"),
-            "{answer}"
-        );
+        let outcome = cancel_as(&caller_id, "mine_cancel_round")
+            .await
+            .expect("the second cancel is answered");
+        assert_eq!(outcome, Cancelled::NotMine);
 
         for report in ["cancel_refuses_deep_report", "cancel_refuses_worker_report"] {
             crate::jobs::delete_pending_job(conn, report).await.unwrap();

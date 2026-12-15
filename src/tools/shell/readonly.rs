@@ -814,7 +814,7 @@ const PRODUCT_READ_ONLY: &[&[&str]] = &[
     &["__env-dump"],
 ];
 
-/// The `config`/`workspace` print-only operations and the job record read.
+/// The `config`/`workspace`/`agents` print-only operations.
 const PRODUCT_READ_ONLY_UNIX: &[&[&str]] = &[
     &["config", "reference"],
     &["config", "about"],
@@ -823,15 +823,14 @@ const PRODUCT_READ_ONLY_UNIX: &[&[&str]] = &[
     &["config", "list-users"],
     &["config", "list-grants"],
     &["config", "list-custom-roles"],
-    &["config", "profile"],
     &["workspace", "reference"],
     &["workspace", "list"],
     &["workspace", "show"],
     &["workspace", "board"],
     &["workspace", "ticket"],
     &["workspace", "profile"],
-    &["jobs", "status"],
-    &["jobs", "reference"],
+    &["agents", "list"],
+    &["agents", "result"],
 ];
 
 /// The words after a segment's command word, quotes kept.
@@ -863,10 +862,10 @@ fn words_without_redirects(segment: &str) -> Option<Vec<&str>> {
 /// The verdict for the product's own binary: only its read-only forms run.
 ///
 /// Its other command lines start it, change it or drive it: the `config`/`workspace` writing
-/// operations carry the owner's authority, `send` dispatches the agents the dispatch tool reaches,
-/// and the producing families make files with the owner's account — a read-only shell must not be a
-/// way around those roles' permissions. Each allowed form is named in full. Two commands have
-/// sentences of their own below: the `read` family, whose reading reaches any path, and `ask`,
+/// operations carry the owner's authority, `agents` dispatches the work and drives the agents it
+/// reaches, and the producing families make files with the owner's account — a read-only shell must
+/// not be a way around those roles' permissions. Each allowed form is named in full. Two commands
+/// have sentences of their own below: the `read` family, whose reading reaches any path, and `ask`,
 /// which buys a model request. `mahbot chrome …` is refused deliberately — the CLI drives the LIVE
 /// daemon, while the chrome tool works in a per-run namespace — and `mahbot audio …` too: `speak`
 /// writes a file at a caller-named path, `transcribe` fetches a model.
@@ -952,7 +951,7 @@ fn check_product_segment(segment: &str, state: &ValidationState) -> Result<(), S
              Its other command lines start the product, change it or drive it: a launch that \
              finds one already running brings its window forward, its `config`/`workspace` \
              families' writing operations carry the owner's own configuration and workspace \
-             authority, its `send` family dispatches the agents its dispatch tool reaches, and \
+             authority, its `agents` family dispatches work and drives the agents it reaches, and \
              its {producing} families run the assistant's own tools for them, making files with \
              the owner's own account (a picture or a video paid for through his provider account, \
              a document written where the caller says) — \
@@ -6352,21 +6351,22 @@ mod tests {
             ("mahbot chrome status", false),
             ("mahbot config add-user --name bob", false),
             ("mahbot workspace pause", false),
-            // `send` hands work to the agents its dispatch tool reaches.
-            ("mahbot send --message 'go do it'", false),
+            // `agents` dispatches work and drives the agents it reaches.
+            ("mahbot agents dispatch --message 'go do it'", false),
             (
-                "mahbot send --addressee manager --place proj --message hi",
+                "mahbot agents dispatch --addressee manager --place proj --message hi",
                 false,
             ),
+            ("mahbot agents stop --agent w-1", false),
             ("mahbot bench-openrouter", false),
             // `speak` writes a file at a caller-named path; the whole family stays out.
             ("mahbot audio speak --text hi --output /tmp/x.wav", false),
             // They run the assistant's own tools, making files with the owner's account.
+            ("mahbot edit create --format pdf --output-dir /tmp", false),
             (
-                "mahbot document create --format pdf --output-dir /tmp",
+                "mahbot edit replace --path /tmp/x.txt --old-string a --new-string b",
                 false,
             ),
-            ("mahbot document render --path /tmp/x.svg", false),
             // The reader reaches any path with the owner's authority.
             ("mahbot read --path /tmp/x.txt", false),
             // `ask` buys a model request.
@@ -6933,17 +6933,21 @@ mod tests {
             ("mahbot config list-users", true),
             ("mahbot config list-grants", true),
             ("mahbot config list-custom-roles", true),
-            ("mahbot config profile", true),
             ("mahbot workspace reference", true),
             ("mahbot workspace board", true),
             ("mahbot workspace ticket --ticket-id w-1", true),
             ("mahbot workspace profile", true),
             ("mahbot workspace profile --workspace w-1", true),
-            ("mahbot jobs status --id abc", true),
-            ("mahbot jobs status --id abc --wait", true),
-            ("mahbot jobs reference", true),
+            ("mahbot agents list", true),
+            ("mahbot agents result --job-id abc", true),
+            ("mahbot agents result --agent w-1", true),
+            // The job reader is gone: `agents result` is how a dispatch is read now.
+            ("mahbot jobs status --id abc", false),
+            ("mahbot jobs reference", false),
             ("mahbot jobs", false),
             ("mahbot jobs bogus", false),
+            // The profile is `workspace`'s alone now.
+            ("mahbot config profile", false),
             ("mahbot config set chat_model x", false),
             ("mahbot config list_users", false),
             ("mahbot config", false),
@@ -6959,7 +6963,7 @@ mod tests {
             // A help token the preceding flag would swallow is not a request.
             ("mahbot config set --help", true),
             ("mahbot workspace show -h", true),
-            ("mahbot document create --title --help", false),
+            ("mahbot edit create --title --help", false),
             ("mahbot config set --name --help", false),
         ];
 

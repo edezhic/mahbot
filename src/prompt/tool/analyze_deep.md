@@ -1,1 +1,0 @@
-`deep` is a multi-round investigation that can take hours: it decomposes the question, runs fresh analysts over the gaps and returns a compact, source-cited answer with unresolved questions named. Confirm the scope with the user before dispatching.

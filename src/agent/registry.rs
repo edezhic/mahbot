@@ -26,7 +26,7 @@ static NEXT_ENTRY_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// Grouping key for the Running Agents live view: the DIRECT PARENT INVOCATION a running work item
 /// belongs to — [`Ticket`](ParentKey::Ticket), [`AnalyzeRound`](ParentKey::AnalyzeRound),
 /// [`Research`](ParentKey::Research), [`Launch`](ParentKey::Launch) for one branch launch, and
-/// [`Chain`](ParentKey::Chain) for one `send` chain.
+/// [`Chain`](ParentKey::Chain) for one `dispatch` chain.
 ///
 /// `None` means a workspace singleton (manager / maintainer / discovery / direct chat) or, for
 /// non-agent calls, unattributable orchestrator work.
@@ -276,6 +276,18 @@ impl AgentRegistry {
             entry.stop.fire(crate::stop::StopReason::Cancelled);
             publish(RuntimeEvent::Registries);
         }
+    }
+
+    /// Stop the run registered under `agent_id` — the public door to [`Self::cancel`], for a caller
+    /// that names one conversation rather than a stable predicate (a branch stop). The stop is
+    /// cooperative: the run finishes the model or tool call it is in and stops at the next
+    /// boundary, never mid-call.
+    pub fn cancel_by_agent_id(&self, agent_id: &str) -> bool {
+        let known = self.inner.lock().unwrap_poison().contains_key(agent_id);
+        if known {
+            self.cancel(agent_id);
+        }
+        known
     }
 
     /// The lock-ordering invariant every `cancel_by_*` method must follow: no lock held while
@@ -589,6 +601,9 @@ impl Drop for NonAgentCallGuard {
 pub(crate) static NON_AGENT_CALLS: LazyLock<NonAgentCallRegistry> =
     LazyLock::new(NonAgentCallRegistry::default);
 
+/// The kind the command line's own call registers under: it is the caller itself, not an agent.
+pub(crate) const COMMAND_LINE_CALL: &str = "cli_command";
+
 /// Static label for a non-agent call kind. EXHAUSTIVE over every kind registered today, with an
 /// `"Other LLM work"` fallback, so a raw snake_case name never leaks.
 #[must_use]
@@ -604,11 +619,12 @@ pub(crate) fn call_kind_label(kind: &str) -> &'static str {
         "confirm_links" => "Research link confirmation",
         "research_wrap_up" => "Research wrap-up",
         "research_orchestrator" => "Research orchestrator",
-        "chain" => "Chained send",
+        "chain" => "Chained dispatch",
         "extract" => "Answer extraction",
+        "ask" => "Command-line question",
         // The provider transcription path is gone, but the rows it left are not.
         "media_transcription" => "Media transcription",
-        "cli_command" => "Command line",
+        COMMAND_LINE_CALL => "Command line",
         _ => "Other LLM work",
     }
 }

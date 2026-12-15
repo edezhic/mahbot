@@ -1,11 +1,11 @@
-//! Automation tools: add, list and remove the Assistant's own automations — one that fires a
-//! notification back into its conversation when due, the active ones, and removal.
+//! The `automations` tool: the Assistant's own automations — one that fires a notification back
+//! into its conversation when due, the active ones, and removal — behind one `action`.
 //!
 //! Also the argument contract a trigger's check must meet: [`refuse_unusable_arguments`] settles
 //! from the tool's own schema whether a stored call can ever run, at arming and again at fire time.
 //!
-//! All three act on the calling session's own automations, so none can be an automation's own
-//! check: there is no session behind one ([`Tool::runs_as_a_check`]).
+//! Every action acts on the calling session's own automations, so the tool cannot be an
+//! automation's own check: there is no session behind one ([`Tool::runs_as_a_check`]).
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -38,122 +38,204 @@ fn identity() -> Result<AssistantIdentity> {
     })
 }
 
-/// One tool the armer can call — a shared-folder script its record names, or one its own set holds
-/// — plus its arguments, run at fire time so the Assistant wakes only when the check reports
-/// something.
-pub struct AddAutomationTool;
+/// The one automation tool the model sees: `action` selects the engine below.
+pub struct AutomationsTool {
+    /// The actions this holder may run; a grant narrows them.
+    actions: Vec<&'static str>,
+}
+
+/// The actions the tool dispatches, narrowest first: a bare `automations` grant is the read-only
+/// listing, which is also the first entry [`crate::tools::grants::held_kinds`] displays for it.
+pub(crate) const ACTIONS: [&str; 3] = ["list", "add", "remove"];
+
+impl Default for AutomationsTool {
+    fn default() -> Self {
+        Self {
+            actions: ACTIONS.to_vec(),
+        }
+    }
+}
+
+impl AutomationsTool {
+    /// Every action — the Assistant's own tool.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A custom role's variant: exactly the granted actions, never empty.
+    #[must_use]
+    pub fn granted(kinds: &[String]) -> Self {
+        let mut actions: Vec<&'static str> = ACTIONS
+            .into_iter()
+            .filter(|action| kinds.iter().any(|kind| kind == action))
+            .collect();
+        if actions.is_empty() {
+            // A grant naming no kind takes the narrowest: the read-only listing.
+            actions.push(ACTIONS[0]);
+        }
+        Self { actions }
+    }
+}
 
 #[async_trait]
-impl Tool for AddAutomationTool {
+impl Tool for AutomationsTool {
     fn name(&self) -> &'static str {
-        "add_automation"
+        "automations"
     }
 
     fn runs_as_a_check(&self) -> bool {
+        // Every action acts on the calling session's own automations.
         false
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        let mut properties = serde_json::Map::new();
+        let mut properties = add_properties();
+        properties.extend(remove_properties());
         properties.insert(
-            "text".to_string(),
+            "action".to_string(),
             json!({
                 "type": "string",
-                "description": "The automation text to store"
+                "enum": self.actions.clone(),
+                "description": "`add` arms an automation; `list` prints the active ones; `remove` stops one by id."
             }),
         );
-        properties.insert(
-            "fire_at".to_string(),
-            json!({
-                "type": "string",
-                "description": "RFC3339/ISO-8601 absolute fire time in UTC (e.g. 2026-08-28T10:30:00Z). Convert user-provided local times to UTC."
-            }),
-        );
-        properties.insert(
-            "interval_seconds".to_string(),
-            json!({
-                "type": "integer",
-                "description": "Periodic interval in seconds (minimum 5). Exactly one of fire_at or interval_seconds must be provided."
-            }),
-        );
-        properties.insert(
-            "trigger".to_string(),
-            json!({
-                "type": "object",
-                "description": crate::prompt::load_prompt("tool/add_automation_trigger.md").trim(),
-                "properties": {
-                    "tool": { "type": "string", "description": "Name of the tool: a usable custom tool from the <custom-tools> block, or one of the built-in tools your own tool list holds" },
-                    "args": { "type": "object", "description": "The tool's arguments, keyed by parameter name; only the parameters it declares are accepted" }
-                },
-                "required": ["tool"]
-            }),
-        );
-        properties.insert(
-            "role".to_string(),
-            json!({
-                "type": "string",
-                "description": "Wake this custom role instead of the assistant; the role's name"
-            }),
-        );
-        properties.insert(
-            "identifier".to_string(),
-            json!({
-                "type": "string",
-                "description": "Optional branch identifier for the role; omit for the role's default behaviour"
-            }),
-        );
-        properties.insert(
-            "workspace".to_string(),
-            json!({
-                "type": "string",
-                "description": "Optional folder the role works in — a managed workspace name or an absolute path; omit for your own personal folder"
-            }),
-        );
-        super::tool_params_schema(&json!(properties), &["text"])
+        super::tool_params_schema(&serde_json::Value::Object(properties), &["action"])
+    }
+
+    fn side_effects(&self, args: &serde_json::Value) -> bool {
+        // Only `list` is read-only; `add` and `remove` write.
+        !args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|action| action.trim().eq_ignore_ascii_case("list"))
+    }
+
+    fn preserve_full_output(&self) -> bool {
+        // Sandwich-truncating a listing would drop every automation between head and tail.
+        true
     }
 
     async fn execute(&self, _ws: &Workspace, args: serde_json::Value) -> Result<String> {
-        // The shell-command arm was removed: refuse the parameter rather than quietly arming a
-        // plain automation; an explicit null counts as not passing it.
-        if args.get("command").is_some_and(|v| !v.is_null()) {
-            anyhow::bail!(
-                "forbidden: the `command` parameter was removed — hint: a trigger names a \
-                 custom tool from your shared folder or one of the tools your Assistant holds; \
-                 pass `trigger` with the tool's name and its arguments"
-            );
+        let action = super::get_str(&args, "action")?.trim().to_ascii_lowercase();
+        let mut rest = args;
+        if let Some(object) = rest.as_object_mut() {
+            object.remove("action");
         }
-        let ident = identity()?;
-        let text = super::get_str(&args, "text")?;
-        let fire_at = super::get_opt_str(&args, "fire_at");
-        let interval_seconds = super::get_opt_u64(&args, "interval_seconds")?;
-        let trigger = read_trigger(&ident, &args).await?;
-        let target = read_target(&args)?;
-        let automation = add_automation(
-            &ident.agent_id,
-            &ident.user_name,
-            text,
-            fire_at,
-            interval_seconds,
-            trigger,
-            target,
-        )
-        .await?;
-        let display = format_fire_time(&automation.next_fire_at)?;
-        let mut base = if let Some(interval) = automation.interval_seconds {
-            format!(
-                "Automation scheduled every {interval} seconds. Next fire at {display}.\nText: {text}"
-            )
-        } else {
-            format!("Automation set for {display}.\nText: {text}")
-        };
-        if let Some(trigger) = &automation.trigger {
-            let _ = write!(base, "\nTrigger: {}", trigger.render());
+        // Each action is the engine that used to be its own tool, so its validation and wording
+        // are the ones it always had.
+        match action.as_str() {
+            "add" => run_add(rest).await,
+            "list" => run_list().await,
+            "remove" => run_remove(rest).await,
+            other => Err(super::refuse_choice("action", other, &self.actions)),
         }
-        if let Some(target) = automation.role_target() {
-            let _ = write!(base, "\n{target}");
-        }
-        Ok(base)
     }
+}
+
+/// The `add` action's arguments, declared by the one schema the model sees.
+#[must_use]
+fn add_properties() -> serde_json::Map<String, serde_json::Value> {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "text".to_string(),
+        json!({
+            "type": "string",
+            "description": "The automation text to store"
+        }),
+    );
+    properties.insert(
+        "fire_at".to_string(),
+        json!({
+            "type": "string",
+            "description": "RFC3339/ISO-8601 absolute fire time in UTC (e.g. 2026-08-28T10:30:00Z). Convert user-provided local times to UTC."
+        }),
+    );
+    properties.insert(
+        "interval_seconds".to_string(),
+        json!({
+            "type": "integer",
+            "description": "Periodic interval in seconds (minimum 5). Exactly one of fire_at or interval_seconds must be provided."
+        }),
+    );
+    properties.insert(
+        "trigger".to_string(),
+        json!({
+            "type": "object",
+            "description": crate::prompt::load_prompt("tool/add_automation_trigger.md").trim(),
+            "properties": {
+                "tool": { "type": "string", "description": "Name of the tool: a usable custom tool from the <custom-tools> block, or one of the built-in tools your own tool list holds" },
+                "args": { "type": "object", "description": "The tool's arguments, keyed by parameter name; only the parameters it declares are accepted" }
+            },
+            "required": ["tool"]
+        }),
+    );
+    properties.insert(
+        "role".to_string(),
+        json!({
+            "type": "string",
+            "description": "Wake this custom role instead of the assistant; the role's name"
+        }),
+    );
+    properties.insert(
+        "identifier".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional branch identifier for the role; omit for the role's default behaviour"
+        }),
+    );
+    properties.insert(
+        "workspace".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional folder the role works in — a managed workspace name or an absolute path; omit for your own personal folder"
+        }),
+    );
+    properties
+}
+
+/// The `add` action: arms an automation, its trigger and, when it names one, its custom role.
+async fn run_add(args: serde_json::Value) -> Result<String> {
+    // The shell-command arm was removed: refuse the parameter rather than quietly arming a plain
+    // automation; an explicit null counts as not passing it.
+    if args.get("command").is_some_and(|v| !v.is_null()) {
+        anyhow::bail!(
+            "forbidden: the `command` parameter was removed — hint: a trigger names a \
+             custom tool from your shared folder or one of the tools your Assistant holds; \
+             pass `trigger` with the tool's name and its arguments"
+        );
+    }
+    let ident = identity()?;
+    let text = super::get_str(&args, "text")?;
+    let fire_at = super::get_opt_str(&args, "fire_at");
+    let interval_seconds = super::get_opt_u64(&args, "interval_seconds")?;
+    let trigger = read_trigger(&ident, &args).await?;
+    let target = read_target(&args)?;
+    let automation = add_automation(
+        &ident.agent_id,
+        &ident.user_name,
+        text,
+        fire_at,
+        interval_seconds,
+        trigger,
+        target,
+    )
+    .await?;
+    let display = format_fire_time(&automation.next_fire_at)?;
+    let mut base = if let Some(interval) = automation.interval_seconds {
+        format!(
+            "Automation scheduled every {interval} seconds. Next fire at {display}.\nText: {text}"
+        )
+    } else {
+        format!("Automation set for {display}.\nText: {text}")
+    };
+    if let Some(trigger) = &automation.trigger {
+        let _ = write!(base, "\nTrigger: {}", trigger.render());
+    }
+    if let Some(target) = automation.role_target() {
+        let _ = write!(base, "\n{target}");
+    }
+    Ok(base)
 }
 
 /// An empty value counts as absent; `identifier`/`workspace` without a `role` are a caller error.
@@ -300,95 +382,60 @@ fn armer_role(agent_id: &str) -> Option<String> {
         .and_then(|address| address.custom_role_name().map(str::to_string))
 }
 
-pub struct ListAutomationsTool;
-
-#[async_trait]
-impl Tool for ListAutomationsTool {
-    fn name(&self) -> &'static str {
-        "list_automations"
+/// The `list` action: the calling session's own active automations.
+async fn run_list() -> Result<String> {
+    let ident = identity()?;
+    let session_id =
+        crate::automations::owner_automation_session(&ident.agent_id, &ident.user_name);
+    let automations = list_automations(&session_id).await?;
+    if automations.is_empty() {
+        return Ok("(no active automations)".to_string());
     }
-
-    fn runs_as_a_check(&self) -> bool {
-        false
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        super::tool_params_schema(&json!({}), &[])
-    }
-
-    fn side_effects(&self) -> bool {
-        false // read-only listing
-    }
-
-    fn preserve_full_output(&self) -> bool {
-        // Sandwich-truncating would drop every automation between head and tail, invisibly.
-        true
-    }
-
-    async fn execute(&self, _ws: &Workspace, _args: serde_json::Value) -> Result<String> {
-        let ident = identity()?;
-        let session_id =
-            crate::automations::owner_automation_session(&ident.agent_id, &ident.user_name);
-        let automations = list_automations(&session_id).await?;
-        if automations.is_empty() {
-            return Ok("(no active automations)".to_string());
+    let mut out = String::new();
+    for automation in automations {
+        let display = format_fire_time(&automation.next_fire_at)?;
+        let _ = write!(
+            out,
+            "- {}, {}, {}, next fire: {}",
+            automation.id, automation.kind, automation.text, display
+        );
+        if let Some(target) = automation.role_target() {
+            let _ = write!(out, ", {target}");
         }
-        let mut out = String::new();
-        for automation in automations {
-            let display = format_fire_time(&automation.next_fire_at)?;
-            let _ = write!(
-                out,
-                "- {}, {}, {}, next fire: {}",
-                automation.id, automation.kind, automation.text, display
-            );
-            if let Some(target) = automation.role_target() {
-                let _ = write!(out, ", {target}");
-            }
-            if let Some(trigger) = &automation.trigger {
-                let _ = write!(out, ", trigger: {}", trigger.render());
-            }
-            out.push('\n');
+        if let Some(trigger) = &automation.trigger {
+            let _ = write!(out, ", trigger: {}", trigger.render());
         }
-        Ok(out.trim().to_string())
+        out.push('\n');
     }
+    Ok(out.trim().to_string())
 }
 
-pub struct RemoveAutomationTool;
+/// The `remove` action's argument.
+#[must_use]
+fn remove_properties() -> serde_json::Map<String, serde_json::Value> {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "id".to_string(),
+        json!({
+            "type": "string",
+            "description": "The automation id to remove/stop"
+        }),
+    );
+    properties
+}
 
-#[async_trait]
-impl Tool for RemoveAutomationTool {
-    fn name(&self) -> &'static str {
-        "remove_automation"
-    }
-
-    fn runs_as_a_check(&self) -> bool {
-        false
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        super::tool_params_schema(
-            &json!({
-                "id": {
-                    "type": "string",
-                    "description": "The automation id to remove/stop"
-                }
-            }),
-            &["id"],
-        )
-    }
-
-    async fn execute(&self, _ws: &Workspace, args: serde_json::Value) -> Result<String> {
-        let ident = identity()?;
-        let session_id =
-            crate::automations::owner_automation_session(&ident.agent_id, &ident.user_name);
-        let id = super::get_str(&args, "id")?;
-        match remove_automation(&session_id, id).await? {
-            Some(automation) => {
-                let display = format_fire_time(&automation.next_fire_at)?;
-                Ok(format!("Removed automation {id} (was set for {display})."))
-            }
-            None => Ok("No active automation with that id.".to_string()),
+/// The `remove` action: stops one of the calling session's automations by id.
+async fn run_remove(args: serde_json::Value) -> Result<String> {
+    let ident = identity()?;
+    let session_id =
+        crate::automations::owner_automation_session(&ident.agent_id, &ident.user_name);
+    let id = super::get_str(&args, "id")?;
+    match remove_automation(&session_id, id).await? {
+        Some(automation) => {
+            let display = format_fire_time(&automation.next_fire_at)?;
+            Ok(format!("Removed automation {id} (was set for {display})."))
         }
+        None => Ok("No active automation with that id.".to_string()),
     }
 }
 
@@ -598,12 +645,20 @@ mod tests {
         arm_as(&format!("assistant:{user}"), user, args).await
     }
 
-    async fn arm_as(agent_id: &str, user: &str, args: serde_json::Value) -> Result<String> {
+    /// The `add` action of the one tool, as the old tool took it.
+    async fn arm_as(agent_id: &str, user: &str, mut args: serde_json::Value) -> Result<String> {
+        if let Some(object) = args.as_object_mut() {
+            object.insert("action".to_string(), json!("add"));
+        }
+        run_as(agent_id, user, args).await
+    }
+
+    async fn run_as(agent_id: &str, user: &str, args: serde_json::Value) -> Result<String> {
         let ws = crate::workspace::test_ws("arming-probe");
         crate::agent::CURRENT_TOOL_AGENT_ID
             .scope(Some(agent_id.to_string()), async {
                 crate::agent::CURRENT_TOOL_USER_NAME
-                    .scope(user.to_string(), AddAutomationTool.execute(&ws, args))
+                    .scope(user.to_string(), AutomationsTool::new().execute(&ws, args))
                     .await
             })
             .await
@@ -724,13 +779,7 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let (text, fire) = ("check the list", "2099-01-01T00:00:00Z");
 
-        for tool in [
-            "add_automation",
-            "list_automations",
-            "remove_automation",
-            "send",
-            "analyze",
-        ] {
+        for tool in ["automations", "agents"] {
             let err = arm(
                 "admin",
                 json!({ "text": text, "fire_at": fire, "trigger": { "tool": tool } }),
@@ -776,7 +825,7 @@ mod tests {
         crate::custom_role::create(
             "arming_role",
             "Watch the machine.",
-            &["read".to_string(), "add_automation".to_string()],
+            &["read".to_string(), "automations:add".to_string()],
             crate::custom_role::CustomRoleBehavior::OneOff,
         )
         .await
@@ -784,7 +833,7 @@ mod tests {
         let agent_id = crate::address::AgentAddress::custom_role("arming_role", None).id();
         let (text, fire) = ("check the machine", "2099-01-01T00:00:00Z");
 
-        for tool in ["computer", "shell", "say", "mahbot_config"] {
+        for tool in ["computer", "shell", "say", "config"] {
             let err = arm_as(
                 &agent_id,
                 crate::users::ADMIN_USER_NAME,
@@ -863,5 +912,86 @@ mod tests {
         arm("admin", arming)
             .await
             .expect("the admin's Assistant reaches the shared folder");
+    }
+
+    /// One tool, three actions: each keeps its engine's own answer, and an action the tool does not
+    /// declare is refused before any of them runs.
+    #[tokio::test]
+    async fn the_one_tool_dispatches_add_list_and_remove() {
+        crate::util::test::init_management_test_stores().await;
+        assert_eq!(AutomationsTool::new().name(), "automations");
+        assert!(!AutomationsTool::new().runs_as_a_check());
+        assert!(AutomationsTool::new().preserve_full_output());
+        assert_eq!(
+            AutomationsTool::new().parameters_schema()["required"],
+            json!(["action"]),
+            "only the action is required at the schema level"
+        );
+        assert_eq!(
+            AutomationsTool::new().parameters_schema()["properties"]["action"]["enum"],
+            json!(["list", "add", "remove"])
+        );
+
+        let user = "dispatch_guest";
+        let agent = format!("assistant:{user}");
+        let listed = run_as(&agent, user, json!({ "action": "list" }))
+            .await
+            .expect("an empty listing");
+        assert_eq!(listed, "(no active automations)");
+
+        let added = run_as(
+            &agent,
+            user,
+            json!({
+                "action": "add",
+                "text": "water the plants",
+                "fire_at": "2099-01-01T00:00:00Z",
+            }),
+        )
+        .await
+        .expect("the add action arms");
+        assert!(added.contains("Automation set for"), "got: {added}");
+        assert!(added.contains("water the plants"), "got: {added}");
+
+        let listed = run_as(&agent, user, json!({ "action": "list" }))
+            .await
+            .expect("the listing reads");
+        assert!(listed.contains("water the plants"), "got: {listed}");
+        let id = listed
+            .trim()
+            .trim_start_matches("- ")
+            .split(',')
+            .next()
+            .expect("the line starts with the id")
+            .to_string();
+
+        let removed = run_as(&agent, user, json!({ "action": "remove", "id": id }))
+            .await
+            .expect("the remove action stops it");
+        assert!(
+            removed.starts_with(&format!("Removed automation {id}")),
+            "got: {removed}"
+        );
+        let again = run_as(&agent, user, json!({ "action": "remove", "id": id }))
+            .await
+            .expect("a second removal is not a failure");
+        assert_eq!(again, "No active automation with that id.");
+
+        let err = run_as(&agent, user, json!({ "action": "stop" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("usage: `action` must be one of list, add, remove"),
+            "got: {err}"
+        );
+        let err = run_as(&agent, user, json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("missing required argument \"action\""),
+            "got: {err}"
+        );
     }
 }

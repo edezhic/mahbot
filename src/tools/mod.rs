@@ -2,6 +2,7 @@
 
 use anyhow::Context;
 pub(crate) mod active_models;
+pub(crate) mod agents;
 pub(crate) mod analyze;
 pub(crate) mod automations;
 pub mod bun;
@@ -14,7 +15,9 @@ pub(crate) mod chrome_tab_ledger;
 pub(crate) mod chrome_tabs;
 // Computer-use tool (GUI observe/act); every other platform reaches the stub, never advertised.
 pub mod computer;
+pub(crate) mod config;
 pub(crate) mod custom;
+pub(crate) mod debug;
 pub(crate) mod delegation;
 pub(crate) mod document;
 pub(crate) mod edit;
@@ -24,8 +27,6 @@ pub(crate) mod hyperframes;
 pub(crate) mod image_gen;
 pub(crate) mod implement;
 pub(crate) mod listing;
-pub(crate) mod mahbot_config;
-pub(crate) mod mahbot_debug;
 pub mod media_catalog;
 // The one always-present dispatcher onto every MCP connection.
 pub(crate) mod mcp;
@@ -186,18 +187,17 @@ pub(crate) fn fit_request_body_budget(
     );
 }
 
-pub(crate) use analyze::{AnalyzeDepth, AnalyzeTool};
-pub(crate) use automations::{AddAutomationTool, ListAutomationsTool, RemoveAutomationTool};
+pub(crate) use agents::{AgentsKind, AgentsTool};
+pub(crate) use automations::AutomationsTool;
 pub(crate) use chrome::ChromeTool;
 pub(crate) use computer::ComputerTool;
+pub(crate) use config::ConfigTool;
 pub(crate) use custom::CustomTool;
-pub(crate) use document::DocumentTool;
+pub(crate) use debug::DebugTool;
 pub(crate) use edit::EditTool;
 pub(crate) use files::FilesTool;
 pub(crate) use hyperframes::HyperframesTool;
 pub(crate) use image_gen::ImageGenTool;
-pub(crate) use mahbot_config::MahbotConfigTool;
-pub(crate) use mahbot_debug::MahbotDebugTool;
 pub(crate) use mcp::McpTool;
 pub(crate) use photocraft::PhotocraftTool;
 pub(crate) use read::ReadTool;
@@ -205,7 +205,7 @@ pub(crate) use report_gap::ReportGapTool;
 pub(crate) use say::SayTool;
 pub(crate) use search::SearchTool;
 pub(crate) use search_archived_tickets::SearchArchivedTicketsTool;
-pub(crate) use send::{Addressee, SendTool};
+pub(crate) use send::Addressee;
 pub(crate) use shell::{ShellMode, ShellTool};
 pub(crate) use show_tab::ShowTabTool;
 pub(crate) use sleep::SleepTool;
@@ -218,7 +218,7 @@ pub(crate) use video_gen::VideoGenTool;
 pub(crate) use web_search::WebSearchTool;
 pub(crate) use workspace::WorkspaceTool;
 
-use crate::agent::message_router::{AgentJob, MessageKind};
+use crate::agent::message_router::MessageKind;
 use crate::{Tool, Workspace};
 use futures_util::FutureExt;
 use std::borrow::Cow;
@@ -230,7 +230,8 @@ use crate::util::json::{
     get_opt_str_strict, get_opt_u64, get_str, get_str_array, get_usize, wrong_type,
 };
 
-/// The shared `message` argument of `analyze` and `send`: required, non-empty once trimmed.
+/// The shared `message` argument of the dispatch and research engines behind `agents`: required,
+/// non-empty once trimmed.
 pub(crate) fn get_dispatch_message(args: &serde_json::Value) -> anyhow::Result<&str> {
     let message = get_str(args, "message")?;
     anyhow::ensure!(
@@ -340,9 +341,10 @@ pub(crate) fn refuse_unknown_fields(
 /// {…}}}`.
 ///
 /// The one statement of those spellings: [`crate::Tool::normalized_arguments`]'s default and
-/// `document`'s normalizer both resolve through it. A tool whose dispatch reads further spellings
-/// is read conservatively: it can under-refuse, never refuse a call the tool would run. A *string*
-/// action is left as it is, because the tool is the one that knows whether its own name is there.
+/// the document engine's normalizer both resolve through it. A tool whose dispatch reads further
+/// spellings is read conservatively: it can under-refuse, never refuse a call the tool would run. A
+/// *string* action is left as it is, because the tool is the one that knows whether its own name is
+/// there.
 pub(crate) fn flatten_action(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
     let Some(object) = args.as_object() else {
         return Ok(args.clone());
@@ -599,8 +601,8 @@ impl SyncDurableCore {
 
     /// Resolve a dangling tool call to the core that settles it, from the tool plus its choice
     /// argument — never by matching a stored round kind; anything else resolves to `None` and is
-    /// re-executed instead. `analyze` never resolves: a call left dangling by a crash was never
-    /// acknowledged, so it is settled with a note instead of dispatching again.
+    /// re-executed instead. A recorded `analyze` never resolves: a call left dangling by a crash was
+    /// never acknowledged, so it is settled with a note instead of dispatching again.
     #[must_use]
     pub(crate) fn from_call(name: &str, args: &serde_json::Value) -> Option<Self> {
         // A chain call is never settled as an ordinary round: binding its first step would deliver
@@ -615,6 +617,12 @@ impl SyncDurableCore {
         // choice is that kind — how a frame predating the merge reconnects to its unfinished round.
         let (core, argument, own_choice) = match name {
             "send" => (Self::Worker, Addressee::ARG, Addressee::Worker.as_str()),
+            // The merged tool's dispatch is the old `send`; any other action is never resumed.
+            crate::tools::agents::NAME
+                if args.get("action").and_then(serde_json::Value::as_str) == Some("dispatch") =>
+            {
+                (Self::Worker, Addressee::ARG, Addressee::Worker.as_str())
+            }
             _ => return None,
         };
         match args.get(argument) {
@@ -836,114 +844,6 @@ impl SyncDurableCore {
         }
     }
 
-    /// Durable async dispatch (SPAWN → run → CHECKPOINT → COMPLETE): run the core as a fresh spawn
-    /// with no session pin, then terminalize under the caller-generated `job_id`, created BEFORE
-    /// the spawn so ack and delivery share one id. `None` when cut by drain/shutdown or cancelled.
-    /// `delivery` is the caller's own workspace, `place` the directory the round executes in.
-    #[expect(clippy::too_many_arguments)] // one round's whole dispatch
-    pub(crate) async fn dispatch_durable(
-        self,
-        delivery: &crate::Workspace,
-        place: Option<&crate::Workspace>,
-        task: &str,
-        caller_role: crate::Role,
-        user_name: &str,
-        channel: &str,
-        job_id: &str,
-        custom: Option<crate::Launch>,
-        extract: Option<&crate::extract::Extract>,
-    ) -> Option<AgentJob> {
-        let exec = place.unwrap_or(delivery);
-        let exec_dir = place.map(|p| p.path.as_str());
-        let caller_role = caller_role.for_launch(custom.as_ref());
-        let result = match self
-            .run(
-                exec,
-                task,
-                CoreJobArgs {
-                    job_id,
-                    caller_role,
-                    user_name,
-                    channel,
-                    spawn: Some(SpawnRecord {
-                        delivery_name: &delivery.name,
-                        exec_dir,
-                        custom_launch: custom.as_ref(),
-                        suppressed: false,
-                    }),
-                    caller_agent_id: None,
-                    fail_on_checkpoint_error: false,
-                    chain: None,
-                    extract,
-                },
-            )
-            .await
-        {
-            Ok(SyncCoreOutcome::DrainCut) => {
-                // Drain-cut: the outcomes are checkpointed — leave the job `launched` for boot
-                // resume. A spurious envelope would discard them.
-                tracing::info!(
-                    job = %job_id,
-                    "{} round cut short by drain — job stays launched for boot resume",
-                    self.label(),
-                );
-                return None;
-            }
-            Ok(SyncCoreOutcome::Cancelled) => {
-                // Cancelled: the cancel action answered the caller and owns the rows, so nothing is
-                // completed, routed or removed. Unlike the drain-cut arm, the synthetic `dir-…`
-                // engine goes.
-                tracing::info!(
-                    job = %job_id,
-                    "{} round stopped by cancel — not completed, not routed",
-                    self.label(),
-                );
-                if let Some(place) = place {
-                    crate::tools::delegation::release_exec_engine(place);
-                }
-                return None;
-            }
-            Ok(SyncCoreOutcome::Terminal(result)) => result,
-            Err(e) => Err(e),
-        };
-        // The round is over: drop the synthetic `dir-…` engine it may have created (a managed
-        // workspace's own is left alone). The drain-cut path above skips this — that job resumes in
-        // the same directory.
-        if let Some(place) = place {
-            crate::tools::delegation::release_exec_engine(place);
-        }
-        if let Err(e) = &result
-            && crate::launch::is_paused(e)
-        {
-            tracing::info!(
-                job = %job_id,
-                "{} round stopped by a workspace pause — resumes at unpause",
-                self.label(),
-            );
-            return None;
-        }
-        let result = self
-            .deliverable(job_id, &delivery.name, extract, result)
-            .await
-            .map(Delivered::into_answer);
-        Some(
-            crate::jobs::complete_durable_job(
-                job_id,
-                self.build_async_message(job_id, &result, exec_dir, delivery),
-                self.message_kind(),
-                caller_role,
-                user_name,
-                channel,
-                &delivery.name,
-                custom,
-                None,
-                result.as_deref().ok(),
-                false,
-            )
-            .await,
-        )
-    }
-
     /// The answer a durable round delivers, and the shape it came back in: its JSON form when the
     /// caller asked for a schema, else the round's own result. A failed transformation forwards the
     /// whole answer, so the round's work is never lost and the round is never re-run.
@@ -1144,7 +1044,7 @@ impl SyncDurableCore {
         )
         .await;
         // A cancel landed while this resume ran: its result is never delivered — the last look
-        // before the route, mirroring `spawn_dispatch`.
+        // before the route.
         if self.stopped_by_cancel(job_id) {
             return;
         }
@@ -1154,112 +1054,6 @@ impl SyncDurableCore {
             return;
         }
         crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
-    }
-
-    /// Spawn a boot-resume of one durable round. A plain function on purpose: a chain step's
-    /// re-dispatch reaches this from inside a resume, and inlining the spawn would make the two
-    /// futures refer to each other.
-    pub(crate) fn spawn_resume_round(
-        self,
-        job_id: String,
-        delivery: crate::Workspace,
-        exec_dir: Option<String>,
-    ) {
-        tokio::spawn(async move {
-            self.resume_durable_round(&job_id, &delivery, exec_dir.as_deref())
-                .await;
-        });
-    }
-
-    /// Async dispatch entry of `send`'s worker addressee: read the caller identity from the
-    /// `CURRENT_TOOL_*` task-locals, spawn the core's durable dispatch in the background, catch its
-    /// panics, and route the envelope to the caller's agent channel. `Ok(None)` (drain-cut or
-    /// cancel) routes nothing; the cancel signal is consulted right before the route, and the
-    /// `aborting()` guard skips routing into a consumer that stopped pulling.
-    /// `src/tools/research.rs` deliberately does not share this scaffold.
-    pub(crate) fn spawn_dispatch(
-        self,
-        delivery: &crate::Workspace,
-        place: Option<&crate::Workspace>,
-        task: &str,
-        caller_role: crate::Role,
-        job_id: String,
-        extract: Option<crate::extract::Extract>,
-    ) {
-        let user_name = crate::agent::tool_user_name();
-        let channel = crate::agent::tool_channel();
-        // Read synchronously before the spawn (task-local contract): the round's envelope and job
-        // row must carry the caller's branch for a custom role, the default construction role
-        // otherwise.
-        let custom = crate::agent::tool_delegation_launch();
-        let cancel_guard = self.cancel_guard(&job_id);
-        let (delivery, task) = (delivery.clone(), task.to_string());
-        let place = place.cloned();
-        let ws_name = delivery.name.clone();
-        tokio::spawn(async move {
-            let _cancel_guard = cancel_guard;
-            let exec_dir = place.as_ref().map(|p| p.path.as_str());
-            let round = caught_round(&format!("{} round dispatch", self.label()), async {
-                self.dispatch_durable(
-                    &delivery,
-                    place.as_ref(),
-                    &task,
-                    caller_role,
-                    &user_name,
-                    &channel,
-                    &job_id,
-                    custom.clone(),
-                    extract.as_ref(),
-                )
-                .await
-            })
-            .await;
-            let envelope = match round {
-                Ok(Some(envelope)) => envelope,
-                Ok(None) => {
-                    return;
-                }
-                Err(panic) => {
-                    // The round is over (as a panic): drop the synthetic `dir-…` engine it may have
-                    // created before the envelope.
-                    if let Some(exec) = place.as_ref() {
-                        crate::tools::delegation::release_exec_engine(exec);
-                    }
-                    // A custom-role round owns a custom branch address: derive the envelope's role
-                    // the same way `dispatch_durable` does.
-                    let role = caller_role.for_launch(custom.as_ref());
-                    AgentJob {
-                        content: self.build_async_message(
-                            &job_id,
-                            &Err(anyhow::anyhow!("dispatch panicked: {panic}")),
-                            exec_dir,
-                            &delivery,
-                        ),
-                        workspace_name: ws_name,
-                        user_name,
-                        channel,
-                        kind: self.message_kind(),
-                        role,
-                        reply_target: None,
-                        pending_job_id: Some(job_id.clone()),
-                        pause_notice_id: None,
-                        originating_workspace: None,
-                        custom_role: custom,
-                        reply_to_custom: None,
-                        urgent: false,
-                        extract: None,
-                        suppressed: false,
-                    }
-                }
-            };
-            if self.stopped_by_cancel(&job_id) {
-                return;
-            }
-            if crate::shutdown::aborting() {
-                return;
-            }
-            crate::jobs::deliver_result(envelope, None).await;
-        });
     }
 }
 
@@ -1584,9 +1378,9 @@ fn normalize_tool_arguments(name: &str, args: &mut serde_json::Value) {
     };
 
     // Apply path aliases for every tool call; a tool that does not take a "path" ignores the extra
-    // key — except the document and computer tools, whose contract refuses every argument an action
-    // does not take.
-    if name != "document" && name != "computer" {
+    // key — except `edit` and `computer`, whose contract refuses every argument an action does not
+    // take.
+    if name != "edit" && name != "computer" {
         for &alias in PATH_ALIAS_KEYS {
             remap_arg_key(obj, alias, "path");
         }
@@ -2205,13 +1999,9 @@ mod tests {
 
     #[test]
     fn all_media_tools_implement_media_marker() {
-        let tools: [(&str, Box<dyn Tool>); 4] = [
+        let tools: [(&str, Box<dyn Tool>); 3] = [
             ("ImageGenTool", Box::new(ImageGenTool)),
             ("VideoGenTool", Box::new(VideoGenTool)),
-            (
-                "DocumentTool",
-                Box::new(DocumentTool::new(path::PathAccess::Workspace)),
-            ),
             (
                 "HyperframesTool",
                 Box::new(HyperframesTool::new(path::PathAccess::Workspace)),

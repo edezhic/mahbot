@@ -1,12 +1,10 @@
 //! The product's own configuration surface — the admin's Assistant's one way to change it without a
 //! window: the settings (`get` / `list` / `set`), the provider/Telegram/owner setup, accounts, tool
-//! grants, custom roles and a workspace profile, plus the two texts it serves whole. Adding a
-//! managed workspace is not one of its actions — that lives in the `workspace` tool.
+//! grants, custom roles, plus the two texts it serves whole. A managed workspace and its profile are
+//! not its actions — those live in the `workspace` tool.
 //!
-//! The four profile actions (`profile`, `confirm_profile`, `set_profile`, `reset_profile`) are the
-//! `workspace` tool's own, delegated to. The whole text is the `reference` asset, which
-//! `mahbot config reference` prints too, so the two cannot drift; the Telegram policy lives in
-//! [`crate::users::telegram`].
+//! The whole text is the `reference` asset, which `mahbot config reference` prints too, so the two
+//! cannot drift; the Telegram policy lives in [`crate::users::telegram`].
 use crate::config::{
     CONFIG_KEY_DEEPSEEK_KEY, CONFIG_KEY_EXA_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN,
     CONFIG_KEY_WEB_SEARCH_PROVIDER,
@@ -103,10 +101,6 @@ fn build_schema() -> serde_json::Value {
                     "update_custom_role",
                     "list_custom_roles",
                     "delete_custom_role",
-                    "profile",
-                    "confirm_profile",
-                    "set_profile",
-                    "reset_profile",
                 ],
                 "description": "Which action. Its `reference` action gives every action and field in full."
             },
@@ -176,7 +170,7 @@ fn build_schema() -> serde_json::Value {
             },
             "tool": {
                 "type": "string",
-                "description": "(grant_tool / revoke_tool) The tool's name — `analyze`, `image_gen`, \
+                "description": "(grant_tool / revoke_tool) The tool's name — `agents`, `image_gen`, \
                                 `video_gen`, or a script in the 'shared' folder of your personal \
                                 workspace."
             },
@@ -193,35 +187,18 @@ fn build_schema() -> serde_json::Value {
             "prompt": {
                 "type": "string",
                 "description": "(custom roles) Its whole definition — everything the role is told."
-            },
-            "workspace": {
-                "type": "string",
-                "description": "(profile / confirm_profile / set_profile / reset_profile) The \
-                              managed workspace, spelled as `mahbot workspace list` spells it."
-            },
-            "stage": {
-                "type": "string",
-                "description": super::workspace::stage_field()
-            },
-            "role": {
-                "type": "string",
-                "description": super::workspace::ROLE_FIELD
-            },
-            "criteria": {
-                "type": "string",
-                "description": super::workspace::CRITERIA_FIELD
             }
         }),
         &["action"],
     )
 }
 
-pub(crate) struct MahbotConfigTool;
+pub(crate) struct ConfigTool;
 
 #[async_trait]
-impl Tool for MahbotConfigTool {
+impl Tool for ConfigTool {
     fn name(&self) -> &'static str {
-        "mahbot_config"
+        "config"
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -263,8 +240,8 @@ impl Tool for MahbotConfigTool {
         self.answer(args).await
     }
 
-    /// The `reference`, `about` and `profile` answers reach the model whole; every other answer
-    /// keeps the ~5 KB budget.
+    /// The `reference` and `about` answers reach the model whole; every other answer keeps the
+    /// ~5 KB budget.
     async fn execute_with_payloads(
         &self,
         ws: &Workspace,
@@ -272,7 +249,7 @@ impl Tool for MahbotConfigTool {
     ) -> anyhow::Result<crate::tools::ToolOutput> {
         let preserve_text = matches!(
             args.get("action").and_then(serde_json::Value::as_str),
-            Some("reference" | "about" | "profile")
+            Some("reference" | "about")
         );
         let text = self.execute(ws, args.clone()).await?;
         let mut output = crate::tools::with_image_payload(self, text, ws, &args).await;
@@ -281,7 +258,7 @@ impl Tool for MahbotConfigTool {
     }
 }
 
-impl MahbotConfigTool {
+impl ConfigTool {
     /// The one dispatch both faces of the tool go through: `execute` renders it to its text and
     /// [`Tool::execute_answer`] hands it over with the partiality flag a command-line caller reads.
     ///
@@ -291,7 +268,7 @@ impl MahbotConfigTool {
     async fn answer(&self, args: serde_json::Value) -> anyhow::Result<ToolAnswer> {
         super::refuse_unknown_fields(schema(), &args, super::REFERENCE_ACTION_HINT)?;
         match super::get_str(&args, "action")? {
-            "reference" => Ok(ToolAnswer::done(crate::settings::reference())),
+            "reference" => Ok(ToolAnswer::done(crate::settings::config_reference())),
             "about" => Ok(ToolAnswer::done(crate::settings::about())),
             "get" => Ok(ToolAnswer::done(
                 crate::settings::get(super::get_str(&args, "setting")?).await?,
@@ -319,19 +296,6 @@ impl MahbotConfigTool {
             "update_custom_role" => Ok(ToolAnswer::done(self.exec_update_custom_role(args).await?)),
             "list_custom_roles" => Ok(ToolAnswer::done(self.exec_list_custom_roles().await?)),
             "delete_custom_role" => Ok(ToolAnswer::done(self.exec_delete_custom_role(args).await?)),
-            "profile" => Ok(ToolAnswer::done(
-                crate::tools::workspace::show_profile(super::get_str(&args, "workspace")?).await?,
-            )),
-            "confirm_profile" => Ok(ToolAnswer::done(
-                crate::tools::workspace::confirm_profile(super::get_str(&args, "workspace")?)
-                    .await?,
-            )),
-            "set_profile" => Ok(ToolAnswer::done(
-                crate::tools::workspace::set_profile(&args).await?,
-            )),
-            "reset_profile" => Ok(ToolAnswer::done(
-                crate::tools::workspace::reset_profile(super::get_str(&args, "workspace")?).await?,
-            )),
             other => Err(err(format!(
                 "unknown action '{other}' — call the `reference` action (`mahbot config \
                  reference`) for every action and field"
@@ -688,7 +652,7 @@ mod tests {
     /// The reference and README arrive whole; every other answer keeps the budget.
     #[tokio::test]
     async fn the_static_texts_arrive_whole_and_other_answers_do_not() {
-        let tool = MahbotConfigTool;
+        let tool = ConfigTool;
         let ws = test_ws("/tmp/test_ws");
 
         let reference = tool
@@ -735,7 +699,7 @@ mod tests {
     /// Every credential is kept out of the record: the row is a log kept for hours.
     #[test]
     fn a_call_is_recorded_without_its_credentials() {
-        let tool = MahbotConfigTool;
+        let tool = ConfigTool;
         let args = json!({
             "action": "setup",
             "provider_key": "sk-or-v1-secret",
@@ -817,7 +781,7 @@ mod tests {
     async fn a_granted_builtin_reaches_the_guest_turn_and_revoking_takes_it_back() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let tool = MahbotConfigTool;
+        let tool = ConfigTool;
         let ws = test_ws("/tmp/test_ws");
         let guest = "granted_builtin_guest";
         crate::users::store()
@@ -871,7 +835,7 @@ mod tests {
     async fn an_unstorable_grant_entry_is_never_reported_as_a_permission() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let tool = MahbotConfigTool;
+        let tool = ConfigTool;
         let ws = test_ws("/tmp/test_ws");
         let guest = "unstorable_grant_guest";
         crate::users::store()
@@ -880,7 +844,7 @@ mod tests {
             .expect("create the guest account");
 
         // A name the list can never hold and one never granted: neither is a revocation.
-        for name in ["web_search", "analyze:quick", "never_granted"] {
+        for name in ["web_search", "agents:research:quick", "never_granted"] {
             let answer = tool
                 .execute(
                     &ws,
@@ -896,7 +860,7 @@ mod tests {
 
         // A stored entry the list does not act on still shows, flagged.
         crate::users::store()
-            .add_grant(guest, "analyze:quick")
+            .add_grant(guest, "agents:research:quick")
             .await
             .expect("seed the entry the list does not act on");
         let answer = tool
@@ -904,7 +868,7 @@ mod tests {
             .await
             .expect("the list is answered");
         assert!(
-            answer.contains("analyze:quick") && answer.contains("granted nothing"),
+            answer.contains("agents:research:quick") && answer.contains("granted nothing"),
             "the inert entry must be listed and flagged, got: {answer}"
         );
     }
@@ -914,7 +878,7 @@ mod tests {
     async fn an_account_lives_through_creation_binding_and_deletion() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_test_stores().await;
-        let tool = MahbotConfigTool;
+        let tool = ConfigTool;
         let ws = test_ws("/tmp/test_ws");
         let name = "probe_guest";
         let handle = "77700042";
@@ -1000,7 +964,7 @@ mod tests {
     #[tokio::test]
     async fn add_user_answers_a_partial_result_when_the_folder_cannot_be_created() {
         crate::util::test::init_test_stores().await;
-        let tool = MahbotConfigTool;
+        let tool = ConfigTool;
         let ws = test_ws("/tmp/test_ws");
         // A file where the folder must go makes `create_dir_all` fail.
         let name = "FolderRefusedGuest";

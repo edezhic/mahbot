@@ -929,7 +929,7 @@ impl Tool for WebSearchTool {
         true
     }
 
-    fn side_effects(&self) -> bool {
+    fn side_effects(&self, _args: &serde_json::Value) -> bool {
         false // web search has no workspace side effects
     }
 

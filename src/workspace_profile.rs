@@ -1031,7 +1031,7 @@ mod tests {
             "a shipped role carries neither a launch nor a stage"
         );
 
-        let writer = Staffed::custom(Slot::Reviewer, custom("writer", &["document"]));
+        let writer = Staffed::custom(Slot::Reviewer, custom("writer", &["edit"]));
         assert!(writer.edits_tree());
     }
 

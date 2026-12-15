@@ -1,1 +1,0 @@
-`quick` is one round.

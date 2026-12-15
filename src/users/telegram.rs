@@ -15,7 +15,7 @@ use anyhow::Result;
 pub(crate) const CHANNEL: &str = "telegram";
 
 /// The account store, or a refusal while boot has not brought it up: these helpers are reached from
-/// a GUI task and the `mahbot_config` tool, so this is an error the surface shows, not a panic.
+/// a GUI task and the `config` tool, so this is an error the surface shows, not a panic.
 fn store() -> Result<&'static UserStore> {
     crate::users::store_if_ready()
         .ok_or_else(|| anyhow::anyhow!("the account store is not running yet"))

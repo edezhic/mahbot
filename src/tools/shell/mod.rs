@@ -3101,7 +3101,7 @@ impl Tool for ShellTool {
         }
     }
 
-    fn side_effects(&self) -> bool {
+    fn side_effects(&self, _args: &serde_json::Value) -> bool {
         // ReadOnly validates against a mutating-command blocklist — best-effort, not a sandbox.
         self.mode != ShellMode::ReadOnly
     }
@@ -4295,9 +4295,10 @@ mod tests {
             "config answer line must survive intact"
         );
 
-        // `mahbot jobs status` prints a record's answer whole — head/tail would cut it and the line
-        // cap would shred it, which is the one thing that command promises not to do. Kept under
-        // the tool budget so the answer itself (not the spill hint) is what the agent receives.
+        // `mahbot agents result` prints a record's answer whole — head/tail would cut it and the
+        // line cap would shred it, which is the one thing that command promises not to do. Kept
+        // under the tool budget so the answer itself (not the spill hint) is what the agent
+        // receives.
         let answer = (1..=25)
             .map(|line| {
                 if line == 13 {
@@ -4310,7 +4311,7 @@ mod tests {
             .join("\n");
         assert!(answer.len() < TOOL_OUTPUT_BUDGET_BYTES);
         let result = process_shell_output(
-            "mahbot jobs status --id abcdefghij",
+            "mahbot agents result --job-id abcdefghij",
             &answer,
             "",
             0,

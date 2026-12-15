@@ -1,5 +1,5 @@
 //! Stops one of the calling session's dispatched quick analysis rounds, by job id, and durably
-//! discards its result.
+//! discards its result. The `agents` tool's `stop` action is its one door.
 //!
 //! A round is the caller's while its `jobs` row does or its result waits in `pending_jobs`;
 //! anything else is answered as not the caller's.
@@ -18,7 +18,7 @@ use crate::agent::message_router::MessageKind;
 use crate::agent::registry::ParentKey;
 use crate::db::Connection;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cancelled {
     /// Was live; now stopped.
     Stopped,
@@ -89,23 +89,4 @@ async fn locate(
         }
     }
     Ok(None)
-}
-
-/// One plain line per outcome.
-#[must_use]
-pub(crate) fn answer(outcome: &Cancelled, job_id: &str) -> String {
-    match outcome {
-        Cancelled::Stopped => format!(
-            "Cancelled the analysis round (job {job_id}): its analysts stop and its result will \
-             not be delivered to this session."
-        ),
-        Cancelled::Discarded => format!(
-            "Analysis round (job {job_id}) had already produced its result — the result was \
-             discarded and will not be delivered to this session."
-        ),
-        Cancelled::NotMine => format!(
-            "No analysis round of this session to cancel for job {job_id}: this action stops \
-             only the quick analysis rounds this session dispatched, and nothing was changed."
-        ),
-    }
 }

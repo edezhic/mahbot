@@ -20,7 +20,7 @@
 //! An entry stays only if it changes the end state of a brand-new database, or if it can still be
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
-//! `24`/`26` always stay and of the upgrade half only `79`–`85` and `87`–`96`.
+//! `24`/`26` always stay and of the upgrade half only `79`–`85` and `87`–`97`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -33,7 +33,7 @@
 //! - `86` — retired: the `send_outcomes` table, shipped in 0.11.2, so a store that applied it may
 //!   hold a receipt written on that build. **Never reuse this id**; entry `88` carries those rows
 //!   onto their `turn` records and drops the table.
-//! - `88`–`96` — no shipped build records them. Next id: `97`.
+//! - `88`–`97` — no shipped build records them. Next id: `98`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -618,7 +618,7 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
-/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`85` and `87`–`96`, the
+/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`85` and `87`–`97`, the
 /// entries that can still be pending on a store that has run a 0.10.x build. `69` and `86` are
 /// retired and never reused; each entry's own doc says what it does.
 ///
@@ -633,6 +633,8 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 /// - `93` creates `mcp_servers`; `94` adds a record's stored answer and its delivery choice.
 /// - `95` moves every trace of the retired image-generation model onto its successor.
 /// - `96` drops `workspaces.notes`, the free-text rules field the markdown files replaced.
+/// - `97` repoints stored grants, custom-role tool lists and automation triggers to the surviving
+///   tool names.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -728,6 +730,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "96",
         target: TargetDb::Core,
         body: MigrationBody::Rust(drop_workspace_notes),
+    },
+    Migration {
+        id: "97",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(migrate_tool_names),
     },
 ];
 
@@ -872,7 +879,7 @@ fn add_record_answer(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
 
 /// Entry `94`: the answer a handover's record keeps and whether its result may be delivered at all.
 /// `answer` is the bare text the addressee's recipient would have received — after extraction,
-/// before any envelope — stored when the record settles so `mahbot jobs status` can read it back: a
+/// before any envelope — stored when the record settles so `mahbot agents result` can read it back: a
 /// script that started a job has no other addressable place for its outcome. A DELIBERATE reversal
 /// of keeping answers out of the record (see [`crate::jobs::settle_where`]). `suppressed` records
 /// that the caller asked for no delivery, so no restart path can deliver what it refused.
@@ -1099,6 +1106,376 @@ async fn run_drop_workspace_notes(conn: &Connection) -> anyhow::Result<()> {
             .context("Failed to drop workspaces.notes")?;
     }
     Ok(())
+}
+
+/// Entry `97`: the tool surface was cut to one door per capability. Stored grants, custom-role tool
+/// lists and automation triggers are repointed to the surviving names, preserving each entry's
+/// reach. A `custom:<script>` entry is a script, never a tool, and is left alone — including one
+/// whose script happens to share a retired tool's name.
+fn migrate_tool_names(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_migrate_tool_names(conn))
+}
+
+async fn run_migrate_tool_names(conn: &Connection) -> anyhow::Result<()> {
+    for table in ["users", "custom_roles"] {
+        let (column, surface) = if table == "users" {
+            ("granted_tools", GrantSurface::Account)
+        } else {
+            ("tools", GrantSurface::Role)
+        };
+        let rows = conn
+            .query(&format!("SELECT name, {column} FROM {table}"), ())
+            .await
+            .with_context(|| format!("read {table}.{column}"))?;
+        for row in rows {
+            let Ok(name) = row.get::<String>(0) else {
+                continue;
+            };
+            let Ok(Some(raw)) = row.get::<Option<String>>(1) else {
+                continue;
+            };
+            let Ok(entries) = serde_json::from_str::<Vec<String>>(&raw) else {
+                continue;
+            };
+            let migrated = merge_entries(
+                entries
+                    .iter()
+                    .flat_map(|entry| migrate_entry(entry, surface))
+                    .collect(),
+            );
+            if migrated == entries {
+                continue;
+            }
+            let encoded = serde_json::to_string(&migrated).expect("a string list serializes");
+            conn.execute(
+                &format!("UPDATE {table} SET {column} = ?1 WHERE name = ?2"),
+                crate::db::params![encoded.as_str(), name.as_str()],
+            )
+            .await
+            .with_context(|| format!("rewrite {table}.{column} for {name}"))?;
+        }
+    }
+    let rows = conn
+        .query(
+            "SELECT id, trigger FROM automations WHERE trigger IS NOT NULL",
+            (),
+        )
+        .await
+        .context("read automations.trigger")?;
+    for row in rows {
+        let Ok(id) = row.get::<String>(0) else {
+            continue;
+        };
+        let Ok(Some(raw)) = row.get::<Option<String>>(1) else {
+            continue;
+        };
+        let Ok(mut trigger) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        // Only an explicit `builtin: true` names a tool: a row written before the bit was recorded
+        // decodes as a script, which is what a trigger could name then, and is never repointed.
+        if trigger.get("builtin").and_then(serde_json::Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(tool) = trigger.get("tool").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let args = trigger
+            .get("args")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let action = args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let Some((replacement, change)) = migrate_trigger_tool(tool, action.as_deref(), &args)
+        else {
+            continue;
+        };
+        trigger["tool"] = serde_json::Value::String(replacement.to_string());
+        apply_trigger_change(&mut trigger, change);
+        let encoded = serde_json::to_string(&trigger).expect("a trigger serializes");
+        conn.execute(
+            "UPDATE automations SET trigger = ?1 WHERE id = ?2",
+            crate::db::params![encoded.as_str(), id.as_str()],
+        )
+        .await
+        .with_context(|| format!("rewrite the trigger of automation {id}"))?;
+    }
+    Ok(())
+}
+
+/// One entry per tool: two old entries that both map onto `agents` become one entry carrying both
+/// kinds — the grammar refuses the same tool named twice. A script or a connection names one thing
+/// each and only loses exact repeats.
+fn merge_entries(entries: Vec<String>) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let named_thing = crate::tools::grants::is_script_entry(&entry)
+            || crate::tools::grants::connection_of(&entry).is_some();
+        let parts = if named_thing {
+            None
+        } else {
+            entry
+                .split_once(':')
+                .map(|(base, kinds)| (base.to_string(), kinds.to_string()))
+        };
+        let Some((base, kinds)) = parts else {
+            if !merged.contains(&entry) {
+                merged.push(entry);
+            }
+            continue;
+        };
+        let position = merged
+            .iter()
+            .position(|held| crate::tools::grants::tool_name(held) == base);
+        let Some(index) = position else {
+            merged.push(entry);
+            continue;
+        };
+        let mut all: Vec<String> = merged[index]
+            .split_once(':')
+            .map_or("", |(_, held)| held)
+            .split(',')
+            .filter(|kind| !kind.is_empty())
+            .map(str::to_string)
+            .collect();
+        for kind in kinds.split(',').filter(|kind| !kind.is_empty()) {
+            if !all.iter().any(|held| held == kind) {
+                all.push(kind.to_string());
+            }
+        }
+        merged[index] = format!("{base}:{}", all.join(","));
+    }
+    merged
+}
+
+/// Which list an entry was stored in: an account's grants name whole tools, a custom role's list
+/// names tool and kinds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrantSurface {
+    Account,
+    Role,
+}
+
+/// The `prefix:kind` entries a stored kind list still names, once each, in order. A kind the
+/// surviving grammar does not know (`send:guest`, `analyze:wide`) granted nothing, so it is dropped
+/// rather than written as an entry the grammar would refuse.
+fn surviving_kinds(kinds: &str, prefix: &str) -> Vec<String> {
+    let mut surviving: Vec<String> = Vec::new();
+    for kind in kinds.split(',') {
+        let entry = format!("{prefix}:{}", kind.trim());
+        if crate::tools::agents::AgentsKind::parse(&entry).is_some() && !surviving.contains(&entry)
+        {
+            surviving.push(entry);
+        }
+    }
+    surviving
+}
+
+/// The surviving entries a stored grant entry becomes: one, except a role's `document`, which keeps
+/// both the document tool (`edit`) and page drawing (`read`). An empty list drops an entry that
+/// never granted anything and names a tool that is gone.
+fn migrate_entry(entry: &str, surface: GrantSurface) -> Vec<String> {
+    let (base, kinds) = match entry.split_once(':') {
+        Some((base, kinds)) => (base, Some(kinds)),
+        None => (entry, None),
+    };
+    // Only `send` and `analyze` carried kinds before this migration, and the surviving kind-carrying
+    // tools (`agents`, `automations`) are written by it — a re-run must keep them. A suffix on any
+    // other tool was refused outright, and an account matched its grants whole, so such an entry
+    // granted nothing on either surface: it is dropped rather than repointed into a reach it never
+    // had. A script or a connection is not a kind.
+    let kind_taking =
+        matches!(base, "send" | "analyze") || crate::tools::grants::kinds_of(base).is_some();
+    if kinds.is_some()
+        && !kind_taking
+        && crate::tools::grants::script_of(entry).is_none()
+        && crate::tools::grants::connection_of(entry).is_none()
+    {
+        return Vec::new();
+    }
+    // An account matched its grants whole, so only the bare `analyze` becomes a guest's `agents` —
+    // the quick round it granted, plus `list`, `result` and `stop` over that guest's own work.
+    // Every other retired name granted an account nothing and is dropped.
+    if surface == GrantSurface::Account {
+        return match base {
+            "analyze" if kinds.is_none() => vec!["agents".to_string()],
+            "analyze" | "send" | "document" | "add_automation" | "list_automations"
+            | "remove_automation" | "mahbot_config" | "mahbot_debug" => Vec::new(),
+            _ => vec![entry.to_string()],
+        };
+    }
+    let migrated = match base {
+        "send" => {
+            let mapped = surviving_kinds(kinds.unwrap_or("worker"), "dispatch");
+            if mapped.is_empty() {
+                return Vec::new();
+            }
+            format!("agents:{}", mapped.join(","))
+        }
+        "analyze" => {
+            // A bare `analyze` was the quick depth and carried the cancel action; `research` alone
+            // would grant both depths, and the cancel door is `stop` now.
+            let kinds = kinds.unwrap_or("quick");
+            let mut mapped = surviving_kinds(kinds, "research");
+            if mapped.is_empty() {
+                return Vec::new();
+            }
+            if kinds.split(',').any(|kind| kind.trim() == "quick") {
+                mapped.push("stop".to_string());
+            }
+            format!("agents:{}", mapped.join(","))
+        }
+        "document" => {
+            // Page drawing moved to `read`: a role that held `document` keeps both.
+            return vec!["edit".to_string(), "read".to_string()];
+        }
+        "mahbot_config" => "config".to_string(),
+        "mahbot_debug" => "debug".to_string(),
+        "add_automation" => "automations:add".to_string(),
+        "list_automations" => "automations:list".to_string(),
+        "remove_automation" => "automations:remove".to_string(),
+        // A script (`custom:<name>`), a connection (`mcp:<server>`), or a tool that kept its name.
+        _ => entry.to_string(),
+    };
+    vec![migrated]
+}
+
+/// What a repointed trigger's `args.action` becomes.
+#[derive(Clone, Copy)]
+enum TriggerAction {
+    /// The new tool needs the action the old one implied.
+    Set(&'static str),
+    /// `create` moved to a tool that names the file it writes: the action stays `create`, and the
+    /// old `file_name` becomes the `path` that action now needs.
+    Create,
+    /// The old action named a door the new tool has no action for.
+    Drop,
+    /// The stored action means the same on the new tool.
+    Keep,
+}
+
+/// A built-in trigger's surviving tool, with what becomes of the action it carries.
+fn migrate_trigger_tool(
+    tool: &str,
+    action: Option<&str>,
+    args: &serde_json::Value,
+) -> Option<(&'static str, TriggerAction)> {
+    match tool {
+        // A round's cancel left for `stop`, which takes the same `job_id`.
+        "analyze" => Some(match action {
+            Some("cancel") => ("agents", TriggerAction::Set("stop")),
+            _ => ("agents", TriggerAction::Set("research")),
+        }),
+        "send" => Some(("agents", TriggerAction::Set("dispatch"))),
+        // Drawing a page left `document` for `read`, which takes the same `path` and `page` and has
+        // no action; a created document moved to `edit`, whose `create` names the file it writes.
+        "document" => Some(match action {
+            Some("render") => ("read", TriggerAction::Drop),
+            Some("create") => ("edit", TriggerAction::Create),
+            _ => ("edit", TriggerAction::Keep),
+        }),
+        // `edit` gained the action envelope it did not have: the old call was `create` or
+        // `replace`, told apart by whether it named a string to find. A call that already carries
+        // one was armed by a build that had the envelope, and is left as it is.
+        "edit" => Some(match action {
+            Some(_) => ("edit", TriggerAction::Keep),
+            None => (
+                "edit",
+                TriggerAction::Set(if args.get("old_string").is_some() {
+                    "replace"
+                } else {
+                    "create"
+                }),
+            ),
+        }),
+        "add_automation" => Some(("automations", TriggerAction::Set("add"))),
+        "list_automations" => Some(("automations", TriggerAction::Set("list"))),
+        "remove_automation" => Some(("automations", TriggerAction::Set("remove"))),
+        // The four profile actions left `config` for `workspace`; every other action stayed.
+        "mahbot_config" => Some(match action {
+            Some("profile" | "confirm_profile" | "set_profile" | "reset_profile") => {
+                ("workspace", TriggerAction::Keep)
+            }
+            _ => ("config", TriggerAction::Keep),
+        }),
+        "mahbot_debug" => Some(("debug", TriggerAction::Keep)),
+        _ => None,
+    }
+}
+
+/// Apply a trigger's repointing once its tool name is set: the action and the arguments the new
+/// action needs.
+fn apply_trigger_change(trigger: &mut serde_json::Value, change: TriggerAction) {
+    match change {
+        TriggerAction::Set(action) => {
+            trigger["args"]["action"] = serde_json::Value::String(action.to_string());
+        }
+        TriggerAction::Create => {
+            if let Some(args) = trigger
+                .get_mut("args")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                repoint_created_document(args);
+            }
+        }
+        TriggerAction::Drop => {
+            if let Some(args) = trigger
+                .get_mut("args")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                args.remove("action");
+            }
+        }
+        TriggerAction::Keep => {}
+    }
+}
+
+/// Rewrite a moved `document` `create`'s arguments into the new `edit create` shape: the action
+/// stays `create`, and the old `file_name` becomes the `path` it now names.
+fn repoint_created_document(args: &mut serde_json::Map<String, serde_json::Value>) {
+    args.insert(
+        "action".to_string(),
+        serde_json::Value::String("create".to_string()),
+    );
+    let format = args
+        .get("format")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("docx")
+        .to_string();
+    let file_name = args
+        .remove("file_name")
+        .and_then(|name| name.as_str().map(str::to_string));
+    args.insert(
+        "path".to_string(),
+        serde_json::Value::String(document_create_path(file_name.as_deref(), &format)),
+    );
+}
+
+/// The `path` a moved `document` `create` names: the old `file_name` (or the format's default
+/// base), with the format's extension, since the new `create` reads the format from the name. A
+/// document extension the old base already carried is replaced, exactly as the old `create` did.
+fn document_create_path(file_name: Option<&str>, format: &str) -> String {
+    let base = file_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(match format {
+            "xlsx" => "spreadsheet",
+            "pptx" => "presentation",
+            _ => "document",
+        });
+    let stem = match base.rsplit_once('.') {
+        Some((stem, extension))
+            if !stem.is_empty()
+                && ["docx", "docm", "xlsx", "xlsm", "pptx", "pptm", "pdf"]
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(extension)) =>
+        {
+            stem
+        }
+        _ => base,
+    };
+    format!("{stem}.{format}")
 }
 
 #[cfg(test)]
@@ -1591,7 +1968,7 @@ mod tests {
             applied,
             [
                 "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89", "91", "92", "93",
-                "94", "95", "96"
+                "94", "95", "96", "97"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -2215,6 +2592,214 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             lists(config_kv_rows(&conn).await),
             shipped,
             "an install predating the rows must receive them too"
+        );
+    }
+
+    /// One `TEXT` column of one row, decoded as a string list.
+    async fn string_list(conn: &Connection, table: &str, column: &str, name: &str) -> Vec<String> {
+        let raw: String = conn
+            .query(
+                &format!("SELECT {column} FROM {table} WHERE name = ?1"),
+                params![name],
+            )
+            .await
+            .expect("read the row")[0]
+            .get(0)
+            .expect("the column");
+        serde_json::from_str(&raw).expect("a stored list")
+    }
+
+    /// One automation's trigger, decoded.
+    async fn trigger_of(conn: &Connection, id: &str) -> serde_json::Value {
+        let raw: String = conn
+            .query("SELECT trigger FROM automations WHERE id = ?1", params![id])
+            .await
+            .expect("read the row")[0]
+            .get(0)
+            .expect("the trigger");
+        serde_json::from_str(&raw).expect("a stored trigger")
+    }
+
+    /// Entry `97` on the account and custom-role surfaces: every stored entry moves to the
+    /// surviving tool name, preserving its reach; a script entry sharing an old name is left alone.
+    #[tokio::test]
+    async fn migrate_tool_names_repoints_stored_grants() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_consolidated_store(tmp.path())
+            .await
+            .expect("fresh store");
+        conn.execute(
+            "INSERT INTO users (name, granted_tools) VALUES ('guest', ?1)",
+            params![
+                r#"["analyze","analyze:quick","image_gen:x","document","custom:send","mahbot_config"]"#
+            ],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO custom_roles (name, prompt, tools, behavior, created_at) VALUES ('r', 'p', ?1, 'continuous', '2026-01-01T00:00:00Z')",
+            params![r#"["send:worker","send:worker,worker","send:guest","analyze","analyze:deep","document","document:render","add_automation","remove_automation"]"#],
+        )
+        .await
+        .unwrap();
+
+        run_migrate_tool_names(&conn).await.expect("entry 97");
+
+        assert_eq!(
+            string_list(&conn, "users", "granted_tools", "guest").await,
+            ["agents", "custom:send"],
+            "a script named after an old tool stays a script; a retired name and a kind suffix on a \
+             whole-tool grant both granted nothing and are dropped"
+        );
+        let tools = string_list(&conn, "custom_roles", "tools", "r").await;
+        // A role that held `document` and not `read` keeps page drawing: the entry becomes both
+        // `edit` and `read`, in the position `document` held and ahead of the automations. A
+        // hand-written `send:guest` and a `document:render` both granted nothing — no grammar
+        // accepted them — so they become no entry at all, and a repeated kind is written once.
+        assert_eq!(
+            tools,
+            [
+                "agents:dispatch:worker,research:quick,stop,research:deep",
+                "edit",
+                "read",
+                "automations:add,remove"
+            ],
+            "each old tool's entries merge into one; a bare `analyze` stays quick-only and its \
+             cancel is the `stop` kind"
+        );
+        crate::tools::grants::parse(&tools).expect("the grammar accepts the migrated list");
+
+        // A crash before the ledger recorded entry 97 runs its body again: a migrated list — the
+        // kind-carrying `agents` and `automations` entries included — comes back unchanged.
+        run_migrate_tool_names(&conn)
+            .await
+            .expect("entry 97 re-run");
+        assert_eq!(
+            string_list(&conn, "users", "granted_tools", "guest").await,
+            ["agents", "custom:send"],
+            "a re-run of the migration loses no granted tool"
+        );
+        assert_eq!(
+            string_list(&conn, "custom_roles", "tools", "r").await,
+            tools,
+            "a re-run of the migration loses no granted kind"
+        );
+    }
+
+    /// Entry `97` on automation triggers: a built-in's tool and action move to the surviving door,
+    /// and a row that never recorded the bit names a script, which is never repointed.
+    #[tokio::test]
+    async fn migrate_tool_names_repoints_automation_triggers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_consolidated_store(tmp.path())
+            .await
+            .expect("fresh store");
+        for (id, trigger) in [
+            (
+                "a",
+                r#"{"tool":"analyze","args":{"message":"x"},"builtin":true}"#,
+            ),
+            (
+                "b",
+                r#"{"tool":"send","args":{"message":"x"},"builtin":false}"#,
+            ),
+            (
+                "c",
+                r#"{"tool":"document","args":{"action":"render","path":"a.pdf","page":2},"builtin":true}"#,
+            ),
+            (
+                "d",
+                r#"{"tool":"document","args":{"action":"docx_edit"},"builtin":true}"#,
+            ),
+            (
+                "e",
+                r#"{"tool":"mahbot_config","args":{"action":"profile","workspace":"w"},"builtin":true}"#,
+            ),
+            (
+                "f",
+                r#"{"tool":"edit","args":{"path":"a.txt","content":"x"},"builtin":true}"#,
+            ),
+            (
+                "g",
+                r#"{"tool":"edit","args":{"path":"a.txt","old_string":"a","new_string":"b"},"builtin":true}"#,
+            ),
+            (
+                "i",
+                r#"{"tool":"analyze","args":{"action":"cancel","job_id":"j"},"builtin":true}"#,
+            ),
+            (
+                "h",
+                r#"{"tool":"document","args":{"action":"create","format":"docx","file_name":"report","content":[{"type":"paragraph","text":"x"}]},"builtin":true}"#,
+            ),
+            // No bit at all: a row written before the bit names a script, never a tool.
+            ("j", r#"{"tool":"analyze","args":{"message":"x"}}"#),
+        ] {
+            conn.execute(
+                "INSERT INTO automations (id, session_id, user_name, kind, text, next_fire_at, created_at, trigger) \
+                 VALUES (?1, 's', 'admin', 'one-shot', 't', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?2)",
+                params![id, trigger],
+            )
+            .await
+            .unwrap();
+        }
+
+        run_migrate_tool_names(&conn).await.expect("entry 97");
+
+        let research = trigger_of(&conn, "a").await;
+        assert_eq!(research["tool"], "agents");
+        assert_eq!(research["args"]["action"], "research");
+        assert_eq!(
+            trigger_of(&conn, "b").await["tool"],
+            "send",
+            "a custom script is never repointed"
+        );
+        let rendered = trigger_of(&conn, "c").await;
+        assert_eq!(rendered["tool"], "read", "a page drawing is a reading now");
+        assert!(
+            rendered["args"].get("action").is_none(),
+            "`read` has no action: {rendered}"
+        );
+        assert_eq!(rendered["args"]["page"], 2, "the arguments mean the same");
+        let edited = trigger_of(&conn, "d").await;
+        assert_eq!(edited["tool"], "edit");
+        assert_eq!(edited["args"]["action"], "docx_edit", "the action stays");
+        let profiled = trigger_of(&conn, "e").await;
+        assert_eq!(profiled["tool"], "workspace", "the profile lives there now");
+        assert_eq!(profiled["args"]["action"], "profile");
+        assert_eq!(
+            trigger_of(&conn, "f").await["args"]["action"],
+            "create",
+            "the old `edit` had no action: a call with no string to find is a create"
+        );
+        assert_eq!(trigger_of(&conn, "g").await["args"]["action"], "replace");
+        let created = trigger_of(&conn, "h").await;
+        assert_eq!(created["tool"], "edit", "a created document is `edit`'s");
+        assert_eq!(created["args"]["action"], "create");
+        assert_eq!(
+            created["args"]["path"], "report.docx",
+            "the old `file_name` becomes the `path` the new action needs, with its format's \
+             extension"
+        );
+        assert!(
+            created["args"].get("file_name").is_none(),
+            "the old name does not travel beside the path: {created}"
+        );
+        assert_eq!(
+            created["args"]["format"], "docx",
+            "every other argument is kept"
+        );
+        assert_eq!(created["args"]["content"][0]["text"], "x");
+        let cancelled = trigger_of(&conn, "i").await;
+        assert_eq!(cancelled["tool"], "agents");
+        assert_eq!(
+            cancelled["args"]["action"], "stop",
+            "ending a round is `stop`, which takes the same `job_id`"
+        );
+        assert_eq!(cancelled["args"]["job_id"], "j");
+        assert_eq!(
+            trigger_of(&conn, "j").await["tool"],
+            "analyze",
+            "a row without the bit names a script"
         );
     }
 }

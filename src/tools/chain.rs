@@ -1,4 +1,4 @@
-//! A `send` chain: one call whose answer travels through more addressees before coming back.
+//! A `dispatch` chain: one call whose answer travels through more addressees before coming back.
 //!
 //! `for` belongs to the owner's Assistant alone: it names where a step's answer goes next, in the
 //! same shape as the call minus `message`, and may nest its own `for` — the call is step one, so
@@ -206,6 +206,12 @@ fn step_from(object: &serde_json::Map<String, serde_json::Value>) -> Result<Step
         }
     }
     for required in addressee.requires() {
+        // A chain step is a branch, never a bare conversation: one that names no `branch` gets the
+        // deterministic name its chain and step number give it ([`step_branch`]), so the name is
+        // never required of a step.
+        if required == Argument::Branch {
+            continue;
+        }
         if !given(required) {
             bail!(
                 "usage: a `{}` chain step needs `{}`",
@@ -259,7 +265,10 @@ async fn check(step: &Step, index: usize, total: usize, inherited: Option<&str>)
     match step.addressee {
         Addressee::Worker => {}
         Addressee::WorkerBranch => {
-            crate::custom_role::validate_worker_branch(step.branch.as_deref().unwrap_or_default())?;
+            // An unnamed step runs on the name its chain gives it, which the grammar cannot refuse.
+            if let Some(branch) = step.branch.as_deref() {
+                crate::custom_role::validate_branch(branch, "a worker branch")?;
+            }
         }
         Addressee::Role => {
             let name = step.name.as_deref().unwrap_or_default();
@@ -268,7 +277,7 @@ async fn check(step: &Step, index: usize, total: usize, inherited: Option<&str>)
                 "usage: no custom role named '{name}' — a chain step must name an existing role"
             );
             if let Some(identifier) = step.branch.as_deref() {
-                crate::custom_role::validate_identifier(identifier)?;
+                crate::custom_role::validate_branch(identifier, "a custom role branch")?;
             }
         }
         other => bail!("usage: `{}` cannot be a chain step", other.as_str()),
@@ -327,6 +336,32 @@ fn runs_as(step: &Step) -> &'static str {
     }
 }
 
+/// The branch a step runs on when it names none: one deterministic name per (chain, step), so a
+/// re-issued chain continues the same branches instead of starting new ones, and a branch that was
+/// swept simply starts fresh under the same name. The grammar of
+/// [`crate::custom_role::validate_branch`] holds: ASCII alphanumerics and hyphens.
+#[must_use]
+pub(crate) fn step_branch(chain_id: &str, step: usize) -> String {
+    let head: String = chain_id.chars().take(8).collect();
+    format!("c-{head}-{step}")
+}
+
+/// The branch this step runs on: the one it names, or the deterministic one its chain and number
+/// give it. A step is a branch, never the role's own memory.
+#[must_use]
+fn branch_of(chain: &Chain) -> String {
+    match chain
+        .current
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+    {
+        Some(branch) => branch.to_string(),
+        None => step_branch(&chain.id, chain.step),
+    }
+}
+
 /// Start a chain: dispatch step one and answer with what will happen.
 pub(crate) async fn start(
     chain: Chain,
@@ -380,8 +415,9 @@ pub(crate) async fn start(
     }
     Ok(crate::jobs::acknowledged(
         format!(
-            "Chain of {} steps started{}",
+            "Chain of {} steps started on branch '{}'{}",
             chain.total(),
+            branch_of(&chain),
             crate::jobs::arrival(
                 chain.suppressed,
                 "its final answer",
@@ -452,31 +488,19 @@ pub(crate) async fn dispatch(
         },
     )
     .await?;
-    let folder = place.as_ref().unwrap_or(origin);
     let dispatched = match step.addressee {
-        Addressee::Worker => {
-            // One agent that edits the tree holds a folder at a time, another chain included.
-            match BusyFolder::Chain(chain).check(folder, None).await {
-                Ok(()) => {
-                    crate::tools::implement::hand_over_chain_round(
-                        origin,
-                        place.as_ref(),
-                        message,
-                        chain,
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
-            }
-        }
-        Addressee::WorkerBranch => {
+        // A step starts its own conversation, so every working step is a named branch: an unnamed
+        // `worker` step runs on the deterministic name its chain and step number give it, so a
+        // re-issued chain continues the same branch.
+        Addressee::Worker | Addressee::WorkerBranch => {
             // A step waits in the conversation it names; another agent in the folder still fails
             // it.
             crate::launch::worker_branch(
                 origin,
-                step.branch.as_deref().unwrap_or_default(),
+                &branch_of(chain),
                 message,
                 place.as_ref(),
+                None,
                 None,
                 BusyFolder::Chain(chain),
                 // The chain record owns the step's schema, so the launch carries none: two carriers
@@ -493,12 +517,16 @@ pub(crate) async fn dispatch(
         Addressee::Role => {
             // `place_of` always resolves a role's folder, so the chain's own is never reached here.
             let workspace = place.as_ref().unwrap_or(origin);
+            // A step is a branch, not the role's memory: an unnamed one runs on the name its chain
+            // gives it, so the role's own conversation is never drafted into a chain.
+            let branch = branch_of(chain);
             // The launch owns the folder rule: only it knows which conversation is named.
             crate::launch::custom_role(
                 step.name.as_deref().unwrap_or_default(),
                 message,
-                step.branch.as_deref(),
+                Some(&branch),
                 workspace,
+                None,
                 None,
                 BusyFolder::Chain(chain),
                 // The chain record owns the step's schema — see the worker-branch arm.
@@ -653,8 +681,19 @@ async fn deliver(chain: &Chain, message: &str) {
         ..Workspace::default()
     });
     let (folder, root) = step_place(&chain.current, Some(chain), &origin).await;
-    crate::agent::message_router::deliver_chain_message(&chain.current, message, &folder, &root)
-        .await;
+    // The envelope names the branch the step actually ran on, which an unnamed step only learns
+    // from its chain.
+    let mut step = chain.current.clone();
+    step.branch = Some(branch_of(chain));
+    let record = crate::launch::record_id(&chain.id, chain.step);
+    crate::agent::message_router::deliver_chain_message(
+        &step,
+        message,
+        &folder,
+        &root,
+        Some(&record),
+    )
+    .await;
 }
 
 /// The folder an envelope names and its workspace: the step's `place`, else the inherited one, else
@@ -743,7 +782,15 @@ pub(crate) async fn abandon_unreadable(
         Some(origin) => step_place(step, None, &origin).await,
         None => (workspace.to_string(), workspace.to_string()),
     };
-    crate::agent::message_router::deliver_chain_message(step, &message, &folder, &root).await;
+    let record = named.map(|(chain_id, step)| crate::launch::record_id(chain_id, step));
+    crate::agent::message_router::deliver_chain_message(
+        step,
+        &message,
+        &folder,
+        &root,
+        record.as_deref(),
+    )
+    .await;
     if let Some(chain_id) = chain_id {
         crate::jobs::settle_record(
             chain_id,
@@ -882,6 +929,78 @@ mod tests {
     fn named(mut step: Step, place: &str) -> Step {
         step.place = Some(place.to_string());
         step
+    }
+
+    /// A step that names no branch runs on ONE deterministic name per (chain, step): re-issuing the
+    /// same chain continues the same branches instead of starting new ones, and the name always
+    /// fits the branch grammar.
+    #[test]
+    fn an_unnamed_chain_step_runs_on_one_deterministic_branch() {
+        let steps = vec![branch("kept"), worker(), role("briefer")];
+        let outer = steps[0].clone();
+        let next = steps[1..].to_vec();
+        let id = id_of("draft it", &outer, &next, false);
+        assert_eq!(
+            id,
+            id_of("draft it", &outer, &next, false),
+            "the same call is the same chain"
+        );
+        assert_eq!(
+            step_branch(&id, 1),
+            step_branch(&id, 1),
+            "one name per (chain, step)"
+        );
+        assert_ne!(
+            step_branch(&id, 1),
+            step_branch(&id, 2),
+            "two steps are two branches"
+        );
+        assert_eq!(
+            step_branch("abcdef1234567890", 3),
+            "c-abcdef12-3",
+            "the name is the chain's head plus the step number"
+        );
+        for step in 1..=MAX_STEPS {
+            crate::custom_role::validate_branch(&step_branch(&id, step), "a branch name")
+                .expect("a derived branch name fits the grammar");
+        }
+    }
+
+    /// A step that names no `branch` is accepted: a chain step is a branch, and its name comes from
+    /// its chain, so `branch` is never required of it.
+    #[test]
+    fn a_chain_step_need_not_name_its_branch() {
+        let parsed = parse(&json!({
+            "addressee": "worker_branch",
+            "for": { "addressee": "worker_branch" },
+        }))
+        .expect("an unnamed worker-branch step parses");
+        assert_eq!(parsed.len(), 2);
+        assert!(
+            parsed.iter().all(|step| step.branch.is_none()),
+            "no step named a branch, so none carries one"
+        );
+        let chain = chain(
+            "c0ffee00deadbeef",
+            "ws",
+            1,
+            2,
+            parsed[0].clone(),
+            vec![parsed[1].clone()],
+        );
+        assert_eq!(
+            branch_of(&chain),
+            step_branch(&chain.id, 1),
+            "an unnamed step runs on the name its chain and number give it"
+        );
+        let mut second = chain.clone();
+        second.current = parsed[1].clone();
+        second.step = 2;
+        assert_eq!(branch_of(&second), step_branch(&second.id, 2));
+        // A named step keeps its own name.
+        let mut named_step = chain.clone();
+        named_step.current = branch("kept");
+        assert_eq!(branch_of(&named_step), "kept");
     }
 
     fn chain(

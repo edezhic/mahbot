@@ -1,21 +1,23 @@
 # edit — reference
 
-## Arguments
+## Plain text
 
-- `path` — the file. Relative paths resolve from the workspace. A database that is not the product's own — yours, another product's, a dump — is an ordinary file.
-- `old_string` — omitted or empty creates a new file (refused if it exists). Non-empty: the text to replace.
-- `new_string` — the content to write when creating, or the replacement text when editing (empty deletes the match).
-- `multiple` — replace every occurrence of `old_string` instead of requiring exactly one. Default false.
+- `create` — `path` names the file, `content` its text. An existing file is refused: use `replace` instead. A bare name lands in the workspace.
+- `replace` — `path`, `old_string`, `new_string`, `multiple`. The file is edited in place. `old_string` must appear exactly once unless `multiple` is true; line endings need not match, and code files match semi-insensitively to whitespace. `new_string` must differ from `old_string`; an empty one deletes.
 
-## Editing
+## Documents
 
-- `old_string` must appear exactly once unless `multiple` is true.
-- Line endings need not match: LF and CRLF are interchangeable for every file type. `new_string`'s line endings are rewritten to the file's own around the match.
-- In code files the match is semi-insensitive to whitespace.
-- `new_string` must differ from `old_string`; an identical pair is refused as a no-op.
-- A `path` that does not exist is created when `old_string` is absent or empty.
+`create` also produces a document when `path` names `.docx`, `.xlsx`, `.pptx` or `.pdf`: `content` carries the blocks (or `sheets` for a workbook), with the structural fields the format takes (`slide_size`, `header`, `footer`, `metadata`). A bare name lands in the documents folder; a taken name gets a suffix, never an overwrite.
+
+`fill_template`, `docx_edit`, `xlsx_edit`, `pptx_edit`, `pdf_merge`, `pdf_split`, `pdf_rotate`, `pdf_crop`, `pdf_resize`, `pdf_text`, `pdf_image` and `pdf_form_fill` take `path` (or `paths` for a merge) and produce a new file; the input is never modified. Their structural vocabulary — runs of text, cells, sheets, slides, pages, ranges, metadata and the output name (`file_name`) — is their own.
+
+### Replacing text in a document
+
+`docx_edit` and `pptx_edit` take `old_string`, `new_string` and `multiple` exactly as `replace` does — in the `edits` array too, for every operation that finds text: `replace_text`, `insert_text`, `remove_text`, `format_text`, `remove_paragraph`, `format_paragraph` and the notes operations. `new_string` belongs to the operations that replace; a removal or a formatting takes `old_string` and `multiple` only. A replacement outside the `edits` array on a deck names its `slide`.
+
+The count comes from the writing side: the edit is run into a scratch copy with a unique marker, and the marker is counted in the produced file's own parts — the text the writer wrote, not a reading of it — each edit counted against the state the ones before it left. A count other than one refuses unless `multiple` is set; where the count cannot be established, the call refuses rather than replacing everything.
 
 ## Result
 
-`Written <n> bytes to <path>` for a new file, `Edited <path>: replaced <n> occurrence(s) (<bytes> bytes)` for an edit.
+A text write answers `Written <n> bytes to <path>` or `Edited <path>: replaced <n> occurrence(s)`. A document action answers with the produced file's name and size and its `[FILE:…]` marker; `pdf_split` lists one marker per produced file.
 
