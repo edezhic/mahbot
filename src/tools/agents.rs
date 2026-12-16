@@ -84,12 +84,13 @@ pub(crate) enum AgentsKind {
 }
 
 impl AgentsKind {
-    /// Every kind a grant may name, with its spelling — the ONE declaration the parse and the
-    /// grant vocabulary both read, so a kind can never be grantable-but-unparsable. The first
-    /// entry is the narrowest — one quick research round — which is what a bare `agents` entry is
-    /// built as and displayed as: `grants::held_kinds` and [`AgentsTool::granted`] both read it, so
-    /// display and construction agree. The owner's own Assistant and the guest handover are absent:
-    /// neither is ever grantable.
+    /// Every kind a stored grant may name, with its spelling, in interface order — the ONE
+    /// declaration the parse and the ordering both read. `list` survives here only as a legacy
+    /// spelling: holding the `agents` tool always includes `list`, so it is no longer grantable
+    /// (see [`Self::STRS`]). The first entry is the narrowest — one quick research round — which
+    /// is what a bare `agents` entry is built as and displayed as: `grants::held_kinds` and
+    /// [`AgentsTool::granted`] both read it, so display and construction agree. The owner's own
+    /// Assistant and the guest handover are absent: neither is ever grantable.
     pub(crate) const ALL: [(Self, &'static str); 11] = [
         (Self::ResearchQuick, "research:quick"),
         (Self::ResearchDeep, "research:deep"),
@@ -107,9 +108,30 @@ impl AgentsKind {
         (Self::Result, "result"),
     ];
 
-    /// The spellings, in interface order: the second half of every [`Self::ALL`] entry, so the
-    /// vocabulary a grant is validated against is exactly the one [`Self::parse`] reads.
-    pub(crate) const STRS: [&'static str; Self::ALL.len()] = {
+    /// The spellings a stored grant may still name although the tool no longer offers them:
+    /// `list` is unconditional for every holder, so it is a no-op legacy spelling.
+    pub(crate) const LEGACY: &[&str] = &["list"];
+
+    /// The spellings a grant may be given, in interface order: every [`Self::ALL`] entry except
+    /// the legacy `list`, which is a no-op a stored grant still parses.
+    pub(crate) const STRS: [&'static str; Self::ALL.len() - 1] = {
+        let mut spellings = [""; Self::ALL.len() - 1];
+        let mut index = 0;
+        let mut all_index = 0;
+        while all_index < Self::ALL.len() {
+            if !matches!(Self::ALL[all_index].0, Self::List) {
+                spellings[index] = Self::ALL[all_index].1;
+                index += 1;
+            }
+            all_index += 1;
+        }
+        spellings
+    };
+
+    /// Every spelling a stored grant may name, legacy included, in interface order: the second
+    /// half of every [`Self::ALL`] entry, so the vocabulary a grant is validated against is
+    /// exactly the one [`Self::parse`] reads.
+    pub(crate) const ACCEPTED: [&'static str; Self::ALL.len()] = {
         let mut spellings = [""; Self::ALL.len()];
         let mut index = 0;
         while index < Self::ALL.len() {
@@ -280,6 +302,8 @@ impl AgentsTool {
         if research.is_some() {
             actions.push(AgentsAction::Research);
         }
+        // Every holder may list: it is read-only and filtered to the holder's own work.
+        actions.push(AgentsAction::List);
         actions.extend(watch.iter().copied());
         Self {
             caller_role,
@@ -290,7 +314,7 @@ impl AgentsTool {
         }
     }
 
-    const WATCH: [AgentsAction; 3] = [AgentsAction::List, AgentsAction::Stop, AgentsAction::Result];
+    const WATCH: [AgentsAction; 2] = [AgentsAction::Stop, AgentsAction::Result];
 
     /// The owner's Assistant and its command-line twin: every action, every addressee.
     #[must_use]
@@ -358,7 +382,7 @@ impl AgentsTool {
         )
     }
 
-    /// A custom role: exactly the granted kinds.
+    /// A custom role: the granted kinds, plus `list` that every holder has.
     #[must_use]
     pub fn granted(kinds: &[AgentsKind]) -> Self {
         let kinds = kinds.to_vec();
@@ -384,7 +408,6 @@ impl AgentsTool {
         let watch: Vec<AgentsAction> = kinds
             .iter()
             .filter_map(|kind| match kind {
-                AgentsKind::List => Some(AgentsAction::List),
                 AgentsKind::Stop => Some(AgentsAction::Stop),
                 AgentsKind::Result => Some(AgentsAction::Result),
                 _ => None,
@@ -1672,7 +1695,7 @@ mod tests {
     }
 
     #[test]
-    fn the_owner_holds_six_actions_and_a_guest_four() {
+    fn every_holder_gets_list_and_only_its_own_actions() {
         assert_eq!(
             actions(&AgentsTool::admin()),
             ["dispatch", "message", "research", "list", "stop", "result"]
@@ -1683,14 +1706,30 @@ mod tests {
             "a guest never gains dispatch or message"
         );
         assert_eq!(
-            actions(&AgentsTool::granted(&[AgentsKind::ResearchQuick])),
-            ["research"]
+            actions(&AgentsTool::engineer()),
+            ["dispatch", "research", "list", "stop"]
         );
         assert_eq!(
-            actions(&AgentsTool::granted(&[
-                AgentsKind::Dispatch(Addressee::Worker),
-                AgentsKind::List,
-            ])),
+            actions(&AgentsTool::manager()),
+            ["research", "list", "stop"]
+        );
+        assert_eq!(
+            actions(&AgentsTool::maintainer()),
+            ["research", "list", "stop"]
+        );
+        assert_eq!(
+            actions(&AgentsTool::granted(&[AgentsKind::ResearchQuick])),
+            ["research", "list"]
+        );
+        assert_eq!(
+            actions(&AgentsTool::granted(&[AgentsKind::List])),
+            ["list"],
+            "a stored `agents:list` grant still builds the tool with its list"
+        );
+        assert_eq!(
+            actions(&AgentsTool::granted(&[AgentsKind::Dispatch(
+                Addressee::Worker
+            )])),
             ["dispatch", "list"]
         );
     }
@@ -2033,8 +2072,33 @@ mod tests {
         for outside in ["dispatch:assistant", "dispatch:guest", "research:wide"] {
             assert_eq!(AgentsKind::parse(outside), None, "{outside} is not a kind");
         }
-        // A bare `agents` entry is the narrowest kind: one quick research round, and the tool it
-        // builds offers nothing but research.
+        assert!(
+            !AgentsKind::STRS.contains(&"list"),
+            "`list` is no longer offered: every holder has it"
+        );
+        assert_eq!(
+            AgentsKind::ALL.len(),
+            AgentsKind::STRS.len() + AgentsKind::LEGACY.len(),
+            "every kind is either offered or a declared legacy spelling"
+        );
+        for legacy in AgentsKind::LEGACY {
+            assert!(
+                AgentsKind::ACCEPTED.contains(legacy) && !AgentsKind::STRS.contains(legacy),
+                "`{legacy}` is accepted but not offered"
+            );
+        }
+        assert_eq!(
+            AgentsKind::parse("list"),
+            Some(AgentsKind::List),
+            "a stored `agents:list` spelling still parses"
+        );
+        let legacy = crate::tools::grants::parse(&["agents:list".to_string()])
+            .expect("a stored `agents:list` grant still parses");
+        assert_eq!(
+            crate::tools::grants::held_kinds(&legacy[0]),
+            ["list"],
+            "the legacy kind is carried, not dropped"
+        );
     }
 
     /// A holder granted only `agents:message` advertises the note and its addressee, and a

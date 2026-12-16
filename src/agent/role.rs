@@ -1041,8 +1041,14 @@ mod tests {
         let bare = granted(&["agents"]);
         assert_eq!(
             props(&bare, "agents")["action"]["enum"],
-            serde_json::json!(["research"]),
-            "a bare entry is the narrowest kind, declared and required like any other"
+            serde_json::json!(["research", "list"]),
+            "a bare entry is the narrowest kind, and every holder may list"
+        );
+        let legacy = granted(&["agents:list"]);
+        assert_eq!(
+            props(&legacy, "agents")["action"]["enum"],
+            serde_json::json!(["list"]),
+            "a stored `agents:list` grant still builds the tool with its list"
         );
     }
 

@@ -4,8 +4,9 @@
 //! One entry is `"tool"` (with its narrowest kind), `"tool:kind1,kind2"`, `"custom:<script>"` — one
 //! script from the admin's `shared` folder, the only way a role holds the `custom` dispatcher — or
 //! `"mcp:<server>"`, one MCP connection, the only way a guest or custom role holds `mcp`.
-//! [`kinds_of`] is the single source of each dispatch tool's kind vocabulary, so a kind can never
-//! be advertised by a tool without it. The catalog a role may be given is decided elsewhere
+//! [`kinds_of`] is the single source of each dispatch tool's offered kind vocabulary, so a kind
+//! can never be advertised by a tool without it; [`accepted_kinds_of`] adds the legacy spellings
+//! a stored grant may still name. The catalog a role may be given is decided elsewhere
 //! ([`crate::Role::custom_role_tool_catalog`]); this module owns the grammar and the vocabulary
 //! only.
 
@@ -120,12 +121,30 @@ pub(crate) fn scripts_of(entries: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The kinds a role may newly be granted, in interface order — the vocabulary the editor offers.
 #[must_use]
 pub(crate) fn kinds_of(tool: &str) -> Option<&'static [&'static str]> {
     match tool {
         "agents" => Some(&AgentsKind::STRS),
         "automations" => Some(&crate::tools::automations::ACTIONS),
         _ => None,
+    }
+}
+
+/// The spellings the grammar accepts for `tool`, legacy ones included: what a stored grant may
+/// name even though the tool no longer offers it.
+fn accepted_kinds_of(tool: &str) -> Option<&'static [&'static str]> {
+    match tool {
+        "agents" => Some(&AgentsKind::ACCEPTED),
+        _ => kinds_of(tool),
+    }
+}
+
+/// The spellings a stored grant may still name that the tool no longer offers.
+fn legacy_kinds_of(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "agents" => AgentsKind::LEGACY,
+        _ => &[],
     }
 }
 
@@ -138,7 +157,7 @@ pub(crate) fn tool_name(entry: &str) -> &str {
 }
 
 fn canonical_kinds(tool: &str, kinds: &mut [String]) {
-    if let Some(vocab) = kinds_of(tool) {
+    if let Some(vocab) = accepted_kinds_of(tool) {
         kinds.sort_by_key(|kind| vocab.iter().position(|v| v == kind).unwrap_or(usize::MAX));
     }
 }
@@ -197,7 +216,7 @@ fn parse_entry(entry: &str) -> Result<Grant> {
     let mut kinds: Vec<String> = match entry.split_once(':') {
         None => Vec::new(),
         Some((_, raw)) => {
-            let vocab = kinds_of(tool).ok_or_else(|| {
+            let vocab = accepted_kinds_of(tool).ok_or_else(|| {
                 anyhow::anyhow!("tool '{tool}' takes no kinds, but '{entry}' names some")
             })?;
             let mut kinds: Vec<String> = Vec::new();
@@ -277,7 +296,12 @@ pub(crate) fn toggle(entries: &[String], tool: &str, kind: &str) -> Vec<String> 
             continue;
         }
         found = true;
-        let mut kinds = held_kinds(&grant);
+        // A legacy spelling is a no-op the picker offers no checkbox for: rewriting the entry
+        // drops it, so unchecking the last offered kind removes the tool.
+        let mut kinds: Vec<String> = held_kinds(&grant)
+            .into_iter()
+            .filter(|held| !legacy_kinds_of(tool).contains(&held.as_str()))
+            .collect();
         match kinds.iter().position(|k| k == kind) {
             Some(at) => {
                 kinds.remove(at);
@@ -382,8 +406,8 @@ mod tests {
         );
     }
 
-    /// The vocabulary is [`AgentsKind::STRS`], which [`AgentsKind::parse`] reads too, so a kind
-    /// outside the grant grammar is never parsed into a holder's reach.
+    /// The grammar accepts only [`AgentsKind::ACCEPTED`], which [`AgentsKind::parse`] reads too,
+    /// so a kind outside the grant grammar is never parsed into a holder's reach.
     #[test]
     fn a_grant_can_never_name_the_command_lines_own_assistant_or_the_guest_handover() {
         assert!(parse(&entries(&["agents:dispatch:assistant"])).is_err());
@@ -445,6 +469,28 @@ mod tests {
             parse_lossy(&entries(&["custom:weather", "custom:weather"])).len(),
             1,
             "the repeat is dropped like any other refused entry"
+        );
+    }
+
+    /// A legacy spelling is a no-op the picker cannot tick: toggling any offered kind rewrites
+    /// the entry without it, so unchecking the last offered kind removes the tool.
+    #[test]
+    fn toggling_rewrites_a_legacy_grant_without_its_legacy_spelling() {
+        let legacy = entries(&["agents:list"]);
+        assert_eq!(
+            toggle(&legacy, "agents", "list"),
+            legacy,
+            "a legacy spelling is not offered, so it cannot be ticked or unticked"
+        );
+        assert_eq!(
+            toggle(&legacy, "agents", "stop"),
+            entries(&["agents:stop"]),
+            "rewriting drops the legacy spelling"
+        );
+        assert_eq!(
+            toggle(&entries(&["agents:list,stop"]), "agents", "stop"),
+            Vec::<String>::new(),
+            "unchecking the last offered kind removes the entry"
         );
     }
 
