@@ -97,8 +97,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
     if !extraction_prompt.is_empty() {
         extraction_history.push(ChatMessage::user(extraction_prompt));
     }
-    // No session behind this history, so `None` counts it; bounded once here.
-    crate::session::image_cap::apply(&mut extraction_history, None);
+    crate::session::image_cap::apply(&mut extraction_history);
 
     // The recorded request derives from params so metadata cannot diverge from the bytes sent;
     // messages are emptied so the spread does not clone the caller's history.

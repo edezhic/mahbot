@@ -39,11 +39,6 @@ pub(crate) struct Session {
     /// every agent call. `None` for sessions that never recorded one and for those the last
     /// compaction cleared.
     token_length: Option<u64>,
-    /// Pictures the conversation holds — [`crate::session::image_cap`]'s gate, so an
-    /// at-or-below-cap request costs no history walk. Kept in step with `history` and recorded in
-    /// `session_metadata.image_count`; established from the loaded history on first use (a stored
-    /// `None` means never counted).
-    image_count: usize,
     /// Shared lock-free holder this session publishes live transcript snapshots into; `None` for a
     /// session not attached to a running agent. Set by
     /// [`attach_transcript`](Self::attach_transcript).
@@ -128,43 +123,6 @@ impl Session {
         self.history = crate::session::store().load(agent_id).await;
 
         self.token_length = crate::session::store().get_token_length(agent_id).await;
-
-        // The recorded picture count gates the request cap; a session that predates the column is
-        // counted here once, from a strict read — recording `load`'s fail-open empty history would
-        // let every later over-cap request through.
-        self.image_count = match crate::session::store().get_image_count(agent_id).await {
-            Some(count) => count,
-            None => match crate::session::store().load_checked(agent_id).await {
-                Ok(history) => {
-                    let count = crate::session::image_cap::count(&history);
-                    // Record only for a session that has rows: the write would otherwise create a
-                    // `session_metadata` row for an empty session (and resurrect one `/clear`
-                    // removed).
-                    if !history.is_empty()
-                        && let Err(e) = crate::session::store()
-                            .set_image_count(agent_id, count)
-                            .await
-                    {
-                        // Fail open: the in-memory count is right for this turn, and the next init
-                        // retries the record.
-                        tracing::warn!(
-                            agent_id = %agent_id,
-                            error = %e,
-                            "Failed to record the session's picture count"
-                        );
-                    }
-                    count
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        agent_id = %agent_id,
-                        error = %e,
-                        "Failed to read the history for the session's picture count"
-                    );
-                    crate::session::image_cap::count(&self.history)
-                }
-            },
-        };
 
         // Every model call of this run must go to the provider the conversation already holds, so a
         // restart resumes on it instead of re-selecting (and re-paying for a cold cache).
@@ -496,11 +454,6 @@ impl Session {
     }
 
     #[must_use]
-    pub(crate) fn image_count(&self) -> usize {
-        self.image_count
-    }
-
-    #[must_use]
     pub(crate) fn provider(&self) -> Option<&crate::providers::selection::StoredProvider> {
         self.provider.as_ref()
     }
@@ -534,9 +487,7 @@ impl Session {
     }
 
     fn take_persisted(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
-        let from = self.history.len();
         self.history.extend(messages);
-        self.image_count += crate::session::image_cap::count(&self.history[from..]);
     }
 
     pub(crate) fn push_assistant(&mut self, content: String) {
@@ -643,9 +594,7 @@ impl Session {
             );
             return Ok(());
         };
-        let dropped = crate::session::image_cap::count(&self.history[frame_idx + 1..]);
         self.history.truncate(frame_idx + 1);
-        self.image_count = self.image_count.saturating_sub(dropped);
         for row in settled {
             let role = row.role.parse::<ChatRole>().map_err(|e| {
                 anyhow::anyhow!("settled session role {} is invalid: {e}", row.role)
@@ -687,22 +636,7 @@ impl Session {
         crate::session::store()
             .rewrite_message_at(agent_id, index, &content)
             .await?;
-        // The swap changes only this message's pictures, so the live count moves by that delta.
-        let previous = crate::session::image_cap::count(std::slice::from_ref(&self.history[index]));
         self.history[index].content = content;
-        let replacement =
-            crate::session::image_cap::count(std::slice::from_ref(&self.history[index]));
-        self.image_count = self.image_count.saturating_sub(previous) + replacement;
-        if let Err(e) = crate::session::store()
-            .set_image_count(agent_id, self.image_count)
-            .await
-        {
-            tracing::warn!(
-                agent_id = %agent_id,
-                error = %e,
-                "Failed to record the rewritten message's picture count"
-            );
-        }
         self.publish_transcript();
         Ok(RewriteOutcome::Rewritten)
     }
@@ -781,7 +715,6 @@ impl Session {
         }
         self.history = compacted;
         self.persisted_len = self.history.len();
-        self.image_count = crate::session::image_cap::count(&self.history);
         self.token_length = None;
         self.publish_transcript();
         // Refresh the change-detection baseline when the block was (re)rendered: a stale snapshot

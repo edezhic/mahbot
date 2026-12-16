@@ -2507,8 +2507,8 @@ mod tests {
         let conn = &crate::session::store().conn;
         conn.execute(
             "INSERT INTO session_metadata (agent_id, last_activity, channel, user_name, \
-             workspace_name, role, message_count, image_count) \
-             VALUES (?1, ?2, 'gui', ?3, ?4, 'custom', 1, 0)",
+             workspace_name, role, message_count) \
+             VALUES (?1, ?2, 'gui', ?3, ?4, 'custom', 1)",
             crate::db::params![
                 run.as_str(),
                 crate::db::now(),
@@ -2602,8 +2602,8 @@ mod tests {
                 .conn
                 .execute(
                     "INSERT INTO session_metadata (agent_id, last_activity, message_count, \
-                     image_count, channel, user_name, workspace_name, role, custom_role) \
-                     VALUES (?1, ?2, 1, 0, 'gui', ?3, 'agents_ws', 'custom', ?4)",
+                     channel, user_name, workspace_name, role, custom_role) \
+                     VALUES (?1, ?2, 1, 'gui', ?3, 'agents_ws', 'custom', ?4)",
                     crate::db::params![
                         id.clone(),
                         crate::db::now(),

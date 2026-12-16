@@ -334,41 +334,36 @@ async fn insert_messages_in_transaction(
         )
         .await?;
     }
-    // Message count = the number of `sessions` rows for this agent. The batch's pictures land in
-    // the SAME statement: a row created without them keeps `image_count` NULL forever.
+    // Message count = the number of `sessions` rows for this agent.
     let count = i64::try_from(messages.len()).context("message batch exceeds i64")?;
-    let images = i64::try_from(image_cap::count(messages)).context("image count exceeds i64")?;
     match meta.context {
         Some((channel, user_name, workspace_name, role)) => {
             let message_clause = counter_clause(MetadataColumn::MessageCount, 3, replace);
-            let image_clause = counter_clause(MetadataColumn::ImageCount, 4, replace);
             tx.upsert_row(
                 &format!(
-                    "UPDATE session_metadata SET last_activity = ?2, channel = ?5, \
-                     user_name = ?6, workspace_name = ?7, role = ?8, {message_clause}, \
-                     {image_clause} WHERE agent_id = ?1"
+                    "UPDATE session_metadata SET last_activity = ?2, channel = ?4, \
+                     user_name = ?5, workspace_name = ?6, role = ?7, {message_clause} \
+                     WHERE agent_id = ?1"
                 ),
                 || {
                     params![
                         agent_id,
                         now.as_str(),
                         count,
-                        images,
                         channel,
                         user_name,
                         workspace_name,
                         role,
                     ]
                 },
-                "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count, \
+                "INSERT INTO session_metadata (agent_id, last_activity, message_count, \
                  channel, user_name, workspace_name, role) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
                  ON CONFLICT(agent_id) DO NOTHING",
                 params![
                     agent_id,
                     now.as_str(),
                     count,
-                    images,
                     channel,
                     user_name,
                     workspace_name,
@@ -377,7 +372,7 @@ async fn insert_messages_in_transaction(
             )
             .await?;
         }
-        None => upsert_counts(tx, agent_id, count, images, &now, replace).await?,
+        None => upsert_message_count(tx, agent_id, count, &now, replace).await?,
     }
     // A batch that wrote the leading context block records its length in the SAME transaction.
     if let Some(len) = meta.block_len {
@@ -436,29 +431,25 @@ async fn set_metadata_value_in_tx(
     Ok(())
 }
 
-/// Upsert both `session_metadata` counts in a caller-owned transaction: `last_activity` is stamped,
-/// each column added on append/settle or overwritten on rewrite. Both together, because a row
-/// created without `image_count` keeps it NULL under an increment.
-async fn upsert_counts(
+/// Upsert the `session_metadata` message count in a caller-owned transaction: `last_activity` is
+/// stamped, the count added on append/settle or overwritten on rewrite.
+async fn upsert_message_count(
     tx: &TxGuard<'_>,
     agent_id: &str,
     messages: i64,
-    images: i64,
     now: &str,
     replace: bool,
 ) -> Result<()> {
     let message_clause = counter_clause(MetadataColumn::MessageCount, 3, replace);
-    let image_clause = counter_clause(MetadataColumn::ImageCount, 4, replace);
     tx.upsert_row(
         &format!(
-            "UPDATE session_metadata SET last_activity = ?2, {message_clause}, {image_clause} \
-             WHERE agent_id = ?1"
+            "UPDATE session_metadata SET last_activity = ?2, {message_clause} WHERE agent_id = ?1"
         ),
-        || params![agent_id, now, messages, images],
-        "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count) \
-         VALUES (?1, ?2, ?3, ?4) \
+        || params![agent_id, now, messages],
+        "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
+         VALUES (?1, ?2, ?3) \
          ON CONFLICT(agent_id) DO NOTHING",
-        params![agent_id, now, messages, images],
+        params![agent_id, now, messages],
     )
     .await?;
     Ok(())
@@ -554,7 +545,6 @@ enum MetadataColumn {
     WorkspaceName,
     ContextBlockLen,
     MessageCount,
-    ImageCount,
 }
 
 impl MetadataColumn {
@@ -572,7 +562,6 @@ impl MetadataColumn {
             Self::WorkspaceName => "workspace_name",
             Self::ContextBlockLen => "context_block_len",
             Self::MessageCount => "message_count",
-            Self::ImageCount => "image_count",
         }
     }
 }
@@ -897,15 +886,12 @@ impl SessionStore {
             .context("insert settled session row")?;
         }
 
-        // Counts: captured rows net to zero; results and follow-ups add their lengths; only
-        // follow-ups add pictures.
+        // Counts: captured rows net to zero; results and follow-ups add their lengths.
         let count = i64::try_from(results.len() + follow_up.len())
             .context("settle result count exceeds i64")?;
-        let images = i64::try_from(image_cap::count(follow_up))
-            .context("follow-up image count exceeds i64")?;
-        upsert_counts(tx, agent_id, count, images, &now, false)
+        upsert_message_count(tx, agent_id, count, &now, false)
             .await
-            .context("bump settle counts")?;
+            .context("bump settle count")?;
 
         Ok(sequence)
     }
@@ -944,8 +930,8 @@ impl SessionStore {
     /// page's manual truncate. Inclusive; an index past the end deletes nothing.
     ///
     /// Deliberately unguarded: a cut can leave an in-flight round committing tool results without
-    /// their frame row, and a tail the poller treats as resumable. `token_length` and the picture
-    /// count are left stale, re-established on next use.
+    /// their frame row, and a tail the poller treats as resumable. `token_length` is left stale,
+    /// re-established on next use.
     pub(crate) async fn truncate_from(&self, agent_id: &str, index: usize) -> Result<usize> {
         let offset = i64::try_from(index).context("truncate index exceeds i64")?;
         let tx = self.conn.begin_tx().await?;
@@ -962,12 +948,6 @@ impl SessionStore {
                 "UPDATE session_metadata SET message_count = MAX(message_count - ?2, 0) \
                  WHERE agent_id = ?1",
                 params![agent_id, removed],
-            )
-            .await?;
-            // Back to "never counted": NULL makes the next use re-establish the value.
-            tx.execute(
-                "UPDATE session_metadata SET image_count = NULL WHERE agent_id = ?1",
-                params![agent_id],
             )
             .await?;
         }
@@ -1430,28 +1410,6 @@ impl SessionStore {
         .await
     }
 
-    /// Record the pictures the session's history holds (absolute).
-    async fn set_image_count(&self, agent_id: &str, count: usize) -> Result<()> {
-        // turso binds integers as i64.
-        let bound = i64::try_from(count).context("image count exceeds i64")?;
-        self.set_metadata_value(agent_id, MetadataColumn::ImageCount, bound.into())
-            .await
-    }
-
-    /// The pictures the session's persisted history holds; `None` when it predates the count.
-    async fn get_image_count(&self, agent_id: &str) -> Option<usize> {
-        self.get_metadata_value(
-            agent_id,
-            MetadataColumn::ImageCount,
-            "Failed to read session image count",
-            |row| {
-                row.get::<Option<i64>>(0)
-                    .map(|opt| opt.and_then(|v| usize::try_from(v).ok()))
-            },
-        )
-        .await
-    }
-
     /// Persist the sleep-ended marker (`"1"`) or clear it (`"0"`); the dead-session poller excludes
     /// such turn-ends.
     pub(crate) async fn set_sleep_ended(&self, agent_id: &str, ended: bool) -> Result<()> {
@@ -1607,7 +1565,7 @@ impl SessionStore {
         }
         let inserted = tx
             .execute(
-                "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count) VALUES (?1, ?2, 0, 0) ON CONFLICT(agent_id) DO NOTHING",
+                "INSERT INTO session_metadata (agent_id, last_activity, message_count) VALUES (?1, ?2, 0) ON CONFLICT(agent_id) DO NOTHING",
                 params![crate::address::AgentAddress::worker_branch(identifier).id(), db::now()],
             )
             .await
@@ -2740,8 +2698,8 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO session_metadata \
-                 (agent_id, last_activity, message_count, image_count) \
-                 VALUES (?1, ?2, 0, 0)",
+                 (agent_id, last_activity, message_count) \
+                 VALUES (?1, ?2, 0)",
                 params![agent.as_str(), db::now()],
             )
             .await

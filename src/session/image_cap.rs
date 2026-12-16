@@ -9,7 +9,7 @@
 //! batch at a time: only what is sent is bounded, never the conversation.
 //!
 //! A picture is an `[IMAGE:data:image/…]` marker in a User-role message — what the provider
-//! receives as an image part; a path or link stays text. The prefix gate is the same superset the
+//! receives as an image part; a path or link stays text. The count is the same superset the
 //! summarisation trigger counts, so counting costs no decode and can only over-count.
 
 use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker, parse_media_marker};
@@ -65,13 +65,8 @@ pub(crate) fn sent_picture_values(messages: &[ChatMessage]) -> HashSet<String> {
 
 /// Retire the oldest pictures when the request would carry more than the cap, in whole batches of
 /// [`RETIRE_BATCH`], leaving at least one batch and at most `SUMMARIZATION_IMAGE_COUNT - 1` of the
-/// newest. `known` is the recorded picture count: `Some(n)` at or below the cap skips the walk (the
-/// per-round path), `None` counts the messages. That count is a gate, never the authority, so a
-/// stale value cannot size a retirement.
-pub(crate) fn apply(messages: &mut [ChatMessage], known: Option<usize>) {
-    if known.is_some_and(|known| known <= super::SUMMARIZATION_IMAGE_COUNT) {
-        return;
-    }
+/// newest. The count is derived from `messages` — the exact messages about to be sent.
+pub(crate) fn apply(messages: &mut [ChatMessage]) {
     let total = count(messages);
     if total <= super::SUMMARIZATION_IMAGE_COUNT {
         return;
@@ -146,7 +141,7 @@ mod tests {
     fn over_the_cap_keeps_the_newest_and_notes_the_rest() {
         let total = SUMMARIZATION_IMAGE_COUNT + 1;
         let mut messages = spread(total);
-        apply(&mut messages, Some(total));
+        apply(&mut messages);
         assert_eq!(count(&messages), total - RETIRE_BATCH);
         assert!(messages[total - 1].content.contains(&picture(total - 1)));
         assert!(!messages[0].content.contains("data:image/"));
@@ -166,7 +161,7 @@ mod tests {
             turn_id: None,
             pending_job_id: None,
         });
-        apply(&mut messages, None);
+        apply(&mut messages);
         assert_eq!(count(&messages), total - RETIRE_BATCH);
         let last = messages[messages.len() - 2].content.clone();
         assert_eq!(last, "[IMAGE:/tmp/shot.png] [IMAGE:https://x/y.png]");
@@ -178,7 +173,7 @@ mod tests {
     #[test]
     fn the_retirement_point_moves_once_per_batch() {
         let mut messages = spread(SUMMARIZATION_IMAGE_COUNT + 1);
-        apply(&mut messages, Some(SUMMARIZATION_IMAGE_COUNT + 1));
+        apply(&mut messages);
         assert_eq!(
             count(&messages),
             SUMMARIZATION_IMAGE_COUNT + 1 - RETIRE_BATCH
@@ -189,7 +184,7 @@ mod tests {
         while total < SUMMARIZATION_IMAGE_COUNT + RETIRE_BATCH {
             messages.push(ChatMessage::user(picture(total)));
             total += 1;
-            apply(&mut messages, Some(total));
+            apply(&mut messages);
         }
         assert_eq!(
             count(&messages),
@@ -199,7 +194,7 @@ mod tests {
         assert_eq!(messages[0].content, first_retired, "nothing older moved");
 
         messages.push(ChatMessage::user(picture(total)));
-        apply(&mut messages, Some(total + 1));
+        apply(&mut messages);
         assert_eq!(
             count(&messages),
             SUMMARIZATION_IMAGE_COUNT + 1 - RETIRE_BATCH,

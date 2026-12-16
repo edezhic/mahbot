@@ -1946,7 +1946,7 @@ impl Agent {
         mut messages: Vec<ChatMessage>,
         purpose: &'static str,
     ) -> ChatRequest {
-        crate::session::image_cap::apply(&mut messages, Some(self.session.image_count()));
+        crate::session::image_cap::apply(&mut messages);
         let mut request = chat_request(self.role, Some(self.tool_specs.clone()), messages);
         self.provider.apply(&mut request);
         request.meta = Some(crate::ChatRequestMeta {
@@ -3728,6 +3728,35 @@ mod tests {
                 "an over-image-count {role} session must compact here too"
             );
         }
+    }
+
+    /// The picture-cap gate derives its count from the loaded history the request is built from:
+    /// an over-cap session retires the oldest batch instead of sending over-cap.
+    #[tokio::test]
+    async fn an_over_cap_loaded_session_retires_the_oldest_batch_in_its_request() {
+        crate::util::test::init_test_stores().await;
+        let agent_id = "over-cap-loaded-session";
+        let total = crate::session::SUMMARIZATION_IMAGE_COUNT + 1;
+        let history: Vec<ChatMessage> = (0..total)
+            .map(|i| ChatMessage::user(format!("[IMAGE:data:image/png;base64,img{i}]")))
+            .collect();
+        let mut agent = make_agent(Vec::new());
+        agent.agent_id = agent_id.to_string();
+        agent.session.init(agent_id).await.unwrap();
+        agent
+            .session
+            .persist_messages(agent_id, &history)
+            .await
+            .unwrap();
+
+        let request = agent.build_chat_request(agent.session.history().to_vec(), "agent");
+        assert_eq!(
+            crate::session::image_cap::count(&request.messages),
+            total - crate::session::image_cap::RETIRE_BATCH,
+            "the oldest batch steps aside"
+        );
+        assert!(!request.messages[0].content.contains("data:image/"));
+        assert!(request.messages[total - 1].content.contains("data:image/"));
     }
 
     #[tokio::test]

@@ -1649,7 +1649,7 @@ mod tests {
         let mut messages: Vec<ChatMessage> = (0..total)
             .map(|serial| ChatMessage::user(format!("shot {serial} [IMAGE:{uri}]")))
             .collect();
-        crate::session::image_cap::apply(&mut messages, None);
+        crate::session::image_cap::apply(&mut messages);
 
         let image_parts = |message: &ChatMessage| {
             serde_json::to_value(to_message_content(message.role, &message.content))

@@ -20,7 +20,7 @@
 //! An entry stays only if it changes the end state of a brand-new database, or if it can still be
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
-//! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`101`.
+//! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`102`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -36,7 +36,7 @@
 //! - `86` — retired: the `send_outcomes` table, shipped in 0.11.2, so a store that applied it may
 //!   hold a receipt written on that build. **Never reuse this id**; entry `88` carries those rows
 //!   onto their `turn` records and drops the table.
-//! - `88`–`101` — no shipped build records them. Next id: `102`.
+//! - `88`–`102` — no shipped build records them. Next id: `103`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -184,7 +184,6 @@ CREATE TABLE IF NOT EXISTS session_metadata (
     reply_to       TEXT,
     context_block_len INTEGER,
     user_activity  TEXT,
-    image_count    INTEGER,
     provider       TEXT,
     provider_model TEXT,
     extract        TEXT
@@ -594,7 +593,7 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
-/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and `87`–`101`,
+/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and `87`–`102`,
 /// the entries that can still be pending on a store that has run a 0.10.x build. `69`, `84` and `86`
 /// are retired and never reused; each entry's own doc says what it does.
 ///
@@ -614,7 +613,7 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 /// - `98` removes stored records the strict decoders no longer read.
 /// - `99` adds the turn and pending-job identity columns to session messages.
 /// - `100` drops the four write-only columns from core; `101` drops the write-only `llm_failures`
-///   table from logs.
+///   table from logs; `102` drops the stored duplicate `session_metadata.image_count`.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -730,6 +729,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "101",
         target: TargetDb::Logs,
         body: MigrationBody::Rust(drop_llm_failures),
+    },
+    Migration {
+        id: "102",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(drop_session_metadata_image_count),
     },
 ];
 
@@ -1123,6 +1127,17 @@ async fn run_drop_write_only_columns(conn: &Connection) -> anyhow::Result<()> {
         drop_column_if_exists(conn, table, column).await?;
     }
     Ok(())
+}
+
+fn drop_session_metadata_image_count(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_drop_session_metadata_image_count(conn))
+}
+
+/// Entry `102`: drop `session_metadata.image_count`, a durable duplicate of the picture count the
+/// transcript already holds. Guarded by [`column_exists`], so a store whose baseline no longer
+/// declares it is a no-op.
+async fn run_drop_session_metadata_image_count(conn: &Connection) -> anyhow::Result<()> {
+    drop_column_if_exists(conn, "session_metadata", "image_count").await
 }
 
 fn drop_llm_failures(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -2074,7 +2089,6 @@ mod tests {
                 "reply_to",
                 "context_block_len",
                 "user_activity",
-                "image_count",
                 "provider",
                 "provider_model",
                 "extract",
@@ -2302,8 +2316,8 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "100", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92",
-                "93", "94", "95", "96", "97", "98", "99"
+                "100", "102", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91",
+                "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -2958,6 +2972,65 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
                 "the upgraded {table} shape equals a fresh store's"
             );
         }
+    }
+
+    /// Entry `102`: a store carrying the durable duplicate picture count loses the column, its
+    /// session row survives, the body's own guard makes a re-run a no-op, and the upgraded shape
+    /// matches a fresh store's.
+    #[tokio::test]
+    async fn dropping_the_stored_picture_count_keeps_the_session_row_and_matches_a_fresh_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = v0_10_0_store(
+            &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::CONSOLIDATED_DB_NAME),
+            V0_10_0_CORE_SCHEMA,
+            V0_10_0_CORE_IDS,
+        )
+        .await;
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, image_count) \
+             VALUES ('retired_count', ?1, 7)",
+            params![crate::db::now()],
+        )
+        .await
+        .expect("seed a session carrying the duplicate count");
+        assert!(
+            column_exists(&conn, "session_metadata", "image_count")
+                .await
+                .unwrap(),
+            "the fixture predates the drop"
+        );
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("upgrade the store");
+
+        assert!(
+            !column_exists(&conn, "session_metadata", "image_count")
+                .await
+                .unwrap(),
+            "the duplicate column is gone, not left behind"
+        );
+        let kept = conn
+            .query(
+                "SELECT agent_id FROM session_metadata WHERE agent_id = 'retired_count'",
+                (),
+            )
+            .await
+            .expect("read the session row");
+        assert_eq!(kept.len(), 1, "the row survives its column");
+
+        run_drop_session_metadata_image_count(&conn)
+            .await
+            .expect("a second run is a no-op");
+
+        let fresh = crate::db::open_consolidated_store(&tmp.path().join("fresh"))
+            .await
+            .expect("fresh store");
+        assert_eq!(
+            column_shapes(&conn, "session_metadata").await,
+            column_shapes(&fresh, "session_metadata").await,
+            "the upgraded session_metadata shape equals a fresh store's"
+        );
     }
 
     /// Entry `101`: an existing logs store loses the write-only failure table, its request stats
