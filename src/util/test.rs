@@ -139,7 +139,6 @@ pub(crate) fn launch(role: crate::Role, agent_id: &str) -> crate::Launch {
         user_name: String::new(),
         channel: String::new(),
         suppressed: false,
-        reconstructed: false,
     }
 }
 

@@ -2654,7 +2654,6 @@ mod tests {
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
             channel: "gui".to_string(),
             suppressed: true,
-            reconstructed: false,
         };
         let id = launch.id.clone();
         let snapshot = launch.clone().delegation_snapshot();

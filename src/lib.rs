@@ -587,10 +587,6 @@ pub struct Launch {
     pub channel: String,
     /// Delivered nowhere: no notice, no turn, no failure.
     pub suppressed: bool,
-    /// The role definition was reconstructed by the migration from the live custom role rather
-    /// than captured at launch (never set for a worker branch or when no live role existed). The
-    /// record still behaves as a snapshot at runtime.
-    pub reconstructed: bool,
 }
 
 impl Launch {

@@ -37,7 +37,6 @@ crate::columns! {
         EXTRACT       => "l.extract",
         CHAIN         => "l.chain",
         SUPPRESSED    => "l.suppressed",
-        RECONSTRUCTED => "l.reconstructed",
     }
 }
 
@@ -51,9 +50,9 @@ pub(crate) fn address_or_launch_sql(table_alias: &str, column: &str) -> String {
 const INSERT_SQL: &str = "INSERT INTO launches \
      (id, role, name, identifier, prompt, tools, agent_id, asker, asker_agent_id, \
       asker_launch_id, workspace_name, user_name, channel, extract, chain, chain_id, \
-      suppressed, reconstructed, created_at) \
+      suppressed, created_at) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-      ?17, ?18, ?19) \
+      ?17, ?18) \
      ON CONFLICT(id) DO NOTHING";
 
 fn text_or_null(value: Option<String>) -> Value {
@@ -106,7 +105,6 @@ fn insert_values(launch: &Launch) -> Result<Vec<Value>> {
         text_or_null(chain),
         text_or_null(chain_id),
         Value::Integer(i64::from(launch.suppressed)),
-        Value::Integer(i64::from(launch.reconstructed)),
         Value::Text(db::now()),
     ])
 }
@@ -177,7 +175,6 @@ fn decode_launch_inner(row: &Row) -> Result<Launch> {
         user_name: row.get(COL_LC_USER_NAME)?,
         channel: row.get(COL_LC_CHANNEL)?,
         suppressed: row.get::<i64>(COL_LC_SUPPRESSED)? != 0,
-        reconstructed: row.get::<i64>(COL_LC_RECONSTRUCTED)? != 0,
     })
 }
 
@@ -685,7 +682,6 @@ mod tests {
             user_name: "admin".to_string(),
             channel: "gui".to_string(),
             suppressed: false,
-            reconstructed: false,
         }
     }
 

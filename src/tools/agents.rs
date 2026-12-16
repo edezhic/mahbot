@@ -1790,7 +1790,6 @@ mod tests {
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
             channel: "gui".to_string(),
             suppressed: false,
-            reconstructed: false,
         };
         crate::util::test::save_launch_on_branch(&launch, "worker_own_branch").await;
 
@@ -1841,7 +1840,6 @@ mod tests {
             user_name: "owner".to_string(),
             channel: "gui".to_string(),
             suppressed: false,
-            reconstructed: false,
         };
         let tx = conn.begin_tx().await.expect("begin the launch handover");
         crate::launch_record::save_tx(&tx, &asker)
@@ -1862,7 +1860,6 @@ mod tests {
             user_name: "owner".to_string(),
             channel: "gui".to_string(),
             suppressed: false,
-            reconstructed: false,
         };
         crate::launch_record::save_tx(&tx, &branch_launch)
             .await

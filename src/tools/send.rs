@@ -290,7 +290,6 @@ fn stage_asker(caller_role: Role) -> Option<crate::Launch> {
         user_name: String::new(),
         channel: String::new(),
         suppressed: false,
-        reconstructed: false,
     })
 }
 

@@ -774,7 +774,6 @@ impl Staffed {
             user_name: String::new(),
             channel: String::new(),
             suppressed: false,
-            reconstructed: false,
         })
     }
 

@@ -2466,7 +2466,6 @@ mod tests {
             user_name: "branch-user".to_string(),
             channel: "gui".to_string(),
             suppressed: false,
-            reconstructed: false,
         };
         seed_round_row(
             &ws,

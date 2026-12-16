@@ -1275,7 +1275,6 @@ mod tests {
                 user_name: chain.user.clone(),
                 channel: "gui".to_string(),
                 suppressed: false,
-                reconstructed: false,
             };
             let conn = &crate::session::store().conn;
             let tx = conn
@@ -1418,7 +1417,6 @@ mod tests {
             user_name: chain.user.clone(),
             channel: chain.channel.clone(),
             suppressed: false,
-            reconstructed: false,
         };
         let conn = &crate::session::store().conn;
         let tx = conn.begin_tx().await.expect("begin the step's handover");
@@ -1844,7 +1842,6 @@ mod tests {
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
             channel: "gui".to_string(),
             suppressed: false,
-            reconstructed: false,
         };
         let conn = &crate::session::store().conn;
         let tx = conn.begin_tx().await.expect("begin the previous launch");

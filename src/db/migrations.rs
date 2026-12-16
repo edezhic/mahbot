@@ -128,7 +128,6 @@ CREATE TABLE IF NOT EXISTS launches (
     chain          TEXT,
     chain_id       TEXT,
     suppressed     INTEGER NOT NULL DEFAULT 0,
-    reconstructed  INTEGER NOT NULL DEFAULT 0,
     created_at     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_launches_agent ON launches(agent_id);
@@ -1685,11 +1684,10 @@ async fn delete_job_completely(tx: &TxGuard<'_>, id: &str) -> anyhow::Result<()>
 /// of the role-definition snapshot, destination, asker, extract schema, chain membership/state,
 /// launch-time context and suppression; pending envelopes, job rows and branch sessions point at
 /// it by id. Backfills branch launches from pending envelopes, then job-row snapshots, then
-/// session metadata (reconstructing a missing role definition from the live custom role and
-/// marking it `reconstructed`); internal pipeline rounds are not launches and get no record. Also
-/// creates the indexes launch-reference probes read, rewrites stored envelopes to the pure outbox
-/// shape, and drops the duplicated columns. Idempotent: every step is guarded so a re-run is a
-/// no-op.
+/// session metadata (reconstructing a missing role definition from the live custom role);
+/// internal pipeline rounds are not launches and get no record. Also creates the indexes
+/// launch-reference probes read, rewrites stored envelopes to the pure outbox shape, and drops the
+/// duplicated columns. Idempotent: every step is guarded so a re-run is a no-op.
 fn add_launch_records(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
     Box::pin(run_add_launch_records(conn))
 }
@@ -1726,7 +1724,6 @@ struct LegacyCarrier<'a> {
     fallback_asker: Option<&'a LegacyAsker>,
     fallback_extract: Option<crate::extract::Extract>,
     suppressed: bool,
-    reconstructed: bool,
 }
 
 impl LegacyLaunch {
@@ -1750,7 +1747,6 @@ impl LegacyLaunch {
             user_name: carrier.user_name.to_string(),
             channel: carrier.channel.to_string(),
             suppressed: carrier.suppressed,
-            reconstructed: carrier.reconstructed,
         };
         (launch, asker)
     }
@@ -1779,7 +1775,6 @@ fn migrated_launch(
         user_name,
         channel,
         suppressed: false,
-        reconstructed: false,
     }
 }
 
@@ -2112,7 +2107,6 @@ fn legacy_custom_snapshot_launch(
         fallback_asker: legacy.reply_to_custom.as_ref(),
         fallback_extract: legacy.extract.clone(),
         suppressed,
-        reconstructed: false,
     })))
 }
 
@@ -2353,7 +2347,6 @@ impl JobBackfill {
             fallback_asker: None,
             fallback_extract: self.extract.clone(),
             suppressed: self.suppressed,
-            reconstructed: false,
         });
         Some(launch)
     }
@@ -2390,7 +2383,6 @@ impl JobBackfill {
                     LiveCustomRole::Found { prompt, tools } => {
                         launch.prompt = prompt;
                         launch.tools = tools;
-                        launch.reconstructed = true;
                     }
                     LiveCustomRole::Missing => {}
                     LiveCustomRole::Corrupt => return Ok(None),
@@ -2591,7 +2583,7 @@ async fn launch_is_job_fallback(conn: &Connection, id: &str) -> anyhow::Result<b
 }
 
 #[expect(clippy::too_many_arguments)]
-async fn save_reconstructed_session_launch(
+async fn save_session_launch(
     conn: &Connection,
     role: crate::Role,
     name: &str,
@@ -2602,7 +2594,6 @@ async fn save_reconstructed_session_launch(
     workspace_name: &str,
     user_name: &str,
     channel: &str,
-    reconstructed: bool,
     extract: Option<crate::extract::Extract>,
 ) -> anyhow::Result<String> {
     let new_id = format!("migrated_{}", crate::generate_id());
@@ -2619,7 +2610,6 @@ async fn save_reconstructed_session_launch(
     launch.prompt = prompt.to_string();
     launch.tools = tools.to_vec();
     launch.extract = extract;
-    launch.reconstructed = reconstructed;
     crate::launch_record::save(conn, &launch).await?;
     Ok(new_id)
 }
@@ -2655,10 +2645,10 @@ async fn session_branch_launch(
             || (!pending_carried.contains_key(&id) && launch_is_job_fallback(conn, &id).await?);
         return Ok(Some((id, session_asker)));
     }
-    let (prompt, tools, reconstructed) = if role == crate::Role::Custom {
+    let (prompt, tools) = if role == crate::Role::Custom {
         match live_custom_role(conn, name).await? {
-            LiveCustomRole::Found { prompt, tools } => (prompt, tools, true),
-            LiveCustomRole::Missing => (String::new(), Vec::new(), false),
+            LiveCustomRole::Found { prompt, tools } => (prompt, tools),
+            LiveCustomRole::Missing => (String::new(), Vec::new()),
             LiveCustomRole::Corrupt => {
                 tracing::warn!(
                     role = %name,
@@ -2668,9 +2658,9 @@ async fn session_branch_launch(
             }
         }
     } else {
-        (String::new(), Vec::new(), false)
+        (String::new(), Vec::new())
     };
-    let id = save_reconstructed_session_launch(
+    let id = save_session_launch(
         conn,
         role,
         name,
@@ -2681,7 +2671,6 @@ async fn session_branch_launch(
         workspace_name,
         user_name,
         channel,
-        reconstructed,
         extract,
     )
     .await?;
@@ -3457,7 +3446,6 @@ mod tests {
                 "chain",
                 "chain_id",
                 "suppressed",
-                "reconstructed",
                 "created_at",
             ],
         ),
@@ -5786,7 +5774,6 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         assert_eq!(reply_launch.name, "replier");
         assert_eq!(reply_launch.identifier.as_deref(), Some("night"));
         assert_eq!(reply_launch.agent_id, reply_branch);
-        assert!(!reply_launch.reconstructed);
         let reply_ptr = conn
             .query(
                 "SELECT launch_id FROM session_metadata WHERE agent_id = ?1",
@@ -5879,10 +5866,6 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             "reconstructed from the live role"
         );
         assert_eq!(rebuilt.tools, vec!["edit".to_string()]);
-        assert!(
-            rebuilt.reconstructed,
-            "marked as reconstructed, never a true snapshot"
-        );
         let deleted_ptr = conn
             .query(
                 "SELECT launch_id FROM session_metadata WHERE agent_id = ?1",
@@ -5902,10 +5885,6 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         assert_eq!(deleted.identifier.as_deref(), Some("erased"));
         assert!(deleted.prompt.is_empty());
         assert!(deleted.tools.is_empty());
-        assert!(
-            !deleted.reconstructed,
-            "no live role definition existed to reconstruct"
-        );
 
         for (table, column) in [
             ("jobs", "custom_launch"),
@@ -6101,10 +6080,6 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .await
             .unwrap()
             .expect("backfilled from the extract carrier");
-        assert!(
-            !extract_launch.reconstructed,
-            "the extract fallback did not reconstruct a role definition"
-        );
         assert!(extract_launch.extract.is_some());
         assert!(!extract_launch.suppressed);
         assert_eq!(extract_launch.agent_id, extract_agent);
@@ -6112,10 +6087,6 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .await
             .unwrap()
             .expect("backfilled from the suppressed carrier");
-        assert!(
-            !suppressed_launch.reconstructed,
-            "the suppressed fallback did not reconstruct a role definition"
-        );
         assert!(suppressed_launch.suppressed);
         assert!(suppressed_launch.extract.is_none());
         assert_eq!(suppressed_launch.agent_id, suppressed_agent);
@@ -6126,10 +6097,6 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         assert_eq!(custom_extract_launch.name, "extract_role");
         assert_eq!(custom_extract_launch.prompt, "a dropped snapshot");
         assert_eq!(custom_extract_launch.tools, vec!["edit".to_string()]);
-        assert!(
-            custom_extract_launch.reconstructed,
-            "the custom-role definition came from the live role"
-        );
         for id in ["extract_job", "suppressed_job"] {
             let row = conn
                 .query("SELECT launch_id FROM jobs WHERE id = ?1", params![id])
@@ -6158,10 +6125,6 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         assert_eq!(worker_launch.role, crate::Role::Worker);
         assert_eq!(worker_launch.identifier.as_deref(), Some("erased_branch"));
         assert!(worker_launch.extract.is_some());
-        assert!(
-            !worker_launch.reconstructed,
-            "a worker branch has no live custom role definition to reconstruct"
-        );
         let worker_asker = worker_launch
             .reply_to
             .as_deref()
@@ -6188,7 +6151,6 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         assert_eq!(custom_launch.prompt, "a dropped snapshot");
         assert_eq!(custom_launch.tools, vec!["edit".to_string()]);
         assert!(custom_launch.extract.is_some());
-        assert!(custom_launch.reconstructed);
         assert_eq!(
             worker_asker.launch_id.as_deref(),
             Some(custom_launch_id.as_str()),

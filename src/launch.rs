@@ -456,7 +456,6 @@ pub(crate) async fn custom_role(
         user_name: crate::users::ADMIN_USER_NAME.to_string(),
         channel: "gui".to_string(),
         suppressed,
-        reconstructed: false,
     };
     let id = hand_over_launch(launch, message).await?;
 
@@ -545,7 +544,6 @@ pub(crate) async fn worker_branch(
         user_name: crate::users::ADMIN_USER_NAME.to_string(),
         channel: "gui".to_string(),
         suppressed,
-        reconstructed: false,
     };
 
     let id = match hand_over_launch(launch, message).await {

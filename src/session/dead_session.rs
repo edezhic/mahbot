@@ -700,7 +700,6 @@ mod tests {
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
             channel: "gui".to_string(),
             suppressed: false,
-            reconstructed: false,
         }
     }
 

@@ -1943,7 +1943,6 @@ mod tests {
             user_name: "tester".to_string(),
             channel: "gui".to_string(),
             suppressed: false,
-            reconstructed: false,
         }
     }
 
@@ -2671,7 +2670,6 @@ mod tests {
             user_name: "tester".to_string(),
             channel: "gui".to_string(),
             suppressed: false,
-            reconstructed: false,
         };
         let mut job = crate::agent::message_router::AgentJob::new(
             "step",

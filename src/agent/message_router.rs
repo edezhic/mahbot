@@ -491,7 +491,6 @@ fn handover_launch(job: &AgentJob, target: &str, reply_to: Option<Asker>) -> cra
         user_name: job.user_name.clone(),
         channel: job.channel.clone(),
         suppressed: false,
-        reconstructed: false,
     }
 }
 
