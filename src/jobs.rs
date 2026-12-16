@@ -25,8 +25,6 @@ pub(crate) enum AgentKind {
     Tester,
     Engineer,
     Sanitation,
-    /// A handover's answering turn: the roster row naming the conversation holding its answer.
-    Turn,
 }
 
 impl AgentKind {
@@ -39,7 +37,6 @@ impl AgentKind {
             Self::Tester => "tester",
             Self::Engineer => "engineer",
             Self::Sanitation => "sanitation",
-            Self::Turn => "turn",
         }
     }
 }
@@ -71,8 +68,10 @@ pub(crate) struct JobRow {
     pub status: String,
     pub user_name: String,
     /// The conversation a round reports to; empty for a handover record, which names its
-    /// conversations through the roster instead.
+    /// answering conversation through [`Self::conversation_agent_id`] instead.
     pub target_agent_id: String,
+    /// The conversation holding a record's answer, or empty for a round.
+    pub conversation_agent_id: String,
 }
 
 /// A row of the `agents` table, with the slot `idx` so resume can rebuild a round in place.
@@ -108,6 +107,7 @@ crate::columns! {
         STATUS          => "status",
         USER_NAME       => "user_name",
         TARGET_AGENT_ID => "COALESCE(target_agent_id, '')",
+        CONVERSATION_AGENT_ID => "COALESCE(conversation_agent_id, '')",
         UPDATED_AT      => "updated_at",
     }
 }
@@ -125,6 +125,7 @@ fn job_row_from(row: &Row) -> anyhow::Result<JobRow> {
         status: row.get(COL_JOB_STATUS)?,
         user_name: row.get(COL_JOB_USER_NAME)?,
         target_agent_id: row.get(COL_JOB_TARGET_AGENT_ID)?,
+        conversation_agent_id: row.get(COL_JOB_CONVERSATION_AGENT_ID)?,
         updated_at: row.get(COL_JOB_UPDATED_AT)?,
     })
 }
@@ -497,9 +498,9 @@ const RECORD_KINDS_SQL: &str = "'turn', 'chain'";
 /// The `WHERE` fragment keeping only work still able to move — a settled record is not work.
 const ACTIVE_STATUSES_SQL: &str = "status NOT IN ('done', 'done_no_answer', 'stopped', 'failed')";
 
-/// Open the record row a handover's id answers: the `jobs` row (kind `turn`) plus the roster row
-/// naming the conversation that will hold its answer, written after the handover is durable and
-/// before its work leaves, so a completion that arrives first cannot be missed.
+/// Open the record row a handover's id answers: the `jobs` row (kind `turn`) naming the
+/// conversation that will hold its answer, written after the handover is durable and before its
+/// work leaves, so a completion that arrives first cannot be missed.
 pub(crate) async fn open_handover_record(
     id: &str,
     job: &AgentJob,
@@ -513,11 +514,10 @@ pub(crate) async fn open_handover_record(
         .map(serde_json::to_string)
         .transpose()
         .context("serialize the handover's jobs.extract")?;
-    let tx = conn.begin_tx().await?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO jobs (id, kind, status, task, workspace_name, user_name, channel, role, \
-         retry_count, extract, suppressed, created_at, updated_at) \
-         VALUES (?1, ?2, 'launched', ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?10) \
+         retry_count, extract, suppressed, created_at, updated_at, conversation_agent_id) \
+         VALUES (?1, ?2, 'launched', ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?10, ?11) \
          ON CONFLICT (id) DO NOTHING",
         params![
             id,
@@ -530,17 +530,11 @@ pub(crate) async fn open_handover_record(
             extract_json,
             i64::from(job.suppressed),
             now,
+            target_agent_id,
         ],
     )
     .await
     .with_context(|| format!("failed to open the handover record {id}"))?;
-    tx.execute(
-        &format!("{AGENT_INSERT_SQL} ON CONFLICT DO NOTHING"),
-        agent_params(id, target_agent_id, AgentKind::Turn, None, "", None),
-    )
-    .await
-    .with_context(|| format!("failed to record the handover's conversation for {id}"))?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -571,11 +565,11 @@ pub(crate) async fn open_chain_record(chain: &crate::launch::Chain) -> Result<()
     .await
     .with_context(|| format!("failed to open the chain record {}", chain.id))?;
     // The re-arm, in the same tx: a run in flight must never show the previous run's answer, and
-    // its roster row must claim the work is running again — `attach_conversation` is `ON CONFLICT
-    // DO NOTHING`.
+    // its conversation pointer resets so the new run names its answering conversation afresh.
     tx.execute(
         "UPDATE jobs SET status = ?2, reason = NULL, answer = NULL, chain_steps = ?3, \
-         suppressed = ?4, created_at = ?5, updated_at = ?5 WHERE id = ?1",
+         suppressed = ?4, created_at = ?5, updated_at = ?5, conversation_agent_id = NULL \
+         WHERE id = ?1",
         params![
             chain.id.as_str(),
             Outcome::Running.as_str(),
@@ -586,42 +580,29 @@ pub(crate) async fn open_chain_record(chain: &crate::launch::Chain) -> Result<()
     )
     .await
     .with_context(|| format!("failed to re-arm the chain record {}", chain.id))?;
-    tx.execute(
-        "UPDATE agents SET status = 'launched' WHERE job_id = ?1 AND kind = 'turn'",
-        params![chain.id.as_str()],
-    )
-    .await
-    .with_context(|| format!("failed to re-arm the chain's roster row {}", chain.id))?;
     tx.commit().await?;
     Ok(())
 }
 
-/// Name the conversation holding a record's answer — the chain's final step — and its schema. One
-/// roster row per conversation, so a replayed finish is a no-op.
+/// Name the conversation holding a record's answer — the chain's final step — and its schema. The
+/// pointer rewrite is idempotent, so a replayed finish is a no-op.
 pub(crate) async fn attach_conversation(
     job_id: &str,
     agent_id: &str,
     extract: Option<&crate::extract::Extract>,
 ) -> Result<()> {
     let conn = &crate::session::store().conn;
-    let tx = conn.begin_tx().await?;
-    tx.execute(
-        &format!("{AGENT_INSERT_SQL} ON CONFLICT DO NOTHING"),
-        agent_params(job_id, agent_id, AgentKind::Turn, None, "", None),
+    let extract_json = extract
+        .map(serde_json::to_string)
+        .transpose()
+        .context("serialize the chain's jobs.extract")?;
+    conn.execute(
+        "UPDATE jobs SET conversation_agent_id = ?2, extract = COALESCE(?3, extract) \
+         WHERE id = ?1",
+        params![job_id, agent_id, extract_json],
     )
     .await
     .with_context(|| format!("failed to record the answer's conversation for {job_id}"))?;
-    if let Some(extract) = extract {
-        let extract_json =
-            serde_json::to_string(extract).context("serialize the chain's jobs.extract")?;
-        tx.execute(
-            "UPDATE jobs SET extract = ?2 WHERE id = ?1",
-            params![job_id, extract_json],
-        )
-        .await
-        .with_context(|| format!("failed to record the answer's schema for {job_id}"))?;
-    }
-    tx.commit().await?;
     Ok(())
 }
 
@@ -667,9 +648,7 @@ pub(crate) fn arrival(suppressed: bool, answer: &str, delivering: Option<&str>) 
 ///
 /// The answer IS stored here because a script has no other addressable place to read its outcome;
 /// it is the bare text the recipient would have received, never the conversation's payload with its
-/// reasoning and replay frame. `selector` names the row — its id, or the conversation whose
-/// roster names it — and the roster row naming the answering conversation is settled in the same
-/// transaction, so a finished turn never claims the work is still running.
+/// reasoning and replay frame. `selector` names the row — its id, or its conversation pointer.
 async fn settle_where(
     selector: &str,
     key: &str,
@@ -678,40 +657,16 @@ async fn settle_where(
     answer: Option<&str>,
 ) {
     let conn = &crate::session::store().conn;
-    let tx = match conn.begin_tx().await {
-        Ok(tx) => tx,
-        Err(e) => return warn!(key, error = %e, "Failed to settle a handover's record"),
-    };
-    let settled = async {
-        let moved = tx
-            .execute(
-                &format!(
-                    "UPDATE jobs SET status = ?2, reason = ?3, answer = ?4, updated_at = ?5 \
-                     WHERE {selector} AND status = 'launched' AND kind IN ({RECORD_KINDS_SQL})"
-                ),
-                params![key, state.as_str(), reason, answer, db::now()],
-            )
-            .await?;
-        // Only a row that moved has a roster row to settle: an ordinary turn's id names no record,
-        // and a settled record never moves twice.
-        if moved > 0 {
-            tx.execute(
-                &format!(
-                    "UPDATE agents SET status = ?2 WHERE kind = 'turn' AND status = 'launched' \
-                     AND job_id IN (SELECT id FROM jobs WHERE {selector} \
-                     AND kind IN ({RECORD_KINDS_SQL}))"
-                ),
-                params![key, state.as_str()],
-            )
-            .await?;
-        }
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    if let Err(e) = settled {
-        return warn!(key, error = %e, "Failed to settle a handover's record");
-    }
-    if let Err(e) = tx.commit().await {
+    if let Err(e) = conn
+        .execute(
+            &format!(
+                "UPDATE jobs SET status = ?2, reason = ?3, answer = ?4, updated_at = ?5 \
+                 WHERE {selector} AND status = 'launched' AND kind IN ({RECORD_KINDS_SQL})"
+            ),
+            params![key, state.as_str(), reason, answer, db::now()],
+        )
+        .await
+    {
         warn!(key, error = %e, "Failed to settle a handover's record");
     }
 }
@@ -721,25 +676,19 @@ pub(crate) async fn settle_record(id: &str, state: Outcome, reason: Option<&str>
     settle_where("id = ?1", id, state, reason, None).await;
 }
 
-/// End a record a holder deliberately stopped: settle the row and its roster as stopped — whatever
-/// a stop path already wrote, because a deliberate stop is the truth and a record that reads
-/// `failed` after one lies. The stopped status is what refuses a report queued after the stop and a
-/// handover never started; the caller withdraws the queued envelopes once this has succeeded
+/// End a record a holder deliberately stopped: settle the row as stopped — whatever a stop path
+/// already wrote, because a deliberate stop is the truth and a record that reads `failed` after one
+/// lies. The stopped status is what refuses a report queued after the stop and a handover never
+/// started; the caller withdraws the queued envelopes once this has succeeded
 /// ([`withdraw_pending`]), so a failure here leaves the queue as it was.
 pub(crate) async fn stop_record(id: &str, reason: &str) -> Result<()> {
-    let conn = &crate::session::store().conn;
-    let tx = conn.begin_tx().await?;
-    tx.execute(
-        "UPDATE jobs SET status = ?2, reason = ?3, updated_at = ?4 WHERE id = ?1",
-        params![id, Outcome::Stopped.as_str(), reason, db::now()],
-    )
-    .await?;
-    tx.execute(
-        "UPDATE agents SET status = ?2 WHERE job_id = ?1 AND status = 'launched'",
-        params![id, Outcome::Stopped.as_str()],
-    )
-    .await?;
-    tx.commit().await?;
+    crate::session::store()
+        .conn
+        .execute(
+            "UPDATE jobs SET status = ?2, reason = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, Outcome::Stopped.as_str(), reason, db::now()],
+        )
+        .await?;
     Ok(())
 }
 
@@ -758,8 +707,7 @@ pub(crate) async fn settle_conversation(
     answer: Option<&str>,
 ) {
     settle_where(
-        "id IN (SELECT job_id FROM agents WHERE agent_id = ?1) \
-         AND id NOT IN (SELECT id FROM pending_jobs)",
+        "conversation_agent_id = ?1 AND id NOT IN (SELECT id FROM pending_jobs)",
         agent_id,
         state,
         reason,
@@ -776,31 +724,35 @@ pub(crate) async fn settle_dropped(pending_job_id: Option<&str>, reason: &str) {
 }
 
 /// Whether the handover whose answering conversation is `agent_id` asked for no delivery — how the
-/// caller's choice survives into a recovery retry. The record is the newest one naming this
-/// conversation whose message has landed and which is still running.
+/// caller's choice survives into a recovery retry. ANY active record naming this conversation with
+/// suppression on suppresses it, so a newer settled record cannot hide an older active suppressed
+/// one.
 pub(crate) async fn suppressed_for_conversation(agent_id: &str) -> Result<bool> {
     let suppressed = crate::session::store()
         .conn
         .query_optional(
-            "SELECT suppressed FROM jobs WHERE id = (SELECT job_id FROM agents WHERE \
-             agent_id = ?1 AND kind = 'turn' AND job_id NOT IN (SELECT id FROM pending_jobs) \
-             ORDER BY rowid DESC LIMIT 1) AND status = 'launched'",
+            &format!(
+                "SELECT 1 FROM jobs WHERE conversation_agent_id = ?1 AND kind IN ({RECORD_KINDS_SQL}) \
+                 AND status = 'launched' AND suppressed != 0 \
+                 AND id NOT IN (SELECT id FROM pending_jobs) LIMIT 1"
+            ),
             params![agent_id],
-            |row| row.get::<i64>(0),
+            |_| Ok::<(), anyhow::Error>(()),
         )
         .await
         .context("read a record's delivery choice by its conversation")?;
-    Ok(suppressed.is_some_and(|suppressed| suppressed != 0))
+    Ok(suppressed.is_some())
 }
 
-/// The last assistant message of the conversations this record dispatched, created after it was
-/// opened. COMPLETION PROBE only: a record keeps the bare text, not the payload.
+/// The last assistant message of the conversation this record names, created after it was opened.
+/// COMPLETION PROBE only: a record keeps the bare text, not the payload.
 async fn record_answer(id: &str, created_at: &str) -> Result<Option<String>> {
     let answer = crate::session::store()
         .conn
         .query_optional(
-            "SELECT content FROM sessions WHERE role = 'assistant' AND created_at > ?2 AND agent_id \
-             IN (SELECT agent_id FROM agents WHERE job_id = ?1) ORDER BY id DESC LIMIT 1",
+            "SELECT content FROM sessions WHERE role = 'assistant' AND created_at > ?2 \
+             AND agent_id = (SELECT conversation_agent_id FROM jobs WHERE id = ?1) \
+             ORDER BY id DESC LIMIT 1",
             params![id, created_at],
             |row| row.get::<String>(0),
         )
@@ -882,7 +834,7 @@ pub async fn settle_interrupted_records() {
                 match row_answers(
                     "does a handover's conversation still stand",
                     "SELECT 1 FROM sessions WHERE role = 'user' AND created_at > ?2 AND agent_id \
-                     IN (SELECT agent_id FROM agents WHERE job_id = ?1) LIMIT 1",
+                     = (SELECT conversation_agent_id FROM jobs WHERE id = ?1) LIMIT 1",
                     params![id.as_str(), created_at.as_str()],
                 )
                 .await
@@ -914,8 +866,8 @@ pub async fn purge_expired_records(cutoff: String) -> Result<u64> {
     let deadline = std::time::Instant::now() + RECORD_PURGE_BUDGET;
     let mut total = 0u64;
     loop {
-        // Turso 0.8.3 cannot parse `DELETE … LIMIT`, so the bound is an id subquery. `agents` rows
-        // go with the job's own (the schema's cascade).
+        // Turso 0.8.3 cannot parse `DELETE … LIMIT`, so the bound is an id subquery. Records no
+        // longer have roster rows; a round's roster still cascades with the job's own.
         let deleted = conn
             .execute(
                 &format!(
@@ -1018,26 +970,16 @@ pub(crate) async fn complete_job_with_envelope(
         .with_context(|| format!("failed to persist envelope for job {job_id}"))?;
     }
     // The pending row is the durable record for an envelope kind, so the job row goes with it; a
-    // record kind stays, settled with the round's verdict and its answer, and is purged later.
+    // record kind stays, settled as done with the round's answer, and is purged later.
     tx.execute(
         &format!(
-            "UPDATE jobs SET status = COALESCE((SELECT status FROM agents WHERE job_id = ?1 \
-             AND status <> 'launched' LIMIT 1), ?2), reason = (SELECT outcome FROM agents WHERE \
-             job_id = ?1 AND status IN ('failed', 'stopped') LIMIT 1), answer = ?4, updated_at = ?3 \
+            "UPDATE jobs SET status = ?2, answer = ?4, updated_at = ?3 \
              WHERE id = ?1 AND kind IN ({RECORD_KINDS_SQL})"
         ),
         params![job_id, Outcome::Done.as_str(), now, answer],
     )
     .await
     .with_context(|| format!("failed to settle job {job_id}"))?;
-    // This path settles the record from the roster, so it also settles the roster row.
-    tx.execute(
-        "UPDATE agents SET status = (SELECT status FROM jobs WHERE id = ?1) \
-         WHERE job_id = ?1 AND kind = 'turn' AND status = 'launched'",
-        params![job_id],
-    )
-    .await
-    .with_context(|| format!("failed to settle the roster row of job {job_id}"))?;
     tx.execute(
         &format!("DELETE FROM jobs WHERE id = ?1 AND kind NOT IN ({RECORD_KINDS_SQL})"),
         params![job_id],
@@ -2499,7 +2441,8 @@ pub(crate) async fn dispatched_to(conn: &Connection, caller_agent_id: &str) -> R
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveJob {
     pub row: JobRow,
-    /// The conversation the round reports to plus every one its roster names.
+    /// The conversation the round reports to, a record's answering conversation pointer, plus
+    /// every one its roster names.
     pub conversations: Vec<String>,
     /// The latest recorded tool call, empty when the record names no conversation.
     pub latest: String,
@@ -2510,7 +2453,7 @@ pub(crate) struct ActiveJob {
 
 impl ActiveJob {
     /// Whether a live agent *is* this record rather than a participant of it: a `turn` dispatch runs
-    /// in the conversation its roster names, which the listing already shows as that agent. A
+    /// in the conversation its pointer names, which the listing already shows as that agent. A
     /// round's analysts and a chain's steps are participants — the record keeps its own row, since
     /// its id is how `stop` and `result` reach it.
     pub(crate) fn is_live_agent(&self, live: &HashSet<String>) -> bool {
@@ -2585,7 +2528,8 @@ pub(crate) async fn active_jobs(also: &[String]) -> Result<ActiveJobs> {
     Ok(ActiveJobs { jobs, latest })
 }
 
-/// Every conversation a record names: the one a round reports to, and every one its roster carries.
+/// Every conversation a record names: the one a round reports to, a record's answering conversation
+/// pointer, and every one its roster carries.
 pub(crate) async fn conversations_of(conn: &Connection, job: &JobRow) -> Result<Vec<String>> {
     let roster = list_agents_for_job(conn, &job.id)
         .await?
@@ -2595,12 +2539,15 @@ pub(crate) async fn conversations_of(conn: &Connection, job: &JobRow) -> Result<
     Ok(conversations(job, roster))
 }
 
-/// The conversations one record names, each once: a conversation can be both the target and a
-/// roster row. Sorted, so a caller that walks them does so in one stable order.
+/// The conversations one record names, each once: a conversation can be the target, the answering
+/// pointer and a roster row. Sorted, so a caller that walks them does so in one stable order.
 fn conversations(job: &JobRow, roster: Vec<String>) -> Vec<String> {
     let mut ids: Vec<String> = roster;
     if !job.target_agent_id.is_empty() {
         ids.push(job.target_agent_id.clone());
+    }
+    if !job.conversation_agent_id.is_empty() {
+        ids.push(job.conversation_agent_id.clone());
     }
     ids.retain(|id| !id.is_empty());
     ids.sort_unstable();
@@ -2690,15 +2637,18 @@ pub(crate) async fn list_agents_for_job(conn: &Connection, job_id: &str) -> Resu
     rows.iter().map(agent_row_from).collect()
 }
 
-/// The roster agent ids of every job that can still move, minus the finished slots: the ids a cut
-/// round resumes IN PLACE from.
+/// The roster and answering-conversation agent ids of every job that can still move, minus the
+/// finished slots: the ids a cut round resumes IN PLACE from.
 pub(crate) async fn resumable_roster_agent_ids(conn: &Connection) -> Result<Vec<String>> {
     let rows = conn
         .query(
             &format!(
                 "SELECT DISTINCT a.agent_id FROM agents a \
                  WHERE a.job_id IN (SELECT id FROM jobs WHERE {ACTIVE_STATUSES_SQL}) \
-                 AND a.status != '{DONE_STATUS}'"
+                 AND a.status != '{DONE_STATUS}' \
+                 UNION \
+                 SELECT conversation_agent_id FROM jobs \
+                 WHERE {ACTIVE_STATUSES_SQL} AND conversation_agent_id IS NOT NULL"
             ),
             (),
         )
@@ -5063,20 +5013,30 @@ mod tests {
         }
     }
 
-    async fn answering_roster_status(job_id: &str) -> Option<String> {
+    async fn answering_conversation(job_id: &str) -> Option<String> {
         crate::session::store()
             .conn
             .query_optional(
-                "SELECT status FROM agents WHERE job_id = ?1 AND kind = 'turn'",
+                "SELECT conversation_agent_id FROM jobs WHERE id = ?1",
                 params![job_id],
-                |row| row.get::<String>(0),
+                |row| row.get::<Option<String>>(0),
             )
             .await
-            .expect("read the roster row")
+            .expect("read the record's conversation pointer")
+            .flatten()
     }
 
-    /// A settled record stores the answer its id names — the bare text a script reads — and settles
-    /// the roster row naming the answering conversation with it.
+    async fn record_roster_rows(job_id: &str) -> usize {
+        crate::session::store()
+            .conn
+            .query("SELECT 1 FROM agents WHERE job_id = ?1", params![job_id])
+            .await
+            .expect("read the record's roster rows")
+            .len()
+    }
+
+    /// A settled record stores the answer its id names — the bare text a script reads — keeps its
+    /// answering conversation pointer, and has no synthetic roster row.
     #[tokio::test]
     #[serial_test::serial(handover_records)]
     async fn a_settled_record_keeps_the_answer_its_id_names() {
@@ -5098,9 +5058,14 @@ mod tests {
             "the record holds the answer its id names"
         );
         assert_eq!(
-            answering_roster_status("answered_record").await.as_deref(),
-            Some(Outcome::Done.as_str()),
-            "the answering conversation's roster row stops claiming the work is running"
+            answering_conversation("answered_record").await.as_deref(),
+            Some("answered_record_agent"),
+            "the record still names the conversation holding its answer"
+        );
+        assert_eq!(
+            record_roster_rows("answered_record").await,
+            0,
+            "a record has no synthetic roster row"
         );
 
         // A second ending under the same id overwrites neither the answer nor the verdict.
@@ -5141,9 +5106,14 @@ mod tests {
         assert_eq!(status, Outcome::Done.as_str());
         assert_eq!(answer.as_deref(), Some("the answer"));
         assert_eq!(
-            answering_roster_status(&chain.id).await.as_deref(),
-            Some(Outcome::Done.as_str()),
-            "the first run's roster row is settled with its record"
+            answering_conversation(&chain.id).await.as_deref(),
+            Some("re_armed_agent"),
+            "the record names the conversation that answered"
+        );
+        assert_eq!(
+            record_roster_rows(&chain.id).await,
+            0,
+            "a record has no synthetic roster row"
         );
         let opened = "2020-01-01T00:00:00+00:00";
         crate::session::store()
@@ -5167,9 +5137,14 @@ mod tests {
             "a run in flight never shows the previous run's answer"
         );
         assert_eq!(
-            answering_roster_status(&chain.id).await.as_deref(),
-            Some(Outcome::Running.as_str()),
-            "the answering conversation's roster row claims the work is running again"
+            answering_conversation(&chain.id).await,
+            None,
+            "a re-issued chain's pointer resets for its new run"
+        );
+        assert_eq!(
+            record_roster_rows(&chain.id).await,
+            0,
+            "a record never gains a synthetic roster row"
         );
         let created = crate::session::store()
             .conn
@@ -5182,6 +5157,134 @@ mod tests {
             .expect("read the row")
             .expect("the row stands");
         assert_ne!(created, opened, "the answer window starts again");
+    }
+
+    /// An older launched suppressed record naming the conversation still suppresses it even after a
+    /// newer record names the same conversation and settles.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn an_active_suppressed_record_is_not_hidden_by_a_newer_settled_one() {
+        crate::util::test::init_management_test_stores().await;
+        let suffix = crate::generate_suffix();
+        let conversation = format!("suppressed_conv_{suffix}");
+        let older = format!("suppressed_older_{suffix}");
+        let newer = format!("suppressed_newer_{suffix}");
+        let mut suppressed = handover_job("suppressed_ws");
+        suppressed.suppressed = true;
+        open_handover_record(&older, &suppressed, &conversation)
+            .await
+            .expect("the older suppressed record");
+        open_handover_record(&newer, &handover_job("suppressed_ws"), &conversation)
+            .await
+            .expect("the newer record");
+        settle_record(&newer, Outcome::Done, None).await;
+
+        assert!(
+            suppressed_for_conversation(&conversation).await.unwrap(),
+            "the older active suppressed record still suppresses the conversation"
+        );
+        assert_eq!(record_roster_rows(&older).await, 0);
+        assert_eq!(record_roster_rows(&newer).await, 0);
+    }
+
+    /// Stopping an already settled record still writes stopped into its own row, with no roster row
+    /// to settle beside it.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn stopping_a_settled_record_leaves_it_stopped_with_no_roster_row() {
+        crate::util::test::init_management_test_stores().await;
+        let suffix = crate::generate_suffix();
+        let id = format!("stopped_settled_{suffix}");
+        let conversation = format!("stopped_settled_conv_{suffix}");
+        open_handover_record(&id, &handover_job("stop_ws"), &conversation)
+            .await
+            .expect("the record");
+        settle_record_answered(&id, Outcome::Done, Some("the answer")).await;
+
+        stop_record(&id, "its holder stopped it")
+            .await
+            .expect("stop the settled record");
+
+        let (status, reason, answer) = crate::util::test::record_row(&id)
+            .await
+            .expect("the record row stands");
+        assert_eq!(status, Outcome::Stopped.as_str());
+        assert_eq!(reason.as_deref(), Some("its holder stopped it"));
+        assert_eq!(answer.as_deref(), Some("the answer"));
+        assert_eq!(record_roster_rows(&id).await, 0);
+    }
+
+    /// The resumable ids include an active record's conversation pointer, exclude a settled
+    /// record's, and keep the round-slot rule (finished slots excluded, running ones kept).
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn resumable_ids_carry_active_record_pointers_and_round_slots() {
+        crate::util::test::init_management_test_stores().await;
+        let suffix = crate::generate_suffix();
+        let conn = &crate::session::store().conn;
+        let active = format!("resumable_active_{suffix}");
+        let active_conversation = format!("resumable_active_conv_{suffix}");
+        open_handover_record(&active, &handover_job("resumable_ws"), &active_conversation)
+            .await
+            .expect("the active record");
+        let settled = format!("resumable_settled_{suffix}");
+        let settled_conversation = format!("resumable_settled_conv_{suffix}");
+        open_handover_record(
+            &settled,
+            &handover_job("resumable_ws"),
+            &settled_conversation,
+        )
+        .await
+        .expect("the settled record");
+        settle_record(&settled, Outcome::Done, None).await;
+
+        let round = format!("resumable_round_{suffix}");
+        let live_slot = format!("resumable_live_slot_{suffix}");
+        let done_slot = format!("resumable_done_slot_{suffix}");
+        spawn_job(
+            conn,
+            &round,
+            "task",
+            "resumable_ws",
+            "",
+            "",
+            Role::Assistant,
+            &[
+                NewAgent {
+                    agent_id: live_slot.clone(),
+                    kind: AgentKind::Analyst,
+                    idx: Some(0),
+                    task: "a".to_string(),
+                },
+                NewAgent {
+                    agent_id: done_slot.clone(),
+                    kind: AgentKind::Analyst,
+                    idx: Some(1),
+                    task: "b".to_string(),
+                },
+            ],
+            &SpawnChild::Analyze,
+            Dispatch::default(),
+        )
+        .await
+        .expect("the round");
+        write_agent_outcome(conn, &round, &done_slot, Outcome::Done, None)
+            .await
+            .expect("the finished slot");
+
+        let ids = resumable_roster_agent_ids(conn)
+            .await
+            .expect("read the resumable ids");
+        assert!(
+            ids.contains(&active_conversation),
+            "an active record's pointer"
+        );
+        assert!(
+            !ids.contains(&settled_conversation),
+            "a settled record's pointer is not resumable work"
+        );
+        assert!(ids.contains(&live_slot), "a running round slot");
+        assert!(!ids.contains(&done_slot), "a finished round slot");
     }
 
     /// The boot sweep settles what a stopped process left: work gone → failed, envelope still

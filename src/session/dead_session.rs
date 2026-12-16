@@ -1037,35 +1037,14 @@ mod tests {
         .unwrap();
 
         let job_id = format!("dangling_worker_{}", crate::generate_suffix());
-        let worker = format!("dangling_worker_slot_{}", crate::generate_suffix());
-        crate::jobs::spawn_job(
-            conn,
+        crate::util::test::seed_handover_record(
             &job_id,
-            "do the work",
-            &ws.name,
-            "e2e_user",
-            "gui",
             crate::Role::Engineer,
-            &[crate::jobs::NewAgent {
-                agent_id: worker,
-                kind: crate::jobs::AgentKind::Turn,
-                idx: Some(0),
-                task: "do the work".to_string(),
-            }],
-            &crate::jobs::SpawnChild::Analyze,
-            crate::jobs::Dispatch {
-                dispatcher: Some(agent_id),
-                ..Default::default()
-            },
+            agent_id,
+            &ws.name,
+            crate::outcome::Outcome::Running,
         )
-        .await
-        .unwrap();
-        conn.execute(
-            "UPDATE jobs SET kind = ?2 WHERE id = ?1",
-            crate::db::params![job_id.clone(), crate::jobs::TURN_KIND],
-        )
-        .await
-        .unwrap();
+        .await;
         let session_rows = conn
             .query(
                 "SELECT role FROM sessions WHERE agent_id = ?1 ORDER BY id",
@@ -1082,20 +1061,6 @@ mod tests {
             vec!["user", "assistant"],
             "frame persisted with NO tool-result row: {roles:?}"
         );
-
-        let roster = crate::jobs::list_agents_for_job(conn, &job_id)
-            .await
-            .unwrap();
-        assert_eq!(roster.len(), 1, "a worker round spawns one worker");
-        crate::jobs::write_agent_outcome(
-            conn,
-            &job_id,
-            &roster[0].agent_id,
-            crate::outcome::Outcome::Done,
-            Some("WORKER_RAW"),
-        )
-        .await
-        .unwrap();
 
         job_id
     }
@@ -1152,22 +1117,6 @@ mod tests {
         )
         .await
         .unwrap();
-        for row in conn
-            .query(
-                "SELECT agent_id FROM agents WHERE job_id = ?1",
-                crate::db::params![job_id.clone()],
-            )
-            .await
-            .unwrap()
-        {
-            let a_id: String = row.get(0).unwrap();
-            conn.execute(
-                "DELETE FROM agents WHERE job_id = ?1 AND agent_id = ?2",
-                crate::db::params![job_id.clone(), a_id],
-            )
-            .await
-            .unwrap();
-        }
         conn.execute(
             "DELETE FROM jobs WHERE id = ?1",
             crate::db::params![job_id.clone()],

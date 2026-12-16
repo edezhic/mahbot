@@ -1801,11 +1801,13 @@ const PROTECTED_SESSION_PREDICATE: &str = "agent_id NOT LIKE 'manager_%' \
      AND agent_id NOT LIKE '%_personal:assistant' \
      AND NOT (agent_id LIKE 'role_%' AND agent_id NOT LIKE '%:%')";
 
-/// The protection both purges share: a conversation with a row in `agents` (the protection marker),
-/// with a launched job aimed at it, or with a deferred envelope waiting for it is never removed. The
-/// live-agent half is parameterized and appended by each caller
-/// ([`crate::agent::registry::AgentRegistry::live_agent_in`]).
+/// The protection both purges share: a conversation with a row in `agents` (a round's protection
+/// marker), named by a record row's `conversation_agent_id`, with a launched job aimed at it, or with
+/// a deferred envelope waiting for it is never removed. The live-agent half is parameterized and
+/// appended by each caller ([`crate::agent::registry::AgentRegistry::live_agent_in`]).
 const PROTECTED_SESSION_GUARD: &str = "agent_id NOT IN (SELECT agent_id FROM agents) \
+     AND agent_id NOT IN (SELECT conversation_agent_id FROM jobs \
+       WHERE conversation_agent_id IS NOT NULL) \
      AND agent_id NOT IN (SELECT target_agent_id FROM jobs \
        WHERE status = 'launched' AND target_agent_id IS NOT NULL) \
      AND agent_id NOT IN (SELECT target_agent_id FROM pending_jobs \
@@ -1863,7 +1865,8 @@ fn forget_swept(agent_id: &str, workspace: Option<&str>) {
 /// rows' launch folders are released with them.
 ///
 /// The predicate below is safety-critical and shared by both DELETEs: a session referenced by any
-/// `agents` row is never purged — that table is the protection marker.
+/// `agents` row or named by a record's `conversation_agent_id` is never purged — those are the
+/// protection markers.
 pub async fn cleanup_old_transient_sessions() -> Result<u64> {
     let cutoff = (Utc::now() - ChronoDuration::hours(TRANSIENT_SESSION_TTL_HOURS)).to_rfc3339();
     let session_store = store();
@@ -1939,7 +1942,8 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
 /// session, the announced media failures and the unreadable facts.
 ///
 /// The safety predicate is the same one the transient purge uses: a conversation with a live agent,
-/// with a launched job aimed at it, or with a deferred envelope waiting for it is never removed.
+/// with a roster row, named by a record's conversation pointer, with a launched job aimed at it, or
+/// with a deferred envelope waiting for it is never removed.
 ///
 /// `pub` rather than crate-visible: the binary's own cleanup loop (its `session-cleanup` task)
 /// calls it, and the binary is a separate crate.
@@ -2329,6 +2333,67 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// A transient conversation named by a record's pointer survives the TTL purge while the record
+    /// exists — settled records included, until their retention purge — and is purged once the
+    /// record row is gone.
+    #[tokio::test]
+    #[serial_test::serial(transient_purge)]
+    async fn a_record_conversation_survives_the_ttl_purge_until_the_record_is_purged() {
+        crate::util::test::init_test_stores().await;
+        let conn = &store().conn;
+        let conversation = format!("ticket_{}", unique_key());
+        store()
+            .batch_append_with_context(
+                &conversation,
+                &[ChatMessage::user("waiting for the record")],
+                BatchMetadata::context("test_channel", "test_user", "test_ws", "engineer"),
+            )
+            .await
+            .unwrap();
+        let past = (Utc::now() - ChronoDuration::hours(3)).to_rfc3339();
+        conn.execute(
+            "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
+            crate::db::params![past, conversation.as_str()],
+        )
+        .await
+        .unwrap();
+        let record = format!("ttl_record_{}", unique_key());
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, \
+             conversation_agent_id) \
+             VALUES (?1, 'turn', 'done', 'ttl_ws', 'assistant', ?2, ?2, ?3)",
+            crate::db::params![record.as_str(), crate::db::now(), conversation.as_str()],
+        )
+        .await
+        .unwrap();
+
+        cleanup_old_transient_sessions().await.unwrap();
+        assert!(
+            store()
+                .list_sessions_with_metadata()
+                .await
+                .iter()
+                .any(|s| s.agent_id == conversation),
+            "a settled record still protects its answering conversation"
+        );
+
+        conn.execute(
+            "DELETE FROM jobs WHERE id = ?1",
+            crate::db::params![record.as_str()],
+        )
+        .await
+        .unwrap();
+        cleanup_old_transient_sessions().await.unwrap();
+        assert!(
+            !store()
+                .list_sessions_with_metadata()
+                .await
+                .iter()
+                .any(|s| s.agent_id == conversation),
+            "once the record row is gone its conversation is purged"
+        );
     }
 
     /// The transient TTL is for background rounds alone: an Assistant's, a Manager's and a

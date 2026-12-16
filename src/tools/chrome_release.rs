@@ -1483,10 +1483,11 @@ fn reclaim_unfinished() {
     arm_reclaim_at(Instant::now() + release_backoff(failures));
 }
 
-/// Namespaces durable state says a run may still be rebuilt under: the roster agent ids of every
-/// job not yet terminalized, minus finished slots. A cut round resumes IN PLACE, so its remaining
-/// slots come back under the same chrome namespaces. Fail-open: no store or a failed read is a
-/// `debug!`.
+/// Namespaces durable state says a run may still be rebuilt under: the roster agent ids and active
+/// record conversations of every job not yet terminalized, minus finished slots. A cut round
+/// resumes IN PLACE, so its remaining slots come back under the same chrome namespaces, and an
+/// active record's conversation stays protected while its answer is still coming. Fail-open: no
+/// store or a failed read is a `debug!`.
 async fn durable_resume_namespaces() -> Vec<String> {
     durable_resume_namespaces_checked()
         .await

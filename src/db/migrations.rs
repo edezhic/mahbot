@@ -20,7 +20,7 @@
 //! An entry stays only if it changes the end state of a brand-new database, or if it can still be
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
-//! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`103`.
+//! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`104`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -36,7 +36,7 @@
 //! - `86` — retired: the `send_outcomes` table, shipped in 0.11.2, so a store that applied it may
 //!   hold a receipt written on that build. **Never reuse this id**; entry `88` carries those rows
 //!   onto their `turn` records and drops the table.
-//! - `88`–`103` — no shipped build records them. Next id: `104`.
+//! - `88`–`104` — no shipped build records them. Next id: `105`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -213,6 +213,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     reason         TEXT,
     chain_steps    INTEGER,
     target_agent_id TEXT,
+    conversation_agent_id TEXT,
     answer         TEXT,
     suppressed     INTEGER NOT NULL DEFAULT 0
 );
@@ -408,6 +409,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_pending_job ON sessions(agent_id, pendin
 CREATE INDEX IF NOT EXISTS idx_sessions_turn ON sessions(agent_id, turn_id, id);
 CREATE INDEX IF NOT EXISTS idx_jobs_kind_status ON jobs(kind, status);
 CREATE INDEX IF NOT EXISTS idx_jobs_target_agent ON jobs(target_agent_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_conversation_agent ON jobs(conversation_agent_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_anchor ON agents(agent_id) WHERE job_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_pending_jobs_agent_created ON pending_jobs(target_agent_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS workspace_contexts_null_role ON workspace_contexts(workspace_name) WHERE role IS NULL;
@@ -593,7 +595,7 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
-/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and `87`–`102`,
+/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and `87`–`104`,
 /// the entries that can still be pending on a store that has run a 0.10.x build. `69`, `84` and `86`
 /// are retired and never reused; each entry's own doc says what it does.
 ///
@@ -616,6 +618,8 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 ///   table from logs; `102` drops the stored duplicate `session_metadata.image_count`.
 /// - `103` drops a stored routing row for the current default chat model so its built-in list
 ///   takes over.
+/// - `104` adds `jobs.conversation_agent_id`, backfills it from the synthetic `agents` turn rows,
+///   drops those rows and `jobs.mode`, and indexes the pointer.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -741,6 +745,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "103",
         target: TargetDb::Core,
         body: MigrationBody::Rust(drop_default_chat_model_routing),
+    },
+    Migration {
+        id: "104",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_record_conversation_pointer),
     },
 ];
 
@@ -1116,6 +1125,38 @@ async fn run_drop_default_chat_model_routing(conn: &Connection) -> anyhow::Resul
     )
     .await
     .context("Failed to drop the default chat model's stored routing row")?;
+    Ok(())
+}
+
+fn add_record_conversation_pointer(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_add_record_conversation_pointer(conn))
+}
+
+/// Entry `104`: add `jobs.conversation_agent_id`, carry each record's answering conversation out
+/// of the synthetic `agents` turn rows (newest row wins; records with none stay NULL), delete those
+/// rows, index the pointer, and drop the retired `jobs.mode` column so the upgraded row matches a
+/// fresh store's. Idempotent: a re-run after the delete leaves existing pointers alone.
+async fn run_add_record_conversation_pointer(conn: &Connection) -> anyhow::Result<()> {
+    add_column_if_missing(conn, "jobs", "conversation_agent_id", "TEXT").await?;
+    drop_column_if_exists(conn, "jobs", "mode").await?;
+    conn.execute(
+        "UPDATE jobs SET conversation_agent_id = (SELECT a.agent_id FROM agents a \
+         WHERE a.job_id = jobs.id AND a.kind = 'turn' ORDER BY a.rowid DESC LIMIT 1) \
+         WHERE kind IN ('turn', 'chain') AND conversation_agent_id IS NULL \
+         AND EXISTS (SELECT 1 FROM agents a WHERE a.job_id = jobs.id AND a.kind = 'turn')",
+        (),
+    )
+    .await
+    .context("Failed to backfill record conversation pointers")?;
+    conn.execute("DELETE FROM agents WHERE kind = 'turn'", ())
+        .await
+        .context("Failed to delete the synthetic record roster rows")?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_conversation_agent ON jobs(conversation_agent_id)",
+        (),
+    )
+    .await
+    .context("Failed to index jobs.conversation_agent_id")?;
     Ok(())
 }
 
@@ -2047,6 +2088,7 @@ mod tests {
                 "reason",
                 "chain_steps",
                 "target_agent_id",
+                "conversation_agent_id",
                 "answer",
                 "suppressed",
             ],
@@ -2253,6 +2295,7 @@ mod tests {
         "idx_sessions_turn",
         "idx_jobs_kind_status",
         "idx_jobs_target_agent",
+        "idx_jobs_conversation_agent",
         "idx_agents_anchor",
         "idx_pending_jobs_agent_created",
         "workspace_contexts_null_role",
@@ -2339,8 +2382,8 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "100", "102", "103", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89",
-                "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "100", "102", "103", "104", "24", "79", "80", "81", "82", "83", "85", "87", "88",
+                "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -2505,6 +2548,121 @@ mod tests {
         assert!(
             has_pending(&conn, TargetDb::Core).await.unwrap(),
             "an entry the ledger no longer records is pending again"
+        );
+    }
+
+    /// Entry `104`: a record's answering conversation moves from its synthetic `agents` turn rows
+    /// onto the record row (newest row wins; a record with none stays NULL), every turn row goes,
+    /// a round's analyst row stays, the body is idempotent, and the upgraded `jobs` shape matches a
+    /// fresh store's.
+    #[tokio::test]
+    async fn record_conversation_pointers_backfill_from_turn_rows_and_match_a_fresh_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = v0_10_0_store(
+            &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::CONSOLIDATED_DB_NAME),
+            V0_10_0_CORE_SCHEMA,
+            V0_10_0_CORE_IDS,
+        )
+        .await;
+        let now = crate::db::now();
+        for (id, kind) in [
+            ("turn_one", "turn"),
+            ("turn_empty", "turn"),
+            ("chain_two", "chain"),
+            ("round_analyst", "analyze"),
+        ] {
+            conn.execute(
+                "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at) \
+                 VALUES (?1, ?2, 'launched', 'ws104', 'assistant', ?3, ?3)",
+                params![id, kind, now.as_str()],
+            )
+            .await
+            .expect("seed a pre-104 job");
+        }
+        for (job_id, agent_id, kind) in [
+            ("turn_one", "turn_conv", "turn"),
+            ("chain_two", "older_conv", "turn"),
+            ("chain_two", "newer_conv", "turn"),
+            ("round_analyst", "analyst_conv", "analyst"),
+        ] {
+            conn.execute(
+                "INSERT INTO agents (job_id, agent_id, kind, idx, status, task) \
+                 VALUES (?1, ?2, ?3, 0, 'launched', '')",
+                params![job_id, agent_id, kind],
+            )
+            .await
+            .expect("seed a pre-104 roster row");
+        }
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("upgrade the store");
+
+        for (id, expected) in [
+            ("turn_one", Some("turn_conv")),
+            ("turn_empty", None),
+            ("chain_two", Some("newer_conv")),
+            ("round_analyst", None),
+        ] {
+            let pointer = conn
+                .query(
+                    "SELECT conversation_agent_id FROM jobs WHERE id = ?1",
+                    params![id],
+                )
+                .await
+                .expect("read the record's pointer")
+                .first()
+                .and_then(|row| row.get::<Option<String>>(0).ok())
+                .flatten();
+            assert_eq!(pointer.as_deref(), expected, "{id}");
+        }
+        let turn_left = conn
+            .query("SELECT count(*) FROM agents WHERE kind = 'turn'", ())
+            .await
+            .expect("count the remaining turn rows")
+            .first()
+            .and_then(|row| row.get::<i64>(0).ok())
+            .unwrap_or_default();
+        assert_eq!(turn_left, 0, "every synthetic turn roster row is gone");
+        let analyst_kept = conn
+            .query(
+                "SELECT agent_id FROM agents WHERE job_id = 'round_analyst'",
+                (),
+            )
+            .await
+            .expect("read the round's roster")
+            .len();
+        assert_eq!(analyst_kept, 1, "a round's real roster row survives");
+
+        run_add_record_conversation_pointer(&conn)
+            .await
+            .expect("a second run is a no-op");
+        for (id, expected) in [
+            ("turn_one", Some("turn_conv")),
+            ("turn_empty", None),
+            ("chain_two", Some("newer_conv")),
+            ("round_analyst", None),
+        ] {
+            let pointer = conn
+                .query(
+                    "SELECT conversation_agent_id FROM jobs WHERE id = ?1",
+                    params![id],
+                )
+                .await
+                .expect("read the record's pointer again")
+                .first()
+                .and_then(|row| row.get::<Option<String>>(0).ok())
+                .flatten();
+            assert_eq!(pointer.as_deref(), expected, "{id} after re-run");
+        }
+
+        let fresh = crate::db::open_consolidated_store(&tmp.path().join("fresh"))
+            .await
+            .expect("fresh store");
+        assert_eq!(
+            column_shapes(&conn, "jobs").await,
+            column_shapes(&fresh, "jobs").await,
+            "the upgraded jobs shape equals a fresh store's"
         );
     }
 

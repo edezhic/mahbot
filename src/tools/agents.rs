@@ -2692,9 +2692,9 @@ mod tests {
         assert!(err.contains("an account's Assistant"), "got: {err}");
     }
 
-    /// A handover record (`turn`) names its work through its roster, not `target_agent_id`: stopping
-    /// it stops the branch the record started, marks that branch stopped, and settles the record —
-    /// never settles the record while the work runs on.
+    /// A handover record (`turn`) names its work through its conversation pointer, not
+    /// `target_agent_id`: stopping it stops the branch the record started, marks that branch stopped,
+    /// and settles the record — never settles the record while the work runs on.
     #[tokio::test]
     async fn stop_of_a_handover_record_stops_the_branch_it_started() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -2905,7 +2905,7 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let conn = &crate::session::store().conn;
         let id = "agents_stop_shared";
-        // A handover records its conversation in the roster, never in `target_agent_id`.
+        // A handover records its conversation in `conversation_agent_id`, never `target_agent_id`.
         let manager = crate::address::AgentAddress::manager("agents_ws").id();
         let dispatch = crate::util::test::seed_handover_record(
             id,
@@ -3616,7 +3616,7 @@ mod tests {
     }
 
     /// The listing shows a dispatched job and a live branch each with the latest action of its own
-    /// conversation — the roster's, not the empty `target_agent_id` a handover record carries.
+    /// conversation — the record's pointer, not the empty `target_agent_id` a handover record carries.
     #[tokio::test]
     async fn the_listing_carries_every_rows_latest_action() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -3648,7 +3648,7 @@ mod tests {
         assert!(listed.contains(&format!("- job `{id}`")), "got: {listed}");
         assert!(
             listed.contains("latest: shell"),
-            "the roster conversation's latest action is carried: {listed}"
+            "the record conversation's latest action is carried: {listed}"
         );
 
         // A live branch row carries its latest action too, not only a job row: the listing shows

@@ -467,9 +467,9 @@ async fn hand_over_as(
             false
         }
     };
-    // The command line's handover opens the record its id answers: the dispatch row plus the roster
-    // row, written after the durable row exists and before the work leaves, so a completion cannot
-    // be missed. A chain and the one-way `guest` address open none.
+    // The command line's handover opens the record its id answers: the record row naming its
+    // conversation, written after the durable row exists and before the work leaves, so a
+    // completion cannot be missed. A chain and the one-way `guest` address open none.
     let opened = persisted
         && opens_record
         && crate::agent::tool_command_line()
