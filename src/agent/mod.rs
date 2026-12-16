@@ -122,20 +122,13 @@ pub(crate) fn tool_command_line() -> bool {
 }
 
 /// Synchronous read of [`CURRENT_TOOL_CUSTOM_LAUNCH`] as a DELEGATION must carry it: a tool that
-/// dispatches a durable round reads it before its `tokio::spawn` boundary.
-///
-/// The chain is stripped — it is the STEP's own record, so a chain-step role that launches another
-/// agent must not hand it on. The step's `extract` goes with it, or every report-triggered turn of
-/// that branch would be transformed into a schema its caller never asked of it.
+/// dispatches a durable round reads it before its `tokio::spawn` boundary. The chain and extract
+/// belong to the launching step, never to what it delegates ([`crate::Launch::delegation_snapshot`]).
 pub(crate) fn tool_delegation_launch() -> Option<crate::Launch> {
     CURRENT_TOOL_CUSTOM_LAUNCH
         .try_with(std::clone::Clone::clone)
         .unwrap_or(None)
-        .map(|mut launch| {
-            launch.chain = None;
-            launch.extract = None;
-            launch
-        })
+        .map(|launch| launch.delegation_snapshot())
 }
 
 pub(crate) fn tool_output_dir() -> Option<std::path::PathBuf> {
@@ -165,8 +158,8 @@ tokio::task_local! {
     pub(crate) static CURRENT_TOOL_AGENT_ID: Option<String>;
     pub(crate) static CURRENT_TOOL_AGENT_TRACKING:
         Option<crate::agent::registry::AgentTracking>;
-    /// The caller's custom-role launch, so a tool dispatching a durable round carries its branch
-    /// address into the envelope and job row.
+    /// The caller's session launch, so a tool dispatching a durable round carries its launch
+    /// record (id, branch identity and context) into the job row and its outbox envelope.
     pub(crate) static CURRENT_TOOL_CUSTOM_LAUNCH: Option<crate::Launch>;
     /// Where a command-line call's produced files must land — set ONLY by [`crate::cli::instance`].
     /// `None` means the tool's own workspace directory.
@@ -316,8 +309,12 @@ fn injected_images_message(
 /// Who the run is made as beyond its role: a branch role's launch, or a stage staffed by a custom
 /// role — whose launch carries the role's own instructions and tools.
 pub(crate) enum RunAs {
-    /// A branch role's launch: its record's tool subset, and no stage.
-    Launch(crate::Launch),
+    /// A branch role's launch: its record's tool subset, and no stage. `advances_pointer` is set
+    /// only for a launch's own turn, never a delegation reply or note.
+    Launch {
+        launch: crate::Launch,
+        advances_pointer: bool,
+    },
     /// A stage staffed by a custom role: its launch.
     Staffed(crate::Launch),
 }
@@ -430,10 +427,13 @@ impl Agent {
         account: AccountTools,
         run: Option<RunAs>,
     ) -> Self {
-        let (launch, staffs_stage) = match run {
-            Some(RunAs::Launch(launch)) => (Some(launch), false),
-            Some(RunAs::Staffed(launch)) => (Some(launch), true),
-            None => (None, false),
+        let (launch, staffs_stage, launch_own) = match run {
+            Some(RunAs::Launch {
+                launch,
+                advances_pointer,
+            }) => (Some(launch), false, advances_pointer),
+            Some(RunAs::Staffed(launch)) => (Some(launch), true, false),
+            None => (None, false, false),
         };
         let chrome_sessions = crate::tools::chrome::ChromeRunSessions::for_run(&agent_id);
         let (tools, tool_specs) = role_tools_and_specs(
@@ -476,6 +476,7 @@ impl Agent {
             crate::session::TRANSCRIPT_REGISTRY.register(agent_id.clone(), generation),
         );
         session.launch = launch;
+        session.launch_own = launch_own;
         session.staffs_stage = staffs_stage;
         session.account = account;
 
@@ -2639,6 +2640,7 @@ mod tests {
             suppressed: false,
         };
         let launch = crate::Launch {
+            id: Some("lr_copywriter_strip".to_string()),
             role: crate::Role::Custom,
             name: "copywriter".to_string(),
             identifier: None,
@@ -2651,11 +2653,33 @@ mod tests {
                 crate::extract::Extract::from_text(r#"{"type":"string"}"#)
                     .expect("the schema is accepted"),
             ),
+            workspace_name: "ws".to_string(),
+            user_name: crate::users::ADMIN_USER_NAME.to_string(),
+            channel: "gui".to_string(),
+            suppressed: true,
+            reconstructed: false,
         };
+        let id = launch.id.clone();
+        let snapshot = launch.clone().delegation_snapshot();
+        assert_eq!(snapshot.id, launch.id, "the snapshot keeps the launch id");
+        assert_eq!(snapshot.name, "copywriter", "and the role identity");
+        assert!(
+            snapshot.chain.is_none(),
+            "but never the launching step's chain"
+        );
+        assert!(
+            snapshot.extract.is_none(),
+            "nor its schema: a report-triggered turn is not the step's answer"
+        );
+        assert!(
+            !snapshot.suppressed,
+            "a delegated round keeps its own delivery"
+        );
         let carried = CURRENT_TOOL_CUSTOM_LAUNCH
             .scope(Some(launch), async { tool_delegation_launch() })
             .await
             .expect("the caller's launch is read");
+        assert_eq!(carried.id, id, "the launch identity travels");
         assert_eq!(carried.name, "copywriter", "the branch identity travels");
         assert!(
             carried.chain.is_none(),
@@ -2665,6 +2689,7 @@ mod tests {
             carried.extract.is_none(),
             "nor the step's schema: a report-triggered turn is not the step's answer"
         );
+        assert!(!carried.suppressed, "nor its suppression");
     }
 
     #[async_trait]
@@ -3010,11 +3035,10 @@ mod tests {
                 pending_job_id: None,
                 pause_notice_id: None,
                 originating_workspace: None,
-                custom_role: None,
-                reply_to_custom: None,
+                launch_id: None,
+                launch_own: false,
+                fallback_launch: None,
                 urgent: false,
-                extract: None,
-                suppressed: false,
             };
             let _ = tx.send(job);
 
@@ -3066,11 +3090,10 @@ mod tests {
                 pending_job_id: None,
                 pause_notice_id: None,
                 originating_workspace: None,
-                custom_role: None,
-                reply_to_custom: None,
+                launch_id: None,
+                launch_own: false,
+                fallback_launch: None,
                 urgent: false,
-                extract: None,
-                suppressed: false,
             });
         agent.note_inbox = Some(std::sync::Arc::clone(&inbox));
 
@@ -4529,7 +4552,6 @@ mod tests {
             None,
             Some(session),
             None,
-            false,
         )
         .await;
     }
@@ -4681,11 +4703,10 @@ mod tests {
             pending_job_id: None,
             pause_notice_id: None,
             originating_workspace: None,
-            custom_role: None,
-            reply_to_custom: None,
+            launch_id: None,
+            launch_own: false,
+            fallback_launch: None,
             urgent: false,
-            extract: None,
-            suppressed: false,
         })
         .unwrap();
 

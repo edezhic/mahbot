@@ -1314,19 +1314,29 @@ async fn run_parallel_agents(
         .iter()
         .map(|s| message_router::register_agent(&s.agent_id))
         .collect();
+    // A staffed stage is internal pipeline work, not a durable branch launch: its role snapshot
+    // stays in memory and is never saved or pointed at from the stage session.
+    let runs: Vec<Option<crate::agent::RunAs>> = launched
+        .iter()
+        .map(|slot| {
+            staffed
+                .run_as(&slot.agent_id, &ws.name)
+                .map(crate::agent::RunAs::Staffed)
+        })
+        .collect();
 
     {
         let members: Vec<_> = launched
             .iter()
             .zip(receivers)
-            .map(|(slot, rx)| {
+            .zip(runs)
+            .map(|((slot, rx), run)| {
                 let ticket = Arc::clone(ticket);
                 let ws = ws.clone();
                 let extraction_prompt = extraction_prompt.to_string();
                 let extract_mode = extract_mode.clone();
                 let agent_id = slot.agent_id.clone();
                 let task = slot.task.clone();
-                let run = staffed.run_as(&agent_id).map(crate::agent::RunAs::Staffed);
                 let role = staffed.role();
                 move |round: crate::agent::RoundOpts| async move {
                     if !is_ticket_in_phase(&ticket.id, expected_phase).await {
@@ -1518,6 +1528,9 @@ async fn run_single_agent(
     incoming_rx: tokio::sync::mpsc::UnboundedReceiver<message_router::AgentJob>,
     staffed: &Staffed,
 ) -> (Agent, Option<String>) {
+    let run = staffed
+        .run_as(&agent_id, &ws.name)
+        .map(crate::agent::RunAs::Staffed);
     run_agent(
         agent_id.clone(),
         staffed.role(),
@@ -1529,7 +1542,7 @@ async fn run_single_agent(
         Some(incoming_rx),
         false,
         None,
-        staffed.run_as(&agent_id).map(crate::agent::RunAs::Staffed),
+        run,
     )
     .await
 }

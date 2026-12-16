@@ -754,11 +754,13 @@ impl Staffed {
     }
     /// The run a custom role's stage needs: its own instructions and tools.
     #[must_use]
-    pub(crate) fn run_as(&self, agent_id: &str) -> Option<crate::Launch> {
+    pub(crate) fn run_as(&self, agent_id: &str, workspace_name: &str) -> Option<crate::Launch> {
         let StaffedKind::Custom(role) = &self.kind else {
             return None;
         };
         Some(crate::Launch {
+            // A staffed stage is internal pipeline work, not a durable launch: it has no record id.
+            id: None,
             role: crate::Role::Custom,
             name: role.name.clone(),
             identifier: None,
@@ -768,17 +770,18 @@ impl Staffed {
             reply_to: None,
             chain: None,
             extract: None,
+            workspace_name: workspace_name.to_string(),
+            user_name: String::new(),
+            channel: String::new(),
+            suppressed: false,
+            reconstructed: false,
         })
     }
 
-    /// The agent-id role token: the shipped name, or that name suffixed with the custom role's. A
-    /// role name's `_` is written as `.`, because a ticket address splits on its last `_`.
+    /// The agent-id role token: the shipped name, or that name suffixed with the custom role's.
     #[must_use]
     pub(crate) fn pin_role(&self) -> String {
-        match self.name() {
-            Some(name) => format!("{}~{}", self.role.as_str(), name.replace('_', ".")),
-            None => self.role.as_str().to_string(),
-        }
+        crate::address::stage_role_pin(self.role, self.name())
     }
 }
 
@@ -994,10 +997,16 @@ mod tests {
         assert_eq!(staffed.name(), Some("myengineer"));
         assert_eq!(staffed.pin_role(), "engineer~myengineer");
         let run = staffed
-            .run_as("ticket_1_engineer~myengineer")
+            .run_as("ticket_1_engineer~myengineer", "staffed_ws")
             .expect("a custom role runs under its own launch");
         assert_eq!(run.role, crate::Role::Custom);
         assert_eq!(run.prompt, "your own instructions");
+        assert!(run.id.is_none(), "a stage launch carries no durable id");
+        assert!(
+            crate::Asker::of(&run, "staffed_ws").launch_id.is_none(),
+            "a staffed stage's asker resolves by address, not a durable launch"
+        );
+        assert_eq!(run.workspace_name, "staffed_ws");
 
         let reader = Staffed::custom(Slot::Reviewer, custom("reader", &["read", "search"]));
         assert_eq!(reader.pin_role(), "reviewer~reader");
@@ -1007,7 +1016,7 @@ mod tests {
         assert_eq!(builtin.name(), None);
         assert_eq!(builtin.pin_role(), "engineer");
         assert!(
-            builtin.run_as("ticket_1_engineer").is_none(),
+            builtin.run_as("ticket_1_engineer", "staffed_ws").is_none(),
             "a shipped role carries neither a launch nor a stage"
         );
     }

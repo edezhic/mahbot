@@ -178,11 +178,13 @@ impl Queued {
             .iter()
             .map(|id| crate::db::Value::from(id.as_str()))
             .collect();
+        let address = crate::launch_record::address_or_launch_sql("p", "target_agent_id");
         let rows = conn
             .query(
                 &format!(
-                    "SELECT id, target_agent_id, created_at FROM pending_jobs WHERE id IN ({}) \
-                     ORDER BY created_at, id",
+                    "SELECT p.id, {address}, p.created_at \
+                     FROM pending_jobs p LEFT JOIN launches l ON l.id = p.launch_id \
+                     WHERE p.id IN ({}) ORDER BY p.created_at, p.id",
                     crate::db::sql_in_placeholders(values.len())
                 ),
                 values,
@@ -1760,33 +1762,35 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let store = crate::session::store();
         let asker = crate::agent::message_router::Asker {
-            launch: crate::Launch {
-                role: Role::Custom,
-                name: "writer".to_string(),
-                identifier: None,
-                prompt: String::new(),
-                tools: Vec::new(),
-                agent_id: "role_writer".to_string(),
-                reply_to: None,
-                chain: None,
-                extract: None,
-            },
+            launch_id: None,
+            agent_id: "role_writer".to_string(),
+            role: Role::Custom,
+            name: "writer".to_string(),
+            identifier: None,
             workspace: "agents_ws".to_string(),
         };
         store
             .claim_worker_branch("own_branch")
             .await
             .expect("the branch's row");
-        store
-            .set_branch(
-                "worker_own_branch",
-                None,
-                Some("own_branch"),
-                Some(&asker),
-                None,
-            )
-            .await
-            .expect("the branch records its asker");
+        let launch = crate::Launch {
+            id: Some("lr_own_branch".to_string()),
+            role: Role::Worker,
+            name: String::new(),
+            identifier: Some("own_branch".to_string()),
+            prompt: String::new(),
+            tools: Vec::new(),
+            agent_id: "worker_own_branch".to_string(),
+            reply_to: Some(Box::new(asker)),
+            chain: None,
+            extract: None,
+            workspace_name: "agents_ws".to_string(),
+            user_name: crate::users::ADMIN_USER_NAME.to_string(),
+            channel: "gui".to_string(),
+            suppressed: false,
+            reconstructed: false,
+        };
+        crate::util::test::save_launch_on_branch(&launch, "worker_own_branch").await;
 
         let tool = AgentsTool::granted(&[AgentsKind::List, AgentsKind::Stop, AgentsKind::Result]);
         crate::agent::CURRENT_TOOL_AGENT_ID
@@ -1821,6 +1825,7 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let conn = &crate::session::store().conn;
         let asker = crate::Launch {
+            id: Some("lr_asker_launched_not_run".to_string()),
             role: Role::Custom,
             name: "writer".to_string(),
             identifier: None,
@@ -1830,21 +1835,36 @@ mod tests {
             reply_to: None,
             chain: None,
             extract: None,
+            workspace_name: "agents_ws".to_string(),
+            user_name: "owner".to_string(),
+            channel: "gui".to_string(),
+            suppressed: false,
+            reconstructed: false,
         };
+        let tx = conn.begin_tx().await.expect("begin the launch handover");
+        crate::launch_record::save_tx(&tx, &asker)
+            .await
+            .expect("save the asking launch");
         let branch_launch = crate::Launch {
+            id: Some("agents_launched_not_run".to_string()),
             role: Role::Worker,
             name: String::new(),
             identifier: Some("launched_not_run".to_string()),
             prompt: String::new(),
             tools: Vec::new(),
             agent_id: "worker_launched_not_run".to_string(),
-            reply_to: Some(Box::new(crate::agent::message_router::Asker {
-                launch: asker,
-                workspace: "agents_ws".to_string(),
-            })),
+            reply_to: Some(Box::new(crate::Asker::of(&asker, "agents_ws".to_string()))),
             chain: None,
             extract: None,
+            workspace_name: "agents_ws".to_string(),
+            user_name: "owner".to_string(),
+            channel: "gui".to_string(),
+            suppressed: false,
+            reconstructed: false,
         };
+        crate::launch_record::save_tx(&tx, &branch_launch)
+            .await
+            .expect("save the branch launch");
         let envelope = crate::agent::message_router::AgentJob {
             content: "do the thing".to_string(),
             workspace_name: "agents_ws".to_string(),
@@ -1856,23 +1876,23 @@ mod tests {
             pending_job_id: None,
             pause_notice_id: None,
             originating_workspace: None,
-            custom_role: Some(branch_launch),
-            reply_to_custom: None,
+            launch_id: branch_launch.id.clone(),
+            launch_own: true,
+            fallback_launch: None,
             urgent: false,
-            extract: None,
-            suppressed: false,
         };
-        conn.execute(
-            crate::jobs::PENDING_JOB_INSERT_SQL,
-            crate::db::params![
-                "agents_launched_not_run",
-                "worker_launched_not_run",
-                serde_json::to_string(&envelope).expect("the envelope encodes"),
-                crate::db::now()
-            ],
+        let params = crate::jobs::pending_job_params(
+            "agents_launched_not_run",
+            &envelope,
+            "",
+            branch_launch.id.as_deref(),
+            &crate::db::now(),
         )
-        .await
-        .expect("the queued handover");
+        .expect("encode the queued envelope");
+        tx.execute(crate::jobs::PENDING_JOB_INSERT_SQL, params)
+            .await
+            .expect("the queued handover");
+        tx.commit().await.expect("commit the launch handover");
 
         let tool = AgentsTool::granted(&[AgentsKind::List, AgentsKind::Stop, AgentsKind::Result]);
         crate::agent::CURRENT_TOOL_AGENT_ID
@@ -2112,19 +2132,17 @@ mod tests {
             pending_job_id: Some(id.to_string()),
             pause_notice_id: None,
             originating_workspace: None,
-            custom_role: None,
-            reply_to_custom: None,
+            launch_id: None,
+            launch_own: false,
+            fallback_launch: None,
             urgent: false,
-            extract: None,
-            suppressed: false,
         };
+        let params =
+            crate::jobs::pending_job_params(id, &envelope, target, None, &crate::db::now())
+                .expect("encode the queued envelope");
         crate::session::store()
             .conn
-            .execute(
-                crate::jobs::PENDING_JOB_INSERT_SQL,
-                crate::jobs::pending_job_params(id, &envelope, Some(target), &crate::db::now())
-                    .expect("encode the queued envelope"),
-            )
+            .execute(crate::jobs::PENDING_JOB_INSERT_SQL, params)
             .await
             .expect("seed the queued result");
     }
@@ -2137,9 +2155,14 @@ mod tests {
             crate::agent::message_router::MessageKind::ImplementResult,
             None,
         );
-        crate::agent::message_router::persist_and_stamp(&mut job, crate::jobs::report_id(record))
-            .await
-            .expect("the queued report");
+        let target = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        crate::agent::message_router::persist_and_stamp(
+            &mut job,
+            crate::jobs::report_id(record),
+            &target,
+        )
+        .await
+        .expect("the queued report");
     }
 
     /// A record of work `stop` and `result` do not own: the product's own maintenance.
@@ -2598,21 +2621,15 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let seed = |role: &'static str| async move {
             let id = crate::address::AgentAddress::custom_role(role, Some("step-1")).id();
-            crate::session::store()
-                .conn
-                .execute(
-                    "INSERT INTO session_metadata (agent_id, last_activity, message_count, \
-                     channel, user_name, workspace_name, role, custom_role) \
-                     VALUES (?1, ?2, 1, 'gui', ?3, 'agents_ws', 'custom', ?4)",
-                    crate::db::params![
-                        id.clone(),
-                        crate::db::now(),
-                        crate::users::ADMIN_USER_NAME,
-                        role
-                    ],
-                )
-                .await
-                .expect("the branch's session");
+            let mut launch = crate::util::test::launch(Role::Custom, &id);
+            launch.name = role.to_string();
+            launch.identifier = Some("step-1".to_string());
+            launch.workspace_name = "agents_ws".to_string();
+            launch.user_name = crate::users::ADMIN_USER_NAME.to_string();
+            launch.channel = "gui".to_string();
+            let conn = &crate::session::store().conn;
+            crate::util::test::seed_session_metadata(conn, &id, "custom", "agents_ws").await;
+            crate::util::test::save_test_launch_on_branch(&mut launch, &id).await;
             id
         };
         let tool = AgentsTool::admin();
@@ -2726,8 +2743,11 @@ mod tests {
             "the branch was not running, so the reply claims no round boundary"
         );
         assert!(
-            crate::session::store().get_launch_stopped(&branch).await,
-            "the branch the record started is marked stopped, so no recovery restarts it"
+            !crate::session::store()
+                .session_exists(&branch)
+                .await
+                .unwrap(),
+            "stopping a pending-only branch leaves no empty session row"
         );
         assert!(
             crate::jobs::pending_envelope(conn, id)
@@ -2800,12 +2820,12 @@ mod tests {
             .stop_job(id)
             .await
             .expect("a waiting report is the holder's to drop");
-        assert_eq!(
-            stopped,
-            format!(
+        assert!(
+            stopped.starts_with(&format!(
                 "Stopped job `{id}` — the chain is over and nothing of it is left to run, and its \
-                 undelivered report is dropped."
-            )
+                 undelivered report is dropped"
+            )),
+            "got: {stopped}"
         );
         assert!(
             crate::jobs::pending_envelope(conn, &crate::jobs::report_id(&step))
@@ -3078,8 +3098,11 @@ mod tests {
             "the taken handover is withdrawn, so a replay cannot re-offer a stopped record"
         );
         assert!(
-            crate::session::store().get_launch_stopped(&branch).await,
-            "the branch is marked stopped"
+            !crate::session::store()
+                .session_exists(&branch)
+                .await
+                .unwrap(),
+            "stopping a pending-only branch leaves no empty session row"
         );
     }
 

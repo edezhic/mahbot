@@ -529,7 +529,8 @@ mod tests {
             crate::agent::message_router::MessageKind::ResearchResult,
             None,
         );
-        crate::agent::message_router::persist_and_stamp(&mut result, id.to_string())
+        let target = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        crate::agent::message_router::persist_and_stamp(&mut result, id.to_string(), &target)
             .await
             .expect("the run's result, still queued");
         let asker = crate::jobs::pending_envelope(conn, id)
@@ -628,7 +629,8 @@ mod tests {
             crate::agent::message_router::MessageKind::ResearchResult,
             None,
         );
-        crate::agent::message_router::persist_and_stamp(&mut result, id.to_string())
+        let target = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        crate::agent::message_router::persist_and_stamp(&mut result, id.to_string(), &target)
             .await
             .expect("the run's result, still queued");
         let asker = crate::jobs::cleanup_asker(crate::jobs::AskSource::Conn(conn), id, None)

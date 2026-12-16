@@ -125,6 +125,7 @@ pub(crate) fn temp_workspace_path(files: &[(&str, &[u8])]) -> (tempfile::TempDir
 /// A minimal launch for tests: only its role and address matter; callers set the rest.
 pub(crate) fn launch(role: crate::Role, agent_id: &str) -> crate::Launch {
     crate::Launch {
+        id: None,
         role,
         name: String::new(),
         identifier: None,
@@ -134,13 +135,47 @@ pub(crate) fn launch(role: crate::Role, agent_id: &str) -> crate::Launch {
         reply_to: None,
         chain: None,
         extract: None,
+        workspace_name: String::new(),
+        user_name: String::new(),
+        channel: String::new(),
+        suppressed: false,
+        reconstructed: false,
     }
+}
+
+/// Persist `launch` and point `agent_id`'s session at it in one transaction, so a concurrent
+/// orphan purge can never see the launch between the two writes.
+pub(crate) async fn save_launch_on_branch(launch: &crate::Launch, agent_id: &str) {
+    let id = launch.id.as_deref().expect("a saved test launch id");
+    let conn = &crate::session::store().conn;
+    let tx = conn.begin_tx().await.expect("begin a test launch pointer");
+    crate::launch_record::save_tx(&tx, launch)
+        .await
+        .expect("save the test launch");
+    crate::launch_record::set_session_launch_tx(&tx, agent_id, id)
+        .await
+        .expect("point the test session at its launch");
+    tx.commit().await.expect("commit the test launch pointer");
+}
+
+/// Persist a test launch under a fresh id when it carries none and point `agent_id` at it.
+pub(crate) async fn save_test_launch_on_branch(
+    launch: &mut crate::Launch,
+    agent_id: &str,
+) -> String {
+    let id = launch.id.get_or_insert_with(crate::generate_id).clone();
+    save_launch_on_branch(launch, agent_id).await;
+    id
 }
 
 /// The asking stage's address for a worker branch's report.
 pub(crate) fn stage_asker(stage_id: &str, workspace: &str) -> crate::agent::message_router::Asker {
     crate::agent::message_router::Asker {
-        launch: launch(crate::Role::Engineer, stage_id),
+        launch_id: None,
+        agent_id: stage_id.to_string(),
+        role: crate::Role::Engineer,
+        name: String::new(),
+        identifier: None,
         workspace: workspace.to_string(),
     }
 }
@@ -157,14 +192,21 @@ pub(crate) fn worker_launch(
     launch
 }
 
-/// A worker branch launch envelope with the standard admin/gui identity, for tests.
-pub(crate) fn worker_launch_job(
+/// A worker branch launch envelope with the standard admin/gui identity, for tests: the launch
+/// record and its pure outbox envelope are persisted together, as production does.
+pub(crate) async fn worker_launch_job(
     content: &str,
     workspace: &str,
     branch: &str,
     identifier: &str,
     asker: Option<crate::agent::message_router::Asker>,
 ) -> crate::agent::message_router::AgentJob {
+    let mut launch = worker_launch(branch, identifier, asker);
+    launch.workspace_name = workspace.to_string();
+    launch.user_name = crate::users::ADMIN_USER_NAME.to_string();
+    launch.channel = "gui".to_string();
+    let id = crate::generate_id();
+    launch.id = Some(id.clone());
     let mut job = crate::agent::message_router::AgentJob::new(
         content,
         workspace,
@@ -173,8 +215,55 @@ pub(crate) fn worker_launch_job(
         crate::agent::message_router::MessageKind::UserMessage,
         crate::Role::Worker,
     );
-    job.custom_role = Some(worker_launch(branch, identifier, asker));
+    job.launch_id = Some(id.clone());
+    job.launch_own = true;
+    let conn = &crate::session::store().conn;
+    let tx = conn.begin_tx().await.expect("begin a test launch handover");
+    crate::launch_record::save_tx(&tx, &launch)
+        .await
+        .expect("save the test launch");
+    tx.execute(
+        crate::jobs::PENDING_JOB_INSERT_SQL,
+        crate::jobs::pending_job_params(&id, &job, "", Some(&id), &crate::db::now())
+            .expect("encode the test launch envelope"),
+    )
+    .await
+    .expect("seed the test launch envelope");
+    tx.commit().await.expect("commit the test launch handover");
     job
+}
+
+/// Save `launch` and insert its outbox `envelope` under `envelope_id` in one transaction, so a
+/// concurrent orphan purge can never observe the launch without its reference.
+pub(crate) async fn save_launch_with_pending(
+    launch: &crate::Launch,
+    envelope_id: &str,
+    target: &str,
+    envelope: &crate::agent::message_router::AgentJob,
+    launch_id: Option<&str>,
+) {
+    let tx = crate::session::store()
+        .conn
+        .begin_tx()
+        .await
+        .expect("begin a test launch envelope");
+    crate::launch_record::save_tx(&tx, launch)
+        .await
+        .expect("save the test launch");
+    tx.execute(
+        crate::jobs::PENDING_JOB_INSERT_SQL,
+        crate::jobs::pending_job_params(
+            envelope_id,
+            envelope,
+            target,
+            launch_id,
+            &crate::db::now(),
+        )
+        .expect("encode the test launch envelope"),
+    )
+    .await
+    .expect("seed the test launch envelope");
+    tx.commit().await.expect("commit the test launch envelope");
 }
 
 pub(crate) fn docx_with_images(body: &[u8], count: usize) -> Vec<u8> {
@@ -1185,11 +1274,15 @@ impl Drop for RunningAgent {
 /// The envelope a dispatch of `role` hands to `conversation` in `workspace_name`, built as
 /// production builds it — a Manager's message or a launch addressed at the conversation — so the
 /// queued row's target is the conversation the record names, never the caller's own.
-fn dispatch_envelope(
+async fn dispatch_envelope(
     role: crate::Role,
     conversation: &str,
     workspace_name: &str,
-) -> crate::agent::message_router::AgentJob {
+    record_id: &str,
+) -> (
+    crate::agent::message_router::AgentJob,
+    Option<crate::Launch>,
+) {
     let manager = role == crate::Role::Manager;
     let mut job = crate::agent::message_router::admin_assistant_job(
         "the dispatched work".to_string(),
@@ -1202,15 +1295,19 @@ fn dispatch_envelope(
     );
     job.workspace_name = workspace_name.to_string();
     job.role = role;
-    if !manager {
-        job.custom_role = Some(launch_at(role, conversation));
-    }
-    job
+    let launch = (!manager).then(|| {
+        let mut launch = launch_at(role, conversation, workspace_name);
+        launch.id = Some(record_id.to_string());
+        job.launch_id = Some(record_id.to_string());
+        job.launch_own = true;
+        launch
+    });
+    (job, launch)
 }
 
 /// The launch a branch dispatch carries: addressed at `conversation`, its name and branch read off
 /// the address it names.
-fn launch_at(role: crate::Role, conversation: &str) -> crate::Launch {
+fn launch_at(role: crate::Role, conversation: &str, workspace_name: &str) -> crate::Launch {
     use crate::address::AgentAddress;
     let (name, identifier) = match AgentAddress::parse(conversation) {
         Some(AgentAddress::CustomRole { name, identifier }) => (name, identifier),
@@ -1221,6 +1318,9 @@ fn launch_at(role: crate::Role, conversation: &str) -> crate::Launch {
     crate::Launch {
         name,
         identifier,
+        workspace_name: workspace_name.to_string(),
+        user_name: crate::users::ADMIN_USER_NAME.to_string(),
+        channel: "gui".to_string(),
         ..launch(role, conversation)
     }
 }
@@ -1235,10 +1335,21 @@ pub(crate) async fn seed_handover_record(
     workspace_name: &str,
     state: crate::outcome::Outcome,
 ) -> crate::agent::message_router::AgentJob {
-    let job = dispatch_envelope(role, conversation, workspace_name);
-    crate::jobs::open_handover_record(id, &job, conversation)
+    let (job, launch) = dispatch_envelope(role, conversation, workspace_name, id).await;
+    let tx = crate::session::store()
+        .conn
+        .begin_tx()
+        .await
+        .expect("begin the handover record");
+    if let Some(launch) = &launch {
+        crate::launch_record::save_tx(&tx, launch)
+            .await
+            .expect("save the dispatch launch");
+    }
+    crate::jobs::open_handover_record_tx(&tx, id, &job, conversation, job.launch_id.as_deref())
         .await
         .expect("open the handover record");
+    tx.commit().await.expect("commit the handover record");
     if state != crate::outcome::Outcome::Running {
         crate::jobs::settle_record(id, state, None).await;
     }
@@ -1252,9 +1363,36 @@ pub(crate) async fn queue_handover(
     job: &crate::agent::message_router::AgentJob,
 ) -> crate::agent::message_router::AgentJob {
     let mut queued = job.clone();
-    crate::agent::message_router::persist_and_stamp(&mut queued, id.to_string())
-        .await
-        .expect("the queued handover");
+    match job.launch_id.as_deref() {
+        Some(launch_id) => {
+            let params = crate::jobs::pending_job_params(
+                id,
+                &queued,
+                "",
+                Some(launch_id),
+                &crate::db::now(),
+            )
+            .expect("encode the queued launch envelope");
+            crate::session::store()
+                .conn
+                .execute(crate::jobs::PENDING_JOB_INSERT_SQL, params)
+                .await
+                .expect("the queued handover");
+            queued.pending_job_id = Some(id.to_string());
+        }
+        None => {
+            let target = crate::jobs::delivery_asker(
+                None,
+                None,
+                &queued.user_name,
+                queued.role,
+                &queued.workspace_name,
+            );
+            crate::agent::message_router::persist_and_stamp(&mut queued, id.to_string(), &target)
+                .await
+                .expect("the queued handover");
+        }
+    }
     queued
 }
 

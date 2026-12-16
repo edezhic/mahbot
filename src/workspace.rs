@@ -963,6 +963,13 @@ impl WorkspaceStore {
             .flatten();
         // Remaining job rows go with the workspace row in ONE atomic commit; CASCADE removes their
         // rosters.
+        let job_candidates = crate::launch_record::reference_ids_tx(
+            &tx,
+            crate::launch_record::LaunchRefRow::Job,
+            "workspace_name = ?1",
+            db::params![name],
+        )
+        .await?;
         let remaining = tx
             .execute(
                 "DELETE FROM jobs WHERE workspace_name = ?1",
@@ -974,6 +981,7 @@ impl WorkspaceStore {
             db::params![name],
         )
         .await?;
+        crate::launch_record::purge_after_delete_tx(&tx, &job_candidates).await;
         tx.commit().await?;
         if swept > 0 || remaining > 0 {
             tracing::info!(

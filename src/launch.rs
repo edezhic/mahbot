@@ -1,14 +1,16 @@
 //! Launching and stopping a continuable branch: a custom role's, or a worker branch's.
 //!
-//! Both are durable envelopes ([`crate::Launch`]) persisted BEFORE they are routed, so they survive
-//! a restart, and stopped through one path. The `dispatch` chain's record types live here, beside the
-//! launch that carries them, so the persistence and session layers can read a chain without
-//! depending on a tool module; the chain's behaviour is [`crate::tools::chain`]. The workspace pause
-//! is checked here because every launch applies it.
+//! Every launch's facts live in one durable record ([`crate::launch_record`]), pointed at by its
+//! pure outbox envelope, job row and branch session; the envelope is persisted BEFORE the launch is
+//! routed, so it survives a restart, and stopped through one path. The `dispatch` chain's
+//! record types live here, beside the launch that carries them, so the persistence and session
+//! layers can read a chain without depending on a tool module; the chain's behaviour is
+//! [`crate::tools::chain`]. The workspace pause is checked here because every launch applies it.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::Asker;
 use crate::tools::send::Addressee;
 use tracing::warn;
 
@@ -129,18 +131,16 @@ pub(crate) fn record_parts(record: &str) -> Option<(&str, usize)> {
 fn launch_job(
     content: String,
     workspace_name: String,
-    launch: crate::Launch,
+    role: crate::Role,
 ) -> crate::agent::message_router::AgentJob {
-    let mut job = crate::agent::message_router::AgentJob::new(
+    crate::agent::message_router::AgentJob::new(
         content,
         workspace_name,
         crate::users::ADMIN_USER_NAME.to_string(),
         "gui",
         crate::agent::message_router::MessageKind::UserMessage,
-        launch.role,
-    );
-    job.custom_role = Some(launch);
-    job
+        role,
+    )
 }
 
 /// A launch refused because it would start work in a managed workspace from outside its pipeline.
@@ -459,6 +459,7 @@ pub(crate) async fn custom_role(
     // The answer and the failure notice return to the agent that launched this one, or to the
     // owner's Assistant.
     let launch = crate::Launch {
+        id: None,
         role: crate::Role::Custom,
         name: name.to_string(),
         identifier: identifier.map(str::to_string),
@@ -468,6 +469,11 @@ pub(crate) async fn custom_role(
         reply_to: asker.map(Box::new),
         chain: chain.cloned().map(Box::new),
         extract: extract.cloned(),
+        workspace_name: recorded.unwrap_or(&workspace.name).to_string(),
+        user_name: crate::users::ADMIN_USER_NAME.to_string(),
+        channel: "gui".to_string(),
+        suppressed: false,
+        reconstructed: false,
     };
     let id = hand_over_launch(
         launch,
@@ -550,11 +556,9 @@ pub(crate) async fn worker_branch(
 
     // The report returns to the conversation that asked, read from the launch's own field so the
     // durable launch and the routing decision cannot drift.
-    let reply_to = asker.map(|launch| crate::agent::message_router::Asker {
-        launch,
-        workspace: caller_ws.name.clone(),
-    });
+    let reply_to = asker.map(|launch| Asker::of(&launch, caller_ws.name.clone()));
     let launch = crate::Launch {
+        id: None,
         role: crate::Role::Worker,
         name: String::new(),
         identifier: Some(branch.clone()),
@@ -564,6 +568,11 @@ pub(crate) async fn worker_branch(
         reply_to: reply_to.map(Box::new),
         chain: chain.cloned().map(Box::new),
         extract: extract.cloned(),
+        workspace_name: workspace_name.clone(),
+        user_name: crate::users::ADMIN_USER_NAME.to_string(),
+        channel: "gui".to_string(),
+        suppressed: false,
+        reconstructed: false,
     };
 
     let id = match hand_over_launch(launch, message, &workspace_name, answered_for, suppressed)
@@ -636,10 +645,7 @@ pub(crate) async fn note(
                 place.unwrap_or(caller_ws),
                 in_pipeline_stage().then_some(caller_ws),
                 folder,
-                asker.map(|launch| crate::agent::message_router::Asker {
-                    launch,
-                    workspace: caller_ws.name.clone(),
-                }),
+                asker.map(|launch| Asker::of(&launch, caller_ws.name.clone())),
                 None,
                 None,
                 crate::agent::message_router::AnsweredFor::Caller,
@@ -667,31 +673,59 @@ async fn recorded_folder(agent_id: &str) -> Option<(String, crate::Workspace)> {
 /// Hand a built launch over as one durable envelope: persisted BEFORE it is routed, so it survives
 /// a restart, and addressed by the launch's own agent id. Returns the id a status query names.
 pub(crate) async fn hand_over_launch(
-    launch: crate::Launch,
+    mut launch: crate::Launch,
     message: &str,
     workspace_name: &str,
     answered_for: crate::agent::message_router::AnsweredFor,
     suppressed: bool,
 ) -> Result<Option<String>> {
     let target = launch.agent_id.clone();
-    let mut job = launch_job(message.to_string(), workspace_name.to_string(), launch);
-    job.suppressed = suppressed;
-    crate::agent::message_router::hand_over(job, &target, "launch", answered_for).await
+    launch.suppressed = suppressed;
+    let job = launch_job(message.to_string(), workspace_name.to_string(), launch.role);
+    crate::agent::message_router::hand_over_with_launch(
+        launch,
+        job,
+        &target,
+        "launch",
+        answered_for,
+    )
+    .await
+}
+
+/// The two branch roles a launch can run as — one classification for the work group and labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchBranchKind {
+    CustomRole,
+    Worker,
+}
+
+impl crate::Role {
+    #[must_use]
+    pub(crate) const fn launch_branch_kind(self) -> Option<LaunchBranchKind> {
+        match self {
+            Self::Custom => Some(LaunchBranchKind::CustomRole),
+            Self::Worker => Some(LaunchBranchKind::Worker),
+            _ => None,
+        }
+    }
 }
 
 #[must_use]
 pub(crate) fn display_label(role: crate::Role, name: &str, identifier: Option<&str>) -> String {
-    match role {
+    match role.launch_branch_kind() {
         // A step that names no branch runs on the name its chain gives it, so the label must read
         // as a branch even before that name is resolved.
-        crate::Role::Worker => match identifier.map(str::trim).filter(|id| !id.is_empty()) {
-            Some(id) => format!("Worker branch \"{id}\""),
-            None => "a worker branch".to_string(),
-        },
-        _ => match identifier {
+        Some(LaunchBranchKind::Worker) => {
+            match identifier.map(str::trim).filter(|id| !id.is_empty()) {
+                Some(id) => format!("Worker branch \"{id}\""),
+                None => "a worker branch".to_string(),
+            }
+        }
+        Some(LaunchBranchKind::CustomRole) => match identifier {
             Some(id) => format!("Custom role \"{name}\" — branch \"{id}\""),
             None => format!("Custom role \"{name}\""),
         },
+        None => role.display_label().to_string(),
     }
 }
 

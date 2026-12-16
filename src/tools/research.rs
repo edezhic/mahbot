@@ -409,6 +409,13 @@ pub(crate) async fn dispatch_deep_analysis(
         })
         .await;
         if let Err(panic) = caught {
+            let target = crate::jobs::delivery_asker(
+                target.as_deref(),
+                custom.as_ref(),
+                &user_name,
+                role,
+                &delivery.name,
+            );
             let envelope = crate::jobs::complete_durable_job(
                 &id,
                 build_async_research_message(
@@ -421,12 +428,11 @@ pub(crate) async fn dispatch_deep_analysis(
                 &channel,
                 &delivery.name,
                 custom,
-                target.as_deref(),
+                Some(target.as_str()),
                 None,
-                false,
             )
             .await;
-            crate::jobs::deliver_result(envelope, target.as_deref()).await;
+            crate::jobs::deliver_result(envelope, &target).await;
         }
     });
 
@@ -506,7 +512,6 @@ async fn terminalize_research(
     user_name: &str,
     channel: &str,
     custom: Option<crate::Launch>,
-    target: Option<&str>,
     asker: &str,
 ) -> Option<AgentJob> {
     // Manual-cancel gate BEFORE any artifact: a cancel landing after the last boundary check must
@@ -547,9 +552,8 @@ async fn terminalize_research(
         channel,
         &ws.name,
         custom,
-        target,
+        Some(asker),
         None,
-        false,
     )
     .await;
     // Defensive post-completion gate: the in-tx cancel gate rolled the completion back — never
@@ -634,14 +638,13 @@ pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
         &caller.user_name,
         &caller.channel,
         custom,
-        caller.target_agent_id.as_deref(),
         &asker,
     )
     .await
     else {
         return;
     };
-    crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
+    crate::jobs::deliver_result(envelope, &asker).await;
 }
 
 /// Build the `<analyze-tool-result>` envelope both depths use; the caller's `job_id` is embedded so

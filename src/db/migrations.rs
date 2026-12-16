@@ -11,9 +11,12 @@
 //! [`add_column_if_missing`] probe, needed because Turso has no `ADD COLUMN IF NOT EXISTS`) is part
 //! of a migration body, never a conditional in the runner.
 //!
-//! Entry `24` builds the whole core schema and entry `26` the whole logs schema, every statement
-//! `IF NOT EXISTS`: a fresh install converges in one pass, and on an existing store both are strict
-//! no-ops, since a baseline cannot upfill a file that already exists.
+//! Entry `24` builds the whole current-shape core schema (including the `launches` table and its
+//! indexes through the single shared [`launches_table_sql!`] definition) and entry `26` the whole
+//! logs schema, every statement `IF NOT EXISTS`: a fresh install converges in one pass, and on an
+//! existing store both are strict no-ops, since a baseline cannot upfill a file that already
+//! exists. Entry `106` backfills launch records and applies the same shared launch DDL idempotently
+//! on upgrades.
 //!
 //! # What stays in the catalog
 //!
@@ -21,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`105`.
+//! `102`–`106`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -41,8 +44,9 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`, `105` — no shipped build
-//!   records them. Next id: `106`.
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`106` — no shipped build
+//!   records them. `106` is the durable launch record (`launches`), the single home of launch
+//!   facts. Next id: `107`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -75,7 +79,7 @@
 
 use anyhow::Context;
 use futures_util::future::BoxFuture;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::db::{Connection, TxGuard, params};
 
@@ -101,30 +105,90 @@ pub(crate) struct Migration {
     pub(crate) body: MigrationBody,
 }
 
+/// The single `launches` table + index DDL — the single home of every launch fact — shared by the
+/// core baseline and entry `106`.
+macro_rules! launches_table_sql {
+    () => {
+        "\
+CREATE TABLE IF NOT EXISTS launches (
+    id             TEXT PRIMARY KEY,
+    role           TEXT NOT NULL,
+    name           TEXT NOT NULL DEFAULT '',
+    identifier     TEXT,
+    prompt         TEXT NOT NULL DEFAULT '',
+    tools          TEXT NOT NULL DEFAULT '[]',
+    agent_id       TEXT NOT NULL,
+    asker          TEXT,
+    asker_agent_id TEXT,
+    asker_launch_id TEXT,
+    workspace_name TEXT NOT NULL DEFAULT '',
+    user_name      TEXT NOT NULL DEFAULT '',
+    channel        TEXT NOT NULL DEFAULT '',
+    extract        TEXT,
+    chain          TEXT,
+    chain_id       TEXT,
+    suppressed     INTEGER NOT NULL DEFAULT 0,
+    reconstructed  INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_launches_agent ON launches(agent_id);
+CREATE INDEX IF NOT EXISTS idx_launches_asker ON launches(asker_agent_id);
+CREATE INDEX IF NOT EXISTS idx_launches_asker_launch ON launches(asker_launch_id);
+CREATE INDEX IF NOT EXISTS idx_launches_role_name ON launches(role, name);
+CREATE INDEX IF NOT EXISTS idx_launches_chain ON launches(chain_id);"
+    };
+}
+
+/// The one `launches` DDL definition: shared by the baseline schema and entry `106`.
+const LAUNCHES_TABLE_SQL: &str = launches_table_sql!();
+
+/// The indexes the launch-reference probes read: one shared macro definition for the baseline
+/// schema, entry `106`'s upgrade path and the kept-index audit.
+macro_rules! launch_reference_indexes_sql {
+    () => {
+        "\
+CREATE INDEX IF NOT EXISTS idx_pending_jobs_launch ON pending_jobs(launch_id);
+CREATE INDEX IF NOT EXISTS idx_pending_jobs_pinned_launch ON pending_jobs(pinned_launch_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_launch ON jobs(launch_id);
+CREATE INDEX IF NOT EXISTS idx_session_metadata_launch ON session_metadata(launch_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_pending_job_id ON sessions(pending_job_id);"
+    };
+}
+
+const LAUNCH_REFERENCE_INDEXES_SQL: &str = launch_reference_indexes_sql!();
+
 /// Entry `24`: the full current-shape core schema — every domain table in its final shape and every
 /// core index a product query's plan reaches. Every statement is `IF NOT EXISTS`, so on an existing
 /// store the batch is a no-op.
 ///
-/// `jobs` is created WITH `caller_agent_id`, `exec_dir` and `custom_launch` as its trailing
-/// columns, and `session_metadata` WITH `provider`/`provider_model`, so `idx_jobs_phase_ticket`
-/// (which references `jobs.ticket_id`) is safe to create in the same batch.
+/// `jobs` is created WITH `caller_agent_id`, `exec_dir` and `launch_id` declared, and
+/// `session_metadata` WITH `provider`/`provider_model`, so `idx_jobs_phase_ticket` (which references
+/// `jobs.ticket_id`) is safe to create in the same batch. The `launches` table and its five lookup
+/// indexes are concatenated from [`launches_table_sql!`], and the launch-reference probe indexes
+/// from [`LAUNCH_REFERENCE_INDEXES_SQL`] — the one definitions entry `106` also executes on
+/// upgrades.
 ///
 /// # The kept-index audit
 ///
 /// Every production statement was planned through the debug surface's `EXPLAIN QUERY PLAN`, and the
 /// declared indexes are the ones a predicate or an ordering was planned onto; the remaining core
-/// tables carry no product index beyond their primary key's. Four indexes are deliberately not
-/// declared, because no statement reaches them: `idx_jobs_caller_agent` (the planner does not
-/// derive the partial index's predicate), `idx_jobs_updated_at` (`updated_at` is only a SET
-/// target), `idx_chat_history_user` (a prefix of the composite) and `idx_chat_history_workspace`.
-/// An index that enforces a guarantee is kept whatever the plans say: `idx_jobs_phase_ticket` and
-/// `idx_ticket_chronicle_dedup`. The engine's own indexes are not the product's to drop.
+/// tables carry no product index beyond their primary key's. The five launch-reference indexes
+/// (`pending_jobs.launch_id`, `pending_jobs.pinned_launch_id`, `jobs.launch_id`,
+/// `session_metadata.launch_id`, `sessions.pending_job_id`) serve the per-launch reference probes
+/// run after every launch turn.
+/// Four indexes are deliberately not declared, because no statement reaches them:
+/// `idx_jobs_caller_agent` (the planner does not derive the partial index's predicate),
+/// `idx_jobs_updated_at` (`updated_at` is only a SET target), `idx_chat_history_user` (a prefix of
+/// the composite) and `idx_chat_history_workspace`. An index that enforces a guarantee is kept
+/// whatever the plans say: `idx_jobs_phase_ticket` and `idx_ticket_chronicle_dedup`. The engine's
+/// own indexes are not the product's to drop.
 ///
 /// The ticket-title FTS index is declared in the engine's current on-disk layout: no supported
 /// store carries the older segment layout, which Turso 0.8.0's FTS rewrite broke without bumping
 /// the storage format number. The personal-workspace change baseline has a table of its own
 /// (`session_personal_changes`), since the engine rewrites a row whole on any update.
-const BASELINE_CORE_SCHEMA: &str = "\
+const BASELINE_CORE_SCHEMA: &str = concat!(
+    "\
 -- ── Board (tickets, comments, counters) ────────────────────────────────
 CREATE TABLE IF NOT EXISTS tickets (
     id               TEXT PRIMARY KEY,
@@ -184,15 +248,12 @@ CREATE TABLE IF NOT EXISTS session_metadata (
     token_length  INTEGER,
     message_count INTEGER NOT NULL DEFAULT 0,
     sleep_ended   TEXT,
-    custom_role   TEXT,
-    custom_identifier TEXT,
     launch_stopped TEXT,
-    reply_to       TEXT,
+    launch_id      TEXT,
     context_block_len INTEGER,
     user_activity  TEXT,
     provider       TEXT,
-    provider_model TEXT,
-    extract        TEXT
+    provider_model TEXT
 );
 CREATE TABLE IF NOT EXISTS session_personal_changes (
     agent_id TEXT PRIMARY KEY REFERENCES session_metadata(agent_id) ON DELETE CASCADE,
@@ -213,15 +274,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     ticket_id      TEXT REFERENCES tickets(id),
     caller_agent_id TEXT,
     exec_dir       TEXT,
-    custom_launch  TEXT,
-    extract        TEXT,
+    launch_id      TEXT,
     round_profile  TEXT,
     reason         TEXT,
     chain_steps    INTEGER,
     target_agent_id TEXT,
     conversation_agent_id TEXT,
-    answer         TEXT,
-    suppressed     INTEGER NOT NULL DEFAULT 0
+    answer         TEXT
 );
 CREATE TABLE IF NOT EXISTS agents (
     job_id     TEXT REFERENCES jobs(id) ON DELETE CASCADE,
@@ -237,6 +296,8 @@ CREATE TABLE IF NOT EXISTS agents (
 CREATE TABLE IF NOT EXISTS pending_jobs (
     id              TEXT PRIMARY KEY,
     target_agent_id TEXT NOT NULL,
+    launch_id       TEXT,
+    pinned_launch_id TEXT,
     envelope        TEXT NOT NULL,
     created_at      TEXT NOT NULL
 );
@@ -427,7 +488,11 @@ CREATE INDEX IF NOT EXISTS idx_ticket_chronicle_ws_id ON ticket_chronicle(worksp
 CREATE UNIQUE INDEX IF NOT EXISTS idx_ticket_chronicle_dedup ON ticket_chronicle(ticket_id, workspace_name, source_phase, target_phase, at);
 CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(status, next_fire_at);
 CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_name, phase, is_archived, priority ASC, created_at DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id);";
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id);
+",
+    launches_table_sql!(),
+    launch_reference_indexes_sql!()
+);
 
 /// Entry `26`: the full current-shape logs schema — `logs`, `tool_calls`, `llm_requests`,
 /// `llm_failures` and `grep_telemetry` with only the indexes a product query's plan reaches.
@@ -663,7 +728,7 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`105`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`106`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
 /// it does.
 ///
@@ -690,6 +755,9 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 ///   drops those rows and `jobs.mode`, and indexes the pointer.
 /// - `105` restores the per-attempt LLM failure trail (`llm_failures`) to logs stores whose
 ///   baseline predates it or that applied the retired `101` drop, leaving existing rows untouched.
+/// - `106` adds the durable launch record (`launches`) and its reference-probe indexes, backfills
+///   branch launches from pending envelopes, job snapshots and session metadata (internal rounds
+///   get no record), points carriers at it and drops the duplicated columns.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -820,6 +888,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "105",
         target: TargetDb::Logs,
         body: MigrationBody::Sql(LLM_FAILURES_TABLE),
+    },
+    Migration {
+        id: "106",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_launch_records),
     },
 ];
 
@@ -1285,14 +1358,18 @@ fn clean_stored_records(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> 
 }
 
 async fn run_clean_stored_records(conn: &Connection) -> anyhow::Result<()> {
+    let jobs_has_custom_launch = column_exists(conn, "jobs", "custom_launch").await?;
+    let jobs_has_extract = column_exists(conn, "jobs", "extract").await?;
+    let session_has_reply_to = column_exists(conn, "session_metadata", "reply_to").await?;
+    let session_has_extract = column_exists(conn, "session_metadata", "extract").await?;
     let tx = conn.begin_tx().await?;
     sanitize_workspace_profiles(&tx).await?;
     delete_removed_kind_jobs(&tx).await?;
-    clean_job_json_fields(&tx).await?;
+    clean_job_json_fields(&tx, jobs_has_custom_launch, jobs_has_extract).await?;
     clean_pending_jobs(&tx).await?;
     clean_research_jobs(&tx).await?;
     clean_users_grants(&tx).await?;
-    clean_session_metadata_json(&tx).await?;
+    clean_session_metadata_json(&tx, session_has_reply_to, session_has_extract).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1420,10 +1497,20 @@ async fn delete_removed_kind_jobs(tx: &TxGuard<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn clean_job_json_fields(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+async fn clean_job_json_fields(
+    tx: &TxGuard<'_>,
+    has_custom_launch: bool,
+    has_extract: bool,
+) -> anyhow::Result<()> {
+    let custom_launch_col = if has_custom_launch {
+        "custom_launch"
+    } else {
+        "NULL"
+    };
+    let extract_col = if has_extract { "extract" } else { "NULL" };
     let rows = tx
         .query(
-            "SELECT id, custom_launch, extract, round_profile FROM jobs",
+            &format!("SELECT id, {custom_launch_col}, {extract_col}, round_profile FROM jobs"),
             (),
         )
         .await
@@ -1435,15 +1522,16 @@ async fn clean_job_json_fields(tx: &TxGuard<'_>) -> anyhow::Result<()> {
         let custom_launch = row.get::<Option<String>>(1).ok().flatten();
         if custom_launch
             .as_deref()
-            .is_some_and(|raw| serde_json::from_str::<crate::Launch>(raw).is_err())
+            .is_some_and(|raw| serde_json::from_str::<LegacyLaunch>(raw).is_err())
         {
             delete_job_completely(tx, &id).await?;
             continue;
         }
         let extract = row.get::<Option<String>>(2).ok().flatten();
-        if extract
-            .as_deref()
-            .is_some_and(|raw| serde_json::from_str::<crate::extract::Extract>(raw).is_err())
+        if has_extract
+            && extract
+                .as_deref()
+                .is_some_and(|raw| serde_json::from_str::<crate::extract::Extract>(raw).is_err())
         {
             tx.execute(
                 "UPDATE jobs SET extract = NULL WHERE id = ?1",
@@ -1480,7 +1568,9 @@ async fn clean_pending_jobs(tx: &TxGuard<'_>) -> anyhow::Result<()> {
         let Ok(envelope) = row.get::<String>(1) else {
             continue;
         };
-        if serde_json::from_str::<crate::agent::message_router::AgentJob>(&envelope).is_ok() {
+        if serde_json::from_str::<LegacyAgentJob>(&envelope).is_ok()
+            || serde_json::from_str::<crate::agent::message_router::AgentJob>(&envelope).is_ok()
+        {
             continue;
         }
         delete_job_completely(tx, &id).await?;
@@ -1533,10 +1623,16 @@ async fn clean_users_grants(tx: &TxGuard<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn clean_session_metadata_json(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+async fn clean_session_metadata_json(
+    tx: &TxGuard<'_>,
+    has_reply_to: bool,
+    has_extract: bool,
+) -> anyhow::Result<()> {
+    let reply_col = if has_reply_to { "reply_to" } else { "NULL" };
+    let extract_col = if has_extract { "extract" } else { "NULL" };
     let rows = tx
         .query(
-            "SELECT agent_id, reply_to, extract FROM session_metadata",
+            &format!("SELECT agent_id, {reply_col}, {extract_col} FROM session_metadata"),
             (),
         )
         .await
@@ -1546,9 +1642,11 @@ async fn clean_session_metadata_json(tx: &TxGuard<'_>) -> anyhow::Result<()> {
             continue;
         };
         let reply_to = row.get::<Option<String>>(1).ok().flatten();
-        if reply_to.as_deref().is_some_and(|raw| {
-            serde_json::from_str::<crate::agent::message_router::Asker>(raw).is_err()
-        }) {
+        if has_reply_to
+            && reply_to
+                .as_deref()
+                .is_some_and(|raw| serde_json::from_str::<LegacyAsker>(raw).is_err())
+        {
             tx.execute(
                 "UPDATE session_metadata SET reply_to = NULL WHERE agent_id = ?1",
                 params![agent_id.as_str()],
@@ -1557,9 +1655,10 @@ async fn clean_session_metadata_json(tx: &TxGuard<'_>) -> anyhow::Result<()> {
             .with_context(|| format!("clear an unreadable reply_to on session {agent_id}"))?;
         }
         let extract = row.get::<Option<String>>(2).ok().flatten();
-        if extract
-            .as_deref()
-            .is_some_and(|raw| serde_json::from_str::<crate::extract::Extract>(raw).is_err())
+        if has_extract
+            && extract
+                .as_deref()
+                .is_some_and(|raw| serde_json::from_str::<crate::extract::Extract>(raw).is_err())
         {
             tx.execute(
                 "UPDATE session_metadata SET extract = NULL WHERE agent_id = ?1",
@@ -1579,6 +1678,1199 @@ async fn delete_job_completely(tx: &TxGuard<'_>, id: &str) -> anyhow::Result<()>
     tx.execute("DELETE FROM jobs WHERE id = ?1", params![id])
         .await
         .with_context(|| format!("delete job {id}"))?;
+    Ok(())
+}
+
+/// Entry `106`: the durable launch record. One `launches` row per launch becomes the single home
+/// of the role-definition snapshot, destination, asker, extract schema, chain membership/state,
+/// launch-time context and suppression; pending envelopes, job rows and branch sessions point at
+/// it by id. Backfills branch launches from pending envelopes, then job-row snapshots, then
+/// session metadata (reconstructing a missing role definition from the live custom role and
+/// marking it `reconstructed`); internal pipeline rounds are not launches and get no record. Also
+/// creates the indexes launch-reference probes read, rewrites stored envelopes to the pure outbox
+/// shape, and drops the duplicated columns. Idempotent: every step is guarded so a re-run is a
+/// no-op.
+fn add_launch_records(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_add_launch_records(conn))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyLaunch {
+    role: crate::Role,
+    name: String,
+    identifier: Option<String>,
+    prompt: String,
+    tools: Vec<String>,
+    agent_id: String,
+    #[serde(default)]
+    reply_to: Option<Box<LegacyAsker>>,
+    #[serde(default)]
+    chain: Option<Box<crate::launch::Chain>>,
+    #[serde(default)]
+    extract: Option<crate::extract::Extract>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct LegacyAsker {
+    launch: Box<LegacyLaunch>,
+    workspace: String,
+}
+
+struct LegacyCarrier<'a> {
+    id: String,
+    agent_id: String,
+    workspace_name: &'a str,
+    user_name: &'a str,
+    channel: &'a str,
+    fallback_asker: Option<&'a LegacyAsker>,
+    fallback_extract: Option<crate::extract::Extract>,
+    suppressed: bool,
+    reconstructed: bool,
+}
+
+impl LegacyLaunch {
+    /// The one legacy-shape → durable-launch conversion: the role snapshot and chain/extract come
+    /// from the serialized launch, context and suppression from the carrier, and the asker is
+    /// deferred for the final resolution pass instead of being copied into the snapshot.
+    fn to_launch(&self, carrier: LegacyCarrier<'_>) -> (crate::Launch, Option<LegacyAsker>) {
+        let asker = self.reply_to.as_deref().or(carrier.fallback_asker).cloned();
+        let launch = crate::Launch {
+            id: Some(carrier.id),
+            role: self.role,
+            name: self.name.clone(),
+            identifier: self.identifier.clone(),
+            prompt: self.prompt.clone(),
+            tools: self.tools.clone(),
+            agent_id: carrier.agent_id,
+            reply_to: None,
+            chain: self.chain.clone(),
+            extract: self.extract.clone().or(carrier.fallback_extract),
+            workspace_name: carrier.workspace_name.to_string(),
+            user_name: carrier.user_name.to_string(),
+            channel: carrier.channel.to_string(),
+            suppressed: carrier.suppressed,
+            reconstructed: carrier.reconstructed,
+        };
+        (launch, asker)
+    }
+}
+
+fn migrated_launch(
+    id: String,
+    role: crate::Role,
+    agent_id: String,
+    workspace_name: String,
+    user_name: String,
+    channel: String,
+) -> crate::Launch {
+    crate::Launch {
+        id: Some(id),
+        role,
+        name: String::new(),
+        identifier: None,
+        prompt: String::new(),
+        tools: Vec::new(),
+        agent_id,
+        reply_to: None,
+        chain: None,
+        extract: None,
+        workspace_name,
+        user_name,
+        channel,
+        suppressed: false,
+        reconstructed: false,
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyAgentJob {
+    content: String,
+    workspace_name: String,
+    user_name: String,
+    channel: String,
+    kind: crate::agent::message_router::MessageKind,
+    role: crate::Role,
+    reply_target: Option<String>,
+    pending_job_id: Option<String>,
+    #[serde(default)]
+    pause_notice_id: Option<String>,
+    originating_workspace: Option<String>,
+    #[serde(default)]
+    custom_role: Option<LegacyLaunch>,
+    #[serde(default)]
+    reply_to_custom: Option<LegacyAsker>,
+    #[serde(default)]
+    urgent: bool,
+    #[serde(default)]
+    extract: Option<crate::extract::Extract>,
+    #[serde(default)]
+    suppressed: bool,
+}
+
+async fn run_add_launch_records(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(LAUNCHES_TABLE_SQL)
+        .await
+        .context("create the launches table")?;
+    add_column_if_missing(conn, "pending_jobs", "launch_id", "TEXT").await?;
+    add_column_if_missing(conn, "pending_jobs", "pinned_launch_id", "TEXT").await?;
+    add_column_if_missing(conn, "jobs", "launch_id", "TEXT").await?;
+    add_column_if_missing(conn, "session_metadata", "launch_id", "TEXT").await?;
+    conn.execute_batch(LAUNCH_REFERENCE_INDEXES_SQL)
+        .await
+        .context("index the launch-reference columns")?;
+    let mut deferred_askers: Vec<(String, LegacyAsker)> = Vec::new();
+    let mut links: Vec<CarrierLink> = Vec::new();
+    migrate_pending_launch_envelopes(conn, &mut deferred_askers, &mut links).await?;
+    let mut job_fallback_launches = HashSet::new();
+    migrate_job_launches(
+        conn,
+        &mut deferred_askers,
+        &mut links,
+        &mut job_fallback_launches,
+    )
+    .await?;
+    migrate_session_launches(
+        conn,
+        &mut deferred_askers,
+        &mut links,
+        &job_fallback_launches,
+    )
+    .await?;
+    resolve_legacy_askers(conn, &deferred_askers).await?;
+    apply_carrier_links(conn, &links).await?;
+    for (table, column) in [
+        ("jobs", "custom_launch"),
+        ("jobs", "extract"),
+        ("jobs", "suppressed"),
+        ("session_metadata", "custom_role"),
+        ("session_metadata", "custom_identifier"),
+        ("session_metadata", "reply_to"),
+        ("session_metadata", "extract"),
+    ] {
+        drop_column_if_exists(conn, table, column).await?;
+    }
+    Ok(())
+}
+
+enum CarrierLink {
+    Pending {
+        id: String,
+        launch_id: Option<String>,
+        pinned_launch_id: Option<String>,
+        envelope: String,
+        created_at: String,
+    },
+    Job {
+        id: String,
+        launch_id: String,
+    },
+    Session {
+        agent_id: String,
+        launch_id: String,
+    },
+}
+
+/// Apply carrier pointer/envelope updates only after every launch row exists and all legacy
+/// askers are resolved. A crash before this pass leaves the legacy carriers intact for a clean
+/// re-run, so no asker or launch can be lost between steps.
+async fn apply_carrier_links(conn: &Connection, links: &[CarrierLink]) -> anyhow::Result<()> {
+    for link in links {
+        match link {
+            CarrierLink::Pending {
+                id,
+                launch_id,
+                pinned_launch_id,
+                envelope,
+                ..
+            } => {
+                if let Some(launch_id) = launch_id {
+                    conn.execute(
+                        "UPDATE pending_jobs SET target_agent_id = '', launch_id = ?1, \
+                         pinned_launch_id = NULL, envelope = ?2 \
+                         WHERE id = ?3 AND launch_id IS NULL",
+                        params![launch_id.as_str(), envelope.as_str(), id.as_str()],
+                    )
+                    .await
+                    .context("point a pending envelope at its launch record")?;
+                } else if let Some(pinned) = pinned_launch_id {
+                    conn.execute(
+                        "UPDATE pending_jobs SET pinned_launch_id = ?1, envelope = ?2 \
+                         WHERE id = ?3 AND launch_id IS NULL",
+                        params![pinned.as_str(), envelope.as_str(), id.as_str()],
+                    )
+                    .await
+                    .context("pin a queued reply to its branch's launch record")?;
+                } else {
+                    conn.execute(
+                        "UPDATE pending_jobs SET envelope = ?1 WHERE id = ?2 AND launch_id IS NULL",
+                        params![envelope.as_str(), id.as_str()],
+                    )
+                    .await
+                    .context("rewrite a pending outbox envelope to the pure outbox shape")?;
+                }
+            }
+            CarrierLink::Job { id, launch_id } => {
+                conn.execute(
+                    "UPDATE jobs SET launch_id = ?1 WHERE id = ?2 AND launch_id IS NULL",
+                    params![launch_id.as_str(), id.as_str()],
+                )
+                .await
+                .context("point a job row at its launch record")?;
+            }
+            CarrierLink::Session {
+                agent_id,
+                launch_id,
+            } => {
+                conn.execute(
+                    "UPDATE session_metadata SET launch_id = ?1 \
+                     WHERE agent_id = ?2 AND launch_id IS NULL",
+                    params![launch_id.as_str(), agent_id.as_str()],
+                )
+                .await
+                .context("point a branch session at its current launch")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn migrated_agent_job(
+    legacy: &LegacyAgentJob,
+    role: crate::Role,
+) -> crate::agent::message_router::AgentJob {
+    let mut job = crate::agent::message_router::AgentJob::new(
+        legacy.content.clone(),
+        legacy.workspace_name.clone(),
+        legacy.user_name.clone(),
+        legacy.channel.clone(),
+        legacy.kind,
+        role,
+    );
+    job.reply_target.clone_from(&legacy.reply_target);
+    job.pending_job_id.clone_from(&legacy.pending_job_id);
+    job.pause_notice_id.clone_from(&legacy.pause_notice_id);
+    job.originating_workspace
+        .clone_from(&legacy.originating_workspace);
+    job.urgent = legacy.urgent;
+    job
+}
+
+async fn migrate_pending_launch_envelopes(
+    conn: &Connection,
+    deferred_askers: &mut Vec<(String, LegacyAsker)>,
+    links: &mut Vec<CarrierLink>,
+) -> anyhow::Result<()> {
+    let rows = conn
+        .query(
+            "SELECT id, target_agent_id, envelope, created_at FROM pending_jobs \
+             WHERE launch_id IS NULL ORDER BY created_at, id",
+            (),
+        )
+        .await
+        .context("read pending envelopes for launch backfill")?;
+    for row in rows {
+        let Ok(id) = row.get::<String>(0) else {
+            continue;
+        };
+        let target = row.get::<String>(1).unwrap_or_default();
+        let Ok(raw) = row.get::<String>(2) else {
+            continue;
+        };
+        let created_at = row.get::<String>(3).unwrap_or_default();
+        if serde_json::from_str::<crate::agent::message_router::AgentJob>(&raw).is_ok() {
+            continue;
+        }
+        let legacy = match serde_json::from_str::<LegacyAgentJob>(&raw) {
+            Ok(legacy) => legacy,
+            Err(e) => {
+                tracing::warn!(
+                    pending_job = %id,
+                    error = %e,
+                    "launch backfill: dropping an unreadable pending envelope",
+                );
+                // Drop only the unreadable envelope: its job row may still carry a decodable
+                // launch snapshot that the next backfill phase must recover.
+                conn.execute(
+                    "DELETE FROM pending_jobs WHERE id = ?1",
+                    params![id.as_str()],
+                )
+                .await
+                .context("drop an unreadable pending envelope")?;
+                continue;
+            }
+        };
+        let carries_dispatch = matches!(
+            legacy.kind,
+            crate::agent::message_router::MessageKind::UserMessage
+                | crate::agent::message_router::MessageKind::AgentMessage
+                | crate::agent::message_router::MessageKind::GuestMessage
+                | crate::agent::message_router::MessageKind::RecoveryRetry
+        );
+        let is_launch = carries_dispatch
+            && (legacy.custom_role.is_some()
+                || legacy.reply_to_custom.is_some()
+                || legacy.extract.is_some()
+                || legacy.suppressed);
+        let launch_destination = crate::address::is_launch_branch_id(&legacy_launch_agent_id(
+            &target,
+            legacy.custom_role.as_ref(),
+            &legacy,
+        ));
+        // A queued reply/notice carrying a branch snapshot preserves it; an outbox result to a
+        // non-branch target keeps its own target and stays launch-less.
+        let branch_reply = !carries_dispatch
+            && legacy.custom_role.is_some()
+            && launch_destination
+            && (crate::address::is_launch_branch_id(&target)
+                || matches!(
+                    legacy.kind,
+                    crate::agent::message_router::MessageKind::CustomRoleNotify
+                        | crate::agent::message_router::MessageKind::ManagerNotify
+                        | crate::agent::message_router::MessageKind::ImplementResult
+                ));
+        let (resolved_role, launch_id, pinned_launch_id, launch_own) = if is_launch
+            && launch_destination
+        {
+            match launch_from_legacy_pending(conn, &id, &target, &legacy, deferred_askers).await? {
+                Some(launch) => (launch.role, launch.id, None, true),
+                None => (legacy.role, None, None, false),
+            }
+        } else if branch_reply {
+            match branch_launch_from_legacy_snapshot(conn, &target, &legacy, deferred_askers)
+                .await?
+            {
+                Some(launch) => (launch.role, None, launch.id, false),
+                None => (legacy.role, None, None, false),
+            }
+        } else {
+            (legacy.role, None, None, false)
+        };
+        let mut job = migrated_agent_job(&legacy, resolved_role);
+        job.launch_id = launch_id.clone().or_else(|| pinned_launch_id.clone());
+        job.launch_own = launch_own;
+        let envelope = serde_json::to_string(&job)?;
+        links.push(CarrierLink::Pending {
+            id,
+            launch_id,
+            pinned_launch_id,
+            envelope,
+            created_at,
+        });
+    }
+    Ok(())
+}
+
+/// The destination a legacy launch names: its own snapshot's address, else the carrier target,
+/// else the address derived from the job's identity.
+fn legacy_launch_agent_id(
+    target: &str,
+    custom: Option<&LegacyLaunch>,
+    legacy: &LegacyAgentJob,
+) -> String {
+    if let Some(custom) = custom
+        && !custom.agent_id.is_empty()
+    {
+        return custom.agent_id.clone();
+    }
+    if target.is_empty() {
+        crate::jobs::target_agent_id(
+            None,
+            &legacy.user_name,
+            legacy.role.as_str(),
+            &legacy.workspace_name,
+        )
+    } else {
+        target.to_string()
+    }
+}
+
+/// Convert a legacy custom-role snapshot on a carrier into the durable launch shape. Only a
+/// launch branch is a launch destination; internal pipeline rounds and other addresses get no
+/// launch record.
+fn legacy_custom_snapshot_launch(
+    id: String,
+    target: &str,
+    legacy: &LegacyAgentJob,
+    suppressed: bool,
+) -> anyhow::Result<Option<(crate::Launch, Option<LegacyAsker>)>> {
+    let custom = legacy
+        .custom_role
+        .as_ref()
+        .context("a legacy custom-role snapshot is required")?;
+    let agent_id = legacy_launch_agent_id(target, Some(custom), legacy);
+    if !crate::address::is_launch_branch_id(&agent_id) {
+        return Ok(None);
+    }
+    Ok(Some(custom.to_launch(LegacyCarrier {
+        id,
+        agent_id,
+        workspace_name: &legacy.workspace_name,
+        user_name: &legacy.user_name,
+        channel: &legacy.channel,
+        fallback_asker: legacy.reply_to_custom.as_ref(),
+        fallback_extract: legacy.extract.clone(),
+        suppressed,
+        reconstructed: false,
+    })))
+}
+
+async fn launch_from_legacy_pending(
+    conn: &Connection,
+    id: &str,
+    target: &str,
+    legacy: &LegacyAgentJob,
+    deferred_askers: &mut Vec<(String, LegacyAsker)>,
+) -> anyhow::Result<Option<crate::Launch>> {
+    let (launch, asker) = if legacy.custom_role.is_some() {
+        let Some(converted) =
+            legacy_custom_snapshot_launch(id.to_string(), target, legacy, legacy.suppressed)?
+        else {
+            return Ok(None);
+        };
+        converted
+    } else {
+        let agent_id = legacy_launch_agent_id(target, None, legacy);
+        if !crate::address::is_launch_branch_id(&agent_id) {
+            return Ok(None);
+        }
+        let mut launch = migrated_launch(
+            id.to_string(),
+            legacy.role,
+            agent_id,
+            legacy.workspace_name.clone(),
+            legacy.user_name.clone(),
+            legacy.channel.clone(),
+        );
+        launch.extract.clone_from(&legacy.extract);
+        launch.suppressed = legacy.suppressed;
+        (launch, legacy.reply_to_custom.clone())
+    };
+    if let Some(asker) = asker {
+        deferred_askers.push((id.to_string(), asker));
+    }
+    crate::launch_record::save(conn, &launch).await?;
+    Ok(Some(launch))
+}
+
+async fn find_snapshot_launch(
+    conn: &Connection,
+    inner: &LegacyLaunch,
+    agent_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let tools =
+        serde_json::to_string(&inner.tools).context("serialize a legacy snapshot's tools")?;
+    conn.query_optional(
+        "SELECT id FROM launches WHERE agent_id = ?1 AND role = ?2 AND name = ?3 \
+         AND COALESCE(identifier, '') = ?4 AND prompt = ?5 AND tools = ?6 \
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        params![
+            agent_id,
+            inner.role.as_str(),
+            inner.name.as_str(),
+            inner.identifier.as_deref().unwrap_or(""),
+            inner.prompt.as_str(),
+            tools.as_str(),
+        ],
+        |row| row.get::<String>(0),
+    )
+    .await
+    .context("find a migrated launch snapshot")
+}
+
+/// A queued reply/notice targeting a branch carries the branch's legacy launch snapshot; preserve
+/// it as the branch's launch record (or reuse the exact snapshot already migrated) and pin the
+/// envelope to it, so envelope > job > session precedence still holds and the reply stays pinned.
+async fn branch_launch_from_legacy_snapshot(
+    conn: &Connection,
+    target: &str,
+    legacy: &LegacyAgentJob,
+    deferred_askers: &mut Vec<(String, LegacyAsker)>,
+) -> anyhow::Result<Option<crate::Launch>> {
+    let custom = legacy
+        .custom_role
+        .as_ref()
+        .context("a branch reply carries a legacy launch snapshot")?;
+    let agent_id = legacy_launch_agent_id(target, Some(custom), legacy);
+    if !crate::address::is_launch_branch_id(&agent_id) {
+        return Ok(None);
+    }
+    let existing = find_snapshot_launch(conn, custom, &agent_id).await?;
+    let existed = existing.is_some();
+    let launch_id = existing.unwrap_or_else(|| format!("migrated_{}", crate::generate_id()));
+    let Some((launch, asker)) =
+        legacy_custom_snapshot_launch(launch_id.clone(), target, legacy, legacy.suppressed)?
+    else {
+        return Ok(None);
+    };
+    if !existed {
+        crate::launch_record::save(conn, &launch).await?;
+    }
+    if let Some(asker) = asker {
+        deferred_askers.push((launch_id, asker));
+    }
+    Ok(Some(launch))
+}
+
+async fn map_legacy_asker(conn: &Connection, legacy: &LegacyAsker) -> anyhow::Result<crate::Asker> {
+    let inner: &LegacyLaunch = &legacy.launch;
+    let launch_id = find_snapshot_launch(conn, inner, &inner.agent_id).await?;
+    Ok(crate::Asker {
+        launch_id,
+        agent_id: inner.agent_id.clone(),
+        role: inner.role,
+        name: inner.name.clone(),
+        identifier: inner.identifier.clone(),
+        workspace: legacy.workspace.clone(),
+    })
+}
+
+/// Resolve every deferred legacy asker after all launch carriers have been backfilled, so an
+/// asker sees launches inserted from envelopes, jobs and sessions alike. The first carrier to set
+/// a launch's asker wins, preserving envelope > job > session precedence.
+async fn resolve_legacy_askers(
+    conn: &Connection,
+    deferred: &[(String, LegacyAsker)],
+) -> anyhow::Result<()> {
+    for (launch_id, legacy) in deferred {
+        let asker = map_legacy_asker(conn, legacy).await?;
+        let raw = serde_json::to_string(&asker).context("serialize a migrated asker")?;
+        conn.execute(
+            "UPDATE launches SET asker = ?1, asker_agent_id = ?2, asker_launch_id = ?3 \
+             WHERE id = ?4 AND asker IS NULL",
+            params![
+                raw.as_str(),
+                asker.agent_id.as_str(),
+                asker.launch_id.as_deref(),
+                launch_id.as_str(),
+            ],
+        )
+        .await
+        .context("apply a migrated launch asker")?;
+    }
+    Ok(())
+}
+
+enum LiveCustomRole {
+    Missing,
+    Corrupt,
+    Found { prompt: String, tools: Vec<String> },
+}
+
+async fn live_custom_role(conn: &Connection, name: &str) -> anyhow::Result<LiveCustomRole> {
+    let raw = conn
+        .query_optional(
+            "SELECT prompt, tools FROM custom_roles WHERE name = ?1",
+            params![name],
+            |row| Ok::<_, anyhow::Error>((row.get::<String>(0)?, row.get::<String>(1)?)),
+        )
+        .await
+        .context("read a live custom role for launch reconstruction")?;
+    match raw {
+        None => Ok(LiveCustomRole::Missing),
+        Some((prompt, tools)) => match serde_json::from_str::<Vec<String>>(&tools) {
+            Ok(tools) => Ok(LiveCustomRole::Found { prompt, tools }),
+            Err(e) => {
+                tracing::warn!(
+                    role = %name,
+                    error = %e,
+                    "launch backfill: live custom role has unreadable tools — skipping reconstruction",
+                );
+                Ok(LiveCustomRole::Corrupt)
+            }
+        },
+    }
+}
+
+async fn column_or_null(
+    conn: &Connection,
+    table: &str,
+    column: &'static str,
+) -> anyhow::Result<&'static str> {
+    if column_exists(conn, table, column).await? {
+        Ok(column)
+    } else {
+        Ok("NULL")
+    }
+}
+
+struct JobBackfill {
+    id: String,
+    kind: String,
+    workspace_name: String,
+    user_name: String,
+    channel: String,
+    role: crate::Role,
+    custom_launch: Option<String>,
+    extract: Option<crate::extract::Extract>,
+    target: Option<String>,
+    suppressed: bool,
+    conversation: Option<String>,
+}
+
+impl JobBackfill {
+    fn snapshot_launch(
+        &self,
+        deferred_askers: &mut Vec<(String, LegacyAsker)>,
+        existing: bool,
+    ) -> Option<crate::Launch> {
+        let raw = self.custom_launch.as_deref()?;
+        let legacy = match serde_json::from_str::<LegacyLaunch>(raw) {
+            Ok(legacy) => legacy,
+            Err(e) => {
+                tracing::warn!(
+                    job = %self.id,
+                    error = %e,
+                    "launch backfill: unreadable jobs.custom_launch — falling through to the job row",
+                );
+                return None;
+            }
+        };
+        let agent_id = if legacy.agent_id.is_empty() {
+            self.target
+                .clone()
+                .or_else(|| self.conversation.clone())
+                .unwrap_or_else(|| self.derived_agent_id())
+        } else {
+            legacy.agent_id.clone()
+        };
+        if !crate::address::is_launch_branch_id(&agent_id) {
+            return None;
+        }
+        if let Some(asker) = legacy.reply_to.as_deref() {
+            deferred_askers.push((self.id.clone(), asker.clone()));
+        }
+        if existing {
+            return None;
+        }
+        let (launch, _) = legacy.to_launch(LegacyCarrier {
+            id: self.id.clone(),
+            agent_id,
+            workspace_name: &self.workspace_name,
+            user_name: &self.user_name,
+            channel: &self.channel,
+            fallback_asker: None,
+            fallback_extract: self.extract.clone(),
+            suppressed: self.suppressed,
+            reconstructed: false,
+        });
+        Some(launch)
+    }
+
+    async fn extract_fallback_launch(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<Option<crate::Launch>> {
+        if self.kind != crate::jobs::TURN_KIND || (self.extract.is_none() && !self.suppressed) {
+            return Ok(None);
+        }
+        let agent_id = self
+            .conversation
+            .clone()
+            .or_else(|| self.target.clone())
+            .unwrap_or_else(|| self.derived_agent_id());
+        if !crate::address::is_launch_branch_id(&agent_id) {
+            return Ok(None);
+        }
+        let mut launch = migrated_launch(
+            self.id.clone(),
+            self.role,
+            agent_id.clone(),
+            self.workspace_name.clone(),
+            self.user_name.clone(),
+            self.channel.clone(),
+        );
+        if let Some(address) = crate::address::AgentAddress::parse(&agent_id) {
+            if let Some(name) = address.custom_role_name() {
+                launch.role = crate::Role::Custom;
+                launch.name = name.to_string();
+                launch.identifier = address.branch_identifier().map(str::to_string);
+                match live_custom_role(conn, name).await? {
+                    LiveCustomRole::Found { prompt, tools } => {
+                        launch.prompt = prompt;
+                        launch.tools = tools;
+                        launch.reconstructed = true;
+                    }
+                    LiveCustomRole::Missing => {}
+                    LiveCustomRole::Corrupt => return Ok(None),
+                }
+            } else if let Some(branch) = address.branch_identifier() {
+                launch.role = crate::Role::Worker;
+                launch.identifier = Some(branch.to_string());
+            }
+        }
+        launch.extract.clone_from(&self.extract);
+        launch.suppressed = self.suppressed;
+        Ok(Some(launch))
+    }
+
+    fn derived_agent_id(&self) -> String {
+        crate::jobs::target_agent_id(
+            None,
+            &self.user_name,
+            self.role.as_str(),
+            &self.workspace_name,
+        )
+    }
+}
+
+async fn migrate_job_launches(
+    conn: &Connection,
+    deferred_askers: &mut Vec<(String, LegacyAsker)>,
+    links: &mut Vec<CarrierLink>,
+    job_fallback_launches: &mut HashSet<String>,
+) -> anyhow::Result<()> {
+    let custom_col = if column_exists(conn, "jobs", "custom_launch").await? {
+        "custom_launch"
+    } else {
+        "NULL"
+    };
+    let extract_col = if column_exists(conn, "jobs", "extract").await? {
+        "extract"
+    } else {
+        "NULL"
+    };
+    let suppressed_col = if column_exists(conn, "jobs", "suppressed").await? {
+        "suppressed"
+    } else {
+        "0"
+    };
+    let rows = conn
+        .query(
+            &format!(
+                "SELECT id, kind, workspace_name, user_name, channel, role, {custom_col}, \
+                 {extract_col}, target_agent_id, {suppressed_col}, conversation_agent_id \
+                 FROM jobs WHERE launch_id IS NULL ORDER BY created_at, id"
+            ),
+            (),
+        )
+        .await
+        .context("read job rows for launch backfill")?;
+    for row in rows {
+        let Ok(id) = row.get::<String>(0) else {
+            continue;
+        };
+        let kind = row.get::<String>(1).unwrap_or_default();
+        // Phase jobs, analyze/research rounds and maintenance rows are internal work, not launches:
+        // they get no launch record even when the legacy row carried the caller's snapshot.
+        if kind != crate::jobs::TURN_KIND && kind != crate::jobs::CHAIN_KIND {
+            continue;
+        }
+        let Ok(role) = row
+            .get::<String>(5)
+            .unwrap_or_default()
+            .parse::<crate::Role>()
+        else {
+            continue;
+        };
+        let job = JobBackfill {
+            id,
+            kind,
+            workspace_name: row.get::<String>(2).unwrap_or_default(),
+            user_name: row.get::<String>(3).unwrap_or_default(),
+            channel: row.get::<String>(4).unwrap_or_default(),
+            role,
+            custom_launch: row.get::<Option<String>>(6).unwrap_or(None),
+            extract: row
+                .get::<Option<String>>(7)
+                .unwrap_or(None)
+                .and_then(|raw| serde_json::from_str::<crate::extract::Extract>(&raw).ok()),
+            target: row.get::<Option<String>>(8).unwrap_or(None),
+            suppressed: row.get::<Option<i64>>(9).unwrap_or(None).unwrap_or(0) != 0,
+            conversation: row.get::<Option<String>>(10).unwrap_or(None),
+        };
+        let existing = crate::launch_record::exists(conn, &job.id).await?;
+        // The job snapshot's asker may still fill an envelope launch's missing asker; only a new
+        // record is saved, so the envelope snapshot itself stays authoritative.
+        let mut created = job.snapshot_launch(deferred_askers, existing);
+        if created.is_none()
+            && !existing
+            && let Some(launch) = job.extract_fallback_launch(conn).await?
+        {
+            job_fallback_launches.insert(job.id.clone());
+            created = Some(launch);
+        }
+        if let Some(launch) = created {
+            crate::launch_record::save(conn, &launch).await?;
+            links.push(CarrierLink::Job {
+                id: job.id.clone(),
+                launch_id: job.id,
+            });
+        } else if existing {
+            links.push(CarrierLink::Job {
+                id: job.id.clone(),
+                launch_id: job.id,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The carrier-precedence ordering key for one branch-launch candidate: a pending-carried launch
+/// first, then a job-carried one, then the newest carrier timestamp and deterministic rowid among
+/// the same carrier class. A launch's job row never outranks its own pending envelope, so one
+/// pending launch does not beat a newer pending launch merely because it also has a job row.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct BranchLaunchRank {
+    carrier: u8,
+    at: String,
+    rowid: i64,
+}
+
+/// Pick a branch session's launch record by carrier precedence: one carried by a pending envelope
+/// (including a branch reply's preserved snapshot), then one from a job-row snapshot, then the
+/// newest remaining record. Only the launch's own carrier counts — another row merely referencing
+/// the launch by `launch_id` does not outrank it.
+async fn find_branch_launch(
+    conn: &Connection,
+    pending_carried: &HashMap<String, String>,
+    agent_id: &str,
+    role: crate::Role,
+    name: &str,
+    identifier: &str,
+) -> anyhow::Result<Option<String>> {
+    let rows = conn
+        .query(
+            "SELECT l.id, \
+                    COALESCE( \
+                        (SELECT MAX(p.created_at) FROM pending_jobs p \
+                         WHERE p.id = l.id OR p.launch_id = l.id), \
+                        (SELECT MAX(p.created_at) FROM pending_jobs p \
+                         WHERE p.pinned_launch_id = l.id)), \
+                    (SELECT MAX(j.created_at) FROM jobs j WHERE j.id = l.id), \
+                    l.created_at, l.rowid \
+             FROM launches l \
+             WHERE l.agent_id = ?1 AND l.role = ?2 AND l.name = ?3 \
+             AND COALESCE(l.identifier, '') = ?4 ORDER BY l.id",
+            params![agent_id, role.as_str(), name, identifier],
+        )
+        .await
+        .context("find a branch session's launch")?;
+    let mut best: Option<(BranchLaunchRank, String)> = None;
+    for row in rows {
+        let id = row.get::<String>(0)?;
+        let own_pending_at = row.get::<Option<String>>(1)?;
+        let own_job_at = row.get::<Option<String>>(2)?;
+        let created_at = row.get::<String>(3)?;
+        let rowid = row.get::<i64>(4)?;
+        let pending_at = own_pending_at.or_else(|| pending_carried.get(&id).cloned());
+        let (carrier, at) = if let Some(at) = pending_at {
+            (2, at)
+        } else if let Some(at) = own_job_at {
+            (1, at)
+        } else {
+            (0, created_at)
+        };
+        let rank = BranchLaunchRank { carrier, at, rowid };
+        if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+            best = Some((rank, id));
+        }
+    }
+    Ok(best.map(|(_, id)| id))
+}
+
+/// A job row whose extract/suppressed carriers made its launch in the migration fallback arm. A
+/// pending-carried launch is never such a fallback, even when a same-id job row also exists.
+async fn launch_is_job_fallback(conn: &Connection, id: &str) -> anyhow::Result<bool> {
+    // The discriminator only exists before the partial-drop loop removes `custom_launch`; after
+    // that there is no stored evidence to distinguish a fallback launch from a snapshot one.
+    if !column_exists(conn, "jobs", "custom_launch").await? {
+        return Ok(false);
+    }
+    Ok(conn
+        .query_optional(
+            "SELECT 1 FROM jobs j WHERE j.id = ?1 AND j.kind = ?2 AND j.custom_launch IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM pending_jobs p \
+                             WHERE p.launch_id = j.id OR p.pinned_launch_id = j.id) LIMIT 1",
+            params![id, crate::jobs::TURN_KIND],
+            |_| Ok::<(), anyhow::Error>(()),
+        )
+        .await?
+        .is_some())
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn save_reconstructed_session_launch(
+    conn: &Connection,
+    role: crate::Role,
+    name: &str,
+    identifier: Option<&str>,
+    prompt: &str,
+    tools: &[String],
+    agent_id: &str,
+    workspace_name: &str,
+    user_name: &str,
+    channel: &str,
+    reconstructed: bool,
+    extract: Option<crate::extract::Extract>,
+) -> anyhow::Result<String> {
+    let new_id = format!("migrated_{}", crate::generate_id());
+    let mut launch = migrated_launch(
+        new_id.clone(),
+        role,
+        agent_id.to_string(),
+        workspace_name.to_string(),
+        user_name.to_string(),
+        channel.to_string(),
+    );
+    launch.name = name.to_string();
+    launch.identifier = identifier.map(str::to_string);
+    launch.prompt = prompt.to_string();
+    launch.tools = tools.to_vec();
+    launch.extract = extract;
+    launch.reconstructed = reconstructed;
+    crate::launch_record::save(conn, &launch).await?;
+    Ok(new_id)
+}
+
+/// Find or reconstruct the launch a legacy branch session points at. Returns `(id, use_asker)`;
+/// the session asker is used only for a launch whose own carriers left none (a session-reconstructed
+/// launch or the job-row extract/suppressed fallback), never for a pending-carried launch.
+#[expect(clippy::too_many_arguments)]
+async fn session_branch_launch(
+    conn: &Connection,
+    pending_carried: &HashMap<String, String>,
+    job_fallback_launches: &HashSet<String>,
+    agent_id: &str,
+    role: crate::Role,
+    name: &str,
+    identifier: Option<&str>,
+    workspace_name: &str,
+    user_name: &str,
+    channel: &str,
+    extract: Option<crate::extract::Extract>,
+) -> anyhow::Result<Option<(String, bool)>> {
+    if let Some(id) = find_branch_launch(
+        conn,
+        pending_carried,
+        agent_id,
+        role,
+        name,
+        identifier.unwrap_or(""),
+    )
+    .await?
+    {
+        let session_asker = job_fallback_launches.contains(&id)
+            || (!pending_carried.contains_key(&id) && launch_is_job_fallback(conn, &id).await?);
+        return Ok(Some((id, session_asker)));
+    }
+    let (prompt, tools, reconstructed) = if role == crate::Role::Custom {
+        match live_custom_role(conn, name).await? {
+            LiveCustomRole::Found { prompt, tools } => (prompt, tools, true),
+            LiveCustomRole::Missing => (String::new(), Vec::new(), false),
+            LiveCustomRole::Corrupt => {
+                tracing::warn!(
+                    role = %name,
+                    "launch backfill: live custom role has unreadable tools — dropping its reconstructed session launch",
+                );
+                return Ok(None);
+            }
+        }
+    } else {
+        (String::new(), Vec::new(), false)
+    };
+    let id = save_reconstructed_session_launch(
+        conn,
+        role,
+        name,
+        identifier,
+        &prompt,
+        &tools,
+        agent_id,
+        workspace_name,
+        user_name,
+        channel,
+        reconstructed,
+        extract,
+    )
+    .await?;
+    Ok(Some((id, true)))
+}
+
+fn record_pending_carrier_pair(
+    own: &mut HashMap<String, String>,
+    pinned: &mut HashMap<String, String>,
+    launch_id: Option<&str>,
+    pinned_launch_id: Option<&str>,
+    created_at: &str,
+) {
+    if let Some(id) = launch_id {
+        record_pending_carrier(own, id, created_at);
+    } else if let Some(id) = pinned_launch_id {
+        record_pending_carrier(pinned, id, created_at);
+    }
+}
+
+fn record_pending_carrier(map: &mut HashMap<String, String>, id: &str, created_at: &str) {
+    match map.entry(id.to_string()) {
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            if created_at > entry.get().as_str() {
+                *entry.get_mut() = created_at.to_string();
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(created_at.to_string());
+        }
+    }
+}
+
+/// The pending-carried launches of this migration run, keyed by launch id with their pending
+/// envelope timestamp; a branch reply's preserved snapshot counts from the start, but only when
+/// the launch has no pending carrier of its own. Rows already rewritten by an interrupted run are
+/// read from the store too, so a re-run keeps their pending precedence.
+async fn pending_carried_launches(
+    conn: &Connection,
+    links: &[CarrierLink],
+) -> anyhow::Result<HashMap<String, String>> {
+    let mut own = HashMap::new();
+    let mut pinned = HashMap::new();
+    let rows = conn
+        .query(
+            "SELECT launch_id, pinned_launch_id, created_at FROM pending_jobs \
+             WHERE launch_id IS NOT NULL OR pinned_launch_id IS NOT NULL",
+            (),
+        )
+        .await
+        .context("read applied pending launch carriers")?;
+    for row in &rows {
+        let created_at = row.get::<String>(2).unwrap_or_default();
+        let launch_id = row.get::<Option<String>>(0)?;
+        let pinned_launch_id = row.get::<Option<String>>(1)?;
+        record_pending_carrier_pair(
+            &mut own,
+            &mut pinned,
+            launch_id.as_deref(),
+            pinned_launch_id.as_deref(),
+            &created_at,
+        );
+    }
+    for link in links {
+        let CarrierLink::Pending {
+            launch_id,
+            pinned_launch_id,
+            created_at,
+            ..
+        } = link
+        else {
+            continue;
+        };
+        record_pending_carrier_pair(
+            &mut own,
+            &mut pinned,
+            launch_id.as_deref(),
+            pinned_launch_id.as_deref(),
+            created_at,
+        );
+    }
+    for (id, at) in pinned {
+        own.entry(id).or_insert(at);
+    }
+    Ok(own)
+}
+
+async fn migrate_session_launches(
+    conn: &Connection,
+    deferred_askers: &mut Vec<(String, LegacyAsker)>,
+    links: &mut Vec<CarrierLink>,
+    job_fallback_launches: &HashSet<String>,
+) -> anyhow::Result<()> {
+    let custom_col = column_or_null(conn, "session_metadata", "custom_role").await?;
+    let identifier_col = column_or_null(conn, "session_metadata", "custom_identifier").await?;
+    let reply_col = column_or_null(conn, "session_metadata", "reply_to").await?;
+    let extract_col = column_or_null(conn, "session_metadata", "extract").await?;
+    let pending_carried = pending_carried_launches(conn, links).await?;
+    let rows = conn
+        .query(
+            &format!(
+                "SELECT agent_id, channel, user_name, workspace_name, {custom_col}, \
+                 {identifier_col}, {reply_col}, {extract_col} \
+                 FROM session_metadata WHERE launch_id IS NULL ORDER BY agent_id"
+            ),
+            (),
+        )
+        .await
+        .context("read session metadata for launch backfill")?;
+    for row in rows {
+        let Ok(agent_id) = row.get::<String>(0) else {
+            continue;
+        };
+        let channel = row
+            .get::<Option<String>>(1)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let user_name = row
+            .get::<Option<String>>(2)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let workspace_name = row
+            .get::<Option<String>>(3)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let parsed_address = crate::address::AgentAddress::parse(&agent_id);
+        if !crate::address::is_launch_branch_id(&agent_id) {
+            // Only a launch branch is a launch destination; internal pipeline stages and other
+            // conversations are not launches and get no record.
+            continue;
+        }
+        let custom_role = row.get::<Option<String>>(4).ok().flatten().or_else(|| {
+            parsed_address
+                .as_ref()
+                .and_then(|address| address.custom_role_name())
+                .map(str::to_string)
+        });
+        let identifier = row.get::<Option<String>>(5).ok().flatten().or_else(|| {
+            parsed_address
+                .as_ref()
+                .and_then(|address| address.branch_identifier())
+                .map(str::to_string)
+        });
+        let legacy_reply = row
+            .get::<Option<String>>(6)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<LegacyAsker>(&raw).ok());
+        let extract = row
+            .get::<Option<String>>(7)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<crate::extract::Extract>(&raw).ok());
+        let branch = if let Some(name) = custom_role {
+            Some((crate::Role::Custom, name, identifier))
+        } else {
+            identifier.map(|branch| (crate::Role::Worker, String::new(), Some(branch)))
+        };
+        let Some((role, name, identifier)) = branch else {
+            continue;
+        };
+        let Some((launch_id, session_asker)) = session_branch_launch(
+            conn,
+            &pending_carried,
+            job_fallback_launches,
+            &agent_id,
+            role,
+            &name,
+            identifier.as_deref(),
+            &workspace_name,
+            &user_name,
+            &channel,
+            extract,
+        )
+        .await?
+        else {
+            continue;
+        };
+        if session_asker && let Some(asker) = &legacy_reply {
+            deferred_askers.push((launch_id.clone(), (*asker).clone()));
+        }
+        links.push(CarrierLink::Session {
+            agent_id,
+            launch_id,
+        });
+    }
     Ok(())
 }
 
@@ -2136,15 +3428,37 @@ mod tests {
                 "ticket_id",
                 "caller_agent_id",
                 "exec_dir",
-                "custom_launch",
-                "extract",
+                "launch_id",
                 "round_profile",
                 "reason",
                 "chain_steps",
                 "target_agent_id",
                 "conversation_agent_id",
                 "answer",
+            ],
+        ),
+        (
+            "launches",
+            &[
+                "id",
+                "role",
+                "name",
+                "identifier",
+                "prompt",
+                "tools",
+                "agent_id",
+                "asker",
+                "asker_agent_id",
+                "asker_launch_id",
+                "workspace_name",
+                "user_name",
+                "channel",
+                "extract",
+                "chain",
+                "chain_id",
                 "suppressed",
+                "reconstructed",
+                "created_at",
             ],
         ),
         (
@@ -2185,7 +3499,14 @@ mod tests {
         ),
         (
             "pending_jobs",
-            &["id", "target_agent_id", "envelope", "created_at"],
+            &[
+                "id",
+                "target_agent_id",
+                "launch_id",
+                "pinned_launch_id",
+                "envelope",
+                "created_at",
+            ],
         ),
         ("research_jobs", &["id", "state"]),
         ("schema_migrations", &["id", "applied_at"]),
@@ -2202,15 +3523,12 @@ mod tests {
                 "token_length",
                 "message_count",
                 "sleep_ended",
-                "custom_role",
-                "custom_identifier",
                 "launch_stopped",
-                "reply_to",
+                "launch_id",
                 "context_block_len",
                 "user_activity",
                 "provider",
                 "provider_model",
-                "extract",
             ],
         ),
         ("session_personal_changes", &["agent_id", "baseline"]),
@@ -2352,6 +3670,16 @@ mod tests {
         "idx_jobs_conversation_agent",
         "idx_agents_anchor",
         "idx_pending_jobs_agent_created",
+        "idx_pending_jobs_launch",
+        "idx_pending_jobs_pinned_launch",
+        "idx_jobs_launch",
+        "idx_session_metadata_launch",
+        "idx_sessions_pending_job_id",
+        "idx_launches_agent",
+        "idx_launches_asker",
+        "idx_launches_asker_launch",
+        "idx_launches_role_name",
+        "idx_launches_chain",
         "workspace_contexts_null_role",
         "idx_chat_history_user_ws_id",
         "idx_tickets_title_fts",
@@ -2436,8 +3764,8 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "100", "102", "103", "104", "24", "79", "80", "81", "82", "83", "85", "87", "88",
-                "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "100", "102", "103", "104", "106", "24", "79", "80", "81", "82", "83", "85", "87",
+                "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -3784,9 +5112,20 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
     #[tokio::test]
     async fn entry_98_strips_old_profiles_and_deletes_unreadable_rows() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open_consolidated_store(tmp.path())
+        let conn = v0_10_0_store(
+            &crate::db::store_db_path(&tmp.path().join("clean98"), crate::db::CONSOLIDATED_DB_NAME),
+            V0_10_0_CORE_SCHEMA,
+            V0_10_0_CORE_IDS,
+        )
+        .await;
+        let before_98: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id.parse::<u32>().is_ok_and(|id| id < 98))
+            .collect();
+        run_catalog(&conn, TargetDb::Core, &before_98)
             .await
-            .expect("fresh store");
+            .expect("upgrade the store to entry 97");
         conn.execute(
             "INSERT INTO workspaces (name, path, status, created_at, updated_at, profile_confirmed, profile) \
              VALUES ('ws98', '/tmp/ws98', 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, ?1)",
@@ -4016,6 +5355,891 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             rows[0].get::<String>(0).unwrap(),
             "already landed before the update",
             "the delivered message stays in the conversation"
+        );
+    }
+
+    /// Entry `106`: launch facts move into the single `launches` record from the pending envelope
+    /// (highest precedence), the job-row snapshot, then session metadata (reconstructed from the
+    /// live role when present and marked); the duplicated columns go, plain non-launch outbox
+    /// envelopes and plain turns keep no launch (a branch reply preserves and pins its branch's
+    /// snapshot), askers reference only existing launches, an unreadable envelope is dropped, and
+    /// a re-run is a no-op.
+    #[tokio::test]
+    async fn launch_records_backfill_from_every_carrier_and_drop_the_copies() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = v0_10_0_store(
+            &crate::db::store_db_path(
+                &tmp.path().join("launches106"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            V0_10_0_CORE_SCHEMA,
+            V0_10_0_CORE_IDS,
+        )
+        .await;
+        let before_106: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id.parse::<u32>().is_ok_and(|id| id < 106))
+            .collect();
+        run_catalog(&conn, TargetDb::Core, &before_106)
+            .await
+            .expect("upgrade the store to entry 105");
+        conn.execute(
+            "INSERT INTO custom_roles (name, prompt, tools, behavior) \
+             VALUES ('briefer', 'the live prompt', '[\"edit\"]', 'continuous')",
+            (),
+        )
+        .await
+        .unwrap();
+        let branch = crate::address::AgentAddress::custom_role("briefer", Some("night")).id();
+        let asking = crate::address::AgentAddress::custom_role("writer", Some("dawn")).id();
+        let legacy_launch = |name: &str, identifier: &str, prompt: &str| {
+            serde_json::json!({
+                "role": "Custom",
+                "name": name,
+                "identifier": identifier,
+                "prompt": prompt,
+                "tools": ["edit"],
+                "agent_id": crate::address::AgentAddress::custom_role(name, Some(identifier)).id(),
+                "reply_to": null,
+                "chain": null,
+                "extract": null,
+            })
+        };
+        let asker_launch = legacy_launch("writer", "dawn", "asker prompt");
+        let mut branch_launch = legacy_launch("briefer", "night", "the launch prompt");
+        branch_launch["reply_to"] = serde_json::json!({
+            "launch": asker_launch.clone(),
+            "workspace": "asker_ws",
+        });
+        let envelope = |kind: &str,
+                        custom_role: serde_json::Value,
+                        extract: serde_json::Value,
+                        suppressed: bool| {
+            serde_json::json!({
+                "content": "brief it",
+                "workspace_name": "ws106",
+                "user_name": "admin",
+                "channel": "gui",
+                "kind": kind,
+                "role": "Custom",
+                "reply_target": null,
+                "pending_job_id": null,
+                "originating_workspace": null,
+                "custom_role": custom_role,
+                "reply_to_custom": null,
+                "urgent": false,
+                "extract": extract,
+                "suppressed": suppressed,
+            })
+        };
+        let asker_env = envelope("UserMessage", asker_launch, serde_json::Value::Null, false);
+        conn.execute(
+            "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
+             VALUES ('asker_env', ?1, ?2, '2025-12-31T00:00:00Z')",
+            params![asking.as_str(), asker_env.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        let launch_env = envelope(
+            "UserMessage",
+            branch_launch.clone(),
+            serde_json::Value::Null,
+            false,
+        );
+        conn.execute(
+            "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
+             VALUES ('launch_env', ?1, ?2, '2026-01-01T00:00:00Z')",
+            params![branch.as_str(), launch_env.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        // Legacy non-launch outbox envelopes embedded launch fields; they stay target-addressed
+        // outbox rows and never become launches.
+        let outbox_env = envelope(
+            "AnalyzeToolResult",
+            branch_launch,
+            serde_json::Value::Null,
+            false,
+        );
+        conn.execute(
+            "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
+             VALUES ('outbox_env', 'outbox_owner', ?1, '2026-01-01T00:00:00Z')",
+            params![outbox_env.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        let notify_env = envelope(
+            "CustomRoleNotify",
+            serde_json::Value::Null,
+            serde_json::json!({"type": "object"}),
+            true,
+        );
+        conn.execute(
+            "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
+             VALUES ('notify_env', 'notify_owner', ?1, '2026-01-01T00:00:00Z')",
+            params![notify_env.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        // A queued reply targeting a branch carries that branch's snapshot as its legacy
+        // `custom_role`; it must preserve that snapshot as a launch record and pin the reply to it.
+        let reply_branch = crate::address::AgentAddress::custom_role("replier", Some("night")).id();
+        let reply_snapshot = legacy_launch("replier", "night", "reply snapshot prompt");
+        let reply_env = envelope(
+            "CustomRoleNotify",
+            reply_snapshot,
+            serde_json::Value::Null,
+            false,
+        );
+        conn.execute(
+            "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
+             VALUES ('reply_env', ?1, ?2, '2026-01-01T00:00:00Z')",
+            params![reply_branch.as_str(), reply_env.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, message_count, channel, \
+             user_name, workspace_name, role, custom_role, custom_identifier) \
+             VALUES (?1, '2026-01-01T00:00:00Z', 1, 'gui', 'admin', 'ws106', 'custom', \
+             'replier', 'night')",
+            params![reply_branch.as_str()],
+        )
+        .await
+        .unwrap();
+        let reply_job_snapshot = legacy_launch("replier", "night", "job snapshot later");
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, \
+             custom_launch, suppressed) \
+             VALUES ('reply_job_snapshot', 'turn', 'launched', 'ws106', 'custom', \
+             '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', ?1, 0)",
+            params![reply_job_snapshot.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
+             VALUES ('bad_env', 'someone', '{not json', '2026-01-01T00:00:00Z')",
+            (),
+        )
+        .await
+        .unwrap();
+        let bad_job_snapshot =
+            legacy_launch("survivor", "kept", "job snapshot survives bad envelope");
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, \
+             custom_launch, suppressed) \
+             VALUES ('bad_env', 'turn', 'launched', 'ws106', 'custom', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?1, 0)",
+            params![bad_job_snapshot.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        // A pending-carried launch whose same-id turn job has only the extract/suppressed carrier:
+        // the session's stale reply_to must not overwrite the pending carrier's absent asker.
+        let noasker_branch =
+            crate::address::AgentAddress::custom_role("briefer", Some("dark")).id();
+        let noasker_env = envelope(
+            "UserMessage",
+            legacy_launch("briefer", "dark", "pending no asker"),
+            serde_json::Value::Null,
+            false,
+        );
+        conn.execute(
+            "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
+             VALUES ('noasker_env', ?1, ?2, '2026-01-01T00:00:00Z')",
+            params![noasker_branch.as_str(), noasker_env.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, \
+             suppressed) VALUES ('noasker_env', 'turn', 'launched', 'ws106', 'custom', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        let stale_reply = serde_json::json!({
+            "launch": legacy_launch("writer", "dawn", "stale session asker"),
+            "workspace": "stale_ws",
+        });
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, message_count, channel, \
+             user_name, workspace_name, role, custom_role, custom_identifier, reply_to) \
+             VALUES (?1, '2026-01-01T00:00:00Z', 1, 'gui', 'admin', 'ws106', 'custom', \
+             'briefer', 'dark', ?2)",
+            params![noasker_branch.as_str(), stale_reply.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        let ghost_launch = legacy_launch("ghost", "nowhere", "ghost prompt");
+        let mut round_launch = legacy_launch("briefer", "night", "the job snapshot prompt");
+        round_launch["reply_to"] = serde_json::json!({
+            "launch": ghost_launch,
+            "workspace": "ghost_ws",
+        });
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, \
+             custom_launch, suppressed) \
+             VALUES ('round_job', 'turn', 'launched', 'ws106', 'custom', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?1, 0)",
+            params![round_launch.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        let internal_launch = legacy_launch("briefer", "night", "internal round prompt");
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, \
+             custom_launch, suppressed) \
+             VALUES ('internal_round', 'research', 'launched', 'ws106', 'custom', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?1, 0)",
+            params![internal_launch.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        for (id, kind) in [("plain_turn", "turn"), ("plain_chain", "chain")] {
+            conn.execute(
+                "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at) \
+                 VALUES (?1, ?2, 'launched', 'ws106', 'custom', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![id, kind],
+            )
+            .await
+            .unwrap();
+        }
+        for (id, kind) in [("launch_env", "turn"), ("asker_env", "chain")] {
+            conn.execute(
+                "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at) \
+                 VALUES (?1, ?2, 'launched', 'ws106', 'custom', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![id, kind],
+            )
+            .await
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, message_count, channel, \
+             user_name, workspace_name, role, custom_role, custom_identifier) \
+             VALUES (?1, '2026-01-01T00:00:00Z', 1, 'gui', 'admin', 'ws106', 'custom', \
+             'briefer', 'night')",
+            params![branch.as_str()],
+        )
+        .await
+        .unwrap();
+        let reconstructed_branch =
+            crate::address::AgentAddress::custom_role("briefer", Some("old")).id();
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, message_count, channel, \
+             user_name, workspace_name, role, custom_role, custom_identifier) \
+             VALUES (?1, '2026-01-01T00:00:00Z', 1, 'gui', 'admin', 'ws106', 'custom', \
+             'briefer', 'old')",
+            params![reconstructed_branch.as_str()],
+        )
+        .await
+        .unwrap();
+        let deleted_branch =
+            crate::address::AgentAddress::custom_role("deleted", Some("erased")).id();
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, message_count, channel, \
+             user_name, workspace_name, role, custom_role, custom_identifier) \
+             VALUES (?1, '2026-01-01T00:00:00Z', 1, 'gui', 'admin', 'ws106', 'custom', \
+             'deleted', 'erased')",
+            params![deleted_branch.as_str()],
+        )
+        .await
+        .unwrap();
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("apply entry 106");
+
+        let launch = crate::launch_record::get(&conn, "launch_env")
+            .await
+            .unwrap()
+            .expect("the envelope's launch record");
+        assert_eq!(
+            launch.prompt, "the launch prompt",
+            "the envelope snapshot wins"
+        );
+        assert_eq!(launch.identifier.as_deref(), Some("night"));
+        let asker = launch.reply_to.as_deref().expect("the asker reference");
+        assert_eq!(asker.agent_id, asking);
+        assert_eq!(
+            asker.launch_id.as_deref(),
+            Some("asker_env"),
+            "an asker references the matching existing launch"
+        );
+        let asker_launch_record = crate::launch_record::get(&conn, "asker_env")
+            .await
+            .unwrap()
+            .expect("the asker's own launch record");
+        assert_eq!(asker_launch_record.prompt, "asker prompt");
+        let pending = conn
+            .query(
+                "SELECT target_agent_id, launch_id, envelope FROM pending_jobs WHERE id = 'launch_env'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pending[0].get::<String>(0).unwrap(),
+            "",
+            "launch rows keep no target copy"
+        );
+        assert_eq!(
+            pending[0].get::<Option<String>>(1).unwrap().as_deref(),
+            Some("launch_env")
+        );
+        let stored_envelope: serde_json::Value =
+            serde_json::from_str(&pending[0].get::<String>(2).unwrap()).unwrap();
+        assert!(stored_envelope.get("custom_role").is_none());
+        assert!(stored_envelope.get("extract").is_none());
+        assert!(stored_envelope.get("suppressed").is_none());
+        assert_eq!(stored_envelope["launch_id"], "launch_env");
+        let dropped = conn
+            .query("SELECT 1 FROM pending_jobs WHERE id = 'bad_env'", ())
+            .await
+            .unwrap();
+        assert!(
+            dropped.is_empty(),
+            "an unreadable envelope is dropped, not boot-fatal"
+        );
+        let survivor = crate::launch_record::get(&conn, "bad_env")
+            .await
+            .unwrap()
+            .expect("the decodable job-row snapshot survives an unreadable pending envelope");
+        assert_eq!(survivor.prompt, "job snapshot survives bad envelope");
+        assert_eq!(survivor.name, "survivor");
+        let noasker = crate::launch_record::get(&conn, "noasker_env")
+            .await
+            .unwrap()
+            .expect("the pending-carried launch");
+        assert!(
+            noasker.reply_to.is_none(),
+            "a pending-carried launch never inherits a stale session asker"
+        );
+
+        for (id, target) in [
+            ("outbox_env", "outbox_owner"),
+            ("notify_env", "notify_owner"),
+        ] {
+            let row = conn
+                .query(
+                    "SELECT target_agent_id, launch_id, envelope FROM pending_jobs WHERE id = ?1",
+                    params![id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row[0].get::<String>(0).unwrap(), target);
+            assert_eq!(
+                row[0].get::<Option<String>>(1).unwrap(),
+                None,
+                "a non-launch outbox envelope stays launch-less"
+            );
+            let stored: crate::agent::message_router::AgentJob =
+                serde_json::from_str(&row[0].get::<String>(2).unwrap())
+                    .expect("rewritten to the pure outbox envelope");
+            assert!(stored.launch_id.is_none());
+            assert!(
+                crate::launch_record::get(&conn, id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "no launch is fabricated for a non-launch outbox envelope"
+            );
+        }
+
+        let reply_row = conn
+            .query(
+                "SELECT target_agent_id, launch_id, pinned_launch_id, envelope \
+                 FROM pending_jobs WHERE id = 'reply_env'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reply_row[0].get::<String>(0).unwrap(),
+            reply_branch,
+            "a branch reply keeps its own target"
+        );
+        assert_eq!(
+            reply_row[0].get::<Option<String>>(1).unwrap(),
+            None,
+            "a branch reply is not a launch outbox row"
+        );
+        let pinned = reply_row[0]
+            .get::<Option<String>>(2)
+            .unwrap()
+            .expect("the branch reply pins its branch's launch");
+        let reply_stored: crate::agent::message_router::AgentJob =
+            serde_json::from_str(&reply_row[0].get::<String>(3).unwrap())
+                .expect("rewritten branch reply envelope");
+        assert_eq!(reply_stored.launch_id.as_deref(), Some(pinned.as_str()));
+        assert!(!reply_stored.launch_own);
+        let reply_launch = crate::launch_record::get(&conn, &pinned)
+            .await
+            .unwrap()
+            .expect("the snapshot preserved from the queued branch reply");
+        assert_eq!(reply_launch.prompt, "reply snapshot prompt");
+        assert_eq!(reply_launch.name, "replier");
+        assert_eq!(reply_launch.identifier.as_deref(), Some("night"));
+        assert_eq!(reply_launch.agent_id, reply_branch);
+        assert!(!reply_launch.reconstructed);
+        let reply_ptr = conn
+            .query(
+                "SELECT launch_id FROM session_metadata WHERE agent_id = ?1",
+                params![reply_branch.as_str()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reply_ptr[0].get::<Option<String>>(0).unwrap().as_deref(),
+            Some(pinned.as_str()),
+            "the queued reply snapshot outranks a later job-row snapshot"
+        );
+
+        let round = crate::launch_record::get(&conn, "round_job")
+            .await
+            .unwrap()
+            .expect("the job snapshot's launch record");
+        assert_eq!(round.prompt, "the job snapshot prompt");
+        let ghost = round.reply_to.as_deref().expect("the preserved asker");
+        assert_eq!(
+            ghost.launch_id, None,
+            "an unmatched asker gets no ghost launch"
+        );
+        assert_eq!(ghost.workspace, "ghost_ws");
+        let ghost_rows = conn
+            .query("SELECT id FROM launches WHERE prompt = 'ghost prompt'", ())
+            .await
+            .unwrap();
+        assert!(
+            ghost_rows.is_empty(),
+            "mapping an asker never inserts a launch record"
+        );
+        for (id, expected) in [
+            ("round_job", Some("round_job")),
+            ("internal_round", None),
+            ("launch_env", Some("launch_env")),
+            ("asker_env", Some("asker_env")),
+            ("plain_turn", None),
+            ("plain_chain", None),
+        ] {
+            let row = conn
+                .query("SELECT launch_id FROM jobs WHERE id = ?1", params![id])
+                .await
+                .unwrap();
+            assert_eq!(
+                row[0].get::<Option<String>>(0).unwrap().as_deref(),
+                expected,
+                "job {id} launch link"
+            );
+        }
+        for id in ["plain_turn", "plain_chain", "internal_round"] {
+            assert!(
+                crate::launch_record::get(&conn, id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "a plain {id} row gets no fabricated launch record"
+            );
+        }
+
+        let branch_ptr = conn
+            .query(
+                "SELECT launch_id FROM session_metadata WHERE agent_id = ?1",
+                params![branch.as_str()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            branch_ptr[0].get::<Option<String>>(0).unwrap().as_deref(),
+            Some("launch_env"),
+            "the envelope's launch outranks a later job-row snapshot"
+        );
+        let rebuilt_ptr = conn
+            .query(
+                "SELECT launch_id FROM session_metadata WHERE agent_id = ?1",
+                params![reconstructed_branch.as_str()],
+            )
+            .await
+            .unwrap();
+        let rebuilt_id = rebuilt_ptr[0]
+            .get::<Option<String>>(0)
+            .unwrap()
+            .expect("the reconstructed launch");
+        let rebuilt = crate::launch_record::get(&conn, &rebuilt_id)
+            .await
+            .unwrap()
+            .expect("the reconstructed record");
+        assert_eq!(
+            rebuilt.prompt, "the live prompt",
+            "reconstructed from the live role"
+        );
+        assert_eq!(rebuilt.tools, vec!["edit".to_string()]);
+        assert!(
+            rebuilt.reconstructed,
+            "marked as reconstructed, never a true snapshot"
+        );
+        let deleted_ptr = conn
+            .query(
+                "SELECT launch_id FROM session_metadata WHERE agent_id = ?1",
+                params![deleted_branch.as_str()],
+            )
+            .await
+            .unwrap();
+        let deleted_id = deleted_ptr[0]
+            .get::<Option<String>>(0)
+            .unwrap()
+            .expect("a deleted live role still reconstructs");
+        let deleted = crate::launch_record::get(&conn, &deleted_id)
+            .await
+            .unwrap()
+            .expect("the deleted-role record");
+        assert_eq!(deleted.name, "deleted");
+        assert_eq!(deleted.identifier.as_deref(), Some("erased"));
+        assert!(deleted.prompt.is_empty());
+        assert!(deleted.tools.is_empty());
+        assert!(
+            !deleted.reconstructed,
+            "no live role definition existed to reconstruct"
+        );
+
+        for (table, column) in [
+            ("jobs", "custom_launch"),
+            ("jobs", "extract"),
+            ("jobs", "suppressed"),
+            ("session_metadata", "custom_role"),
+            ("session_metadata", "custom_identifier"),
+            ("session_metadata", "reply_to"),
+            ("session_metadata", "extract"),
+        ] {
+            assert!(
+                !column_exists(&conn, table, column).await.unwrap(),
+                "{table}.{column} is dropped"
+            );
+        }
+        let launch_rows = conn
+            .query("SELECT id FROM launches", ())
+            .await
+            .unwrap()
+            .len();
+        run_add_launch_records(&conn)
+            .await
+            .expect("a re-run is a no-op");
+        assert_eq!(
+            conn.query("SELECT id FROM launches", ())
+                .await
+                .unwrap()
+                .len(),
+            launch_rows,
+            "re-running the migration duplicates nothing"
+        );
+        let fresh = crate::db::open_consolidated_store(&tmp.path().join("fresh106"))
+            .await
+            .expect("fresh store");
+        for table in ["launches", "jobs", "pending_jobs", "session_metadata"] {
+            assert_eq!(
+                column_shapes(&conn, table).await,
+                column_shapes(&fresh, table).await,
+                "the upgraded {table} shape equals a fresh store's"
+            );
+        }
+    }
+
+    /// Entry `106` after a crashed drop that already removed `jobs.custom_launch` while
+    /// `extract`/`suppressed` remain: a re-run still reconstructs the launch from the surviving
+    /// carrier instead of skipping every job row.
+    #[tokio::test]
+    async fn launch_records_rerun_after_partial_drop_backfills_from_extract_and_suppressed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = v0_10_0_store(
+            &crate::db::store_db_path(
+                &tmp.path().join("launches106_partial"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            V0_10_0_CORE_SCHEMA,
+            V0_10_0_CORE_IDS,
+        )
+        .await;
+        let before_106: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id.parse::<u32>().is_ok_and(|id| id < 106))
+            .collect();
+        run_catalog(&conn, TargetDb::Core, &before_106)
+            .await
+            .expect("upgrade the store to entry 105");
+        let legacy = serde_json::json!({
+            "role": "Custom",
+            "name": "extract_role",
+            "identifier": "x",
+            "prompt": "a dropped snapshot",
+            "tools": ["edit"],
+            "agent_id": crate::address::AgentAddress::custom_role("extract_role", Some("x")).id(),
+            "reply_to": null,
+            "chain": null,
+            "extract": null,
+        });
+        let extract = serde_json::json!({"type": "object"});
+        let extract_agent = crate::address::AgentAddress::worker_branch("extract_branch").id();
+        let suppressed_agent =
+            crate::address::AgentAddress::worker_branch("suppressed_branch").id();
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, \
+             target_agent_id, custom_launch, extract, suppressed) \
+             VALUES ('extract_job', 'turn', 'launched', 'ws106', 'custom', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?1, ?2, ?3, 0)",
+            params![
+                extract_agent.as_str(),
+                legacy.to_string().as_str(),
+                extract.to_string().as_str()
+            ],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, \
+             target_agent_id, custom_launch, suppressed) \
+             VALUES ('suppressed_job', 'turn', 'launched', 'ws106', 'custom', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?1, ?2, 1)",
+            params![suppressed_agent.as_str(), legacy.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        let worker_branch = crate::address::AgentAddress::worker_branch("erased_branch").id();
+        let reply_to = serde_json::json!({
+            "launch": legacy,
+            "workspace": "asker_ws",
+        });
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, message_count, channel, \
+             user_name, workspace_name, role, custom_role, custom_identifier, reply_to, extract) \
+             VALUES (?1, '2026-01-01T00:00:00Z', 1, 'gui', 'admin', 'ws106', 'worker', \
+             NULL, 'erased_branch', ?2, ?3)",
+            params![
+                worker_branch.as_str(),
+                reply_to.to_string().as_str(),
+                extract.to_string().as_str()
+            ],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO custom_roles (name, prompt, tools, behavior) \
+             VALUES ('extract_role', 'a dropped snapshot', '[\"edit\"]', 'continuous')",
+            (),
+        )
+        .await
+        .unwrap();
+        let partial_custom =
+            crate::address::AgentAddress::custom_role("extract_role", Some("x")).id();
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, message_count, channel, \
+             user_name, workspace_name, role, custom_role, custom_identifier, reply_to, extract) \
+             VALUES (?1, '2026-01-01T00:00:00Z', 1, 'gui', 'admin', 'ws106', 'custom', \
+             'extract_role', 'x', NULL, ?2)",
+            params![partial_custom.as_str(), extract.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, \
+             target_agent_id, extract, suppressed) \
+             VALUES ('custom_extract_job', 'turn', 'launched', 'ws106', 'custom', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?1, ?2, 0)",
+            params![partial_custom.as_str(), extract.to_string().as_str()],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, \
+             custom_launch, suppressed) \
+             VALUES ('suppressed_chain', 'chain', 'launched', 'ws106', 'assistant', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        drop_column_if_exists(&conn, "jobs", "custom_launch")
+            .await
+            .unwrap();
+        drop_column_if_exists(&conn, "session_metadata", "custom_role")
+            .await
+            .unwrap();
+        assert!(!column_exists(&conn, "jobs", "custom_launch").await.unwrap());
+        assert!(column_exists(&conn, "jobs", "extract").await.unwrap());
+        assert!(column_exists(&conn, "jobs", "suppressed").await.unwrap());
+        assert!(
+            !column_exists(&conn, "session_metadata", "custom_role")
+                .await
+                .unwrap()
+        );
+        assert!(
+            column_exists(&conn, "session_metadata", "custom_identifier")
+                .await
+                .unwrap()
+        );
+        assert!(
+            column_exists(&conn, "session_metadata", "reply_to")
+                .await
+                .unwrap()
+        );
+        assert!(
+            column_exists(&conn, "session_metadata", "extract")
+                .await
+                .unwrap()
+        );
+
+        run_add_launch_records(&conn)
+            .await
+            .expect("entry 106 re-run finishes the backfill");
+
+        let extract_launch = crate::launch_record::get(&conn, "extract_job")
+            .await
+            .unwrap()
+            .expect("backfilled from the extract carrier");
+        assert!(
+            !extract_launch.reconstructed,
+            "the extract fallback did not reconstruct a role definition"
+        );
+        assert!(extract_launch.extract.is_some());
+        assert!(!extract_launch.suppressed);
+        assert_eq!(extract_launch.agent_id, extract_agent);
+        let suppressed_launch = crate::launch_record::get(&conn, "suppressed_job")
+            .await
+            .unwrap()
+            .expect("backfilled from the suppressed carrier");
+        assert!(
+            !suppressed_launch.reconstructed,
+            "the suppressed fallback did not reconstruct a role definition"
+        );
+        assert!(suppressed_launch.suppressed);
+        assert!(suppressed_launch.extract.is_none());
+        assert_eq!(suppressed_launch.agent_id, suppressed_agent);
+        let custom_extract_launch = crate::launch_record::get(&conn, "custom_extract_job")
+            .await
+            .unwrap()
+            .expect("backfilled from the custom-role job carrier");
+        assert_eq!(custom_extract_launch.name, "extract_role");
+        assert_eq!(custom_extract_launch.prompt, "a dropped snapshot");
+        assert_eq!(custom_extract_launch.tools, vec!["edit".to_string()]);
+        assert!(
+            custom_extract_launch.reconstructed,
+            "the custom-role definition came from the live role"
+        );
+        for id in ["extract_job", "suppressed_job"] {
+            let row = conn
+                .query("SELECT launch_id FROM jobs WHERE id = ?1", params![id])
+                .await
+                .unwrap();
+            assert_eq!(
+                row[0].get::<Option<String>>(0).unwrap().as_deref(),
+                Some(id)
+            );
+        }
+        let worker_ptr = conn
+            .query(
+                "SELECT launch_id FROM session_metadata WHERE agent_id = ?1",
+                params![worker_branch.as_str()],
+            )
+            .await
+            .unwrap();
+        let worker_launch_id = worker_ptr[0]
+            .get::<Option<String>>(0)
+            .unwrap()
+            .expect("a worker branch reconstructs without custom_role");
+        let worker_launch = crate::launch_record::get(&conn, &worker_launch_id)
+            .await
+            .unwrap()
+            .expect("the reconstructed worker launch");
+        assert_eq!(worker_launch.role, crate::Role::Worker);
+        assert_eq!(worker_launch.identifier.as_deref(), Some("erased_branch"));
+        assert!(worker_launch.extract.is_some());
+        assert!(
+            !worker_launch.reconstructed,
+            "a worker branch has no live custom role definition to reconstruct"
+        );
+        let worker_asker = worker_launch
+            .reply_to
+            .as_deref()
+            .expect("the reply_to column was backfilled");
+        assert_eq!(worker_asker.workspace, "asker_ws");
+        let custom_ptr = conn
+            .query(
+                "SELECT launch_id FROM session_metadata WHERE agent_id = ?1",
+                params![partial_custom.as_str()],
+            )
+            .await
+            .unwrap();
+        let custom_launch_id = custom_ptr[0]
+            .get::<Option<String>>(0)
+            .unwrap()
+            .expect("a custom-role branch reconstructs without custom_role");
+        let custom_launch = crate::launch_record::get(&conn, &custom_launch_id)
+            .await
+            .unwrap()
+            .expect("the reconstructed custom launch");
+        assert_eq!(custom_launch.role, crate::Role::Custom);
+        assert_eq!(custom_launch.name, "extract_role");
+        assert_eq!(custom_launch.identifier.as_deref(), Some("x"));
+        assert_eq!(custom_launch.prompt, "a dropped snapshot");
+        assert_eq!(custom_launch.tools, vec!["edit".to_string()]);
+        assert!(custom_launch.extract.is_some());
+        assert!(custom_launch.reconstructed);
+        assert_eq!(
+            worker_asker.launch_id.as_deref(),
+            Some(custom_launch_id.as_str()),
+            "an asker resolves against a launch backfilled from a later carrier"
+        );
+        let custom_worker_rows = conn
+            .query(
+                "SELECT id FROM launches WHERE agent_id = ?1 AND role = 'worker'",
+                params![partial_custom.as_str()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            custom_worker_rows.is_empty(),
+            "a partial drop never misclassifies a custom branch as a worker branch"
+        );
+        assert!(
+            crate::launch_record::get(&conn, "suppressed_chain")
+                .await
+                .unwrap()
+                .is_none(),
+            "a suppressed legacy chain record is not a launch"
+        );
+        for (table, column) in [
+            ("jobs", "custom_launch"),
+            ("jobs", "extract"),
+            ("jobs", "suppressed"),
+            ("session_metadata", "custom_role"),
+            ("session_metadata", "custom_identifier"),
+            ("session_metadata", "reply_to"),
+            ("session_metadata", "extract"),
+        ] {
+            assert!(
+                !column_exists(&conn, table, column).await.unwrap(),
+                "{table}.{column} is dropped"
+            );
+        }
+        let launch_rows = conn
+            .query("SELECT id FROM launches", ())
+            .await
+            .unwrap()
+            .len();
+        run_add_launch_records(&conn)
+            .await
+            .expect("a further re-run is a no-op");
+        assert_eq!(
+            conn.query("SELECT id FROM launches", ())
+                .await
+                .unwrap()
+                .len(),
+            launch_rows
         );
     }
 }

@@ -12,7 +12,7 @@
 //!
 //! A call that would start a worker or a custom role first refuses a frozen workspace.
 
-use crate::{Role, Workspace};
+use crate::{Asker, Role, Workspace};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -276,6 +276,7 @@ fn stage_asker(caller_role: Role) -> Option<crate::Launch> {
         return None;
     }
     Some(crate::Launch {
+        id: None,
         role: caller_role,
         name: String::new(),
         identifier: None,
@@ -285,6 +286,11 @@ fn stage_asker(caller_role: Role) -> Option<crate::Launch> {
         reply_to: None,
         chain: None,
         extract: None,
+        workspace_name: String::new(),
+        user_name: String::new(),
+        channel: String::new(),
+        suppressed: false,
+        reconstructed: false,
     })
 }
 
@@ -655,10 +661,7 @@ impl SendTool {
                     project.name.clone(),
                     user_name,
                     &address.id(),
-                    asker.map(|launch| crate::agent::message_router::Asker {
-                        launch,
-                        workspace: ws.name.clone(),
-                    }),
+                    asker.map(|launch| Asker::of(&launch, ws.name.clone())),
                     extract.clone(),
                     Self::answered_for(),
                     suppressed,
@@ -679,12 +682,8 @@ impl SendTool {
                 let workspace =
                     crate::launch::launch_workspace(self.optional(&args, Argument::Place)?).await?;
                 // The answer returns to the agent that launched this role.
-                let asker = crate::agent::tool_delegation_launch().map(|launch| {
-                    crate::agent::message_router::Asker {
-                        launch,
-                        workspace: ws.name.clone(),
-                    }
-                });
+                let asker = crate::agent::tool_delegation_launch()
+                    .map(|launch| Asker::of(&launch, ws.name.clone()));
                 crate::launch::custom_role(
                     name,
                     message,
@@ -1018,24 +1017,41 @@ mod tests {
         // The work itself still goes: suppression is about the answer, never the message.
         let handed = role_spy.next_job().await;
         assert_eq!(handed.content, "do it quietly");
+        let handed_launch_id = handed
+            .launch_id
+            .clone()
+            .expect("the envelope points at its launch");
+        let handed_launch =
+            crate::launch_record::get(&crate::session::store().conn, &handed_launch_id)
+                .await
+                .expect("read the launch record")
+                .expect("the launch record stands");
         assert!(
-            handed.suppressed,
+            handed_launch.suppressed,
             "the envelope carries the caller's choice into the run"
         );
         // Nothing is delivered back, and the record carries the choice.
         assistant_spy.assert_nothing_routed();
         let id = ack_job_id(&ack).expect("the acknowledgement names its record");
-        let suppressed = crate::session::store()
-            .conn
+        let conn = &crate::session::store().conn;
+        let job_launch_id = conn
             .query_optional(
-                "SELECT suppressed FROM jobs WHERE id = ?1",
+                "SELECT launch_id FROM jobs WHERE id = ?1",
                 crate::db::params![id.as_str()],
-                |row| row.get::<i64>(0),
+                |row| row.get::<Option<String>>(0),
             )
             .await
             .expect("read the record row")
-            .expect("a record stands under the printed id");
-        assert_eq!(suppressed, 1, "the record keeps the caller's choice");
+            .expect("a record stands under the printed id")
+            .expect("the record points at its launch");
+        let recorded_launch = crate::launch_record::get(conn, &job_launch_id)
+            .await
+            .expect("read the record's launch")
+            .expect("the launch record stands");
+        assert!(
+            recorded_launch.suppressed,
+            "the record keeps the caller's choice"
+        );
 
         // Leave the shared store as the harness found it: only the rows this test created.
         for row in crate::jobs::list_pending_jobs(&crate::session::store().conn)
@@ -1199,9 +1215,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            pending
-                .iter()
-                .any(|p| p.target_agent_id == target && p.envelope.contains("delegated work")),
+            pending_matches(&target, "delegated work").await,
             "durable envelope copy expected in pending_jobs"
         );
 
@@ -1220,6 +1234,34 @@ mod tests {
                     .expect("delete this test's own envelope");
             }
         }
+    }
+
+    async fn pending_matches(target: &str, needle: &str) -> bool {
+        let conn = &crate::session::store().conn;
+        let rows = crate::jobs::list_pending_jobs(conn).await.unwrap();
+        for row in rows {
+            let Ok(envelope) =
+                serde_json::from_str::<crate::agent::message_router::AgentJob>(&row.envelope)
+            else {
+                continue;
+            };
+            if !envelope.content.contains(needle) {
+                continue;
+            }
+            if row.target_agent_id == target {
+                return true;
+            }
+            let Some(launch_id) = row.launch_id.as_deref() else {
+                continue;
+            };
+            let Ok(Some(launch)) = crate::launch_record::get(conn, launch_id).await else {
+                continue;
+            };
+            if launch.agent_id == target {
+                return true;
+            }
+        }
+        false
     }
 
     async fn chat_history_rows(workspace: &str) -> i64 {
@@ -1304,13 +1346,8 @@ mod tests {
         );
 
         // Durable before the call's own acknowledgement: a restart replays it.
-        let pending = crate::jobs::list_pending_jobs(&crate::session::store().conn)
-            .await
-            .unwrap();
         assert!(
-            pending.iter().any(|row| {
-                row.target_agent_id == guest_target && row.envelope.contains("water the plants")
-            }),
+            pending_matches(&guest_target, "water the plants").await,
             "the handover must be durable"
         );
 

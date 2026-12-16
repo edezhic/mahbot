@@ -22,6 +22,8 @@ pub(crate) mod custom_role;
 pub mod jobs;
 // Branch lifecycle for custom roles and worker branches.
 pub(crate) mod launch;
+// The durable launch record (`launches` table): the single home of a launch's facts.
+pub(crate) mod launch_record;
 // The `dispatch` extract schema: the answer returns as JSON matching it.
 pub(crate) mod extract;
 // `mahbot ask`: one conversation, one answer, from the command line.
@@ -511,13 +513,54 @@ pub enum Role {
     Custom,
 }
 
-/// A launch: one continuable branch of a custom role, or a worker branch. It carries the role's
-/// authorial definition as it stood at launch, so a later edit takes effect on the next launch. A
-/// field this build does not know makes the envelope unreadable rather than silently dropped.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The conversation that asked for a launch's answer: a reference to the asking launch or
+/// conversation, never a nested copy of its launch snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Asker {
+    /// Durable id of the asking branch's launch record, when the asker is a launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<String>,
+    /// The asking conversation's address.
+    pub agent_id: String,
+    /// The role the asking conversation runs as.
+    pub role: Role,
+    /// The custom role name when the asker is a custom-role branch.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The named branch identifier, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    /// The folder the asking conversation works in.
+    pub workspace: String,
+}
+
+impl Asker {
+    /// The reference to `launch` as an asker working in `workspace`.
+    #[must_use]
+    pub(crate) fn of(launch: &Launch, workspace: impl Into<String>) -> Self {
+        Self {
+            launch_id: launch.id.clone(),
+            agent_id: launch.agent_id.clone(),
+            role: launch.role,
+            name: launch.name.clone(),
+            identifier: launch.identifier.clone(),
+            workspace: workspace.into(),
+        }
+    }
+}
+
+/// One durable launch: a dispatch's facts as they stood at launch. The `launches` table
+/// ([`crate::launch_record`]) is its single home — no pending envelope, job row or session
+/// metadata keeps a copy. The role's definition is the snapshot here, so a later edit takes effect
+/// only on the next launch.
+#[derive(Debug, Clone)]
 pub struct Launch {
-    /// `custom` for an administrator-defined role, `worker` for a worker branch.
+    /// The durable record id (`launches.id`); `None` for an in-memory role snapshot that is not a
+    /// durable launch (a staffed stage or a not-yet-handed-over launch).
+    pub id: Option<String>,
+    /// `custom` for an administrator-defined role, `worker` for a worker branch, or the built-in
+    /// role of a plain dispatch.
     pub role: Role,
     pub name: String,
     /// The branch this launch continues; `None` for the record's default branch or a one-off run.
@@ -527,20 +570,40 @@ pub struct Launch {
     /// The chosen subset of the admin Assistant's tools and custom-tool scripts
     /// (`custom:<script>`), taken at launch.
     pub tools: Vec<String>,
-    /// The resolved session/branch address (`role_{name}:{id}`, `rolerun_{name}:{suffix}` or
-    /// `worker_{branch}`).
+    /// The destination address (`role_{name}:{id}`, `rolerun_{name}:{suffix}`, `worker_{branch}` or
+    /// a built-in session address).
     pub agent_id: String,
-    /// The conversation that asked for this work, so the report returns there instead of the
-    /// admin's Assistant. Boxed because the asker itself holds a [`crate::Launch`].
-    pub reply_to: Option<Box<crate::agent::message_router::Asker>>,
+    /// Who receives the answer, as a reference to the asking launch or conversation.
+    pub reply_to: Option<Box<Asker>>,
     /// The chain this launch is a step of: the remaining steps and the final recipient, so a
     /// restart resumes it. `None` for an ordinary launch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<Box<crate::launch::Chain>>,
-    /// The JSON schema this launch's answer must come back as ([`crate::extract`]); it also rides
-    /// `session_metadata.extract`, so a resumed turn still knows what was asked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The JSON schema this launch's answer must come back as ([`crate::extract`]); cleared once
+    /// its answer is delivered.
     pub extract: Option<crate::extract::Extract>,
+    /// Context at launch, recorded with the snapshot for the role.
+    pub workspace_name: String,
+    pub user_name: String,
+    pub channel: String,
+    /// Delivered nowhere: no notice, no turn, no failure.
+    pub suppressed: bool,
+    /// The role definition was reconstructed by the migration from the live custom role rather
+    /// than captured at launch (never set for a worker branch or when no live role existed). The
+    /// record still behaves as a snapshot at runtime.
+    pub reconstructed: bool,
+}
+
+impl Launch {
+    /// A delegation's view of this launch: the step's chain, extract schema and suppression stay
+    /// with the launch itself.
+    #[must_use]
+    pub(crate) fn delegation_snapshot(&self) -> Self {
+        let mut launch = self.clone();
+        launch.chain = None;
+        launch.extract = None;
+        launch.suppressed = false;
+        launch
+    }
 }
 
 impl Role {

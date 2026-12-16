@@ -179,18 +179,20 @@ pub(crate) async fn delete(name: &str, stage_notice: &str) -> Result<()> {
         }
     };
     // A deleted role's branches are never resumed — they have no prompt or tool set left — so stop
-    // each one now; a failed stop must not skip the owner notice.
-    let branches = match crate::session::store().custom_role_sessions(name).await {
-        Ok(branches) => branches,
-        Err(e) => {
-            tracing::warn!(
-                role = %name,
-                error = %e,
-                "Failed to list a deleted custom role's branches — continuing without stops"
-            );
-            Vec::new()
-        }
-    };
+    // each one now, found through the launch records so a branch whose first turn never completed
+    // is stopped too; a failed stop must not skip the owner notice.
+    let branches =
+        match crate::launch_record::branches_of_role(&crate::session::store().conn, name).await {
+            Ok(branches) => branches,
+            Err(e) => {
+                tracing::warn!(
+                    role = %name,
+                    error = %e,
+                    "Failed to list a deleted custom role's branches — continuing without stops"
+                );
+                Vec::new()
+            }
+        };
     for agent_id in &branches {
         if let Err(e) = crate::launch::stop(agent_id).await {
             tracing::warn!(
@@ -397,6 +399,31 @@ async fn available_scripts(tools: &[String], held: &[String]) -> Result<Vec<Stri
 mod tests {
     use super::*;
 
+    fn custom_launch(
+        id: &str,
+        name: &str,
+        identifier: Option<&str>,
+        agent_id: &str,
+    ) -> crate::Launch {
+        crate::Launch {
+            id: Some(id.to_string()),
+            role: crate::Role::Custom,
+            name: name.to_string(),
+            identifier: identifier.map(str::to_string),
+            prompt: String::new(),
+            tools: Vec::new(),
+            agent_id: agent_id.to_string(),
+            reply_to: None,
+            chain: None,
+            extract: None,
+            workspace_name: "test_ws".to_string(),
+            user_name: crate::users::ADMIN_USER_NAME.to_string(),
+            channel: "gui".to_string(),
+            suppressed: false,
+            reconstructed: false,
+        }
+    }
+
     #[test]
     fn validate_name_accepts_a_good_name_and_rejects_the_rest() {
         assert!(validate_name("briefer").is_ok());
@@ -426,22 +453,44 @@ mod tests {
     /// the branch grammar. Every word pair but one is taken, half as a worker branch and half as a
     /// named role branch, so the only name a generation may return is the free one.
     #[tokio::test]
-    #[serial_test::serial(transient_purge)]
+    #[serial_test::serial(transient_purge, handover_records)]
     async fn a_generated_branch_name_never_lands_on_an_existing_branch() {
         crate::util::test::init_test_stores().await;
+        let conn = &crate::session::store().conn;
         let space = BRANCH_ADJECTIVES.len() * BRANCH_NOUNS.len();
         let free = word_pair(space - 1);
         for n in 0..space - 1 {
             let pair = word_pair(n);
-            let agent_id = if n % 2 == 0 {
-                crate::address::AgentAddress::worker_branch(pair.clone()).id()
-            } else {
-                crate::address::AgentAddress::custom_role("namer", Some(&pair)).id()
-            };
-            crate::session::store()
-                .set_branch(&agent_id, None, Some(&pair), None, None)
+            if n % 2 == 0 {
+                let agent_id = crate::address::AgentAddress::worker_branch(pair).id();
+                conn.execute(
+                    "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
+                     VALUES (?1, ?2, 0) ON CONFLICT(agent_id) DO NOTHING",
+                    crate::db::params![agent_id, crate::db::now()],
+                )
                 .await
-                .expect("seed a taken branch name");
+                .expect("seed a taken worker branch name");
+            } else {
+                let agent_id = crate::address::AgentAddress::custom_role("namer", Some(&pair)).id();
+                let launch = custom_launch(
+                    &format!("namer_launch_{n}"),
+                    "namer",
+                    Some(&pair),
+                    &agent_id,
+                );
+                let tx = conn.begin_tx().await.expect("begin a branch launch seed");
+                crate::launch_record::save_tx(&tx, &launch)
+                    .await
+                    .expect("seed the branch's launch record");
+                crate::launch_record::set_session_launch_tx(
+                    &tx,
+                    &agent_id,
+                    launch.id.as_deref().expect("launch id"),
+                )
+                .await
+                .expect("point the branch session at its launch");
+                tx.commit().await.expect("commit a branch launch seed");
+            }
         }
 
         let generated = generated_branch_name()
@@ -458,7 +507,7 @@ mod tests {
     /// An explicit name is validated with the same grammar and used as it is; no name at all — or a
     /// blank one — is a generated one.
     #[tokio::test]
-    #[serial_test::serial(transient_purge)]
+    #[serial_test::serial(transient_purge, handover_records)]
     async fn an_explicit_branch_name_is_validated_and_a_missing_one_generated() {
         crate::util::test::init_test_stores().await;
         assert_eq!(
@@ -479,56 +528,152 @@ mod tests {
 
     /// The recovery paths read the stop: the persisted mark and no deferred envelopes.
     #[tokio::test]
+    #[serial_test::serial(transient_purge, handover_records)]
     async fn stop_marks_the_branch_and_drops_its_deferred_envelopes() {
         crate::util::test::init_test_stores().await;
-        let branch = crate::address::AgentAddress::custom_role("stopper", Some("night")).id();
-        crate::util::test::seed_session_row(
-            &crate::session::store().conn,
-            &branch,
-            crate::Role::Custom.as_str(),
-            "work on it",
+        let conn = &crate::session::store().conn;
+        let suffix = crate::generate_suffix();
+        let branch = crate::address::AgentAddress::custom_role("stopper", Some(&suffix)).id();
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
+             VALUES (?1, ?2, 0) ON CONFLICT(agent_id) DO NOTHING",
+            crate::db::params![branch.as_str(), crate::db::now()],
         )
-        .await;
-        let job = crate::agent::message_router::AgentJob {
-            content: "a late result".to_string(),
-            workspace_name: crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME),
-            user_name: crate::users::ADMIN_USER_NAME.to_string(),
-            channel: "gui".to_string(),
-            kind: crate::agent::message_router::MessageKind::AnalyzeToolResult,
-            role: crate::Role::Custom,
-            reply_target: None,
-            pending_job_id: None,
-            pause_notice_id: None,
-            originating_workspace: None,
-            custom_role: Some(crate::Launch {
-                role: crate::Role::Custom,
-                name: "stopper".to_string(),
-                identifier: Some("night".to_string()),
-                prompt: "prompt".to_string(),
-                tools: Vec::new(),
-                agent_id: branch.clone(),
-                reply_to: None,
-                chain: None,
-                extract: None,
-            }),
-            reply_to_custom: None,
-            urgent: false,
-            extract: None,
-            suppressed: false,
-        };
-        crate::agent::message_router::persist_pending(&job, "stop_marker_pending".to_string())
-            .await
-            .unwrap();
+        .await
+        .unwrap();
+        let job = crate::agent::message_router::AgentJob::new(
+            "a late result",
+            crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME),
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            crate::agent::message_router::MessageKind::AnalyzeToolResult,
+            crate::Role::Custom,
+        );
+        let pending_id = format!("stop_marker_pending_{suffix}");
+        conn.execute(
+            "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at, launch_id) \
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+            crate::db::params![
+                pending_id.as_str(),
+                branch.as_str(),
+                serde_json::to_string(&job).unwrap(),
+                crate::db::now()
+            ],
+        )
+        .await
+        .unwrap();
 
         crate::launch::stop(&branch).await.unwrap();
 
         assert!(crate::session::store().get_launch_stopped(&branch).await);
-        let left = crate::jobs::list_pending_jobs(&crate::session::store().conn)
+        let left = crate::jobs::list_pending_jobs(conn).await.unwrap();
+        assert!(
+            !left.iter().any(|row| row.id == pending_id),
+            "a stopped launch's deferred envelopes are dropped"
+        );
+    }
+
+    /// Deleting a role stops every branch its launch records name — including one whose first turn
+    /// never completed and so has no session conversation yet.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn deleting_a_role_stops_branches_found_through_launch_records() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let suffix = crate::generate_suffix();
+        let name = format!("gone{suffix}");
+        create(&name, "prompt", &[], CustomRoleBehavior::Continuous)
+            .await
+            .unwrap();
+        let branch = crate::address::AgentAddress::custom_role(&name, Some("night")).id();
+        let launch = custom_launch(
+            &format!("gone_launch_a_{suffix}"),
+            &name,
+            Some("night"),
+            &branch,
+        );
+        crate::util::test::save_launch_on_branch(&launch, &branch).await;
+        let pending_branch = crate::address::AgentAddress::custom_role(&name, Some("dawn")).id();
+        let pending_launch = custom_launch(
+            &format!("gone_launch_b_{suffix}"),
+            &name,
+            Some("dawn"),
+            &pending_branch,
+        );
+        let pending_job = crate::agent::message_router::AgentJob::new(
+            "work",
+            "test_ws",
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            crate::agent::message_router::MessageKind::UserMessage,
+            crate::Role::Custom,
+        );
+        let mut pending_rx = crate::agent::message_router::register_agent(&pending_branch);
+        crate::agent::message_router::hand_over_with_launch(
+            pending_launch,
+            pending_job,
+            &pending_branch,
+            "test launch",
+            crate::agent::message_router::AnsweredFor::Nobody,
+        )
+        .await
+        .unwrap();
+        let pending_id = pending_rx
+            .try_recv()
+            .expect("the pending job is routed")
+            .pending_job_id
+            .expect("the pending job names its envelope");
+        assert!(
+            !crate::session::store()
+                .session_exists(&pending_branch)
+                .await
+                .unwrap(),
+            "a pending-only branch launch creates no empty session row"
+        );
+        let assistant_id =
+            crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        let mut rx = crate::agent::message_router::register_agent(&assistant_id);
+
+        delete(&name, "").await.unwrap();
+
+        assert!(
+            crate::session::store().get_launch_stopped(&branch).await,
+            "the role's launched conversation is stopped"
+        );
+        assert!(
+            !crate::session::store()
+                .session_exists(&pending_branch)
+                .await
+                .unwrap(),
+            "stopping a pending-only branch leaves no empty session row"
+        );
+        let left = conn
+            .query(
+                "SELECT id FROM pending_jobs WHERE id = ?1",
+                crate::db::params![pending_id.as_str()],
+            )
             .await
             .unwrap();
         assert!(
-            !left.iter().any(|row| row.id == "stop_marker_pending"),
-            "a stopped launch's deferred envelopes are dropped"
+            left.is_empty(),
+            "the stopped pending branch's envelope is dropped"
         );
+        if let Ok(notice) = rx.try_recv()
+            && let Some(id) = notice.pending_job_id
+        {
+            conn.execute(
+                "DELETE FROM pending_jobs WHERE id = ?1",
+                crate::db::params![id.as_str()],
+            )
+            .await
+            .unwrap();
+        }
+        crate::agent::message_router::unregister_agent(&assistant_id);
+        crate::agent::message_router::unregister_agent(&pending_branch);
+        crate::session::store().delete(&branch).await.unwrap();
+        crate::session::store()
+            .delete(&pending_branch)
+            .await
+            .unwrap();
     }
 }

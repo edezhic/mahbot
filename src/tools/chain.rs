@@ -407,10 +407,10 @@ pub(crate) async fn start(
     }
     // After a stop a re-issued call is a NEW chain: the mark belonged to the run that was going.
     STOPPED.lock().unwrap_poison().remove(&chain.id);
-    // The record row is written before step one leaves, and a re-issued identical chain re-arms it.
-    if let Err(e) = crate::jobs::open_chain_record(&chain).await {
-        tracing::warn!(chain = %chain.id, error = %e, "Failed to open a chain's record row");
-    }
+    // The record row is written before step one leaves; a re-issued identical chain re-arms it and
+    // clears its previous launch snapshots, so failing to open it must not let a stale one be
+    // reused by the deterministic step ids.
+    crate::jobs::open_chain_record(&chain).await?;
     let message = first_message(&chain);
     if let Err(e) = dispatch(&chain, &message, origin, answered_for).await {
         forget(&chain.id);
@@ -578,12 +578,7 @@ async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
         forget(&chain.id);
         // The final answer is the chain's outcome and is final here, before the envelope wraps it.
         if let Some(conversation) = conversation
-            && let Err(e) = crate::jobs::attach_conversation(
-                &chain.id,
-                conversation,
-                chain.current.extract.as_ref(),
-            )
-            .await
+            && let Err(e) = crate::jobs::attach_conversation(&chain.id, conversation).await
         {
             tracing::warn!(
                 chain = %chain.id,
@@ -1015,24 +1010,6 @@ mod tests {
     /// back as a delegation.
     #[test]
     fn an_unknown_field_makes_a_record_unreadable() {
-        // The envelopes that carry a schema fail to decode whole for the same reason.
-        let launch = crate::Launch {
-            role: crate::Role::Worker,
-            name: String::new(),
-            identifier: None,
-            prompt: String::new(),
-            tools: Vec::new(),
-            agent_id: crate::address::AgentAddress::worker_branch("drifted".to_owned()).id(),
-            reply_to: None,
-            chain: None,
-            extract: None,
-        };
-        let mut value = serde_json::to_value(&launch).expect("a launch serializes");
-        value["unknown"] = json!(1);
-        assert!(
-            serde_json::from_value::<crate::Launch>(value).is_err(),
-            "a launch carrying an unknown field is refused whole"
-        );
         let job = crate::agent::message_router::AgentJob {
             content: "draft it".to_string(),
             workspace_name: "ws".to_string(),
@@ -1044,11 +1021,10 @@ mod tests {
             pending_job_id: None,
             pause_notice_id: None,
             originating_workspace: None,
-            custom_role: None,
-            reply_to_custom: None,
+            launch_id: None,
+            launch_own: false,
+            fallback_launch: None,
             urgent: false,
-            extract: None,
-            suppressed: false,
         };
         let mut value = serde_json::to_value(&job).expect("an envelope serializes");
         value["unknown"] = json!(1);
@@ -1152,11 +1128,16 @@ mod tests {
             "the previous step's whole answer travels: {}",
             job.content
         );
+        let launch_id = job
+            .launch_id
+            .as_deref()
+            .expect("the next step's envelope points at its launch");
+        let next_launch = crate::launch_record::get(&crate::session::store().conn, launch_id)
+            .await
+            .expect("read the next step's launch")
+            .expect("the next step's launch stands");
         assert_eq!(
-            job.custom_role
-                .as_ref()
-                .and_then(|launch| launch.chain.as_ref())
-                .map(|c| c.step),
+            next_launch.chain.as_ref().map(|c| c.step),
             Some(2),
             "the next step knows where it is"
         );
@@ -1292,6 +1273,32 @@ mod tests {
             queued.current = chain.next[0].clone();
             queued.step = 2;
             queued.next = Vec::new();
+            let record = record_id(&chain.id, 2);
+            let launch = crate::Launch {
+                id: Some(record.clone()),
+                role: crate::Role::Worker,
+                name: String::new(),
+                identifier: Some("shared".to_string()),
+                prompt: String::new(),
+                tools: Vec::new(),
+                agent_id: crate::address::AgentAddress::worker_branch("shared".to_owned()).id(),
+                reply_to: None,
+                chain: Some(Box::new(queued)),
+                extract: None,
+                workspace_name: ws.name.clone(),
+                user_name: chain.user.clone(),
+                channel: "gui".to_string(),
+                suppressed: false,
+                reconstructed: false,
+            };
+            let conn = &crate::session::store().conn;
+            let tx = conn
+                .begin_tx()
+                .await
+                .expect("begin the queued step's handover");
+            crate::launch_record::save_tx(&tx, &launch)
+                .await
+                .expect("save the queued step's launch");
             let job = crate::agent::message_router::AgentJob {
                 content: "queued".to_string(),
                 workspace_name: ws.name.clone(),
@@ -1303,25 +1310,25 @@ mod tests {
                 pending_job_id: None,
                 pause_notice_id: None,
                 originating_workspace: None,
-                custom_role: Some(crate::Launch {
-                    role: crate::Role::Worker,
-                    name: String::new(),
-                    identifier: Some("shared".to_string()),
-                    prompt: String::new(),
-                    tools: Vec::new(),
-                    agent_id: crate::address::AgentAddress::worker_branch("shared".to_owned()).id(),
-                    reply_to: None,
-                    chain: Some(Box::new(queued)),
-                    extract: None,
-                }),
-                reply_to_custom: None,
+                launch_id: launch.id.clone(),
+                launch_own: true,
+                fallback_launch: None,
                 urgent: false,
-                extract: None,
-                suppressed: false,
             };
-            crate::agent::message_router::persist_pending(&job, record_id(&chain.id, 2))
+            let params = crate::jobs::pending_job_params(
+                &record,
+                &job,
+                "",
+                launch.id.as_deref(),
+                &crate::db::now(),
+            )
+            .expect("encode the queued step's handover");
+            tx.execute(crate::jobs::PENDING_JOB_INSERT_SQL, params)
                 .await
                 .expect("queue the step");
+            tx.commit()
+                .await
+                .expect("commit the queued step's handover");
         }
 
         stop(&mine.id).await.expect("stop the chain");
@@ -1386,13 +1393,14 @@ mod tests {
             pending_job_id: None,
             pause_notice_id: None,
             originating_workspace: None,
-            custom_role: None,
-            reply_to_custom: None,
+            launch_id: None,
+            launch_own: false,
+            fallback_launch: None,
             urgent: false,
-            extract: None,
-            suppressed: false,
         };
-        crate::agent::message_router::persist_pending(&job, record_id(&chain.id, 1))
+        let target =
+            crate::jobs::delivery_asker(None, None, &job.user_name, job.role, &job.workspace_name);
+        crate::agent::message_router::persist_pending(&job, record_id(&chain.id, 1), &target)
             .await
             .expect("queue step one");
         assert_eq!(
@@ -1410,19 +1418,9 @@ mod tests {
             next: Vec::new(),
             ..chain.clone()
         };
-        crate::session::store()
-            .set_branch(&conversation, None, Some("two"), None, None)
-            .await
-            .expect("the step's conversation records its branch");
-        let mut job = crate::agent::message_router::AgentJob::new(
-            "the step".to_string(),
-            ws.name.clone(),
-            chain.user.clone(),
-            chain.channel.clone(),
-            crate::agent::message_router::MessageKind::UserMessage,
-            crate::Role::Worker,
-        );
-        job.custom_role = Some(crate::Launch {
+        let record = record_id(&chain.id, 2);
+        let launch = crate::Launch {
+            id: Some(record.clone()),
             role: crate::Role::Worker,
             name: String::new(),
             identifier: Some("two".to_string()),
@@ -1432,10 +1430,46 @@ mod tests {
             reply_to: None,
             chain: Some(Box::new(second)),
             extract: None,
-        });
-        crate::agent::message_router::persist_pending(&job, record_id(&chain.id, 2))
+            workspace_name: ws.name.clone(),
+            user_name: chain.user.clone(),
+            channel: chain.channel.clone(),
+            suppressed: false,
+            reconstructed: false,
+        };
+        let conn = &crate::session::store().conn;
+        let tx = conn.begin_tx().await.expect("begin the step's handover");
+        crate::launch_record::save_tx(&tx, &launch)
+            .await
+            .expect("save the step's launch");
+        crate::launch_record::set_session_launch_tx(
+            &tx,
+            &conversation,
+            launch.id.as_deref().expect("launch id"),
+        )
+        .await
+        .expect("the step's conversation records its branch");
+        let mut job = crate::agent::message_router::AgentJob::new(
+            "the step".to_string(),
+            ws.name.clone(),
+            chain.user.clone(),
+            chain.channel.clone(),
+            crate::agent::message_router::MessageKind::UserMessage,
+            crate::Role::Worker,
+        );
+        job.launch_id.clone_from(&launch.id);
+        job.launch_own = true;
+        let params = crate::jobs::pending_job_params(
+            &record,
+            &job,
+            "",
+            launch.id.as_deref(),
+            &crate::db::now(),
+        )
+        .expect("encode the step's handover");
+        tx.execute(crate::jobs::PENDING_JOB_INSERT_SQL, params)
             .await
             .expect("queue the step's handover");
+        tx.commit().await.expect("commit the step's handover");
         assert_eq!(
             crate::jobs::chain_has_records(&chain.id, 1..=chain.total()).await,
             Some(true),
@@ -1784,5 +1818,119 @@ mod tests {
         crate::jobs::delete_chain_rows(&chain.id)
             .await
             .expect("clean up this test's chain");
+    }
+
+    /// A re-issued identical chain inside the old record's retention takes a fresh role snapshot,
+    /// so an edited prompt and tool set apply to the new run.
+    #[tokio::test]
+    #[serial_test::serial(drain, handover_records)]
+    async fn a_reissued_chain_takes_a_fresh_role_snapshot() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
+        std::fs::create_dir_all(&ws.path).unwrap();
+        let name = format!("reissue_{}", crate::generate_suffix());
+        crate::custom_role::create(
+            &name,
+            "old prompt",
+            &["read".to_string()],
+            crate::custom_role::CustomRoleBehavior::Continuous,
+        )
+        .await
+        .expect("create the role");
+        let chain = chain("reissue_snapshot", &ws.name, 1, 1, role(&name), Vec::new());
+        let branch = step_branch(&chain.id, 1);
+        let target = crate::address::AgentAddress::custom_role(&name, Some(&branch)).id();
+        let record = record_id(&chain.id, 1);
+        crate::jobs::open_chain_record(&chain)
+            .await
+            .expect("the previous run's chain record");
+        let old = crate::Launch {
+            id: Some(record.clone()),
+            role: crate::Role::Custom,
+            name: name.clone(),
+            identifier: Some(branch.clone()),
+            prompt: "old prompt".to_string(),
+            tools: vec!["read".to_string()],
+            agent_id: target.clone(),
+            reply_to: None,
+            chain: Some(Box::new(chain.clone())),
+            extract: None,
+            workspace_name: ws.name.clone(),
+            user_name: crate::users::ADMIN_USER_NAME.to_string(),
+            channel: "gui".to_string(),
+            suppressed: false,
+            reconstructed: false,
+        };
+        let conn = &crate::session::store().conn;
+        let tx = conn.begin_tx().await.expect("begin the previous launch");
+        crate::launch_record::save_tx(&tx, &old)
+            .await
+            .expect("save the previous step's launch");
+        crate::launch_record::set_session_launch_tx(&tx, &target, &record)
+            .await
+            .expect("point the branch session at the previous launch");
+        tx.commit().await.expect("commit the previous launch");
+        crate::jobs::open_chain_record(&chain)
+            .await
+            .expect("a re-issue detaches the previous chain launches");
+        assert!(
+            crate::launch_record::get(&crate::session::store().conn, &record)
+                .await
+                .unwrap()
+                .is_some(),
+            "a launch still referenced by a session survives the re-issue"
+        );
+        crate::custom_role::update(
+            &name,
+            Some("edited prompt"),
+            Some(&["search".to_string()]),
+            None,
+        )
+        .await
+        .expect("edit the role");
+
+        let mut rx = crate::agent::message_router::register_agent(&target);
+        start_from_the_command_line(&chain, &ws)
+            .await
+            .expect("the re-issued chain starts");
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("step one is dispatched")
+            .expect("step one's envelope");
+        let fresh = crate::launch_record::get(&crate::session::store().conn, &record)
+            .await
+            .unwrap()
+            .expect("the new run's step launch stands");
+        assert_eq!(fresh.prompt, "edited prompt");
+        assert_eq!(fresh.tools, vec!["search".to_string()]);
+        crate::agent::message_router::unregister_agent(&target);
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM pending_jobs WHERE id = ?1",
+                crate::db::params![record.as_str()],
+            )
+            .await
+            .unwrap();
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM session_metadata WHERE agent_id = ?1",
+                crate::db::params![target.as_str()],
+            )
+            .await
+            .unwrap();
+        crate::jobs::delete_chain_rows(&chain.id)
+            .await
+            .expect("clean up this test's chain");
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM jobs WHERE id = ?1",
+                crate::db::params![chain.id.as_str()],
+            )
+            .await
+            .unwrap();
     }
 }

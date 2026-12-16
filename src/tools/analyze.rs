@@ -288,9 +288,8 @@ async fn spawn_round(
             dispatcher: caller,
             // The round's execution directory, so a restart resumes there.
             exec_dir: place.map(|p| p.path.as_str()),
-            // The custom role's launch, so a resume rebuilds its branch envelope.
+            // The launch record the round points at, so a resume keeps its branch identity.
             custom: custom.as_ref(),
-            ..Default::default()
         },
     )
     .await
@@ -2302,9 +2301,8 @@ mod tests {
             "gui",
             &caller.name,
             None,
+            Some(caller_id.as_str()),
             None,
-            None,
-            false,
         )
         .await;
         assert!(
@@ -2455,6 +2453,7 @@ mod tests {
         let branch_job = "analyze_cancel_custom_job";
         let branch = "role_audit:1";
         let launch = crate::Launch {
+            id: None,
             role: Role::Custom,
             name: "audit".to_string(),
             identifier: Some("1".to_string()),
@@ -2464,6 +2463,11 @@ mod tests {
             reply_to: None,
             chain: None,
             extract: None,
+            workspace_name: ws.name.clone(),
+            user_name: "branch-user".to_string(),
+            channel: "gui".to_string(),
+            suppressed: false,
+            reconstructed: false,
         };
         seed_round_row(
             &ws,
@@ -2474,6 +2478,25 @@ mod tests {
             &crate::jobs::SpawnChild::Analyze,
         )
         .await;
+        let row = crate::session::store()
+            .conn
+            .query(
+                "SELECT launch_id FROM jobs WHERE id = ?1",
+                crate::db::params![branch_job],
+            )
+            .await
+            .unwrap();
+        assert!(
+            row[0].get::<Option<String>>(0).unwrap().is_none(),
+            "an internal round does not create a launch record"
+        );
+        assert!(
+            crate::launch_record::get(&crate::session::store().conn, branch_job)
+                .await
+                .unwrap()
+                .is_none(),
+            "no launch row is persisted for the staffed stage's round"
+        );
         let outcome = cancel_as(branch, branch_job)
             .await
             .expect("the cancel is answered");
@@ -2743,9 +2766,8 @@ mod tests {
                 "gui",
                 &caller.name,
                 None,
+                Some(caller_id.as_str()),
                 None,
-                None,
-                false,
             )
             .await;
             let outcome = cancel_as(&caller_id, job_id)

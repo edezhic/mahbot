@@ -656,10 +656,9 @@ mod tests {
         let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
         let conversation =
             crate::address::AgentAddress::worker_branch("schema_model".to_owned()).id();
-        crate::session::store()
-            .set_branch(&conversation, None, None, None, None)
-            .await
-            .expect("the step's conversation exists");
+        let mut launch = crate::util::test::launch(crate::Role::Worker, &conversation);
+        launch.identifier = Some("schema_model".to_string());
+        crate::util::test::save_test_launch_on_branch(&mut launch, &conversation).await;
         let stored = crate::providers::selection::StoredProvider {
             model: "step-model".to_string(),
             provider: "step-provider".to_string(),

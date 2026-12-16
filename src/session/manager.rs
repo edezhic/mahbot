@@ -46,6 +46,10 @@ pub(crate) struct Session {
     /// The launch this session runs under: a custom role's definition plus resolved branch address,
     /// or a worker branch's address. `None` for built-in roles.
     pub(crate) launch: Option<crate::Launch>,
+    /// Whether this turn's launch is the branch's own launch, so it may advance the branch's
+    /// session pointer. A delegation reply/note carrying another launch's delegation view never
+    /// advances it backwards.
+    pub(crate) launch_own: bool,
     /// Whether this run staffs a pipeline stage: a stage is not a branch, and it is the one
     /// custom-role run that carries a workspace context.
     pub(crate) staffs_stage: bool,
@@ -215,6 +219,15 @@ impl Session {
         Ok(())
     }
 
+    /// The launch pointer only a branch conversation keeps: a non-branch session (a built-in
+    /// Manager/Assistant turn, a staffed stage) records no current launch.
+    fn branch_launch_id<'a>(&'a self, agent_id: &str) -> Option<&'a str> {
+        if self.staffs_stage || !self.launch_own || !crate::address::is_launch_branch_id(agent_id) {
+            return None;
+        }
+        self.launch.as_ref().and_then(|launch| launch.id.as_deref())
+    }
+
     /// Append this turn's user message and session context. The append half of [`init`](Self::init)
     /// lives here so the orchestrator can run the resume-completion step in between: the session
     /// loads WITHOUT the new message, the dangling calls are settled, then it lands. An empty `msg`
@@ -284,6 +297,7 @@ impl Session {
                 msgs.splice(at..at, unreadable_lines);
                 let meta =
                     super::BatchMetadata::context(channel, user_name, &ws.name, role.as_str())
+                        .launch_id(self.branch_launch_id(agent_id))
                         .block_len(block_len);
                 crate::session::store()
                     .batch_append_with_context(agent_id, &msgs, meta)
@@ -319,7 +333,8 @@ impl Session {
                     .batch_append_with_context(
                         agent_id,
                         &batch,
-                        super::BatchMetadata::context(channel, user_name, &ws.name, role.as_str()),
+                        super::BatchMetadata::context(channel, user_name, &ws.name, role.as_str())
+                            .launch_id(self.branch_launch_id(agent_id)),
                     )
                     .await?;
                 // Refresh the change-detection baseline only after the message carrying the
@@ -338,8 +353,8 @@ impl Session {
         Ok(())
     }
 
-    /// Record what only makes sense once the append landed: the activity state and a branch
-    /// session's kind and address. A failed write is reported, not fatal.
+    /// Record what only makes sense once the append landed: the activity state. A failed write is
+    /// reported, not fatal.
     async fn record_post_append(&self, agent_id: &str, activity: Option<Location>) {
         if let Some(location) = activity
             && let Err(e) = crate::session::store()
@@ -350,27 +365,6 @@ impl Session {
                 agent_id = %agent_id,
                 error = %e,
                 "Failed to record the user-activity reference"
-            );
-        }
-        // A branch session records its kind and address on EVERY appending turn, so the
-        // dead-session poller can resume it as the same kind without parsing the agent id. Outside
-        // the first-turn branch, so one failed first-turn write cannot leave it unrecorded.
-        if !self.staffs_stage
-            && let Some(launch) = &self.launch
-            && let Err(e) = crate::session::store()
-                .set_branch(
-                    agent_id,
-                    (launch.role == Role::Custom).then_some(launch.name.as_str()),
-                    launch.identifier.as_deref(),
-                    launch.reply_to.as_deref(),
-                    launch.extract.as_ref(),
-                )
-                .await
-        {
-            tracing::warn!(
-                agent_id = %agent_id,
-                error = %e,
-                "Failed to record branch session metadata"
             );
         }
     }
@@ -1340,6 +1334,29 @@ async fn lookup_workspace_context(ws: &Workspace, role: &Role) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_own_launch_advances_the_branch_pointer() {
+        let branch = crate::address::AgentAddress::custom_role("writer", Some("draft")).id();
+        let mut launch = crate::util::test::launch(Role::Custom, &branch);
+        launch.id = Some("branch_launch".to_string());
+        let mut session = Session::default();
+        session.launch = Some(launch);
+        assert_eq!(
+            session.branch_launch_id(&branch),
+            None,
+            "a delegation reply never moves the branch pointer"
+        );
+        session.launch_own = true;
+        assert_eq!(session.branch_launch_id(&branch), Some("branch_launch"));
+        assert_eq!(
+            session.branch_launch_id(&crate::address::AgentAddress::manager("ws").id()),
+            None,
+            "a non-branch conversation keeps no launch pointer"
+        );
+        session.staffs_stage = true;
+        assert_eq!(session.branch_launch_id(&branch), None);
+    }
 
     /// Mid-session change detection: switching image AND video models against a persisted baseline
     /// fires one change-info per model and does not re-fire once advanced.

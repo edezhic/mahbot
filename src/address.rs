@@ -83,6 +83,20 @@ pub(crate) enum AgentAddress {
     WorkerBranch { branch: String },
 }
 
+/// The branch-role family an address names: a custom role (own conversation, one-off run or
+/// named branch) or a worker branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchRole<'a> {
+    CustomRole { name: &'a str },
+    WorkerBranch { branch: &'a str },
+}
+
+/// Whether a stored agent id names a launch branch conversation — the one wrapper every
+/// branch-address check shares.
+pub(crate) fn is_launch_branch_id(agent_id: &str) -> bool {
+    AgentAddress::parse(agent_id).is_some_and(|address| address.is_launch_branch())
+}
+
 impl AgentAddress {
     #[must_use]
     pub(crate) fn assistant(user: impl Into<String>) -> Self {
@@ -419,15 +433,28 @@ impl AgentAddress {
         )
     }
 
+    /// The branch-role family this address names, from the one variant match every role/branch
+    /// predicate reads.
+    #[must_use]
+    fn branch_role(&self) -> Option<BranchRole<'_>> {
+        match self {
+            Self::CustomRole { name, .. } | Self::CustomRoleRun { name, .. } => {
+                Some(BranchRole::CustomRole { name })
+            }
+            Self::WorkerBranch { branch } => Some(BranchRole::WorkerBranch { branch }),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub(crate) fn is_custom_role(&self) -> bool {
-        matches!(self, Self::CustomRole { .. } | Self::CustomRoleRun { .. })
+        matches!(self.branch_role(), Some(BranchRole::CustomRole { .. }))
     }
 
     #[must_use]
     pub(crate) fn custom_role_name(&self) -> Option<&str> {
-        match self {
-            Self::CustomRole { name, .. } | Self::CustomRoleRun { name, .. } => Some(name),
+        match self.branch_role() {
+            Some(BranchRole::CustomRole { name }) => Some(name),
             _ => None,
         }
     }
@@ -436,8 +463,8 @@ impl AgentAddress {
     /// all ([`Self::branch_identifier`] answers for every family that is a branch).
     #[must_use]
     pub(crate) fn branch_name(&self) -> Option<&str> {
-        match self {
-            Self::WorkerBranch { branch } => Some(branch),
+        match self.branch_role() {
+            Some(BranchRole::WorkerBranch { branch }) => Some(branch),
             _ => None,
         }
     }
@@ -486,10 +513,38 @@ impl AgentAddress {
         self.branch_identifier().is_some()
     }
 
+    /// Whether this address is a launch branch conversation: a custom role's own conversation,
+    /// one-off run or named branch, or a worker branch. One predicate for every launch-pointer
+    /// and role-branch check.
+    #[must_use]
+    pub(crate) fn is_launch_branch(&self) -> bool {
+        self.branch_role().is_some()
+    }
+
+    /// The shipped base role a ticket stage runs: the role token before the optional `~` custom
+    /// role pin. `None` for a non-ticket address or an unrecognised role token.
+    #[must_use]
+    pub(crate) fn ticket_staffed_role(&self) -> Option<crate::Role> {
+        let Self::Ticket { role, .. } = self else {
+            return None;
+        };
+        let base = role.split_once('~').map_or(role.as_str(), |(base, _)| base);
+        base.parse().ok()
+    }
+
     /// Whether a stored id names an agent a user never talks to directly.
     #[must_use]
     pub(crate) fn is_non_user_facing(&self) -> bool {
         matches!(self, Self::Manager { .. }) || self.is_transient()
+    }
+}
+
+/// Encode a ticket stage's role pin: the shipped role token or that token followed by `~` and the
+/// custom role name (`_` written as `.`, because the address splitter treats `_` as a separator).
+pub(crate) fn stage_role_pin(role: crate::Role, custom_role: Option<&str>) -> String {
+    match custom_role {
+        Some(name) => format!("{}~{}", role.as_str(), name.replace('_', ".")),
+        None => role.as_str().to_string(),
     }
 }
 

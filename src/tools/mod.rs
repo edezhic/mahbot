@@ -520,34 +520,6 @@ fn analyze_stopped_by_cancel(job_id: &str) -> bool {
     true
 }
 
-/// The answer a durable analyze round delivers, and the shape it came back in: its JSON form when
-/// the caller asked for a schema, else the round's own result. A failed transformation forwards the
-/// whole answer, so the round's work is never lost and the round is never re-run.
-async fn analyze_deliverable(
-    job_id: &str,
-    workspace: &str,
-    extract: Option<&crate::extract::Extract>,
-    result: anyhow::Result<String>,
-) -> anyhow::Result<String> {
-    let answer = result?;
-    let Some(extract) = extract else {
-        return Ok(answer);
-    };
-    let conversation = round_conversation(job_id).await;
-    let transformed = crate::extract::answer_as_json(
-        Some(extract),
-        &crate::extract::StepContext {
-            role: crate::Role::Analyst,
-            workspace,
-            conversation: conversation.as_deref(),
-            parent: None,
-        },
-        &answer,
-    )
-    .await;
-    Ok(transformed)
-}
-
 /// Shared sync resume of the durable analyze round: run the resume preamble, then the round as a
 /// resume (`spawn: None`).
 pub(crate) async fn resume_analyze_sync_core(
@@ -639,6 +611,13 @@ pub(crate) async fn resume_analyze_round(
                 | crate::jobs::ResumePreamble::Unreadable(_) => return,
             };
             let custom = caller.custom_launch.as_deref().cloned();
+            let target = crate::jobs::delivery_asker(
+                caller.target_agent_id.as_deref(),
+                custom.as_ref(),
+                &caller.user_name,
+                caller_role,
+                &delivery.name,
+            );
             let envelope = crate::jobs::complete_durable_job(
                 job_id,
                 build_async_result_envelope(job_id, &Err(e), exec_dir),
@@ -648,15 +627,14 @@ pub(crate) async fn resume_analyze_round(
                 &caller.channel,
                 &delivery.name,
                 custom,
-                caller.target_agent_id.as_deref(),
+                Some(target.as_str()),
                 None,
-                caller.suppressed,
             )
             .await;
             if analyze_stopped_by_cancel(job_id) {
                 return;
             }
-            crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
+            crate::jobs::deliver_result(envelope, &target).await;
             return;
         }
     };
@@ -670,7 +648,13 @@ pub(crate) async fn resume_analyze_round(
         );
         return;
     }
-    let result = analyze_deliverable(job_id, &delivery.name, caller.extract.as_ref(), result).await;
+    let target = crate::jobs::delivery_asker(
+        caller.target_agent_id.as_deref(),
+        custom.as_ref(),
+        &caller.user_name,
+        caller_role,
+        &delivery.name,
+    );
     // A workspace freeze cut the round short: stopped, not failed. The row stays `launched` for
     // the unpause re-drive.
     if let Err(e) = &result
@@ -691,9 +675,8 @@ pub(crate) async fn resume_analyze_round(
         &caller.channel,
         &delivery.name,
         custom,
-        caller.target_agent_id.as_deref(),
+        Some(target.as_str()),
         result.as_deref().ok(),
-        caller.suppressed,
     )
     .await;
     // A cancel landed while this resume ran: its result is never delivered — the last look
@@ -706,7 +689,7 @@ pub(crate) async fn resume_analyze_round(
     if crate::shutdown::aborting() {
         return;
     }
-    crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
+    crate::jobs::deliver_result(envelope, &target).await;
 }
 
 /// Wrap a sub-agent/tool result in the async `<tag>` envelope: the `job_id` is the first body line
@@ -731,16 +714,6 @@ pub(crate) fn build_async_result_envelope(
             format!("<{tag}>\n\nJob: {job_id}{dir_line}\n\nAn error occurred: {e}</{tag}>")
         }
     }
-}
-
-/// The conversation a durable round ran in: its single roster row's agent id, read before the job's
-/// rows go. `None` when the roster is already gone.
-async fn round_conversation(job_id: &str) -> Option<String> {
-    crate::jobs::list_agents_for_job(&crate::session::store().conn, job_id)
-        .await
-        .ok()?
-        .first()
-        .map(|row| row.agent_id.clone())
 }
 
 /// Render a branch report: the `<worker-report>` envelope every worker answer uses, with the folder
