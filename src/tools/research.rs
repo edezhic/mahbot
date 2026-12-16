@@ -429,7 +429,6 @@ pub(crate) async fn dispatch_deep_analysis(
                 &delivery.name,
                 custom,
                 Some(target.as_str()),
-                None,
             )
             .await;
             crate::jobs::deliver_result(envelope, &target).await;
@@ -553,7 +552,6 @@ async fn terminalize_research(
         &ws.name,
         custom,
         Some(asker),
-        None,
     )
     .await;
     // Defensive post-completion gate: the in-tx cancel gate rolled the completion back — never

@@ -4546,7 +4546,6 @@ mod tests {
             "dispatch_wait_ws",
             None,
             Some(session),
-            None,
         )
         .await;
     }

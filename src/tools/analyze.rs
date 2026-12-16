@@ -2302,7 +2302,6 @@ mod tests {
             &caller.name,
             None,
             Some(caller_id.as_str()),
-            None,
         )
         .await;
         assert!(
@@ -2767,7 +2766,6 @@ mod tests {
                 &caller.name,
                 None,
                 Some(caller_id.as_str()),
-                None,
             )
             .await;
             let outcome = cancel_as(&caller_id, job_id)

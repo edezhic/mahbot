@@ -506,7 +506,6 @@ mod tests {
             &ws.name,
             None,
             None,
-            None,
         )
         .await;
         // The gate rolled the completion back: no pending row (no boot replay), jobs row survives.

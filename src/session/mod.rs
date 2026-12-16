@@ -2150,7 +2150,6 @@ mod tests {
             "ttl_ws",
             None,
             Some(&with_result),
-            None,
         )
         .await;
 

@@ -628,7 +628,6 @@ pub(crate) async fn resume_analyze_round(
                 &delivery.name,
                 custom,
                 Some(target.as_str()),
-                None,
             )
             .await;
             if analyze_stopped_by_cancel(job_id) {
@@ -676,7 +675,6 @@ pub(crate) async fn resume_analyze_round(
         &delivery.name,
         custom,
         Some(target.as_str()),
-        result.as_deref().ok(),
     )
     .await;
     // A cancel landed while this resume ran: its result is never delivered — the last look

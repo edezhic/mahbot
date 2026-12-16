@@ -916,7 +916,7 @@ pub(crate) async fn write_agent_outcome(
 /// What a round's completion decided about its result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueueOutcome {
-    /// The envelope is queued (a record kind keeps its row as the record).
+    /// The envelope is queued.
     Queued,
     /// The round's own row was already gone, so nothing was queued and the result is dropped.
     RoundGone,
@@ -926,7 +926,7 @@ pub(crate) enum QueueOutcome {
 }
 
 /// Complete a job whose result is a durable envelope in ONE tx: INSERT pending_jobs (id = source
-/// jobs.id), settle a record kind with the round's verdict, DELETE other kinds' rows. A failed
+/// jobs.id) and DELETE the round's row. A failed
 /// INSERT rolls back and keeps the round's row, so a boot resume delivers again — a caller that
 /// waits for the result releases that row instead (it is the wait's proof of work), and
 /// [`QueueOutcome`] says what became of the result.
@@ -935,7 +935,6 @@ pub(crate) async fn complete_job_with_envelope(
     job_id: &str,
     envelope: &AgentJob,
     target: &str,
-    answer: Option<&str>,
 ) -> Result<QueueOutcome> {
     let now = db::now();
     let tx = conn.begin_tx().await?;
@@ -957,17 +956,6 @@ pub(crate) async fn complete_job_with_envelope(
     )
     .await
     .with_context(|| format!("failed to persist envelope for job {job_id}"))?;
-    // The pending row is the durable record for an envelope kind, so the job row goes with it; a
-    // record kind stays, settled as done with the round's answer, and is purged later.
-    tx.execute(
-        &format!(
-            "UPDATE jobs SET status = ?2, answer = ?4, updated_at = ?3 \
-             WHERE id = ?1 AND kind IN ({RECORD_KINDS_SQL})"
-        ),
-        params![job_id, Outcome::Done.as_str(), now, answer],
-    )
-    .await
-    .with_context(|| format!("failed to settle job {job_id}"))?;
     tx.execute(
         &format!("DELETE FROM jobs WHERE id = ?1 AND kind NOT IN ({RECORD_KINDS_SQL})"),
         params![job_id],
@@ -988,7 +976,7 @@ pub(crate) async fn complete_job_with_envelope(
 
 /// COMPLETE a durable analyze/research job in one tx: INSERT the pending_jobs envelope (id = job
 /// id) and DELETE the jobs row. `custom` is the calling role's launch, `target` the dispatching
-/// session, `answer` the bare answer stored on a record kind. The returned envelope carries
+/// session. The returned envelope carries
 /// `pending_job_id` when the row persisted and none when nothing was queued, so the caller routes
 /// it or not at all.
 #[expect(clippy::too_many_arguments)]
@@ -1002,7 +990,6 @@ pub(crate) async fn complete_durable_job(
     workspace_name: &str,
     custom: Option<crate::Launch>,
     target: Option<&str>,
-    answer: Option<&str>,
 ) -> AgentJob {
     let mut envelope = AgentJob::new(
         content,
@@ -1025,14 +1012,8 @@ pub(crate) async fn complete_durable_job(
         caller_role,
         workspace_name,
     );
-    match complete_job_with_envelope(
-        &crate::session::store().conn,
-        job_id,
-        &envelope,
-        &address,
-        answer,
-    )
-    .await
+    match complete_job_with_envelope(&crate::session::store().conn, job_id, &envelope, &address)
+        .await
     {
         Ok(QueueOutcome::Queued) => {}
         Ok(QueueOutcome::RoundGone) => {
@@ -5696,7 +5677,6 @@ mod tests {
             "deliver_result_ws",
             None,
             Some(awaited),
-            None,
         )
         .await;
         let queued_target = crate::agent::message_router::user_message_agent_id(
@@ -5729,7 +5709,6 @@ mod tests {
             "deliver_result_ws",
             None,
             Some(gone),
-            None,
         )
         .await;
         deliver_result(orphaned, gone).await;
@@ -5751,7 +5730,6 @@ mod tests {
             "deliver_result_ws",
             None,
             Some(manager),
-            None,
         )
         .await;
         deliver_result(routed, manager).await;
@@ -5795,7 +5773,6 @@ mod tests {
             &workspace,
             None,
             Some(&kept),
-            None,
         )
         .await;
         assert_eq!(
@@ -5815,7 +5792,6 @@ mod tests {
             &workspace,
             None,
             Some(&gone),
-            None,
         )
         .await;
 
@@ -5832,7 +5808,6 @@ mod tests {
             &workspace,
             None,
             Some(&appended),
-            None,
         )
         .await;
         append_waiting_session(
@@ -5958,7 +5933,6 @@ mod tests {
                 "end_stages_ws",
                 None,
                 Some(target),
-                None,
             )
             .await;
         }
