@@ -509,7 +509,7 @@ async fn stop_process() {
         return;
     }
     terminate_pid(instance.pid).await;
-    if process_alive(instance.pid) {
+    if crate::util::process_alive(instance.pid) {
         tracing::warn!(
             pid = instance.pid,
             "telegram-bot-api: the server outlived its stop"
@@ -538,7 +538,7 @@ async fn stop_child(mut child: tokio::process::Child, pid: u32) {
 
 /// For a process this daemon did not start (adopted or orphaned).
 async fn terminate_pid(pid: u32) {
-    if !process_alive(pid) {
+    if !crate::util::process_alive(pid) {
         return;
     }
     signal_terminate(pid);
@@ -556,46 +556,13 @@ async fn terminate_pid(pid: u32) {
 async fn wait_until_gone(pid: u32) -> bool {
     let deadline = tokio::time::Instant::now() + STOP_GRACE;
     loop {
-        if !process_alive(pid) {
+        if !crate::util::process_alive(pid) {
             return true;
         }
         if tokio::time::Instant::now() >= deadline {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// A pid is reused across a reboot, so an adopted child's identity is settled by
-/// [`crate::util::process_identity`].
-fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        // `kill(pid, 0)` asks whether the process exists without touching it; EPERM still means it
-        // exists.
-        let alive = unsafe { libc::kill(i32::try_from(pid).unwrap_or(i32::MAX), 0) } == 0;
-        alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            return false;
-        }
-        unsafe { CloseHandle(handle) };
-        true
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        false
     }
 }
 

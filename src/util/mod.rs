@@ -163,6 +163,10 @@ pub(crate) fn unix_millis() -> u64 {
 #[must_use]
 #[cfg(unix)]
 pub(crate) fn process_alive(pid: u32) -> bool {
+    // `kill(0, 0)` probes the caller's process group, so 0 is never a process.
+    if pid == 0 {
+        return false;
+    }
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
@@ -177,6 +181,9 @@ pub(crate) fn process_alive(pid: u32) -> bool {
 #[must_use]
 #[cfg(windows)]
 pub(crate) fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     // SAFETY: a plain open by pid, asking only to query; no code in the target runs.
@@ -229,6 +236,16 @@ mod duration_secs_tests {
             duration_secs(Some("-1"), 7),
             std::time::Duration::from_secs(7)
         );
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod process_alive_tests {
+    use super::process_alive;
+
+    #[test]
+    fn pid_zero_is_never_a_process() {
+        assert!(!process_alive(0));
     }
 }
 
