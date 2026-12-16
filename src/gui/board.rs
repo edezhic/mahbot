@@ -56,7 +56,7 @@ pub(crate) enum BoardMessage {
     /// The CDC-driven detail refresh failed. Kept separate from `DetailError` so a stale error
     /// cannot clear `selected_loading` mid-open.
     TicketDetailsRefreshError(u64, String),
-    PerformAction(String, String), // ticket_id, new_phase
+    PerformAction(String, TicketPhase), // ticket_id, new_phase
     ActionResult(Result<(), String>),
 
     /// The cancel action on a ticket: a mid-pipeline (implementation-phase) ticket opens the
@@ -515,46 +515,36 @@ impl BoardState {
         }
     }
 
-    fn available_actions(phase: TicketPhase) -> Vec<(&'static str, TicketPhase)> {
+    fn available_actions(phase: TicketPhase) -> Vec<TicketPhase> {
         match phase {
-            TicketPhase::Queued => vec![
-                ("⏸ Pause", TicketPhase::Planning),
-                ("🛑 Cancel", TicketPhase::Cancelled),
-            ],
+            TicketPhase::Queued => vec![TicketPhase::Planning, TicketPhase::Cancelled],
             TicketPhase::Planning => vec![
-                ("✅ Queued", TicketPhase::Queued),
-                ("↩ Back to Backlog", TicketPhase::Backlog),
-                ("🛑 Cancel", TicketPhase::Cancelled),
+                TicketPhase::Queued,
+                TicketPhase::Backlog,
+                TicketPhase::Cancelled,
             ],
-            TicketPhase::Failed | TicketPhase::Backlog | TicketPhase::Analysis => vec![
-                ("✅ Queued", TicketPhase::Queued),
-                ("🛑 Cancel", TicketPhase::Cancelled),
-            ],
-            TicketPhase::Done | TicketPhase::Cancelled => {
-                vec![]
+            TicketPhase::Failed | TicketPhase::Backlog | TicketPhase::Analysis => {
+                vec![TicketPhase::Queued, TicketPhase::Cancelled]
             }
-            _ => vec![("🛑 Cancel", TicketPhase::Cancelled)],
+            TicketPhase::Done | TicketPhase::Cancelled => vec![],
+            _ => vec![TicketPhase::Cancelled],
         }
     }
 
-    /// Map an action label to its lucide icon (16px) and tooltip. The keyword chain drives both, so
-    /// the two cannot drift; the trailing pair is a defensive catch-all.
+    /// Map an action's target phase to its lucide icon (16px) and tooltip; the trailing pair is an
+    /// exhaustiveness fallback for phases that have no action of their own.
     fn action_icon_and_tooltip<'a>(
-        label: &str,
+        target: TicketPhase,
     ) -> (
         iced::widget::Text<'a, iced::Theme, iced::Renderer>,
         &'static str,
     ) {
-        if label.contains("Cancel") {
-            (lucide::circle_x(), "cancel ticket")
-        } else if label.contains("Pause") {
-            (lucide::pause(), "move to planning")
-        } else if label.contains("Queued") {
-            (lucide::play(), "queued")
-        } else if label.contains("Backlog") {
-            (lucide::rotate_ccw(), "back to backlog")
-        } else {
-            (lucide::circle_check(), "move phase")
+        match target {
+            TicketPhase::Cancelled => (lucide::circle_x(), "cancel ticket"),
+            TicketPhase::Planning => (lucide::pause(), "move to planning"),
+            TicketPhase::Queued => (lucide::play(), "queued"),
+            TicketPhase::Backlog => (lucide::rotate_ccw(), "back to backlog"),
+            _ => (lucide::circle_check(), "move phase"),
         }
     }
 
@@ -564,14 +554,14 @@ impl BoardState {
     fn action_icon_row<'a>(
         ticket_id: &str,
         current_phase: TicketPhase,
-        actions: &[(&'static str, TicketPhase)],
+        actions: &[TicketPhase],
         is_disabled: bool,
     ) -> Row<'a, BoardMessage> {
         let mut icon_row = Row::new()
             .spacing(theme::SPACE_4)
             .align_y(Alignment::Center);
-        for (label, phase) in actions {
-            let is_cancel = label.contains("Cancel");
+        for &target in actions {
+            let is_cancel = target == TicketPhase::Cancelled;
             if is_cancel && !current_phase.is_pipeline_occupied() {
                 icon_row = icon_row.push(widgets::compact_x_button(
                     theme::TEXT_SECONDARY,
@@ -591,7 +581,7 @@ impl BoardState {
                 ));
                 continue;
             }
-            let (icon, tooltip_text) = Self::action_icon_and_tooltip(label);
+            let (icon, tooltip_text) = Self::action_icon_and_tooltip(target);
             let icon_color = if is_disabled {
                 theme::TEXT_MUTED
             } else if is_cancel {
@@ -616,10 +606,7 @@ impl BoardState {
                     // Cancels go through the eligibility gate first (`RequestCancel`).
                     Some(BoardMessage::RequestCancel(ticket_id.to_string()))
                 } else {
-                    Some(BoardMessage::PerformAction(
-                        ticket_id.to_string(),
-                        phase.to_string(),
-                    ))
+                    Some(BoardMessage::PerformAction(ticket_id.to_string(), target))
                 },
                 button::DEFAULT_PADDING,
                 style_fn,
@@ -788,14 +775,11 @@ impl BoardState {
                 self.selected_loading = false;
                 Task::none()
             }
-            BoardMessage::PerformAction(ticket_id, new_phase) => {
+            BoardMessage::PerformAction(ticket_id, phase) => {
                 self.action_loading = Some(ticket_id.clone());
                 Task::perform(
                     async move {
                         let board = crate::pipeline::board::store();
-                        let phase: TicketPhase = new_phase
-                            .parse()
-                            .map_err(|_| format!("Invalid phase: {new_phase}"))?;
                         let ticket = board
                             .get_ticket(&ticket_id)
                             .await
@@ -851,7 +835,7 @@ impl BoardState {
                 } else {
                     Task::done(BoardMessage::PerformAction(
                         ticket_id,
-                        TicketPhase::Cancelled.to_string(),
+                        TicketPhase::Cancelled,
                     ))
                 }
             }
@@ -859,7 +843,7 @@ impl BoardState {
                 self.pending_cancel = None;
                 Task::done(BoardMessage::PerformAction(
                     ticket_id,
-                    TicketPhase::Cancelled.to_string(),
+                    TicketPhase::Cancelled,
                 ))
             }
             BoardMessage::DismissCancel => {
