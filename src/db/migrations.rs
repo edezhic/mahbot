@@ -20,7 +20,7 @@
 //! An entry stays only if it changes the end state of a brand-new database, or if it can still be
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
-//! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`102`.
+//! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`103`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -36,7 +36,7 @@
 //! - `86` — retired: the `send_outcomes` table, shipped in 0.11.2, so a store that applied it may
 //!   hold a receipt written on that build. **Never reuse this id**; entry `88` carries those rows
 //!   onto their `turn` records and drops the table.
-//! - `88`–`102` — no shipped build records them. Next id: `103`.
+//! - `88`–`103` — no shipped build records them. Next id: `104`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -614,6 +614,8 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 /// - `99` adds the turn and pending-job identity columns to session messages.
 /// - `100` drops the four write-only columns from core; `101` drops the write-only `llm_failures`
 ///   table from logs; `102` drops the stored duplicate `session_metadata.image_count`.
+/// - `103` drops a stored routing row for the current default chat model so its built-in list
+///   takes over.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -734,6 +736,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "102",
         target: TargetDb::Core,
         body: MigrationBody::Rust(drop_session_metadata_image_count),
+    },
+    Migration {
+        id: "103",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(drop_default_chat_model_routing),
     },
 ];
 
@@ -1093,6 +1100,22 @@ async fn run_retire_image_gen_model(conn: &Connection) -> anyhow::Result<()> {
     )
     .await
     .context("Failed to drop the retired image-generation model's routing row")?;
+    Ok(())
+}
+
+fn drop_default_chat_model_routing(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_drop_default_chat_model_routing(conn))
+}
+
+/// Entry `103`: drop the stored priority list of the current default chat model so its built-in
+/// list takes over — the owner's earlier value is discarded by design. Exact model id only.
+async fn run_drop_default_chat_model_routing(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute(
+        "DELETE FROM config_model_routing WHERE model = ?1",
+        params![crate::config::DEFAULT_CHAT_MODEL],
+    )
+    .await
+    .context("Failed to drop the default chat model's stored routing row")?;
     Ok(())
 }
 
@@ -2316,8 +2339,8 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "100", "102", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91",
-                "92", "93", "94", "95", "96", "97", "98", "99"
+                "100", "102", "103", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89",
+                "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -2402,6 +2425,53 @@ mod tests {
             .await
             .expect("re-run entry 81 body");
         assert_eq!(model_routing_orders(&conn).await, remaining);
+    }
+
+    /// Behavioral pin for entry `103`: the stored priority list of the default chat model is
+    /// deleted, while every other routing row survives verbatim.
+    #[tokio::test]
+    async fn drop_default_chat_model_routing_deletes_only_that_model() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(tmp.path(), crate::db::CONSOLIDATED_DB_NAME),
+            "",
+        )
+        .await
+        .expect("open core");
+        run_catalog(&conn, TargetDb::Core, &MIGRATIONS[..1])
+            .await
+            .expect("baseline catalog");
+        for (model, order) in [
+            (crate::config::DEFAULT_CHAT_MODEL, "user/pick"),
+            ("deepseek/deepseek-v4.1-flash-1017", "deepseek"),
+            ("qwen/qwen3.8-flash", "GMICloud"),
+        ] {
+            conn.execute(
+                "INSERT INTO config_model_routing (model, provider_order) VALUES (?1, ?2)",
+                params![model, order],
+            )
+            .await
+            .unwrap();
+        }
+
+        let entry = MIGRATIONS
+            .iter()
+            .find(|m| m.id == "103")
+            .expect("entry 103 in the catalog");
+        run_catalog(&conn, TargetDb::Core, std::slice::from_ref(entry))
+            .await
+            .expect("apply entry 103");
+        assert_eq!(
+            model_routing_orders(&conn).await,
+            vec![
+                (
+                    "deepseek/deepseek-v4.1-flash-1017".to_string(),
+                    "deepseek".to_string()
+                ),
+                ("qwen/qwen3.8-flash".to_string(), "GMICloud".to_string()),
+            ],
+            "only the exact default chat model id may be dropped"
+        );
     }
 
     /// The boot open's schema reason to run its integrity scan: a catalog entry the store does not

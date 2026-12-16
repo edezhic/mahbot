@@ -28,9 +28,25 @@ use tokio::fs;
 pub(crate) const DEFAULT_PROVIDER_ENDPOINT: &str = "https://openrouter.ai/api/v1";
 
 /// The default chat model for both slots; it must be a model the provider catalogue serves.
-const DEFAULT_CHAT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
+pub(crate) const DEFAULT_CHAT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 pub(crate) const DEFAULT_MANAGER_MODEL: &str = DEFAULT_CHAT_MODEL;
 pub(crate) const DEFAULT_WORKER_MODEL: &str = DEFAULT_CHAT_MODEL;
+
+/// Every value a release ever compiled as a slot default, newest first: one stored verbatim was
+/// never chosen, so [`migrate_old_default_models`] rewrites it on boot.
+const OLD_DEFAULT_MANAGER_MODELS: &[&str] = &[
+    "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek/deepseek-v4.1-flash",
+    "z-ai/glm-5.3-flash",
+    "deepseek/deepseek-v4-flash-vision-exp",
+    "deepseek/deepseek-v4-pro-0813",
+];
+const OLD_DEFAULT_WORKER_MODELS: &[&str] = &[
+    "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek/deepseek-v4.1-flash",
+    "deepseek/deepseek-v4-flash-vision-exp",
+    "deepseek/deepseek-v4-flash-0731",
+];
 /// Used by every account with no explicit pick; it must be in [`SHIPPED_IMAGE_GEN_MODELS`].
 pub(crate) const DEFAULT_IMAGE_GEN_MODEL: &str = "google/gemini-nano-banana-3";
 /// Used by every account with no explicit pick; every default must be in [`SHIPPED_VIDEO_MODELS`].
@@ -636,11 +652,10 @@ fn config_db_is_fresh(mahbot_dir: &std::path::Path) -> bool {
     !crate::db::store_db_path(mahbot_dir, "config").exists()
 }
 
-/// The endpoints the benchmark of 15 November 2026 chose for the default chat model: the three
-/// cheapest that held the prompt cache, in priority order. The list deliberately spans two hosts,
-/// the opposite of the accidental cross-host routing the family rule below guards against, so it
-/// must not be "simplified" to a single host.
-const DEFAULT_CHAT_MODEL_ROUTING: &str = "deepinfra/fp8/flex,deepinfra/fp8,stepfun/fp8";
+/// The built-in priority list for the default chat model, highest priority first. The list
+/// deliberately spans two hosts, the opposite of the accidental cross-host routing the family rule
+/// below guards against, so it must not be "simplified" to a single host.
+const DEFAULT_CHAT_MODEL_ROUTING: &str = "fireworks/spot,deepinfra/fp8,stepfun/fp8";
 
 /// The media models' provider pins, checked by hand against OpenRouter's endpoint directory.
 const MEDIA_MODEL_ROUTINGS: &[(&str, &str)] = &[
@@ -726,12 +741,58 @@ async fn seed_fresh_install_defaults_from_flag(
     seed_fresh_install_defaults(fresh, store).await
 }
 
+/// Rewrite stored manager/worker rows holding any historical compiled default to the current
+/// default, exact-matched on the full provider-prefixed string, so an installation that skipped
+/// releases migrates too. A custom endpoint's models are the user's and stay untouched. A slot
+/// rewrite seeds the routing row only when the new model has no built-in list. Idempotent.
+async fn migrate_old_default_models(store: &crate::config_db::ConfigStore) -> Result<()> {
+    let custom_endpoint = store
+        .get_kv(CONFIG_KEY_PROVIDER_ENDPOINT)
+        .await?
+        .is_some_and(|endpoint| {
+            let endpoint = endpoint.trim();
+            !endpoint.is_empty() && !is_default_endpoint(endpoint)
+        });
+    if custom_endpoint {
+        return Ok(());
+    }
+    let mut changed_manager = 0;
+    for old in OLD_DEFAULT_MANAGER_MODELS {
+        changed_manager += store
+            .migrate_kv_if_equals(CONFIG_KEY_MANAGER_MODEL, old, DEFAULT_MANAGER_MODEL)
+            .await?;
+    }
+    let mut changed_worker = 0;
+    for old in OLD_DEFAULT_WORKER_MODELS {
+        changed_worker += store
+            .migrate_kv_if_equals(CONFIG_KEY_WORKER_MODEL, old, DEFAULT_WORKER_MODEL)
+            .await?;
+    }
+    for (changed, model) in [
+        (changed_manager, DEFAULT_MANAGER_MODEL),
+        (changed_worker, DEFAULT_WORKER_MODEL),
+    ] {
+        if changed > 0 {
+            seed_default_routing_row(store, model).await?;
+        }
+    }
+    if changed_manager > 0 || changed_worker > 0 {
+        tracing::info!(
+            manager_rows = changed_manager,
+            worker_rows = changed_worker,
+            "Migrated stored old default models to the current defaults"
+        );
+    }
+    Ok(())
+}
+
 /// Overlay persisted settings on the hardcoded defaults, atomically; called after `config_db` init.
 pub async fn reload_from_db() -> Result<()> {
     let store = crate::config_db::store();
     let mut config = ConfigData::STRUCT_FIELDS_DEFAULT;
 
     seed_fresh_install_defaults_from_flag(store).await?;
+    migrate_old_default_models(store).await?;
 
     let kvs = store.get_all_kv().await?;
     for (key, value) in &kvs {
@@ -1100,6 +1161,26 @@ fn validate_config(config: &ConfigData) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// A mistyped default id fails the suite before any provider request is made, and the routing
+    /// list is exact and ordered.
+    #[test]
+    fn default_model_identifier_and_routing_are_pinned() {
+        let reload = ConfigReload::const_new();
+        assert_eq!(reload.manager_model(), "deepseek/deepseek-v4.1-flash-1214");
+        assert_eq!(reload.worker_model(), "deepseek/deepseek-v4.1-flash-1214");
+        assert_eq!(
+            default_model_routing(DEFAULT_CHAT_MODEL),
+            Some("fireworks/spot,deepinfra/fp8,stepfun/fp8")
+        );
+        for other in [
+            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1214-preview",
+        ] {
+            assert_eq!(default_model_routing(other), Some("deepseek"));
+        }
+    }
+
     /// The shipped media lists, the picker defaults and the coded pins move together: a default
     /// outside its list is un-pickable, and a pin with no listed model is a stale entry.
     #[test]
@@ -1191,6 +1272,80 @@ mod tests {
         };
         config.normalize();
         validate_config(&config).unwrap();
+    }
+
+    /// Every historical slot default moves to the current one, a user pick stays, a custom
+    /// endpoint's slot models stay, and no routing row is written for the built-in default.
+    #[tokio::test]
+    async fn migrate_old_default_models_rewrites_every_previous_default() {
+        let (store, _dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
+
+        for old in OLD_DEFAULT_MANAGER_MODELS {
+            store.set_kv(CONFIG_KEY_MANAGER_MODEL, old).await.unwrap();
+            migrate_old_default_models(&store).await.unwrap();
+            assert_eq!(
+                store
+                    .get_kv(CONFIG_KEY_MANAGER_MODEL)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(DEFAULT_MANAGER_MODEL)
+            );
+        }
+        for old in OLD_DEFAULT_WORKER_MODELS {
+            store.set_kv(CONFIG_KEY_WORKER_MODEL, old).await.unwrap();
+            migrate_old_default_models(&store).await.unwrap();
+            assert_eq!(
+                store
+                    .get_kv(CONFIG_KEY_WORKER_MODEL)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(DEFAULT_WORKER_MODEL)
+            );
+        }
+        assert!(
+            built_in_model_routing(DEFAULT_CHAT_MODEL).is_some(),
+            "the migrated-to default has a built-in list"
+        );
+        assert!(
+            store.get_all_model_routings().await.unwrap().is_empty(),
+            "migrating a slot to a model with a built-in list must not write a routing row"
+        );
+
+        store
+            .set_kv(CONFIG_KEY_MANAGER_MODEL, "user/chosen-model")
+            .await
+            .unwrap();
+        migrate_old_default_models(&store).await.unwrap();
+        assert_eq!(
+            store
+                .get_kv(CONFIG_KEY_MANAGER_MODEL)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("user/chosen-model"),
+            "a user choice is untouched"
+        );
+
+        store
+            .set_kv(CONFIG_KEY_PROVIDER_ENDPOINT, "http://localhost:8080/v1")
+            .await
+            .unwrap();
+        store
+            .set_kv(CONFIG_KEY_MANAGER_MODEL, OLD_DEFAULT_MANAGER_MODELS[0])
+            .await
+            .unwrap();
+        migrate_old_default_models(&store).await.unwrap();
+        assert_eq!(
+            store
+                .get_kv(CONFIG_KEY_MANAGER_MODEL)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(OLD_DEFAULT_MANAGER_MODELS[0]),
+            "a custom endpoint's model is untouched"
+        );
     }
 
     /// A `config_kv` key carrying a `':'` is an integration's own slot: a reload keeps it, and the
