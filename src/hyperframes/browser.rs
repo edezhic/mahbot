@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::tools::shell::ProgramOutcome;
-use crate::util::http::{DownloadSizeCheck, build_download_client, download_verified};
+use crate::util::http::{DownloadSizeCheck, build_download_client};
 
 /// The channel Google calls "last known good", and the file listing each channel's version.
 const LAST_KNOWN_GOOD: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
@@ -318,22 +318,16 @@ async fn install_build(
     let work = super::scratch(root).map_err(Unavailable::Missing)?;
     let archive = work.path().join("chrome-headless-shell.zip");
     // Google publishes no digest, so the proof is the binary answering below.
-    download_verified(
+    crate::util::managed_bin::download_checked(
         client,
         url,
         &archive,
         "",
-        None,
         DownloadSizeCheck::None,
-        |_, _| {},
+        "the browser build",
     )
     .await
-    .map_err(|e| {
-        Unavailable::Missing(format!(
-            "the browser build could not be downloaded: {}",
-            crate::util::managed_bin::download_reason(&e)
-        ))
-    })?;
+    .map_err(Unavailable::Missing)?;
     let extracted = work.path().join("extracted");
     fs::create_dir_all(&extracted).map_err(|e| {
         Unavailable::Missing(format!(

@@ -1,15 +1,18 @@
 //! Managed-binary release mechanics shared by every installer that fetches a prebuilt artifact:
-//! chrome-use, the managed bun runtime, the Bot API server and the product's own ffmpeg pair.
+//! chrome-use, the managed bun runtime, the Bot API server, the product's own ffmpeg pair,
+//! photocraft, the HyperFrames browser build and npm package, and self-update.
 //!
 //! Each tool lands where its own installer puts it — bun in `~/.bun/bin`, the browser helper in
 //! `/usr/local/bin` when it already holds a copy or can be written, else `~/.local/bin` (Windows:
 //! `%LOCALAPPDATA%\Programs\chrome-use`), the vendor defaults quoted at
 //! [`chrome_use_user_bin_dir`]; nothing here edits the owner's search path
 //! (`crate::util::owner_path` does). Every install is swapped in atomically and verified against
-//! the SHA-256 published with the release. The primitives are release-format agnostic — chrome-use
-//! reads a `<asset>.sha256` sidecar and a tar.gz, bun a `SHASUMS256.txt` and a zip — and the
-//! prerelease streams are read through their own listing, not `releases/latest`.
-//! [`mahbot_install_dir`] is the one place inside the product naming its own install location.
+//! the publisher's SHA-256 digest where one is published; the browser build, the HyperFrames npm
+//! package and self-update publish none and rely on their own checks. The primitives are
+//! release-format agnostic — chrome-use reads a `<asset>.sha256` sidecar and a tar.gz, bun a
+//! `SHASUMS256.txt` and a zip — and the prerelease streams are read through their own listing, not
+//! `releases/latest`. [`mahbot_install_dir`] is the one place inside the product naming its own
+//! install location.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -190,6 +193,30 @@ pub(crate) fn download_reason(error: &anyhow::Error) -> String {
         }
     }
     "the release download could not be completed".to_string()
+}
+
+/// Download `url` to `dest`, verifying the stream against `expected_sha256` (skipped when empty)
+/// and the size against `size_check`; failures carry `subject` and a classified reason. Uses no
+/// timeout override and no progress callback — callers needing either must not use this.
+pub(crate) async fn download_checked(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected_sha256: &str,
+    size_check: crate::util::http::DownloadSizeCheck,
+    subject: &str,
+) -> Result<(), String> {
+    crate::util::http::download_verified(
+        client,
+        url,
+        dest,
+        expected_sha256,
+        None,
+        size_check,
+        |_, _| {},
+    )
+    .await
+    .map_err(|e| format!("{subject} could not be downloaded: {}", download_reason(&e)))
 }
 
 // `(hash, filename)` from a `.sha256` sidecar. The hash must be 64 hex chars (lowercased) and a

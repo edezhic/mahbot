@@ -1777,7 +1777,7 @@ fn advise_extension_skew(status: &Value) {
 /// sidecar (missing, unreadable or mismatching is a HARD failure), and extract the binary into a
 /// temp dir. The caller must keep the guard alive until the binary is in place.
 async fn download_chrome_use_binary(tag: &str) -> Result<(tempfile::TempDir, PathBuf), String> {
-    use crate::util::http::{DownloadSizeCheck, build_download_client, download_verified};
+    use crate::util::http::{DownloadSizeCheck, build_download_client};
 
     let platform = release_asset_name()?;
     let asset = format!("chrome-use-{platform}.tar.gz");
@@ -1827,22 +1827,15 @@ async fn download_chrome_use_binary(tag: &str) -> Result<(tempfile::TempDir, Pat
         )
     })?;
     let archive_path = dir.path().join("archive.tar.gz");
-    download_verified(
+    crate::util::managed_bin::download_checked(
         &client,
         &tgz_url,
         &archive_path,
         &hash,
-        None,
         DownloadSizeCheck::None,
-        |_, _| {},
+        "the release archive",
     )
-    .await
-    .map_err(|e| {
-        format!(
-            "the release archive could not be downloaded: {}",
-            crate::util::managed_bin::download_reason(&e)
-        )
-    })?;
+    .await?;
 
     let out_path = crate::util::managed_bin::extract_single_file_tar_gz(
         &archive_path,

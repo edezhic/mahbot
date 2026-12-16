@@ -173,7 +173,7 @@ async fn install(release: &Release) -> Result<PathBuf, String> {
 
 /// [`install`] under the lock its caller already holds.
 async fn install_locked(release: &Release) -> Result<PathBuf, String> {
-    use crate::util::http::{DownloadSizeCheck, download_verified};
+    use crate::util::http::DownloadSizeCheck;
 
     let root = root()?;
     let program = root.join(program_file());
@@ -199,22 +199,15 @@ async fn install_locked(release: &Release) -> Result<PathBuf, String> {
         .tempdir_in(&root)
         .map_err(|e| format!("the staging directory could not be created ({})", e.kind()))?;
     let archive = staging.path().join(&asset);
-    download_verified(
+    managed_bin::download_checked(
         managed_bin::download_client()?,
         &format!("{DOWNLOADS}/{tag}/{asset}"),
         &archive,
         &digest,
-        None,
         DownloadSizeCheck::Exact,
-        |_, _| {},
+        "the photocraft release",
     )
-    .await
-    .map_err(|e| {
-        format!(
-            "the photocraft release could not be downloaded: {}",
-            managed_bin::download_reason(&e)
-        )
-    })?;
+    .await?;
     let staged = extract(&archive, staging.path())?;
 
     // The proof no checksum gives: it runs here and reports the release's version.

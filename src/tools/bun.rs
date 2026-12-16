@@ -157,54 +157,12 @@ async fn macos_sysctl_has_avx2() -> bool {
     sysctl_has_avx2(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// The SHA-256 for `asset` in a `SHASUMS256.txt` body; `Err` when nothing matches, which is
-/// non-fatal.
-fn shasums256_hash_for(body: &str, asset: &str) -> Result<String, String> {
-    for line in body.lines() {
-        if let Some((hash, name)) = crate::util::managed_bin::parse_sha256_sidecar(line)
-            && name == asset
-        {
-            return Ok(hash);
-        }
-    }
-    Err(format!("SHASUMS256.txt has no entry for {asset}"))
-}
-
-/// Fetch `SHASUMS256.txt` and extract `asset`'s hash; failures are classified path- and URL-free.
-async fn shasums256_hash(
-    client: &reqwest::Client,
-    tag: &str,
-    asset: &str,
-) -> Result<String, String> {
-    let url =
-        format!("https://github.com/{BUN_RELEASE_REPO}/releases/download/{tag}/SHASUMS256.txt");
-    let response = client.get(&url).send().await.map_err(|e| {
-        format!(
-            "failed to fetch SHASUMS256.txt: {}",
-            crate::util::managed_bin::request_reason(&e)
-        )
-    })?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "failed to fetch SHASUMS256.txt: HTTP {}",
-            response.status()
-        ));
-    }
-    let body = response.text().await.map_err(|e| {
-        format!(
-            "failed to read SHASUMS256.txt: {}",
-            crate::util::managed_bin::request_reason(&e)
-        )
-    })?;
-    shasums256_hash_for(&body, asset)
-}
-
 /// Bring `~/.bun/bin` up to the newest release: download, verify against `SHASUMS256.txt`, extract
 /// the single binary and place it; failures are path- and URL-free.
 async fn install_latest(
     release: Option<crate::util::managed_bin::Release>,
 ) -> Result<PathBuf, String> {
-    use crate::util::http::{DownloadSizeCheck, build_download_client, download_verified};
+    use crate::util::http::{DownloadSizeCheck, build_download_client};
 
     // The destination is resolved before anything is fetched: no home, no download.
     let dest = crate::util::managed_bin::bun_bin_dir()
@@ -221,7 +179,11 @@ async fn install_latest(
     let url = format!("https://github.com/{BUN_RELEASE_REPO}/releases/download/{tag}/{asset}");
     let client = build_download_client(BUN_DOWNLOAD_TIMEOUT)
         .map_err(|_| "the download client could not be built".to_string())?;
-    let hash = shasums256_hash(&client, &tag, &asset).await?;
+    let sums_url =
+        format!("https://github.com/{BUN_RELEASE_REPO}/releases/download/{tag}/SHASUMS256.txt");
+    let sums = crate::util::managed_bin::fetch_sha256_sums(&sums_url, "SHASUMS256.txt").await?;
+    let hash = crate::util::managed_bin::sha256_for(&sums, &asset)
+        .ok_or_else(|| format!("SHASUMS256.txt has no entry for {asset}"))?;
     let dir = tempfile::tempdir().map_err(|e| {
         format!(
             "the download's temporary directory could not be created ({})",
@@ -229,22 +191,15 @@ async fn install_latest(
         )
     })?;
     let archive_path = dir.path().join("bun.zip");
-    download_verified(
+    crate::util::managed_bin::download_checked(
         &client,
         &url,
         &archive_path,
         &hash,
-        None,
         DownloadSizeCheck::None,
-        |_, _| {},
+        "the bun release",
     )
-    .await
-    .map_err(|e| {
-        format!(
-            "the bun release could not be downloaded: {}",
-            crate::util::managed_bin::download_reason(&e)
-        )
-    })?;
+    .await?;
     let fresh = crate::util::managed_bin::extract_single_file_zip(
         &archive_path,
         dir.path(),

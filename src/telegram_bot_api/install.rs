@@ -116,7 +116,7 @@ fn newest_for(listing: &[serde_json::Value], os: &str, arch: &str) -> Option<Rel
 /// Download, verify, extract and place `release`'s archive. Every failure names the operation and a
 /// reason with no local path and no URL.
 pub(super) async fn install(release: Release) -> Result<Version, String> {
-    use crate::util::http::{DownloadSizeCheck, download_verified};
+    use crate::util::http::DownloadSizeCheck;
 
     let dest = binary_path().ok_or_else(|| "the install directory is unavailable".to_string())?;
     let file = file_name();
@@ -141,22 +141,15 @@ pub(super) async fn install(release: Release) -> Result<Version, String> {
     let archive = work
         .path()
         .join(release.archive_url.rsplit('/').next().unwrap_or("server"));
-    download_verified(
+    crate::util::managed_bin::download_checked(
         client,
         &release.archive_url,
         &archive,
         &hash,
-        None,
         DownloadSizeCheck::None,
-        |_, _| {},
+        "the server release",
     )
-    .await
-    .map_err(|e| {
-        format!(
-            "the server release could not be downloaded: {}",
-            crate::util::managed_bin::download_reason(&e)
-        )
-    })?;
+    .await?;
 
     let fresh = if archive.extension().and_then(|e| e.to_str()) == Some("zip") {
         crate::util::managed_bin::extract_single_file_zip(&archive, work.path(), file)?

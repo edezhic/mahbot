@@ -348,7 +348,7 @@ async fn newest() -> Result<Build, String> {
 /// anything is downloaded, the archive is verified as it streams, and the pair is proved to run
 /// before the directory is renamed into place.
 async fn install(root: &Path, build: &Build) -> Result<(), String> {
-    use crate::util::http::{DownloadSizeCheck, download_verified};
+    use crate::util::http::DownloadSizeCheck;
 
     let (os, arch) = managed_bin::host_os_arch()?;
     let tag = &build.tag;
@@ -368,22 +368,15 @@ async fn install(root: &Path, build: &Build) -> Result<(), String> {
     fs::create_dir_all(&downloads)
         .map_err(|e| format!("the download directory could not be created ({})", e.kind()))?;
     let archive = downloads.join(&asset);
-    download_verified(
+    managed_bin::download_checked(
         managed_bin::download_client()?,
         &format!("{base}/{tag}/{asset}"),
         &archive,
         &digest,
-        None,
         DownloadSizeCheck::Exact,
-        |_, _| {},
+        "the ffmpeg release",
     )
-    .await
-    .map_err(|e| {
-        format!(
-            "the ffmpeg release could not be downloaded: {}",
-            managed_bin::download_reason(&e)
-        )
-    })?;
+    .await?;
 
     // On the same filesystem as its destination, so the final rename is a rename. The guard removes
     // it on every failure.
