@@ -565,6 +565,35 @@ pub(crate) async fn broadcast_and_persist_agent_response(
         .await;
 }
 
+/// Tell the user in the chat `msg` came from what became of the message, and keep the notice in
+/// that conversation's history. Delivery to the originating channel and the GUI history write
+/// happen together; a failed send is logged, never fatal.
+pub async fn broadcast_and_persist_notice(msg: &ChannelMessage, content: &str) {
+    broadcast_and_persist_agent_response(
+        &msg.user_name,
+        &msg.channel,
+        content,
+        "voice".to_string(),
+        &msg.workspace,
+        None,
+    )
+    .await;
+    // The transport send runs on its own so a slow channel cannot hold the message that produced
+    // the notice from reaching the Assistant.
+    let channel = msg.channel.clone();
+    let recipient = msg.reply_target.clone();
+    let content = content.to_string();
+    tokio::spawn(async move {
+        if let Err(e) = send_text(&channel, &recipient, content).await {
+            tracing::warn!(
+                channel = %channel,
+                error = %format!("{e:#}"),
+                "Failed to deliver a chat notice to the user"
+            );
+        }
+    });
+}
+
 /// Send a [`ChatEvent::Message`] to the broadcast channel — the single entry point for every
 /// message broadcast. A caller that must correlate the broadcast with a persist generates a stable
 /// [`message_id`] and [`timestamp`].

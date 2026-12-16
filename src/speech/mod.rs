@@ -26,15 +26,27 @@ pub(crate) mod synth;
 
 pub(crate) use decode::{Sound, sound_of_file};
 pub(crate) use engine::{
-    INFERENCE_TIMEOUT, InferenceTimedOut, Interrupted, Segment, UNTRANSCRIBED, Unreadable,
-    embed_clip, embed_clips, embed_pair, ensure_ready_once, is_listening_failed,
-    is_listening_loaded, is_listening_loading, is_silence_label, is_speech_label,
-    is_transcriber_failed, listening_state, retry_listening, retry_transcription,
-    spawn_listening_init, spawn_transcriber_init, transcribe_file_async, transcribe_pieces,
-    transcribe_samples,
+    INFERENCE_TIMEOUT, Interrupted, Segment, UNTRANSCRIBED, Unreadable, embed_clip, embed_clips,
+    embed_pair, ensure_ready_once, is_listening_failed, is_listening_loaded, is_listening_loading,
+    is_silence_label, is_speech_label, is_timeout, is_transcriber_failed, listening_state,
+    retry_listening, retry_transcription, spawn_listening_init, spawn_transcriber_init,
+    transcribe_file_async, transcribe_pieces, transcribe_samples,
 };
 
 pub use models::check_once as verify_models_once;
+
+/// Log a failed transcription: a timeout names itself as one, any other error carries its cause
+/// chain.
+pub(crate) fn warn_transcription_failure(context: &str, error: &anyhow::Error) {
+    if is_timeout(error) {
+        warn!(
+            "{context} timed out after {} minutes",
+            INFERENCE_TIMEOUT.as_secs() / 60
+        );
+    } else {
+        warn!(error = %format!("{error:#}"), "{context} failed");
+    }
+}
 
 /// The transcription switches the inference crate reads, and the value the product ships each with;
 /// the names are the crate's own, so a rename is a review item.
@@ -181,5 +193,16 @@ mod tests {
                 "{key} was not pinned"
             );
         }
+    }
+
+    #[test]
+    fn a_recognition_timeout_is_told_apart_from_any_other_failure() {
+        assert!(is_timeout(&anyhow::Error::new(engine::InferenceTimedOut)));
+        assert!(is_timeout(
+            &anyhow::Error::new(engine::InferenceTimedOut).context("wrapped")
+        ));
+        assert!(!is_timeout(
+            &anyhow::anyhow!("the sound could not be decoded").context("transcription failed")
+        ));
     }
 }

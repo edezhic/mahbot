@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use mahbot::agent::message_router;
 use mahbot::channels::broadcast_and_persist_incoming_message;
-use mahbot::channels::{Channel, ChannelMessage};
+use mahbot::channels::{Channel, ChannelMessage, broadcast_and_persist_notice};
 use mahbot::cli::EntryPoint;
 use mahbot::gui::{Dashboard, JETBRAINS_MONO, Message as DashboardMessage};
 use mahbot::logs::LogStore;
@@ -1313,8 +1313,9 @@ async fn process_channel_message(msg: ChannelMessage) {
 
     // Before broadcast, so the GUI receives the enriched form instead of raw `[AUDIO:path]`
     // markers. Images become native data-URI parts, videos a workspace copy plus the clip's
-    // timeline, a recording a workspace copy plus its transcript.
-    futures_util::future::join_all(
+    // timeline, a recording a workspace copy plus its transcript. Each part's notices tell the
+    // user in the chat it came from that a recording could not be transcribed.
+    let notices = futures_util::future::join_all(
         parts
             .iter_mut()
             .map(|part| mahbot::channels::enrich_message(part, Some(ws.as_path()))),
@@ -1324,13 +1325,16 @@ async fn process_channel_message(msg: ChannelMessage) {
     // Each part in send order, so the user's own messages keep their exact appearance while the
     // assistant receives the whole burst as one request.
     let mut links = mahbot::channels::LinkBudget::per_message();
-    for (part, original_content) in parts.iter_mut().zip(&originals) {
+    for ((part, original_content), part_notices) in parts.iter_mut().zip(&originals).zip(notices) {
         // Broadcast/mirror. The owner's bubble shows the display form — a clip's timeline without
         // the frames the model reads as pictures. `persist_content` picks what reaches chat
         // history.
         let display = part.display_content.as_deref().unwrap_or(&part.content);
         let content_for_history = mahbot::channels::persist_content(original_content, display);
         broadcast_and_persist_incoming_message(part, display, &content_for_history).await;
+        for notice in part_notices {
+            broadcast_and_persist_notice(part, &notice).await;
+        }
 
         // After broadcast, so AI summaries don't appear in the user's own bubble.
         let enriched = mahbot::channels::enrich_links(&part.content, &mut links).await;

@@ -1823,7 +1823,7 @@ impl PipelineCtx {
                 true
             }
             Err(e) => {
-                warn!("Transcription failed: {e}");
+                crate::speech::warn_transcription_failure("Voice transcription", &e);
                 publish_recording(RecordingEvent::Failed(TRANSCRIPTION_FAILED_NOTICE));
                 false
             }

@@ -333,7 +333,7 @@ mod engine {
     use super::{Speak, misuse};
     use crate::cli::Exit;
     use crate::speech::{
-        INFERENCE_TIMEOUT, InferenceTimedOut, Sound, ensure_ready_once, sound_of_file, synth,
+        INFERENCE_TIMEOUT, Sound, ensure_ready_once, is_timeout, sound_of_file, synth,
         transcribe_file_async,
     };
     use crate::util::{AUDIO_EXTENSIONS, print_stderr, print_stdout};
@@ -412,7 +412,7 @@ mod engine {
                 Exit::Ok.code()
             }
             // The bound is told by the TYPE the failure carries, never its wording.
-            Err(e) if e.downcast_ref::<InferenceTimedOut>().is_some() => {
+            Err(e) if is_timeout(&e) => {
                 print_stderr(&format!(
                     "mahbot audio: the recording is longer than the local recogniser will take — \
                      it reached the engine's own {}-minute inference bound, and nothing was \

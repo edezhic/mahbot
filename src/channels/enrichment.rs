@@ -38,30 +38,67 @@ const AUDIO_ICON: &str = "🔊✍️";
 /// carries no `[AUDIO:…]` shape — that grammar is the media markers' own.
 const AUDIO_UNTRANSCRIBED: &str = "[Audio could not be transcribed]";
 
+/// What the user is told when a recording could not be transcribed and its copy was kept.
+const TRANSCRIPTION_FAILED_SAVED: &str =
+    "The voice message could not be transcribed. The recording was saved.";
+
+/// What the user is told when neither the transcript nor a saved copy exists.
+const TRANSCRIPTION_FAILED_UNSAVED: &str =
+    "The voice message could not be transcribed. The recording could not be saved.";
+
 /// The one definition of the marked-transcript form: it reads the same however it arrived.
 #[must_use]
 pub(crate) fn marked_transcript(text: &str) -> String {
     format!("{AUDIO_ICON} {text}")
 }
 
-/// One recording into words, or `None` on failure.
-async fn transcribe_audio_marker(path: &std::path::Path) -> Option<String> {
+/// What one recording turned into.
+enum AudioTranscription {
+    Words(String),
+    Empty,
+    Failed,
+}
+
+impl AudioTranscription {
+    /// The transcript annotation and the user notice, given whether the recording was saved.
+    fn resolve(self, saved: bool) -> (Option<String>, Option<String>) {
+        match self {
+            Self::Words(text) => (Some(text), None),
+            Self::Empty => (None, None),
+            Self::Failed => (
+                None,
+                Some(
+                    if saved {
+                        TRANSCRIPTION_FAILED_SAVED
+                    } else {
+                        TRANSCRIPTION_FAILED_UNSAVED
+                    }
+                    .to_string(),
+                ),
+            ),
+        }
+    }
+}
+
+/// One recording into words; logs why a failure happened.
+async fn transcribe_audio_marker(path: &std::path::Path) -> AudioTranscription {
     // The 10-minute engine bound: attached audio can be arbitrarily long.
     match crate::speech::transcribe_file_async(path, crate::speech::INFERENCE_TIMEOUT).await {
         Ok(text) => {
-            tracing::debug!("Local audio transcription succeeded");
             let text = text.trim();
-            if !text.is_empty() {
-                return Some(marked_transcript(text));
+            if text.is_empty() {
+                tracing::debug!("Local audio transcription produced no words");
+                AudioTranscription::Empty
+            } else {
+                tracing::debug!("Local audio transcription succeeded");
+                AudioTranscription::Words(marked_transcript(text))
             }
         }
         Err(e) => {
-            tracing::warn!(error = %e, "Local audio transcription failed");
+            crate::speech::warn_transcription_failure("Local audio transcription", &e);
+            AudioTranscription::Failed
         }
     }
-
-    tracing::warn!("Audio transcription unavailable");
-    None
 }
 
 /// Whether `path` exceeds the transport's `bound` for whole-file reads.
@@ -318,20 +355,33 @@ async fn video_timeline(path: &std::path::Path) -> Annotation {
     }
 }
 
-/// Handle an AUDIO marker: the annotation and whether the temp file may be deleted.
+/// The outcome of handling one AUDIO marker.
+struct AudioAction {
+    annotation: Annotation,
+    /// Whether the source temp file may be deleted.
+    delete_temp: bool,
+    /// What the user is told, when the recording failed to transcribe.
+    notice: Option<String>,
+}
+
+/// Handle an AUDIO marker.
 async fn handle_audio(
     path: &str,
     path_obj: &std::path::Path,
     uploads_dir: Option<&std::path::Path>,
     staging_dirs: &[String],
     processing_bound: Option<u64>,
-) -> (Annotation, bool) {
+) -> AudioAction {
     if !path_obj.is_file() || !crate::staging::is_staged(path_obj, staging_dirs).await {
         tracing::warn!(
             %path,
             "Audio marker is not an inbound attachment file — annotating without transcription"
         );
-        return (Annotation::shared(AUDIO_UNTRANSCRIBED.to_string()), false);
+        return AudioAction {
+            annotation: Annotation::shared(AUDIO_UNTRANSCRIBED.to_string()),
+            delete_temp: false,
+            notice: None,
+        };
     }
 
     // Above the bound the recording is kept but not read.
@@ -342,18 +392,21 @@ async fn handle_audio(
 
     // Save first: a failed transcription must not take the file.
     let saved = save_media_to_workspace(path_obj, uploads_dir, "audio", None).await;
-    let transcript = if too_large {
-        None
+    let (transcript, notice) = if too_large {
+        (None, None)
     } else {
         let source = saved
             .as_ref()
             .map_or(path_obj, |saved| saved.dest.as_path());
-        transcribe_audio_marker(source).await
+        transcribe_audio_marker(source)
+            .await
+            .resolve(saved.is_some())
     };
-    (
-        audio_annotation(saved.as_ref(), transcript),
-        saved.is_some(),
-    )
+    AudioAction {
+        annotation: audio_annotation(saved.as_ref(), transcript),
+        delete_temp: saved.is_some(),
+        notice,
+    }
 }
 
 /// What a recording reads as: the model gets the saved location under the transcript, the bubble
@@ -619,6 +672,8 @@ struct EnrichmentBatch {
     appended_markers: Vec<String>,
     /// Only this message's own attachments are queued.
     files_to_delete: Vec<std::path::PathBuf>,
+    /// Plain notices the user should be shown in the chat this message came from.
+    notices: Vec<String>,
 }
 
 impl EnrichmentBatch {
@@ -693,8 +748,12 @@ fn composed(annotations: &[Annotation], body: &str, pick: fn(&Annotation) -> &st
     }
 }
 
-/// Process every media marker in one pass; AUDIO and VIDEO are then stripped.
-pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&std::path::Path>) {
+/// Process every media marker in one pass; AUDIO and VIDEO are then stripped. Returns the plain
+/// notices the user should be shown in the chat this message came from.
+pub async fn enrich_message(
+    msg: &mut ChannelMessage,
+    workspace_path: Option<&std::path::Path>,
+) -> Vec<String> {
     let mut batch = EnrichmentBatch::default();
     let mut result = msg.content.clone();
     let uploads_dir = workspace_path.map(|p| p.join(crate::users::UPLOADS_DIR));
@@ -752,7 +811,11 @@ pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&st
                 }
             }
             MediaMarkerKind::Audio => {
-                let (annotation, delete_temp) = handle_audio(
+                let AudioAction {
+                    annotation,
+                    delete_temp,
+                    notice,
+                } = handle_audio(
                     path,
                     path_obj,
                     uploads_dir.as_deref(),
@@ -761,6 +824,9 @@ pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&st
                 )
                 .await;
                 batch.annotations.push(annotation);
+                if let Some(notice) = notice {
+                    batch.notices.push(notice);
+                }
                 if delete_temp {
                     batch.files_to_delete.push(path_obj.to_path_buf());
                 }
@@ -782,9 +848,11 @@ pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&st
         }
     }
 
+    let notices = std::mem::take(&mut batch.notices);
     let (content, display) = batch.finish(result, &staging_dirs).await;
     msg.display_content = display;
     msg.content = content;
+    notices
 }
 
 /// A marker naming a path under the staging root; [`crate::channels::persist_content`] then
@@ -1254,7 +1322,7 @@ mod tests {
         let path_str = tmp.to_string_lossy().to_string();
 
         let mut msg = inbound_msg(7010, &format!("Audio: [AUDIO:{path_str}]"));
-        enrich_message(&mut msg, Some(ws_path.as_path())).await;
+        let notices = enrich_message(&mut msg, Some(ws_path.as_path())).await;
 
         // The copy keeps the recording's real container and bytes.
         let uploads = ws_path.join("uploads");
@@ -1278,8 +1346,28 @@ mod tests {
             format!("[Saved audio: {}]\n\nAudio:", saved[0].display())
         );
         assert_eq!(msg.display_content, None);
+        assert_eq!(notices, vec![TRANSCRIPTION_FAILED_SAVED.to_string()]);
 
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
+    }
+
+    #[tokio::test]
+    async fn enrich_audio_without_a_saved_copy_reports_that_in_the_notice() {
+        let (msg_dir, tmp) = inbound_attachment_fixture(7038, "voice.oga", b"fake audio").await;
+        let path_str = tmp.to_string_lossy().to_string();
+
+        let mut msg = inbound_msg(7038, &format!("Audio: [AUDIO:{path_str}]"));
+        let notices = enrich_message(&mut msg, None).await;
+
+        assert_eq!(notices, vec![TRANSCRIPTION_FAILED_UNSAVED.to_string()]);
+        assert!(
+            msg.content.starts_with(AUDIO_UNTRANSCRIBED),
+            "the model still sees the untranscribed recording, got: {}",
+            msg.content
+        );
+
+        let _ = tokio::fs::remove_dir_all(&msg_dir).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
     }
 
     /// Above the bound the recording is saved and never read.
@@ -1300,7 +1388,7 @@ mod tests {
 
         let mut msg = inbound_msg(7027, &format!("Song: [AUDIO:{}]", tmp.display()));
         msg.attachment_limit = Some(oversized / 2);
-        enrich_message(&mut msg, Some(ws_path.as_path())).await;
+        let notices = enrich_message(&mut msg, Some(ws_path.as_path())).await;
 
         let uploads = ws_path.join("uploads");
         let saved: Vec<_> = std::fs::read_dir(&uploads)
@@ -1320,8 +1408,49 @@ mod tests {
             format!("[Saved audio: {}]\n\nSong:", saved[0].display())
         );
         assert_eq!(msg.display_content, None);
+        assert!(
+            notices.is_empty(),
+            "a deliberately unread recording tells the user nothing: {notices:?}"
+        );
 
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
+    }
+
+    #[tokio::test]
+    async fn enrich_audio_marker_outside_attachments_does_not_notify() {
+        let (tmp_root, ws_path, tmp) =
+            out_of_scope_fixture("test_enrich_audio_invalid", "note.oga", b"fake audio").await;
+        let mut msg = test_msg(&format!("Audio: [AUDIO:{}]", tmp.display()));
+        let notices = enrich_message(&mut msg, Some(ws_path.as_path())).await;
+
+        assert!(
+            notices.is_empty(),
+            "an invalid marker is not a failed recording: {notices:?}"
+        );
+        assert!(
+            msg.content.contains(AUDIO_UNTRANSCRIBED),
+            "the marker still annotates as untranscribed, got: {}",
+            msg.content
+        );
+
+        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
+    }
+
+    #[test]
+    fn audio_transcription_notifies_only_on_failure() {
+        let (transcript, notice) = AudioTranscription::Words(marked_transcript("hi")).resolve(true);
+        assert_eq!(transcript.as_deref(), Some("🔊✍️ hi"));
+        assert!(notice.is_none());
+
+        let (transcript, notice) = AudioTranscription::Empty.resolve(true);
+        assert!(transcript.is_none() && notice.is_none());
+
+        let (transcript, notice) = AudioTranscription::Failed.resolve(true);
+        assert!(transcript.is_none());
+        assert_eq!(notice.as_deref(), Some(TRANSCRIPTION_FAILED_SAVED));
+
+        let (_, notice) = AudioTranscription::Failed.resolve(false);
+        assert_eq!(notice.as_deref(), Some(TRANSCRIPTION_FAILED_UNSAVED));
     }
 
     #[test]

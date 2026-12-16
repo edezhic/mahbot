@@ -251,9 +251,7 @@ async fn read_batch(
         Err(error) => {
             batch.clear();
             // A bound and a stop are not failures: the timeline says how far it got.
-            let cut = error
-                .downcast_ref::<crate::speech::InferenceTimedOut>()
-                .is_some()
+            let cut = crate::speech::is_timeout(&error)
                 || error.downcast_ref::<crate::speech::Interrupted>().is_some();
             return Batch {
                 reached: None,

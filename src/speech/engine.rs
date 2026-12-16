@@ -52,6 +52,11 @@ impl std::fmt::Display for InferenceTimedOut {
 
 impl std::error::Error for InferenceTimedOut {}
 
+/// Whether `error` is the recogniser's own bound ([`InferenceTimedOut`]), however wrapped.
+pub(crate) fn is_timeout(error: &anyhow::Error) -> bool {
+    error.root_cause().is::<InferenceTimedOut>()
+}
+
 /// The product stopped while a pass was queued or running. A type rather than a message, so a
 /// caller can tell a stop from a bound.
 #[derive(Debug)]
@@ -281,6 +286,7 @@ async fn read_pieces(pieces: Vec<Piece>, deadline: Instant, grace: Duration) -> 
     if Instant::now() >= deadline {
         return Err(anyhow::Error::new(InferenceTimedOut));
     }
+    let has_pieces = !pieces.is_empty();
     let pass = tokio::task::spawn_blocking(move || {
         // The guard rides with the pass, so the engine stays taken until this task really ends.
         let _pass = pass_guard;
@@ -302,6 +308,11 @@ async fn read_pieces(pieces: Vec<Piece>, deadline: Instant, grace: Duration) -> 
                 .failure
                 .unwrap_or_else(|| anyhow::anyhow!("no piece was read"));
             Err(failure.context("the recording could not be transcribed"))
+        }
+        // The deadline can pass after the check above but before the first piece starts: that is a
+        // timeout, never an empty transcript.
+        Ok(Ok(read)) if has_pieces && read.pieces == 0 => {
+            Err(anyhow::Error::new(InferenceTimedOut))
         }
         Ok(Ok(read)) => Ok(read),
         Ok(Err(join)) => Err(anyhow::anyhow!("Inference task panicked: {join}")),
