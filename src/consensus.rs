@@ -587,7 +587,7 @@ pub(crate) async fn run_grouping_repair(
     let _call = crate::agent::registry::NON_AGENT_CALLS.register(purpose, &ws.name, work, false);
     crate::prompt::prepend_general_context(&mut request.messages, ws).await;
     let policy = RetryPolicy::synthesis();
-    let mut loop_state = RetryLoop::new(&policy);
+    let mut loop_state = RetryLoop::new_scoped(&policy, &request);
     let operation_started = Instant::now();
     let mut state = RepairState::new(items_by_agent);
     let mut rejections: Vec<String> = Vec::new();
@@ -596,6 +596,7 @@ pub(crate) async fn run_grouping_repair(
 
     for round in 1..=policy.max_attempts {
         let attempt_started = Instant::now();
+        loop_state.begin_attempt(attempt_started);
         if round > 1 {
             append_repair_instructions(&mut request, round, &state, &rejections, prev_round);
         }
@@ -608,7 +609,7 @@ pub(crate) async fn run_grouping_repair(
                     break;
                 }
                 // A dead pin does not get the rest of the ladder (see `providers::selection`).
-                crate::retry::retarget_after_failure(err.class, &mut request);
+                loop_state.retarget_after_failure(err.class, &mut request);
                 transport_failures += 1;
                 if round < policy.max_attempts
                     && let Err(FailureClass::Shutdown) =
@@ -742,7 +743,8 @@ pub(crate) async fn run_grouping_repair(
                 &anyhow::anyhow!("{detail}"),
                 None,
             );
-            loop_state.record(rec);
+            // Trail-only: no HTTP attempt failed here — no llm_failures row.
+            loop_state.record_trail_only(rec);
         }
         let final_class = loop_state.final_class();
         let exhausted = crate::retry::RetryExhausted::with_last_raw(

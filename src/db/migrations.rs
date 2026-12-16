@@ -20,7 +20,8 @@
 //! An entry stays only if it changes the end state of a brand-new database, or if it can still be
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
-//! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`104`.
+//! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
+//! `102`–`105`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -36,14 +37,19 @@
 //! - `86` — retired: the `send_outcomes` table, shipped in 0.11.2, so a store that applied it may
 //!   hold a receipt written on that build. **Never reuse this id**; entry `88` carries those rows
 //!   onto their `turn` records and drops the table.
-//! - `88`–`104` — no shipped build records them. Next id: `105`.
+//! - `101` — retired: the drop of `llm_failures`, shipped in 0.12.2. The table is not dead
+//!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
+//!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
+//!   that applied it.
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`, `105` — no shipped build
+//!   records them. Next id: `106`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
 //! baseline); `69` — the seed that wrote `audio_transcription_use_local = "false"`, an orphan
-//! setting nothing reads, and every 0.10.x store recorded it; `84` and `86` above. None is still
-//! needed on a supported store: a store a 0.10.0 release created is built by the baselines, and a
-//! store that ran the chain recorded whichever parts it ran.
+//! setting nothing reads, and every 0.10.x store recorded it; `84`, `86` and `101` above. None is
+//! still needed on a supported store: a store a 0.10.0 release created is built by the baselines,
+//! and a store that ran the chain recorded whichever parts it ran.
 //!
 //! Retired ids are retired, not recycled: the runner skips a recorded id, so a reused id would mean
 //! different things on different installations, and a brand-new database would execute it. A new id
@@ -423,9 +429,14 @@ CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(status, next_fire_
 CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_name, phase, is_archived, priority ASC, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id);";
 
-/// Entry `26`: the full current-shape logs schema — `logs`, `tool_calls`, `llm_requests` and
-/// `grep_telemetry` with only the indexes a product query's plan reaches. Every statement is
-/// `IF NOT EXISTS`, so on an existing logs store the batch is a no-op.
+/// Entry `26`: the full current-shape logs schema — `logs`, `tool_calls`, `llm_requests`,
+/// `llm_failures` and `grep_telemetry` with only the indexes a product query's plan reaches.
+/// Every statement is `IF NOT EXISTS`, so on an existing logs store the batch is a no-op.
+///
+/// `llm_failures` only APPEARS write-only: it is read through the product's read-only debug
+/// access (`mahbot debug` SQL) when diagnosing LLM failures (retry storms, repeated 429s,
+/// transport flaps, parse-failure loops, elevated per-agent/role failure rates), and must not be
+/// removed as dead weight.
 ///
 /// # The kept-index audit
 ///
@@ -434,6 +445,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id)
 /// - `tool_calls` — both retention rules cut on `recorded_at`; `idx_tool_calls_error_message`
 ///   serves the ad-hoc debug surface.
 /// - `llm_requests` and `grep_telemetry` — retention plans on their `recorded_at` indexes.
+/// - `llm_failures` — carries no index; it is read through the read-only debug access (`mahbot
+///   debug` SQL), never by a production query.
 ///
 /// A filterless `COUNT(*)` (the All Logs total, `mahbot debug`'s schema dump) plans onto whichever
 /// index it picks as a covering scan — any index or the table itself serves it, so that pick is not
@@ -522,6 +535,29 @@ CREATE INDEX IF NOT EXISTS idx_grep_telemetry_recorded_at ON grep_telemetry(reco
 CREATE TABLE IF NOT EXISTS trace_delivery (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+-- ── Per-attempt LLM failure trail ──────────────────────────────────────
+-- APPEARS write-only, but is read through the product's read-only debug access
+-- (`mahbot debug` SQL) when diagnosing LLM failures (retry storms, repeated
+-- 429s, transport flaps, parse-failure loops, elevated per-agent/role failure
+-- rates). Do not remove as dead weight. Carries no index by design.
+CREATE TABLE IF NOT EXISTS llm_failures (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id        TEXT NOT NULL,
+    recorded_at         TEXT NOT NULL,
+    purpose             TEXT NOT NULL,
+    agent_id            TEXT NOT NULL DEFAULT '',
+    role                TEXT NOT NULL DEFAULT '',
+    workspace           TEXT NOT NULL DEFAULT '',
+    ticket_id           TEXT,
+    model               TEXT NOT NULL,
+    routing             TEXT NOT NULL DEFAULT '',
+    attempt             INTEGER NOT NULL,
+    attempt_duration_ms INTEGER,
+    failure_class       TEXT NOT NULL,
+    finish_reason       TEXT,
+    retry_after_ms      INTEGER,
+    error_chain         TEXT NOT NULL DEFAULT ''
 );";
 
 /// Entry `81`: drop the stored provider priority list of `deepseek/deepseek-v4.1-flash-1017`, which
@@ -593,11 +629,43 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
     updated_at      TEXT NOT NULL
 );";
 
+/// Entry `105` (existing installs and stores that applied the retired `101`): the per-attempt LLM
+/// failure trail, guarded by `IF NOT EXISTS` so an existing table and its rows are untouched. The
+/// table only APPEARS write-only: it is read through the product's read-only debug access (`mahbot
+/// debug` SQL) when diagnosing LLM failures (retry storms, repeated 429s, transport flaps,
+/// parse-failure loops, elevated per-agent/role failure rates), and must not be removed as dead
+/// weight. It carries no index by design, matching the baseline.
+const LLM_FAILURES_TABLE: &str = "\
+-- ── Per-attempt LLM failure trail ──────────────────────────────────────
+-- APPEARS write-only, but is read through the product's read-only debug access
+-- (`mahbot debug` SQL) when diagnosing LLM failures (retry storms, repeated
+-- 429s, transport flaps, parse-failure loops, elevated per-agent/role failure
+-- rates). Do not remove as dead weight. Carries no index by design.
+CREATE TABLE IF NOT EXISTS llm_failures (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id        TEXT NOT NULL,
+    recorded_at         TEXT NOT NULL,
+    purpose             TEXT NOT NULL,
+    agent_id            TEXT NOT NULL DEFAULT '',
+    role                TEXT NOT NULL DEFAULT '',
+    workspace           TEXT NOT NULL DEFAULT '',
+    ticket_id           TEXT,
+    model               TEXT NOT NULL,
+    routing             TEXT NOT NULL DEFAULT '',
+    attempt             INTEGER NOT NULL,
+    attempt_duration_ms INTEGER,
+    failure_class       TEXT NOT NULL,
+    finish_reason       TEXT,
+    retry_after_ms      INTEGER,
+    error_chain         TEXT NOT NULL DEFAULT ''
+);";
+
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
-/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and `87`–`104`,
-/// the entries that can still be pending on a store that has run a 0.10.x build. `69`, `84` and `86`
-/// are retired and never reused; each entry's own doc says what it does.
+/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
+/// `87`–`100`, `102`–`105`, the entries that can still be pending on a store that has run a 0.10.x
+/// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
+/// it does.
 ///
 /// - `24` builds the core schema and `26` the logs schema — strict no-ops on an existing store.
 /// - `79` creates `guest_reports`; `80` adds the conversation-pin columns; `81` deletes one stored
@@ -614,12 +682,14 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 ///   tool names.
 /// - `98` removes stored records the strict decoders no longer read.
 /// - `99` adds the turn and pending-job identity columns to session messages.
-/// - `100` drops the four write-only columns from core; `101` drops the write-only `llm_failures`
-///   table from logs; `102` drops the stored duplicate `session_metadata.image_count`.
+/// - `100` drops the four write-only columns from core; `102` drops the stored duplicate
+///   `session_metadata.image_count`.
 /// - `103` drops a stored routing row for the current default chat model so its built-in list
 ///   takes over.
 /// - `104` adds `jobs.conversation_agent_id`, backfills it from the synthetic `agents` turn rows,
 ///   drops those rows and `jobs.mode`, and indexes the pointer.
+/// - `105` restores the per-attempt LLM failure trail (`llm_failures`) to logs stores whose
+///   baseline predates it or that applied the retired `101` drop, leaving existing rows untouched.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -732,11 +802,6 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         body: MigrationBody::Rust(drop_write_only_columns),
     },
     Migration {
-        id: "101",
-        target: TargetDb::Logs,
-        body: MigrationBody::Rust(drop_llm_failures),
-    },
-    Migration {
         id: "102",
         target: TargetDb::Core,
         body: MigrationBody::Rust(drop_session_metadata_image_count),
@@ -750,6 +815,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "104",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_record_conversation_pointer),
+    },
+    Migration {
+        id: "105",
+        target: TargetDb::Logs,
+        body: MigrationBody::Sql(LLM_FAILURES_TABLE),
     },
 ];
 
@@ -1202,22 +1272,6 @@ fn drop_session_metadata_image_count(conn: &Connection) -> BoxFuture<'_, anyhow:
 /// declares it is a no-op.
 async fn run_drop_session_metadata_image_count(conn: &Connection) -> anyhow::Result<()> {
     drop_column_if_exists(conn, "session_metadata", "image_count").await
-}
-
-fn drop_llm_failures(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
-    Box::pin(run_drop_llm_failures(conn))
-}
-
-/// Entry `101`: drop the write-only `llm_failures` table — no production statement reads it.
-/// Guarded by [`table_exists`], so a fresh logs store (whose baseline no longer declares it) is a
-/// no-op.
-async fn run_drop_llm_failures(conn: &Connection) -> anyhow::Result<()> {
-    if table_exists(conn, "llm_failures").await? {
-        conn.execute("DROP TABLE llm_failures", ())
-            .await
-            .context("Failed to drop llm_failures")?;
-    }
-    Ok(())
 }
 
 /// Entry `98`: remove the stored records this build's strict decoders no longer read — retired
@@ -3261,11 +3315,72 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         );
     }
 
-    /// Entry `101`: an existing logs store loses the write-only failure table, its request stats
-    /// survive, the body's own guard makes a re-run a no-op, and the upgraded shape matches a fresh
-    /// store's.
+    /// Entry `105` and the restored baseline: a fresh logs store declares `llm_failures` with its
+    /// 16 columns and no index, and its ledger holds the baseline, `90` and `105` only (`101` stays
+    /// retired).
     #[tokio::test]
-    async fn dropping_the_failure_trail_matches_a_fresh_logs_store() {
+    async fn fresh_logs_store_declares_the_failure_trail_without_an_index() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fresh = crate::db::open_with_schema(
+            &crate::db::store_db_path(&tmp.path().join("fresh"), crate::db::LOG_DB_NAME),
+            "",
+        )
+        .await
+        .expect("open the fresh logs store");
+        run_migrations(&fresh, TargetDb::Logs)
+            .await
+            .expect("fresh logs catalog");
+
+        let tables = table_names(&fresh).await;
+        assert!(
+            tables.iter().any(|table| table == "llm_failures"),
+            "a fresh logs store declares llm_failures"
+        );
+        let columns = column_shapes(&fresh, "llm_failures").await;
+        let mut names: Vec<&str> = columns.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "agent_id",
+                "attempt",
+                "attempt_duration_ms",
+                "error_chain",
+                "failure_class",
+                "finish_reason",
+                "id",
+                "model",
+                "operation_id",
+                "purpose",
+                "recorded_at",
+                "retry_after_ms",
+                "role",
+                "routing",
+                "ticket_id",
+                "workspace",
+            ],
+            "llm_failures has its exact 16 columns"
+        );
+        assert!(
+            index_defs(&fresh)
+                .await
+                .values()
+                .all(|sql| !sql.contains("llm_failures")),
+            "llm_failures carries no index"
+        );
+        let mut applied = recorded_ids(&fresh).await;
+        applied.sort();
+        assert_eq!(
+            applied,
+            ["105", "26", "90"].map(String::from),
+            "fresh logs applies the baseline, entry 90 and entry 105 only"
+        );
+    }
+
+    /// Entry `105`: a store that applied the retired `101` drop gets `llm_failures` back, its
+    /// request stats survive, and its schema and indexes match a fresh logs store's.
+    #[tokio::test]
+    async fn restoring_the_failure_trail_matches_a_fresh_logs_store() {
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = crate::db::open_with_schema(
             &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::LOG_DB_NAME),
@@ -3273,35 +3388,41 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         )
         .await
         .expect("open the existing logs store");
-        let before_101: Vec<Migration> = MIGRATIONS
+        let before_105: Vec<Migration> = MIGRATIONS
             .iter()
             .copied()
-            .filter(|migration| migration.id.parse::<u32>().is_ok_and(|id| id < 101))
+            .filter(|migration| migration.id != "105")
             .collect();
-        run_catalog(&conn, TargetDb::Logs, &before_101)
+        run_catalog(&conn, TargetDb::Logs, &before_105)
             .await
-            .expect("seed the pre-101 logs catalog");
+            .expect("seed the pre-105 logs catalog");
         conn.execute_batch(
-            "CREATE TABLE llm_failures (\
-                 id INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL, \
-                 recorded_at TEXT NOT NULL, purpose TEXT NOT NULL, model TEXT NOT NULL, \
-                 attempt INTEGER NOT NULL, failure_class TEXT NOT NULL); \
-             INSERT INTO llm_failures (operation_id, recorded_at, purpose, model, attempt, failure_class) \
-                 VALUES ('op', '2026-01-01T00:00:00Z', 'p', 'm', 1, 'c'); \
+            "DROP TABLE llm_failures; \
+             INSERT INTO schema_migrations (id, applied_at) \
+                 VALUES ('101', '2026-01-01T00:00:00Z'); \
              INSERT INTO llm_requests (recorded_at, purpose, model, duration_ms, retry_attempts) \
                  VALUES ('2026-01-01T00:00:00Z', 'p', 'm', 1, 0);",
         )
         .await
-        .expect("seed the retired table and a request stat");
-        assert!(table_exists(&conn, "llm_failures").await.unwrap());
+        .expect("simulate a store that applied the retired 101 drop");
+        assert!(
+            !table_names(&conn)
+                .await
+                .iter()
+                .any(|table| table == "llm_failures"),
+            "the pre-105 store has no failure table"
+        );
 
         run_migrations(&conn, TargetDb::Logs)
             .await
             .expect("upgrade the logs store");
 
         assert!(
-            !table_exists(&conn, "llm_failures").await.unwrap(),
-            "the write-only failure table is dropped"
+            table_names(&conn)
+                .await
+                .iter()
+                .any(|table| table == "llm_failures"),
+            "entry 105 restores the failure table"
         );
         let kept = conn
             .query("SELECT COUNT(*) FROM llm_requests", ())
@@ -3310,10 +3431,6 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .get::<i64>(0)
             .unwrap();
         assert_eq!(kept, 1, "the aggregate request statistics survive");
-
-        run_drop_llm_failures(&conn)
-            .await
-            .expect("a second run is a no-op");
 
         let fresh = crate::db::open_with_schema(
             &crate::db::store_db_path(&tmp.path().join("fresh"), crate::db::LOG_DB_NAME),
@@ -3334,12 +3451,62 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             index_defs(&fresh).await,
             "the upgraded logs indexes equal a fresh store's"
         );
-        let mut applied = recorded_ids(&fresh).await;
-        applied.sort();
+    }
+
+    /// Entry `105`: a pre-105 store that still carries `llm_failures` rows keeps them untouched,
+    /// and re-running the body is a no-op.
+    #[tokio::test]
+    async fn restoring_the_failure_trail_keeps_existing_rows_and_is_idempotent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::LOG_DB_NAME),
+            "",
+        )
+        .await
+        .expect("open the existing logs store");
+        let before_105: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id != "105")
+            .collect();
+        run_catalog(&conn, TargetDb::Logs, &before_105)
+            .await
+            .expect("seed the pre-105 logs catalog");
+        conn.execute(
+            "INSERT INTO llm_failures (operation_id, recorded_at, purpose, model, attempt, \
+             failure_class) VALUES ('op', '2026-01-01T00:00:00Z', 'p', 'm', 1, 'c')",
+            (),
+        )
+        .await
+        .expect("seed an existing failure row");
+
+        run_migrations(&conn, TargetDb::Logs)
+            .await
+            .expect("apply entry 105");
+
+        let rows = conn
+            .query("SELECT COUNT(*) FROM llm_failures", ())
+            .await
+            .unwrap()[0]
+            .get::<i64>(0)
+            .unwrap();
+        assert_eq!(rows, 1, "the row survives entry 105");
+
+        conn.execute_batch(LLM_FAILURES_TABLE)
+            .await
+            .expect("re-run the 105 DDL once");
+        conn.execute_batch(LLM_FAILURES_TABLE)
+            .await
+            .expect("re-run the 105 DDL twice");
+        let rows = conn
+            .query("SELECT COUNT(*) FROM llm_failures", ())
+            .await
+            .unwrap()[0]
+            .get::<i64>(0)
+            .unwrap();
         assert_eq!(
-            applied,
-            ["101", "26", "90"].map(String::from),
-            "fresh logs applies the baseline and every logs entry exactly"
+            rows, 1,
+            "re-running the DDL leaves the existing rows untouched"
         );
     }
 

@@ -25,7 +25,8 @@
 //! [`crate::extract::DEADLINE`] instead of a policy.
 //!
 //! The TTFB and body-read waits are bounded by the 600 s idle timeout, resetting while data flows;
-//! every failed attempt appends a [`RetryFailureRecord`] to the trail.
+//! every failed attempt appends a [`RetryFailureRecord`] to the trail, and a metadata-carrying
+//! operation also persists one `llm_failures` row per attempt.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -414,42 +415,43 @@ pub(crate) fn fail_exhausted<T>(
     Err(exhausted)
 }
 
-/// Move `request` off a provider unavailable for the whole window, for a ladder that owns no
-/// selection.
-pub(crate) fn retarget_after_failure(class: FailureClass, request: &mut crate::ChatRequest) {
-    if class.provider_unavailable() {
-        crate::providers::selection::retarget(request);
-    }
-}
-
-/// Move `request` and `selection` off a provider unavailable for the whole window and record the
-/// new one.
-pub(crate) fn switch_provider(
-    class: FailureClass,
-    selection: &mut crate::providers::selection::ProviderSelection,
-    request: &mut ChatRequest,
-) {
-    if class.provider_unavailable() {
-        selection.switch_on_failure(request);
-    }
-}
-
 // Mutable per-operation state shared by the outer retry loops, so none can drift.
 pub(crate) struct RetryLoop {
     policy: RetryPolicy,
     backoffs: Vec<u64>,
     failures: Vec<RetryFailureRecord>,
     last_retry_after: Option<u64>,
+    /// 1-based index the NEXT recorded failure gets; trail-only appends do not advance it.
+    attempts_failed: u32,
+    /// `llm_failures` context — `None` when the request carries no metadata or the loop was built
+    /// without one.
+    operation: Option<crate::stats::LlmOperationCtx>,
+    /// Start of the in-flight attempt — seeds the next failure row's per-attempt duration.
+    attempt_started: Option<Instant>,
 }
 
 impl RetryLoop {
+    /// Start a metadata-less operation (no `llm_failures` rows).
     #[must_use]
-    pub(crate) fn new(policy: &RetryPolicy) -> Self {
+    fn new(policy: &RetryPolicy) -> Self {
         Self {
             policy: policy.clone(),
             backoffs: backoff_sequence(policy),
             failures: Vec::new(),
             last_retry_after: None,
+            attempts_failed: 0,
+            operation: None,
+            attempt_started: None,
+        }
+    }
+
+    /// Start a scoped operation: failures persist to `llm_failures` when the request carries
+    /// metadata.
+    #[must_use]
+    pub(crate) fn new_scoped(policy: &RetryPolicy, request: &ChatRequest) -> Self {
+        Self {
+            operation: crate::stats::LlmOperationCtx::from_request(request),
+            ..Self::new(policy)
         }
     }
 
@@ -463,11 +465,56 @@ impl RetryLoop {
         !self.failures.is_empty()
     }
 
-    /// Record a failed attempt: update the sticky Retry-After; no Retry-After clears any stale
-    /// value.
+    /// Mark the start of one attempt, seeding the next failure row's duration.
+    pub(crate) fn begin_attempt(&mut self, started: Instant) {
+        self.attempt_started = Some(started);
+    }
+
+    /// Record a failed attempt: update the sticky Retry-After and persist one `llm_failures` row
+    /// (fail-open); no Retry-After clears any stale value.
     pub(crate) fn record(&mut self, rec: RetryFailureRecord) {
         self.last_retry_after = rec.retry_after_ms;
+        self.attempts_failed = self.attempts_failed.saturating_add(1);
+        let attempt_started = self.attempt_started.take();
+        if let Some(operation) = self.operation.as_ref() {
+            crate::stats::record_llm_attempt_failure(
+                operation,
+                self.attempts_failed,
+                &rec,
+                attempt_started,
+            );
+        }
         self.failures.push(rec);
+    }
+
+    /// Append a trail-only failure record — no `llm_failures` row.
+    pub(crate) fn record_trail_only(&mut self, rec: RetryFailureRecord) {
+        self.last_retry_after = rec.retry_after_ms;
+        self.failures.push(rec);
+    }
+
+    /// Move `request` off a provider unavailable for the whole window, for a ladder that owns no
+    /// selection.
+    pub(crate) fn retarget_after_failure(
+        &mut self,
+        class: FailureClass,
+        request: &mut crate::ChatRequest,
+    ) {
+        if class.provider_unavailable()
+            && crate::providers::selection::retarget(request)
+            && let Some(operation) = self.operation.as_mut()
+        {
+            operation.set_provider(request.provider.clone());
+        }
+    }
+
+    pub(crate) fn switch_after_failure(
+        &mut self,
+        class: FailureClass,
+        selection: &mut crate::providers::selection::ProviderSelection,
+        request: &mut crate::ChatRequest,
+    ) {
+        switch_provider(class, selection, request, self.operation.as_mut());
     }
 
     /// Sleep between attempts, honouring the schedule and Retry-After; `Err(Shutdown)` when the
@@ -494,6 +541,22 @@ impl RetryLoop {
     }
 }
 
+/// Move `request` and `selection` off a provider unavailable for the whole window and record the
+/// new one.
+pub(crate) fn switch_provider(
+    class: FailureClass,
+    selection: &mut crate::providers::selection::ProviderSelection,
+    request: &mut ChatRequest,
+    operation: Option<&mut crate::stats::LlmOperationCtx>,
+) {
+    if !class.provider_unavailable() || !selection.switch_on_failure(request) {
+        return;
+    }
+    if let Some(operation) = operation {
+        operation.set_provider(request.provider.clone());
+    }
+}
+
 // The agent-loop LLM call with the outer retry loop: byte-identical requests, and any `Ok` response
 // is accepted — empty text is a valid tool-call turn.
 pub(crate) async fn agent_chat(
@@ -501,10 +564,11 @@ pub(crate) async fn agent_chat(
     selection: &mut crate::providers::selection::ProviderSelection,
     policy: &RetryPolicy,
 ) -> Result<ChatResponse, RetryExhausted> {
-    let mut loop_state = RetryLoop::new(policy);
+    let mut loop_state = RetryLoop::new_scoped(policy, &request);
     let operation_started = Instant::now();
 
     for attempt in 1..=policy.max_attempts {
+        loop_state.begin_attempt(Instant::now());
         match crate::providers::chat_scoped(request.clone()).await {
             Ok(resp) => {
                 crate::stats::record_llm_success(&request, operation_started, attempt, &resp);
@@ -519,7 +583,7 @@ pub(crate) async fn agent_chat(
                 }
                 // The outage clock is already running: retries stay on the pinned provider until
                 // its outage has lasted MOVE_AFTER.
-                switch_provider(err.class, selection, &mut request);
+                loop_state.switch_after_failure(err.class, selection, &mut request);
             }
         }
 

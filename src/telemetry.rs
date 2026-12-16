@@ -1,12 +1,12 @@
 //! The records the product writes about its own work: produced on the path that earned them,
 //! written by a task of their own, never awaited by that path.
 //!
-//! Every record here is one nobody on the performing path consumes — a model call's row, a search's
-//! usage row, a session's tool-call batch, a command-line row, a warning row. They all land in the
-//! log store, whose ONE connection also serves its periodic pass, its log-line writer and its views:
-//! awaiting such a write parks the work that merely reported on itself. So producing one is an
-//! [`enqueue`] and never a wait, with the facts read where they happen — including the instant the
-//! record describes — and one drain task writing what the queue holds.
+//! Every record here is one nobody on the performing path consumes — a model call's row, a failed
+//! attempt's, a search's usage row, a session's tool-call batch, a command-line row, a warning row.
+//! They all land in the log store, whose ONE connection also serves its periodic pass, its log-line
+//! writer and its views: awaiting such a write parks the work that merely reported on itself. So
+//! producing one is an [`enqueue`] and never a wait, with the facts read where they happen —
+//! including the instant the record describes — and one drain task writing what the queue holds.
 //!
 //! # The bound
 //!
@@ -26,7 +26,7 @@
 //! nothing.
 
 use crate::logs::{GrepTelemetryRow, LOG_STORE, LogEntry, LogStore};
-use crate::stats::{CallSource, LlmRequestRecord};
+use crate::stats::{CallSource, LlmFailureRow, LlmRequestRecord};
 use crate::util::UnwrapPoison;
 use futures_util::FutureExt;
 use std::collections::VecDeque;
@@ -51,6 +51,7 @@ pub(crate) struct ToolCallBatch {
 
 pub(crate) enum TelemetryRecord {
     LlmRequest(LlmRequestRecord),
+    LlmFailure(LlmFailureRow),
     GrepTelemetry(GrepTelemetryRow),
     ToolCalls(ToolCallBatch),
     WarningRow(LogEntry),
@@ -91,6 +92,20 @@ impl TelemetryRecord {
                     + optional(rec.system_fingerprint.as_ref())
                     + optional(rec.finish_reason.as_ref())
                     + optional(rec.failure_class.as_ref())
+            }
+            Self::LlmFailure(rec) => {
+                rec.operation_id.len()
+                    + rec.agent_id.len()
+                    + rec.role.len()
+                    + rec.workspace.len()
+                    + rec.model.len()
+                    + rec.routing.len()
+                    + rec.recorded_at.len()
+                    + rec.purpose.len()
+                    + rec.failure_class.len()
+                    + rec.error_chain.len()
+                    + optional(rec.ticket_id.as_ref())
+                    + optional(rec.finish_reason.as_ref())
             }
             Self::GrepTelemetry(row) => {
                 row.command.len()
@@ -302,6 +317,7 @@ async fn write_queued(queue: &Queue) -> bool {
 async fn write(store: &LogStore, record: TelemetryRecord) {
     let outcome = match &record {
         TelemetryRecord::LlmRequest(rec) => store.record_llm_request(rec).await,
+        TelemetryRecord::LlmFailure(rec) => store.record_llm_failure_row(rec).await,
         TelemetryRecord::GrepTelemetry(row) => store.record_grep_telemetry(row).await,
         TelemetryRecord::ToolCalls(batch) => {
             store
@@ -326,6 +342,9 @@ fn note_write_failure(record: &TelemetryRecord, error: &anyhow::Error) {
     match record {
         TelemetryRecord::LlmRequest(_) => {
             tracing::debug!(error = %error, "Failed to persist LLM request stat");
+        }
+        TelemetryRecord::LlmFailure(_) => {
+            tracing::debug!(error = %error, "Failed to persist LLM attempt failure row");
         }
         TelemetryRecord::GrepTelemetry(_) => {
             tracing::debug!(error = %error, "Failed to persist grep telemetry");
