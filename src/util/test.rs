@@ -1236,15 +1236,17 @@ pub fn register_running_agent(
     ws: &crate::Workspace,
     work: crate::work_unit::WorkUnit,
 ) -> u64 {
-    crate::agent::registry::AGENT_REGISTRY.register(
-        agent_id.to_string(),
-        role.to_string(),
-        None,
-        ws,
-        Arc::new(crate::stop::Stop::default()),
-        work,
-        None,
-    )
+    crate::agent::registry::AGENT_REGISTRY
+        .register(
+            agent_id.to_string(),
+            role.to_string(),
+            None,
+            ws,
+            Arc::new(crate::stop::Stop::default()),
+            work,
+            None,
+        )
+        .0
 }
 
 /// A running agent registered by [`register_running_agent`] and deregistered when the guard drops,

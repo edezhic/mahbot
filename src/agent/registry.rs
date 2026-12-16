@@ -1,10 +1,10 @@
-//! Global registry of running agents with cancellation support, plus in-flight non-agent
-//! (single-shot utility) LLM calls — consolidation, research orchestration, joint-verdict synthesis
-//! — which register on start and remove themselves through a RAII guard. Calls made inside an agent
-//! run never register: agents are tracked separately in [`AGENT_REGISTRY`], and such a call shows
-//! on the agent's card as an activity label ([`AgentRegistry::activity_started`]). The tracking is
-//! purely observational. Every mutation that changes the live view calls
-//! [`publish`](crate::runtime_events::publish) so the GUI re-renders.
+//! Global registry of live agent runs with cancellation support and their transcript snapshots,
+//! plus in-flight non-agent (single-shot utility) LLM calls — consolidation, research
+//! orchestration, joint-verdict synthesis — which register on start and remove themselves through
+//! a RAII guard. Calls made inside an agent run never register: agents are tracked separately in
+//! [`AGENT_REGISTRY`], and such a call shows on the agent's card as an activity label
+//! ([`AgentRegistry::activity_started`]). Every mutation that changes the live view or a transcript
+//! snapshot calls [`publish`](crate::runtime_events::publish) so the GUI re-renders.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,8 +13,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::runtime_events::publish;
+use crate::session::TranscriptSnapshot;
 use crate::util::UnwrapPoison;
 use crate::work_unit::WorkUnit;
+use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -82,7 +84,21 @@ pub(crate) struct NoteTarget {
     pub workspace_path: String,
 }
 
+/// One agent id's registry entry. A cancelled or shut-down run leaves the live roster at once
+/// (`live` becomes `None`) while the entry stays to carry its transcript snapshot until the agent
+/// drops and calls [`AgentRegistry::deregister`].
 struct AgentEntry {
+    generation: u64,
+    /// The live run; `None` for a retained transcript-only entry, which every liveness consumer
+    /// ignores.
+    live: Option<LiveRun>,
+    /// The lock-free holder the run's `Session` publishes into; `None` once a swept conversation's
+    /// snapshot was forgotten ([`AgentRegistry::forget`]).
+    transcript: Option<Arc<ArcSwap<TranscriptSnapshot>>>,
+}
+
+/// The live handle of a running agent.
+struct LiveRun {
     handle: AgentHandle,
     /// Everything that can stop this run — the same handle the agent holds. See
     /// [`crate::stop::Stop`].
@@ -118,7 +134,9 @@ pub struct AgentRegistry {
 }
 
 impl AgentRegistry {
-    /// Register an agent entry and return the generation counter.
+    /// Register an agent entry with a fresh transcript holder and return the generation counter
+    /// and the holder. Replacing an agent under the same id cancels the old run and replaces its
+    /// holder.
     ///
     /// Used by [`crate::Agent::new`], where [`crate::Agent::drop`] deregisters instead of a guard.
     #[expect(clippy::too_many_arguments)] // one positional argument per fact
@@ -131,7 +149,7 @@ impl AgentRegistry {
         stop: Arc<crate::stop::Stop>,
         work: WorkUnit,
         note_sink: Option<crate::agent::message_router::NoteSink>,
-    ) -> u64 {
+    ) -> (u64, Arc<ArcSwap<TranscriptSnapshot>>) {
         let generation = NEXT_ENTRY_GENERATION.fetch_add(1, Ordering::Relaxed);
         let handle = AgentHandle {
             agent_id: agent_id.clone(),
@@ -145,29 +163,36 @@ impl AgentRegistry {
             activity: None,
             paused: false,
         };
+        let transcript = Arc::new(ArcSwap::from_pointee(TranscriptSnapshot::default()));
         let mut map = self.inner.lock().unwrap_poison();
         // Replacing an old agent cancels the old token — the new agent is a replacement.
-        if let Some(old) = map.remove(&agent_id) {
-            old.stop.fire(crate::stop::StopReason::Cancelled);
+        if let Some(old) = map.remove(&agent_id)
+            && let Some(old_run) = old.live
+        {
+            old_run.stop.fire(crate::stop::StopReason::Cancelled);
         }
         map.insert(
             agent_id,
             AgentEntry {
-                handle,
-                stop,
-                note_sink,
+                generation,
+                live: Some(LiveRun {
+                    handle,
+                    stop,
+                    note_sink,
+                }),
+                transcript: Some(transcript.clone()),
             },
         );
         publish();
-        generation
+        (generation, transcript)
     }
 
     /// Cut the turn an urgent user message interrupted. Not a cancellation: the token is the turn's
     /// own, so the run settles its in-flight tool calls and finalizes its session.
     pub fn interrupt(&self, agent_id: &str) {
         let map = self.inner.lock().unwrap_poison();
-        if let Some(entry) = map.get(agent_id) {
-            entry.stop.fire(crate::stop::StopReason::Interrupted);
+        if let Some(run) = map.get(agent_id).and_then(|entry| entry.live.as_ref()) {
+            run.stop.fire(crate::stop::StopReason::Interrupted);
         }
     }
 
@@ -182,9 +207,10 @@ impl AgentRegistry {
         {
             let mut map = self.inner.lock().unwrap_poison();
             if let Some(entry) = map.get_mut(agent_id)
-                && entry.handle.generation == generation
+                && entry.generation == generation
+                && let Some(run) = entry.live.as_mut()
             {
-                entry.handle.activity = Some(label.to_string());
+                run.handle.activity = Some(label.to_string());
                 publish();
             }
         }
@@ -198,19 +224,21 @@ impl AgentRegistry {
     fn activity_finished(&self, agent_id: &str, generation: u64) {
         let mut map = self.inner.lock().unwrap_poison();
         if let Some(entry) = map.get_mut(agent_id)
-            && entry.handle.generation == generation
+            && entry.generation == generation
+            && let Some(run) = entry.live.as_mut()
         {
-            entry.handle.activity = None;
+            run.handle.activity = None;
             publish();
         }
     }
 
     /// Cancel a specific agent by agent_id. Prefer the `cancel_by_*` predicates, which match on a
-    /// stable key instead of bypassing the generation safety check.
+    /// stable key instead of bypassing the generation safety check. The run leaves the live roster
+    /// at once; its entry stays to keep the transcript snapshot readable until the agent drops.
     fn cancel(&self, agent_id: &str) {
         let mut map = self.inner.lock().unwrap_poison();
-        if let Some(entry) = map.remove(agent_id) {
-            entry.stop.fire(crate::stop::StopReason::Cancelled);
+        if let Some(run) = map.get_mut(agent_id).and_then(|entry| entry.live.take()) {
+            run.stop.fire(crate::stop::StopReason::Cancelled);
             publish();
         }
     }
@@ -220,7 +248,12 @@ impl AgentRegistry {
     /// cooperative: the run finishes the model or tool call it is in and stops at the next
     /// boundary, never mid-call.
     pub fn cancel_by_agent_id(&self, agent_id: &str) -> bool {
-        let known = self.inner.lock().unwrap_poison().contains_key(agent_id);
+        let known = self
+            .inner
+            .lock()
+            .unwrap_poison()
+            .get(agent_id)
+            .is_some_and(|entry| entry.live.is_some());
         if known {
             self.cancel(agent_id);
         }
@@ -231,12 +264,17 @@ impl AgentRegistry {
     /// `cancel` runs, or the two deadlock.
     fn cancel_matching<F>(&self, predicate: F)
     where
-        F: Fn(&AgentEntry) -> bool,
+        F: Fn(&AgentHandle) -> bool,
     {
         let to_cancel: Vec<String> = {
             let map = self.inner.lock().unwrap_poison();
             map.iter()
-                .filter(|(_, entry)| predicate(entry))
+                .filter(|(_, entry)| {
+                    entry
+                        .live
+                        .as_ref()
+                        .is_some_and(|run| predicate(&run.handle))
+                })
                 .map(|(id, _)| id.clone())
                 .collect()
         };
@@ -247,7 +285,7 @@ impl AgentRegistry {
 
     /// Cancel all agents running for a `ticket_id` — used on ticket phase transitions.
     pub fn cancel_by_ticket_id(&self, ticket_id: &str) {
-        self.cancel_matching(|entry| entry.handle.work.ticket_id() == Some(ticket_id));
+        self.cancel_matching(|handle| handle.work.ticket_id() == Some(ticket_id));
     }
 
     /// Attach the note sink for the live entry under `agent_id`, if one is running. Used by the
@@ -258,8 +296,8 @@ impl AgentRegistry {
         sink: crate::agent::message_router::NoteSink,
     ) {
         let mut map = self.inner.lock().unwrap_poison();
-        if let Some(entry) = map.get_mut(agent_id) {
-            entry.note_sink = Some(sink);
+        if let Some(run) = map.get_mut(agent_id).and_then(|entry| entry.live.as_mut()) {
+            run.note_sink = Some(sink);
         }
     }
 
@@ -275,16 +313,16 @@ impl AgentRegistry {
         ) -> anyhow::Result<Option<crate::agent::message_router::AgentJob>>,
     ) -> anyhow::Result<bool> {
         let map = self.inner.lock().unwrap_poison();
-        let Some(entry) = map.get(agent_id) else {
+        let Some(run) = map.get(agent_id).and_then(|entry| entry.live.as_ref()) else {
             return Ok(false);
         };
-        let Some(sink) = entry.note_sink.as_ref() else {
+        let Some(sink) = run.note_sink.as_ref() else {
             return Ok(false);
         };
         let target = NoteTarget {
-            role: entry.handle.role.clone(),
-            workspace_name: entry.handle.workspace_name.clone(),
-            workspace_path: entry.handle.workspace_path.clone(),
+            role: run.handle.role.clone(),
+            workspace_name: run.handle.workspace_name.clone(),
+            workspace_path: run.handle.workspace_path.clone(),
         };
         let Some(job) = build(&target)? else {
             return Ok(false);
@@ -300,12 +338,13 @@ impl AgentRegistry {
         let handles: Vec<(String, u64, String, String)> = {
             let map = self.inner.lock().unwrap_poison();
             map.values()
-                .map(|entry| {
+                .filter_map(|entry| entry.live.as_ref())
+                .map(|run| {
                     (
-                        entry.handle.agent_id.clone(),
-                        entry.handle.generation,
-                        entry.handle.workspace_name.clone(),
-                        entry.handle.workspace_path.clone(),
+                        run.handle.agent_id.clone(),
+                        run.handle.generation,
+                        run.handle.workspace_name.clone(),
+                        run.handle.workspace_path.clone(),
                     )
                 })
                 .collect()
@@ -342,13 +381,13 @@ impl AgentRegistry {
         let mut changed = false;
         {
             let map = self.inner.lock().unwrap_poison();
-            for entry in map.values() {
+            for run in map.values().filter_map(|entry| entry.live.as_ref()) {
                 if targets
                     .iter()
-                    .any(|(id, g)| *id == entry.handle.agent_id && *g == entry.handle.generation)
-                    && stops_on_pause(&entry.handle)
+                    .any(|(id, g)| *id == run.handle.agent_id && *g == run.handle.generation)
+                    && stops_on_pause(&run.handle)
                 {
-                    changed |= entry.stop.fire(crate::stop::StopReason::Paused);
+                    changed |= run.stop.fire(crate::stop::StopReason::Paused);
                 }
             }
         }
@@ -366,12 +405,12 @@ impl AgentRegistry {
         let mut changed = false;
         {
             let map = self.inner.lock().unwrap_poison();
-            for entry in map.values() {
+            for run in map.values().filter_map(|entry| entry.live.as_ref()) {
                 if targets
                     .iter()
-                    .any(|(id, g)| *id == entry.handle.agent_id && *g == entry.handle.generation)
+                    .any(|(id, g)| *id == run.handle.agent_id && *g == run.handle.generation)
                 {
-                    changed |= entry.stop.clear_pause();
+                    changed |= run.stop.clear_pause();
                 }
             }
         }
@@ -382,27 +421,27 @@ impl AgentRegistry {
 
     /// Cancel all agents running for a role within a workspace path.
     pub fn cancel_by_role_and_workspace_path(&self, role: &str, ws_path: &str) {
-        self.cancel_matching(|entry| {
-            entry.handle.role == role && entry.handle.workspace_path == ws_path
-        });
+        self.cancel_matching(|handle| handle.role == role && handle.workspace_path == ws_path);
     }
 
     /// Cancel every agent of a direct parent invocation as a group. Follows the lock-ordering
     /// invariant of [`cancel_matching`].
     pub(crate) fn cancel_by_work(&self, work: &WorkUnit) {
         let work = work.clone();
-        self.cancel_matching(move |entry| entry.handle.work == work);
+        self.cancel_matching(move |handle| handle.work == work);
     }
 
+    /// The live roster: cancelled or shut-down runs that only retain a transcript are not listed.
     #[must_use]
     pub(crate) fn list(&self) -> Vec<AgentHandle> {
         self.inner
             .lock()
             .unwrap_poison()
             .values()
-            .map(|e| {
-                let mut handle = e.handle.clone();
-                handle.paused = e.stop.pause_requested();
+            .filter_map(|entry| entry.live.as_ref())
+            .map(|run| {
+                let mut handle = run.handle.clone();
+                handle.paused = run.stop.pause_requested();
                 handle
             })
             .collect()
@@ -426,30 +465,71 @@ impl AgentRegistry {
         )
     }
 
+    /// Whether a live run is registered under `agent_id`; a retained transcript-only entry is not
+    /// live.
     #[must_use]
     pub fn contains(&self, agent_id: &str) -> bool {
-        self.inner.lock().unwrap_poison().contains_key(agent_id)
+        self.inner
+            .lock()
+            .unwrap_poison()
+            .get(agent_id)
+            .is_some_and(|entry| entry.live.is_some())
     }
 
-    /// Cancel all running agents. Used during daemon shutdown.
-    pub fn shutdown_all(&self) {
-        let entries: Vec<Arc<crate::stop::Stop>> = self
+    /// The current transcript snapshot for `agent_id`, live or retained, if registered — an owned
+    /// `Arc` the caller can hold across an `.await`.
+    #[must_use]
+    pub(crate) fn snapshot(&self, agent_id: &str) -> Option<Arc<TranscriptSnapshot>> {
+        let holder = self
             .inner
             .lock()
             .unwrap_poison()
-            .drain()
-            .map(|(_, entry)| entry.stop)
-            .collect();
-        for stop in entries {
+            .get(agent_id)?
+            .transcript
+            .clone()?;
+        Some(holder.load_full())
+    }
+
+    /// Drop the transcript holder `agent_id` left behind, whichever generation it belongs to: a
+    /// swept conversation's snapshot has no run to deregister it, and a dead branch must not
+    /// surface a transcript of a session that no longer exists. A live run keeps its entry; a
+    /// retained-only entry goes entirely.
+    pub(crate) fn forget(&self, agent_id: &str) {
+        let mut map = self.inner.lock().unwrap_poison();
+        let Some(entry) = map.get_mut(agent_id) else {
+            return;
+        };
+        entry.transcript = None;
+        if entry.live.is_none() {
+            map.remove(agent_id);
+        }
+        publish();
+    }
+
+    /// Cancel all running agents and clear the live roster; each entry keeps its transcript
+    /// snapshot until the agent drops. Used during daemon shutdown.
+    pub fn shutdown_all(&self) {
+        let stops: Vec<Arc<crate::stop::Stop>> = {
+            let mut map = self.inner.lock().unwrap_poison();
+            map.values_mut()
+                .filter_map(|entry| entry.live.take().map(|run| run.stop))
+                .collect()
+        };
+        if !stops.is_empty() {
+            publish();
+        }
+        for stop in stops {
             stop.fire(crate::stop::StopReason::Cancelled);
         }
     }
 
-    /// Remove a registry entry only if its generation still matches.
+    /// Remove an entry only if its generation still matches: the agent's drop removes both its
+    /// live run and its transcript holder.
     pub fn deregister(&self, agent_id: &str, generation: u64) {
         let mut map = self.inner.lock().unwrap_poison();
-        if let Some(entry) = map.get(agent_id)
-            && entry.handle.generation == generation
+        if map
+            .get(agent_id)
+            .is_some_and(|entry| entry.generation == generation)
         {
             map.remove(agent_id);
             publish();
@@ -686,7 +766,7 @@ mod tests {
             ..Default::default()
         };
         let stop = std::sync::Arc::new(crate::stop::Stop::default());
-        let generation = AGENT_REGISTRY.register(
+        let (generation, _) = AGENT_REGISTRY.register(
             agent_id.clone(),
             "assistant".to_string(),
             None,
@@ -708,6 +788,225 @@ mod tests {
 
         AGENT_REGISTRY.deregister(&agent_id, generation);
         AGENT_REGISTRY.interrupt(&agent_id);
+    }
+
+    fn register_in(
+        registry: &AgentRegistry,
+        agent_id: &str,
+        stop: &Arc<crate::stop::Stop>,
+    ) -> (u64, Arc<ArcSwap<TranscriptSnapshot>>) {
+        let ws = crate::Workspace {
+            name: agent_id.to_string(),
+            path: "/tmp/ws_registry".to_string(),
+            ..Default::default()
+        };
+        registry.register(
+            agent_id.to_string(),
+            crate::Role::Analyst.to_string(),
+            None,
+            &ws,
+            Arc::clone(stop),
+            WorkUnit::Turn,
+            None,
+        )
+    }
+
+    fn register_with_stop(
+        agent_id: &str,
+        stop: &Arc<crate::stop::Stop>,
+    ) -> (u64, Arc<ArcSwap<TranscriptSnapshot>>) {
+        register_in(&AGENT_REGISTRY, agent_id, stop)
+    }
+
+    fn snapshot_with_tokens(holder: &ArcSwap<TranscriptSnapshot>, tokens: u64) {
+        holder.store(Arc::new(TranscriptSnapshot {
+            history: Vec::new(),
+            token_count: Some(tokens),
+        }));
+    }
+
+    #[test]
+    fn cancel_leaves_live_roster_but_keeps_transcript_until_deregister() {
+        let agent_id = format!("cancel_retained_{}", crate::generate_suffix());
+        let stop = Arc::new(crate::stop::Stop::default());
+        let (generation, holder) = register_with_stop(&agent_id, &stop);
+        snapshot_with_tokens(&holder, 7);
+
+        assert!(AGENT_REGISTRY.cancel_by_agent_id(&agent_id));
+        assert!(stop.is_fired(crate::stop::StopReason::Cancelled));
+        assert!(
+            !AGENT_REGISTRY.contains(&agent_id),
+            "a cancelled run leaves the live roster at once"
+        );
+        assert!(
+            AGENT_REGISTRY
+                .list()
+                .iter()
+                .all(|handle| handle.agent_id != agent_id),
+            "a cancelled run is not listed"
+        );
+        assert_eq!(
+            AGENT_REGISTRY
+                .snapshot(&agent_id)
+                .and_then(|snapshot| snapshot.token_count),
+            Some(7),
+            "the transcript snapshot stays readable until the agent drops"
+        );
+
+        AGENT_REGISTRY.deregister(&agent_id, generation);
+        assert!(
+            AGENT_REGISTRY.snapshot(&agent_id).is_none(),
+            "the agent's drop removes the retained entry"
+        );
+    }
+
+    #[test]
+    fn shutdown_all_clears_live_roster_but_keeps_transcripts() {
+        let registry = AgentRegistry::default();
+        let suffix = crate::generate_suffix();
+        let first = format!("shutdown_retained_a_{suffix}");
+        let second = format!("shutdown_retained_b_{suffix}");
+        let first_stop = Arc::new(crate::stop::Stop::default());
+        let second_stop = Arc::new(crate::stop::Stop::default());
+        let (first_gen, first_holder) = register_in(&registry, &first, &first_stop);
+        let (second_gen, second_holder) = register_in(&registry, &second, &second_stop);
+        snapshot_with_tokens(&first_holder, 1);
+        snapshot_with_tokens(&second_holder, 2);
+
+        registry.shutdown_all();
+
+        for (agent_id, stop, tokens) in [(&first, &first_stop, 1), (&second, &second_stop, 2)] {
+            assert!(stop.is_fired(crate::stop::StopReason::Cancelled));
+            assert!(!registry.contains(agent_id));
+            assert!(
+                registry
+                    .list()
+                    .iter()
+                    .all(|handle| &handle.agent_id != agent_id)
+            );
+            assert_eq!(
+                registry
+                    .snapshot(agent_id)
+                    .and_then(|snapshot| snapshot.token_count),
+                Some(tokens),
+                "shutdown keeps the transcript snapshot until the agent drops"
+            );
+        }
+
+        registry.deregister(&first, first_gen);
+        registry.deregister(&second, second_gen);
+        assert!(registry.snapshot(&first).is_none());
+        assert!(registry.snapshot(&second).is_none());
+    }
+
+    #[test]
+    fn retained_entry_is_ignored_by_liveness_consumers() {
+        let agent_id = format!("retained_liveness_{}", crate::generate_suffix());
+        let stop = Arc::new(crate::stop::Stop::default());
+        let (generation, _) = register_with_stop(&agent_id, &stop);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        AGENT_REGISTRY
+            .attach_note_sink(&agent_id, crate::agent::message_router::NoteSink::Queue(tx));
+
+        assert!(AGENT_REGISTRY.cancel_by_agent_id(&agent_id));
+        assert!(
+            !AGENT_REGISTRY.cancel_by_agent_id(&agent_id),
+            "a retained entry is not a live run to stop"
+        );
+        let note_built = std::cell::Cell::new(false);
+        let routed = AGENT_REGISTRY
+            .route_note(&agent_id, |_| {
+                note_built.set(true);
+                Ok(None)
+            })
+            .unwrap();
+        assert!(!routed);
+        assert!(
+            !note_built.get(),
+            "note routing never sees a retained entry"
+        );
+
+        AGENT_REGISTRY.deregister(&agent_id, generation);
+    }
+
+    #[test]
+    fn forget_clears_only_the_transcript_holder() {
+        let retained = format!("forget_retained_{}", crate::generate_suffix());
+        let stop = Arc::new(crate::stop::Stop::default());
+        let (retained_gen, retained_holder) = register_with_stop(&retained, &stop);
+        snapshot_with_tokens(&retained_holder, 3);
+        assert!(AGENT_REGISTRY.cancel_by_agent_id(&retained));
+
+        AGENT_REGISTRY.forget(&retained);
+        assert!(
+            AGENT_REGISTRY.snapshot(&retained).is_none(),
+            "forgetting drops a retained conversation's snapshot"
+        );
+        AGENT_REGISTRY.deregister(&retained, retained_gen);
+
+        let live = format!("forget_live_{}", crate::generate_suffix());
+        let live_stop = Arc::new(crate::stop::Stop::default());
+        let (live_gen, live_holder) = register_with_stop(&live, &live_stop);
+        snapshot_with_tokens(&live_holder, 4);
+
+        AGENT_REGISTRY.forget(&live);
+        assert!(
+            AGENT_REGISTRY.snapshot(&live).is_none(),
+            "forgetting clears the live run's snapshot"
+        );
+        assert!(
+            AGENT_REGISTRY.contains(&live),
+            "forgetting never removes a live run's entry"
+        );
+        assert!(
+            AGENT_REGISTRY
+                .list()
+                .iter()
+                .any(|handle| handle.agent_id == live),
+            "the live run stays on the roster"
+        );
+        assert!(
+            AGENT_REGISTRY.cancel_by_agent_id(&live),
+            "the live run is still cancellable after its transcript was forgotten"
+        );
+        AGENT_REGISTRY.deregister(&live, live_gen);
+    }
+
+    #[test]
+    fn replacement_registration_cancels_the_old_run_and_replaces_its_transcript() {
+        let agent_id = format!("replacement_registry_{}", crate::generate_suffix());
+        let old_stop = Arc::new(crate::stop::Stop::default());
+        let (old_gen, old_holder) = register_with_stop(&agent_id, &old_stop);
+        snapshot_with_tokens(&old_holder, 1);
+
+        let new_stop = Arc::new(crate::stop::Stop::default());
+        let (new_gen, _new_holder) = register_with_stop(&agent_id, &new_stop);
+
+        assert!(
+            old_stop.is_fired(crate::stop::StopReason::Cancelled),
+            "a replacement registration cancels the old run"
+        );
+        assert!(!new_stop.is_fired(crate::stop::StopReason::Cancelled));
+        assert_eq!(
+            AGENT_REGISTRY
+                .snapshot(&agent_id)
+                .and_then(|snapshot| snapshot.token_count),
+            None,
+            "the replacement run starts with a fresh transcript holder"
+        );
+        assert_eq!(
+            old_holder.load_full().token_count,
+            Some(1),
+            "a reader holding the old snapshot keeps it"
+        );
+
+        AGENT_REGISTRY.deregister(&agent_id, old_gen);
+        assert!(
+            AGENT_REGISTRY.contains(&agent_id) && AGENT_REGISTRY.snapshot(&agent_id).is_some(),
+            "a stale deregistration leaves the replacement entry alone"
+        );
+        AGENT_REGISTRY.deregister(&agent_id, new_gen);
+        assert!(AGENT_REGISTRY.snapshot(&agent_id).is_none());
     }
 
     #[test]

@@ -603,7 +603,7 @@ fn render_agent_card(card: &AgentCard, expanded: bool) -> Element<'static, Runni
 
     // The live snapshot feeds the trace groups; the groups borrow the ledger, which outlives them
     // here.
-    let snapshot = crate::session::TRANSCRIPT_REGISTRY.snapshot(&h.agent_id);
+    let snapshot = crate::agent::registry::AGENT_REGISTRY.snapshot(&h.agent_id);
     let ledger = snapshot
         .as_ref()
         .map(|snapshot| build_ledger(&snapshot.history))

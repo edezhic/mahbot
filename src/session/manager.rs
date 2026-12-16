@@ -412,8 +412,8 @@ impl Session {
     }
 
     /// Attach the shared lock-free holder this session publishes live transcript snapshots into.
-    /// `Agent::new` calls it after registering the holder in the global accessor; it must run
-    /// before the first mutation.
+    /// `Agent::new` calls it with the holder [`crate::agent::registry::AgentRegistry::register`]
+    /// returned; it must run before the first mutation.
     pub(crate) fn attach_transcript(&mut self, holder: Arc<ArcSwap<TranscriptSnapshot>>) {
         self.transcript = Some(holder);
     }

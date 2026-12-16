@@ -14,7 +14,7 @@ pub(crate) mod unreadable;
 pub(crate) use manager::RewriteOutcome;
 pub(crate) use manager::Session;
 pub(crate) use manager::SessionFlush;
-pub(crate) use transcript::{TRANSCRIPT_REGISTRY, TranscriptSnapshot};
+pub(crate) use transcript::TranscriptSnapshot;
 
 use crate::db::{self, IntoParams, Row, TxGuard, Value, params};
 use crate::{ChatMessage, ChatRole, Reasoning, ToolCall, ToolResultPayload};
@@ -1666,7 +1666,7 @@ async fn delete_conversations_tx(
 /// conversation without `delete`, so the transcript snapshot — which `delete` leaves to the run's
 /// own deregistration — is dropped here.
 fn forget_swept(agent_id: &str, workspace: Option<&str>) {
-    crate::session::TRANSCRIPT_REGISTRY.forget(agent_id);
+    crate::agent::registry::AGENT_REGISTRY.forget(agent_id);
     crate::tools::computer::end_session(agent_id);
     crate::agent::message_router::forget_announced_media_failures(agent_id);
     crate::session::unreadable::forget(agent_id);

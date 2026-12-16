@@ -459,7 +459,7 @@ impl Agent {
             .filter(|launch| launch.role == crate::Role::Custom && !launch.name.is_empty())
             .map(|launch| launch.name.clone());
         let note_sink = crate::agent::message_router::note_sink(&agent_id);
-        let generation = crate::agent::registry::AGENT_REGISTRY.register(
+        let (generation, transcript) = crate::agent::registry::AGENT_REGISTRY.register(
             agent_id.clone(),
             role.to_string(),
             role_name,
@@ -472,9 +472,7 @@ impl Agent {
         // A fresh live-transcript snapshot holder for this run, so the Running Agents GUI reads the
         // in-memory conversation.
         let mut session = Session::default();
-        session.attach_transcript(
-            crate::session::TRANSCRIPT_REGISTRY.register(agent_id.clone(), generation),
-        );
+        session.attach_transcript(transcript);
         session.launch = launch;
         session.launch_own = launch_own;
         session.staffs_stage = staffs_stage;
@@ -517,7 +515,6 @@ impl Drop for Agent {
     fn drop(&mut self) {
         if self.generation > 0 {
             crate::agent::registry::AGENT_REGISTRY.deregister(&self.agent_id, self.generation);
-            crate::session::TRANSCRIPT_REGISTRY.deregister(&self.agent_id, self.generation);
         }
         // Teardown kill: background shell sessions must not outlive the agent — force-kill only, no
         // grace.

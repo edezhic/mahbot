@@ -630,7 +630,7 @@ impl SessionsState {
         if self.selected_loading {
             return Task::none();
         }
-        let Some(snapshot) = crate::session::TRANSCRIPT_REGISTRY.snapshot(key) else {
+        let Some(snapshot) = crate::agent::registry::AGENT_REGISTRY.snapshot(key) else {
             return Task::none();
         };
         let mut live = session_view::build_ledger(&snapshot.history);
