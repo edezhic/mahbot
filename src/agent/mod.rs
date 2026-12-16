@@ -4736,7 +4736,7 @@ mod tests {
             crate::pipeline::board::TicketPhase::InDevelopment,
         )
         .await;
-        let session = crate::jobs::session_pin_id(&ticket_id, crate::Role::Engineer.as_str());
+        let session = crate::jobs::stage_session_id(&ticket_id, crate::Role::Engineer.as_str());
         seed_launched_round(&session, "ended_round_running").await;
         queue_result(&session, "ended_round_finished", "stale findings").await;
 

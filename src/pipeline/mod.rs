@@ -507,28 +507,6 @@ async fn run_claim_pipeline(ws: &Workspace, staffing: &StageStaffing) {
         && let Ok(Some(ticket)) = board().claim_queued_for_development(&ws.name, now).await
     {
         info!(ticket = %ticket.id, workspace = %ws.name, "Claimed Queued → InDevelopment");
-        // Best-effort and non-fatal: the pin only preserves the engineer session across bounces.
-        let development = staffing
-            .slots
-            .get(&Slot::InDevelopment)
-            .and_then(|role| role.clone().run());
-        if let Some(development) = development
-            && let Err(e) = crate::jobs::upsert_session_pin(
-                &crate::session::store().conn,
-                &ticket.id,
-                &ticket.title,
-                crate::jobs::AgentKind::Engineer,
-                &development.pin_role(),
-                development.name(),
-            )
-            .await
-        {
-            warn!(
-                ticket = %ticket.id,
-                error = ?e,
-                "Failed to upsert engineer session pin — session continuity across bounces/resets degraded",
-            );
-        }
     }
 }
 
@@ -1518,7 +1496,7 @@ macro_rules! stage_run_kinds {
 
 stage_run_kinds!(Engineer, Sanitation);
 
-/// Run one stage's single agent in the stage's own session pin. `staffed` is its role, its launch
+/// Run one stage's single agent in the stage's own session. `staffed` is its role, its launch
 /// when a custom role runs it, and the name recorded on the roster row.
 async fn run_single_agent(
     agent_id: String,
@@ -1574,8 +1552,8 @@ async fn guard_stage(
     false
 }
 
-/// Run the stage-agent round tail shared by fresh dispatch. The NULL-seat pin preserves the stage
-/// session across round-job deletion; a custom role pins under its own token.
+/// Run the stage-agent round tail shared by fresh dispatch. The stage session is addressed by its
+/// ticket and staffed role token, so it survives round-job deletion while the ticket is live.
 async fn run_stage_agent(
     ticket: &std::sync::Arc<Ticket>,
     ws: &Workspace,
@@ -1584,27 +1562,7 @@ async fn run_stage_agent(
     kind: StageRunKind,
     staffed: &Staffed,
 ) {
-    let pin_role = staffed.pin_role();
-    if let Err(e) = crate::jobs::upsert_session_pin(
-        &crate::session::store().conn,
-        &ticket.id,
-        task,
-        kind.agent_kind(),
-        &pin_role,
-        staffed.name(),
-    )
-    .await
-    {
-        warn!(
-            ticket = %ticket.id,
-            job = %job_id,
-            error = ?e,
-            "Failed to upsert {} session pin — session continuity across bounces/resets degraded",
-            kind.agent_kind().as_str(),
-        );
-    }
-
-    let agent_id = crate::jobs::session_pin_id(&ticket.id, &pin_role);
+    let agent_id = crate::jobs::stage_session_id(&ticket.id, &staffed.stage_role_token());
     let incoming_rx = register_running_agent(
         &ticket.id,
         job_id,

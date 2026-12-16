@@ -1613,10 +1613,10 @@ const PROTECTED_SESSION_PREDICATE: &str = "agent_id NOT LIKE 'manager_%' \
      AND agent_id NOT LIKE '%_personal:assistant' \
      AND NOT (agent_id LIKE 'role_%' AND agent_id NOT LIKE '%:%')";
 
-/// The protection both purges share: a conversation with a row in `agents` (a round's protection
-/// marker), named by a record row's `conversation_agent_id`, with a launched job aimed at it, with
-/// a deferred envelope waiting for it, or a destination of a pending launch is never removed. The
-/// live-agent half is parameterized and appended by each caller
+/// The protection both purges share: a conversation with a job-bound row in `agents`, named by a
+/// record row's `conversation_agent_id`, with a launched job aimed at it, with a deferred envelope
+/// waiting for it, or a destination of a pending launch is never removed. The live-agent half is
+/// parameterized and appended by each caller
 /// ([`crate::agent::registry::AgentRegistry::live_agent_in`]).
 const PROTECTED_SESSION_GUARD: &str = "agent_id NOT IN (SELECT agent_id FROM agents) \
      AND agent_id NOT IN (SELECT conversation_agent_id FROM jobs \
@@ -1675,13 +1675,93 @@ fn forget_swept(agent_id: &str, workspace: Option<&str>) {
     }
 }
 
+/// The subset of the candidate sessions that stay protected: ticket stage sessions (engineer and
+/// sanitation, the `~custom` role suffix included) whose ticket is not terminal. A round slot folds
+/// `_{idx}_{suffix}` into its ticket key and is never caught by the rule. Fail-closed: a missing
+/// ticket row or an unreadable phase keeps the session protected.
+async fn protected_stage_sessions(
+    tx: &TxGuard<'_>,
+    candidates: &[(String, Option<String>)],
+) -> std::collections::HashSet<String> {
+    let mut stage_candidates = Vec::new();
+    for (agent_id, _) in candidates {
+        let Some(address) = crate::address::AgentAddress::parse(agent_id) else {
+            continue;
+        };
+        let Some(key) = address.stage_session_key() else {
+            continue;
+        };
+        stage_candidates.push((
+            agent_id,
+            key.ticket.to_string(),
+            key.round_slot_base.map(str::to_string),
+        ));
+    }
+    if stage_candidates.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let mut keys: Vec<String> = Vec::with_capacity(stage_candidates.len() * 2);
+    for (_, ticket, base) in &stage_candidates {
+        keys.push(ticket.clone());
+        if let Some(base) = base {
+            keys.push(base.clone());
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let placeholders = db::sql_in_placeholders(keys.len());
+    let params: Vec<Value> = keys.into_iter().map(Value::Text).collect();
+    let rows = match tx
+        .query(
+            &format!("SELECT id, phase FROM tickets WHERE id IN ({placeholders})"),
+            params,
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "Stage-session phase read failed — keeping the stage sessions protected"
+            );
+            return stage_candidates
+                .into_iter()
+                .map(|(agent_id, _, _)| agent_id.clone())
+                .collect();
+        }
+    };
+    let phases: std::collections::HashMap<String, Option<crate::pipeline::board::TicketPhase>> =
+        rows.iter()
+            .filter_map(|row| {
+                let id = row.get::<String>(0).ok()?;
+                let phase = row.get::<String>(1).ok().and_then(|raw| raw.parse().ok());
+                Some((id, phase))
+            })
+            .collect();
+    let mut protected = std::collections::HashSet::new();
+    for (agent_id, ticket, round_slot_base) in stage_candidates {
+        let stays_protected = match phases.get(&ticket) {
+            Some(Some(phase)) if phase.is_terminal() => false,
+            Some(_) => true,
+            // A round slot of an existing ticket is not a stage session; a missing ticket row
+            // fails closed.
+            None => !round_slot_base.is_some_and(|base| phases.contains_key(&base)),
+        };
+        if stays_protected {
+            protected.insert(agent_id.clone());
+        }
+    }
+    protected
+}
+
 /// Delete transient (background-only) sessions inactive past [`TRANSIENT_SESSION_TTL_HOURS`],
 /// returning the number of deleted metadata rows; both tables go in one transaction, and the purged
 /// rows' launch folders are released with them.
 ///
-/// The predicate below is safety-critical and shared by both DELETEs: a session referenced by any
-/// `agents` row or named by a record's `conversation_agent_id` is never purged — those are the
-/// protection markers.
+/// The SQL predicate below is safety-critical and shared by both DELETEs: a session referenced by
+/// any `agents` row or named by a record's `conversation_agent_id` is never purged — those are the
+/// protection markers. Ticket stage sessions of a non-terminal ticket are protected too, derived
+/// from the ticket's phase and the session address ([`protected_stage_sessions`]).
 pub async fn cleanup_old_transient_sessions() -> Result<u64> {
     let cutoff = (Utc::now() - ChronoDuration::hours(TRANSIENT_SESSION_TTL_HOURS)).to_rfc3339();
     let session_store = store();
@@ -1716,7 +1796,7 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
 
     // The launch folders of the rows about to go: a one-off custom-role run's engine is referenced
     // by nothing else, and this bulk purge ends such a session without `delete`.
-    let purged: Vec<(String, Option<String>)> = tx
+    let candidates: Vec<(String, Option<String>)> = tx
         .query(
             &format!(
                 "SELECT agent_id, workspace_name FROM session_metadata WHERE {safety_predicate}"
@@ -1730,6 +1810,11 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
             let workspace = row.get::<Option<String>>(1).ok().flatten();
             Some((agent_id, workspace))
         })
+        .collect();
+    let protected = protected_stage_sessions(&tx, &candidates).await;
+    let purged: Vec<(String, Option<String>)> = candidates
+        .into_iter()
+        .filter(|(agent_id, _)| !protected.contains(agent_id))
         .collect();
 
     let ids: Vec<Value> = purged
@@ -2235,6 +2320,94 @@ mod tests {
                 .iter()
                 .any(|s| s.agent_id == conversation),
             "once the record row is gone its conversation is purged"
+        );
+    }
+
+    /// Ticket stage sessions stay protected while their ticket is non-terminal and are swept once
+    /// it is terminal; a custom-role suffix is a stage session, a round slot is not, and a missing
+    /// ticket row fails closed.
+    #[tokio::test]
+    #[serial_test::serial(transient_purge, handover_records)]
+    async fn stage_sessions_are_protected_by_their_ticket_phase_and_swept_when_terminal() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &store().conn;
+        let key = unique_key();
+        let ws = crate::util::test::create_test_workspace(
+            &format!("/tmp/test_ws_stage_phase_{key}"),
+            &format!("stage_phase_ws_{key}"),
+        )
+        .await;
+        let ticket_id = crate::util::test::make_ticket(
+            crate::pipeline::board::store(),
+            &ws,
+            "Stage protection",
+            crate::pipeline::board::TicketPhase::InDevelopment,
+        )
+        .await;
+        let engineer = crate::jobs::stage_session_id(&ticket_id, "engineer");
+        let custom = crate::jobs::stage_session_id(&ticket_id, "sanitation~cleaner");
+        let round_slot = crate::address::AgentAddress::ticket(
+            format!("{ticket_id}_0_{}", crate::generate_suffix()),
+            "engineer",
+        )
+        .id();
+        let missing_ticket = crate::jobs::stage_session_id(
+            &format!("missing_{key}"),
+            crate::Role::Sanitation.as_str(),
+        );
+        let stage_sessions = [&engineer, &custom, &missing_ticket];
+        for agent_id in stage_sessions
+            .iter()
+            .copied()
+            .chain(std::iter::once(&round_slot))
+        {
+            store()
+                .batch_append_with_context(
+                    agent_id,
+                    &[ChatMessage::user("stage work")],
+                    BatchMetadata::context("test_channel", "test_user", "test_ws", "engineer"),
+                )
+                .await
+                .unwrap();
+            let past = (Utc::now() - ChronoDuration::hours(3)).to_rfc3339();
+            conn.execute(
+                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
+                crate::db::params![past, agent_id.as_str()],
+            )
+            .await
+            .unwrap();
+        }
+
+        cleanup_old_transient_sessions().await.unwrap();
+        let remaining = store().list_sessions_with_metadata().await;
+        for protected in stage_sessions {
+            assert!(
+                remaining.iter().any(|s| &s.agent_id == protected),
+                "{protected} stays protected while its ticket can still move"
+            );
+        }
+        assert!(
+            !remaining.iter().any(|s| s.agent_id == round_slot),
+            "a round slot is not a stage session and is swept"
+        );
+
+        conn.execute(
+            "UPDATE tickets SET phase = 'done', last_transition_actor = 'test' WHERE id = ?1",
+            crate::db::params![ticket_id.as_str()],
+        )
+        .await
+        .unwrap();
+        cleanup_old_transient_sessions().await.unwrap();
+        let remaining = store().list_sessions_with_metadata().await;
+        for swept in [&engineer, &custom] {
+            assert!(
+                !remaining.iter().any(|s| &s.agent_id == swept),
+                "{swept} is swept once its ticket is terminal"
+            );
+        }
+        assert!(
+            remaining.iter().any(|s| s.agent_id == missing_ticket),
+            "a stage session with no ticket row stays protected"
         );
     }
 

@@ -24,10 +24,6 @@ pub async fn run_archive_cancelled_loop() {
             break;
         }
 
-        // Session-pin housekeeping: the terminal deletion removes permanently-NULL seats for
-        // terminal-phase tickets.
-        crate::jobs::purge_terminal_session_pins().await;
-
         let Some(board) = BOARD.get() else {
             warn!("Archive cancelled loop: board not initialized");
             continue;

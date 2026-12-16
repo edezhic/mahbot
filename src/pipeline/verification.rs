@@ -353,7 +353,7 @@ impl RoundPlan {
                     );
                     let slots = build_agent_slots(
                         &ticket.id,
-                        &reviewer.pin_role(),
+                        &reviewer.stage_role_token(),
                         &prompt,
                         &REVIEWER.angles(),
                         0,
@@ -367,7 +367,7 @@ impl RoundPlan {
         // identified by roster kind.
         let testers = build_agent_slots(
             &ticket.id,
-            &staffing.tester.pin_role(),
+            &staffing.tester.stage_role_token(),
             &tester_prompt,
             &TESTER.angles(),
             i64::try_from(reviewers.len()).unwrap_or(i64::MAX),

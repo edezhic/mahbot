@@ -779,8 +779,8 @@ impl Staffed {
 
     /// The agent-id role token: the shipped name, or that name suffixed with the custom role's.
     #[must_use]
-    pub(crate) fn pin_role(&self) -> String {
-        crate::address::stage_role_pin(self.role, self.name())
+    pub(crate) fn stage_role_token(&self) -> String {
+        crate::address::stage_role_token(self.role, self.name())
     }
 }
 
@@ -994,7 +994,7 @@ mod tests {
         let staffed = Staffed::custom(Slot::InDevelopment, custom("myengineer", &["read", "edit"]));
         assert_eq!(staffed.role(), crate::Role::Custom);
         assert_eq!(staffed.name(), Some("myengineer"));
-        assert_eq!(staffed.pin_role(), "engineer~myengineer");
+        assert_eq!(staffed.stage_role_token(), "engineer~myengineer");
         let run = staffed
             .run_as("ticket_1_engineer~myengineer", "staffed_ws")
             .expect("a custom role runs under its own launch");
@@ -1008,27 +1008,27 @@ mod tests {
         assert_eq!(run.workspace_name, "staffed_ws");
 
         let reader = Staffed::custom(Slot::Reviewer, custom("reader", &["read", "search"]));
-        assert_eq!(reader.pin_role(), "reviewer~reader");
+        assert_eq!(reader.stage_role_token(), "reviewer~reader");
 
         let builtin = Staffed::builtin(Slot::InDevelopment);
         assert_eq!(builtin.role(), crate::Role::Engineer);
         assert_eq!(builtin.name(), None);
-        assert_eq!(builtin.pin_role(), "engineer");
+        assert_eq!(builtin.stage_role_token(), "engineer");
         assert!(
             builtin.run_as("ticket_1_engineer", "staffed_ws").is_none(),
             "a shipped role carries neither a launch nor a stage"
         );
     }
 
-    /// The pin token is read out of a ticket address that splits on its last `_`, so a role name's
-    /// own `_` must not move it.
+    /// The stage role token is read out of a ticket address that splits on its last `_`, so a role
+    /// name's own `_` must not move it.
     #[test]
-    fn a_pin_token_survives_an_underscore_in_the_role_name() {
+    fn a_stage_role_token_survives_an_underscore_in_the_role_name() {
         let staffed = Staffed::custom(Slot::InDevelopment, custom("my_role", &["edit"]));
-        let token = staffed.pin_role();
+        let token = staffed.stage_role_token();
         assert!(
             !token.contains('_'),
-            "the pin token carries no split: {token}"
+            "the stage role token carries no split: {token}"
         );
         let address = crate::address::AgentAddress::ticket("t1", token.clone()).id();
         assert_eq!(
@@ -1037,7 +1037,7 @@ mod tests {
                 ticket: "t1".to_string(),
                 role: token,
             }),
-            "the stage is read back out of the pin's address"
+            "the stage is read back out of its address"
         );
     }
 

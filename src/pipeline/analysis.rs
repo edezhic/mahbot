@@ -54,7 +54,7 @@ async fn ensure_analysis_slots(
     prompt: &str,
     staffed: &Staffed,
 ) -> Option<Vec<AgentSlot>> {
-    let slots = base_slots(&ticket.id, &staffed.pin_role(), prompt);
+    let slots = base_slots(&ticket.id, &staffed.stage_role_token(), prompt);
     match insert_round_slots(
         job_id,
         &[(crate::jobs::AgentKind::Analyst, staffed.name(), &slots)],
@@ -90,7 +90,7 @@ async fn append_analysis_slots(
         .map_or(0, |m| m + 1);
     let slots = build_agent_slots(
         &ticket.id,
-        &staffed.pin_role(),
+        &staffed.stage_role_token(),
         prompt,
         &[],
         next_idx,

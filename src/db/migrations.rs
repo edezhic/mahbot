@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`106`.
+//! `102`–`107`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,9 +44,9 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`106` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`107` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
-//!   facts. Next id: `107`.
+//!   facts; `107` deletes the session-pin rows and their partial index. Next id: `108`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -476,7 +476,6 @@ CREATE INDEX IF NOT EXISTS idx_sessions_turn ON sessions(agent_id, turn_id, id);
 CREATE INDEX IF NOT EXISTS idx_jobs_kind_status ON jobs(kind, status);
 CREATE INDEX IF NOT EXISTS idx_jobs_target_agent ON jobs(target_agent_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_conversation_agent ON jobs(conversation_agent_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_anchor ON agents(agent_id) WHERE job_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_pending_jobs_agent_created ON pending_jobs(target_agent_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS workspace_contexts_null_role ON workspace_contexts(workspace_name) WHERE role IS NULL;
 CREATE INDEX IF NOT EXISTS idx_chat_history_user_ws_id ON chat_history(user_name, workspace, id);
@@ -630,6 +629,13 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 const DROP_DEEPSEEK_V41_FLASH_1017_ROUTING: &str =
     "DELETE FROM config_model_routing WHERE model = 'deepseek/deepseek-v4.1-flash-1017';";
 
+/// Entry `107`: delete the session-pin rows from the `agents` roster (every `job_id IS NULL` row;
+/// entry `104` already removed the synthetic turn rows) and drop the pin-only partial index.
+/// Idempotent: a re-run matches no rows and `DROP INDEX IF EXISTS` is a no-op.
+const DROP_SESSION_PIN_ROWS: &str = "\
+DELETE FROM agents WHERE job_id IS NULL;
+DROP INDEX IF EXISTS idx_agents_anchor;";
+
 /// Entry `79` (existing installs): the `guest_reports` table — the one-day ledger behind a guest
 /// assistant's `report_gap` daily cap and duplicate check. It holds no report text, only the
 /// account, the local day and a digest of what was filed, pruned as it writes.
@@ -727,7 +733,7 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`106`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`107`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
 /// it does.
 ///
@@ -757,6 +763,7 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 /// - `106` adds the durable launch record (`launches`) and its reference-probe indexes, backfills
 ///   branch launches from pending envelopes, job snapshots and session metadata (internal rounds
 ///   get no record), points carriers at it and drops the duplicated columns.
+/// - `107` deletes the session-pin rows (`agents` rows without a job) and drops their partial index.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -892,6 +899,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "106",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_launch_records),
+    },
+    Migration {
+        id: "107",
+        target: TargetDb::Core,
+        body: MigrationBody::Sql(DROP_SESSION_PIN_ROWS),
     },
 ];
 
@@ -3656,7 +3668,6 @@ mod tests {
         "idx_jobs_kind_status",
         "idx_jobs_target_agent",
         "idx_jobs_conversation_agent",
-        "idx_agents_anchor",
         "idx_pending_jobs_agent_created",
         "idx_pending_jobs_launch",
         "idx_pending_jobs_pinned_launch",
@@ -3752,12 +3763,107 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "100", "102", "103", "104", "106", "24", "79", "80", "81", "82", "83", "85", "87",
-                "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "100", "102", "103", "104", "106", "107", "24", "79", "80", "81", "82", "83", "85",
+                "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
              transcription seed absent"
+        );
+    }
+
+    /// Entry `107`: the session-pin rows (NULL job_id) are deleted, a job-bound roster row
+    /// survives, the pin-only partial index is dropped, and a re-run is a no-op.
+    #[tokio::test]
+    async fn entry_107_deletes_session_pin_rows_and_their_index() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(&tmp.path().join("pins"), crate::db::CONSOLIDATED_DB_NAME),
+            "",
+        )
+        .await
+        .expect("open core");
+        let before_107: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id.parse::<u32>().is_ok_and(|id| id < 107))
+            .collect();
+        run_catalog(&conn, TargetDb::Core, &before_107)
+            .await
+            .expect("seed the pre-107 catalog");
+        // The baseline no longer declares the pin index; recreate it as a shipped store has it.
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_anchor ON agents(agent_id) WHERE job_id IS NULL",
+            (),
+        )
+        .await
+        .expect("seed the pin index");
+        let now = crate::db::now();
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at) \
+             VALUES ('pin_job', 'turn', 'done', 'ws', 'engineer', ?1, ?1)",
+            params![now.as_str()],
+        )
+        .await
+        .expect("seed the job");
+        for (job_id, agent_id, kind) in [
+            (None, "ticket_ws-0_engineer", "engineer"),
+            (None, "ticket_ws-0_sanitation", "sanitation"),
+            (Some("pin_job"), "ticket_ws-0_engineer~custom", "engineer"),
+        ] {
+            conn.execute(
+                "INSERT INTO agents (job_id, agent_id, kind, status, task) \
+                 VALUES (?1, ?2, ?3, 'launched', '')",
+                params![job_id, agent_id, kind],
+            )
+            .await
+            .expect("seed a roster row");
+        }
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("apply entry 107");
+
+        let pins = conn
+            .query("SELECT COUNT(*) FROM agents WHERE job_id IS NULL", ())
+            .await
+            .unwrap()[0]
+            .get::<i64>(0)
+            .unwrap();
+        assert_eq!(pins, 0, "every session-pin row is gone");
+        let bound = conn
+            .query("SELECT agent_id FROM agents WHERE job_id = 'pin_job'", ())
+            .await
+            .unwrap();
+        assert_eq!(bound.len(), 1, "a job-bound roster row survives");
+        assert!(
+            !index_defs(&conn).await.contains_key("idx_agents_anchor"),
+            "the pin-only index is dropped"
+        );
+
+        conn.execute("DELETE FROM schema_migrations WHERE id = '107'", ())
+            .await
+            .unwrap();
+        conn.execute(
+            "INSERT INTO agents (job_id, agent_id, kind, status, task) \
+             VALUES (NULL, 'ticket_ws-0_engineer', 'engineer', 'launched', '')",
+            (),
+        )
+        .await
+        .unwrap();
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("a re-run is a no-op");
+        let pins = conn
+            .query("SELECT COUNT(*) FROM agents WHERE job_id IS NULL", ())
+            .await
+            .unwrap()[0]
+            .get::<i64>(0)
+            .unwrap();
+        assert_eq!(pins, 0, "a re-run deletes any pin row again");
+        assert!(
+            !index_defs(&conn).await.contains_key("idx_agents_anchor"),
+            "a re-run keeps the index dropped"
         );
     }
 

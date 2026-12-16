@@ -1562,8 +1562,8 @@ pub(crate) async fn round_profile(job_id: &str) -> Result<Option<String>> {
 }
 
 /// Upsert a job-bound roster row for a running stage agent — the active-agent marker that replaces
-/// `tickets.assigned_to`. Keyed on (job_id, agent_id), so the NULL-seat engineer anchor stays
-/// distinct. The insert half is [`AGENT_INSERT_SQL`], which creates `launched`.
+/// `tickets.assigned_to`. Keyed on (job_id, agent_id). The insert half is [`AGENT_INSERT_SQL`],
+/// which creates `launched`.
 pub(crate) async fn upsert_job_agent(
     conn: &Connection,
     job_id: &str,
@@ -3267,7 +3267,7 @@ pub async fn purge_stale_jobs(cutoff: &str) -> Result<u64> {
         return Ok(0);
     }
 
-    // DELETE FROM jobs (CASCADE removes roster rows; the engineer anchor survives — NULL FK).
+    // DELETE FROM jobs (CASCADE removes the job's roster rows).
     let tx = conn.begin_tx().await?;
     let mut deleted = 0usize;
     for id in &purge_ids {
@@ -3479,117 +3479,14 @@ pub(crate) async fn recover_from_restart() -> Result<Vec<ResumableJob>> {
         "Boot recovery scan complete",
     );
 
-    // Boot sweep for session pins: downtime must not leave a pin protecting nothing.
-    let _ = purge_terminal_session_pins().await;
-
     Ok(resumable)
 }
 
-/// Deterministic session-pin agent id: `ticket_{ticket_id}_{role}`, permanently job_id = NULL.
-/// `role` is the pin role token, so a changed assignment starts a fresh session.
+/// Deterministic stage-session agent id: `ticket_{ticket_id}_{role}`, where `role` is the stage
+/// role token, so a changed assignment starts a fresh session.
 #[must_use]
-pub(crate) fn session_pin_id(ticket_id: &str, role: &str) -> String {
+pub(crate) fn stage_session_id(ticket_id: &str, role: &str) -> String {
     crate::address::AgentAddress::ticket(ticket_id.to_owned(), role.to_owned()).id()
-}
-
-/// Upsert the session pin for a stage slot. NEVER sets job_id (that removes the row from the
-/// partial-index scope, so a later NULL insert no longer conflicts → duplicate anchor); the DDL and
-/// this write use the IDENTICAL `job_id IS NULL` form.
-pub(crate) async fn upsert_session_pin(
-    conn: &Connection,
-    ticket_id: &str,
-    task: &str,
-    kind: AgentKind,
-    role_token: &str,
-    role_name: Option<&str>,
-) -> Result<()> {
-    let pin_id = session_pin_id(ticket_id, role_token);
-    conn.upsert_row(
-        "UPDATE agents SET status = ?1, task = ?2, outcome = NULL, role_name = ?4 \
-         WHERE agent_id = ?3 AND job_id IS NULL",
-        || params![Outcome::Running.as_str(), task, pin_id.as_str(), role_name],
-        "INSERT INTO agents (job_id, agent_id, kind, idx, status, outcome, task, role_name) \
-         VALUES (NULL, ?1, ?4, NULL, ?2, NULL, ?3, ?5) \
-         ON CONFLICT(agent_id) WHERE job_id IS NULL DO NOTHING",
-        params![
-            pin_id.as_str(),
-            Outcome::Running.as_str(),
-            task,
-            kind.as_str(),
-            role_name
-        ],
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "failed to upsert {} session pin for ticket {ticket_id}",
-            kind.as_str()
-        )
-    })?;
-    Ok(())
-}
-
-/// The ticket a pin protects, read out of its agent id; a ticket id may carry `_`, so the address
-/// module's split is the parse.
-fn pin_ticket(agent_id: &str) -> Option<String> {
-    let crate::address::AgentAddress::Ticket { ticket, .. } =
-        crate::address::AgentAddress::parse(agent_id)?
-    else {
-        return None;
-    };
-    (!ticket.is_empty()).then_some(ticket)
-}
-
-/// Terminal deletion of session pins: pins protect the accumulated session across bounce rounds,
-/// and once the ticket is terminal the pin goes so the TTL guard stops protecting it.
-pub(crate) async fn purge_terminal_session_pins() -> usize {
-    // Guarded access — the purge may run before BOARD is initialized.
-    if crate::pipeline::board::BOARD.get().is_none() {
-        return 0;
-    }
-    let conn = &crate::session::store().conn;
-    let Ok(rows) = conn
-        .query(
-            "SELECT agent_id FROM agents WHERE job_id IS NULL \
-             AND kind IN ('engineer', 'sanitation')",
-            (),
-        )
-        .await
-    else {
-        return 0;
-    };
-    let mut deleted = 0usize;
-    for agent_id in rows.iter().filter_map(|row| row.get::<String>(0).ok()) {
-        let Some(ticket_id) = pin_ticket(&agent_id) else {
-            continue;
-        };
-        let terminal = crate::pipeline::board::store()
-            .get_ticket_phase(&ticket_id)
-            .await
-            .is_ok_and(|p| p.is_some_and(|ph| ph.is_terminal()));
-        if !terminal {
-            continue;
-        }
-        match conn
-            .execute(
-                "DELETE FROM agents WHERE agent_id = ?1 AND job_id IS NULL",
-                params![agent_id.as_str()],
-            )
-            .await
-        {
-            Ok(_) => deleted += 1,
-            Err(e) => warn!(
-                ticket = %ticket_id,
-                agent = %agent_id,
-                error = %e,
-                "Failed to delete a session pin for a terminal ticket",
-            ),
-        }
-    }
-    if deleted > 0 {
-        debug!(deleted, "Removed session pins for terminal tickets");
-    }
-    deleted
 }
 
 #[cfg(test)]

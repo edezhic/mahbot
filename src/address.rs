@@ -522,7 +522,7 @@ impl AgentAddress {
     }
 
     /// The shipped base role a ticket stage runs: the role token before the optional `~` custom
-    /// role pin. `None` for a non-ticket address or an unrecognised role token.
+    /// role suffix. `None` for a non-ticket address or an unrecognised role token.
     #[must_use]
     pub(crate) fn ticket_staffed_role(&self) -> Option<crate::Role> {
         let Self::Ticket { role, .. } = self else {
@@ -532,6 +532,23 @@ impl AgentAddress {
         base.parse().ok()
     }
 
+    /// The ticket key of an engineer or sanitation stage session (`~custom` role suffix included),
+    /// with the base ticket id when the key also has a round-slot shape.
+    #[must_use]
+    pub(crate) fn stage_session_key(&self) -> Option<StageSessionKey<'_>> {
+        let Self::Ticket { ticket, .. } = self else {
+            return None;
+        };
+        let is_stage = matches!(
+            self.ticket_staffed_role(),
+            Some(crate::Role::Engineer | crate::Role::Sanitation)
+        );
+        (!ticket.is_empty() && is_stage).then(|| StageSessionKey {
+            ticket,
+            round_slot_base: round_slot_base(ticket),
+        })
+    }
+
     /// Whether a stored id names an agent a user never talks to directly.
     #[must_use]
     pub(crate) fn is_non_user_facing(&self) -> bool {
@@ -539,9 +556,30 @@ impl AgentAddress {
     }
 }
 
-/// Encode a ticket stage's role pin: the shipped role token or that token followed by `~` and the
-/// custom role name (`_` written as `.`, because the address splitter treats `_` as a separator).
-pub(crate) fn stage_role_pin(role: crate::Role, custom_role: Option<&str>) -> String {
+/// The ticket key of an engineer or sanitation stage-session address: a stage session's key is
+/// the ticket id itself, while a round slot folds `_{idx}_{suffix}` into the same key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StageSessionKey<'a> {
+    pub ticket: &'a str,
+    pub round_slot_base: Option<&'a str>,
+}
+
+/// `{ticket_id}` of a round-slot ticket key `{ticket_id}_{idx}_{suffix}`: the suffix is the
+/// generated 6-char tail and `idx` its decimal slot index.
+fn round_slot_base(ticket: &str) -> Option<&str> {
+    let (head, suffix) = ticket.split_at_checked(ticket.len().checked_sub(6)?)?;
+    if !crate::is_generated_suffix(suffix) {
+        return None;
+    }
+    let head = head.strip_suffix('_')?;
+    let (base, idx) = head.rsplit_once('_')?;
+    (!idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit())).then_some(base)
+}
+
+/// Encode a ticket stage's role token: the shipped role token or that token followed by `~` and
+/// the custom role name (`_` written as `.`, because the address splitter treats `_` as a
+/// separator).
+pub(crate) fn stage_role_token(role: crate::Role, custom_role: Option<&str>) -> String {
     match custom_role {
         Some(name) => format!("{}~{}", role.as_str(), name.replace('_', ".")),
         None => role.as_str().to_string(),
@@ -881,5 +919,44 @@ mod tests {
             AgentAddress::parse("research_ws_verify_nano_0"),
             Some(AgentAddress::Research { .. })
         ));
+    }
+
+    /// Only the engineer and sanitation stage addresses are stage sessions; a round slot folds
+    /// `_{idx}_{suffix}` into the ticket key and exposes its base separately.
+    #[test]
+    fn a_stage_session_key_covers_engineer_and_sanitation_and_exposes_a_round_slots_base() {
+        let stage = AgentAddress::ticket("my_ws-0", "engineer");
+        assert_eq!(
+            stage.stage_session_key(),
+            Some(StageSessionKey {
+                ticket: "my_ws-0",
+                round_slot_base: None,
+            })
+        );
+        let custom = AgentAddress::ticket("my_ws-0", "sanitation~cleaner");
+        assert_eq!(
+            custom.stage_session_key(),
+            Some(StageSessionKey {
+                ticket: "my_ws-0",
+                round_slot_base: None,
+            })
+        );
+        assert_eq!(
+            AgentAddress::ticket("my_ws-0", "reviewer").stage_session_key(),
+            None
+        );
+        // A generated suffix may itself contain `_`, so the tail is taken by its fixed length.
+        for suffix in ["abCD12", "ab_CD1"] {
+            let key = format!("my_ws-0_0_{suffix}");
+            let round = AgentAddress::ticket(key.clone(), "engineer");
+            assert_eq!(
+                round.stage_session_key(),
+                Some(StageSessionKey {
+                    ticket: key.as_str(),
+                    round_slot_base: Some("my_ws-0"),
+                }),
+                "round slot {suffix}"
+            );
+        }
     }
 }
