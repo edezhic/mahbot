@@ -38,8 +38,8 @@ struct RetentionRule {
 
 /// The whole policy, one entry per accumulating class.
 ///
-/// Deliberately absent: `llm_failures` and the WARN/ERROR rows of `logs` — small, never growing,
-/// and what lets a failure recurring over days be explained.
+/// Deliberately absent: the WARN/ERROR rows of `logs` — small, never growing, and what lets a
+/// failure recurring over days be explained.
 const RETENTION_RULES: &[RetentionRule] = &[
     // Successful tool calls — a fact of a run that is over.
     RetentionRule {
@@ -232,13 +232,6 @@ mod tests {
             24 * 30,
         )
         .await;
-        seed(
-            &store,
-            "INSERT INTO llm_failures (operation_id, recorded_at, purpose, model, attempt, failure_class) \
-             VALUES ('op', ?1, 'p', 'm', 1, 'c')",
-            24 * 30,
-        )
-        .await;
 
         sweep_expired(&store).await;
 
@@ -265,6 +258,5 @@ mod tests {
         assert_eq!(count(&store, "logs", "level = 'INFO'").await, 1);
         assert_eq!(count(&store, "logs", "level = 'DEBUG'").await, 2);
         assert_eq!(count(&store, "logs", "level = 'WARN'").await, 1);
-        assert_eq!(count(&store, "llm_failures", "1 = 1").await, 1);
     }
 }

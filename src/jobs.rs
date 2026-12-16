@@ -5938,8 +5938,8 @@ mod tests {
         let now = db::now();
         conn.execute(
             "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count, \
-             channel, user_name, workspace_name, role, created_at) \
-             VALUES (?1, ?2, 1, 0, 'gui', 'caller-user', 'replay_ws', 'engineer', ?2)",
+             channel, user_name, workspace_name, role) \
+             VALUES (?1, ?2, 1, 0, 'gui', 'caller-user', 'replay_ws', 'engineer')",
             params![agent_id, now],
         )
         .await
@@ -6183,8 +6183,8 @@ mod tests {
         .expect("seed the chain step's envelope");
         conn.execute(
             "INSERT INTO session_metadata (agent_id, last_activity, channel, user_name, \
-             workspace_name, role, message_count, image_count, created_at) \
-             VALUES (?1, ?2, 'gui', ?3, ?4, 'worker', 1, 0, ?2)",
+             workspace_name, role, message_count, image_count) \
+             VALUES (?1, ?2, 'gui', ?3, ?4, 'worker', 1, 0)",
             params![
                 branch.as_str(),
                 created_at.as_str(),

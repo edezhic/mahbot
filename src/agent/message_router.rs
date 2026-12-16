@@ -2392,7 +2392,6 @@ async fn deliver_single_user_response(
         response,
         role.as_str().to_string(),
         &job.workspace_name,
-        Some(crate::generate_id()),
     )
     .await;
 
@@ -2433,7 +2432,6 @@ pub async fn deliver_unregistered_user_response(
         response,
         role.as_str().to_string(),
         &job.workspace_name,
-        Some(crate::generate_id()),
     )
     .await;
 

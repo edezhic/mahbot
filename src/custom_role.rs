@@ -116,15 +116,8 @@ pub(crate) async fn create(
     store()
         .conn
         .execute(
-            "INSERT INTO custom_roles (name, prompt, tools, behavior, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            db::params![
-                name,
-                prompt,
-                encode_tools(tools),
-                behavior.as_str(),
-                db::now(),
-            ],
+            "INSERT INTO custom_roles (name, prompt, tools, behavior) VALUES (?1, ?2, ?3, ?4)",
+            db::params![name, prompt, encode_tools(tools), behavior.as_str()],
         )
         .await?;
     Ok(())

@@ -531,7 +531,6 @@ pub(crate) async fn broadcast_and_persist_agent_response(
     content: &str,
     agent_role: String,
     workspace: &str,
-    broadcast_id: Option<String>,
 ) {
     let message_id = crate::generate_id();
     let timestamp = db::now();
@@ -557,7 +556,6 @@ pub(crate) async fn broadcast_and_persist_agent_response(
             direction: "agent".to_string(),
             content: content.to_string(),
             agent_role: Some(agent_role),
-            broadcast_id,
             workspace: workspace.to_string(),
             timestamp: Some(timestamp),
             reply_reference: None,
@@ -575,7 +573,6 @@ pub async fn broadcast_and_persist_notice(msg: &ChannelMessage, content: &str) {
         content,
         "voice".to_string(),
         &msg.workspace,
-        None,
     )
     .await;
     // The transport send runs on its own so a slow channel cannot hold the message that produced
@@ -674,7 +671,6 @@ pub async fn broadcast_and_persist_incoming_message(
                     direction: "user".to_string(),
                     content: content_for_history.to_string(),
                     agent_role: None,
-                    broadcast_id: None,
                     workspace: msg.workspace.clone(),
                     timestamp: Some(timestamp),
                     reply_reference: msg.reply_reference.clone(),

@@ -2516,7 +2516,7 @@ async fn synthesize(
     }
     let policy = crate::retry::RetryPolicy::synthesis();
     let mut params = orchestrator_params(ws, "synthesize", held);
-    let mut loop_state = crate::retry::RetryLoop::new_scoped(&policy, &params);
+    let mut loop_state = crate::retry::RetryLoop::new(&policy);
     let operation_started = Instant::now();
     let mut prefix = Vec::with_capacity(2);
     crate::prompt::prepend_general_context(&mut prefix, ws).await;
@@ -2530,7 +2530,6 @@ async fn synthesize(
     let mut transport_failures = 0u32;
 
     for attempt in 1..=policy.max_attempts {
-        loop_state.begin_attempt(Instant::now());
         let mut user = base_user.clone();
         if !feedback.is_empty() {
             let _ = writeln!(user, "\n\n# Previous Attempt Feedback\n\n{feedback}");
@@ -2614,7 +2613,7 @@ async fn synthesize(
                 }
                 // A dead pin does not get the rest of the ladder: the round moves to the first
                 // available entry.
-                loop_state.switch_after_failure(err.class, held, &mut params);
+                crate::retry::switch_provider(err.class, held, &mut params);
                 transport_failures += 1;
                 if attempt < policy.max_attempts
                     && let Err(FailureClass::Shutdown) =

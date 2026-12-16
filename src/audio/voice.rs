@@ -438,7 +438,6 @@ pub(crate) async fn broadcast_notice(message: &str) {
         message,
         "voice".to_string(),
         &ws.name,
-        None,
     )
     .await;
 }

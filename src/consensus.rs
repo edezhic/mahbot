@@ -475,18 +475,9 @@ enum PrevRound {
     },
 }
 
-/// In-Rust fallback framings, indexed by the [`PrevRound`] selection order below.
-const REPAIR_FRAMING_FALLBACK: [&str; 5] = [
-    "The previous call did not complete (transport failure) — please respond now with the repair delta.",
-    "Your previous response could not be parsed — please respond now with the repair delta.",
-    "Your previous response was rejected — the rejected proposals are listed below.",
-    "Your previous response was accepted; the remaining items below still need placement.",
-    "Your previous response was partially accepted; rejected proposals are listed below.",
-];
-
 /// The framing sentence for `prev`, selected by index from `synthesis/repair_framing.md` (section
-/// order is a contract — reordering silently misselects). Degrades with a warning, never a panic. A
-/// new variant must extend the match arm, the asset and [`REPAIR_FRAMING_FALLBACK`].
+/// order is a contract — reordering silently misselects). A new variant must extend the match arm
+/// and the asset.
 fn repair_framing(prev: PrevRound, rejections: &[String]) -> String {
     let idx = match prev {
         PrevRound::Transport => 0,
@@ -495,29 +486,10 @@ fn repair_framing(prev: PrevRound, rejections: &[String]) -> String {
         PrevRound::Processed { accepted: true } if rejections.is_empty() => 3,
         PrevRound::Processed { accepted: true } => 4,
     };
-    let sections = crate::prompt::load_prompt_sections("synthesis/repair_framing.md");
-    let bounded = sections.get(..REPAIR_FRAMING_FALLBACK.len());
-    bounded
-        .and_then(|framings| framings.get(idx))
+    crate::prompt::load_prompt_sections("synthesis/repair_framing.md")
+        .get(idx)
         .cloned()
-        .unwrap_or_else(|| {
-            let fallback = REPAIR_FRAMING_FALLBACK
-                .get(idx)
-                .copied()
-                .unwrap_or_default();
-            tracing::warn!(
-                asset = "synthesis/repair_framing.md",
-                framing_sections = sections.len().min(REPAIR_FRAMING_FALLBACK.len()),
-                index = idx,
-                "repair framing section unavailable — using {}",
-                if fallback.is_empty() {
-                    "an empty framing (no fallback const for this index)"
-                } else {
-                    "the in-Rust fallback literal"
-                }
-            );
-            fallback.to_owned()
-        })
+        .unwrap_or_default()
 }
 
 /// Append the repair-round instructions (delta schema, frozen skeletons, remainder list, previous
@@ -532,8 +504,7 @@ fn append_repair_instructions(
 ) {
     let framing = repair_framing(prev, rejections);
     // Section bodies align with the template's newline structure: the rejections slot keeps its
-    // conditional leading separator, and the list slots supply the blank line between blocks
-    // (byte-identical assembly, pinned by the tests).
+    // conditional leading separator, and the list slots supply the blank line between blocks.
     let mut rejections_section = String::new();
     if !rejections.is_empty() {
         rejections_section.push_str("\nRejected proposals still outstanding (fix these):\n");
@@ -616,7 +587,7 @@ pub(crate) async fn run_grouping_repair(
     let _call = crate::agent::registry::NON_AGENT_CALLS.register(purpose, &ws.name, work, false);
     crate::prompt::prepend_general_context(&mut request.messages, ws).await;
     let policy = RetryPolicy::synthesis();
-    let mut loop_state = RetryLoop::new_scoped(&policy, &request);
+    let mut loop_state = RetryLoop::new(&policy);
     let operation_started = Instant::now();
     let mut state = RepairState::new(items_by_agent);
     let mut rejections: Vec<String> = Vec::new();
@@ -625,7 +596,6 @@ pub(crate) async fn run_grouping_repair(
 
     for round in 1..=policy.max_attempts {
         let attempt_started = Instant::now();
-        loop_state.begin_attempt(attempt_started);
         if round > 1 {
             append_repair_instructions(&mut request, round, &state, &rejections, prev_round);
         }
@@ -638,7 +608,7 @@ pub(crate) async fn run_grouping_repair(
                     break;
                 }
                 // A dead pin does not get the rest of the ladder (see `providers::selection`).
-                loop_state.retarget_after_failure(err.class, &mut request);
+                crate::retry::retarget_after_failure(err.class, &mut request);
                 transport_failures += 1;
                 if round < policy.max_attempts
                     && let Err(FailureClass::Shutdown) =
@@ -772,8 +742,7 @@ pub(crate) async fn run_grouping_repair(
                 &anyhow::anyhow!("{detail}"),
                 None,
             );
-            // Trail-only: no HTTP attempt failed here — no llm_failures row.
-            loop_state.record_trail_only(rec);
+            loop_state.record(rec);
         }
         let final_class = loop_state.final_class();
         let exhausted = crate::retry::RetryExhausted::with_last_raw(

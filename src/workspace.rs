@@ -1375,15 +1375,14 @@ impl WorkspaceStore {
     }
 
     pub(crate) async fn set_context(&self, name: &str, role: &str, content: &str) -> Result<()> {
-        let now = db::now();
         self.conn
             .upsert_row(
-                "UPDATE workspace_contexts SET content = ?1, created_at = ?2 \
-                 WHERE workspace_name = ?3 AND role = ?4",
-                || db::params![content, now.as_str(), name, role],
-                "INSERT INTO workspace_contexts (workspace_name, role, content, created_at) VALUES (?1, ?2, ?3, ?4) \
+                "UPDATE workspace_contexts SET content = ?1 \
+                 WHERE workspace_name = ?2 AND role = ?3",
+                || db::params![content, name, role],
+                "INSERT INTO workspace_contexts (workspace_name, role, content) VALUES (?1, ?2, ?3) \
                  ON CONFLICT(workspace_name, role) DO NOTHING",
-                db::params![name, role, content, now.as_str()],
+                db::params![name, role, content],
             )
             .await?;
         Ok(())
@@ -1404,15 +1403,14 @@ impl WorkspaceStore {
     /// Upsert the general (non-role) workspace context. The partial unique index guarantees at most
     /// one NULL-role row per workspace.
     pub(crate) async fn set_general_context(&self, name: &str, content: &str) -> Result<()> {
-        let now = db::now();
         self.conn
             .upsert_row(
-                "UPDATE workspace_contexts SET content = ?1, created_at = ?2 \
-                 WHERE workspace_name = ?3 AND role IS NULL",
-                || db::params![content, now.as_str(), name],
-                "INSERT INTO workspace_contexts (workspace_name, role, content, created_at) VALUES (?1, NULL, ?2, ?3) \
+                "UPDATE workspace_contexts SET content = ?1 \
+                 WHERE workspace_name = ?2 AND role IS NULL",
+                || db::params![content, name],
+                "INSERT INTO workspace_contexts (workspace_name, role, content) VALUES (?1, NULL, ?2) \
                  ON CONFLICT(workspace_name) WHERE role IS NULL DO NOTHING",
-                db::params![name, content, now.as_str()],
+                db::params![name, content],
             )
             .await?;
         Ok(())

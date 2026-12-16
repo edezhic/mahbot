@@ -1611,7 +1611,6 @@ impl Agent {
             .to_string();
         let mut failures: Vec<crate::retry::RetryFailureRecord> = Vec::new();
         let mut last_request: Option<ChatRequest> = None;
-        let mut operation: Option<crate::stats::LlmOperationCtx> = None;
 
         // Seed the tail with the FIRST in-class response's reasoning + the continuation nudge. Each
         // LATER in-class response appends its own pair, so a transport failure never duplicates the
@@ -1628,7 +1627,6 @@ impl Agent {
         let mut tail_grew = true;
 
         for attempt in 1..=policy.max_attempts {
-            let attempt_started = Instant::now();
             if crate::shutdown::aborting() {
                 failures.push(crate::retry::RetryFailureRecord::new_simple(
                     crate::retry::FailureClass::Shutdown,
@@ -1646,9 +1644,6 @@ impl Agent {
                 let mut messages = base.clone();
                 messages.extend(tail.iter().cloned());
                 let built = self.build_chat_request(messages, purpose);
-                if operation.is_none() {
-                    operation = crate::stats::LlmOperationCtx::from_request(&built);
-                }
                 last_request = Some(built.clone());
                 built
             } else {
@@ -1670,7 +1665,6 @@ impl Agent {
                         resp.finish_reason.clone(),
                         None,
                     );
-                    record_continuation_failure(operation.as_ref(), attempt, &rec, attempt_started);
                     failures.push(rec);
                     tail.push(ChatMessage::assistant(
                         assistant_replay_payload(None, &[], resp.reasoning.as_ref()).to_string(),
@@ -1685,12 +1679,6 @@ impl Agent {
                 // Provider failure — break on non-retryable (a payload-rejecting 400 must not burn
                 // the budget).
                 Err(err) => {
-                    record_continuation_failure(
-                        operation.as_ref(),
-                        attempt,
-                        &err.record,
-                        attempt_started,
-                    );
                     failures.push(err.record);
                     if !err.class.is_retryable() {
                         break;
@@ -1698,12 +1686,7 @@ impl Agent {
                     // A provider that has been down for the whole window: this attempt and every
                     // rebuild below continue on the next available one.
                     if let Some(request) = last_request.as_mut() {
-                        crate::retry::switch_provider(
-                            err.class,
-                            &mut self.provider,
-                            request,
-                            operation.as_mut(),
-                        );
+                        crate::retry::switch_provider(err.class, &mut self.provider, request);
                     }
                 }
             }
@@ -2173,18 +2156,6 @@ struct PreparedAssistantTurn {
 #[must_use]
 pub(crate) fn is_reasoning_only_stop(response: &ChatResponse) -> bool {
     response.tool_calls.is_empty() && response.text.as_deref().is_none_or(|t| t.trim().is_empty())
-}
-
-/// Persist one continuation-attempt failure row when the operation is metadata-tracked (fail-open).
-fn record_continuation_failure(
-    operation: Option<&crate::stats::LlmOperationCtx>,
-    attempt: u32,
-    rec: &crate::retry::RetryFailureRecord,
-    attempt_started: Instant,
-) {
-    if let Some(op) = operation {
-        crate::stats::record_llm_attempt_failure(op, attempt, rec, Some(attempt_started));
-    }
 }
 
 /// Context for a failed LLM step: the run-local round counter plus session depth — a resumed

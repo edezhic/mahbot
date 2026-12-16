@@ -24,8 +24,6 @@ pub struct ChatHistoryInsert {
     pub direction: String,
     pub content: String,
     pub agent_role: Option<String>,
-    /// The delivery dispatch that wrote this row; `None` on a user's own message.
-    pub broadcast_id: Option<String>,
     pub workspace: String,
     pub timestamp: Option<String>,
     /// The replied-to message, rendered as a quote header.
@@ -122,8 +120,8 @@ impl ChatHistoryStore {
             .execute(
                 "INSERT OR IGNORE INTO chat_history \
                  (message_id, user_name, direction, content, agent_role, workspace, timestamp, \
-                  reply_author, reply_snippet, broadcast_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                  reply_author, reply_snippet) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 db::params![
                     entry.message_id.clone(),
                     entry.user_name.clone(),
@@ -134,7 +132,6 @@ impl ChatHistoryStore {
                     entry.timestamp.clone(),
                     entry.reply_reference.as_ref().map(|r| r.author.clone()),
                     entry.reply_reference.as_ref().map(|r| r.snippet.clone()),
-                    entry.broadcast_id.clone(),
                 ],
             )
             .await?;
@@ -201,7 +198,6 @@ impl ChatHistoryStore {
             direction: "divider".to_string(),
             content: db::now(),
             agent_role: None,
-            broadcast_id: None,
             workspace: workspace.to_string(),
             timestamp: None,
             reply_reference: None,
@@ -280,7 +276,6 @@ mod tests {
                 direction: "user".to_string(),
                 content: message_id.to_string(),
                 agent_role: None,
-                broadcast_id: None,
                 workspace: ws.to_string(),
                 timestamp: None,
                 reply_reference: None,

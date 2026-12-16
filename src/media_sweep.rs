@@ -463,8 +463,8 @@ mod tests {
         let conn = &crate::session::store().conn;
         let now = crate::db::now();
         conn.execute(
-            "INSERT INTO session_metadata (agent_id, last_activity, user_name, workspace_name, role, created_at) \
-             VALUES (?1, ?2, ?3, ?4, 'assistant', ?2)",
+            "INSERT INTO session_metadata (agent_id, last_activity, user_name, workspace_name, role) \
+             VALUES (?1, ?2, ?3, ?4, 'assistant')",
             params![agent_id, now.clone(), user, format!("personal:{user}")],
         )
         .await

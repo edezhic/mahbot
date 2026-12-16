@@ -1268,8 +1268,8 @@ pub(crate) async fn seed_session_metadata(
 ) {
     conn.execute(
         "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count, \
-         channel, user_name, workspace_name, role, created_at) \
-         VALUES (?1, ?2, 1, 0, 'gui', ?3, ?4, ?5, ?2)",
+         channel, user_name, workspace_name, role) \
+         VALUES (?1, ?2, 1, 0, 'gui', ?3, ?4, ?5)",
         db::params![
             agent_id,
             crate::db::now(),

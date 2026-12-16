@@ -23,8 +23,8 @@ pub(crate) struct Rules {
     /// The whole operation's wall-clock bound: delivery waits on some extractions, so they cannot
     /// spend the ladder's idle timeouts.
     pub deadline: Option<Duration>,
-    /// The class a validator rejection is recorded under, so a schema mismatch reads differently in
-    /// `llm_failures`.
+    /// The class a validator rejection is recorded under, so a schema mismatch reads differently
+    /// in the failure trail.
     pub validator_class: FailureClass,
 }
 
@@ -111,7 +111,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
     let policy = policy_override
         .cloned()
         .unwrap_or_else(RetryPolicy::current);
-    let mut loop_state = RetryLoop::new_scoped(&policy, &record_request);
+    let mut loop_state = RetryLoop::new(&policy);
     let mut last_raw: Option<String> = None;
 
     for attempt in 1..=policy.max_attempts {
@@ -123,7 +123,6 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
             loop_state.record(deadline_record());
             break;
         }
-        loop_state.begin_attempt(Instant::now());
         let request = ChatRequest {
             messages: extraction_history.clone(),
             ..record_request.clone()
@@ -237,7 +236,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
                     return fail_exhausted(&record_request, operation_started, exhausted);
                 }
                 // A dead pin does not get the rest of the ladder.
-                loop_state.retarget_after_failure(scoped_err.class, &mut record_request);
+                crate::retry::retarget_after_failure(scoped_err.class, &mut record_request);
             }
         }
 

@@ -20,7 +20,7 @@
 //! An entry stays only if it changes the end state of a brand-new database, or if it can still be
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
-//! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`99`.
+//! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`101`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -36,7 +36,7 @@
 //! - `86` — retired: the `send_outcomes` table, shipped in 0.11.2, so a store that applied it may
 //!   hold a receipt written on that build. **Never reuse this id**; entry `88` carries those rows
 //!   onto their `turn` records and drops the table.
-//! - `88`–`99` — no shipped build records them. Next id: `100`.
+//! - `88`–`101` — no shipped build records them. Next id: `102`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -177,7 +177,6 @@ CREATE TABLE IF NOT EXISTS session_metadata (
     active_models TEXT,
     token_length  INTEGER,
     message_count INTEGER NOT NULL DEFAULT 0,
-    created_at    TEXT,
     sleep_ended   TEXT,
     custom_role   TEXT,
     custom_identifier TEXT,
@@ -261,7 +260,6 @@ CREATE TABLE IF NOT EXISTS workspace_contexts (
     workspace_name TEXT NOT NULL REFERENCES workspaces(name) ON DELETE CASCADE,
     role           TEXT,
     content        TEXT NOT NULL,
-    created_at     TEXT NOT NULL,
     UNIQUE(workspace_name, role)
 );
 CREATE TABLE IF NOT EXISTS editor_tabs (
@@ -312,7 +310,6 @@ CREATE TABLE IF NOT EXISTS chat_history (
     direction     TEXT NOT NULL,
     content       TEXT NOT NULL,
     agent_role    TEXT,
-    broadcast_id  TEXT,
     workspace     TEXT NOT NULL,
     timestamp     TEXT,
     reply_author  TEXT,
@@ -383,8 +380,7 @@ CREATE TABLE IF NOT EXISTS custom_roles (
     name       TEXT PRIMARY KEY,
     prompt     TEXT NOT NULL,
     tools      TEXT NOT NULL,
-    behavior   TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    behavior   TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS mcp_servers (
     name            TEXT PRIMARY KEY,
@@ -426,9 +422,9 @@ CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(status, next_fire_
 CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_name, phase, is_archived, priority ASC, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id);";
 
-/// Entry `26`: the full current-shape logs schema — `logs`, `tool_calls`, `llm_requests`,
-/// `llm_failures` and `grep_telemetry` with only the indexes a product query's plan reaches. Every
-/// statement is `IF NOT EXISTS`, so on an existing logs store the batch is a no-op.
+/// Entry `26`: the full current-shape logs schema — `logs`, `tool_calls`, `llm_requests` and
+/// `grep_telemetry` with only the indexes a product query's plan reaches. Every statement is
+/// `IF NOT EXISTS`, so on an existing logs store the batch is a no-op.
 ///
 /// # The kept-index audit
 ///
@@ -437,7 +433,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id)
 /// - `tool_calls` — both retention rules cut on `recorded_at`; `idx_tool_calls_error_message`
 ///   serves the ad-hoc debug surface.
 /// - `llm_requests` and `grep_telemetry` — retention plans on their `recorded_at` indexes.
-/// - `llm_failures` — no production statement reads it, so it carries no index.
 ///
 /// A filterless `COUNT(*)` (the All Logs total, `mahbot debug`'s schema dump) plans onto whichever
 /// index it picks as a covering scan — any index or the table itself serves it, so that pick is not
@@ -526,25 +521,6 @@ CREATE INDEX IF NOT EXISTS idx_grep_telemetry_recorded_at ON grep_telemetry(reco
 CREATE TABLE IF NOT EXISTS trace_delivery (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);
--- ── Per-attempt LLM failure trail ──────────────────────────────────────
-CREATE TABLE IF NOT EXISTS llm_failures (
-    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    operation_id        TEXT NOT NULL,
-    recorded_at         TEXT NOT NULL,
-    purpose             TEXT NOT NULL,
-    agent_id            TEXT NOT NULL DEFAULT '',
-    role                TEXT NOT NULL DEFAULT '',
-    workspace           TEXT NOT NULL DEFAULT '',
-    ticket_id           TEXT,
-    model               TEXT NOT NULL,
-    routing             TEXT NOT NULL DEFAULT '',
-    attempt             INTEGER NOT NULL,
-    attempt_duration_ms INTEGER,
-    failure_class       TEXT NOT NULL,
-    finish_reason       TEXT,
-    retry_after_ms      INTEGER,
-    error_chain         TEXT NOT NULL DEFAULT ''
 );";
 
 /// Entry `81`: drop the stored provider priority list of `deepseek/deepseek-v4.1-flash-1017`, which
@@ -618,8 +594,8 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
-/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and `87`–`99`, the
-/// entries that can still be pending on a store that has run a 0.10.x build. `69`, `84` and `86`
+/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and `87`–`101`,
+/// the entries that can still be pending on a store that has run a 0.10.x build. `69`, `84` and `86`
 /// are retired and never reused; each entry's own doc says what it does.
 ///
 /// - `24` builds the core schema and `26` the logs schema — strict no-ops on an existing store.
@@ -637,6 +613,8 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 ///   tool names.
 /// - `98` removes stored records the strict decoders no longer read.
 /// - `99` adds the turn and pending-job identity columns to session messages.
+/// - `100` drops the four write-only columns from core; `101` drops the write-only `llm_failures`
+///   table from logs.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -742,6 +720,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "99",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_session_message_identity),
+    },
+    Migration {
+        id: "100",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(drop_write_only_columns),
+    },
+    Migration {
+        id: "101",
+        target: TargetDb::Logs,
+        body: MigrationBody::Rust(drop_llm_failures),
     },
 ];
 
@@ -849,6 +837,20 @@ async fn column_exists(conn: &Connection, table: &str, column: &str) -> anyhow::
     Ok(found)
 }
 
+/// Whether `table` exists (via `sqlite_master`). The idempotency probe of Rust bodies that drop a
+/// table.
+async fn table_exists(conn: &Connection, table: &str) -> anyhow::Result<bool> {
+    Ok(conn
+        .query_optional(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |_| Ok::<(), anyhow::Error>(()),
+        )
+        .await
+        .with_context(|| format!("Failed to look for table {table}"))?
+        .is_some())
+}
+
 /// Idempotently add a column of SQL type `ty`: probe with [`column_exists`], then `ALTER TABLE`.
 async fn add_column_if_missing(
     conn: &Connection,
@@ -860,6 +862,16 @@ async fn add_column_if_missing(
         conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), ())
             .await
             .with_context(|| format!("Failed to add {table}.{column}"))?;
+    }
+    Ok(())
+}
+
+/// Idempotently drop a column: probe with [`column_exists`], then `ALTER TABLE`.
+async fn drop_column_if_exists(conn: &Connection, table: &str, column: &str) -> anyhow::Result<()> {
+    if column_exists(conn, table, column).await? {
+        conn.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), ())
+            .await
+            .with_context(|| format!("Failed to drop {table}.{column}"))?;
     }
     Ok(())
 }
@@ -927,15 +939,9 @@ async fn run_add_workspace_profile(conn: &Connection) -> anyhow::Result<()> {
     // rows are carried over, never dropped under them. A store that applied the retired entry `86`
     // may have written a receipt on that build; each becomes the `turn` record row it would be
     // today, so an id a script still holds keeps answering.
-    let carried = conn
-        .query_optional(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'send_outcomes'",
-            (),
-            |_| Ok::<(), anyhow::Error>(()),
-        )
+    let carried = table_exists(conn, "send_outcomes")
         .await
-        .context("Failed to look for the retired send_outcomes table")?
-        .is_some();
+        .context("Failed to look for the retired send_outcomes table")?;
     if carried {
         conn.execute(
             "INSERT INTO jobs (id, kind, status, task, workspace_name, user_name, channel, role, \
@@ -1095,10 +1101,42 @@ fn drop_workspace_notes(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> 
 /// text is copied out. Guarded by [`column_exists`], so a store that never had the column is a
 /// no-op.
 async fn run_drop_workspace_notes(conn: &Connection) -> anyhow::Result<()> {
-    if column_exists(conn, "workspaces", "notes").await? {
-        conn.execute("ALTER TABLE workspaces DROP COLUMN notes", ())
+    drop_column_if_exists(conn, "workspaces", "notes").await
+}
+
+fn drop_write_only_columns(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_drop_write_only_columns(conn))
+}
+
+/// The write-only columns entry `100` drops: written and never read by any production statement.
+const WRITE_ONLY_COLUMNS: &[(&str, &str)] = &[
+    ("session_metadata", "created_at"),
+    ("chat_history", "broadcast_id"),
+    ("custom_roles", "created_at"),
+    ("workspace_contexts", "created_at"),
+];
+
+/// Entry `100`: drop the write-only columns no production statement reads. Each drop is guarded by
+/// [`column_exists`], so a fresh store (whose baseline no longer declares them) is a no-op.
+async fn run_drop_write_only_columns(conn: &Connection) -> anyhow::Result<()> {
+    for (table, column) in WRITE_ONLY_COLUMNS {
+        drop_column_if_exists(conn, table, column).await?;
+    }
+    Ok(())
+}
+
+fn drop_llm_failures(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_drop_llm_failures(conn))
+}
+
+/// Entry `101`: drop the write-only `llm_failures` table — no production statement reads it.
+/// Guarded by [`table_exists`], so a fresh logs store (whose baseline no longer declares it) is a
+/// no-op.
+async fn run_drop_llm_failures(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "llm_failures").await? {
+        conn.execute("DROP TABLE llm_failures", ())
             .await
-            .context("Failed to drop workspaces.notes")?;
+            .context("Failed to drop llm_failures")?;
     }
     Ok(())
 }
@@ -1927,7 +1965,6 @@ mod tests {
                 "direction",
                 "content",
                 "agent_role",
-                "broadcast_id",
                 "workspace",
                 "timestamp",
                 "reply_author",
@@ -1936,10 +1973,7 @@ mod tests {
         ),
         ("config_kv", &["key", "value"]),
         ("config_model_routing", &["model", "provider_order"]),
-        (
-            "custom_roles",
-            &["name", "prompt", "tools", "behavior", "created_at"],
-        ),
+        ("custom_roles", &["name", "prompt", "tools", "behavior"]),
         (
             "editor_tabs",
             &[
@@ -2033,7 +2067,6 @@ mod tests {
                 "active_models",
                 "token_length",
                 "message_count",
-                "created_at",
                 "sleep_ended",
                 "custom_role",
                 "custom_identifier",
@@ -2151,10 +2184,7 @@ mod tests {
                 "memory_inventory_day",
             ],
         ),
-        (
-            "workspace_contexts",
-            &["workspace_name", "role", "content", "created_at"],
-        ),
+        ("workspace_contexts", &["workspace_name", "role", "content"]),
         (
             "workspaces",
             &[
@@ -2272,8 +2302,8 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94",
-                "95", "96", "97", "98", "99"
+                "100", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92",
+                "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -2699,6 +2729,28 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .collect()
     }
 
+    /// Every user table with its column names and declared shapes, sorted for parity comparison.
+    async fn schema_shape(conn: &Connection) -> Vec<(String, Vec<(String, String)>)> {
+        let mut tables = table_names(conn).await;
+        tables.sort();
+        let mut shape = Vec::with_capacity(tables.len());
+        for table in tables {
+            let columns = column_shapes(conn, &table)
+                .await
+                .into_iter()
+                .map(|(name, declared)| {
+                    let shape = format!(
+                        "{} notnull={} default={:?} pk={}",
+                        declared.declared, declared.not_null, declared.default, declared.pk
+                    );
+                    (name, shape)
+                })
+                .collect();
+            shape.push((table, columns));
+        }
+        shape
+    }
+
     /// A store in the v0.10.0 shape: that release's baseline text, its recorded ids, and nothing
     /// else.
     async fn v0_10_0_store(db_path: &std::path::Path, schema: &str, ids: &[&str]) -> Connection {
@@ -2837,6 +2889,159 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .expect("a second run is a no-op");
     }
 
+    /// Entry `100`: an existing store loses the four write-only columns, its rows survive, the
+    /// body's own guard makes a re-run a no-op, and the upgraded shape matches a fresh store's.
+    #[tokio::test]
+    async fn dropping_the_write_only_columns_keeps_the_rows_and_matches_a_fresh_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = v0_10_0_store(
+            &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::CONSOLIDATED_DB_NAME),
+            V0_10_0_CORE_SCHEMA,
+            V0_10_0_CORE_IDS,
+        )
+        .await;
+        conn.execute_batch(
+            "INSERT INTO workspaces (name, path, created_at, updated_at) \
+                 VALUES ('ws', '/tmp/ws', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'); \
+             INSERT INTO session_metadata (agent_id, last_activity, created_at) \
+                 VALUES ('a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'); \
+             INSERT INTO chat_history (message_id, user_name, direction, content, workspace, broadcast_id) \
+                 VALUES ('m', 'user', 'user', 'hi', 'ws', 'b-1'); \
+             INSERT INTO custom_roles (name, prompt, tools, behavior, created_at) \
+                 VALUES ('r', 'p', '[]', 'continuous', '2026-01-01T00:00:00Z'); \
+             INSERT INTO workspace_contexts (workspace_name, role, content, created_at) \
+                 VALUES ('ws', 'engineer', 'ctx', '2026-01-01T00:00:00Z');",
+        )
+        .await
+        .expect("seed the write-only column values");
+        for (table, column) in WRITE_ONLY_COLUMNS {
+            assert!(
+                column_exists(&conn, table, column).await.unwrap(),
+                "the fixture predates the drop of {table}.{column}"
+            );
+        }
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("upgrade the store");
+
+        for (table, column) in WRITE_ONLY_COLUMNS {
+            assert!(
+                !column_exists(&conn, table, column).await.unwrap(),
+                "{table}.{column} is dropped"
+            );
+            let kept = conn
+                .query(&format!("SELECT COUNT(*) FROM {table}"), ())
+                .await
+                .unwrap()[0]
+                .get::<i64>(0)
+                .unwrap();
+            assert_eq!(kept, 1, "{table} keeps its row");
+        }
+
+        run_drop_write_only_columns(&conn)
+            .await
+            .expect("a second run is a no-op");
+
+        let fresh = crate::db::open_consolidated_store(&tmp.path().join("fresh"))
+            .await
+            .expect("fresh store");
+        for table in [
+            "session_metadata",
+            "chat_history",
+            "custom_roles",
+            "workspace_contexts",
+        ] {
+            assert_eq!(
+                column_shapes(&conn, table).await,
+                column_shapes(&fresh, table).await,
+                "the upgraded {table} shape equals a fresh store's"
+            );
+        }
+    }
+
+    /// Entry `101`: an existing logs store loses the write-only failure table, its request stats
+    /// survive, the body's own guard makes a re-run a no-op, and the upgraded shape matches a fresh
+    /// store's.
+    #[tokio::test]
+    async fn dropping_the_failure_trail_matches_a_fresh_logs_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::LOG_DB_NAME),
+            "",
+        )
+        .await
+        .expect("open the existing logs store");
+        let before_101: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id.parse::<u32>().is_ok_and(|id| id < 101))
+            .collect();
+        run_catalog(&conn, TargetDb::Logs, &before_101)
+            .await
+            .expect("seed the pre-101 logs catalog");
+        conn.execute_batch(
+            "CREATE TABLE llm_failures (\
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL, \
+                 recorded_at TEXT NOT NULL, purpose TEXT NOT NULL, model TEXT NOT NULL, \
+                 attempt INTEGER NOT NULL, failure_class TEXT NOT NULL); \
+             INSERT INTO llm_failures (operation_id, recorded_at, purpose, model, attempt, failure_class) \
+                 VALUES ('op', '2026-01-01T00:00:00Z', 'p', 'm', 1, 'c'); \
+             INSERT INTO llm_requests (recorded_at, purpose, model, duration_ms, retry_attempts) \
+                 VALUES ('2026-01-01T00:00:00Z', 'p', 'm', 1, 0);",
+        )
+        .await
+        .expect("seed the retired table and a request stat");
+        assert!(table_exists(&conn, "llm_failures").await.unwrap());
+
+        run_migrations(&conn, TargetDb::Logs)
+            .await
+            .expect("upgrade the logs store");
+
+        assert!(
+            !table_exists(&conn, "llm_failures").await.unwrap(),
+            "the write-only failure table is dropped"
+        );
+        let kept = conn
+            .query("SELECT COUNT(*) FROM llm_requests", ())
+            .await
+            .unwrap()[0]
+            .get::<i64>(0)
+            .unwrap();
+        assert_eq!(kept, 1, "the aggregate request statistics survive");
+
+        run_drop_llm_failures(&conn)
+            .await
+            .expect("a second run is a no-op");
+
+        let fresh = crate::db::open_with_schema(
+            &crate::db::store_db_path(&tmp.path().join("fresh"), crate::db::LOG_DB_NAME),
+            "",
+        )
+        .await
+        .expect("open the fresh logs store");
+        run_migrations(&fresh, TargetDb::Logs)
+            .await
+            .expect("fresh logs catalog");
+        assert_eq!(
+            schema_shape(&conn).await,
+            schema_shape(&fresh).await,
+            "the upgraded logs schema equals a fresh store's"
+        );
+        assert_eq!(
+            index_defs(&conn).await,
+            index_defs(&fresh).await,
+            "the upgraded logs indexes equal a fresh store's"
+        );
+        let mut applied = recorded_ids(&fresh).await;
+        applied.sort();
+        assert_eq!(
+            applied,
+            ["101", "26", "90"].map(String::from),
+            "fresh logs applies the baseline and every logs entry exactly"
+        );
+    }
+
     /// Entry `82` puts every install on the shipped image/video model lists: a hand-edited list is
     /// overwritten by design.
     #[tokio::test]
@@ -2942,7 +3147,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         .await
         .unwrap();
         conn.execute(
-            "INSERT INTO custom_roles (name, prompt, tools, behavior, created_at) VALUES ('r', 'p', ?1, 'continuous', '2026-01-01T00:00:00Z')",
+            "INSERT INTO custom_roles (name, prompt, tools, behavior) VALUES ('r', 'p', ?1, 'continuous')",
             params![r#"["send:worker","send:worker,worker","send:guest","analyze","analyze:deep","document","document:render","add_automation","remove_automation"]"#],
         )
         .await
@@ -3280,7 +3485,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         let before_99: Vec<Migration> = MIGRATIONS
             .iter()
             .copied()
-            .filter(|migration| migration.id != "99")
+            .filter(|migration| migration.id.parse::<u32>().is_ok_and(|id| id < 99))
             .collect();
         run_catalog(&conn, TargetDb::Core, &before_99)
             .await

@@ -340,8 +340,6 @@ async fn insert_messages_in_transaction(
     let images = i64::try_from(image_cap::count(messages)).context("image count exceeds i64")?;
     match meta.context {
         Some((channel, user_name, workspace_name, role)) => {
-            // `created_at` stamps the row only on creation; the update branch must never touch it.
-            let created_at = now.clone();
             let message_clause = counter_clause(MetadataColumn::MessageCount, 3, replace);
             let image_clause = counter_clause(MetadataColumn::ImageCount, 4, replace);
             tx.upsert_row(
@@ -363,8 +361,8 @@ async fn insert_messages_in_transaction(
                     ]
                 },
                 "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count, \
-                 channel, user_name, workspace_name, role, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 channel, user_name, workspace_name, role) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
                  ON CONFLICT(agent_id) DO NOTHING",
                 params![
                     agent_id,
@@ -375,7 +373,6 @@ async fn insert_messages_in_transaction(
                     user_name,
                     workspace_name,
                     role,
-                    created_at.as_str(),
                 ],
             )
             .await?;
@@ -416,7 +413,7 @@ fn launch_stopped_value(stopped: bool) -> Value {
     Value::Text(if stopped { "1" } else { "0" }.into())
 }
 
-/// Upsert one `session_metadata` column in a caller-owned transaction; `created_at` is INSERT-only.
+/// Upsert one `session_metadata` column in a caller-owned transaction.
 async fn set_metadata_value_in_tx(
     tx: &TxGuard<'_>,
     agent_id: &str,
@@ -429,11 +426,11 @@ async fn set_metadata_value_in_tx(
         &format!("UPDATE session_metadata SET {col} = ?1 WHERE agent_id = ?2"),
         || params![value.clone(), agent_id],
         &format!(
-            "INSERT INTO session_metadata (agent_id, last_activity, {col}, created_at) \
-             VALUES (?1, ?2, ?3, ?4) \
+            "INSERT INTO session_metadata (agent_id, last_activity, {col}) \
+             VALUES (?1, ?2, ?3) \
              ON CONFLICT(agent_id) DO NOTHING"
         ),
-        params![agent_id, now.as_str(), value.clone(), now.as_str()],
+        params![agent_id, now.as_str(), value.clone()],
     )
     .await?;
     Ok(())
@@ -458,10 +455,10 @@ async fn upsert_counts(
              WHERE agent_id = ?1"
         ),
         || params![agent_id, now, messages, images],
-        "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count, \
-         created_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+        "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count) \
+         VALUES (?1, ?2, ?3, ?4) \
          ON CONFLICT(agent_id) DO NOTHING",
-        params![agent_id, now, messages, images, now],
+        params![agent_id, now, messages, images],
     )
     .await?;
     Ok(())
@@ -1496,7 +1493,6 @@ impl SessionStore {
         extract: Option<&crate::extract::Extract>,
     ) -> Result<()> {
         let now = db::now();
-        let created_at = now.clone();
         let role_col = MetadataColumn::CustomRole.as_str();
         let id_col = MetadataColumn::CustomIdentifier.as_str();
         let reply_col = MetadataColumn::ReplyTo.as_str();
@@ -1524,9 +1520,8 @@ impl SessionStore {
                 },
                 &format!(
                     "INSERT INTO session_metadata \
-                     (agent_id, last_activity, {role_col}, {id_col}, {reply_col}, \
-                     {extract_col}, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                     (agent_id, last_activity, {role_col}, {id_col}, {reply_col}, {extract_col}) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                      ON CONFLICT(agent_id) DO NOTHING"
                 ),
                 params![
@@ -1536,7 +1531,6 @@ impl SessionStore {
                     identifier,
                     reply_json.clone(),
                     extract_json.clone(),
-                    created_at.as_str()
                 ],
             )
             .await?;
@@ -1613,7 +1607,7 @@ impl SessionStore {
         }
         let inserted = tx
             .execute(
-                "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count, created_at) VALUES (?1, ?2, 0, 0, ?2) ON CONFLICT(agent_id) DO NOTHING",
+                "INSERT INTO session_metadata (agent_id, last_activity, message_count, image_count) VALUES (?1, ?2, 0, 0) ON CONFLICT(agent_id) DO NOTHING",
                 params![crate::address::AgentAddress::worker_branch(identifier).id(), db::now()],
             )
             .await
@@ -2746,8 +2740,8 @@ mod tests {
             .conn
             .execute(
                 "INSERT INTO session_metadata \
-                 (agent_id, last_activity, message_count, image_count, created_at) \
-                 VALUES (?1, ?2, 0, 0, ?2)",
+                 (agent_id, last_activity, message_count, image_count) \
+                 VALUES (?1, ?2, 0, 0)",
                 params![agent.as_str(), db::now()],
             )
             .await
