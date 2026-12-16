@@ -322,9 +322,9 @@ pub(crate) struct Dispatch<'a> {
     pub target: Option<&'a str>,
     /// The round's execution directory, so a restart resumes there.
     pub exec_dir: Option<&'a str>,
-    /// The caller's launch; the job pins its id and a resume reloads the record as a delegation
-    /// view rather than carrying a snapshot copy.
-    pub custom: Option<&'a crate::Launch>,
+    /// The launch record the job points at; a resume reloads it as a delegation view rather than
+    /// carrying a snapshot copy.
+    pub launch_id: Option<&'a str>,
 }
 
 /// `jobs.ticket_id` — `Some` only for ticket phase jobs.
@@ -398,7 +398,7 @@ async fn insert_job_tx(
     let ticket_id = child_ticket_id(child);
     // The launch record is the single home of the launch facts; the job row only points at an
     // existing record. An internal round dispatched by a staffed stage carries no durable launch.
-    let launch_id = dispatch.custom.and_then(|launch| launch.id.clone());
+    let launch_id = dispatch.launch_id.map(str::to_string);
     let now = db::now();
     tx.execute(
         "INSERT INTO jobs (id, kind, status, task, workspace_name, user_name, channel, role, \
@@ -573,10 +573,10 @@ pub(crate) async fn open_chain_record(chain: &crate::launch::Chain) -> Result<()
     )
     .await
     .with_context(|| format!("failed to open the chain record {}", chain.id))?;
-    // A re-issued chain starts with fresh launch snapshots: detach the previous run's records and
-    // purge only those nothing refers to any more. A launch still pinned by a session or queued
-    // envelope survives until its step is re-launched and replaces its snapshot in place.
-    let launch_candidates = crate::launch_record::detach_chain_launches_tx(&tx, &chain.id)
+    // A re-issued chain starts with fresh launch snapshots: detach the previous run's records. A
+    // launch still pinned by a session or queued envelope survives the sweep; unreferenced
+    // previous snapshots are reclaimed by the launch-record sweep.
+    crate::launch_record::detach_chain_launches_tx(&tx, &chain.id)
         .await
         .with_context(|| {
             format!(
@@ -584,7 +584,6 @@ pub(crate) async fn open_chain_record(chain: &crate::launch::Chain) -> Result<()
                 chain.id
             )
         })?;
-    crate::launch_record::purge_after_delete_tx(&tx, &launch_candidates).await;
     // The re-arm, in the same tx: a run in flight must never show the previous run's answer, and
     // its conversation pointer resets so the new run names its answering conversation afresh.
     tx.execute(
@@ -850,27 +849,18 @@ pub async fn settle_interrupted_records() {
 
 /// Delete records past their retention: settled before `cutoff`, or opened before it and never
 /// settled — `updated_at` moves on both, so one bound covers each. `cutoff` is an RFC 3339
-/// timestamp, the shape `db::now()` writes.
+/// timestamp, the shape `db::now()` writes. Also reclaims launch records nothing refers to any
+/// more.
 pub async fn purge_expired_records(cutoff: String) -> Result<u64> {
     let conn = &crate::session::store().conn;
     let deadline = std::time::Instant::now() + RECORD_PURGE_BUDGET;
     let mut total = 0u64;
-    let mut launch_candidates = Vec::new();
     loop {
         // Turso 0.8.3 cannot parse `DELETE … LIMIT`, so the bound is an id subquery. Records no
         // longer have roster rows; a round's roster still cascades with the job's own.
         let batch = format!(
             "id IN (SELECT id FROM jobs WHERE kind IN ({RECORD_KINDS_SQL}) \
              AND updated_at < ?1 LIMIT ?2)"
-        );
-        launch_candidates.extend(
-            crate::launch_record::reference_ids_conn(
-                conn,
-                crate::launch_record::LaunchRefRow::Job,
-                &batch,
-                params![cutoff.as_str(), RECORD_PURGE_BATCH],
-            )
-            .await?,
         );
         let deleted = conn
             .execute(
@@ -889,7 +879,7 @@ pub async fn purge_expired_records(cutoff: String) -> Result<u64> {
             break;
         }
     }
-    crate::launch_record::purge_after_delete_conn(conn, &launch_candidates).await;
+    crate::launch_record::purge_orphans(conn).await?;
     Ok(total)
 }
 
@@ -978,20 +968,12 @@ pub(crate) async fn complete_job_with_envelope(
     )
     .await
     .with_context(|| format!("failed to settle job {job_id}"))?;
-    let launch_candidates = crate::launch_record::reference_ids_tx(
-        &tx,
-        crate::launch_record::LaunchRefRow::Job,
-        "id = ?1",
-        params![job_id],
-    )
-    .await?;
     tx.execute(
         &format!("DELETE FROM jobs WHERE id = ?1 AND kind NOT IN ({RECORD_KINDS_SQL})"),
         params![job_id],
     )
     .await
     .with_context(|| format!("failed to terminalize job {job_id}"))?;
-    crate::launch_record::purge_after_delete_tx(&tx, &launch_candidates).await;
     // Manual-cancel gate INSIDE the tx: the tx holds the single-writer lock, so a cancel that fired
     // after the caller's pre-completion check is still seen here and rolls back. Kinds with no
     // cancel signal (a worker round) complete unbounded.
@@ -1083,18 +1065,9 @@ pub(crate) async fn complete_durable_job(
 /// Terminalize a job: DELETE the row — CASCADE removes the roster and child rows. Envelope kinds
 /// are terminal only when the row is gone; the pending row IS the durable record.
 pub(crate) async fn terminalize_job(conn: &Connection, job_id: &str) -> Result<()> {
-    let launch_candidates = crate::launch_record::reference_ids_conn(
-        conn,
-        crate::launch_record::LaunchRefRow::Job,
-        "id = ?1",
-        params![job_id],
-    )
-    .await
-    .context("collect a terminalized job's launch references")?;
     conn.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])
         .await
         .context("terminalize job")?;
-    crate::launch_record::purge_after_delete_conn(conn, &launch_candidates).await;
     Ok(())
 }
 
@@ -1107,14 +1080,6 @@ pub(crate) async fn withdraw_pending(conn: &Connection, ids: &[String]) -> Resul
     }
     let values: Vec<Value> = ids.iter().map(|id| Value::from(id.as_str())).collect();
     let placeholders = db::sql_in_placeholders(values.len());
-    let launch_candidates = crate::launch_record::reference_ids_conn(
-        conn,
-        crate::launch_record::LaunchRefRow::Pending,
-        &format!("id IN ({placeholders})"),
-        values.clone(),
-    )
-    .await
-    .context("collect withdrawn envelopes' launch references")?;
     let deleted = conn
         .execute(
             &format!("DELETE FROM pending_jobs WHERE id IN ({placeholders})"),
@@ -1122,7 +1087,6 @@ pub(crate) async fn withdraw_pending(conn: &Connection, ids: &[String]) -> Resul
         )
         .await
         .context("withdraw queued envelopes")?;
-    crate::launch_record::purge_after_delete_conn(conn, &launch_candidates).await;
     Ok(deleted)
 }
 
@@ -1338,31 +1302,6 @@ async fn cancel_rounds_for_session(target_agent_id: &str) -> Result<usize> {
 /// just delivered. `stop` withdraws a report by its own id.
 pub(crate) async fn delete_records_tx(tx: &crate::db::TxGuard<'_>, ids: &[Value]) -> Result<()> {
     let placeholders = db::sql_in_placeholders(ids.len());
-    let numbered = (1..=ids.len())
-        .map(|index| format!("?{index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let launch_candidates = if ids.is_empty() {
-        Vec::new()
-    } else {
-        let mut candidates = crate::launch_record::reference_ids_tx(
-            tx,
-            crate::launch_record::LaunchRefRow::Pending,
-            &format!("id IN ({numbered})"),
-            ids.to_vec(),
-        )
-        .await?;
-        candidates.extend(
-            crate::launch_record::reference_ids_tx(
-                tx,
-                crate::launch_record::LaunchRefRow::Job,
-                &format!("id IN ({numbered})"),
-                ids.to_vec(),
-            )
-            .await?,
-        );
-        candidates
-    };
     tx.execute(
         &format!("DELETE FROM pending_jobs WHERE id IN ({placeholders})"),
         ids.to_vec(),
@@ -1375,7 +1314,6 @@ pub(crate) async fn delete_records_tx(tx: &crate::db::TxGuard<'_>, ids: &[Value]
     )
     .await
     .context("delete the durable record from jobs")?;
-    crate::launch_record::purge_after_delete_tx(tx, &launch_candidates).await;
     Ok(())
 }
 
@@ -1757,17 +1695,9 @@ pub(crate) async fn clear_launched_agents_for_job(conn: &Connection, job_id: &st
 
 /// Delete the jobs row (CASCADE destroys children and the roster) in an existing tx.
 async fn delete_job_tx(tx: &TxGuard<'_>, job_id: &str) -> Result<()> {
-    let launch_candidates = crate::launch_record::reference_ids_tx(
-        tx,
-        crate::launch_record::LaunchRefRow::Job,
-        "id = ?1",
-        params![job_id],
-    )
-    .await?;
     tx.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])
         .await
         .with_context(|| format!("failed to delete job {job_id}"))?;
-    crate::launch_record::purge_after_delete_tx(tx, &launch_candidates).await;
     Ok(())
 }
 
@@ -1943,7 +1873,6 @@ pub(crate) async fn abandon_stage_worker_launch(agent_id: &str) -> bool {
         let _ = tx.rollback().await;
         return false;
     }
-    crate::launch_record::purge_after_delete_tx(&tx, &records).await;
     if let Err(e) = tx.commit().await {
         warn!(
             branch = %agent_id,
@@ -2695,18 +2624,9 @@ pub(crate) async fn list_pending_jobs(conn: &Connection) -> Result<Vec<PendingJo
 
 /// Delete a delivered pending_jobs row (consumer-confirmed).
 pub(crate) async fn delete_pending_job(conn: &Connection, id: &str) -> Result<()> {
-    let launch_candidates = crate::launch_record::reference_ids_conn(
-        conn,
-        crate::launch_record::LaunchRefRow::Pending,
-        "id = ?1",
-        params![id],
-    )
-    .await
-    .context("collect a delivered envelope's launch references")?;
     conn.execute("DELETE FROM pending_jobs WHERE id = ?1", params![id])
         .await
         .context("delete pending job")?;
-    crate::launch_record::purge_after_delete_conn(conn, &launch_candidates).await;
     Ok(())
 }
 
@@ -2719,18 +2639,6 @@ pub(crate) async fn settle_delivered_result(id: &str) -> Result<()> {
 async fn delete_delivered_result(conn: &Connection, id: &str) -> Result<()> {
     let tx = conn.begin_tx().await?;
     let report = report_of(id);
-    let mut candidates = vec![Value::from(id)];
-    if let Some(record) = report {
-        candidates.push(Value::from(record));
-    }
-    let placeholders = db::sql_in_placeholders(candidates.len());
-    let launch_candidates = crate::launch_record::reference_ids_tx(
-        &tx,
-        crate::launch_record::LaunchRefRow::Pending,
-        &format!("id IN ({placeholders})"),
-        candidates,
-    )
-    .await?;
     if let Some(record) = report {
         let rows = tx
             .query(
@@ -2756,7 +2664,6 @@ async fn delete_delivered_result(conn: &Connection, id: &str) -> Result<()> {
     }
     tx.execute("DELETE FROM pending_jobs WHERE id = ?1", params![id])
         .await?;
-    crate::launch_record::purge_after_delete_tx(&tx, &launch_candidates).await;
     tx.commit().await?;
     Ok(())
 }
@@ -2773,7 +2680,6 @@ pub(crate) async fn delete_pending_jobs_for(target_agent_id: &str) -> Result<usi
     // One transaction: an envelope persisted into the gap would vanish without its record settled.
     let tx = conn.begin_tx().await?;
     let mut dropped = Vec::new();
-    let mut launch_candidates = Vec::new();
     for row in tx
         .query(
             "SELECT id, launch_id, pinned_launch_id, envelope FROM pending_jobs \
@@ -2786,14 +2692,7 @@ pub(crate) async fn delete_pending_jobs_for(target_agent_id: &str) -> Result<usi
     {
         let id: String = row.get(0)?;
         let launch_id: Option<String> = row.get(1)?;
-        let pinned: Option<String> = row.get(2)?;
         let envelope: String = row.get(3)?;
-        if let Some(launch_id) = &launch_id {
-            launch_candidates.push(launch_id.clone());
-        }
-        if let Some(pinned) = &pinned {
-            launch_candidates.push(pinned.clone());
-        }
         let launch = match launch_id {
             Some(launch_id) => crate::launch_record::get_tx(&tx, &launch_id).await?,
             None => None,
@@ -2808,7 +2707,6 @@ pub(crate) async fn delete_pending_jobs_for(target_agent_id: &str) -> Result<usi
         )
         .await
         .context("delete pending jobs for agent")?;
-    crate::launch_record::purge_after_delete_tx(&tx, &launch_candidates).await;
     tx.commit().await?;
     // After the delete: a crash in between leaves no row, and the boot sweep fails the record.
     for (id, envelope, launch) in &dropped {
@@ -3791,7 +3689,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            fallback_launch: None,
             urgent: false,
         };
         let agent_id = crate::agent::message_router::user_message_agent_id(
@@ -4572,7 +4469,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            fallback_launch: None,
             urgent: false,
         };
         let id = "dropped_handover";
@@ -5081,7 +4977,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            fallback_launch: None,
             urgent: false,
         }
     }
@@ -5261,7 +5156,24 @@ mod tests {
         crate::launch_record::save_tx(&tx, &old)
             .await
             .expect("save the previous run's launch");
+        let kept_step_id = crate::launch::record_id(&chain.id, 2);
+        let mut kept = crate::util::test::launch(
+            Role::Custom,
+            &format!("reissue_kept_{}", crate::generate_suffix()),
+        );
+        kept.id = Some(kept_step_id.clone());
+        kept.chain = Some(Box::new(chain.clone()));
+        crate::launch_record::save_tx(&tx, &kept)
+            .await
+            .expect("save the previous run's referenced launch");
         let now = db::now();
+        tx.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, message_count, launch_id) \
+             VALUES (?1, ?2, 0, ?3)",
+            params![kept.agent_id.as_str(), now.as_str(), kept_step_id.as_str()],
+        )
+        .await
+        .expect("point a session at the previous run's launch");
         tx.execute(
             "INSERT INTO jobs (id, kind, status, task, workspace_name, user_name, channel, role, \
              retry_count, chain_steps, created_at, updated_at) \
@@ -5282,13 +5194,21 @@ mod tests {
         tx.commit().await.expect("commit the previous chain run");
 
         open_chain_record(&chain).await.expect("re-issue the chain");
+        crate::launch_record::purge_orphans(conn).await.unwrap();
 
         assert!(
             crate::launch_record::get(conn, &step_id)
                 .await
                 .expect("read the launch")
                 .is_none(),
-            "the previous run's launch is cleared"
+            "the sweep clears the previous run's unreferenced launch"
+        );
+        assert!(
+            crate::launch_record::get(conn, &kept_step_id)
+                .await
+                .expect("read the launch")
+                .is_some(),
+            "a previous-run launch still referenced by a session survives the sweep"
         );
         old.prompt = "new".to_string();
         crate::launch_record::save(conn, &old)
@@ -6554,7 +6474,7 @@ mod tests {
             &[],
             &SpawnChild::Analyze,
             Dispatch {
-                custom: Some(&launch),
+                launch_id: launch.id.as_deref(),
                 ..Default::default()
             },
         )

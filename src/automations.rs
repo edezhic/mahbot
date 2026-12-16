@@ -632,7 +632,6 @@ async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
                     None,
                     None,
                     None,
-                    crate::agent::message_router::AnsweredFor::Nobody,
                     // An automation always delivers: only the command line can ask for none.
                     false,
                 )

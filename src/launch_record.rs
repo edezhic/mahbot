@@ -6,9 +6,10 @@
 //! context (workspace, user, channel) and the suppression choice. The outbox (`pending_jobs`), a
 //! job row and a branch session point at it by id; none of them keeps a copy.
 //!
-//! A row lives as long as anything refers to it — a queued envelope (including a non-launch
-//! envelope pinning it), a job row, a branch session pointer or message binding, another launch's
-//! asker reference, or its chain record — and goes with the last reference ([`purge_after_delete_conn`]).
+//! A row lives while something refers to it — a queued envelope (including a non-launch envelope
+//! pinning it), a job row, a branch session pointer or message binding, another launch's asker
+//! reference, or its chain record — and unreferenced rows are reclaimed by the sweep
+//! ([`purge_orphans`]).
 
 use std::collections::HashSet;
 
@@ -245,26 +246,16 @@ pub(crate) async fn exists(conn: &Connection, id: &str) -> Result<bool> {
         .is_some())
 }
 
-/// Detach every launch belonging to `chain_id` and return their ids for targeted purging.
-pub(crate) async fn detach_chain_launches_tx(
-    tx: &TxGuard<'_>,
-    chain_id: &str,
-) -> Result<Vec<String>> {
-    let rows = tx
-        .query(
-            "SELECT id FROM launches WHERE chain_id = ?1 ORDER BY id",
-            params![chain_id],
-        )
-        .await
-        .context("list a chain's launches")?;
-    let ids = collect_reference_ids(rows, "decode a chain launch id")?;
+/// Detach every launch belonging to `chain_id` so the sweep can reclaim the unreferenced ones.
+/// Launches still referenced by a session, queued envelope or job row survive the sweep.
+pub(crate) async fn detach_chain_launches_tx(tx: &TxGuard<'_>, chain_id: &str) -> Result<()> {
     tx.execute(
         "UPDATE launches SET chain_id = NULL WHERE chain_id = ?1",
         params![chain_id],
     )
     .await
     .context("detach a chain's launches")?;
-    Ok(ids)
+    Ok(())
 }
 
 /// The launch a branch session is currently working on, through its session pointer.
@@ -368,65 +359,15 @@ pub(crate) async fn launch_for_recovery(
     })
 }
 
-/// The launch a session currently points at, inside a caller-owned transaction.
-pub(crate) async fn session_launch_id_tx(
-    tx: &TxGuard<'_>,
-    agent_id: &str,
-) -> Result<Option<String>> {
-    let rows = tx
-        .query(
-            "SELECT launch_id FROM session_metadata WHERE agent_id = ?1",
-            params![agent_id],
-        )
-        .await
-        .context("read a session's launch pointer")?;
-    match rows.first() {
-        Some(row) => Ok(row.get::<Option<String>>(0)?),
-        None => Ok(None),
-    }
-}
-
-/// Candidate launch ids the latest user message binds (its own pending id and, while the pending
-/// row still stands, the launch that row carries). Captured before a new user message lands so a
-/// launch released by that replacement can be purged once the new binding is written.
-pub(crate) async fn latest_message_launch_candidates_tx(
-    tx: &TxGuard<'_>,
-    agent_id: &str,
-) -> Result<Vec<String>> {
-    let rows = tx
-        .query(
-            "SELECT s.pending_job_id, p.launch_id, p.pinned_launch_id FROM sessions s \
-             LEFT JOIN pending_jobs p ON p.id = s.pending_job_id \
-             WHERE s.agent_id = ?1 AND s.role = 'user' ORDER BY s.id DESC LIMIT 1",
-            params![agent_id],
-        )
-        .await
-        .context("read the latest user message's launch binding")?;
-    let Some(row) = rows.first() else {
-        return Ok(Vec::new());
-    };
-    let mut ids = Vec::new();
-    for index in 0..3 {
-        if let Ok(Some(id)) = row.get::<Option<String>>(index)
-            && !id.is_empty()
-            && !ids.contains(&id)
-        {
-            ids.push(id);
-        }
-    }
-    Ok(ids)
-}
-
-/// Advance the pointer of a session that already exists and purge the launch it replaces when
-/// nothing else refers to it. A pending-only branch has no session row yet: the first message
-/// appends the pointer atomically with the row, so stopping it leaves no context-less empty
-/// session behind. Returns whether a row was pointed.
+/// Advance the pointer of a session that already exists. A pending-only branch has no session row
+/// yet: the first message appends the pointer atomically with the row, so stopping it leaves no
+/// context-less empty session behind. Returns whether a row was pointed. The launch it replaces is
+/// reclaimed by the sweep once nothing else refers to it.
 pub(crate) async fn point_existing_session_launch_tx(
     tx: &TxGuard<'_>,
     agent_id: &str,
     launch_id: &str,
 ) -> Result<bool> {
-    let previous = session_launch_id_tx(tx, agent_id).await?;
     let updated = tx
         .execute(
             "UPDATE session_metadata SET launch_id = ?1 WHERE agent_id = ?2",
@@ -434,11 +375,6 @@ pub(crate) async fn point_existing_session_launch_tx(
         )
         .await
         .context("record a session's current launch")?;
-    if updated > 0
-        && let Some(previous) = previous.filter(|previous| previous != launch_id)
-    {
-        purge_after_delete_tx(tx, &[previous]).await;
-    }
     Ok(updated > 0)
 }
 
@@ -449,7 +385,6 @@ pub(crate) async fn set_session_launch_tx(
     agent_id: &str,
     launch_id: &str,
 ) -> Result<()> {
-    let previous = session_launch_id_tx(tx, agent_id).await?;
     let now = db::now();
     tx.upsert_row(
         "UPDATE session_metadata SET launch_id = ?1 WHERE agent_id = ?2",
@@ -460,9 +395,6 @@ pub(crate) async fn set_session_launch_tx(
     )
     .await
     .context("record a session's current launch")?;
-    if let Some(previous) = previous.filter(|previous| previous != launch_id) {
-        purge_after_delete_tx(tx, &[previous]).await;
-    }
     Ok(())
 }
 
@@ -591,8 +523,10 @@ pub(crate) async fn branches_asked_by(
     let rows = conn
         .query(
             &format!(
-                "SELECT DISTINCT agent_id FROM launches \
-                 WHERE asker_agent_id = ?1 AND agent_id IN ({placeholders})"
+                "{}SELECT DISTINCT l.agent_id FROM launches l \
+                 WHERE l.asker_agent_id = ?1 AND l.agent_id IN ({placeholders}) \
+                 AND l.id IN (SELECT id FROM kept)",
+                kept_launches_cte_sql()
             ),
             values,
         )
@@ -606,9 +540,9 @@ pub(crate) async fn branches_asked_by(
     Ok(asked)
 }
 
-/// The row families whose deletion can release a launch reference. Every delete path builds its
-/// reference probe from this one classification, so a new reference column cannot be forgotten in
-/// one hand-mirrored guard.
+/// The row families whose rows can keep a launch alive. The sweep builds its root reference
+/// predicate from this one classification, so a new reference column cannot be forgotten in one
+/// hand-mirrored guard.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum LaunchRefRow {
     Pending,
@@ -692,170 +626,32 @@ fn launch_referenced_sql(id_expr: &str) -> String {
     format!("({})", clauses.join(" OR "))
 }
 
-/// One SQL query returning every launch id referenced by rows of `row` matching `predicate`.
-#[must_use]
-pub(crate) fn reference_ids_sql(row: LaunchRefRow, predicate: &str) -> String {
-    let matched = format!(
-        "WITH matched AS (SELECT * FROM {} WHERE ({predicate})) ",
-        row.table()
-    );
-    let mut selects: Vec<String> = row
-        .columns()
-        .iter()
-        .map(|column| format!("SELECT {column} AS id FROM matched WHERE {column} IS NOT NULL"))
-        .collect();
-    if row.chain_aware() {
-        selects.push(format!(
-            "SELECT l.id AS id FROM launches l WHERE l.chain_id IN \
-             (SELECT id FROM matched WHERE kind = '{}')",
-            crate::jobs::CHAIN_KIND
-        ));
-    }
-    format!("{matched}{}", selects.join(" UNION "))
-}
-
-fn collect_reference_ids(rows: Vec<Row>, context: &str) -> Result<Vec<String>> {
-    let mut ids = Vec::with_capacity(rows.len());
-    for row in rows {
-        ids.push(row.get::<String>(0).with_context(|| context.to_string())?);
-    }
-    Ok(ids)
-}
-
-/// Every launch id referenced by rows of `row` matching `predicate`.
-pub(crate) async fn reference_ids_conn(
-    conn: &Connection,
-    row: LaunchRefRow,
-    predicate: &str,
-    params: impl crate::db::IntoParams + Send + 'static,
-) -> Result<Vec<String>> {
-    let rows = conn
-        .query(&reference_ids_sql(row, predicate), params)
-        .await
-        .context("collect launch references")?;
-    collect_reference_ids(rows, "decode launch reference")
-}
-
-/// [`reference_ids_conn`] inside a caller-owned transaction.
-pub(crate) async fn reference_ids_tx(
-    tx: &TxGuard<'_>,
-    row: LaunchRefRow,
-    predicate: &str,
-    params: impl crate::db::IntoParams + Send + 'static,
-) -> Result<Vec<String>> {
-    let rows = tx
-        .query(&reference_ids_sql(row, predicate), params)
-        .await
-        .context("collect launch references")?;
-    collect_reference_ids(rows, "decode launch reference")
-}
-
-#[cfg(test)]
-fn purge_sql() -> String {
+/// The recursive keep-set shared by the sweep and its readers: a launch survives when a root row
+/// refers to it, plus every asker ancestor of a kept launch. A launch whose only mention is its
+/// own asker reference seeds nothing and is not kept.
+fn kept_launches_cte_sql() -> String {
     format!(
         "WITH RECURSIVE kept(id) AS ( \
-        SELECT l.id FROM launches l WHERE {} \
-        UNION SELECT l.asker_launch_id FROM launches l JOIN kept k ON l.id = k.id \
-         WHERE l.asker_launch_id IS NOT NULL \
-    ) \
-    DELETE FROM launches WHERE id NOT IN (SELECT id FROM kept)",
+         SELECT l.id FROM launches l WHERE {} \
+         UNION SELECT l.asker_launch_id FROM launches l JOIN kept k ON l.id = k.id \
+         WHERE l.asker_launch_id IS NOT NULL ) ",
         launch_referenced_sql("l.id")
     )
 }
 
-/// Delete launch records nothing refers to any more (test-only global sweep).
-#[cfg(test)]
+fn purge_sql() -> String {
+    format!(
+        "{}DELETE FROM launches WHERE id NOT IN (SELECT id FROM kept)",
+        kept_launches_cte_sql()
+    )
+}
+
+/// Delete launch records nothing refers to any more — the mark-and-sweep housekeeping loop
+/// ([`crate::jobs::purge_expired_records`]) runs on its periodic pass.
 pub(crate) async fn purge_orphans(conn: &Connection) -> Result<u64> {
     conn.execute(&purge_sql(), ())
         .await
         .context("purge unreferenced launch records")
-}
-
-trait LaunchStore {
-    async fn launch_query(&self, sql: &str, params: Vec<Value>) -> Result<Vec<Row>>;
-    async fn launch_execute(&self, sql: &str, params: Vec<Value>) -> Result<u64>;
-}
-
-impl LaunchStore for Connection {
-    async fn launch_query(&self, sql: &str, params: Vec<Value>) -> Result<Vec<Row>> {
-        Ok(self.query(sql, params).await?)
-    }
-
-    async fn launch_execute(&self, sql: &str, params: Vec<Value>) -> Result<u64> {
-        Ok(self.execute(sql, params).await?)
-    }
-}
-
-impl LaunchStore for TxGuard<'_> {
-    async fn launch_query(&self, sql: &str, params: Vec<Value>) -> Result<Vec<Row>> {
-        Ok(self.query(sql, params).await?)
-    }
-
-    async fn launch_execute(&self, sql: &str, params: Vec<Value>) -> Result<u64> {
-        Ok(self.execute(sql, params).await?)
-    }
-}
-
-/// Purge only the candidate launch records (plus their asker references) that no row or launch
-/// still refers to. The reference predicate is built once in [`launch_referenced_sql`].
-async fn purge_candidates(store: &impl LaunchStore, candidates: &[String]) -> Result<u64> {
-    if candidates.is_empty() {
-        return Ok(0);
-    }
-    let check_sql = format!(
-        "SELECT asker_launch_id, \
-         CASE WHEN {} THEN 1 ELSE 0 END, \
-         CASE WHEN EXISTS (SELECT 1 FROM launches a WHERE a.asker_launch_id = ?1 AND a.id <> ?1) \
-              THEN 1 ELSE 0 END \
-         FROM launches WHERE id = ?1",
-        launch_referenced_sql("?1")
-    );
-    let mut queue: Vec<String> = candidates.to_vec();
-    let mut purged = 0u64;
-    while let Some(id) = queue.pop() {
-        let params = || vec![Value::Text(id.clone())];
-        let rows = store.launch_query(&check_sql, params()).await?;
-        let Some(row) = rows.first() else {
-            continue;
-        };
-        let asker: Option<String> = row.get::<Option<String>>(0)?;
-        let referenced = row.get::<i64>(1)? != 0 || row.get::<i64>(2)? != 0;
-        if referenced {
-            continue;
-        }
-        let deleted = store
-            .launch_execute("DELETE FROM launches WHERE id = ?1", params())
-            .await?;
-        purged += deleted;
-        if deleted > 0
-            && let Some(asker) = asker
-        {
-            queue.push(asker);
-        }
-    }
-    Ok(purged)
-}
-
-/// Housekeeping after a committed delete that may have released a launch reference: purge only
-/// the deleted rows' candidate launch records, and never report a failed purge as the caller's
-/// failure.
-pub(crate) async fn purge_after_delete_conn(conn: &Connection, candidates: &[String]) {
-    if candidates.is_empty() {
-        return;
-    }
-    if let Err(e) = purge_candidates(conn, candidates).await {
-        tracing::warn!(error = %e, "Failed to purge unreferenced launch records");
-    }
-}
-
-/// [`purge_after_delete_conn`] inside a caller-owned transaction.
-pub(crate) async fn purge_after_delete_tx(tx: &TxGuard<'_>, candidates: &[String]) {
-    if candidates.is_empty() {
-        return;
-    }
-    if let Err(e) = purge_candidates(tx, candidates).await {
-        tracing::warn!(error = %e, "Failed to purge unreferenced launch records");
-    }
 }
 
 #[cfg(test)]
@@ -965,7 +761,7 @@ mod tests {
 
     #[serial_test::serial(handover_records)]
     #[tokio::test]
-    async fn advancing_a_session_pointer_purges_the_replaced_launch() {
+    async fn advancing_a_session_pointer_releases_the_replaced_launch_for_the_sweep() {
         crate::util::test::init_test_stores().await;
         let conn = &crate::session::store().conn;
         let first = sample("lr_pointer_replaced");
@@ -981,9 +777,14 @@ mod tests {
                 .unwrap()
         );
         tx.commit().await.unwrap();
+        purge_orphans(conn).await.unwrap();
         assert!(
             get(conn, "lr_pointer_replaced").await.unwrap().is_none(),
-            "overwriting the pointer purges the launch it replaced"
+            "after the pointer advances the replaced launch is no longer referenced and the sweep reclaims it"
+        );
+        assert!(
+            get(conn, "lr_pointer_current").await.unwrap().is_some(),
+            "the pointer keeps the current launch alive through the sweep"
         );
         assert_eq!(
             session_launch(conn, &branch)
@@ -1291,6 +1092,55 @@ mod tests {
         assert!(
             get(conn, launch_id(&launch)).await.unwrap().is_none(),
             "once consumed, the launch goes with its last reference"
+        );
+    }
+
+    #[serial_test::serial(handover_records)]
+    #[tokio::test]
+    async fn branches_asked_by_hides_an_unreferenced_launch_awaiting_the_sweep() {
+        crate::util::test::init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let suffix = crate::generate_suffix();
+        let caller = format!("lr_asker_{suffix}");
+        let mut stale = sample(&format!("lr_asked_stale_{suffix}"));
+        stale.agent_id = format!("lr_branch_stale_{suffix}");
+        if let Some(asker) = stale.reply_to.as_mut() {
+            asker.agent_id.clone_from(&caller);
+            asker.launch_id = None;
+        }
+        let mut live = stale.clone();
+        live.id = Some(format!("lr_asked_live_{suffix}"));
+        live.agent_id = format!("lr_branch_live_{suffix}");
+        let env_id = format!("lr_asked_env_{suffix}");
+        let tx = conn.begin_tx().await.unwrap();
+        save_tx(&tx, &stale).await.unwrap();
+        save_tx(&tx, &live).await.unwrap();
+        tx.execute(
+            "INSERT INTO pending_jobs (id, target_agent_id, launch_id, envelope, created_at) \
+             VALUES (?1, '', ?2, '{}', ?3)",
+            params![env_id.as_str(), launch_id(&live), db::now().as_str()],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let agent_ids = vec![stale.agent_id.clone(), live.agent_id.clone()];
+        let asked = branches_asked_by(conn, &caller, &agent_ids).await.unwrap();
+        assert!(
+            asked.contains(&live.agent_id),
+            "a referenced launch is still a branch the caller asked"
+        );
+        assert!(
+            !asked.contains(&stale.agent_id),
+            "a launch awaiting the sweep is hidden from readers"
+        );
+        purge_orphans(conn).await.unwrap();
+        assert!(
+            get(conn, launch_id(&stale)).await.unwrap().is_none(),
+            "the sweep reclaims the unreferenced launch"
+        );
+        assert!(
+            get(conn, launch_id(&live)).await.unwrap().is_some(),
+            "the referenced launch survives the sweep"
         );
     }
 }

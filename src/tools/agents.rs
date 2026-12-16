@@ -494,9 +494,12 @@ impl AgentsTool {
             .cloned()
             .collect();
         owned.extend(
-            crate::session::store()
-                .branches_asked_by(&caller, candidates)
-                .await?,
+            crate::launch_record::branches_asked_by(
+                &crate::session::store().conn,
+                &caller,
+                candidates,
+            )
+            .await?,
         );
         Ok(owned)
     }
@@ -549,9 +552,8 @@ impl AgentsTool {
         // A custom role's named branch spells its identifier alone only in prose; the caller may
         // also pass the role's own name. An arbitrary pick is never a resolution: only one matching
         // session is unambiguous.
-        let sessions = crate::session::store()
-            .custom_role_sessions(spelled)
-            .await?;
+        let sessions =
+            crate::launch_record::branches_of_role(&crate::session::store().conn, spelled).await?;
         if let [only] = sessions.as_slice() {
             return Ok(Some(only.clone()));
         }
@@ -1878,7 +1880,6 @@ mod tests {
             originating_workspace: None,
             launch_id: branch_launch.id.clone(),
             launch_own: true,
-            fallback_launch: None,
             urgent: false,
         };
         let params = crate::jobs::pending_job_params(
@@ -2134,7 +2135,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            fallback_launch: None,
             urgent: false,
         };
         let params =

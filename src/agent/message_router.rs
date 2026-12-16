@@ -89,11 +89,6 @@ pub struct AgentJob {
     /// suppression) or a delegation view of someone else's launch (no chain/extract/suppression).
     #[serde(default)]
     pub launch_own: bool,
-    /// In-memory only: the launch copy carried by a best-effort handover. Its durable id is kept
-    /// only when persistence pinned the record; the turn still runs at-most-once even if a
-    /// concurrent sweep removes the durable record.
-    #[serde(skip)]
-    pub fallback_launch: Option<Arc<crate::Launch>>,
     /// Urgent: it must not wait behind the running turn. Only a user-typed surface sets it.
     pub urgent: bool,
 }
@@ -127,7 +122,6 @@ impl AgentJob {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            fallback_launch: None,
             urgent: false,
         }
     }
@@ -344,7 +338,7 @@ pub async fn route_user_message(
     role: Role,
     reply_target: Option<String>,
     urgent: bool,
-) {
+) -> anyhow::Result<()> {
     // Invariant: the routed identity is never empty (an admin is always seeded) and is normalized
     // once, so key and payload name the same person.
     let user_name =
@@ -364,17 +358,11 @@ pub async fn route_user_message(
 
     if job.role == Role::Manager {
         let launch = handover_launch(&job, &agent_id, None);
-        let _ = hand_over_with_launch(
-            launch,
-            job,
-            &agent_id,
-            "manager message",
-            AnsweredFor::Nobody,
-        )
-        .await;
-        return;
+        hand_over_with_launch(launch, job, &agent_id, "manager message").await?;
+        return Ok(());
     }
     route(&agent_id, job);
+    Ok(())
 }
 
 // Persist `job` to `pending_jobs` under `id` and stamp it — the at-least-once boundary.
@@ -411,14 +399,14 @@ pub(crate) async fn hand_over(
     hand_over_as(job, target, producer, answered_for, crate::generate_id()).await
 }
 
-/// Hand over a launch: the launch record and its pure outbox envelope are persisted together, and
-/// a branch destination's session pointer moves to this launch at launch time.
+/// Hand over a launch: the launch record and its pure outbox envelope are persisted together in
+/// one atomic write, and a branch destination's session pointer moves to this launch at launch
+/// time. A failed write commits neither and fails the handover.
 pub(crate) async fn hand_over_with_launch(
     mut launch: crate::Launch,
     mut job: AgentJob,
     target: &str,
     producer: &str,
-    answered_for: AnsweredFor,
 ) -> anyhow::Result<Option<String>> {
     let id = launch
         .chain
@@ -427,10 +415,6 @@ pub(crate) async fn hand_over_with_launch(
             crate::launch::record_id(&chain.id, chain.step)
         });
     launch.id = Some(id.clone());
-    launch.agent_id = target.to_string();
-    launch.workspace_name.clone_from(&job.workspace_name);
-    launch.user_name.clone_from(&job.user_name);
-    launch.channel.clone_from(&job.channel);
     job.launch_id = Some(id.clone());
     job.launch_own = true;
 
@@ -458,40 +442,19 @@ pub(crate) async fn hand_over_with_launch(
         Ok(())
     }
     .await;
-    let persisted = match persisted_result {
-        Ok(()) => {
-            job.pending_job_id = Some(id.clone());
-            true
-        }
-        Err(e) => {
-            if answered_for == AnsweredFor::Caller {
-                warn!(
-                    error = %e,
-                    producer,
-                    "the launch handover could not be made durable — refused",
-                );
-                return Err(e.context("the handover could not be made durable"));
-            }
-            warn!(
-                error = %e,
-                producer,
-                "Failed to persist the launch handover — routing best-effort (at-most-once)",
-            );
-            let durable = persist_launch_best_effort(conn, &launch, target, persists_pointer).await;
-            let mut fallback = launch.clone();
-            if !durable {
-                fallback.id = None;
-                job.launch_id = None;
-            }
-            job.fallback_launch = Some(Arc::new(fallback));
-            false
-        }
-    };
+    if let Err(e) = persisted_result {
+        warn!(
+            error = %e,
+            producer,
+            "the launch handover could not be made durable — refused",
+        );
+        return Err(e.context("the handover could not be made durable"));
+    }
+    job.pending_job_id = Some(id.clone());
     // The command line's handover opens the record its id answers: the record row naming its
     // conversation, written after the durable row exists and before the work leaves, so a
     // completion cannot be missed. A chain and the one-way `guest` address open none.
-    let opened = persisted
-        && crate::agent::tool_command_line()
+    let opened = crate::agent::tool_command_line()
         && launch.chain.is_none()
         && job.kind != MessageKind::GuestMessage;
     if opened
@@ -501,70 +464,14 @@ pub(crate) async fn hand_over_with_launch(
         warn!(id, error = %e, "Failed to open a command-line dispatch's record row");
     }
     let acknowledged = opened.then_some(id);
-    if crate::shutdown::aborting() && persisted {
+    if crate::shutdown::aborting() {
         return Ok(acknowledged);
     }
-    if persisted && crate::jobs::is_awaited_result(&job, target) {
+    if crate::jobs::is_awaited_result(&job, target) {
         return Ok(acknowledged);
     }
     route(target, job);
     Ok(acknowledged)
-}
-
-/// Persist a launch whose combined handover failed together with its existing session pointer in
-/// one transaction, so a concurrent orphan purge can never delete it between the two writes. A
-/// copy of the launch is always kept in memory as the fallback, so a concurrent sweep of the
-/// best-effort record cannot turn the routed job into a refusal. Returns whether the launch was
-/// durably pinned to an existing session; only then may the fallback keep its durable id.
-async fn persist_launch_best_effort(
-    conn: &crate::db::Connection,
-    launch: &crate::Launch,
-    target: &str,
-    persists_pointer: bool,
-) -> bool {
-    let Some(id) = launch.id.as_deref() else {
-        warn!("Failed to persist the launch record separately — it carries no id");
-        return false;
-    };
-    let attempt: anyhow::Result<bool> = async {
-        let tx = conn.begin_tx().await?;
-        if launch.chain.is_some() {
-            crate::launch_record::replace_tx(&tx, launch).await?;
-        } else {
-            crate::launch_record::save_tx(&tx, launch).await?;
-        }
-        let committed = if persists_pointer {
-            crate::launch_record::point_existing_session_launch_tx(&tx, target, id).await?
-        } else {
-            false
-        };
-        if committed {
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
-        }
-        Ok(committed)
-    }
-    .await;
-    match attempt {
-        Ok(true) => true,
-        Ok(false) => {
-            warn!(
-                launch_id = %id,
-                target,
-                "Best-effort launch has no existing session to pin it to — keeping the in-memory fallback",
-            );
-            false
-        }
-        Err(error) => {
-            warn!(
-                error = %error,
-                launch_id = %id,
-                "Failed to persist the best-effort launch separately — keeping the in-memory fallback",
-            );
-            false
-        }
-    }
 }
 
 /// A launch's non-branch skeleton, carrying the job's dispatch role and context.
@@ -661,7 +568,6 @@ fn agent_message_job(content: String, workspace_name: String, user_name: &str) -
 /// Route an assistant agent's message into the workspace Manager's session; `asker` carries the
 /// asking branch and `suppressed` the command line's delivery choice, so the answer it produces
 /// reaches no conversation.
-#[expect(clippy::too_many_arguments)] // one positional argument per fact
 pub(crate) async fn route_agent_message_to_manager(
     content: String,
     workspace_name: String,
@@ -669,14 +575,13 @@ pub(crate) async fn route_agent_message_to_manager(
     target: &str,
     asker: Option<Asker>,
     extract: Option<crate::extract::Extract>,
-    answered_for: AnsweredFor,
     suppressed: bool,
 ) -> anyhow::Result<Option<String>> {
     let job = agent_message_job(content, workspace_name, &user_name);
     let mut launch = handover_launch(&job, target, asker);
     launch.extract = extract;
     launch.suppressed = suppressed;
-    hand_over_with_launch(launch, job, target, "agent message", answered_for).await
+    hand_over_with_launch(launch, job, target, "agent message").await
 }
 
 /// Hand one message from the owner's Assistant to a guest's own Assistant, one-way: the job runs AS
@@ -685,7 +590,6 @@ pub(crate) async fn route_guest_message(
     content: String,
     guest_name: &str,
     target: &str,
-    answered_for: AnsweredFor,
 ) -> anyhow::Result<()> {
     // History-attribution tag only: the answer is broadcast to all of the guest's channel bindings.
     // No root of the sender's rides along: relative markers resolve in the guest's workspace.
@@ -698,7 +602,7 @@ pub(crate) async fn route_guest_message(
         Role::Assistant,
     );
     let launch = handover_launch(&job, target, None);
-    hand_over_with_launch(launch, job, target, "guest message", answered_for)
+    hand_over_with_launch(launch, job, target, "guest message")
         .await
         .map(|_| ())
 }
@@ -731,14 +635,7 @@ pub(crate) async fn deliver_command_line_message(
         None,
     );
     let launch = handover_launch(&job, target, None);
-    let id = hand_over_with_launch(
-        launch,
-        job,
-        target,
-        "command-line message",
-        AnsweredFor::Caller,
-    )
-    .await?;
+    let id = hand_over_with_launch(launch, job, target, "command-line message").await?;
 
     let mut message = ChannelMessage::new(user_name, crate::cli::CHANNEL, content.clone());
     message.workspace = workspace;
@@ -1033,7 +930,6 @@ fn adopt_notes(
             note.channel.clone_from(&turn.channel);
             note.launch_id.clone_from(&turn.launch_id);
             note.launch_own = false;
-            note.fallback_launch.clone_from(&turn.fallback_launch);
         }
         waiting.push_back(note);
     }
@@ -1189,32 +1085,13 @@ async fn resolve_launch_for_job(
     job: &AgentJob,
 ) -> anyhow::Result<Option<crate::Launch>> {
     let conn = &crate::session::store().conn;
-    // A best-effort handover carries its launch in memory: run from that copy so a concurrent
-    // sweep can never refuse the job. Keep its durable id only while the record still exists;
-    // otherwise run the in-memory copy without an id instead of pointing at a purged record.
-    if let Some(fallback) = job.fallback_launch.as_deref() {
-        let mut launch = if job.launch_own {
-            fallback.clone()
-        } else {
-            fallback.delegation_snapshot()
-        };
-        if let Some(id) = launch.id.as_deref()
-            && !crate::launch_record::exists(conn, id).await?
-        {
-            launch.id = None;
-        }
-        return Ok(Some(launch));
-    }
     let launch = if let Some(launch_id) = job.launch_id.as_deref() {
         match crate::launch_record::get(conn, launch_id).await? {
             Some(launch) if job.launch_own => Some(launch),
             Some(launch) => Some(launch.delegation_snapshot()),
             None => None,
         }
-    } else if job.role == Role::Custom
-        || job.role == Role::Worker
-        || crate::address::is_launch_branch_id(agent_id)
-    {
+    } else if crate::address::is_launch_branch_id(agent_id) {
         crate::launch_record::session_launch(conn, agent_id)
             .await?
             .map(|launch| launch.delegation_snapshot())
@@ -2374,11 +2251,7 @@ async fn route_worker_branch_message(
     folder: &str,
     record: Option<&str>,
 ) -> bool {
-    let job = worker_report_for_launch(launch, message, folder);
-    let target = launch
-        .reply_to
-        .as_ref()
-        .map_or_else(admin_assistant_id, |asker| asker.agent_id.clone());
+    let (job, target) = worker_report_envelope(launch, message, folder);
     let Some(record) = record else {
         stamp_and_route(job, &target, "worker branch report envelope").await;
         return true;
@@ -2394,16 +2267,35 @@ async fn route_worker_branch_message(
     true
 }
 
-/// The `<worker-report>` job for one worker branch's `message` built in `folder`.
-fn worker_report_for_launch(launch: &crate::Launch, message: &str, folder: &str) -> AgentJob {
-    let content =
-        crate::tools::build_worker_envelope(folder, launch.identifier.as_deref(), message);
-    worker_report_job(content, launch.reply_to.as_deref())
+/// The `<worker-report>` job for one worker branch's `message` built in `folder`, with the
+/// conversation that asked for it.
+fn worker_report_envelope(
+    launch: &crate::Launch,
+    message: &str,
+    folder: &str,
+) -> (AgentJob, String) {
+    let job = worker_report_job(
+        folder,
+        launch.identifier.as_deref(),
+        message,
+        launch.reply_to.as_deref(),
+    );
+    let target = launch
+        .reply_to
+        .as_ref()
+        .map_or_else(admin_assistant_id, |asker| asker.agent_id.clone());
+    (job, target)
 }
 
-/// The `<worker-report>` job for `content` addressed to the launch's asker, else the admin's
+/// The `<worker-report>` job for `message` built in `folder` addressed to `asker`, else the admin's
 /// Assistant. Neither arm sets `originating_workspace`.
-fn worker_report_job(content: String, asker: Option<&Asker>) -> AgentJob {
+fn worker_report_job(
+    folder: &str,
+    identifier: Option<&str>,
+    message: &str,
+    asker: Option<&Asker>,
+) -> AgentJob {
+    let content = crate::tools::build_worker_envelope(folder, identifier, message);
     match asker {
         Some(asker) => branch_job(content, asker, MessageKind::ImplementResult, None),
         None => admin_assistant_job(content, MessageKind::ImplementResult, None),
@@ -2438,20 +2330,19 @@ async fn queue_worker_report(job: AgentJob, target: &str, record: &str) -> anyho
 async fn route_worker_branch_reports(
     agent_id: &str,
     message: &str,
-    fallback_launch: &crate::Launch,
+    turn_launch: &crate::Launch,
     folder: &str,
     job: &AgentJob,
     queued: &[ResolvedJob],
 ) -> Vec<String> {
     if job.kind == MessageKind::RecoveryRetry {
-        return route_recovered_worker_reports(agent_id, message, fallback_launch, folder, job)
-            .await;
+        return route_recovered_worker_reports(agent_id, message, turn_launch, folder, job).await;
     }
     let mut targets: Vec<(String, crate::Launch)> = Vec::new();
     for (item, item_launch) in queued
         .iter()
         .map(|item| (&item.job, item.launch.as_ref()))
-        .chain(std::iter::once((job, Some(fallback_launch))))
+        .chain(std::iter::once((job, Some(turn_launch))))
     {
         let Some(record) = item.pending_job_id.as_deref() else {
             continue;
@@ -2495,7 +2386,7 @@ async fn route_worker_branch_reports(
         }
     }
     if targets.is_empty() {
-        route_worker_branch_message(message, fallback_launch, folder, None).await;
+        route_worker_branch_message(message, turn_launch, folder, None).await;
         return Vec::new();
     }
     let mut kept = Vec::new();
@@ -2511,7 +2402,7 @@ async fn route_worker_branch_reports(
 async fn route_recovered_worker_reports(
     agent_id: &str,
     message: &str,
-    fallback_launch: &crate::Launch,
+    turn_launch: &crate::Launch,
     folder: &str,
     job: &AgentJob,
 ) -> Vec<String> {
@@ -2526,7 +2417,7 @@ async fn route_recovered_worker_reports(
                  recovered report",
             );
             let record = job.pending_job_id.as_deref();
-            if !route_worker_branch_message(message, fallback_launch, folder, record).await
+            if !route_worker_branch_message(message, turn_launch, folder, record).await
                 && let Some(record) = record
             {
                 kept.push(record.to_string());
@@ -2544,7 +2435,7 @@ async fn route_recovered_worker_reports(
             None => false,
         };
         if !own_was_launch {
-            route_worker_branch_message(message, fallback_launch, folder, None).await;
+            route_worker_branch_message(message, turn_launch, folder, None).await;
         }
         return kept;
     }
@@ -2560,7 +2451,7 @@ async fn route_recovered_worker_reports(
                     "Failed to read a recovered worker branch's pending launch — routing \
                      with the recovered launch",
                 );
-                fallback_launch.clone()
+                turn_launch.clone()
             }
         };
         let own = job.pending_job_id.as_deref() == Some(record.as_str());
@@ -2593,11 +2484,7 @@ pub(crate) async fn recover_worker_report(
     folder: &str,
     answer: &str,
 ) -> anyhow::Result<()> {
-    let job = worker_report_for_launch(launch, answer, folder);
-    let target = launch
-        .reply_to
-        .as_ref()
-        .map_or_else(admin_assistant_id, |asker| asker.agent_id.clone());
+    let (job, target) = worker_report_envelope(launch, answer, folder);
     queue_worker_report(job, &target, record).await
 }
 
@@ -2634,9 +2521,8 @@ pub(crate) async fn deliver_chain_message(
         .await;
         return;
     }
-    let content = crate::tools::build_worker_envelope(folder, step.branch.as_deref(), message);
     deliver_report(
-        worker_report_job(content, None),
+        worker_report_job(folder, step.branch.as_deref(), message, None),
         &admin_assistant_id(),
         record,
         "worker branch report envelope",
@@ -3193,7 +3079,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            fallback_launch: None,
             urgent: false,
         }
     }
@@ -3553,7 +3438,6 @@ mod tests {
             None,
             Some(&chain),
             None,
-            AnsweredFor::Nobody,
             false,
         )
         .await
@@ -3906,7 +3790,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            fallback_launch: None,
             urgent: false,
         };
 
@@ -4132,7 +4015,6 @@ mod tests {
             crate::util::test::save_test_launch_on_branch(&mut launch, &branch_agent).await;
         let mut shape = make_job(Role::Custom, "myproj", "owner", "gui");
         shape.launch_id = Some(launch_id.clone());
-        shape.fallback_launch = Some(std::sync::Arc::new(launch.clone()));
         let note = note_job(
             "analyst",
             "keep going",
@@ -4158,10 +4040,6 @@ mod tests {
             adopted.launch_id.as_deref(),
             Some(launch_id.as_str()),
             "the launch travels, so the branch's report returns to its asker"
-        );
-        assert!(
-            adopted.fallback_launch.is_some(),
-            "a best-effort in-memory launch travels with an adopted note too"
         );
         let resolved = resolve_launch_for_job("role_writer:draft", &adopted)
             .await
@@ -4288,72 +4166,58 @@ mod tests {
         assert!(unlaunched.launch_id.is_none());
     }
 
-    /// A best-effort handover runs from its in-memory launch even when the record was never
-    /// persisted, while a launch durably pinned to an existing session keeps its durable id.
+    /// A failed launch handover commits neither the launch record nor its envelope.
+    #[serial_test::serial(handover_records)]
     #[tokio::test]
-    async fn a_best_effort_fallback_launch_runs_in_memory_and_keeps_only_a_persisted_id() {
+    async fn a_failed_launch_handover_commits_neither_launch_nor_envelope() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let conn = &crate::session::store().conn;
-        let agent = crate::address::AgentAddress::custom_role("writer", Some("draft")).id();
-        let mut launch = crate::util::test::launch(Role::Custom, &agent);
-        launch.name = "writer".to_string();
-        launch.identifier = Some("draft".to_string());
-        launch.workspace_name = "myproj".to_string();
-
-        let mut job = make_job(Role::Custom, "myproj", "owner", "gui");
-        job.launch_id = Some("missing_durable_launch".to_string());
-        job.launch_own = true;
-        let mut in_memory = launch.clone();
-        in_memory.id = None;
-        job.fallback_launch = Some(Arc::new(in_memory));
-        let resolved = resolve_launch_for_job(&agent, &job)
+        let suffix = crate::generate_suffix();
+        let chain = crate::launch::Chain {
+            id: format!("failed_handover_chain_{suffix}"),
+            task: "draft it".to_string(),
+            user: crate::users::ADMIN_USER_NAME.to_string(),
+            channel: "gui".to_string(),
+            workspace: "failed_handover_ws".to_string(),
+            inherited: None,
+            current: crate::launch::Step::worker(),
+            step: 1,
+            next: Vec::new(),
+            suppressed: false,
+        };
+        let record = crate::launch::record_id(&chain.id, 1);
+        // Occupy the deterministic envelope id so the handover's own INSERT collides.
+        let blocker = make_job(Role::Worker, "failed_handover_ws", "admin", "gui");
+        conn.execute(
+            crate::jobs::PENDING_JOB_INSERT_SQL,
+            crate::jobs::pending_job_params(&record, &blocker, "", None, &crate::db::now())
+                .expect("encode the blocking envelope"),
+        )
+        .await
+        .expect("seed the blocking envelope");
+        let target = crate::address::AgentAddress::worker_branch(format!("closed_{suffix}")).id();
+        let mut launch = crate::util::test::launch(Role::Worker, &target);
+        launch.chain = Some(Box::new(chain));
+        let job = make_job(Role::Worker, "failed_handover_ws", "admin", "gui");
+        hand_over_with_launch(launch, job, &target, "test launch")
             .await
-            .expect("resolve the in-memory fallback")
-            .expect("the fallback launch is still a launch");
-        assert_eq!(resolved.id, None);
-        assert_eq!(resolved.name, "writer");
-
-        // A persisted best-effort launch keeps its id so askers and the spent schema stay pinned.
-        let mut seeded = launch.clone();
-        crate::util::test::save_test_launch_on_branch(&mut seeded, &agent).await;
-        let mut pinned = launch.clone();
-        pinned.id = Some("best_effort_pinned".to_string());
-        assert!(persist_launch_best_effort(conn, &pinned, &agent, true).await);
+            .expect_err("the colliding envelope fails the handover");
         assert!(
-            crate::launch_record::get(conn, "best_effort_pinned")
-                .await
-                .unwrap()
-                .is_some(),
-            "the pinned best-effort launch is durable"
-        );
-        job.launch_id = Some("best_effort_pinned".to_string());
-        job.fallback_launch = Some(Arc::new(pinned));
-        let resolved = resolve_launch_for_job(&agent, &job)
-            .await
-            .expect("resolve the persisted fallback")
-            .expect("the persisted fallback is a launch");
-        assert_eq!(resolved.id.as_deref(), Some("best_effort_pinned"));
-
-        // With no existing session to pin, the fallback is not persisted and carries no id.
-        let absent = crate::address::AgentAddress::custom_role("writer", Some("absent")).id();
-        let mut unpinned = launch.clone();
-        unpinned.id = Some("best_effort_unpinned".to_string());
-        assert!(!persist_launch_best_effort(conn, &unpinned, &absent, false).await);
-        assert!(
-            crate::launch_record::get(conn, "best_effort_unpinned")
+            crate::launch_record::get(conn, &record)
                 .await
                 .unwrap()
                 .is_none(),
-            "an unpinned best-effort launch is rolled back"
+            "the launch record rolls back with the failed envelope"
         );
-        job.launch_id = Some("best_effort_unpinned".to_string());
-        job.fallback_launch = Some(Arc::new(unpinned));
-        let resolved = resolve_launch_for_job(&agent, &job)
+        let rows = conn
+            .query(
+                "SELECT id FROM pending_jobs WHERE id = ?1",
+                crate::db::params![record.as_str()],
+            )
             .await
-            .expect("resolve an unpinned fallback")
-            .expect("an unpinned fallback still runs in memory");
-        assert_eq!(resolved.id, None, "a vanished record leaves no dangling id");
+            .unwrap();
+        assert_eq!(rows.len(), 1, "only the blocking envelope remains");
     }
 
     /// A note pushed while the loop has nothing queued wakes it, so it starts the next turn instead
@@ -4617,7 +4481,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            fallback_launch: None,
             urgent: false,
         };
 

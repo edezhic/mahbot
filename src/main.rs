@@ -1357,7 +1357,7 @@ async fn process_channel_message(msg: ChannelMessage) {
 
     // Every account routes to the single Assistant, so there is no role to resolve; each message
     // resolves to a deterministic agent ID and its own consumer loop.
-    message_router::route_user_message(
+    if let Err(e) = message_router::route_user_message(
         content,
         ws.name,
         user_name,
@@ -1366,7 +1366,10 @@ async fn process_channel_message(msg: ChannelMessage) {
         Some(reply_target),
         urgent,
     )
-    .await;
+    .await
+    {
+        tracing::warn!(error = %e, "Failed to route a user message");
+    }
     // The message is queued: the turn cut for it can stop waiting.
     drop(announcement);
 }

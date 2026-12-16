@@ -128,21 +128,6 @@ pub(crate) fn record_parts(record: &str) -> Option<(&str, usize)> {
     Some((chain_id, step.parse().ok()?))
 }
 
-fn launch_job(
-    content: String,
-    workspace_name: String,
-    role: crate::Role,
-) -> crate::agent::message_router::AgentJob {
-    crate::agent::message_router::AgentJob::new(
-        content,
-        workspace_name,
-        crate::users::ADMIN_USER_NAME.to_string(),
-        "gui",
-        crate::agent::message_router::MessageKind::UserMessage,
-        role,
-    )
-}
-
 /// A launch refused because it would start work in a managed workspace from outside its pipeline.
 #[derive(Debug)]
 pub(crate) struct ManagedWorkspaceEntry {
@@ -411,8 +396,7 @@ pub(crate) async fn refuse_paused(folder: &crate::Workspace) -> Result<()> {
 /// where it works instead of moving it. The launch is persisted as a durable envelope BEFORE it is
 /// routed, so it survives a restart.
 ///
-/// `chain` is the step this launch is a part of, when it is one. `answered_for` decides what a
-/// failed durable write means — see [`crate::agent::message_router::hand_over`].
+/// `chain` is the step this launch is a part of, when it is one.
 #[expect(clippy::too_many_arguments)] // one positional argument per fact
 pub(crate) async fn custom_role(
     name: &str,
@@ -424,7 +408,6 @@ pub(crate) async fn custom_role(
     asker: Option<crate::agent::message_router::Asker>,
     chain: Option<&Chain>,
     extract: Option<&crate::extract::Extract>,
-    answered_for: crate::agent::message_router::AnsweredFor,
     suppressed: bool,
 ) -> Result<String> {
     anyhow::ensure!(
@@ -472,17 +455,10 @@ pub(crate) async fn custom_role(
         workspace_name: recorded.unwrap_or(&workspace.name).to_string(),
         user_name: crate::users::ADMIN_USER_NAME.to_string(),
         channel: "gui".to_string(),
-        suppressed: false,
+        suppressed,
         reconstructed: false,
     };
-    let id = hand_over_launch(
-        launch,
-        message,
-        recorded.unwrap_or(&workspace.name),
-        answered_for,
-        suppressed,
-    )
-    .await?;
+    let id = hand_over_launch(launch, message).await?;
 
     // The acknowledgement names the branch the work landed on: a named one by its identifier, and
     // an unnamed one as the conversation it keeps — never only the agent id, which reads as neither.
@@ -508,9 +484,7 @@ pub(crate) async fn custom_role(
 /// is called); `None` runs in `caller_ws`, and the branch name identifies the conversation and its
 /// history. `recorded` is the folder name the conversation already records — a note continues it
 /// where it works. `asker` is the launch of the custom role that asked: the report returns into its
-/// branch. `chain` is the step this launch is a part of, when it is one. `answered_for` decides what
-/// a failed durable write means: the command line's launch does not happen, while an agent's keeps
-/// the best-effort route.
+/// branch. `chain` is the step this launch is a part of, when it is one.
 ///
 /// Returns a one-line acknowledgement, carrying the id the record answers to when the command line
 /// made the launch — a worker branch's report arrives when its turn finishes.
@@ -524,7 +498,6 @@ pub(crate) async fn worker_branch(
     asker: Option<crate::Launch>,
     chain: Option<&Chain>,
     extract: Option<&crate::extract::Extract>,
-    answered_for: crate::agent::message_router::AnsweredFor,
     suppressed: bool,
 ) -> Result<String> {
     anyhow::ensure!(
@@ -571,13 +544,11 @@ pub(crate) async fn worker_branch(
         workspace_name: workspace_name.clone(),
         user_name: crate::users::ADMIN_USER_NAME.to_string(),
         channel: "gui".to_string(),
-        suppressed: false,
+        suppressed,
         reconstructed: false,
     };
 
-    let id = match hand_over_launch(launch, message, &workspace_name, answered_for, suppressed)
-        .await
-    {
+    let id = match hand_over_launch(launch, message).await {
         Ok(id) => id,
         Err(e) => {
             // The launch did not happen, so the name it claimed goes back: a claim with no message
@@ -622,16 +593,9 @@ pub(crate) async fn note(
     match address {
         crate::address::AgentAddress::WorkerBranch { branch } => {
             worker_branch(
-                caller_ws,
-                branch,
-                message,
-                place,
-                folder,
-                asker,
-                None,
+                caller_ws, branch, message, place, folder, asker, None,
                 // The note carries no schema: it is a message, not a step whose answer is shaped.
                 None,
-                crate::agent::message_router::AnsweredFor::Caller,
                 // A note's answer is delivered where the branch's answers always go.
                 false,
             )
@@ -648,7 +612,6 @@ pub(crate) async fn note(
                 asker.map(|launch| Asker::of(&launch, caller_ws.name.clone())),
                 None,
                 None,
-                crate::agent::message_router::AnsweredFor::Caller,
                 false,
             )
             .await
@@ -673,23 +636,19 @@ async fn recorded_folder(agent_id: &str) -> Option<(String, crate::Workspace)> {
 /// Hand a built launch over as one durable envelope: persisted BEFORE it is routed, so it survives
 /// a restart, and addressed by the launch's own agent id. Returns the id a status query names.
 pub(crate) async fn hand_over_launch(
-    mut launch: crate::Launch,
+    launch: crate::Launch,
     message: &str,
-    workspace_name: &str,
-    answered_for: crate::agent::message_router::AnsweredFor,
-    suppressed: bool,
 ) -> Result<Option<String>> {
     let target = launch.agent_id.clone();
-    launch.suppressed = suppressed;
-    let job = launch_job(message.to_string(), workspace_name.to_string(), launch.role);
-    crate::agent::message_router::hand_over_with_launch(
-        launch,
-        job,
-        &target,
-        "launch",
-        answered_for,
-    )
-    .await
+    let job = crate::agent::message_router::AgentJob::new(
+        message.to_string(),
+        launch.workspace_name.clone(),
+        launch.user_name.clone(),
+        launch.channel.clone(),
+        crate::agent::message_router::MessageKind::UserMessage,
+        launch.role,
+    );
+    crate::agent::message_router::hand_over_with_launch(launch, job, &target, "launch").await
 }
 
 /// The two branch roles a launch can run as — one classification for the work group and labels.

@@ -308,11 +308,6 @@ async fn insert_messages_in_transaction(
     replace: bool,
 ) -> Result<()> {
     let now = db::now();
-    let mut launch_purge_candidates = if messages.iter().any(|msg| msg.role == ChatRole::User) {
-        crate::launch_record::latest_message_launch_candidates_tx(tx, agent_id).await?
-    } else {
-        Vec::new()
-    };
     for msg in messages {
         tx.execute(
             INSERT_SESSION_ROW,
@@ -331,11 +326,6 @@ async fn insert_messages_in_transaction(
     let count = i64::try_from(messages.len()).context("message batch exceeds i64")?;
     match meta.context {
         Some((channel, user_name, workspace_name, role)) => {
-            let previous_launch = if meta.launch_id.is_some() {
-                crate::launch_record::session_launch_id_tx(tx, agent_id).await?
-            } else {
-                None
-            };
             let message_clause = counter_clause(MetadataColumn::MessageCount, 3, replace);
             let launch_value = meta
                 .launch_id
@@ -375,11 +365,6 @@ async fn insert_messages_in_transaction(
                 ],
             )
             .await?;
-            if let Some(previous) =
-                previous_launch.filter(|previous| Some(previous.as_str()) != meta.launch_id)
-            {
-                launch_purge_candidates.push(previous);
-            }
         }
         None => upsert_message_count(tx, agent_id, count, &now, replace).await?,
     }
@@ -399,7 +384,6 @@ async fn insert_messages_in_transaction(
     if meta.clear_token_length {
         set_metadata_value_in_tx(tx, agent_id, MetadataColumn::TokenLength, Value::Null).await?;
     }
-    crate::launch_record::purge_after_delete_tx(tx, &launch_purge_candidates).await;
     Ok(())
 }
 
@@ -703,17 +687,6 @@ impl SessionStore {
         meta: BatchMetadata<'_>,
     ) -> Result<()> {
         let tx = self.conn.begin_tx().await?;
-        let launch_candidates = if replace {
-            crate::launch_record::reference_ids_tx(
-                &tx,
-                crate::launch_record::LaunchRefRow::Message,
-                "agent_id = ?1",
-                params![agent_id],
-            )
-            .await?
-        } else {
-            Vec::new()
-        };
         if replace {
             tx.execute(
                 "DELETE FROM sessions WHERE agent_id = ?1",
@@ -722,7 +695,6 @@ impl SessionStore {
             .await?;
         }
         insert_messages_in_transaction(&tx, agent_id, messages, meta, replace).await?;
-        crate::launch_record::purge_after_delete_tx(&tx, &launch_candidates).await;
         tx.commit().await?;
         Ok(())
     }
@@ -921,22 +893,6 @@ impl SessionStore {
         // released below, and the two bulk purges in this module release the same things.
         let workspace = self.session_workspace_name(agent_id).await;
         let tx = self.conn.begin_tx().await?;
-        let mut launch_candidates = crate::launch_record::reference_ids_tx(
-            &tx,
-            crate::launch_record::LaunchRefRow::SessionMetadata,
-            "agent_id = ?1",
-            params![agent_id],
-        )
-        .await?;
-        launch_candidates.extend(
-            crate::launch_record::reference_ids_tx(
-                &tx,
-                crate::launch_record::LaunchRefRow::Message,
-                "agent_id = ?1",
-                params![agent_id],
-            )
-            .await?,
-        );
         let deleted = tx
             .execute(
                 "DELETE FROM sessions WHERE agent_id = ?1",
@@ -948,7 +904,6 @@ impl SessionStore {
             params![agent_id],
         )
         .await?;
-        crate::launch_record::purge_after_delete_tx(&tx, &launch_candidates).await;
         tx.commit().await?;
         crate::tools::computer::end_session(agent_id);
         crate::agent::message_router::forget_announced_media_failures(agent_id);
@@ -972,13 +927,6 @@ impl SessionStore {
         let tx = self.conn.begin_tx().await?;
         let tail = "id >= (SELECT id FROM sessions WHERE agent_id = ?1 \
                     ORDER BY id ASC LIMIT 1 OFFSET ?2)";
-        let launch_candidates = crate::launch_record::reference_ids_tx(
-            &tx,
-            crate::launch_record::LaunchRefRow::Message,
-            &format!("agent_id = ?1 AND {tail}"),
-            params![agent_id, offset],
-        )
-        .await?;
         let deleted = tx
             .execute(
                 &format!("DELETE FROM sessions WHERE agent_id = ?1 AND {tail}"),
@@ -994,7 +942,6 @@ impl SessionStore {
             )
             .await?;
         }
-        crate::launch_record::purge_after_delete_tx(&tx, &launch_candidates).await;
         let removed = usize::try_from(deleted).context("removed row count exceeds usize")?;
         tx.commit().await?;
         Ok(removed)
@@ -1523,14 +1470,6 @@ impl SessionStore {
     /// claim itself, not a conversation, so deleting it frees the name and keeps it off the session
     /// list. A conversation that has run is never touched.
     pub(crate) async fn release_branch_claim(&self, agent_id: &str) -> Result<()> {
-        let launch_candidates = crate::launch_record::reference_ids_conn(
-            &self.conn,
-            crate::launch_record::LaunchRefRow::SessionMetadata,
-            "agent_id = ?1 AND message_count = 0",
-            params![agent_id],
-        )
-        .await
-        .context("collect a released branch claim's launch references")?;
         self.conn
             .execute(
                 "DELETE FROM session_metadata WHERE agent_id = ?1 AND message_count = 0",
@@ -1538,7 +1477,6 @@ impl SessionStore {
             )
             .await
             .context("release a claimed branch name")?;
-        crate::launch_record::purge_after_delete_conn(&self.conn, &launch_candidates).await;
         Ok(())
     }
 
@@ -1563,18 +1501,6 @@ impl SessionStore {
             |row| row.get::<Option<String>>(0),
         )
         .await
-    }
-
-    /// Which of `agent_ids` this holder asked for: the branches whose launch records it as the
-    /// asker, so a holder confined to its own work sees the work it dispatched, whose address
-    /// carries no account of its own. The launch record is written at launch time, so a branch is
-    /// found before its first turn as well as after it.
-    pub(crate) async fn branches_asked_by(
-        &self,
-        caller: &str,
-        agent_ids: &[String],
-    ) -> Result<std::collections::HashSet<String>> {
-        crate::launch_record::branches_asked_by(&self.conn, caller, agent_ids).await
     }
 
     /// What a note addressed to a conversation that is not running needs to become its next turn:
@@ -1622,11 +1548,6 @@ impl SessionStore {
         )
         .await
         .and_then(|len| usize::try_from(len).ok())
-    }
-
-    /// The branch list of one custom role: the shared launch-record query role deletion also uses.
-    pub(crate) async fn custom_role_sessions(&self, name: &str) -> Result<Vec<String>> {
-        crate::launch_record::branches_of_role(&self.conn, name).await
     }
 
     /// Every custom role's NAMED branch conversation — `role_{name}:{identifier}` — read through the
@@ -1720,26 +1641,6 @@ async fn delete_conversations_tx(
         return Ok(0);
     }
     let placeholders = vec!["?"; ids.len()].join(", ");
-    let numbered = (1..=ids.len())
-        .map(|index| format!("?{index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut launch_candidates = crate::launch_record::reference_ids_tx(
-        tx,
-        crate::launch_record::LaunchRefRow::SessionMetadata,
-        &format!("agent_id IN ({numbered})"),
-        ids.to_vec(),
-    )
-    .await?;
-    launch_candidates.extend(
-        crate::launch_record::reference_ids_tx(
-            tx,
-            crate::launch_record::LaunchRefRow::Message,
-            &format!("agent_id IN ({numbered})"),
-            ids.to_vec(),
-        )
-        .await?,
-    );
     let mut params = ids.to_vec();
     params.extend_from_slice(extra_params);
     // The guard is re-applied through `session_metadata`, which carries every column it names
@@ -1758,7 +1659,6 @@ async fn delete_conversations_tx(
             params,
         )
         .await?;
-    crate::launch_record::purge_after_delete_tx(tx, &launch_candidates).await;
     Ok(deleted)
 }
 
@@ -1912,13 +1812,6 @@ pub async fn cleanup_stale_branches() -> Result<u64> {
             .collect::<Vec<_>>()
             .join(", ");
         let job_predicate = format!("target_agent_id IN ({numbered}) AND status <> 'launched'");
-        let job_candidates = crate::launch_record::reference_ids_tx(
-            &tx,
-            crate::launch_record::LaunchRefRow::Job,
-            &job_predicate,
-            ids_params.clone(),
-        )
-        .await?;
         // The swept branches' own records go with them; a launched row is never touched, so a
         // round that started between the two reads keeps its record.
         tx.execute(
@@ -1926,7 +1819,6 @@ pub async fn cleanup_stale_branches() -> Result<u64> {
             ids_params.clone(),
         )
         .await?;
-        crate::launch_record::purge_after_delete_tx(&tx, &job_candidates).await;
     }
     tx.commit().await?;
 
@@ -2609,15 +2501,17 @@ mod tests {
         );
         assert_eq!(worker_row.custom_identifier.as_deref(), Some(k.as_str()));
         assert_eq!(
-            store().custom_role_sessions(&role_name).await.unwrap(),
+            crate::launch_record::branches_of_role(&store().conn, &role_name)
+                .await
+                .unwrap(),
             vec![branch],
             "the role's branch list follows the launch pointer too"
         );
     }
 
-    /// A superseded launch dies with the latest user message binding it held: the pointer may
-    /// move first at handover while the old message still refers to it, and the new message's
-    /// append releases it in the same transaction that writes the new binding.
+    /// A superseded launch is released with the latest user message binding it held: the pointer
+    /// may move first at handover while the old message still refers to it, and the new message's
+    /// append replaces the binding so the sweep can reclaim the old launch.
     #[tokio::test]
     #[serial_test::serial(handover_records)]
     async fn a_superseded_launch_is_purged_once_its_message_binding_is_replaced() {
@@ -2661,12 +2555,13 @@ mod tests {
             )
             .await
             .unwrap();
+        crate::launch_record::purge_orphans(conn).await.unwrap();
         assert!(
             crate::launch_record::get(conn, &old_id)
                 .await
                 .unwrap()
                 .is_none(),
-            "replacing the latest user message binding purges the superseded launch"
+            "the sweep reclaims the superseded launch once its latest message binding is replaced"
         );
         assert!(
             crate::launch_record::get(conn, &new_id)
@@ -2677,7 +2572,7 @@ mod tests {
         );
 
         // A non-branch conversation keeps no pointer; its superseded turn launch is still
-        // referenced only by the latest user message and dies when that message is replaced.
+        // referenced only by the latest user message and is released when that message is replaced.
         let manager = crate::address::AgentAddress::manager("test_ws").id();
         let old_manager_id = format!("launch_manager_old_{k}");
         let new_manager_id = format!("launch_manager_new_{k}");
@@ -2709,12 +2604,13 @@ mod tests {
             )
             .await
             .unwrap();
+        crate::launch_record::purge_orphans(conn).await.unwrap();
         assert!(
             crate::launch_record::get(conn, &old_manager_id)
                 .await
                 .unwrap()
                 .is_none(),
-            "a non-branch turn launch is purged when its message binding is replaced"
+            "the sweep reclaims a non-branch turn launch when its message binding is replaced"
         );
         assert!(
             crate::launch_record::get(conn, &new_manager_id)
@@ -2889,6 +2785,7 @@ mod tests {
                 .any(|s| s.agent_id == branch),
             "once the pending launch is gone the branch is swept"
         );
+        crate::launch_record::purge_orphans(conn).await.unwrap();
         let left = conn
             .query(
                 "SELECT id FROM launches WHERE id = ?1",

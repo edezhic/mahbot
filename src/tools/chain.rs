@@ -23,7 +23,6 @@
 use anyhow::{Context as _, Result, bail};
 
 use crate::Workspace;
-use crate::agent::message_router::AnsweredFor;
 use crate::launch::{Chain, MAX_STEPS, Step, record_id};
 use crate::outcome::Outcome;
 use crate::tools::delegation::Provenance;
@@ -374,11 +373,7 @@ fn branch_of(chain: &Chain) -> String {
 }
 
 /// Start a chain: dispatch step one and answer with what will happen.
-pub(crate) async fn start(
-    chain: Chain,
-    origin: &Workspace,
-    answered_for: AnsweredFor,
-) -> Result<String> {
+pub(crate) async fn start(chain: Chain, origin: &Workspace) -> Result<String> {
     // A command-line chain names its id in acknowledgements; an agent's own opens none.
     let id = crate::agent::tool_command_line().then_some(chain.id.as_str());
     // A re-issued call finds the chain it already started and says so instead of dispatching again.
@@ -412,7 +407,7 @@ pub(crate) async fn start(
     // reused by the deterministic step ids.
     crate::jobs::open_chain_record(&chain).await?;
     let message = first_message(&chain);
-    if let Err(e) = dispatch(&chain, &message, origin, answered_for).await {
+    if let Err(e) = dispatch(&chain, &message, origin).await {
         forget(&chain.id);
         // A frozen workspace is not a failure: `dispatch` settles the chain as stopped first.
         if crate::launch::is_paused(&e) {
@@ -479,12 +474,7 @@ fn later_message(chain: &Chain, producer: &str, answer: &str) -> String {
 }
 
 /// Dispatch one step's address through the launch authority that addressee already has.
-pub(crate) async fn dispatch(
-    chain: &Chain,
-    message: &str,
-    origin: &Workspace,
-    answered_for: AnsweredFor,
-) -> Result<()> {
+pub(crate) async fn dispatch(chain: &Chain, message: &str, origin: &Workspace) -> Result<()> {
     // Every step re-asserts the marker, so the group stays visible across a restart.
     keep_visible(chain);
     let step = &chain.current;
@@ -513,7 +503,6 @@ pub(crate) async fn dispatch(
                 // The chain record owns the step's schema, so the launch carries none: two carriers
                 // could disagree.
                 None,
-                answered_for,
                 // Only the chain's FINAL answer is suppressed: a step hands on whatever the caller
                 // asked.
                 false,
@@ -538,7 +527,6 @@ pub(crate) async fn dispatch(
                 Some(chain),
                 // The chain record owns the step's schema — see the worker-branch arm.
                 None,
-                answered_for,
                 // Only the FINAL answer is suppressed: a step hands on whatever the caller asked.
                 false,
             )
@@ -613,8 +601,7 @@ async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
             return;
         }
     };
-    // `AnsweredFor::Caller`: a step runs outside any agent turn, so a failed hand-off is reported.
-    if let Err(e) = dispatch(&next_chain, &message, &origin, AnsweredFor::Caller).await {
+    if let Err(e) = dispatch(&next_chain, &message, &origin).await {
         // A pause between steps is a stop, not a failure: nothing was dispatched.
         if !crate::launch::is_paused(&e) {
             fail(&next_chain, &e.to_string()).await;
@@ -1023,7 +1010,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            fallback_launch: None,
             urgent: false,
         };
         let mut value = serde_json::to_value(&job).expect("an envelope serializes");
@@ -1312,7 +1298,6 @@ mod tests {
                 originating_workspace: None,
                 launch_id: launch.id.clone(),
                 launch_own: true,
-                fallback_launch: None,
                 urgent: false,
             };
             let params = crate::jobs::pending_job_params(
@@ -1395,7 +1380,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            fallback_launch: None,
             urgent: false,
         };
         let target =
@@ -1602,7 +1586,7 @@ mod tests {
                     .scope(crate::users::ADMIN_USER_NAME.to_string(), async {
                         crate::agent::CURRENT_TOOL_CHANNEL
                             .scope(crate::cli::CHANNEL.to_string(), async {
-                                start(chain.clone(), ws, AnsweredFor::Caller).await
+                                start(chain.clone(), ws).await
                             })
                             .await
                     })
@@ -1798,7 +1782,7 @@ mod tests {
             .await
             .expect("freeze the workspace");
 
-        let refused = dispatch(&chain, "draft it", &ws, AnsweredFor::Caller)
+        let refused = dispatch(&chain, "draft it", &ws)
             .await
             .expect_err("a frozen workspace refuses the step");
         assert!(

@@ -614,7 +614,6 @@ mod tests {
             pending_job,
             &pending_branch,
             "test launch",
-            crate::agent::message_router::AnsweredFor::Nobody,
         )
         .await
         .unwrap();

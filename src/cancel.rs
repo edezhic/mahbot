@@ -177,31 +177,14 @@ async fn hand_off_rows(
     if crate::research_cleanup::research_cleanup_row_exists(conn, job_id).await? {
         // DEFENSIVE: not expected on the Cancelled exits — cleanup dispatch follows a completion
         // boundary they never reach; this keeps the racing-completion window safe.
-        let launch_candidates = crate::launch_record::reference_ids_conn(
-            conn,
-            crate::launch_record::LaunchRefRow::Pending,
-            "id = ?1",
-            crate::db::params![job_id],
-        )
-        .await;
-        match conn
+        if let Err(e) = conn
             .execute(
                 "DELETE FROM pending_jobs WHERE id = ?1",
                 crate::db::params![job_id],
             )
             .await
         {
-            Ok(_) => match launch_candidates {
-                Ok(candidates) => {
-                    crate::launch_record::purge_after_delete_conn(conn, &candidates).await;
-                }
-                Err(e) => {
-                    tracing::warn!(job = %job_id, error = %e, "failed to collect launch references during cancel handoff");
-                }
-            },
-            Err(e) => {
-                tracing::warn!(job = %job_id, error = %e, "pending_jobs removal failed during cancel handoff");
-            }
+            tracing::warn!(job = %job_id, error = %e, "pending_jobs removal failed during cancel handoff");
         }
         delete_results_archive(job_id).await;
         return Ok(None);
@@ -369,7 +352,6 @@ mod tests {
                         originating_workspace: None,
                         launch_id: None,
                         launch_own: false,
-                        fallback_launch: None,
                         urgent: false,
                     },
                     id.to_string(),

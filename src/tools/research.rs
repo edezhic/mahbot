@@ -468,7 +468,7 @@ async fn spawn_research_rows(
         crate::jobs::Dispatch {
             target,
             dispatcher: dispatcher.as_deref(),
-            custom,
+            launch_id: custom.and_then(|launch| launch.id.as_deref()),
             ..Default::default()
         },
     )

@@ -435,15 +435,6 @@ impl SendTool {
         Ok(())
     }
 
-    /// Who answers for the handovers: the command line's must be durable, an agent's best-effort.
-    fn answered_for() -> crate::agent::message_router::AnsweredFor {
-        if Self::command_line() {
-            crate::agent::message_router::AnsweredFor::Caller
-        } else {
-            crate::agent::message_router::AnsweredFor::Nobody
-        }
-    }
-
     /// Whether this holder's interface declares `arg`.
     pub(crate) fn declares(&self, arg: Argument) -> bool {
         (arg != Argument::Place || self.accepts_place)
@@ -586,7 +577,7 @@ impl SendTool {
             .chain(&args, ws, addressee, message, extract.as_ref(), suppressed)
             .await?
         {
-            return super::chain::start(chain, ws, Self::answered_for()).await;
+            return super::chain::start(chain, ws).await;
         }
 
         match addressee {
@@ -626,7 +617,6 @@ impl SendTool {
                     asker,
                     None,
                     extract.as_ref(),
-                    Self::answered_for(),
                     suppressed,
                 )
                 .await
@@ -663,7 +653,6 @@ impl SendTool {
                     &address.id(),
                     asker.map(|launch| Asker::of(&launch, ws.name.clone())),
                     extract.clone(),
-                    Self::answered_for(),
                     suppressed,
                 )
                 .await?;
@@ -694,7 +683,6 @@ impl SendTool {
                     asker,
                     None,
                     extract.as_ref(),
-                    Self::answered_for(),
                     suppressed,
                 )
                 .await
@@ -718,13 +706,8 @@ impl SendTool {
                     &[("{{message}}", message)],
                 );
                 let address = crate::address::AgentAddress::assistant(name);
-                crate::agent::message_router::route_guest_message(
-                    content,
-                    name,
-                    &address.id(),
-                    Self::answered_for(),
-                )
-                .await?;
+                crate::agent::message_router::route_guest_message(content, name, &address.id())
+                    .await?;
                 Ok(format!(
                     "Message handed to the assistant of '{name}', one-way: it runs as that \
                      guest and nothing comes back."

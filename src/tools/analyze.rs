@@ -289,7 +289,7 @@ async fn spawn_round(
             // The round's execution directory, so a restart resumes there.
             exec_dir: place.map(|p| p.path.as_str()),
             // The launch record the round points at, so a resume keeps its branch identity.
-            custom: custom.as_ref(),
+            launch_id: custom.as_ref().and_then(|launch| launch.id.as_deref()),
         },
     )
     .await
@@ -2360,7 +2360,7 @@ mod tests {
             child,
             crate::jobs::Dispatch {
                 target: Some(&target),
-                custom: launch,
+                launch_id: launch.and_then(|launch| launch.id.as_deref()),
                 ..Default::default()
             },
         )

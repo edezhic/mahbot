@@ -3037,7 +3037,6 @@ mod tests {
                 originating_workspace: None,
                 launch_id: None,
                 launch_own: false,
-                fallback_launch: None,
                 urgent: false,
             };
             let _ = tx.send(job);
@@ -3092,7 +3091,6 @@ mod tests {
                 originating_workspace: None,
                 launch_id: None,
                 launch_own: false,
-                fallback_launch: None,
                 urgent: false,
             });
         agent.note_inbox = Some(std::sync::Arc::clone(&inbox));
@@ -4705,7 +4703,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            fallback_launch: None,
             urgent: false,
         })
         .unwrap();
