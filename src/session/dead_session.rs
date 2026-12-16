@@ -623,16 +623,17 @@ enum ChainStep {
 
 /// Decide from the conversation's launch record. A delegation fallback has no chain, so it always
 /// resumes as a plain turn. A chain step resumes WITH its chain, so its answer is handed on instead
-/// of reaching the owner. A step the owner stopped must not run again.
+/// of reaching the owner. A step whose chain's durable row reads stopped — or cannot be read — must
+/// not run again.
 async fn recovered_chain(agent_id: &str, launch: Option<&crate::Launch>) -> ChainStep {
-    match launch.and_then(|launch| launch.chain.as_deref()) {
-        None => ChainStep::Resume,
-        Some(chain) if !crate::tools::chain::stopped(chain) => ChainStep::Resume,
-        Some(_) => {
-            retire_chain_step(agent_id).await;
-            ChainStep::Retire
-        }
+    let Some(chain) = launch.and_then(|launch| launch.chain.as_deref()) else {
+        return ChainStep::Resume;
+    };
+    if crate::jobs::chain_stopped(&chain.id).await == Some(false) {
+        return ChainStep::Resume;
     }
+    retire_chain_step(agent_id).await;
+    ChainStep::Retire
 }
 
 /// Take one conversation out of its chain step for good: the deliberate-stop mark keeps recovery
@@ -948,6 +949,9 @@ mod tests {
             &workspace,
         );
         launch.chain = Some(Box::new(chain.clone()));
+        crate::jobs::open_chain_record(&chain)
+            .await
+            .expect("open the chain's record row");
         crate::tools::chain::stop(&chain.id)
             .await
             .expect("stop the chain");

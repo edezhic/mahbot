@@ -706,6 +706,29 @@ pub(crate) async fn stop_record(id: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 
+/// Record a deliberate chain stop in the chain's own durable row: only a `launched` row moves, so a
+/// missing or already-settled row is a no-op — nothing is running to record. A failed write is
+/// returned rather than swallowed: a stop must not report success the row does not hold.
+pub(crate) async fn stop_chain_record(chain_id: &str, reason: &str) -> Result<()> {
+    crate::session::store()
+        .conn
+        .execute(
+            "UPDATE jobs SET status = ?2, reason = ?3, updated_at = ?4 \
+             WHERE id = ?1 AND kind = ?5 AND status = ?6",
+            params![
+                chain_id,
+                Outcome::Stopped.as_str(),
+                reason,
+                db::now(),
+                CHAIN_KIND,
+                Outcome::Running.as_str(),
+            ],
+        )
+        .await
+        .with_context(|| format!("failed to stop the chain record {chain_id}"))?;
+    Ok(())
+}
+
 /// Settle a record with the answer it produced; `None` means it finished with nothing to say.
 pub(crate) async fn settle_record_answered(id: &str, state: Outcome, answer: Option<&str>) {
     settle_where("id = ?1", id, state, None, answer).await;
@@ -2062,6 +2085,27 @@ pub(crate) async fn chain_has_records(
         return Some(true);
     }
     conversations_read.then_some(false)
+}
+
+/// Whether the chain's durable record reads `stopped` — the one stop fact, so a stop survives a
+/// restart. A missing or settled (not `stopped`) row answers `Some(false)`; a read that failed
+/// answers `None`, and every chain gate treats that as stopped.
+pub(crate) async fn chain_stopped(chain_id: &str) -> Option<bool> {
+    match crate::session::store()
+        .conn
+        .query_optional(
+            "SELECT status FROM jobs WHERE id = ?1 AND kind = ?2",
+            params![chain_id, CHAIN_KIND],
+            |row| row.get::<String>(0),
+        )
+        .await
+    {
+        Ok(row) => Some(row.as_deref() == Some(Outcome::Stopped.as_str())),
+        Err(e) => {
+            warn!(chain = %chain_id, error = %e, "Could not read a chain's stop status");
+            None
+        }
+    }
 }
 
 /// Every chain step still queued in a pending launch, with its conversation.
@@ -5137,6 +5181,79 @@ mod tests {
         assert_eq!(reason.as_deref(), Some("its holder stopped it"));
         assert_eq!(answer.as_deref(), Some("the answer"));
         assert_eq!(record_roster_rows(&id).await, 0);
+    }
+
+    /// A chain's durable stop moves only a `launched` chain row: a missing or already-settled row is
+    /// a no-op, and `chain_stopped` reads the row's status.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn stopping_a_chain_record_moves_only_a_launched_chain_row() {
+        crate::util::test::init_management_test_stores().await;
+        let suffix = crate::generate_suffix();
+        let chain = crate::launch::Chain {
+            id: format!("chain_stop_record_{suffix}"),
+            task: "draft it".to_string(),
+            user: crate::users::ADMIN_USER_NAME.to_string(),
+            channel: "cli".to_string(),
+            workspace: "chain_stop_ws".to_string(),
+            inherited: None,
+            current: crate::launch::Step::worker(),
+            step: 1,
+            next: Vec::new(),
+            suppressed: false,
+        };
+        assert_eq!(
+            chain_stopped(&chain.id).await,
+            Some(false),
+            "a missing chain row is not stopped"
+        );
+        stop_chain_record(&chain.id, "the chain was stopped")
+            .await
+            .expect("stopping a missing chain row is a no-op");
+
+        open_chain_record(&chain).await.expect("the chain's row");
+        assert_eq!(
+            chain_stopped(&chain.id).await,
+            Some(false),
+            "a launched chain row is not stopped"
+        );
+        stop_chain_record(&chain.id, "the chain was stopped")
+            .await
+            .expect("stop the launched chain row");
+        assert_eq!(
+            chain_stopped(&chain.id).await,
+            Some(true),
+            "the chain's row says stopped"
+        );
+        let (status, reason, _) = crate::util::test::record_row(&chain.id)
+            .await
+            .expect("the chain's record stands");
+        assert_eq!(status, Outcome::Stopped.as_str());
+        assert_eq!(reason.as_deref(), Some("the chain was stopped"));
+
+        let settled = format!("chain_stop_settled_{suffix}");
+        let settled_chain = crate::launch::Chain {
+            id: settled.clone(),
+            ..chain.clone()
+        };
+        open_chain_record(&settled_chain)
+            .await
+            .expect("the settled chain's row");
+        settle_record_answered(&settled, Outcome::Done, Some("the answer")).await;
+        stop_chain_record(&settled, "the chain was stopped")
+            .await
+            .expect("stopping a settled chain row is a no-op");
+        let (status, reason, answer) = crate::util::test::record_row(&settled)
+            .await
+            .expect("the settled chain's record stands");
+        assert_eq!(status, Outcome::Done.as_str(), "the settled status stands");
+        assert_eq!(reason, None);
+        assert_eq!(answer.as_deref(), Some("the answer"));
+        assert_eq!(
+            chain_stopped(&settled).await,
+            Some(false),
+            "a settled chain row is not stopped"
+        );
     }
 
     /// The resumable ids include an active record's conversation pointer, exclude a settled

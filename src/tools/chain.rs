@@ -27,7 +27,6 @@ use crate::launch::{Chain, MAX_STEPS, Step, record_id};
 use crate::outcome::Outcome;
 use crate::tools::delegation::Provenance;
 use crate::tools::send::{Addressee, Argument, FOR_ARG};
-use crate::util::UnwrapPoison as _;
 use crate::work_unit::WorkUnit;
 
 /// Marks a suppressed chain apart from a delivering one.
@@ -400,8 +399,6 @@ pub(crate) async fn start(chain: Chain, origin: &Workspace) -> Result<String> {
              again"
         ),
     }
-    // After a stop a re-issued call is a NEW chain: the mark belonged to the run that was going.
-    STOPPED.lock().unwrap_poison().remove(&chain.id);
     // The record row is written before step one leaves; a re-issued identical chain re-arms it and
     // clears its previous launch snapshots, so failing to open it must not let a stale one be
     // reused by the deterministic step ids.
@@ -545,8 +542,9 @@ pub(crate) async fn dispatch(chain: &Chain, message: &str, origin: &Workspace) -
 /// Hand one step's answer on: dispatch the next step or deliver the final answer. `conversation` is
 /// the session that produced it.
 async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
-    if stopped(chain) {
-        // Stopped: nothing is delivered, and the group went with the stop.
+    // A stopped chain delivers nothing and the group went with the stop; a read that failed proves
+    // nothing, so it stops the hand-off too.
+    if crate::jobs::chain_stopped(&chain.id).await != Some(false) {
         return;
     }
     // Any other way the records disappear is said out loud; a read failure is not, since delivering
@@ -701,7 +699,7 @@ fn failure_message(position: &str, reason: &str) -> String {
 /// End a chain with one step-numbered failure in the addressee's envelope; a stop or a caller that
 /// asked for no delivery says nothing.
 pub(crate) async fn fail(chain: &Chain, reason: &str) {
-    if stopped(chain) {
+    if crate::jobs::chain_stopped(&chain.id).await != Some(false) {
         return;
     }
     crate::jobs::settle_record(&chain.id, Outcome::Failed, Some(reason)).await;
@@ -715,12 +713,9 @@ pub(crate) async fn fail(chain: &Chain, reason: &str) {
 /// End a chain whose work was stopped rather than failed: the outcome is recorded, the rows go, and
 /// the caller is told nothing.
 pub(crate) async fn stop_quietly(chain: &Chain) {
-    crate::jobs::settle_record(
-        &chain.id,
-        Outcome::Stopped,
-        Some(crate::agent::PAUSED_REASON),
-    )
-    .await;
+    if let Err(e) = crate::jobs::stop_chain_record(&chain.id, crate::agent::PAUSED_REASON).await {
+        tracing::warn!(chain = %chain.id, error = %e, "Failed to record a chain's stop");
+    }
     end_quietly(&chain.id).await;
 }
 
@@ -751,30 +746,14 @@ async fn origin(chain: &Chain) -> Result<Workspace> {
         .ok_or_else(|| anyhow::anyhow!("the chain's folder '{}' no longer exists", chain.workspace))
 }
 
-/// The chains the owner stopped in this process: only an already-queued envelope still needs the
-/// mark, so it has no deadline; a re-issue clears it.
-static STOPPED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
-/// Whether the owner stopped this chain. The one ending that says nothing.
-pub(crate) fn stopped(chain: &Chain) -> bool {
-    STOPPED.lock().unwrap_poison().contains(&chain.id)
-}
-
-/// Record a deliberate stop, so a queued step is dropped when it comes up. No deadline: a stop must
-/// stay stopped.
-fn mark_stopped(chain_id: &str) {
-    STOPPED.lock().unwrap_poison().insert(chain_id.to_string());
-}
-
-/// Stop one chain: cancel the running step, retire its conversations, drop its rows so no step
-/// replays, deliver nothing. Another chain's step here is untouched ([`stopped`]).
+/// Stop one chain: record the stop in the chain's durable row, cancel the running step, retire its
+/// conversations, drop its rows so no step replays, deliver nothing. The durable write goes first,
+/// so a step woken by the cancellation reads the row and sees the chain stopped. Another chain's
+/// step here is untouched.
 pub(crate) async fn stop(chain_id: &str) -> Result<()> {
-    // The mark keeps a queued step from running; the step running now still needs cancelling.
-    mark_stopped(chain_id);
-    crate::agent::registry::AGENT_REGISTRY.cancel_by_work(&WorkUnit::chain(chain_id.to_string()));
     // The owner stopped it: stopped, not failed — nothing went wrong.
-    crate::jobs::settle_record(chain_id, Outcome::Stopped, Some("the chain was stopped")).await;
+    crate::jobs::stop_chain_record(chain_id, "the chain was stopped").await?;
+    crate::agent::registry::AGENT_REGISTRY.cancel_by_work(&WorkUnit::chain(chain_id.to_string()));
     end(chain_id).await
 }
 
@@ -1212,6 +1191,12 @@ mod tests {
         );
         seed_step(&mine, &ws).await;
         seed_step(&theirs, &ws).await;
+        crate::jobs::open_chain_record(&mine)
+            .await
+            .expect("mine's chain row");
+        crate::jobs::open_chain_record(&theirs)
+            .await
+            .expect("theirs's chain row");
         // A queued step has no `jobs` row yet — only its envelope. Stopping drops that too, and
         // nothing of another chain.
         for chain in [&mine, &theirs] {
@@ -1278,6 +1263,16 @@ mod tests {
         stop(&mine.id).await.expect("stop the chain");
 
         assert_eq!(
+            crate::jobs::chain_stopped(&mine.id).await,
+            Some(true),
+            "the stopped chain's durable row says stopped"
+        );
+        assert_eq!(
+            crate::jobs::chain_stopped(&theirs.id).await,
+            Some(false),
+            "another chain's row still runs"
+        );
+        assert_eq!(
             crate::jobs::chain_has_records(&mine.id, [1]).await,
             Some(false),
             "the stopped chain's running step is dropped"
@@ -1297,6 +1292,73 @@ mod tests {
             Some(true),
             "nor is its step still waiting in that conversation"
         );
+    }
+
+    /// The durable stop is written before the live step is cancelled: a step woken by that
+    /// cancellation reads the row and neither hands on nor starts the next step.
+    #[tokio::test]
+    #[serial_test::serial(drain)]
+    async fn a_step_woken_by_the_stop_does_not_start_the_next_one() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let ws = crate::util::test::create_test_workspace(
+            &crate::util::test::test_root()
+                .join("chain_woken_stop")
+                .to_string_lossy(),
+            "chain_woken_stop_ws",
+        )
+        .await;
+        let chain = chain(
+            "woken_stop",
+            "chain_woken_stop_ws",
+            1,
+            2,
+            branch("one"),
+            vec![branch("two")],
+        );
+        crate::jobs::open_chain_record(&chain)
+            .await
+            .expect("the chain's record row");
+        seed_step(&chain, &ws).await;
+        let live = std::sync::Arc::new(crate::stop::Stop::default());
+        let agent = crate::address::AgentAddress::worker_branch("one".to_owned()).id();
+        let (generation, _) = crate::agent::registry::AGENT_REGISTRY.register(
+            agent.clone(),
+            crate::Role::Worker.to_string(),
+            None,
+            &ws,
+            std::sync::Arc::clone(&live),
+            WorkUnit::chain(chain.id.clone()),
+            None,
+        );
+        let woken_chain = chain.clone();
+        let woken = tokio::spawn(async move {
+            // The run wakes on the cancellation and hands its answer on.
+            while !live.is_fired(crate::stop::StopReason::Cancelled) {
+                tokio::task::yield_now().await;
+            }
+            let status = crate::util::test::record_row(&woken_chain.id)
+                .await
+                .expect("the chain's record stands")
+                .0;
+            hand_on(&woken_chain, "the drafted text", None).await;
+            status
+        });
+
+        stop(&chain.id).await.expect("stop the chain");
+
+        let status = woken.await.expect("the woken step's task");
+        assert_eq!(
+            status,
+            Outcome::Stopped.as_str(),
+            "the stop is durable before the cancellation reaches the step"
+        );
+        assert_eq!(
+            crate::jobs::chain_has_records(&chain.id, [2]).await,
+            Some(false),
+            "the woken step does not start the next one"
+        );
+        crate::agent::registry::AGENT_REGISTRY.deregister(&agent, generation);
     }
 
     /// A queued envelope is a record too: a chain whose only trace is the waiting envelope is still

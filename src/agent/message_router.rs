@@ -1319,10 +1319,8 @@ async fn consumer_loop(
                     continue;
                 }
             }
-            if launch
-                .as_ref()
-                .and_then(|l| l.chain.as_deref())
-                .is_some_and(crate::tools::chain::stopped)
+            if let Some(chain) = launch.as_ref().and_then(|l| l.chain.as_deref())
+                && crate::jobs::chain_stopped(&chain.id).await != Some(false)
             {
                 confirm_pending_delivery(&item).await;
                 continue;
