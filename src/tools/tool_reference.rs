@@ -21,14 +21,13 @@ pub(crate) fn text(tool: &str) -> Option<String> {
         .map(|text| text.trim_end().to_owned())
 }
 
-/// The tool name an argument names: quotes and a trailing sentence mark stripped, a legacy alias
-/// resolved.
+/// The tool name an argument names: quotes and a trailing sentence mark stripped.
 #[must_use]
 pub(crate) fn resolve(tool: &str) -> String {
     let bare = tool.trim().trim_matches(|c: char| {
         c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '.' | ',' | ';' | ':')
     });
-    crate::tools::normalize_tool_name(&bare.to_ascii_lowercase()).to_owned()
+    bare.to_ascii_lowercase()
 }
 
 /// The line a standing description ends with: one asset, shown as the arguments themselves.
@@ -133,10 +132,6 @@ impl Tool for ReferenceTool {
             }),
             &[],
         )
-    }
-
-    fn side_effects(&self, _args: &serde_json::Value) -> bool {
-        false
     }
 
     /// A reference is read to be followed: the ~5 KB budget would cut it.

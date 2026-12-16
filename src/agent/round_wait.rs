@@ -53,34 +53,30 @@ impl Agent {
         if !self.waits_for_rounds() {
             return result;
         }
-        // The row of the result the last turn consumed, and the ids whose row the store would not
-        // let go: a delivered result is never injected twice.
-        let mut settle: Option<String> = None;
+        // The ids whose consumed row the store has not yet released; retried once per poll cycle so
+        // cancellation and a ticket leaving the phase stay observed.
         let mut delivered: Vec<String> = Vec::new();
+        let mut unsettled: Vec<String> = Vec::new();
         let mut stopped: Option<Stop> = None;
         while result.is_ok() {
-            // Settle the consumed result's row so a crash cannot redeliver it; if the store
-            // refuses, the conversation's marker still keeps it from being injected again.
-            if let Some(id) = settle.take()
-                && let Err(e) =
-                    crate::jobs::delete_pending_job(&crate::session::store().conn, &id).await
-            {
-                warn!(pending_job = %id, error = %e, "Failed to settle a delivered result");
-                delivered.push(id);
-            }
-            match self.next_round_step(&delivered).await {
-                RoundStep::Done => return result,
+            match self.next_round_step(&mut delivered, &mut unsettled).await {
+                RoundStep::Done => {
+                    self.drain_incoming_messages().await;
+                    return result;
+                }
                 RoundStep::Deliver { id, content } => {
                     // Already in the conversation: settle it, never inject it twice.
                     if crate::jobs::queued_result_appended(&self.agent_id, &id).await {
-                        settle = Some(id);
+                        unsettled.push(id);
                         continue;
                     }
                     // The result becomes the next turn; one the product cut short keeps its row.
                     self.round_ts = None;
-                    result = self.work(&[&content], false).await;
+                    result = self
+                        .work_with_sources(&[&content], false, &[Some(&id)])
+                        .await;
                     if result.is_ok() {
-                        settle = Some(id);
+                        unsettled.push(id);
                     }
                 }
                 RoundStep::Stop(stop) => {
@@ -92,16 +88,21 @@ impl Agent {
         // A turn that ended the wait on its own decides too: stopped leaves the stage open, else it
         // ends with its rounds.
         let Some(stop) = stopped.or_else(|| classify_stopped_turn(&result)) else {
+            self.drain_incoming_messages().await;
             if result.is_err() {
                 crate::jobs::end_stage_session(&self.agent_id).await;
             }
             return result;
         };
+        self.drain_incoming_messages().await;
         if stop.suspends() {
             return Err(match stop {
-                Stop::Paused => anyhow::Error::new(crate::launch::WorkspacePaused {
-                    workspace: self.workspace.name.clone(),
-                }),
+                Stop::Paused => {
+                    let workspace = crate::launch::pause_name(&self.workspace)
+                        .await
+                        .unwrap_or_else(|_| self.workspace.name.clone());
+                    anyhow::Error::new(crate::launch::WorkspacePaused { workspace })
+                }
                 _ => anyhow::Error::new(crate::launch::StageStopped {
                     reason: stop.as_str(),
                 }),
@@ -118,16 +119,20 @@ impl Agent {
         crate::jobs::is_awaited_session(&self.agent_id)
     }
 
-    /// A ready result or a stop, otherwise polls; `delivered` results are never handed over twice.
-    async fn next_round_step(&self, delivered: &[String]) -> RoundStep {
+    /// A ready result or a stop, otherwise polls; `delivered` results are never handed over twice,
+    /// and any unsettled consumed result is retried once per poll cycle beside the stop checks.
+    async fn next_round_step(
+        &self,
+        delivered: &mut Vec<String>,
+        unsettled: &mut Vec<String>,
+    ) -> RoundStep {
         // A run that dispatched nothing answers `Done` without touching the live view: a round is
         // durable before its acknowledgement. A read fault is no evidence of settlement.
         let mut state = self.round_state().await;
-        if matches!(&state, Ok((0, queued)) if queued.is_empty()) {
+        if unsettled.is_empty() && matches!(&state, Ok((0, queued)) if queued.is_empty()) {
             return RoundStep::Done;
         }
-        let _folder_hold = self.release_folder_hold();
-        let _waiting = self.activity_guard("waiting for its analysis");
+        let _waiting = self.activity_guard("waiting for its rounds and workers");
         loop {
             if crate::shutdown::aborting() {
                 return RoundStep::Stop(Stop::Draining);
@@ -143,26 +148,44 @@ impl Agent {
             }
             // A pause that cannot be read keeps waiting: a read fault is no evidence the workspace
             // runs.
-            if crate::work_unit::stops_on_pause(self.work.parent().as_ref(), self.role.as_str())
-                && matches!(
-                    crate::workspace::paused_now(&self.workspace.name).await,
-                    Ok(true)
-                )
+            if crate::work_unit::stops_on_pause(&self.work, self.role.as_str())
+                && matches!(crate::launch::paused(&self.workspace).await, Ok(true))
             {
                 self.stop.obey_pause();
                 return RoundStep::Stop(Stop::Paused);
+            }
+            if !unsettled.is_empty() {
+                let mut retry = Vec::new();
+                for id in unsettled.drain(..) {
+                    match crate::jobs::settle_delivered_result(&id).await {
+                        Ok(()) => {}
+                        Err(e) => {
+                            warn!(
+                                pending_job = %id,
+                                error = %e,
+                                "Failed to settle a delivered result — retrying on the next poll",
+                            );
+                            if !delivered.contains(&id) {
+                                delivered.push(id.clone());
+                            }
+                            retry.push(id);
+                        }
+                    }
+                }
+                *unsettled = retry;
             }
             match &state {
                 Ok((rounds, queued)) => {
                     if let Some((id, content)) =
                         queued.iter().find(|(id, _)| !delivered.contains(id))
+                        && !unsettled.contains(id)
                     {
                         return RoundStep::Deliver {
                             id: id.clone(),
                             content: content.clone(),
                         };
                     }
-                    if *rounds == 0 {
+                    if *rounds == 0 && unsettled.is_empty() {
                         return RoundStep::Done;
                     }
                 }
@@ -183,20 +206,10 @@ impl Agent {
     /// first: a round's completion deletes its row and queues its result in one transaction, so a
     /// zero count means that result is already visible.
     async fn round_state(&self) -> anyhow::Result<(usize, Vec<(String, String)>)> {
-        let rounds = crate::jobs::outstanding_rounds(&self.agent_id).await?;
+        let rounds = crate::jobs::outstanding_rounds(&self.agent_id).await?
+            + crate::jobs::outstanding_dispatches(&self.agent_id).await?;
         let queued = crate::jobs::pending_analysis_results(&self.agent_id).await?;
         Ok((rounds, queued))
-    }
-
-    /// Release the folder's single-writer hold while the run waits, so the owner's editor or
-    /// another stage may write; it comes back when the wait ends.
-    fn release_folder_hold(&self) -> FolderHoldGuard<'_> {
-        let held = crate::agent::registry::AGENT_REGISTRY.set_folder_hold(
-            &self.agent_id,
-            self.generation,
-            false,
-        );
-        FolderHoldGuard { agent: self, held }
     }
 }
 
@@ -208,22 +221,5 @@ fn classify_stopped_turn(result: &anyhow::Result<String>) -> Option<Stop> {
         Some(Stop::Draining)
     } else {
         None
-    }
-}
-
-struct FolderHoldGuard<'a> {
-    agent: &'a Agent,
-    held: bool,
-}
-
-impl Drop for FolderHoldGuard<'_> {
-    fn drop(&mut self) {
-        if self.held {
-            crate::agent::registry::AGENT_REGISTRY.set_folder_hold(
-                &self.agent.agent_id,
-                self.agent.generation,
-                true,
-            );
-        }
     }
 }

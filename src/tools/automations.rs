@@ -103,14 +103,6 @@ impl Tool for AutomationsTool {
         super::tool_params_schema(&serde_json::Value::Object(properties), &["action"])
     }
 
-    fn side_effects(&self, args: &serde_json::Value) -> bool {
-        // Only `list` is read-only; `add` and `remove` write.
-        !args
-            .get("action")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|action| action.trim().eq_ignore_ascii_case("list"))
-    }
-
     fn preserve_full_output(&self) -> bool {
         // Sandwich-truncating a listing would drop every automation between head and tail.
         true
@@ -188,7 +180,7 @@ fn add_properties() -> serde_json::Map<String, serde_json::Value> {
         "workspace".to_string(),
         json!({
             "type": "string",
-            "description": "Optional folder the role works in — a managed workspace name or an absolute path; omit for your own personal folder"
+            "description": "Optional folder the role works in — a folder path or 'personal:<user>' (a managed workspace is entered only through its Manager); omit for your own personal folder"
         }),
     );
     properties

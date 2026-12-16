@@ -13,12 +13,9 @@
 //! pass collapsing; a record already delivered and still in the new file is delivered a second
 //! time. A reset is recognised from the file's head, not only its length. The position is a byte
 //! offset, not a record identity.
-//!
-//! The old `panic.log` and any `panic.log.drain-*` are imported once, each file's progress being
-//! its own row; the old files stay on disk untouched.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 use crate::logs::{LogEntry, LogStore};
@@ -35,27 +32,12 @@ const ANCHOR_KEY: &str = "anchor";
 
 const ANCHOR_BYTES: usize = 128;
 
-/// Row-key prefix for how far into one old file the import reached, keyed by name: a path is not
-/// durable across an upgrade.
-const LEGACY_KEY: &str = "legacy_imported";
-
-const LEGACY_PANIC: &str = "panic.log";
-
-const LEGACY_DRAIN_PREFIX: &str = "panic.log.drain-";
-
 /// The target a delivered panic record carries.
 const PANIC_TARGET: &str = "mahbot::panic";
 
 const CRASH_TARGET: &str = "mahbot::crash";
 
 const MAX_COLLAPSED: usize = 4096;
-
-const MAX_LEGACY_LINE: usize = 1 << 20;
-
-/// Bytes of an old file held before collapse: the bound is bytes plus one line, never the file.
-const LEGACY_CHUNK_BYTES: u64 = 1 << 20;
-
-type LogKey = u64;
 
 /// How many unreadable offsets are remembered for the once-only report.
 const MAX_REPORTED: usize = 256;
@@ -74,13 +56,6 @@ static REPORTED_UNREADABLE: LazyLock<Mutex<HashSet<u64>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub(crate) async fn deliver_after_boot(store: &LogStore, root: &Path) -> anyhow::Result<u64> {
-    // The old files are separate: one that cannot be read is said on its own, and records written
-    // since still reach the issues view.
-    if let Err(error) = import_legacy(store, root).await {
-        tracing::warn!(
-            "old panic records were not all imported; they are imported again next start: {error:#}"
-        );
-    }
     deliver(store, root).await
 }
 
@@ -362,262 +337,6 @@ async fn upsert_in(tx: &crate::db::TxGuard<'_>, key: &str, value: &str) -> anyho
     Ok(())
 }
 
-/// Deliver the panic records a previous version left in `panic.log` and its drain files, reading
-/// them, never renaming or removing. Each file's progress is its own row, so an unreadable one
-/// resumes where it stopped.
-async fn import_legacy(store: &LogStore, root: &Path) -> anyhow::Result<()> {
-    // The listing and one stat per file are blocking: the boot task must not do them. A file that
-    // cannot be stat'ed joins the unreadable ones and the import stays open.
-    let owned = root.to_path_buf();
-    let (listed, mut unreadable) = tokio::task::spawn_blocking(move || {
-        let mut listed = Vec::new();
-        let mut failed = Vec::new();
-        for file in legacy_files(&owned) {
-            match std::fs::metadata(&file) {
-                Ok(metadata) => listed.push((file, metadata.len())),
-                Err(error) => failed.push(format!("{}: {error}", file.display())),
-            }
-        }
-        (listed, failed)
-    })
-    .await?;
-    let mut files = Vec::new();
-    for (file, length) in listed {
-        let marker = marker_key(&file);
-        let offset: u64 = stored_value(store, &marker)
-            .await?
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
-        files.push((file, marker, offset, offset >= length));
-    }
-    if unreadable.is_empty() && files.iter().all(|(_, _, _, done)| *done) {
-        return Ok(());
-    }
-    // One condition is one row however many old files hold it — a drain file repeats the live
-    // file's records, and an earlier import repeats them too — so the index takes every record
-    // already delivered. An unreadable file makes the import fail, so the next start retries with a
-    // whole one.
-    let mut imported = HashSet::new();
-    let prefixes: Vec<(PathBuf, u64)> = files
-        .iter()
-        .filter(|(_, _, offset, _)| *offset > 0)
-        .map(|(file, _, offset, _)| (file.clone(), *offset))
-        .collect();
-    if !prefixes.is_empty() {
-        imported = tokio::task::spawn_blocking(move || {
-            let mut imported = HashSet::new();
-            for (file, end) in prefixes {
-                note_imported(&file, end, &mut imported)?;
-            }
-            Ok::<_, anyhow::Error>(imported)
-        })
-        .await??;
-    }
-    for (file, marker, offset, done) in files {
-        if done {
-            continue;
-        }
-        if let Err(error) = import_legacy_file(store, &file, &marker, offset, &mut imported).await {
-            unreadable.push(format!("{}: {error}", file.display()));
-        }
-    }
-    if unreadable.is_empty() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("{}", unreadable.join("; ")))
-    }
-}
-
-/// The row recording how far into one old file the import reached, keyed by name.
-fn marker_key(file: &Path) -> String {
-    format!("{LEGACY_KEY}:{}", file_name(file))
-}
-
-/// An old file's own name, which keys its progress row.
-fn file_name(file: &Path) -> String {
-    file.file_name().map_or_else(
-        || file.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
-}
-
-/// One old file from where the import stopped, a bounded chunk at a time: a leftover drain file has
-/// no size bound. Each chunk's rows and position commit together, so a death resumes. The chunk is
-/// read on the blocking pool.
-async fn import_legacy_file(
-    store: &LogStore,
-    file: &Path,
-    marker: &str,
-    from: u64,
-    imported: &mut HashSet<LogKey>,
-) -> anyhow::Result<()> {
-    let mut from = from;
-    loop {
-        let chunk = {
-            let file = file.to_path_buf();
-            tokio::task::spawn_blocking(move || {
-                let mut records = LegacyRecords::open(&file, from, u64::MAX)?;
-                let chunk = records.next_chunk()?;
-                Ok::<_, std::io::Error>((chunk, records.consumed(), records.at_end()))
-            })
-            .await??
-        };
-        let (chunk, consumed, at_end) = chunk;
-        let rows = collapse(chunk, imported);
-        commit(store, &rows, &[(marker, consumed.to_string())], None).await?;
-        if at_end {
-            return Ok(());
-        }
-        from = consumed;
-    }
-}
-
-/// Note what one old file has already delivered, so its records are not filed again from a sibling.
-fn note_imported(file: &Path, end: u64, imported: &mut HashSet<LogKey>) -> anyhow::Result<()> {
-    let mut records = LegacyRecords::open(file, 0, end)?;
-    while !records.at_end() {
-        note(&records.next_chunk()?, imported);
-    }
-    Ok(())
-}
-
-/// One old file's records, [`LEGACY_CHUNK_BYTES`] at a time. `consumed` is always a whole-line end,
-/// so the import can resume from it; `end` is where reading stops.
-struct LegacyRecords {
-    reader: std::io::BufReader<std::fs::File>,
-    line: Vec<u8>,
-    consumed: u64,
-    end: u64,
-    at_end: bool,
-}
-
-impl LegacyRecords {
-    fn open(file: &Path, from: u64, end: u64) -> std::io::Result<Self> {
-        use std::io::Seek as _;
-        let mut file = std::fs::File::open(file)?;
-        file.seek(std::io::SeekFrom::Start(from))?;
-        Ok(Self {
-            reader: std::io::BufReader::new(file),
-            line: Vec::new(),
-            consumed: from,
-            end,
-            at_end: false,
-        })
-    }
-
-    fn next_chunk(&mut self) -> std::io::Result<Vec<LogEntry>> {
-        let mut records = Vec::new();
-        let start = self.consumed;
-        while self.consumed - start < LEGACY_CHUNK_BYTES {
-            if !self.next_line()? {
-                self.at_end = true;
-                break;
-            }
-            if let Ok(record) = serde_json::from_slice::<LogEntry>(&self.line) {
-                records.push(record);
-            }
-        }
-        Ok(records)
-    }
-
-    const fn consumed(&self) -> u64 {
-        self.consumed
-    }
-
-    const fn at_end(&self) -> bool {
-        self.at_end
-    }
-
-    /// Read one line, keeping at most [`MAX_LEGACY_LINE`] bytes; `false` at the end.
-    fn next_line(&mut self) -> std::io::Result<bool> {
-        if self.consumed >= self.end {
-            return Ok(false);
-        }
-        self.line.clear();
-        let Some((_, consumed)) =
-            super::read::read_capped_line(&mut self.reader, &mut self.line, MAX_LEGACY_LINE)?
-        else {
-            return Ok(false);
-        };
-        self.consumed += consumed;
-        Ok(true)
-    }
-}
-
-fn legacy_files(root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let live = root.join(LEGACY_PANIC);
-    if live.exists() {
-        files.push(live);
-    }
-    if let Ok(dir) = std::fs::read_dir(root) {
-        for entry in dir.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with(LEGACY_DRAIN_PREFIX) {
-                files.push(entry.path());
-            }
-        }
-    }
-    files
-}
-
-fn note(records: &[LogEntry], imported: &mut HashSet<LogKey>) {
-    for record in records {
-        if imported.len() >= MAX_COLLAPSED {
-            return;
-        }
-        imported.insert(log_key(record));
-    }
-}
-
-/// The identity of one condition in an old panic file, hashed rather than held.
-fn log_key(record: &LogEntry) -> LogKey {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    record.target.hash(&mut hasher);
-    record.message.hash(&mut hasher);
-    record.fields.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// One row per distinct condition: a document whose every page panics files one row carrying how
-/// many it was, stamped at the last.
-fn collapse(records: Vec<LogEntry>, imported: &mut HashSet<LogKey>) -> Vec<LogEntry> {
-    let mut rows: Vec<LogEntry> = Vec::new();
-    let mut seen: std::collections::HashMap<LogKey, usize> = std::collections::HashMap::new();
-    for record in records {
-        let key = log_key(&record);
-        match seen.entry(key) {
-            std::collections::hash_map::Entry::Occupied(slot) => {
-                let row = &mut rows[*slot.get()];
-                row.timestamp = record.timestamp;
-                if let Some(fields) = row.fields.as_object_mut() {
-                    let occurrences = fields
-                        .get("occurrences")
-                        .and_then(serde_json::Value::as_u64);
-                    fields.insert(
-                        "occurrences".to_string(),
-                        (occurrences.unwrap_or(1) + 1).into(),
-                    );
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                if imported.contains(&key) {
-                    continue;
-                }
-                // The index is capped: past it a repeat costs a duplicate row rather than unbounded
-                // memory.
-                if imported.len() < MAX_COLLAPSED {
-                    imported.insert(key);
-                }
-                slot.insert(rows.len());
-                rows.push(record);
-            }
-        }
-    }
-    rows
-}
-
 fn report_unreadable(offset: u64) {
     let mut reported = REPORTED_UNREADABLE.lock().unwrap_poison();
     if reported.len() >= MAX_REPORTED || !reported.insert(offset) {
@@ -724,47 +443,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(deliver(&store, root).await.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn the_old_panic_file_is_imported_once_and_left_untouched() {
-        let (store, dir) = store().await;
-        let root = dir.path();
-        let record = serde_json::json!({
-            "timestamp": "2026-01-01T00:00:00+00:00",
-            "level": "WARN",
-            "target": PANIC_TARGET,
-            "message": "old",
-            "fields": {},
-        });
-        let legacy = root.join(LEGACY_PANIC);
-        std::fs::write(&legacy, format!("{record}\n")).unwrap();
-        let claimed = root.join(format!("{LEGACY_DRAIN_PREFIX}1-0"));
-        std::fs::write(&claimed, format!("{record}\n")).unwrap();
-        deliver_after_boot(&store, root).await.unwrap();
-        assert!(legacy.exists(), "the old file stays on disk");
-        assert!(claimed.exists(), "a claimed file stays on disk");
-        let count: i64 = store
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM logs WHERE message = 'old'",
-                (),
-                |row| row.get(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(count, 1, "repeats across the old files collapse");
-        deliver_after_boot(&store, root).await.unwrap();
-        let again: i64 = store
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM logs WHERE message = 'old'",
-                (),
-                |row| row.get(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(again, 1, "imported once");
     }
 
     #[cfg(unix)]

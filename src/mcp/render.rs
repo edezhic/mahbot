@@ -249,6 +249,9 @@ pub(crate) async fn resource_contents(
 fn media_kind(mime_type: &str) -> (MediaMarkerKind, &'static str) {
     // A server may send parameters after the type.
     let mime = mime_type.split(';').next().unwrap_or_default().trim();
+    if let Some(extension) = crate::util::video_extension(mime) {
+        return (MediaMarkerKind::Video, extension);
+    }
     match mime {
         "image/png" => (MediaMarkerKind::Image, "png"),
         "image/jpeg" | "image/jpg" => (MediaMarkerKind::Image, "jpg"),
@@ -257,9 +260,6 @@ fn media_kind(mime_type: &str) -> (MediaMarkerKind, &'static str) {
         "audio/wav" | "audio/x-wav" => (MediaMarkerKind::Audio, "wav"),
         "audio/mpeg" => (MediaMarkerKind::Audio, "mp3"),
         "audio/ogg" => (MediaMarkerKind::Audio, "ogg"),
-        "video/mp4" => (MediaMarkerKind::Video, "mp4"),
-        "video/webm" => (MediaMarkerKind::Video, "webm"),
-        "video/quicktime" => (MediaMarkerKind::Video, "mov"),
         "image/svg+xml" => (MediaMarkerKind::File, "svg"),
         "application/pdf" => (MediaMarkerKind::File, "pdf"),
         "text/plain" => (MediaMarkerKind::File, "txt"),

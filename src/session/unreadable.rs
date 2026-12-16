@@ -41,11 +41,6 @@ pub(crate) struct Pending {
     pub(crate) note: String,
 }
 
-/// Whether this row is the fixed line an unreadable message left.
-pub(crate) fn is_notice(message: &crate::ChatMessage) -> bool {
-    message.role == crate::ChatRole::System && message.content == NOTICE
-}
-
 /// Queue an unreadable message for `agent_id`'s next turn; nothing is written here.
 pub(crate) fn record(agent_id: &str, person: &str, kind: &'static str) {
     let mut pending = PENDING.lock().unwrap_poison();

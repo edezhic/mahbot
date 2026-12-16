@@ -542,7 +542,7 @@ impl ConfigTool {
             GrantChange::NoUser => {
                 return Ok(format!("No user '{user}' — nothing was revoked."));
             }
-            // Likewise a name that was not granted: a legacy entry still needs a way out.
+            // Likewise a name that was not granted: the answer says nothing was revoked.
             GrantChange::Unchanged => {
                 return Ok(format!(
                     "'{tool}' is not granted to '{user}' — nothing was revoked."

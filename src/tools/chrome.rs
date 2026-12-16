@@ -1,5 +1,6 @@
 //! Chrome automation tool.
 
+use crate::chrome::actions::{ChromeAction, expected_action_shape, is_tool_action};
 use crate::chrome::contract::{
     ChromeResponse, ERROR_PAGE_PROBE_JS, EXPECT_TIMEOUT_NOTE, Reader, chrome_leftover_pipe_note,
     chrome_session_stop_command, chrome_use_warning, classify_call_failure, eval_count,
@@ -23,7 +24,6 @@ use crate::util::{UnwrapPoison, is_http_url};
 use crate::{Tool, Workspace};
 use anyhow::Context;
 use async_trait::async_trait;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
@@ -33,140 +33,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::debug;
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ChromeAction {
-    Open {
-        url: String,
-    },
-    /// Accessibility snapshot with element refs (`@e1`, …); take a fresh one before using refs.
-    Snapshot {
-        #[serde(default)]
-        interactive_only: bool,
-        #[serde(default = "true_val")]
-        compact: bool,
-        depth: Option<u32>,
-    },
-    Click {
-        selector: String,
-    },
-    /// `get text`: rendered text, except an element with none, where `textContent` adds
-    /// rendered-out script/style.
-    GetText {
-        selector: String,
-    },
-    /// The `innerText` eval, falling back to `get text` (the helper's own reader, not page-world
-    /// JS).
-    #[serde(alias = "get_innertext", alias = "innertext")]
-    GetInnerText {
-        selector: String,
-    },
-    GetUrl {},
-    /// Press a key at the current focus, e.g. after filling inputs. `selector` focuses the element
-    /// first, but only if it is focusable (input, textarea, button, …); for a non-focusable one
-    /// (e.g. `body`) the key lands wherever focus already is.
-    Press {
-        key: String,
-        #[serde(default)]
-        selector: Option<String>,
-    },
-    /// Clear the field and fill it, reading the value back to verify.
-    Fill {
-        selector: String,
-        text: String,
-    },
-    /// Appends without clearing; newlines press Enter — use fill for multiline.
-    Type {
-        selector: String,
-        text: String,
-        #[serde(default)]
-        key_events: bool,
-    },
-    Eval {
-        js: String,
-    },
-    /// Wait until a selector matches, the URL matches or text appears; bounded mahbot-side.
-    Wait {
-        #[serde(default)]
-        selector: Option<String>,
-        #[serde(default)]
-        url: Option<String>,
-        #[serde(default)]
-        text: Option<String>,
-    },
-    /// Assert a page condition with a bounded wait — PASS/FAIL.
-    Expect {
-        condition: String,
-        /// CSS selector (all but url).
-        #[serde(default)]
-        selector: Option<String>,
-        /// count comparison: == != > < >= <= (default ==).
-        #[serde(default)]
-        op: Option<String>,
-        #[serde(default)]
-        count: Option<u64>,
-        /// equals | contains | matches (default equals).
-        #[serde(default)]
-        predicate: Option<String>,
-        #[serde(default)]
-        name: Option<String>,
-        /// Expected value, or the URL pattern.
-        #[serde(default)]
-        expected: Option<String>,
-    },
-    /// An empty region is reported honestly; `limit` trims rows, `total` stays honest.
-    Extract {
-        /// A "rows" CSS selector plus one field per selector.
-        schema: Value,
-        #[serde(default)]
-        limit: Option<usize>,
-    },
-    Find {
-        /// text, role (`name` filtering the accessible name), label, placeholder/alt/title, testid,
-        /// first/last/nth (CSS selector).
-        by: String,
-        /// For `text` the substring, for `role` the role name, for `first`/`last`/`nth` a selector.
-        value: String,
-        action: String,
-        text: Option<String>,
-        /// Accessible-name filter for role finding; when it fails where the snapshot shows a match,
-        /// retry with `by: "text"` or `by: "first"` with CSS.
-        name: Option<String>,
-        exact: Option<bool>,
-        index: Option<u32>,
-    },
-    /// A PNG on disk, injected as a native image part; the path is the tool's, never the model's.
-    Screenshot {},
-    /// Attach local files to the page's file input; the answer names the absolute file each
-    /// resolved to.
-    Upload {
-        selector: String,
-        /// Local paths; a single string becomes a one-element list.
-        #[serde(deserialize_with = "one_or_many_paths")]
-        files: Vec<String>,
-    },
-}
-
-const fn true_val() -> bool {
-    true
-}
-
-fn one_or_many_paths<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        One(String),
-        Many(Vec<String>),
-    }
-    Ok(match OneOrMany::deserialize(deserializer)? {
-        OneOrMany::One(path) => vec![path],
-        OneOrMany::Many(paths) => paths,
-    })
-}
 
 /// Root session namespace of the chrome tool: `agent-tab-` keeps an agent run out of the daemon
 /// orphan sweep and inside `mahbot chrome`'s protected set, which refuses a bare `session stop`
@@ -953,8 +819,8 @@ impl ChromeTool {
             ChromeAction::GetText { selector } => {
                 Ok(vec!["get".into(), "text".into(), selector.clone()])
             }
-            ChromeAction::GetInnerText { .. } => {
-                anyhow::bail!("GetInnerText is handled in execute(), not build_args")
+            ChromeAction::GetInnertext { .. } => {
+                anyhow::bail!("GetInnertext is handled in execute(), not build_args")
             }
             ChromeAction::GetUrl { .. } => Ok(vec!["get".into(), "url".into()]),
             ChromeAction::Press { key, selector } => {
@@ -1304,7 +1170,6 @@ impl Tool for ChromeTool {
         Some(crate::tools::ImagePayload::from_compressed_meta(
             &p,
             meta,
-            None,
             crate::tools::ImagePayloadSource::Chrome,
         ))
     }
@@ -1325,7 +1190,7 @@ impl ChromeTool {
         let ActionOutput {
             output: body,
             leftover_pipes,
-        } = if let ChromeAction::GetInnerText { selector } = &action {
+        } = if let ChromeAction::GetInnertext { selector } = &action {
             let ActionOutput {
                 output,
                 leftover_pipes,
@@ -1666,8 +1531,9 @@ impl ChromeTool {
                 _ => String::new(),
             };
             anyhow::anyhow!(
-                "Invalid chrome action arguments{hint}. Expected action to be {EXPECTED_ACTION_SHAPE}. \
-                 {TAB_ARG}. Serde error: {e}"
+                "Invalid chrome action arguments{hint}. Expected action to be {}. \
+                 {TAB_ARG}. Serde error: {e}",
+                expected_action_shape()
             )
         })?;
 
@@ -2091,45 +1957,6 @@ fn with_retry_hint(error: String, retryable: Option<bool>) -> String {
     }
 }
 
-// Known chrome action names (must match `ChromeAction` serde names).
-
-const KNOWN_ACTIONS: &[&str] = &[
-    "open",
-    "snapshot",
-    "click",
-    "get_text",
-    "get_inner_text",
-    "get_innertext",
-    "innertext",
-    "get_url",
-    "press",
-    "fill",
-    "type",
-    "eval",
-    "find",
-    "screenshot",
-    "upload",
-    "wait",
-    "expect",
-    "extract",
-];
-
-const EXPECTED_ACTION_SHAPE: &str = "one of: {\"open\":{\"url\":\"https://...\"}}, \
-    {\"snapshot\":{\"interactive_only\":bool,\"compact\":bool,\"depth\":int}}, \
-    {\"click\":{\"selector\":\"...\"}}, {\"get_text\":{\"selector\":\"...\"}}, \
-    {\"get_innertext\":{\"selector\":\"...\"}}, {\"get_url\":{}}, \
-    {\"press\":{\"key\":\"...\",\"selector\":\"...\"}}, \
-    {\"fill\":{\"selector\":\"...\",\"text\":\"...\"}}, \
-    {\"type\":{\"selector\":\"...\",\"text\":\"...\",\"key_events\":bool}}, \
-    {\"eval\":{\"js\":\"...\"}}, \
-    {\"find\":{\"by\":\"text|role|label|placeholder|alt|title|testid|first|last|nth\",\
-    \"value\":\"...\",\"action\":\"click|fill|hover|check|text\"}}, \
-    {\"screenshot\":{}}, {\"upload\":{\"selector\":\"...\",\"files\":[\"...\"]}}, \
-    {\"wait\":{\"selector\":\"...\"}}, \
-    {\"expect\":{\"condition\":\"visible|hidden|present|count|text|value|attr|url\",\
-    \"selector\":\"...\",\"count\":int,\"op\":\"==\",\"predicate\":\"equals|contains|matches\",\"name\":\"...\",\"expected\":\"...\"}}, \
-    {\"extract\":{\"schema\":{...},\"limit\":int}}";
-
 /// The one statement of what `tab` is: optional; empty or missing means the default page.
 const TAB_ARG: &str = "`tab` names the page in this run's session; omit it for the default page";
 
@@ -2139,8 +1966,9 @@ const PROFILE_ARG: &str = "`profile` pins this tab to one Chrome profile";
 
 fn corrective_action_error(received: &Value) -> String {
     format!(
-        "Invalid chrome action arguments. Expected action to be {EXPECTED_ACTION_SHAPE}. {TAB_ARG}. \
-         Received: {received}"
+        "Invalid chrome action arguments. Expected action to be {}. {TAB_ARG}. \
+         Received: {received}",
+        expected_action_shape()
     )
 }
 
@@ -2150,7 +1978,7 @@ fn normalize_action(action: Value, args: &Value) -> Result<(Value, Option<String
     match action {
         Value::Object(map) if map.len() == 1 => {
             let (name, inner) = map.into_iter().next().expect("len == 1");
-            if !KNOWN_ACTIONS.contains(&name.as_str()) {
+            if !is_tool_action(&name) {
                 return Err(corrective_action_error(&json!({name: inner})));
             }
             match inner {
@@ -2186,7 +2014,7 @@ fn normalize_action(action: Value, args: &Value) -> Result<(Value, Option<String
                     Some("bare URL treated as open action".to_string()),
                 ));
             }
-            if KNOWN_ACTIONS.contains(&s) {
+            if is_tool_action(s) {
                 return build_action_from_siblings(s, args);
             }
             Err(corrective_action_error(&Value::String(s.to_string())))

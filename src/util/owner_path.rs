@@ -1,9 +1,7 @@
 //! Making the product's own tools visible in the owner's own search path.
 //!
 //! One guarded block in the file the owner's shell reads names the standard directories and nothing
-//! else; the old private tools folder is never added. A block an earlier release left elsewhere is
-//! taken out wherever it sits, but only once his own file holds a correct block — one of them may
-//! be the only thing keeping a directory on his path.
+//! else; the old private tools folder is never added.
 //!
 //! A rewrite keeps the remaining bytes, permissions and symlinks and lands atomically; on Windows
 //! the `Path` value is written as the system writes it, without expanding the references existing
@@ -209,12 +207,9 @@ fn end_sync() {
 enum Written {
     /// Nothing: it already says exactly what it must.
     Nothing,
-    /// A directory is on his search path because of this write and from nowhere else. A block
-    /// counts as having reached it even where the file it sits in is not one his shell reads
-    /// ([`read_earlier_blocks`] holds that approximation), so a directory only such a block named
-    /// is never reported here.
+    /// A directory is on his search path because of this write and from nowhere else.
     Added,
-    /// Nothing added: the write only changed the product's own earlier contribution.
+    /// Nothing added: the write only changed the product's own block.
     Removed,
 }
 
@@ -243,15 +238,13 @@ mod unix {
                 Written::Added => {
                     tracing::info!(shell = name, "{PATH_VISIBLE_MESSAGE}");
                 }
-                // The write changed only the product's own earlier block.
+                // The write changed only the product's own block.
                 Written::Removed => {
                     tracing::info!(
                         shell = name,
                         "brought the product's own block in the owner's own startup file to its \
                          current spelling, or took it out where his own files already name those \
-                         directories; by the product's own measure (a block of its own counts as \
-                         having reached his search path even where the file it sits in is not one \
-                         his shell reads) this added no directory to that path"
+                         directories; this added no directory to his search path"
                     );
                 }
             }),
@@ -269,10 +262,9 @@ mod unix {
             .map_or_else(Vec::new, |value| std::env::split_paths(&value).collect())
     }
 
-    /// Resolve today's file, read it and every other file a block may sit in, and rewrite today's
-    /// when it differs; a failure there cannot cost him a directory an earlier block alone gave.
-    /// `inherited` is the search path the daemon was started with: it tells an occurrence the
-    /// product's own block left behind from one the owner's own arrangement gives him.
+    /// Resolve today's file and rewrite it when it differs. `inherited` is the search path the
+    /// daemon was started with: it tells an occurrence the product's own block left behind from one
+    /// the owner's own arrangement gives him.
     fn run(
         shell: &str,
         home: &Path,
@@ -288,10 +280,7 @@ mod unix {
         // A missing file is an empty one; an unreadable one is as good a reason to stop here.
         let existing = read_startup_file(&target, FILE_UNREADABLE)?.unwrap_or_default();
         let regions = block_regions(&existing);
-        // The earlier blocks are read wherever they could sit; their rewrites wait for his own
-        // file.
         let mut made = vec![0; dirs.len()];
-        let strips = read_earlier_blocks(home, env, &target, dirs, &mut made);
         add_contributions(&existing, &regions, dirs, home, &mut made);
         // An entry the daemon started with is not his evidence, so it counts against the block.
         for (count, dir) in made.iter_mut().zip(dirs) {
@@ -312,13 +301,10 @@ mod unix {
         // The refusals were raised before any of this was read, so rendering cannot fail.
         let desired = render(shell, &missing, home)?;
         let Some(content) = planned_content(&existing, &regions, &desired) else {
-            strip_earlier_blocks(strips);
             return Ok(Written::Nothing);
         };
-        // Everything else waits on this write; a failure leaves the earlier blocks where they are.
         write_atomically(&target, &content)?;
-        strip_earlier_blocks(strips);
-        // A write adds only a directory his environment lacks and no earlier block named.
+        // A write adds only a directory his environment lacks and no block named.
         let added = dirs
             .iter()
             .zip(&made)
@@ -330,104 +316,8 @@ mod unix {
         })
     }
 
-    /// One earlier block, with the content the file must have once it is gone.
-    struct Strip {
-        /// The shell that file belongs to, which only says which file it is.
-        shell: &'static str,
-        path: PathBuf,
-        content: String,
-    }
-
-    /// Read every startup file that could hold an earlier block, count how many times each of
-    /// `dirs` those blocks name, and report what each must be rewritten to. Nothing is written
-    /// here: the strips are applied by [`strip_earlier_blocks`], once his own file holds its block.
-    /// Only a block the product wrote is taken out ([`block_regions`]), and every block found is
-    /// counted ([`dir_missing`]).
-    fn read_earlier_blocks(
-        home: &Path,
-        env: &OwnerEnv,
-        target: &Path,
-        dirs: &[PathBuf],
-        made: &mut [usize],
-    ) -> Vec<Strip> {
-        let mut strips = Vec::new();
-        for (file_shell, path) in candidates(env, home, target) {
-            remove_leftover_temp(&path);
-            let content = match read_startup_file(&path, FILE_WITH_AN_EARLIER_BLOCK) {
-                Ok(Some(content)) => content,
-                Ok(None) => continue,
-                Err(reason) => {
-                    record_failure(&reason);
-                    continue;
-                }
-            };
-            let regions = block_regions(&content);
-            if regions.is_empty() {
-                continue;
-            }
-            add_contributions(&content, &regions, dirs, home, made);
-            strips.push(Strip {
-                shell: file_shell,
-                path,
-                content: strip_regions(&content, &regions),
-            });
-        }
-        strips
-    }
-
-    /// Take the earlier blocks out [once his own file holds its block](run), recording the change.
-    fn strip_earlier_blocks(strips: Vec<Strip>) {
-        for Strip {
-            shell,
-            path,
-            content,
-        } in strips
-        {
-            match write_atomically(&path, &content) {
-                Ok(()) => tracing::info!(
-                    shell = shell,
-                    "removed an earlier mahbot block from another of the owner's own startup files"
-                ),
-                Err(reason) => record_failure(&reason),
-            }
-        }
-    }
-
-    /// The startup files a block may sit in besides today's: `~/.zshrc`, `~/.bashrc`, other
-    /// shells'.
-    fn candidates(env: &OwnerEnv, home: &Path, target: &Path) -> Vec<(&'static str, PathBuf)> {
-        let mut files = vec![
-            ("zsh", home.join(".zshrc")),
-            ("zsh", zsh_startup_file(home, env)),
-            ("bash", home.join(".bashrc")),
-            ("bash", login_profile_file(home)),
-            ("sh", home.join(".profile")),
-            ("fish", fish_startup_file(home, env)),
-        ];
-        if let Ok(file) = env_startup_file(env) {
-            files.push(("sh", file));
-        }
-        // Files are recognised by what they really are: a symlinked `~/.zshrc` is one file.
-        let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let mut seen: Vec<PathBuf> = vec![canonical(target)];
-        let mut kept: Vec<(&'static str, PathBuf)> = Vec::with_capacity(files.len());
-        for file in files {
-            let key = canonical(&file.1);
-            if seen.contains(&key) {
-                continue;
-            }
-            seen.push(key);
-            kept.push(file);
-        }
-        kept
-    }
-
     /// The reason a startup file that could not be read is recorded with.
     const FILE_UNREADABLE: &str = "the owner's startup file could not be read";
-
-    /// The same, for one of the other files.
-    const FILE_WITH_AN_EARLIER_BLOCK: &str =
-        "a startup file holding an earlier mahbot block could not be read";
 
     /// One startup file's content, or `None` when it does not exist.
     fn read_startup_file(path: &Path, what: &str) -> Result<Option<String>, String> {
@@ -642,11 +532,9 @@ mod unix {
         Vec::new()
     }
 
-    /// Add, for each of `counts`, how many times the product's own appends in `content` name that
+    /// Add, for each of `counts`, how many times the product's own block in `content` names that
     /// directory, compared as the platform's lookup reads one ([`same_entry`]) — absolute or as
-    /// the `$HOME/<relative>` token. The count is per directory, never per block: an earlier block
-    /// names a folder today's does not, so counting blocks would credit a directory with
-    /// occurrences it never had.
+    /// the `$HOME/<relative>` token.
     fn add_contributions(
         content: &str,
         regions: &[Range<usize>],
@@ -806,14 +694,6 @@ mod unix {
             OwnerEnv::new(vec![(OsString::from("PATH"), OsString::from(path))])
         }
 
-        /// The two halves [`run`] runs around the write, with what each file's earlier blocks gave.
-        fn sweep(home: &Path, env: &OwnerEnv, target: &Path, dirs: &[PathBuf]) -> Vec<usize> {
-            let mut made = vec![0; dirs.len()];
-            let strips = read_earlier_blocks(home, env, target, dirs, &mut made);
-            strip_earlier_blocks(strips);
-            made
-        }
-
         #[test]
         fn render_refuses_a_directory_outside_the_owners_home_and_unwritable_bytes() {
             let home = Path::new("/home/o");
@@ -917,133 +797,6 @@ mod unix {
             );
         }
 
-        #[test]
-        fn an_earlier_block_is_taken_out_of_another_shells_startup_file() {
-            let dir = TempDir::new().expect("tempdir");
-            let home = dir.path().join("home");
-            fs::create_dir_all(&home).expect("mkdir home");
-            let zshrc = home.join(".zshrc");
-            let bashrc = home.join(".bashrc");
-            let dirs = home_dirs(&home);
-            let stale = block_text(&format!(
-                "export PATH=\"$PATH:{}/.mahbot/bin:{}/.bun/bin\"",
-                home.display(),
-                home.display()
-            ));
-            fs::write(&zshrc, "export MINE=1\n").expect("write zshrc");
-            fs::write(&bashrc, format!("export A=1\n{stale}export B=2\n")).expect("write bashrc");
-            let env = OwnerEnv::new(Vec::new());
-
-            let made = sweep(&home, &env, &zshrc, &dirs);
-            assert_eq!(
-                fs::read_to_string(&bashrc).expect("read bashrc"),
-                "export A=1\nexport B=2\n"
-            );
-            assert_eq!(
-                fs::read_to_string(&zshrc).expect("read zshrc"),
-                "export MINE=1\n"
-            );
-            assert_eq!(made, vec![0, 1]);
-            assert_eq!(sweep(&home, &env, &zshrc, &dirs), vec![0, 0]);
-
-            fs::write(&bashrc, format!("export A=1\n{stale}export B=2\n")).expect("write bashrc");
-            assert_eq!(
-                sweep(&home, &env, &home.join(".bash_profile"), &dirs),
-                vec![0, 1]
-            );
-            assert_eq!(
-                fs::read_to_string(&bashrc).expect("read bashrc"),
-                "export A=1\nexport B=2\n"
-            );
-        }
-
-        #[test]
-        fn a_block_that_cannot_be_rendered_leaves_the_other_files_alone() {
-            let dir = TempDir::new().expect("tempdir");
-            let home = dir.path().join("home");
-            fs::create_dir_all(&home).expect("mkdir home");
-            let env = OwnerEnv::new(Vec::new());
-            let elsewhere = home_dirs(&dir.path().join("other"));
-            let stale = block_text("export PATH=\"$PATH:/other/.bun/bin\"");
-            fs::write(home.join(".bashrc"), format!("export B=1\n{stale}")).expect("write bashrc");
-
-            let Err(reason) = run("zsh", &home, &env, NO_INHERITED, &elsewhere) else {
-                panic!("the directories are not under this home, so nothing can be written");
-            };
-            assert!(reason.contains("not under the owner's home"), "{reason}");
-            assert!(
-                fs::read_to_string(home.join(".bashrc"))
-                    .expect("read bashrc")
-                    .contains(".bun/bin"),
-                "the earlier block is still there"
-            );
-        }
-
-        #[test]
-        fn todays_own_file_is_not_swept_as_another_shells_file() {
-            let dir = TempDir::new().expect("tempdir");
-            let home = dir.path().join("home");
-            let zdot = home.join(".config").join("zsh");
-            fs::create_dir_all(&zdot).expect("mkdir zdot");
-            let env = OwnerEnv::new(vec![(
-                OsString::from("ZDOTDIR"),
-                zdot.clone().into_os_string(),
-            )]);
-            let dirs = home_dirs(&home);
-            fs::write(
-                zdot.join(".zshrc"),
-                format!("export MINE=1\n{}", block_text(&block_body(&home))),
-            )
-            .expect("write zshrc");
-            std::os::unix::fs::symlink(zdot.join(".zshrc"), home.join(".zshrc"))
-                .expect("symlink zshrc");
-
-            let candidates = candidates(&env, &home, &zdot.join(".zshrc"));
-            assert!(
-                !candidates.contains(&("zsh", home.join(".zshrc"))),
-                "the symlinked spelling is today's own file, not another one"
-            );
-            assert_eq!(sweep(&home, &env, &zdot.join(".zshrc"), &dirs), vec![0, 0]);
-            assert!(
-                fs::read_to_string(zdot.join(".zshrc"))
-                    .expect("read zshrc")
-                    .contains("MINE"),
-                "his file is untouched"
-            );
-        }
-
-        #[test]
-        fn the_zsh_file_of_the_previous_arrangement_is_swept_even_under_zdotdir() {
-            let dir = TempDir::new().expect("tempdir");
-            let home = dir.path().join("home");
-            let zdot = dir.path().join("zdot");
-            fs::create_dir_all(&home).expect("mkdir home");
-            fs::create_dir_all(&zdot).expect("mkdir zdot");
-            let env = OwnerEnv::new(vec![(
-                OsString::from("ZDOTDIR"),
-                zdot.clone().into_os_string(),
-            )]);
-            let dirs = home_dirs(&home);
-            let stale = block_text("export PATH=\"$PATH:$HOME/.mahbot/bin\"");
-            fs::write(home.join(".zshrc"), format!("export A=1\n{stale}")).expect("write zshrc");
-            fs::write(zdot.join(".zshrc"), "export MINE=1\n").expect("write zdot zshrc");
-
-            let candidates = candidates(&env, &home, &zdot.join(".zshrc"));
-            assert!(
-                candidates.contains(&("zsh", home.join(".zshrc"))),
-                "the plain zsh file is a candidate"
-            );
-            assert_eq!(sweep(&home, &env, &zdot.join(".zshrc"), &dirs), vec![0, 0]);
-            assert_eq!(
-                fs::read_to_string(home.join(".zshrc")).expect("read zshrc"),
-                "export A=1\n"
-            );
-            assert_eq!(
-                fs::read_to_string(zdot.join(".zshrc")).expect("read zdot"),
-                "export MINE=1\n"
-            );
-        }
-
         #[cfg(unix)]
         #[test]
         fn write_atomically_preserves_the_targets_mode() {
@@ -1113,41 +866,6 @@ mod unix {
                 fs::read_to_string(&target).expect("read zshrc"),
                 "export MINE=2\n"
             );
-        }
-
-        #[cfg(unix)]
-        #[test]
-        fn a_write_that_cannot_land_leaves_the_earlier_blocks_in_place() {
-            use std::os::unix::fs::PermissionsExt as _;
-
-            let dir = TempDir::new().expect("tempdir");
-            let home = dir.path().join("home");
-            fs::create_dir_all(&home).expect("mkdir home");
-            let dirs = home_dirs(&home);
-            let stale = block_text(&format!(
-                "export PATH=\"$PATH:{}/.bun/bin\"",
-                home.display()
-            ));
-            fs::write(home.join(".zshrc"), "export MINE=1\n").expect("write zshrc");
-            fs::write(home.join(".bashrc"), format!("export B=1\n{stale}")).expect("write bashrc");
-            fs::set_permissions(&home, fs::Permissions::from_mode(0o500)).expect("chmod home");
-
-            let env = OwnerEnv::new(Vec::new());
-            assert!(
-                run("zsh", &home, &env, NO_INHERITED, &dirs).is_err(),
-                "the write cannot land"
-            );
-            let after = fs::read_to_string(home.join(".bashrc")).expect("read bashrc");
-            assert!(
-                after.contains(".bun/bin"),
-                "the earlier block is still there: {after}"
-            );
-            assert_eq!(
-                fs::read_to_string(home.join(".zshrc")).expect("read zshrc"),
-                "export MINE=1\n"
-            );
-
-            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("chmod back");
         }
 
         #[test]

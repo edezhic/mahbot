@@ -33,10 +33,6 @@ impl Tool for SearchArchivedTicketsTool {
         )
     }
 
-    fn side_effects(&self, _args: &serde_json::Value) -> bool {
-        false
-    }
-
     async fn execute(&self, _ws: &Workspace, args: serde_json::Value) -> Result<String> {
         let query = super::get_str(&args, "query")?;
         let board = crate::pipeline::board::store();
@@ -56,9 +52,7 @@ impl SearchArchivedTicketsTool {
         board: &crate::pipeline::board::BoardStore,
         top_ids: &[String],
     ) -> Result<String> {
-        let tickets = board
-            .get_tickets_by_ids(top_ids, crate::pipeline::board::LoadComments::No)
-            .await?;
+        let tickets = board.get_tickets_by_ids(top_ids).await?;
 
         let mut output = format!(
             "Search results (highest score first, {} of at most {RESULT_LIMIT}):\n",

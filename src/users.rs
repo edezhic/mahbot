@@ -251,6 +251,7 @@ impl UserStore {
 
     /// `(channel, identifier)` in that channel's own spelling. INSERT OR REPLACE, so a pair bound
     /// elsewhere is reassigned.
+    #[cfg(test)]
     pub async fn bind_channel(
         &self,
         user_name: &str,
@@ -325,7 +326,7 @@ impl UserStore {
             record: UserRecord {
                 name,
                 selected_workspace: row.get::<Option<String>>(COL_USERS_SELECTED_WORKSPACE)?,
-                granted_tools: parse_grants(row.get::<Option<String>>(COL_USERS_GRANTED_TOOLS)?),
+                granted_tools: parse_grants(row.get::<Option<String>>(COL_USERS_GRANTED_TOOLS)?)?,
                 channels,
             },
             channels_error,
@@ -400,9 +401,7 @@ impl UserStore {
     }
 
     pub(crate) async fn get_grants(&self, user_name: &str) -> Result<Vec<String>> {
-        Ok(parse_grants(
-            self.user_column("granted_tools", user_name).await?,
-        ))
+        parse_grants(self.user_column("granted_tools", user_name).await?)
     }
 
     /// Grant `tool` to `user_name`: idempotent, and never inserts a users row (a ghost user would
@@ -441,7 +440,7 @@ impl UserStore {
                 |row| -> Result<(String, Vec<String>)> {
                     Ok((
                         row.get::<String>(0)?,
-                        parse_grants(row.get::<Option<String>>(1)?),
+                        parse_grants(row.get::<Option<String>>(1)?)?,
                     ))
                 },
             )
@@ -470,7 +469,7 @@ impl UserStore {
             tx.rollback().await?;
             return Ok(GrantChange::NoUser);
         };
-        let mut grants = parse_grants(row.get::<Option<String>>(0)?);
+        let mut grants = parse_grants(row.get::<Option<String>>(0)?)?;
         if !mutate(&mut grants) {
             tx.rollback().await?;
             return Ok(GrantChange::Unchanged);
@@ -541,15 +540,17 @@ pub(crate) enum GrantChange {
     Changed,
 }
 
-/// Parse the `users.granted_tools` JSON array; NULL, empty or unparseable yields an empty list
-/// (unknown grants are no grants).
-fn parse_grants(raw: Option<String>) -> Vec<String> {
-    let mut grants = raw
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-        .unwrap_or_default();
+/// Parse the `users.granted_tools` JSON array; NULL is an account with no grants. Any stored text
+/// that does not decode as a string array is an error, never a silent empty grant set.
+fn parse_grants(raw: Option<String>) -> Result<Vec<String>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut grants: Vec<String> =
+        serde_json::from_str(&raw).context("parse users.granted_tools")?;
     grants.sort();
     grants.dedup();
-    grants
+    Ok(grants)
 }
 
 /// `field` MUST be a compile-time string literal to prevent SQL injection.
@@ -712,6 +713,20 @@ pub(crate) fn is_valid_personal_user_name(user_name: &str) -> bool {
         && !user_name.contains(['/', '\\'])
         && !matches!(user_name, "." | "..")
 }
+
+/// The product-owned top-level folder names of a personal workspace, as exact on-disk names.
+pub(crate) const GENERATED_DIR: &str = "generated";
+pub(crate) const UPLOADS_DIR: &str = "uploads";
+pub(crate) const NOTES_DIR: &str = "notes";
+pub(crate) const ARCHIVE_DIR: &str = "archive";
+/// The admin's custom-tool catalogue, closed at the top level of a workspace.
+pub(crate) const SHARED_DIR: &str = "shared";
+
+/// Top-level folders the media sweep deletes from.
+pub(crate) const SWEPT_MEDIA_DIRS: [&str; 2] = [GENERATED_DIR, UPLOADS_DIR];
+
+/// Top-level folders the product owns at the root of a personal workspace.
+pub(crate) const PRODUCT_DIRS: [&str; 4] = [GENERATED_DIR, UPLOADS_DIR, NOTES_DIR, ARCHIVE_DIR];
 
 #[must_use]
 pub fn personal_workspace_path(user_name: &str) -> PathBuf {

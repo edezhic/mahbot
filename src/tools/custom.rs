@@ -24,7 +24,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Folder holding the catalogue, inside the admin's personal workspace.
-const SHARED_DIR: &str = "shared";
+const SHARED_DIR: &str = crate::users::SHARED_DIR;
 
 /// Extensions the managed `bun` runtime executes; any other file is not a tool.
 const RUNNABLE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];

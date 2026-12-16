@@ -58,6 +58,9 @@ struct RetryState {
     backoff_minutes: i64,
     /// Signature of the history tail at the last deterministic (refusal) failure, if any.
     deterministic_signature: Option<u64>,
+    /// The exhausted entry's pending launch was already abandoned, so a later poll does not query
+    /// it again.
+    abandoned: bool,
 }
 
 impl RetryState {
@@ -67,6 +70,7 @@ impl RetryState {
             last_attempt_at: None,
             backoff_minutes: BASE_BACKOFF_MINUTES,
             deterministic_signature: None,
+            abandoned: false,
         }
     }
 }
@@ -81,6 +85,23 @@ impl DeadSessionTracker {
     fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether this entry's retries ran out and its pending launches still need abandoning.
+    fn needs_abandon(&self, agent_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_poison()
+            .get(agent_id)
+            .is_some_and(|state| state.attempt_count >= MAX_RETRIES && !state.abandoned)
+    }
+
+    /// Record that the exhausted entry's launches were fully abandoned, so a later poll does not
+    /// query them again.
+    fn mark_abandoned(&self, agent_id: &str) {
+        if let Some(state) = self.inner.lock().unwrap_poison().get_mut(agent_id) {
+            state.abandoned = true;
         }
     }
 
@@ -229,17 +250,22 @@ fn is_recovery_candidate(last_role: ChatRole, last_content: &str) -> bool {
 }
 
 /// Check all sessions for dead direct user-agent sessions and route recovery jobs.
+#[expect(clippy::too_many_lines)] // the poller's ordered candidate checks
 async fn recover_dead_sessions() -> anyhow::Result<()> {
     let now = Utc::now();
 
-    // SQL-side filtering keeps excluded sessions from being loaded. A chain step is always listed —
-    // a one-off role's `rolerun_` conversation is its step's durable record.
+    // SQL-side filtering keeps excluded sessions from being loaded. A chain step is always listed
+    // through its pending envelope — a one-off role's `rolerun_` conversation is its step's durable
+    // record.
+    let chain_targets = crate::jobs::pending_chain_targets().await?;
     let sessions = crate::session::store()
         .list_sessions_with_metadata_excluding(
             &crate::address::non_user_facing_agent_id_prefixes().collect::<Vec<&str>>(),
+            &chain_targets,
         )
         .await?;
 
+    let mut pending_worker_branches: Option<HashSet<String>> = None;
     for session in &sessions {
         let agent_id = &session.agent_id;
 
@@ -250,10 +276,42 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
             DEAD_SESSION_TRACKER.cleanup(agent_id);
             continue; // empty session — clean up any stale tracker entry
         };
+        let age = now - session.last_activity;
+        let grace = chrono::Duration::from_std(STALE_GRACE_PERIOD)
+            .expect("STALE_GRACE_PERIOD fits in chrono::Duration");
         if !is_recovery_candidate(last_role, &tail_content) {
             // An assistant reply that is not a dangling frame, or a system message, means the turn
             // completed: clean up the retry entry and the failure record.
             DEAD_SESSION_TRACKER.cleanup(agent_id);
+            // A healthy worker branch can still carry a launch whose report failed to persist at
+            // boot; retry only branches that actually have one, after the cheap checks.
+            if is_worker_branch(agent_id) && !AGENT_REGISTRY.contains(agent_id) && age >= grace {
+                if pending_worker_branches.is_none() {
+                    pending_worker_branches = Some(
+                        match crate::jobs::pending_stage_worker_branches().await {
+                            Ok(branches) => branches,
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "Dead session recovery: failed to list branches with pending worker launches"
+                                );
+                                HashSet::new()
+                            }
+                        },
+                    );
+                }
+                if pending_worker_branches
+                    .as_ref()
+                    .is_some_and(|branches| branches.contains(agent_id))
+                    && let Err(e) = crate::jobs::reconcile_stage_worker_launches(agent_id).await
+                {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        error = %e,
+                        "Dead session recovery: failed to retry a worker branch's pending launches"
+                    );
+                }
+            }
             continue;
         }
         // A deterministic failure over the SAME tail would be refused again byte for byte: skip it
@@ -277,9 +335,6 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
             continue;
         }
 
-        let age = now - session.last_activity;
-        let grace = chrono::Duration::from_std(STALE_GRACE_PERIOD)
-            .expect("STALE_GRACE_PERIOD fits in chrono::Duration");
         if age < grace {
             // Too recent — give the agent time to start.
             continue;
@@ -288,38 +343,57 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
         if crate::session::store().get_sleep_ended(agent_id).await {
             // The agent ended its turn via `sleep`: an intentional stop while waiting for input,
             // not a crash — never recover it, and reset any stale retry budget.
-            DEAD_SESSION_TRACKER.cleanup(agent_id);
+            forget_after_abandon(agent_id).await;
             continue;
         }
 
         // A branch launch stopped before it produced anything must never be auto-restarted, and
-        // does not consume budget: a later fresh launch clears the mark.
+        // does not consume budget: a later fresh launch clears the mark. Any launch record still
+        // pending under that mark is abandoned before the stop short-circuits the cycle.
         if session.launch_stopped {
-            DEAD_SESSION_TRACKER.cleanup(agent_id);
+            forget_after_abandon(agent_id).await;
             continue;
         }
 
         if !DEAD_SESSION_TRACKER.should_retry(agent_id) {
-            // Retries exhausted (the entry persists for good) or the backoff has not elapsed: skip
-            // silently.
+            // Retries exhausted: release a stage that would otherwise wait for this branch. A
+            // failed store write is retried on a later poll; a backoff wait leaves the launch
+            // pending.
+            if DEAD_SESSION_TRACKER.needs_abandon(agent_id) && forget_after_abandon(agent_id).await
+            {
+                DEAD_SESSION_TRACKER.mark_abandoned(agent_id);
+            }
             continue;
         }
 
         // Recover: retrieve the session context and validate it. Permanent data issues (missing
-        // context, invalid role) are non-recoverable — clean up and move on without consuming
-        // budget.
-        let Some(ctx) = crate::session::store().get_session_context(agent_id).await else {
-            DEAD_SESSION_TRACKER.cleanup(agent_id);
-            tracing::warn!(
-                agent_id = %agent_id,
-                "Dead session recovery: no context found \
-                 (corrupted data) — skipping permanently"
-            );
-            continue;
+        // context, invalid role) are non-recoverable — abandon what they launched, clean up and
+        // move on without consuming budget. A read fault is not a verdict: try again on a later
+        // cycle.
+        let ctx = match crate::session::store().get_session_context(agent_id).await {
+            Ok(Some(ctx)) => ctx,
+            Ok(None) => {
+                forget_after_abandon(agent_id).await;
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    "Dead session recovery: no context found \
+                     (corrupted data) — skipping permanently"
+                );
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    error = %e,
+                    "Dead session recovery: could not read the session context — retrying later"
+                );
+                DEAD_SESSION_TRACKER.record_attempt(agent_id);
+                continue;
+            }
         };
 
         let Ok(role) = ctx.role.parse::<Role>() else {
-            DEAD_SESSION_TRACKER.cleanup(agent_id);
+            forget_after_abandon(agent_id).await;
             tracing::warn!(
                 agent_id = %agent_id,
                 role = %ctx.role,
@@ -340,7 +414,7 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
         if attempt_recovery(agent_id, &ctx, role).await {
             DEAD_SESSION_TRACKER.record_attempt(agent_id);
         } else {
-            DEAD_SESSION_TRACKER.cleanup(agent_id);
+            forget_after_abandon(agent_id).await;
         }
     }
 
@@ -357,15 +431,15 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
 /// The pause guard: a paused workspace is a strict freeze, so interrupted work is never
 /// auto-resumed (unpausing re-drives it). The caller exempts only the Manager.
 async fn paused_workspace_blocks(ctx: &SessionContext) -> bool {
-    match crate::workspace::get_by_name(&ctx.workspace_name).await {
-        Ok(Some(ws)) if ws.paused => {
+    match crate::launch::paused_named(&ctx.workspace_name).await {
+        Ok(true) => {
             tracing::debug!(
                 workspace = %ctx.workspace_name,
                 "Dead session recovery: workspace paused — skipping"
             );
             true
         }
-        Ok(_) => false,
+        Ok(false) => false,
         Err(e) => {
             tracing::warn!(
                 workspace = %ctx.workspace_name,
@@ -428,28 +502,53 @@ async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> b
         "Dead session recovery: routing retry job"
     );
 
-    let job = AgentJob {
-        content: String::new(),
-        workspace_name,
-        user_name: ctx.user_name.clone(),
-        channel: ctx.channel.clone(),
-        kind: MessageKind::RecoveryRetry,
-        role,
-        // `reply_target` is not in session metadata: the recovery response is persisted to
-        // chat_history and broadcast to the GUI, but may not reach unregistered chat users.
-        reply_target: None,
-        pending_job_id: None,
-        pause_notice_id: None,
-        originating_workspace: None,
-        custom_role: launch,
-        // A recovered worker branch's asker travels on its launch above (`Launch::reply_to`), read
-        // by the report path; this field's remaining user is the Manager leg.
-        reply_to_custom: None,
-        urgent: false,
-        // A recovered turn transforms its answer exactly as the interrupted one would have.
-        extract: ctx.extract.clone(),
-        suppressed,
+    // `reply_target` is not in session metadata: the recovery response is persisted to chat_history
+    // and broadcast to the GUI, but may not reach unregistered chat users. A recovered worker
+    // branch's asker travels on its launch above (`Launch::reply_to`), read by the report path.
+    let pending_job_id = if role == Role::Worker && is_worker_branch(agent_id) {
+        let tail_pending = match crate::session::store()
+            .last_user_pending_job_id(agent_id)
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    error = %e,
+                    "Dead session recovery: could not read the branch's last launch binding — retrying later"
+                );
+                return true;
+            }
+        };
+        match crate::jobs::stage_worker_launch_ids(agent_id).await {
+            Ok(ids) => tail_pending
+                .filter(|id| ids.contains(id))
+                .or_else(|| ids.into_iter().next()),
+            Err(e) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    error = %e,
+                    "Dead session recovery: could not read the branch's pending launch — retrying later"
+                );
+                return true;
+            }
+        }
+    } else {
+        None
     };
+    let mut job = AgentJob::new(
+        String::new(),
+        workspace_name,
+        ctx.user_name.clone(),
+        ctx.channel.clone(),
+        MessageKind::RecoveryRetry,
+        role,
+    );
+    job.pending_job_id = pending_job_id;
+    job.custom_role = launch;
+    // A recovered turn transforms its answer exactly as the interrupted one would have.
+    job.extract.clone_from(&ctx.extract);
+    job.suppressed = suppressed;
 
     crate::agent::message_router::route(agent_id, job);
     true
@@ -522,16 +621,21 @@ async fn recovered_launch(
         };
     }
     if role == Role::Worker && is_worker_branch(agent_id) {
-        // The branch name is the recorded identifier, or — when that write failed — the agent id's
-        // own suffix, which is the same name.
-        let branch = ctx.custom_identifier.clone().or_else(|| {
-            crate::address::AgentAddress::parse(agent_id)
-                .and_then(|address| address.branch_name().map(str::to_string))
-        });
+        let Some(branch) = ctx.custom_identifier.clone() else {
+            tracing::warn!(
+                agent_id = %agent_id,
+                "Dead session recovery: worker branch session without a recorded branch name — skipping permanently"
+            );
+            if let Some(chain) = chain {
+                crate::tools::chain::fail(chain, "the step's conversation lost its branch name")
+                    .await;
+            }
+            return RecoveredLaunch::Refuse;
+        };
         return RecoveredLaunch::Launch(Some(Box::new(crate::Launch {
             role: Role::Worker,
             name: String::new(),
-            identifier: branch,
+            identifier: Some(branch),
             prompt: String::new(),
             tools: Vec::new(),
             agent_id: agent_id.to_string(),
@@ -554,33 +658,12 @@ enum ChainStep {
 /// Decide from the conversation's own chain record. A chain step resumes WITH its chain, so its
 /// answer is handed on instead of reaching the owner. A step the owner stopped must not run again.
 async fn recovered_chain(agent_id: &str, ctx: &SessionContext) -> ChainStep {
-    match &ctx.chain {
-        crate::launch::Stored::Ordinary => ChainStep::Resume(None),
-        crate::launch::Stored::Step(chain) if !crate::tools::chain::stopped(chain) => {
-            ChainStep::Resume(Some(chain.clone()))
+    match ctx.chain.as_deref() {
+        None => ChainStep::Resume(None),
+        Some(chain) if !crate::tools::chain::stopped(chain) => {
+            ChainStep::Resume(Some(Box::new(chain.clone())))
         }
-        crate::launch::Stored::Step(_) => {
-            retire_chain_step(agent_id).await;
-            ChainStep::Retire
-        }
-        crate::launch::Stored::Unreadable(_) => {
-            // The address itself is what could not be read, so the failure names the conversation's
-            // own kind: a role when it has a role name, a worker branch otherwise.
-            let step = match ctx.custom_role.as_deref() {
-                Some(name) => crate::launch::Step {
-                    addressee: crate::tools::send::Addressee::Role,
-                    place: None,
-                    branch: ctx.custom_identifier.clone(),
-                    name: Some(name.to_string()),
-                    extract: None,
-                },
-                None => crate::launch::Step {
-                    branch: ctx.custom_identifier.clone(),
-                    ..crate::launch::Step::worker()
-                },
-            };
-            crate::tools::chain::abandon_unreadable(&ctx.chain, &step, &ctx.workspace_name, None)
-                .await;
+        Some(_) => {
             retire_chain_step(agent_id).await;
             ChainStep::Retire
         }
@@ -605,10 +688,106 @@ fn is_worker_branch(agent_id: &str) -> bool {
         .is_some_and(|address| address.branch_name().is_some())
 }
 
+/// Abandon a recovered worker branch's kept launch records; other conversations have none.
+async fn abandon_stage_worker_launches(agent_id: &str) -> bool {
+    if !is_worker_branch(agent_id) {
+        return true;
+    }
+    crate::jobs::abandon_stage_worker_launch(agent_id).await
+}
+
+/// Abandon what a permanently un-recoverable branch launched and forget its tracker entry once the
+/// abandon really succeeded; a failed store write is retried on a later poll.
+async fn forget_after_abandon(agent_id: &str) -> bool {
+    if abandon_stage_worker_launches(agent_id).await {
+        DEAD_SESSION_TRACKER.cleanup(agent_id);
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::BatchMetadata;
     use super::*;
+
+    /// A recovered stage-dispatched worker keeps the pending launch record boot replay kept: its
+    /// report is queued under that record and settles it when the stage consumes it.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn a_recovered_stage_worker_reports_under_its_kept_launch() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let suffix = crate::generate_suffix();
+        let ws = crate::util::test::create_test_workspace(
+            &crate::util::test::test_root()
+                .join("recovered_stage_worker")
+                .to_string_lossy(),
+            &format!("recovered_stage_worker_ws_{suffix}"),
+        )
+        .await;
+        let stage_id = crate::address::AgentAddress::ticket(
+            format!("recovered_{suffix}"),
+            Role::Engineer.as_str(),
+        )
+        .id();
+        let asker = crate::util::test::stage_asker(&stage_id, &ws.name);
+        let branch =
+            crate::address::AgentAddress::worker_branch(format!("recovered_{suffix}")).id();
+        let content = "the stage's task";
+        let job = crate::util::test::worker_launch_job(
+            content,
+            &ws.name,
+            &branch,
+            &format!("recovered_{suffix}"),
+            Some(asker.clone()),
+        );
+        let launch_id = format!("stage_worker_launch_{suffix}");
+        conn.execute(
+            crate::jobs::PENDING_JOB_INSERT_SQL,
+            crate::jobs::pending_job_params(&launch_id, &job, None, &crate::db::now())
+                .expect("encode the worker launch"),
+        )
+        .await
+        .expect("seed the worker launch");
+        crate::util::test::seed_session_row_with_identity(
+            conn,
+            &branch,
+            "user",
+            content,
+            Some("turn_recovered"),
+            Some(&launch_id),
+        )
+        .await;
+
+        let ctx = SessionContext {
+            channel: "gui".to_string(),
+            user_name: crate::users::ADMIN_USER_NAME.to_string(),
+            workspace_name: ws.name.clone(),
+            role: Role::Worker.as_str().to_string(),
+            custom_role: None,
+            custom_identifier: Some(format!("recovered_{suffix}")),
+            reply_to: Some(asker),
+            chain: None,
+            extract: None,
+        };
+        let mut rx = crate::agent::message_router::register_agent(&branch);
+        assert!(
+            attempt_recovery(&branch, &ctx, Role::Worker).await,
+            "a stage worker branch is recoverable"
+        );
+        let retry = rx.try_recv().expect("the retry job is routed");
+        assert_eq!(
+            retry.pending_job_id.as_deref(),
+            Some(launch_id.as_str()),
+            "the recovered turn reports and settles under the kept launch"
+        );
+        crate::agent::message_router::unregister_agent(&branch);
+        crate::jobs::delete_pending_job(conn, &launch_id)
+            .await
+            .expect("clean up the kept launch");
+    }
 
     /// A handover the caller asked to deliver nowhere keeps that choice across recovery: the
     /// retried turn delivers nothing either.
@@ -647,7 +826,7 @@ mod tests {
             custom_role: None,
             custom_identifier: Some("quiet".to_string()),
             reply_to: None,
-            chain: crate::launch::Stored::Ordinary,
+            chain: None,
             extract: None,
         };
         let mut rx = crate::agent::message_router::register_agent(&branch);
@@ -692,9 +871,18 @@ mod tests {
             suppressed: false,
         };
         crate::session::store()
-            .set_branch(&branch, None, Some("stopped"), None, Some(&chain), None)
+            .set_branch(&branch, None, Some("stopped"), None, None)
             .await
-            .expect("the conversation records the chain it is a step of");
+            .expect("the conversation records its branch");
+        let mut job =
+            crate::util::test::worker_launch_job("the step", &workspace, &branch, "stopped", None);
+        job.custom_role.as_mut().unwrap().chain = Some(Box::new(chain.clone()));
+        crate::agent::message_router::persist_pending(
+            &job,
+            crate::launch::record_id(&chain.id, chain.step),
+        )
+        .await
+        .expect("the conversation's chain step envelope");
         let ctx = SessionContext {
             channel: "gui".to_string(),
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
@@ -703,7 +891,7 @@ mod tests {
             custom_role: None,
             custom_identifier: Some("stopped".to_string()),
             reply_to: None,
-            chain: crate::launch::Stored::Step(Box::new(chain.clone())),
+            chain: Some(Box::new(chain.clone())),
             extract: None,
         };
         crate::tools::chain::stop(&chain.id)
@@ -848,40 +1036,36 @@ mod tests {
         .await
         .unwrap();
 
-        let _drain = crate::util::test::DrainGuard::begin();
-        let res = crate::agent::CURRENT_TOOL_AGENT_ID
-            .scope(Some(agent_id.to_string()), async {
-                crate::tools::SyncDurableCore::Worker
-                    .run_sync_dispatch(ws, "do the work", crate::Role::Engineer)
-                    .await
-            })
-            .await;
-        crate::shutdown::drain_clear();
-        let err = res.expect_err("drain must cut the sync worker dispatch");
-        assert!(
-            err.downcast_ref::<crate::tools::CallSuspended>().is_some(),
-            "CallSuspended carrier expected: {err:#}"
-        );
-
-        let jobs = conn
-            .query(
-                &format!(
-                    "SELECT id, status, caller_agent_id FROM jobs WHERE caller_agent_id = ?1 AND \
-                     kind = '{}'",
-                    crate::jobs::IMPLEMENT_KIND
-                ),
-                crate::db::params![agent_id],
-            )
-            .await
-            .unwrap();
-        assert_eq!(jobs.len(), 1, "one launched worker job");
-        assert_eq!(jobs[0].get::<String>(1).unwrap(), "launched");
-        assert_eq!(
-            jobs[0].get::<String>(2).unwrap(),
-            agent_id,
-            "job is caller-owned by the session pin"
-        );
-        let job_id = jobs[0].get::<String>(0).unwrap();
+        let job_id = format!("dangling_worker_{}", crate::generate_suffix());
+        let worker = format!("dangling_worker_slot_{}", crate::generate_suffix());
+        crate::jobs::spawn_job(
+            conn,
+            &job_id,
+            "do the work",
+            &ws.name,
+            "e2e_user",
+            "gui",
+            crate::Role::Engineer,
+            &[crate::jobs::NewAgent {
+                agent_id: worker,
+                kind: crate::jobs::AgentKind::Turn,
+                idx: Some(0),
+                task: "do the work".to_string(),
+            }],
+            &crate::jobs::SpawnChild::Analyze,
+            crate::jobs::Dispatch {
+                dispatcher: Some(agent_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "UPDATE jobs SET kind = ?2 WHERE id = ?1",
+            crate::db::params![job_id.clone(), crate::jobs::TURN_KIND],
+        )
+        .await
+        .unwrap();
         let session_rows = conn
             .query(
                 "SELECT role FROM sessions WHERE agent_id = ?1 ORDER BY id",
@@ -916,111 +1100,6 @@ mod tests {
         job_id
     }
 
-    /// Full poller e2e: a dangling worker frame is classified as a candidate, the re-run routes a
-    /// RecoveryRetry, `complete_pending_tool_calls` resumes the job LLM-free, and only then does
-    /// the round call the model — exactly once.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)] // serializes the process-global fake provider (providers::PROVIDER) + shutdown drain flag
-    async fn recovery_resumes_dangling_durable_job_end_to_end() {
-        // The shared management store is reset by other tests; hold it for the whole recovery so
-        // the poller is never starved of the rows this test seeded.
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        let fake = std::sync::Arc::new(
-            crate::util::test::FakeProvider::new()
-                .ok("Recovery round: analysis resumed and complete."),
-        );
-        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
-        crate::util::test::init_management_test_stores().await;
-        let _ = crate::channels::CHANNEL_REGISTRY.set(crate::channels::ChannelRegistry::default());
-        let ws = crate::util::test::create_test_workspace(
-            "/tmp/dead_session_e2e_ws",
-            "dead_session_e2e_ws",
-        )
-        .await;
-        let agent_id = format!("e2e_user_{}_engineer", ws.name);
-        let conn = &crate::session::store().conn;
-        let job_id = seed_dangling_durable_session(&agent_id, &ws).await;
-
-        // Recover: classify the dangling-frame session, route a RecoveryRetry.
-        recover_dead_sessions().await.unwrap();
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        loop {
-            let jobs = conn
-                .query(
-                    "SELECT id FROM jobs WHERE id = ?1",
-                    crate::db::params![job_id.clone()],
-                )
-                .await
-                .unwrap();
-            let tail = crate::session::store()
-                .get_last_message_tail(&agent_id)
-                .await;
-            let tail_role = tail.as_ref().map(|(role, _)| *role);
-            let tail_has_reply = tail
-                .as_ref()
-                .is_some_and(|(_, content)| content.contains("Recovery round"));
-            if jobs.is_empty() && tail_role == Some(crate::ChatRole::Assistant) && tail_has_reply {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "recovery did not complete within 60s: jobs={jobs:?} \
-                 tail_role={tail_role:?} tail_has_reply={tail_has_reply}",
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-
-        let last2 = conn
-            .query(
-                "SELECT role, content FROM sessions WHERE agent_id = ?1 ORDER BY id DESC LIMIT 2",
-                crate::db::params![agent_id.as_str()],
-            )
-            .await
-            .unwrap();
-        assert_eq!(last2.len(), 2, "tail has tool-result + reply: {last2:?}");
-        let reply_row = &last2[0];
-        let tool_row = &last2[1];
-        assert_eq!(tool_row.get::<String>(0).unwrap(), "tool");
-        let payload: crate::ToolResultPayload =
-            serde_json::from_str(&tool_row.get::<String>(1).unwrap()).unwrap();
-        assert_eq!(payload.tool_call_id, "call_worker_e2e");
-        assert!(
-            payload.content.contains("WORKER_RAW"),
-            "checkpointed outcome recorded: {}",
-            payload.content
-        );
-        assert!(
-            reply_row
-                .get::<String>(1)
-                .unwrap()
-                .contains("Recovery round"),
-            "recovery round reply persisted"
-        );
-        // The durable resume sub-phase is LLM-free and the recovery round calls the model once. The
-        // fake is the process's, so the count is taken over the requests carrying THIS round's
-        // checkpoint: a task another test leaked into the runtime is not this round's call.
-        let ours = fake
-            .request_messages
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|messages| messages.contains("WORKER_RAW"))
-            .count();
-        assert_eq!(
-            ours, 1,
-            "durable resume sub-phase was LLM-free; the recovery round called the model once"
-        );
-        let pending_jobs = conn
-            .query(
-                "SELECT id FROM pending_jobs WHERE id = ?1",
-                crate::db::params![job_id.clone()],
-            )
-            .await
-            .unwrap();
-        assert!(pending_jobs.is_empty(), "no envelope pending after resume");
-    }
-
     /// A live agent blocks recovery at the registry gate: the job is NOT resumed and no attempt is
     /// recorded.
     #[tokio::test]
@@ -1040,8 +1119,7 @@ mod tests {
             &agent_id,
             crate::Role::Engineer,
             &ws,
-            None,
-            None,
+            crate::work_unit::WorkUnit::Turn,
         );
 
         recover_dead_sessions().await.unwrap();

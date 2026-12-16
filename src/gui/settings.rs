@@ -5,10 +5,13 @@ use crate::Workspace;
 use crate::audio::output::Unplayable;
 use crate::config::CONFIG_KEY_VOICE_ENABLED;
 use crate::config::{
-    CONFIG, CONFIG_KEY_AUTOUPDATE, CONFIG_KEY_DEEPSEEK_KEY, CONFIG_KEY_EXA_KEY,
-    CONFIG_KEY_MANAGER_MODEL, CONFIG_KEY_PROVIDER_ENDPOINT, CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
-    CONFIG_KEY_PROVIDER_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN, CONFIG_KEY_TTS_ENABLED,
-    CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_WORKER_MODEL, ConfigData, ModelRouting,
+    CONFIG, CONFIG_FIELD_AUTOUPDATE, CONFIG_FIELD_IMAGE_GEN_MODELS, CONFIG_FIELD_PROVIDER_ENDPOINT,
+    CONFIG_FIELD_PROVIDER_ENDPOINT_KEY, CONFIG_FIELD_VIDEO_MODELS,
+    CONFIG_FIELD_WEB_SEARCH_PROVIDER, CONFIG_KEY_AUTOUPDATE, CONFIG_KEY_DEEPSEEK_KEY,
+    CONFIG_KEY_EXA_KEY, CONFIG_KEY_MANAGER_MODEL, CONFIG_KEY_PROVIDER_ENDPOINT,
+    CONFIG_KEY_PROVIDER_ENDPOINT_KEY, CONFIG_KEY_PROVIDER_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN,
+    CONFIG_KEY_TTS_ENABLED, CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_WORKER_MODEL, ConfigData,
+    ModelRouting,
 };
 use crate::custom_role::{CustomRole, CustomRoleBehavior};
 use crate::settings::routing_slots;
@@ -425,13 +428,6 @@ const TEXT_INPUT_KEYS: &[&str] = &[
 ];
 
 const IMMEDIATE_KEYS: &[&str] = &[CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_AUTOUPDATE];
-
-const CONFIG_FIELD_PROVIDER_ENDPOINT: &str = "config:provider_endpoint";
-const CONFIG_FIELD_PROVIDER_ENDPOINT_KEY: &str = "config:provider_endpoint_key";
-const CONFIG_FIELD_WEB_SEARCH_PROVIDER: &str = "config:web_search_provider";
-const CONFIG_FIELD_IMAGE_GEN_MODELS: &str = "config:image_gen_models";
-const CONFIG_FIELD_VIDEO_MODELS: &str = "config:video_models";
-const CONFIG_FIELD_AUTOUPDATE: &str = "config:autoupdate";
 
 fn routing_order_of(config: &ConfigData, model: &str) -> Option<String> {
     config
@@ -2934,7 +2930,8 @@ impl SettingsState {
         )
     }
 
-    // Field ids are always `config:<key>`, derived from the `CONFIG_KEY_*` const.
+    // Field ids are always `config:<key>`, derived from the `CONFIG_FIELD_*`/`CONFIG_KEY_*`
+    // constants.
 
     fn config_text_field<'a>(
         &'a self,

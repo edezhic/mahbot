@@ -117,19 +117,8 @@ async fn apply_change(
         return Ok(false);
     }
     let ticket_id = event.ticket_id().unwrap_or_default();
-    // A retired stage name left in a pending CDC image by an older build: drop the row rather than
-    // retry forever — the parse never succeeds and the drainer leaves a failed row un-pruned,
-    // stalling the whole ticket transport.
-    let (Ok(source), Ok(target)) = (before.parse::<TicketPhase>(), after.parse::<TicketPhase>())
-    else {
-        tracing::warn!(
-            ticket = %ticket_id,
-            before = %before,
-            after = %after,
-            "ticket chronicle: unreadable phase pair — skipping the hop",
-        );
-        return Ok(false);
-    };
+    let source: TicketPhase = before.parse()?;
+    let target: TicketPhase = after.parse()?;
     let workspace = event
         .after
         .as_ref()
@@ -341,12 +330,7 @@ mod tests {
         let ticket_id =
             crate::util::test::make_ticket(board, &ws, "CDC ticket", TicketPhase::Backlog).await;
         board
-            .transition_to(
-                &ticket_id,
-                Some(TicketPhase::Backlog),
-                TicketPhase::Analysis,
-                "pipeline",
-            )
+            .transition_to(&ticket_id, TicketPhase::Analysis, "pipeline")
             .await
             .unwrap();
 
@@ -393,39 +377,6 @@ mod tests {
         assert_eq!(
             count, 2,
             "both transitions materialize one chronicle row each"
-        );
-
-        // An unreadable phase string must neither materialize a hop nor wedge the drainer: skipped
-        // AND pruned, so the next readable hop still lands.
-        for phase in ["in_review", TicketPhase::Cancelled.as_ref()] {
-            board
-                .conn
-                .execute(
-                    "UPDATE tickets SET phase = ?1 WHERE id = ?2",
-                    crate::db::params![phase, ticket_id.as_str()],
-                )
-                .await
-                .unwrap();
-        }
-        board
-            .conn
-            .execute(
-                "UPDATE tickets SET phase = ?1 WHERE id = ?2",
-                crate::db::params![TicketPhase::Done.as_ref(), ticket_id.as_str()],
-            )
-            .await
-            .unwrap();
-        for _ in 0..20 {
-            crate::db::cdc::drain_once(&board.conn).await.unwrap();
-            count = chronicle_rows_for(board, &ticket_id).await;
-            if count >= 3 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            count, 3,
-            "unreadable phase pairs are skipped and pruned without wedging the drainer"
         );
 
         let block = drain(ws.name.as_str()).await;

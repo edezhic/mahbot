@@ -26,39 +26,27 @@ enum Step {
 #[expect(clippy::struct_excessive_bools)]
 pub(super) struct Journal {
     /// The side the bot was on when the switch was requested, recorded rather than inferred.
-    #[serde(default)]
     pub(super) from: String,
     pub(super) target: String,
     /// The cloud `logOut` request was issued; its answer may have been lost with the process.
-    #[serde(default)]
     pub(super) cloud_logout_started: bool,
     /// The bot has left the cloud. Never repeat the cloud `logOut` — a stray cloud call re-logs the
     /// bot in and splits its updates.
-    #[serde(default)]
     pub(super) cloud_logged_out: bool,
-    #[serde(default)]
     pub(super) local_left: bool,
     /// The intake record was cleared, so a failed purge is retried instead of leaving ids that
     /// would swallow the next server's events.
-    #[serde(default)]
     pub(super) intake_cleared: bool,
-    #[serde(default)]
     pub(super) blocked: Option<String>,
     /// The fingerprint a rejection was about: a retry with the same pair cannot succeed.
-    #[serde(default)]
     pub(super) blocked_credentials: Option<String>,
-    #[serde(default)]
     pub(super) notice_sent: bool,
     /// The completion message, kept until it reaches the owner.
-    #[serde(default)]
     pub(super) notice: Option<String>,
     /// The completion message needs no further attempt; recorded before the journal is cleared.
-    #[serde(default)]
     pub(super) notice_settled: bool,
     /// Delivery attempts for [`Self::notice`]: an unreachable owner chat must not retry forever.
-    #[serde(default)]
     pub(super) notice_attempts: u32,
-    #[serde(default)]
     pub(super) attempts: u32,
 }
 
@@ -598,7 +586,7 @@ async fn finish_notice(journal: &mut Journal) {
         tracing::warn!(error = %e, "Telegram: the switch journal could not be cleared");
     }
     // The journal is what the interface reads the switch from, so the redraw follows its removal.
-    crate::runtime_events::publish(crate::runtime_events::RuntimeEvent::TelegramLocal);
+    crate::runtime_events::publish();
 }
 
 #[cfg(test)]

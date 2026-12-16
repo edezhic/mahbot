@@ -1,6 +1,5 @@
-//! Process start-up: the store bring-up sequence ([`open_stores`]), the retirement of superseded
-//! per-user data under the storage root, and the diagnostics emitted before tracing exists —
-//! buffered for replay into the logs store (the GUI boot log), and filed in
+//! Process start-up: the store bring-up sequence ([`open_stores`]) and the diagnostics emitted
+//! before tracing exists — buffered for replay into the logs store (the GUI boot log), and filed in
 //! `<storage root>/trace.log` too, once per condition: [`crate::trace`] captures the service's own
 //! standard error, so a detached launch, a launch with no streams and the update hand-off all land
 //! in that one file.
@@ -16,14 +15,6 @@ use crate::util::UnwrapPoison;
 static PRE_TRACING_DIAGNOSTICS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static TRACING_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-/// Remove the document kit directory an earlier build materialized.
-pub fn reclaim_retired_document_kit() {
-    let Some(root) = crate::config::storage_root() else {
-        return;
-    };
-    let _ = std::fs::remove_dir_all(root.join("mahbot-document-kit"));
-}
 
 /// Record a boot-time diagnostic: standard error now, logs store after tracing.
 pub(crate) fn boot_diagnostic(message: String) {
@@ -111,10 +102,6 @@ pub async fn open_stores() -> anyhow::Result<Arc<crate::logs::LogStore>> {
         .map_err(|e| record_startup_failure("agent::message_router::init_global", e))?;
     crate::audio::voice::init_global()
         .map_err(|e| record_startup_failure("audio::voice::init_global", e))?;
-    // Dead weight: delete it off the boot path; a failure only leaves it there.
-    drop(tokio::task::spawn_blocking(
-        crate::audio::remove_retired_models,
-    ));
     crate::db::init_all_stores()
         .await
         .map_err(|e| record_bring_up_failure(&root, "core", e))?;

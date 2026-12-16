@@ -611,16 +611,9 @@ pub(crate) async fn run_grouping_repair(
     purpose: &'static str,
     mut request: ChatRequest,
     items_by_agent: &[Vec<String>],
-    parent: Option<crate::agent::registry::ParentKey>,
-    parent_label: Option<String>,
+    work: Option<crate::work_unit::WorkUnit>,
 ) -> RepairOutcome {
-    let _call = crate::agent::registry::NON_AGENT_CALLS.register(
-        purpose,
-        &ws.name,
-        parent,
-        false,
-        parent_label,
-    );
+    let _call = crate::agent::registry::NON_AGENT_CALLS.register(purpose, &ws.name, work, false);
     crate::prompt::prepend_general_context(&mut request.messages, ws).await;
     let policy = RetryPolicy::synthesis();
     let mut loop_state = RetryLoop::new_scoped(&policy, &request);

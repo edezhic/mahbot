@@ -182,10 +182,10 @@ pub mod temp;
 pub(crate) mod user_activity;
 
 // The cancel behind a research round, confined to the caller's own runs.
-pub(crate) mod analyze_cancel;
 // Stopping a research run on request, and settling runs cancelled earlier.
-pub(crate) mod research_cancel;
+pub(crate) mod cancel;
 // The single release point for a research run's folders, archive and command dump.
+pub mod media_sweep;
 pub mod research_cleanup;
 
 // Shared helpers: HTTP and TLS, locking, paths, managed binaries, media markers, fixtures.
@@ -254,15 +254,16 @@ impl DiagnosticsCommands {
     /// Ordered iterator of (label, command) pairs; `None` entries are undiscovered and skipped.
     #[must_use]
     pub fn commands(&self) -> [(&'static str, Option<&str>); Self::COMMAND_COUNT] {
-        [
-            ("format", self.format.as_deref()),
-            ("format-check", self.format_check.as_deref()),
-            ("lint-fix", self.lint_fix.as_deref()),
-            ("lint", self.lint.as_deref()),
-            ("type-check", self.type_check.as_deref()),
-            ("build", self.build.as_deref()),
-            (Self::UNIT_TEST_LABEL, self.unit_test.as_deref()),
-        ]
+        let commands = [
+            self.format.as_deref(),
+            self.format_check.as_deref(),
+            self.lint_fix.as_deref(),
+            self.lint.as_deref(),
+            self.type_check.as_deref(),
+            self.build.as_deref(),
+            self.unit_test.as_deref(),
+        ];
+        std::array::from_fn(|i| (Self::COMMAND_LABELS[i], commands[i]))
     }
 
     /// Build from an array of edit buffers (same ordering as [`Self::commands`]); empty strings
@@ -517,11 +518,9 @@ pub enum Role {
 #[serde(deny_unknown_fields)]
 pub struct Launch {
     /// `custom` for an administrator-defined role, `worker` for a worker branch.
-    #[serde(default = "Launch::custom_role_default")]
     pub role: Role,
     pub name: String,
     /// The branch this launch continues; `None` for the record's default branch or a one-off run.
-    #[serde(default)]
     pub identifier: Option<String>,
     /// The authorial prompt text, taken at launch; empty for a worker branch.
     pub prompt: String,
@@ -533,7 +532,6 @@ pub struct Launch {
     pub agent_id: String,
     /// The conversation that asked for this work, so the report returns there instead of the
     /// admin's Assistant. Boxed because the asker itself holds a [`crate::Launch`].
-    #[serde(default)]
     pub reply_to: Option<Box<crate::agent::message_router::Asker>>,
     /// The chain this launch is a step of: the remaining steps and the final recipient, so a
     /// restart resumes it. `None` for an ordinary launch.
@@ -543,13 +541,6 @@ pub struct Launch {
     /// `session_metadata.extract`, so a resumed turn still knows what was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract: Option<crate::extract::Extract>,
-}
-
-impl Launch {
-    /// Envelopes stored before the `role` field existed can only be custom-role launches.
-    fn custom_role_default() -> Role {
-        Role::Custom
-    }
 }
 
 impl Role {
@@ -942,14 +933,6 @@ pub trait Tool: Send + Sync {
         }
     }
 
-    /// Whether this call's side effects would conflict with parallel execution. `true` by default;
-    /// `false` only when a sibling can neither change what this call observes nor target what it
-    /// writes. The arguments are the call's, so one tool can be read-only in some actions and a
-    /// writer in others.
-    fn side_effects(&self, _args: &serde_json::Value) -> bool {
-        true
-    }
-
     /// Whether a SUCCESSFUL execution ends the run after the current tool round (the `sleep` tool).
     fn ends_turn_on_success(&self) -> bool {
         false
@@ -1064,6 +1047,12 @@ pub(crate) enum ChatRole {
 pub(crate) struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
+    /// Identifies the turn this message was persisted in; shared by every row of one turn.
+    #[serde(default, skip_serializing)]
+    pub turn_id: Option<String>,
+    /// The pending envelope row that produced this message, when one did.
+    #[serde(default, skip_serializing)]
+    pub pending_job_id: Option<String>,
 }
 
 impl ChatMessage {
@@ -1072,6 +1061,8 @@ impl ChatMessage {
         Self {
             role: ChatRole::System,
             content: content.into(),
+            turn_id: None,
+            pending_job_id: None,
         }
     }
 
@@ -1080,6 +1071,8 @@ impl ChatMessage {
         Self {
             role: ChatRole::User,
             content: content.into(),
+            turn_id: None,
+            pending_job_id: None,
         }
     }
 
@@ -1088,6 +1081,8 @@ impl ChatMessage {
         Self {
             role: ChatRole::Assistant,
             content: content.into(),
+            turn_id: None,
+            pending_job_id: None,
         }
     }
 
@@ -1101,6 +1096,8 @@ impl ChatMessage {
             role: ChatRole::Tool,
             content: serde_json::to_string(&payload)
                 .expect("ToolResultPayload is always serializable"),
+            turn_id: None,
+            pending_job_id: None,
         }
     }
 }

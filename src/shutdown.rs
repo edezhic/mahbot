@@ -75,6 +75,7 @@ pub fn force_cancel() {
 }
 
 /// Production never clears it (drains are one-way); tests restore isolation with it.
+#[cfg(test)]
 pub fn drain_clear() {
     drain_sender().send_replace(false);
 }
@@ -82,11 +83,6 @@ pub fn drain_clear() {
 #[must_use]
 pub fn shutdown_token() -> CancellationToken {
     global_shutdown().clone()
-}
-
-/// Fires the global token, ending the drain window; starts no drain (see [`drain_begin`]).
-pub fn shutdown() {
-    global_shutdown().cancel();
 }
 
 /// Error returned by [`race_shutdown`] when the token fires.
@@ -128,7 +124,7 @@ pub(crate) async fn drain_wait() {
     let mut rx = drain_receiver();
     while !*rx.borrow_and_update() {
         if rx.changed().await.is_err() {
-            return; // sender is a process-lifetime static — unreachable
+            return;
         }
     }
 }

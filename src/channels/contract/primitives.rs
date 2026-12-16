@@ -70,11 +70,48 @@ pub fn name_stem(name: &str) -> &str {
 }
 
 /// `.ts` and `.mts` are deliberately absent: they are source files here, and a read must not pay a
-/// probe.
-const VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "m4v", "mov", "mkv", "avi", "webm", "flv", "wmv", "mpg", "mpeg", "ogv", "3gp", "3g2",
-    "vob", "rm", "rmvb", "asf", "f4v", "divx", "m2ts",
+/// probe. Each extension's MIME type lives beside it so a declared type and a container agree.
+const VIDEO_TYPES: &[(&str, &str)] = &[
+    ("mp4", "video/mp4"),
+    ("m4v", "video/x-m4v"),
+    ("mov", "video/quicktime"),
+    ("mkv", "video/x-matroska"),
+    ("avi", "video/x-msvideo"),
+    ("webm", "video/webm"),
+    ("flv", "video/x-flv"),
+    ("wmv", "video/x-ms-wmv"),
+    ("mpg", "video/mpeg"),
+    ("mpeg", "video/mpeg"),
+    ("ogv", "video/ogg"),
+    ("3gp", "video/3gpp"),
+    ("3g2", "video/3gpp2"),
+    ("vob", "video/dvd"),
+    ("rm", "application/vnd.rn-realmedia"),
+    ("rmvb", "application/vnd.rn-realmedia-vbr"),
+    ("asf", "video/x-ms-asf"),
+    ("f4v", "video/x-f4v"),
+    ("divx", "video/divx"),
+    ("m2ts", "video/mp2t"),
 ];
+
+/// The MIME type for a video extension, or `None` when the extension names no known video.
+#[must_use]
+pub fn video_mime_type(extension: &str) -> Option<&'static str> {
+    VIDEO_TYPES
+        .iter()
+        .find(|(ext, _)| *ext == extension)
+        .map(|(_, mime)| *mime)
+}
+
+/// The extension for a video MIME type (parameters ignored), or `None` when it names no known video.
+#[must_use]
+pub fn video_extension(mime_type: &str) -> Option<&'static str> {
+    let mime = mime_type.split(';').next().unwrap_or_default().trim();
+    VIDEO_TYPES
+        .iter()
+        .find(|(_, known)| *known == mime)
+        .map(|(ext, _)| *ext)
+}
 
 /// PNG/JPEG/WebP are the only codecs decoded locally, so gif and bmp are not delivery pictures.
 pub const DELIVERABLE_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
@@ -96,7 +133,7 @@ pub fn has_extension(path: &Path, table: &[&str]) -> bool {
 
 #[must_use]
 pub fn is_video_extension(path: &Path) -> bool {
-    has_extension(path, VIDEO_EXTENSIONS)
+    extension_of(path).is_some_and(|ext| video_mime_type(&ext).is_some())
 }
 
 #[must_use]

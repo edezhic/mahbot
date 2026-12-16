@@ -561,12 +561,12 @@ impl HomeState {
 
     /// Snapshot the composer (text + reply) into the draft store and schedule a debounced persist;
     /// the in-memory mutation is synchronous, so the draft is always current.
-    fn capture_draft(&mut self, delay_ms: u64) -> Task<HomeMessage> {
+    fn capture_draft(&mut self) -> Task<HomeMessage> {
         let text = self.editor_content.text();
         let reply = self.pending_reply.clone();
         self.drafts.set(text, reply);
         self.draft_save
-            .trigger(delay_ms)
+            .trigger(DRAFT_SETTLE_MS)
             .map(|generation| HomeMessage::DraftSaveSettled { generation })
     }
 
@@ -1017,7 +1017,7 @@ impl HomeState {
                         action,
                     );
                     if changes_text {
-                        self.capture_draft(DRAFT_SETTLE_MS)
+                        self.capture_draft()
                     } else {
                         Task::none()
                     }
@@ -1128,7 +1128,7 @@ impl HomeState {
                 self.history_gen = self.history_gen.wrapping_add(1);
                 // A deliberate clear shows the reset conversation from its bottom.
                 self.auto_scroll_enabled = true;
-                let draft = self.capture_draft(DRAFT_SETTLE_MS);
+                let draft = self.capture_draft();
                 let sender = crate::users::ADMIN_USER_NAME.to_string();
                 let clear_task = Task::perform(
                     async move {
@@ -1196,7 +1196,7 @@ impl HomeState {
                     agent_role.as_deref(),
                     &content,
                 ));
-                let draft = self.capture_draft(DRAFT_SETTLE_MS);
+                let draft = self.capture_draft();
                 // Refocus the composer so the reply can be typed at once; the field takes the
                 // text-selection shortcuts with the keyboard.
                 super::selectable::deactivate();
@@ -1207,7 +1207,7 @@ impl HomeState {
             }
             HomeMessage::CancelReply => {
                 self.pending_reply = None;
-                self.capture_draft(DRAFT_SETTLE_MS)
+                self.capture_draft()
             }
             HomeMessage::DraftSaveSettled { generation } => {
                 if self.draft_save.should_process(generation) {
@@ -1528,7 +1528,7 @@ impl HomeState {
             return Task::none();
         }
         self.editor_content.set_text(text);
-        self.capture_draft(DRAFT_SETTLE_MS)
+        self.capture_draft()
     }
 
     fn attach(

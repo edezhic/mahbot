@@ -163,6 +163,8 @@ mod tests {
         messages.push(ChatMessage {
             role: ChatRole::Assistant,
             content: picture(0),
+            turn_id: None,
+            pending_job_id: None,
         });
         apply(&mut messages, None);
         assert_eq!(count(&messages), total - RETIRE_BATCH);

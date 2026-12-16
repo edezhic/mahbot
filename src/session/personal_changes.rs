@@ -114,10 +114,10 @@ fn is_skipped(entry: &ignore::DirEntry, owner_folder: bool) -> bool {
             return true;
         }
         if entry.file_type().is_some_and(|t| t.is_dir()) {
-            if matches!(name, "generated" | "uploads" | "notes" | "archive") {
+            if crate::users::PRODUCT_DIRS.contains(&name) {
                 return true;
             }
-            if name == "shared" && owner_folder {
+            if name == crate::users::SHARED_DIR && owner_folder {
                 return true;
             }
         }

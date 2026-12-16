@@ -1282,6 +1282,7 @@ impl Dashboard {
     }
 
     /// The Running Agents manual-stop flow: button → confirmation → async stop → toast.
+    #[expect(clippy::too_many_lines)] // the page's whole message dispatch
     fn process_running_message(&mut self, msg: running::RunningMessage) -> Task<Message> {
         match msg {
             running::RunningMessage::StopRequest(target) => {
@@ -1296,21 +1297,47 @@ impl Dashboard {
                 match target {
                     // Fire the run's signal and stop its agents, silently: only the GUI gets a
                     // toast. What the sweep actually did is what the toast says.
+                    running::StopTarget::AnalyzeRound(run_key) => Task::perform(
+                        async move {
+                            Ok(match crate::cancel::cancel_quick_run(&run_key).await {
+                                Err(e) => {
+                                    tracing::warn!(
+                                        job = %run_key,
+                                        error = %e,
+                                        "Analysis round cancel failed"
+                                    );
+                                    "Analysis round cancelled — its rows could not be \
+                                     swept and stay for the boot resume."
+                                }
+                                Ok(_) => {
+                                    "Analysis round cancelled — agents stopped; its result \
+                                     is dropped."
+                                }
+                            }
+                            .to_string())
+                        },
+                        |result| {
+                            Message::RunningAgents(running::RunningMessage::StopFinished(result))
+                        },
+                    ),
                     running::StopTarget::Research(run_key) => Task::perform(
                         async move {
-                            Ok(
-                                match crate::research_cancel::cancel_research_run(&run_key).await {
-                                    crate::research_cancel::ResearchStop::SweepFailed => {
-                                        "Research run cancelled — its rows could not be swept and \
-                                         stay for the boot resume."
-                                    }
-                                    _ => {
-                                        "Research run cancelled — agents stopped; the run's \
-                                         temporary traces are being removed."
-                                    }
+                            Ok(match crate::cancel::cancel_research_run(&run_key).await {
+                                Err(e) => {
+                                    tracing::warn!(
+                                        job = %run_key,
+                                        error = %e,
+                                        "Research run cancel failed"
+                                    );
+                                    "Research run cancelled — its rows could not be swept and \
+                                     stay for the boot resume."
                                 }
-                                .to_string(),
-                            )
+                                Ok(_) => {
+                                    "Research run cancelled — agents stopped; the run's \
+                                     temporary traces are being removed."
+                                }
+                            }
+                            .to_string())
                         },
                         |result| {
                             Message::RunningAgents(running::RunningMessage::StopFinished(result))

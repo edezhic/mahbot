@@ -398,7 +398,6 @@ pub enum EditorMessage {
     RenameRequested(String),
     RenameInput(super::editor_widget::EditorAction),
     RenameSubmit,
-    RenameCancel,
     RenameCompleted {
         old_path: String,
         new_path: String,
@@ -1810,8 +1809,6 @@ impl EditorState {
 
             EditorMessage::RenameSubmit => self.rename_submit(),
 
-            EditorMessage::RenameCancel => self.rename_cancel(),
-
             EditorMessage::RenameCompleted {
                 old_path,
                 new_path,
@@ -2997,11 +2994,6 @@ impl EditorState {
         if matches!(self.active_modal, Some(ModalKind::Rename(_))) {
             self.active_modal = None;
         }
-    }
-
-    fn rename_cancel(&mut self) -> Task<EditorMessage> {
-        self.active_modal = None;
-        Task::none()
     }
 
     #[expect(clippy::too_many_lines)]

@@ -11,7 +11,7 @@ The tool drives the owner's real, logged-in Chrome. `action` is one tagged objec
 - `type` (`selector`, `text`, `key_events`) — append `text` without clearing; a newline presses Enter; `key_events` sends real key events for autocomplete fields.
 - `press` (`key`, `selector`) — press a key such as `Enter` or `Escape`, optionally after focusing `selector`; a non-focusable selector leaves the key to land where focus is.
 - `get_text` (`selector`) — rendered text of the element.
-- `get_innertext` (`selector`) — an `innerText` eval; prefer `get_text`. Aliases: `get_inner_text`, `innertext`.
+- `get_innertext` (`selector`) — an `innerText` eval; prefer `get_text`.
 - `get_url` — the current URL.
 - `eval` (`js`) — run JavaScript, no top-level `return`.
 - `wait` (`selector`, `url`, `text`) — wait for exactly one of the three.

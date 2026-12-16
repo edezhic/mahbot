@@ -43,9 +43,6 @@ pub(crate) use self::parity::{invalidate_verdict_for, refresh_if_environment_cha
 
 /// Hidden subcommand name, dispatched before lock acquisition (like `debug`).
 const ENGINE_VERB: &str = "__grep-engine";
-/// Spec JSON protocol version; a mismatch falls back, and a swapped binary execs the real grep
-/// before any stdin read.
-const PROTOCOL_VERSION: u32 = 5;
 /// NUL-detection window for binary files (FreeBSD grep reads 32 KiB).
 const BINARY_WINDOW: usize = 32 * 1024;
 /// Engine self-cap on written output for a captured member, matching the shell pipe reader
@@ -77,7 +74,6 @@ const HEAP_LIMIT: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EngineSpec {
-    version: u32,
     verb: String,
     mode: MatchMode,
     flags: GrepFlags,
@@ -92,13 +88,10 @@ struct EngineSpec {
     fallback: Vec<String>,
     /// The member feeds a pipeline tail: its stdout must not be capped; other destinations use the
     /// engine's fd 1.
-    #[serde(default)] // lenient: a swapped-binary spec reaches the version check
     piped: bool,
     /// A non-first pipeline member fed by a producer's stdout via stdin (no operands): read stdin,
     /// not operands.
-    #[serde(default)]
     stdin: bool,
-    #[serde(default)]
     report_stream_bytes: bool,
 }
 
@@ -1463,9 +1456,6 @@ enum MatchMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-// Lenient parse so a swapped binary's spec reaches the version check and execs the real grep in
-// place.
-#[serde(default)]
 #[expect(non_snake_case, clippy::struct_excessive_bools)] // flag-letter names, grep CLI surface
 struct GrepFlags {
     n: bool,
@@ -2408,7 +2398,6 @@ fn serve_one_grep(
     }
 
     let spec = EngineSpec {
-        version: PROTOCOL_VERSION,
         verb: verb.to_string(),
         mode: parsed.mode,
         flags: parsed.flags,
@@ -2638,10 +2627,6 @@ pub fn run_engine(args: &[String]) -> i32 {
         Ok(s) => s,
         Err(e) => return engine_failed(Some(&format!("grep: engine: bad spec: {e}"))),
     };
-    if spec.version != PROTOCOL_VERSION {
-        // Self-update swapped the binary mid-run: nothing is written yet, so hand back.
-        return cannot_serve(&spec, "spec version mismatch");
-    }
     // `serve` reports its own panics (Err before output, the sentinel after); this is the
     // last-resort net for panics outside its scope.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&spec)));
@@ -2680,7 +2665,7 @@ fn read_spec(args: &[String]) -> Result<String, String> {
 }
 
 /// The real grep is about to produce the answer instead, because the engine cannot serve this spec
-/// (cwd divergence, matcher failure, protocol mismatch, a panic). Unix: replace the process, sound
+/// (cwd divergence, matcher failure, a panic). Unix: replace the process, sound
 /// only while stdin was not consumed — the PID/PGID survive, so the process-group timeout kill
 /// still applies.
 fn cannot_serve(spec: &EngineSpec, reason: &str) -> i32 {
@@ -4873,7 +4858,6 @@ mod writer_pins {
             trailing_slash: false,
         };
         let spec = EngineSpec {
-            version: PROTOCOL_VERSION,
             verb: "grep".into(),
             mode: MatchMode::Basic,
             flags: GrepFlags {
@@ -5036,7 +5020,6 @@ mod test_support {
     /// [`render_served`] with an executable path of their own. Returned serialized.
     pub(super) fn render_only_json() -> String {
         spec_json(&EngineSpec {
-            version: PROTOCOL_VERSION,
             verb: "grep".into(),
             mode: MatchMode::Basic,
             flags: GrepFlags::default(),

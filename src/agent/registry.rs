@@ -3,73 +3,24 @@
 //! — which register on start and remove themselves through a RAII guard. Calls made inside an agent
 //! run never register: agents are tracked separately in [`AGENT_REGISTRY`], and such a call shows
 //! on the agent's card as an activity label ([`AgentRegistry::activity_started`]). The tracking is
-//! purely observational. Every mutation that changes the live view publishes
-//! [`RuntimeEvent::Registries`](crate::runtime_events::RuntimeEvent::Registries) so the GUI
-//! re-renders.
+//! purely observational. Every mutation that changes the live view calls
+//! [`publish`](crate::runtime_events::publish) so the GUI re-renders.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::runtime_events::{RuntimeEvent, publish};
+use crate::runtime_events::publish;
 use crate::util::UnwrapPoison;
+use crate::work_unit::WorkUnit;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 /// Monotonically increasing generation counter, so [`deregister`](AgentRegistry::deregister) can
 /// detect stale entries left by a replacement agent under the same `agent_id`.
 static NEXT_ENTRY_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// Grouping key for the Running Agents live view: the DIRECT PARENT INVOCATION a running work item
-/// belongs to — [`Ticket`](ParentKey::Ticket), [`AnalyzeRound`](ParentKey::AnalyzeRound),
-/// [`Research`](ParentKey::Research), [`Launch`](ParentKey::Launch) for one branch launch, and
-/// [`Chain`](ParentKey::Chain) for one `dispatch` chain.
-///
-/// `None` means a workspace singleton (manager / maintainer / discovery / direct chat) or, for
-/// non-agent calls, unattributable orchestrator work.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
-pub enum ParentKey {
-    Ticket(String),
-    AnalyzeRound(String),
-    Research(String),
-    Launch(String),
-    Chain(String),
-}
-
-impl ParentKey {
-    #[must_use]
-    fn token(&self) -> &'static str {
-        match self {
-            Self::Ticket(_) => "ticket",
-            Self::AnalyzeRound(_) => "analyze",
-            Self::Research(_) => "research",
-            Self::Launch(_) => "launch",
-            Self::Chain(_) => "chain",
-        }
-    }
-
-    /// The payload this run is keyed by.
-    #[must_use]
-    pub(crate) fn key(&self) -> &str {
-        match self {
-            Self::Ticket(key)
-            | Self::AnalyzeRound(key)
-            | Self::Research(key)
-            | Self::Launch(key)
-            | Self::Chain(key) => key,
-        }
-    }
-
-    /// The group key this run belongs to — the one identity folder occupancy and cancellation
-    /// share.
-    #[must_use]
-    pub(crate) fn group(&self) -> String {
-        format!("{}:{}", self.token(), self.key())
-    }
-}
 
 /// One tool call in the GUI's session-ledger projection (`session_view`).
 ///
@@ -92,20 +43,18 @@ impl RunningTool {
 
 /// Public handle returned by `list()` — serializable, no cancel_token exposed.
 #[derive(Clone, Debug, Serialize)]
-pub struct AgentHandle {
+pub(crate) struct AgentHandle {
     pub agent_id: String,
     pub role: String,
     /// The custom role's name when this run is one: the `custom` token alone tells the owner
     /// nothing.
     pub role_name: Option<String>,
-    pub ticket_id: Option<String>,
     /// Filesystem path of the workspace, read only by [`cancel_by_role_and_workspace_path`].
     pub workspace_path: String,
     /// Workspace NAME — the identifier the board database and the dashboard use.
     pub workspace_name: String,
-    pub parent_key: Option<ParentKey>,
-    /// Label for the DIRECT PARENT INVOCATION, shown on the group header.
-    pub parent_label: Option<String>,
+    /// The DIRECT PARENT INVOCATION this run belongs to, with its label and ticket snapshot.
+    pub work: WorkUnit,
     pub started_at: DateTime<Utc>,
     /// Registry generation, so the page's expanded state never survives a recycled `agent_id`.
     pub generation: u64,
@@ -114,17 +63,6 @@ pub struct AgentHandle {
     /// Whether a workspace-pause freeze was signalled: a frozen agent stops at its next round
     /// boundary, so its Sessions row stays in place.
     pub paused: bool,
-    /// Whether this run takes the folder's single-writer hold, decided at registration by what the
-    /// staffed role's tools are.
-    pub holds_folder: bool,
-}
-
-impl AgentHandle {
-    /// The group this run belongs to — see [`group_key`].
-    #[must_use]
-    pub(crate) fn group(&self) -> String {
-        group_key(self.parent_key.as_ref(), &self.agent_id)
-    }
 }
 
 /// The caller's identity for the warning row a tool makes about itself.
@@ -135,12 +73,24 @@ pub(crate) struct AgentTracking {
     pub ticket: String,
 }
 
+/// A live conversation's note target: the workspace it runs in, read under the same registry
+/// entry whose sink delivers the note.
+#[derive(Clone)]
+pub(crate) struct NoteTarget {
+    pub role: String,
+    pub workspace_name: String,
+    pub workspace_path: String,
+}
+
 struct AgentEntry {
     generation: u64,
     handle: AgentHandle,
     /// Everything that can stop this run — the same handle the agent holds. See
     /// [`crate::stop::Stop`].
     stop: Arc<crate::stop::Stop>,
+    /// Where a note reaches this run: the consumer loop's inbox or its queued sender. Carried on
+    /// the entry so the managed-workspace check and the delivery use the same live run.
+    note_sink: Option<crate::agent::message_router::NoteSink>,
     /// Live activity label for the non-tool LLM phase inside this agent; single slot.
     activity: Option<String>,
 }
@@ -165,10 +115,6 @@ fn json_value_to_display_string(v: &serde_json::Value) -> String {
     }
 }
 
-/// How long a registration may keep holding its folder. A run that outlives this is a leak, and
-/// letting it hold the folder would stall the pipeline for the life of the process.
-const FOLDER_HOLD_CEILING: chrono::Duration = chrono::Duration::hours(6);
-
 #[derive(Default)]
 pub struct AgentRegistry {
     inner: Mutex<HashMap<String, AgentEntry>>,
@@ -178,34 +124,29 @@ impl AgentRegistry {
     /// Register an agent entry and return the generation counter.
     ///
     /// Used by [`crate::Agent::new`], where [`crate::Agent::drop`] deregisters instead of a guard.
-    #[expect(clippy::too_many_arguments)] // one positional arg per handle field; callers use literals
+    #[expect(clippy::too_many_arguments)] // one positional argument per fact
     pub(crate) fn register(
         &self,
         agent_id: String,
         role: String,
         role_name: Option<String>,
-        ticket_id: Option<String>,
         ws: &crate::Workspace,
         stop: Arc<crate::stop::Stop>,
-        parent_key: Option<ParentKey>,
-        parent_label: Option<String>,
-        holds_folder: bool,
+        work: WorkUnit,
+        note_sink: Option<crate::agent::message_router::NoteSink>,
     ) -> u64 {
         let generation = NEXT_ENTRY_GENERATION.fetch_add(1, Ordering::Relaxed);
         let handle = AgentHandle {
             agent_id: agent_id.clone(),
             role,
             role_name,
-            ticket_id,
             workspace_path: ws.path.clone(),
             workspace_name: ws.name.clone(),
-            parent_key,
-            parent_label,
+            work,
             started_at: Utc::now(),
             generation,
             activity: None,
             paused: false,
-            holds_folder,
         };
         let mut map = self.inner.lock().unwrap_poison();
         // Replacing an old agent cancels the old token — the new agent is a replacement.
@@ -218,10 +159,11 @@ impl AgentRegistry {
                 generation,
                 handle,
                 stop,
+                note_sink,
                 activity: None,
             },
         );
-        publish(RuntimeEvent::Registries);
+        publish();
         generation
     }
 
@@ -248,7 +190,7 @@ impl AgentRegistry {
                 && entry.generation == generation
             {
                 entry.activity = Some(label.to_string());
-                publish(RuntimeEvent::Registries);
+                publish();
             }
         }
         ActivityGuard {
@@ -264,7 +206,7 @@ impl AgentRegistry {
             && entry.generation == generation
         {
             entry.activity = None;
-            publish(RuntimeEvent::Registries);
+            publish();
         }
     }
 
@@ -274,7 +216,7 @@ impl AgentRegistry {
         let mut map = self.inner.lock().unwrap_poison();
         if let Some(entry) = map.remove(agent_id) {
             entry.stop.fire(crate::stop::StopReason::Cancelled);
-            publish(RuntimeEvent::Registries);
+            publish();
         }
     }
 
@@ -310,7 +252,87 @@ impl AgentRegistry {
 
     /// Cancel all agents running for a `ticket_id` — used on ticket phase transitions.
     pub fn cancel_by_ticket_id(&self, ticket_id: &str) {
-        self.cancel_matching(|entry| entry.handle.ticket_id.as_deref() == Some(ticket_id));
+        self.cancel_matching(|entry| entry.handle.work.ticket_id() == Some(ticket_id));
+    }
+
+    /// Attach the note sink for the live entry under `agent_id`, if one is running. Used by the
+    /// router when a conversation is registered before its agent exists.
+    pub(crate) fn attach_note_sink(
+        &self,
+        agent_id: &str,
+        sink: crate::agent::message_router::NoteSink,
+    ) {
+        let mut map = self.inner.lock().unwrap_poison();
+        if let Some(entry) = map.get_mut(agent_id) {
+            entry.note_sink = Some(sink);
+        }
+    }
+
+    /// Route a note into the live conversation's own sink under one registry lookup: the entry's
+    /// workspace guard and `build` run together on the same live entry, with no replacement between
+    /// the decision and the delivery. `Ok(false)` when nothing is running or the conversation
+    /// cannot be named; a builder's refusal propagates.
+    pub(crate) fn route_note(
+        &self,
+        agent_id: &str,
+        build: impl FnOnce(
+            &NoteTarget,
+        ) -> anyhow::Result<Option<crate::agent::message_router::AgentJob>>,
+    ) -> anyhow::Result<bool> {
+        let map = self.inner.lock().unwrap_poison();
+        let Some(entry) = map.get(agent_id) else {
+            return Ok(false);
+        };
+        let Some(sink) = entry.note_sink.as_ref() else {
+            return Ok(false);
+        };
+        let target = NoteTarget {
+            role: entry.handle.role.clone(),
+            workspace_name: entry.handle.workspace_name.clone(),
+            workspace_path: entry.handle.workspace_path.clone(),
+        };
+        let Some(job) = build(&target)? else {
+            return Ok(false);
+        };
+        Ok(sink.send(job))
+    }
+
+    /// Live runs the pause of `workspace` covers: the managed workspace the run's folder lies in
+    /// resolves to its name, exactly as [`crate::launch::paused`] reads it. The managed list is
+    /// read once for the whole pause; a store read fault falls back to path containment so a
+    /// subdirectory run is still stopped.
+    async fn pause_targets(&self, workspace: &crate::Workspace) -> Vec<(String, u64)> {
+        let handles: Vec<(String, u64, String, String)> = {
+            let map = self.inner.lock().unwrap_poison();
+            map.values()
+                .map(|entry| {
+                    (
+                        entry.handle.agent_id.clone(),
+                        entry.generation,
+                        entry.handle.workspace_name.clone(),
+                        entry.handle.workspace_path.clone(),
+                    )
+                })
+                .collect()
+        };
+        let managed = crate::launch::managed_workspaces().await;
+        let workspace_path = crate::stored_workspace_path(std::path::Path::new(&workspace.path));
+        let mut targets = Vec::new();
+        for (agent_id, generation, name, path) in handles {
+            let covered = if let Ok(managed) = &managed {
+                crate::launch::pause_name_in(managed, &name, std::path::Path::new(&path))
+                    == workspace.name
+            } else {
+                let handle_path = crate::stored_workspace_path(std::path::Path::new(&path));
+                name == workspace.name
+                    || handle_path == workspace_path
+                    || crate::util::is_within(&handle_path, &workspace_path)
+            };
+            if covered {
+                targets.push((agent_id, generation));
+            }
+        }
+        targets
     }
 
     /// Cancel every agent a pause stops in `workspace_name` as a workspace-pause (strict freeze):
@@ -318,14 +340,19 @@ impl AgentRegistry {
     /// the run stops cooperatively at the next round boundary. The flag lets the failure classifier
     /// treat a frozen run as a FREEZE (leave the ticket for unpause), not a failure.
     ///
-    /// A freeze is wider than the folder's hold: reading outside a ticket never stops, and the
-    /// Manager's triage is exempt because the pause notice has to be deliverable.
-    pub fn cancel_by_workspace_pause(&self, workspace_name: &str) {
+    /// A freeze stops every ticket round, reading ones included; reading outside a ticket never
+    /// stops, and the Manager's triage is exempt because the pause notice has to be deliverable.
+    pub async fn cancel_by_workspace_pause(&self, workspace: &crate::Workspace) {
+        let targets = self.pause_targets(workspace).await;
         let mut changed = false;
         {
             let map = self.inner.lock().unwrap_poison();
             for entry in map.values() {
-                if entry.handle.workspace_name == workspace_name && stops_on_pause(&entry.handle) {
+                if targets
+                    .iter()
+                    .any(|(id, g)| *id == entry.handle.agent_id && *g == entry.generation)
+                    && stops_on_pause(&entry.handle)
+                {
                     changed |= entry.stop.fire(crate::stop::StopReason::Paused);
                 }
             }
@@ -333,24 +360,28 @@ impl AgentRegistry {
         // No token fired: each agent stops at the next round boundary. The publish lets a live view
         // show the freeze.
         if changed {
-            publish(RuntimeEvent::Registries);
+            publish();
         }
     }
 
     /// Clear the pause-stop flag for every agent in a workspace, so an agent mid-round when the
     /// pause fired does not bail "frozen" after the resume.
-    pub fn clear_workspace_pause(&self, workspace_name: &str) {
+    pub async fn clear_workspace_pause(&self, workspace: &crate::Workspace) {
+        let targets = self.pause_targets(workspace).await;
         let mut changed = false;
         {
             let map = self.inner.lock().unwrap_poison();
             for entry in map.values() {
-                if entry.handle.workspace_name == workspace_name {
+                if targets
+                    .iter()
+                    .any(|(id, g)| *id == entry.handle.agent_id && *g == entry.generation)
+                {
                     changed |= entry.stop.clear_pause();
                 }
             }
         }
         if changed {
-            publish(RuntimeEvent::Registries);
+            publish();
         }
     }
 
@@ -363,13 +394,13 @@ impl AgentRegistry {
 
     /// Cancel every agent of a direct parent invocation as a group. Follows the lock-ordering
     /// invariant of [`cancel_matching`].
-    pub fn cancel_by_parent_key(&self, parent: &ParentKey) {
-        let parent = parent.clone();
-        self.cancel_matching(move |entry| entry.handle.parent_key.as_ref() == Some(&parent));
+    pub(crate) fn cancel_by_work(&self, work: &WorkUnit) {
+        let work = work.clone();
+        self.cancel_matching(move |entry| entry.handle.work == work);
     }
 
     #[must_use]
-    pub fn list(&self) -> Vec<AgentHandle> {
+    pub(crate) fn list(&self) -> Vec<AgentHandle> {
         self.inner
             .lock()
             .unwrap_poison()
@@ -401,32 +432,6 @@ impl AgentRegistry {
         )
     }
 
-    /// The agent holding `folder` for another group — the single-writer rule. Only an editing agent
-    /// holds; path equality is component-based.
-    #[must_use]
-    pub fn folder_holder(&self, folder: &Path, excluded_groups: &[&str]) -> Option<AgentHandle> {
-        Self::holder_among(self.list(), folder, excluded_groups)
-    }
-
-    /// The same rule over a snapshot the caller already holds. A registration older than
-    /// [`FOLDER_HOLD_CEILING`] holds nothing: an agent that died without dropping must not block a
-    /// folder for the life of the process.
-    #[must_use]
-    pub fn holder_among(
-        agents: Vec<AgentHandle>,
-        folder: &Path,
-        excluded_groups: &[&str],
-    ) -> Option<AgentHandle> {
-        let now = Utc::now();
-        agents.into_iter().find(|agent| {
-            agent.holds_folder
-                && Path::new(&agent.workspace_path) == folder
-                && (excluded_groups.is_empty()
-                    || !excluded_groups.contains(&agent.group().as_str()))
-                && now - agent.started_at < FOLDER_HOLD_CEILING
-        })
-    }
-
     #[must_use]
     pub fn contains(&self, agent_id: &str) -> bool {
         self.inner.lock().unwrap_poison().contains_key(agent_id)
@@ -453,25 +458,8 @@ impl AgentRegistry {
             && entry.generation == generation
         {
             map.remove(agent_id);
-            publish(RuntimeEvent::Registries);
+            publish();
         }
-    }
-
-    /// Take or release the folder's single-writer hold for a live run.
-    pub(crate) fn set_folder_hold(&self, agent_id: &str, generation: u64, holds: bool) -> bool {
-        let mut map = self.inner.lock().unwrap_poison();
-        let Some(entry) = map.get_mut(agent_id) else {
-            return false;
-        };
-        if entry.generation != generation {
-            return false;
-        }
-        let previous = entry.handle.holds_folder;
-        if previous != holds {
-            entry.handle.holds_folder = holds;
-            publish(RuntimeEvent::Registries);
-        }
-        previous
     }
 }
 
@@ -487,20 +475,10 @@ impl Drop for ActivityGuard {
     }
 }
 
-/// The group key of one run, from its parent invocation; a run with no parent invocation is its own
-/// group. Whether that group holds the folder is decided at registration
-/// ([`AgentHandle::holds_folder`]), so a parentless reader holds nothing. A synchronous round
-/// inside a stage round inherits its caller's key through
-/// [`CURRENT_TOOL_PARENT_KEY`](crate::agent::CURRENT_TOOL_PARENT_KEY) rather than becoming a second
-/// writer; a *launched* branch is its own group — the second writer the launch rule refuses.
-pub(crate) fn group_key(parent: Option<&ParentKey>, agent_id: &str) -> String {
-    parent.map_or_else(|| format!("agent:{agent_id}"), ParentKey::group)
-}
-
 /// Whether a workspace freeze stops this run — [`crate::work_unit::stops_on_pause`] of a registry
 /// entry.
 fn stops_on_pause(agent: &AgentHandle) -> bool {
-    crate::work_unit::stops_on_pause(agent.parent_key.as_ref(), &agent.role)
+    crate::work_unit::stops_on_pause(&agent.work, &agent.role)
 }
 
 pub static AGENT_REGISTRY: LazyLock<AgentRegistry> = LazyLock::new(AgentRegistry::default);
@@ -514,10 +492,8 @@ pub(crate) struct NonAgentCallHandle {
     pub kind: &'static str,
     pub workspace: String,
     pub started_at: DateTime<Utc>,
-    /// Grouping key for the Running Agents view; `None` means the call is unattributable.
-    pub parent_key: Option<ParentKey>,
-    /// Label for the DIRECT PARENT INVOCATION this call belongs to.
-    pub parent_label: Option<String>,
+    /// The DIRECT PARENT INVOCATION this call belongs to; `None` means unattributable.
+    pub work: Option<WorkUnit>,
     /// True for a whole-operation lifetime guard, which renders as a run-lifetime indicator.
     pub run_lifetime: bool,
 }
@@ -529,15 +505,14 @@ pub(crate) struct NonAgentCallRegistry {
 
 impl NonAgentCallRegistry {
     /// Register an in-flight non-agent LLM call and return the RAII guard that removes it on drop.
-    /// `parent` attaches it to its DIRECT PARENT INVOCATION; `run_lifetime` marks whole-operation
+    /// `work` attaches it to its DIRECT PARENT INVOCATION; `run_lifetime` marks whole-operation
     /// guards.
     pub fn register(
         &'static self,
         kind: &'static str,
         workspace: &str,
-        parent: Option<ParentKey>,
+        work: Option<WorkUnit>,
         run_lifetime: bool,
-        parent_label: Option<String>,
     ) -> NonAgentCallGuard {
         let id = NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed);
         self.inner.lock().unwrap_poison().insert(
@@ -546,12 +521,11 @@ impl NonAgentCallRegistry {
                 kind,
                 workspace: workspace.to_string(),
                 started_at: Utc::now(),
-                parent_key: parent,
-                parent_label,
+                work,
                 run_lifetime,
             },
         );
-        publish(RuntimeEvent::Registries);
+        publish();
         NonAgentCallGuard { id, registry: self }
     }
 
@@ -567,13 +541,13 @@ impl NonAgentCallRegistry {
 
     /// Remove every in-flight call of a parent invocation, so the group disappears immediately. The
     /// guards' drops become no-ops.
-    pub fn remove_by_parent_key(&self, parent: &ParentKey) {
-        let parent = parent.clone();
+    pub fn remove_by_work(&self, work: &WorkUnit) {
+        let work = work.clone();
         let mut map = self.inner.lock().unwrap_poison();
         let before = map.len();
-        map.retain(|_, h| h.parent_key.as_ref() != Some(&parent));
+        map.retain(|_, h| h.work.as_ref() != Some(&work));
         if map.len() != before {
-            publish(RuntimeEvent::Registries);
+            publish();
         }
     }
 
@@ -581,7 +555,7 @@ impl NonAgentCallRegistry {
     fn remove_one(&self, id: u64) {
         let removed = self.inner.lock().unwrap_poison().remove(&id).is_some();
         if removed {
-            publish(RuntimeEvent::Registries);
+            publish();
         }
     }
 }
@@ -622,8 +596,6 @@ pub(crate) fn call_kind_label(kind: &str) -> &'static str {
         "chain" => "Chained dispatch",
         "extract" => "Answer extraction",
         "ask" => "Command-line question",
-        // The provider transcription path is gone, but the rows it left are not.
-        "media_transcription" => "Media transcription",
         COMMAND_LINE_CALL => "Command line",
         _ => "Other LLM work",
     }
@@ -639,7 +611,12 @@ mod tests {
             path: ws_path.to_string(),
             ..Default::default()
         };
-        crate::util::test::register_running_agent(agent_id, crate::Role::Analyst, &ws, None, None)
+        crate::util::test::register_running_agent(
+            agent_id,
+            crate::Role::Analyst,
+            &ws,
+            WorkUnit::Turn,
+        )
     }
 
     #[test]
@@ -666,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_by_parent_key_cancels_matching_agents_only() {
+    fn cancel_by_work_cancels_matching_agents_only() {
         let a1 = format!("cancel_parent_a1_{}", crate::generate_suffix());
         let a2 = format!("cancel_parent_a2_{}", crate::generate_suffix());
         let b1 = format!("cancel_parent_b1_{}", crate::generate_suffix());
@@ -675,20 +652,14 @@ mod tests {
             path: "/tmp/ws_cancel_parent".to_string(),
             ..Default::default()
         };
-        let register_with_parent = |agent_id: &str, parent: ParentKey| {
-            crate::util::test::register_running_agent(
-                agent_id,
-                crate::Role::Analyst,
-                &ws,
-                None,
-                Some(parent),
-            )
+        let register_with_work = |agent_id: &str, work: WorkUnit| {
+            crate::util::test::register_running_agent(agent_id, crate::Role::Analyst, &ws, work)
         };
-        let gen_a1 = register_with_parent(&a1, ParentKey::Research("runA".to_string()));
-        let gen_a2 = register_with_parent(&a2, ParentKey::Research("runA".to_string()));
-        let gen_b = register_with_parent(&b1, ParentKey::Research("runB".to_string()));
+        let gen_a1 = register_with_work(&a1, WorkUnit::research("runA", ""));
+        let gen_a2 = register_with_work(&a2, WorkUnit::research("runA", ""));
+        let gen_b = register_with_work(&b1, WorkUnit::research("runB", ""));
 
-        AGENT_REGISTRY.cancel_by_parent_key(&ParentKey::Research("runA".to_string()));
+        AGENT_REGISTRY.cancel_by_work(&WorkUnit::research("runA", ""));
 
         assert!(
             !AGENT_REGISTRY.contains(&a1) && !AGENT_REGISTRY.contains(&a2),
@@ -704,48 +675,12 @@ mod tests {
             .find(|h| h.agent_id == b1)
             .expect("runB agent still registered");
         assert_eq!(
-            b.parent_key,
-            Some(ParentKey::Research("runB".to_string())),
-            "runB agent keeps its parent key"
+            b.work,
+            WorkUnit::research("runB", ""),
+            "runB agent keeps its work descriptor"
         );
         AGENT_REGISTRY.deregister(&b1, gen_b);
         let _ = (gen_a1, gen_a2);
-    }
-
-    /// A registration older than the ceiling no longer holds its folder.
-    #[test]
-    fn a_stale_registration_no_longer_holds_its_folder() {
-        let folder = Path::new("/tmp/ws_stale_hold");
-        let handle = |started_at| AgentHandle {
-            agent_id: "stale_holder".to_string(),
-            role: crate::Role::Engineer.as_str().to_string(),
-            role_name: None,
-            ticket_id: None,
-            workspace_path: folder.to_string_lossy().to_string(),
-            workspace_name: "ws_stale_hold".to_string(),
-            parent_key: None,
-            parent_label: None,
-            started_at,
-            generation: 1,
-            activity: None,
-            paused: false,
-            holds_folder: true,
-        };
-        assert!(
-            AgentRegistry::holder_among(vec![handle(Utc::now())], folder, &[]).is_some(),
-            "a live registration holds its folder"
-        );
-        assert!(
-            AgentRegistry::holder_among(
-                vec![handle(
-                    Utc::now() - FOLDER_HOLD_CEILING - chrono::Duration::minutes(1)
-                )],
-                folder,
-                &[],
-            )
-            .is_none(),
-            "a registration this old is a leak, not a writer"
-        );
     }
 
     #[test]
@@ -761,12 +696,10 @@ mod tests {
             agent_id.clone(),
             "assistant".to_string(),
             None,
-            None,
             &ws,
             std::sync::Arc::clone(&stop),
+            WorkUnit::Turn,
             None,
-            None,
-            false,
         );
 
         AGENT_REGISTRY.interrupt(&agent_id);
@@ -784,42 +717,39 @@ mod tests {
     }
 
     #[test]
-    fn remove_by_parent_key_removes_matching_calls_only() {
+    fn remove_by_work_removes_matching_calls_only() {
         let run_a1 = NON_AGENT_CALLS.register(
             "consolidate",
             "ws1",
-            Some(ParentKey::Research("runA".to_string())),
+            Some(WorkUnit::research("runA", "")),
             false,
-            None,
         );
         let run_a2 = NON_AGENT_CALLS.register(
             "synthesis",
             "ws1",
-            Some(ParentKey::Research("runA".to_string())),
+            Some(WorkUnit::research("runA", "")),
             false,
-            None,
         );
         let run_b = NON_AGENT_CALLS.register(
             "synthesize",
             "ws1",
-            Some(ParentKey::Research("runB".to_string())),
+            Some(WorkUnit::research("runB", "")),
             false,
-            None,
         );
 
-        NON_AGENT_CALLS.remove_by_parent_key(&ParentKey::Research("runA".to_string()));
+        NON_AGENT_CALLS.remove_by_work(&WorkUnit::research("runA", ""));
 
         let handles = NON_AGENT_CALLS.list();
         assert!(
             !handles
                 .iter()
-                .any(|h| h.parent_key == Some(ParentKey::Research("runA".to_string()))),
+                .any(|h| h.work == Some(WorkUnit::research("runA", ""))),
             "runA calls removed from the live list"
         );
         assert!(
             handles
                 .iter()
-                .any(|h| h.parent_key == Some(ParentKey::Research("runB".to_string()))),
+                .any(|h| h.work == Some(WorkUnit::research("runB", ""))),
             "runB call still visible"
         );
         // The guards' drops are now no-ops — they must not panic.
@@ -833,97 +763,70 @@ mod tests {
         role: crate::Role,
         ws_name: &str,
         ws_path: &str,
-        ticket: Option<&str>,
-        parent: Option<ParentKey>,
+        work: WorkUnit,
     ) -> u64 {
         let ws = crate::Workspace {
             name: ws_name.to_string(),
             path: ws_path.to_string(),
             ..Default::default()
         };
-        crate::util::test::register_running_agent(agent_id, role, &ws, ticket, parent)
+        crate::util::test::register_running_agent(agent_id, role, &ws, work)
     }
 
-    /// One folder, one writer: every writing role holds it, a dispatched round is the same group,
-    /// and a launched branch is a second writer.
+    /// A pause reaches a run in a subdirectory of the managed workspace and its clear releases it
+    /// again, both by the same containment the launch pause reads.
     #[tokio::test]
-    async fn the_folder_hold_covers_every_writer_and_shares_one_group() {
-        let suffix = crate::generate_suffix();
-        let folder = format!("/tmp/hold_{suffix}");
-        let ws_name = format!("hold_ws_{suffix}");
-        let engineer = format!("eng_{suffix}");
-        let round = format!("round_{suffix}");
-        let branch = format!("branch_{suffix}");
-        let engineer_gen = register_role(
-            &engineer,
-            crate::Role::Engineer,
-            &ws_name,
-            &folder,
-            Some("t1"),
-            Some(ParentKey::Ticket("t1".to_string())),
-        );
-        let round_gen = register_role(
-            &round,
-            crate::Role::Worker,
-            &ws_name,
-            &folder,
-            Some("t1"),
-            Some(ParentKey::Ticket("t1".to_string())),
-        );
-        let path = std::path::Path::new(&folder);
-
-        let inherited = crate::agent::CURRENT_TOOL_AGENT_ID
-            .scope(Some(round.clone()), async {
-                crate::agent::CURRENT_TOOL_PARENT_KEY
-                    .scope(Some(ParentKey::Ticket("t1".to_string())), async {
-                        crate::agent::tool_group()
-                    })
-                    .await
-            })
-            .await;
-        assert_eq!(
-            inherited.as_deref(),
-            Some("ticket:t1"),
-            "a round dispatched by the holder inherits its group"
-        );
-        assert_eq!(
-            group_key(None, &round),
-            format!("agent:{round}"),
-            "a run with no caller grouping is its own group"
-        );
-        assert!(
-            AGENT_REGISTRY.folder_holder(path, &[]).is_some(),
-            "a writer holds the folder"
-        );
-        assert!(
-            AGENT_REGISTRY.folder_holder(path, &["ticket:t1"]).is_none(),
-            "one group's own work is not a second writer"
-        );
-        let branch_gen = register_role(
-            &branch,
+    async fn a_pause_and_its_clear_reach_a_subdirectory_run() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let canonical = crate::stored_workspace_path(dir.path())
+            .to_string_lossy()
+            .to_string();
+        let managed = crate::util::test::create_test_workspace(
+            &canonical,
+            &format!("registry_pause_ws_{}", crate::generate_suffix()),
+        )
+        .await;
+        let nested = std::path::Path::new(&managed.path).join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let sub = crate::stored_workspace_path(&nested)
+            .to_string_lossy()
+            .to_string();
+        let agent = format!("subdir_pause_{}", crate::generate_suffix());
+        let generation = register_role(
+            &agent,
             crate::Role::Custom,
-            &ws_name,
-            &folder,
-            None,
-            Some(ParentKey::Launch(branch.clone())),
+            &sub,
+            &sub,
+            WorkUnit::launch(agent.clone()),
         );
+        let paused = || {
+            AGENT_REGISTRY
+                .list()
+                .into_iter()
+                .find(|handle| handle.agent_id == agent)
+                .is_some_and(|handle| handle.paused)
+        };
+
+        AGENT_REGISTRY.cancel_by_workspace_pause(&managed).await;
         assert!(
-            AGENT_REGISTRY.folder_holder(path, &["ticket:t1"]).is_some(),
-            "the custom-role branch is another writer"
+            paused(),
+            "a run in the managed workspace's subdirectory freezes"
         );
-        AGENT_REGISTRY.deregister(&engineer, engineer_gen);
-        AGENT_REGISTRY.deregister(&round, round_gen);
-        AGENT_REGISTRY.deregister(&branch, branch_gen);
+        AGENT_REGISTRY.clear_workspace_pause(&managed).await;
         assert!(
-            AGENT_REGISTRY.folder_holder(path, &[]).is_none(),
-            "the folder is free once every writer is gone"
+            !paused(),
+            "resuming the managed workspace clears the subdirectory run's pause"
         );
+        AGENT_REGISTRY.deregister(&agent, generation);
     }
 
     /// A freeze reaches every round a ticket holds and a branch started without one; the Manager's
     /// triage is exempt, because the notice explaining the pause must be delivered.
-    #[test]
-    fn a_pause_reaches_every_ticket_round_and_no_free_reader() {
+    #[tokio::test]
+    async fn a_pause_reaches_every_ticket_round_and_no_free_reader() {
+        crate::util::test::init_management_test_stores().await;
         let suffix = crate::generate_suffix();
         let folder = format!("/tmp/freeze_{suffix}");
         let ws_name = format!("freeze_ws_{suffix}");
@@ -934,33 +837,34 @@ mod tests {
         let maintainer = format!("maintainer_{suffix}");
         let stage_analyst = format!("stage_analyst_{suffix}");
         let reviewer = format!("reviewer_{suffix}");
-        let register =
-            |id: &str, role, parent| register_role(id, role, &ws_name, &folder, None, parent);
+        let register = |id: &str, role, work| register_role(id, role, &ws_name, &folder, work);
         let branch_gen = register(
             &branch,
             crate::Role::Custom,
-            Some(ParentKey::Launch(branch.clone())),
+            WorkUnit::launch(branch.clone()),
         );
-        let manager_gen = register(&manager, crate::Role::Manager, None);
-        let discovery_gen = register(&discovery, crate::Role::Discovery, None);
-        let maintainer_gen = register(&maintainer, crate::Role::Maintainer, None);
+        let manager_gen = register(&manager, crate::Role::Manager, WorkUnit::Turn);
+        let discovery_gen = register(&discovery, crate::Role::Discovery, WorkUnit::Turn);
+        let maintainer_gen = register(&maintainer, crate::Role::Maintainer, WorkUnit::Turn);
         let analyst_gen = register(
             &analyst,
             crate::Role::Analyst,
-            Some(ParentKey::AnalyzeRound("freeze_round".to_string())),
+            WorkUnit::analyze_round("freeze_round", ""),
         );
         let stage_analyst_gen = register(
             &stage_analyst,
             crate::Role::Analyst,
-            Some(ParentKey::Ticket("freeze_ticket".to_string())),
+            WorkUnit::ticket_of("freeze_ticket"),
         );
         let reviewer_gen = register(
             &reviewer,
             crate::Role::Reviewer,
-            Some(ParentKey::Ticket("freeze_ticket".to_string())),
+            WorkUnit::ticket_of("freeze_ticket"),
         );
 
-        AGENT_REGISTRY.cancel_by_workspace_pause(&ws_name);
+        AGENT_REGISTRY
+            .cancel_by_workspace_pause(&crate::workspace::test_ws_named(&folder, &ws_name))
+            .await;
 
         let paused = |agent_id: &str| {
             AGENT_REGISTRY
@@ -975,7 +879,7 @@ mod tests {
         );
         assert!(
             paused(&stage_analyst) && paused(&reviewer),
-            "the reading stages of a ticket stop on a pause even though they hold no folder"
+            "the reading stages of a ticket stop on a pause too"
         );
         assert!(paused(&maintainer), "the maintainer's pass stops");
         assert!(!paused(&manager), "the Manager's triage stays exempt");

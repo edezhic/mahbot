@@ -25,7 +25,7 @@ pub(crate) mod transport;
 
 pub(crate) use store::{ServerKind, ServerState};
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use arc_swap::ArcSwap;
 
@@ -36,7 +36,8 @@ pub(crate) const CALLBACK_PORT: u16 = 53117;
 /// `127.0.0.1`, never `localhost` or `::1`: the redirect URI is compared literally.
 pub(crate) const CALLBACK_HOST: &str = "127.0.0.1";
 /// The one redirect URI, as the metadata and every registration send it.
-pub(crate) const CALLBACK_URL: &str = "http://127.0.0.1:53117/callback";
+pub(crate) static CALLBACK_URL: LazyLock<String> =
+    LazyLock::new(|| format!("http://{CALLBACK_HOST}:{CALLBACK_PORT}/callback"));
 
 /// The metadata document: its `client_id` is this exact address.
 pub(crate) const CLIENT_METADATA_URL: &str = "https://mahbot.com/mcp-client.json";
@@ -50,7 +51,7 @@ pub(crate) fn client_metadata() -> serde_json::Value {
     serde_json::json!({
         "client_name": CLIENT_NAME,
         "client_uri": "https://mahbot.com",
-        "redirect_uris": [CALLBACK_URL],
+        "redirect_uris": [CALLBACK_URL.as_str()],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
@@ -151,7 +152,7 @@ async fn refresh_status_snapshot() {
     };
     status_cell().store(Arc::new(summaries));
     // The runtime subscription turns this into a repaint, whoever wrote the record.
-    crate::runtime_events::publish(crate::runtime_events::RuntimeEvent::Mcp);
+    crate::runtime_events::publish();
 }
 
 /// A string reduced to what a file name may hold.

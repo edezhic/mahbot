@@ -497,12 +497,12 @@ pub(crate) fn apply_editor_action(
     match action {
         EditorAction::Undo => {
             if let Some(s) = undo_stack.undo(content) {
-                restore_undo_snapshot(content, Some(s));
+                restore_undo_snapshot(content, &s);
             }
         }
         EditorAction::Redo => {
             if let Some(s) = undo_stack.redo(content) {
-                restore_undo_snapshot(content, Some(s));
+                restore_undo_snapshot(content, &s);
             }
         }
         other => {
@@ -514,12 +514,9 @@ pub(crate) fn apply_editor_action(
     }
 }
 
-/// `None` (an empty stack) is a no-op.
-fn restore_undo_snapshot(content: &mut EditorBuffer, snapshot: Option<UndoSnapshot>) {
-    if let Some(snapshot) = snapshot {
-        content.set_text(&snapshot.text);
-        content.move_to(snapshot.cursor.line, snapshot.cursor.column);
-    }
+fn restore_undo_snapshot(content: &mut EditorBuffer, snapshot: &UndoSnapshot) {
+    content.set_text(&snapshot.text);
+    content.move_to(snapshot.cursor.line, snapshot.cursor.column);
 }
 
 /// `Some` for [`EditorAction::FocusNext`] / `FocusPrevious`, for a page to intercept.

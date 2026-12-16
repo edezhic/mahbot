@@ -751,38 +751,20 @@ fn workspace_from_row(row: &db::Row) -> anyhow::Result<Workspace> {
 
 const UNCONFIRMED_PROFILE_WAIT: &str = "waiting for its profile to be confirmed";
 
-/// The workspace's status as the owner is shown it in one listing line: an unconfirmed profile, a
-/// confirmed profile this build cannot read, or another agent that edits the tree holding the
-/// folder. A workspace whose own stage work holds the folder is working, not waiting, so that hold
-/// is not reported — a second writer beside it still is. Reading never holds anything, and the
-/// invalid-profile report never stops the pipeline.
+/// The workspace's status as the owner is shown it in one listing line: an unconfirmed profile or
+/// a confirmed profile this build cannot read. The invalid-profile report never stops the
+/// pipeline.
 #[must_use]
-pub(crate) fn status_reason(ws: &Workspace, read: &ProfileRead) -> Option<String> {
+pub(crate) fn status_reason(read: &ProfileRead) -> Option<String> {
     match read.state {
         // One short phrase, because a listing line carries it — the fuller status, including how to
         // confirm, is what `workspace profile` prints.
-        ProfileState::Unconfirmed => return Some(UNCONFIRMED_PROFILE_WAIT.to_string()),
+        ProfileState::Unconfirmed => Some(UNCONFIRMED_PROFILE_WAIT.to_string()),
         ProfileState::Invalid(_) => {
-            return Some("its confirmed profile is invalid — running on the default".to_string());
+            Some("its confirmed profile is invalid — running on the default".to_string())
         }
-        ProfileState::Confirmed => {}
+        ProfileState::Confirmed => None,
     }
-    editing_holder(ws).map(|holder| {
-        format!("{holder} is editing the folder, so the stages that edit the folder wait")
-    })
-}
-
-/// How the agent editing `ws`'s folder for another group reads in a sentence — `None` when no
-/// editor is inside, or the workspace's own stage is the only one. A reading run never appears: it
-/// holds nothing. Owner-facing only; nothing gates work on it.
-#[must_use]
-pub(crate) fn editing_holder(ws: &Workspace) -> Option<String> {
-    let agents = crate::agent::registry::AGENT_REGISTRY.list();
-    let own_work = own_work_groups(&agents, ws);
-    let excluded: Vec<&str> = own_work.iter().map(String::as_str).collect();
-    let holder =
-        crate::agent::registry::AgentRegistry::holder_among(agents, ws.as_path(), &excluded)?;
-    Some(holder_name(&holder.role))
 }
 
 /// Whether the workspace is paused as it stands now — the live read every run a pause stops takes
@@ -820,8 +802,7 @@ pub(crate) async fn paused_now(name: &str) -> anyhow::Result<bool> {
 }
 
 /// Why the pipeline starts nothing at all in this workspace, whatever the ticket: only an
-/// unconfirmed profile (an invalid one is reported, and the workspace runs on the default). The
-/// folder's hold is deliberately not here: a reader neither waits for a writer nor keeps one out.
+/// unconfirmed profile (an invalid one is reported, and the workspace runs on the default).
 #[must_use]
 pub(crate) fn pipeline_gate(read: &ProfileRead) -> Option<&'static str> {
     match read.state {
@@ -830,38 +811,11 @@ pub(crate) fn pipeline_gate(read: &ProfileRead) -> Option<&'static str> {
     }
 }
 
-/// The workspace's own work holds its folder under its own group keys — excluded by GROUP, not by
-/// holder: it is a group, whichever agent of it holds the folder — so the remaining holder is any
-/// writer outside those groups. A parentless run, a launch and a chain are separate writers.
-fn own_work_groups(agents: &[crate::agent::registry::AgentHandle], ws: &Workspace) -> Vec<String> {
-    agents
-        .iter()
-        .filter(|agent| Path::new(&agent.workspace_path) == ws.as_path())
-        .filter(|agent| {
-            matches!(
-                agent.parent_key.as_ref(),
-                Some(crate::agent::registry::ParentKey::Ticket(_))
-            )
-        })
-        .map(crate::agent::registry::AgentHandle::group)
-        .collect()
-}
-
 /// What a paused workspace does to the work in it: one clause, so a launch, a chain step and a run
 /// the freeze stopped all say the same thing. Reading outside a ticket (a discovery pass, research
 /// analysts) runs in a paused workspace.
 pub(crate) const PAUSED_REFUSAL: &str =
     "is paused — ticket rounds, launches and chain steps wait here until it is resumed";
-
-#[must_use]
-pub(crate) fn holder_name(role: &str) -> String {
-    match role.parse::<Role>() {
-        Ok(Role::Worker) => "a worker".to_string(),
-        Ok(Role::Custom) => "a custom role".to_string(),
-        Ok(Role::Sanitation) => "the sanitation step".to_string(),
-        Ok(_) | Err(_) => format!("the {role}"),
-    }
-}
 
 impl WorkspaceStore {
     /// UPDATE `workspaces` setting `set_clause` plus `updated_at = now` for one named row. Returns
@@ -1158,8 +1112,13 @@ impl WorkspaceStore {
             affected > 0,
             "No managed workspace exists under the name '{name}'."
         );
+        let ws = self.get_by_name(name).await?.ok_or_else(|| {
+            anyhow::anyhow!("No managed workspace exists under the name '{name}'.")
+        })?;
         // Clear the cooperative pause-stop flags so a resumed workspace does not freeze them.
-        crate::agent::registry::AGENT_REGISTRY.clear_workspace_pause(name);
+        crate::agent::registry::AGENT_REGISTRY
+            .clear_workspace_pause(&ws)
+            .await;
         // The turns a pause kept are envelopes, not rounds: deliver them here.
         match crate::jobs::replay_pending_for_workspace(name).await {
             Ok(0) => {}
@@ -1198,16 +1157,16 @@ impl WorkspaceStore {
         record: impl AsyncFnOnce(&db::TxGuard<'_>, bool) -> Result<()>,
     ) -> Result<Option<bool>> {
         let tx = self.conn.begin_tx().await?;
-        let paused = tx
+        let row = tx
             .query_map_strict(
-                "SELECT paused FROM workspaces WHERE name = ?1",
+                "SELECT paused, path FROM workspaces WHERE name = ?1",
                 db::params![name.to_string()],
-                |row| row.get::<i64>(0),
+                |row| Ok::<_, anyhow::Error>((row.get::<i64>(0)?, row.get::<String>(1)?)),
             )
             .await?
             .into_iter()
             .next();
-        let Some(paused) = paused else {
+        let Some((paused, path)) = row else {
             tx.rollback().await?;
             return Ok(None);
         };
@@ -1221,7 +1180,14 @@ impl WorkspaceStore {
         }
         record(&tx, stopped).await?;
         tx.commit().await?;
-        crate::agent::registry::AGENT_REGISTRY.cancel_by_workspace_pause(name);
+        let workspace = crate::Workspace {
+            name: name.to_string(),
+            path,
+            ..Default::default()
+        };
+        crate::agent::registry::AGENT_REGISTRY
+            .cancel_by_workspace_pause(&workspace)
+            .await;
         if stopped {
             tracing::info!(workspace = name, "Workspace pipeline paused");
         }
@@ -1341,7 +1307,7 @@ impl WorkspaceStore {
     /// does **not** clear diagnostics — they are preserved, and diagnostics discovery runs only
     /// when none exist yet. Manual Re-analyze bypasses the pickup cooldown, so any cooldown is
     /// cleared. The pause column is left alone and nothing refuses a re-analysis: reading is
-    /// outside both the freeze and the folder's hold.
+    /// outside the freeze.
     pub async fn rediscover(&self, name: &str) -> Result<()> {
         let ws = self
             .get_by_name(name)
@@ -2188,7 +2154,7 @@ mod tests {
             profile_confirmed: true,
             ..test_ws_named("/tmp/ws_invalid_profile", "ws_invalid_profile")
         };
-        let reported = status_reason(&ws, &crate::workspace_profile::read(&ws))
+        let reported = status_reason(&crate::workspace_profile::read(&ws))
             .expect("the owner is told the profile is invalid");
         assert!(
             reported.contains("confirmed profile is invalid") && reported.contains("default"),
@@ -2198,89 +2164,5 @@ mod tests {
             pipeline_gate(&crate::workspace_profile::read(&ws)).is_none(),
             "an invalid profile never stops the workspace"
         );
-    }
-
-    /// The folder's hold is drawn by what an agent does to the tree: a discovery pass, a launched
-    /// analysis, a research run, the maintainer and a ticket's analysis and verification round
-    /// leave the folder free — they only read. A ticket's development round, a launch and a
-    /// research run's cleanup hold it. A pause is wider than the hold and is not this rule.
-    #[test]
-    fn only_an_editor_holds_the_folder() {
-        use crate::agent::registry::{AGENT_REGISTRY, ParentKey};
-        let ws = Workspace {
-            profile_confirmed: true,
-            ..test_ws_named("/tmp/ws_readers_hold_nothing", "ws_readers_hold_nothing")
-        };
-        let read = crate::workspace_profile::read(&ws);
-        let analysing = Some(ParentKey::Ticket("reading_holds_ticket".to_string()));
-        let mut registered = Vec::new();
-        for (role, parent) in [
-            (Role::Discovery, None),
-            (Role::Maintainer, None),
-            (
-                Role::Analyst,
-                Some(ParentKey::AnalyzeRound("reading_round".to_string())),
-            ),
-            (
-                Role::Worker,
-                Some(ParentKey::Research("reading_run".to_string())),
-            ),
-            (Role::Analyst, analysing.clone()),
-            (Role::Reviewer, analysing.clone()),
-            (Role::Qa, analysing.clone()),
-        ] {
-            let agent_id = format!("{}_{}", role.as_str(), crate::generate_suffix());
-            let generation =
-                crate::util::test::register_running_agent(&agent_id, role, &ws, None, parent);
-            registered.push((agent_id, generation));
-            assert!(
-                AGENT_REGISTRY.folder_holder(ws.as_path(), &[]).is_none(),
-                "{role} is reading: it holds nothing",
-            );
-            assert!(
-                status_reason(&ws, &read).is_none(),
-                "{role} is not another writer for the listing",
-            );
-        }
-        for (agent_id, generation) in registered {
-            AGENT_REGISTRY.deregister(&agent_id, generation);
-        }
-
-        // A research run's cleanup deletes the run's folder: the one writer under that parent.
-        let cleanup = format!("cleanup_{}", crate::generate_suffix());
-        let cleanup_parent = ParentKey::Research("reading_run".to_string());
-        let cleanup_generation = crate::util::test::register_running_agent(
-            &cleanup,
-            Role::Sanitation,
-            &ws,
-            None,
-            Some(cleanup_parent.clone()),
-        );
-        assert_eq!(
-            AGENT_REGISTRY
-                .folder_holder(ws.as_path(), &[])
-                .map(|holder| holder.agent_id),
-            Some(cleanup.clone()),
-            "a research run's cleanup writes the folder",
-        );
-        AGENT_REGISTRY.deregister(&cleanup, cleanup_generation);
-
-        let stage = format!("ticket_{}", crate::generate_suffix());
-        let stage_generation =
-            crate::util::test::register_running_agent(&stage, Role::Engineer, &ws, None, analysing);
-        let holder = AGENT_REGISTRY
-            .folder_holder(ws.as_path(), &[])
-            .expect("a development round edits the folder");
-        assert_eq!(holder.agent_id, stage, "the round is the holder");
-        assert!(
-            status_reason(&ws, &read).is_none(),
-            "and the listing still calls the workspace's own stage its own work",
-        );
-        assert!(
-            !own_work_groups(&AGENT_REGISTRY.list(), &ws).is_empty(),
-            "the ticket round is the workspace's own work",
-        );
-
-        AGENT_REGISTRY.deregister(&stage, stage_generation);
     }
 }

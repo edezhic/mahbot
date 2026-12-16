@@ -25,7 +25,6 @@ pub(crate) mod files;
 pub(crate) mod grants;
 pub(crate) mod hyperframes;
 pub(crate) mod image_gen;
-pub(crate) mod implement;
 pub(crate) mod listing;
 pub mod media_catalog;
 // The one always-present dispatcher onto every MCP connection.
@@ -111,10 +110,6 @@ pub(crate) fn format_durations(durations: &[i64]) -> String {
     let values: Vec<String> = distinct.iter().map(i64::to_string).collect();
     join_capped(&values, MAX_LIST_VALUES)
 }
-
-/// Argument aliases for file path parameters: `"file"` and `"filename"` are remapped to `"path"` —
-/// but not for the document and computer tools, which refuse a stray key.
-const PATH_ALIAS_KEYS: &[&str] = &["file", "filename"];
 
 fn check_size_within(meta: &std::fs::Metadata, limit: u64, label: &str) -> anyhow::Result<()> {
     if meta.len() > limit {
@@ -205,7 +200,6 @@ pub(crate) use report_gap::ReportGapTool;
 pub(crate) use say::SayTool;
 pub(crate) use search::SearchTool;
 pub(crate) use search_archived_tickets::SearchArchivedTicketsTool;
-pub(crate) use send::Addressee;
 pub(crate) use shell::{ShellMode, ShellTool};
 pub(crate) use show_tab::ShowTabTool;
 pub(crate) use sleep::SleepTool;
@@ -505,46 +499,7 @@ impl std::fmt::Display for CallSuspended {
 
 impl std::error::Error for CallSuspended {}
 
-// The job-scoped parameters every durable sync core takes. Beyond `(ws, task)` these are the values
-// the sync wrappers read from the task-locals and job row, so the core never touches
-// `CURRENT_TOOL_*` itself.
-
-pub(crate) struct CoreJobArgs<'a> {
-    pub job_id: &'a str,
-    pub caller_role: crate::Role,
-    pub user_name: &'a str,
-    pub channel: &'a str,
-    pub spawn: Option<SpawnRecord<'a>>,
-    /// Caller session pin persisted at fresh spawn so the resume-completion step can find
-    /// caller-owned launched jobs. Always `None` on resume — the row already carries it.
-    pub caller_agent_id: Option<&'a str>,
-    /// A checkpoint DB error fails a sync call so it is retried; async and boot-resume warn and go
-    /// on.
-    pub fail_on_checkpoint_error: bool,
-    /// The chain this round is a step of, when it is one — written onto the `jobs` row so a restart
-    /// resumes the same chain. It is also the round's Running Agents group.
-    pub chain: Option<&'a crate::launch::Chain>,
-    /// The schema this round's answer must come back as, when the caller asked for one — written
-    /// onto the `jobs` row at spawn so a restart can transform again (fail-open: a replay forwards
-    /// the answer unchanged).
-    pub extract: Option<&'a crate::extract::Extract>,
-}
-
-/// The jobs-row fields a fresh dispatch writes — read ONLY when the call actually spawns, so a
-/// resume never hands the chosen directory's name to the delivery key.
-pub(crate) struct SpawnRecord<'a> {
-    /// The CALLER's own workspace name: the durable delivery key, never the chosen directory.
-    pub delivery_name: &'a str,
-    /// The directory the round runs in when the caller named one; a restart resumes into it.
-    pub exec_dir: Option<&'a str>,
-    /// The CALLER's custom-role launch, persisted as `jobs.custom_launch` so a boot resume rebuilds
-    /// the envelope. The WHOLE launch travels.
-    pub custom_launch: Option<&'a crate::Launch>,
-    /// The caller asked for no delivery; a fresh dispatch sets it, a resume reads it off the row.
-    pub suppressed: bool,
-}
-
-/// The single outcome form of the durable sync cores: `Terminal` wraps a result, `DrainCut` means
+/// The single outcome form of the durable round: `Terminal` wraps a result, `DrainCut` means
 /// drain/shutdown (the job stays `launched` for resume), `Cancelled` means the round saw its cancel
 /// signal.
 pub(crate) enum SyncCoreOutcome {
@@ -565,496 +520,224 @@ impl Delivered {
     }
 }
 
-/// The durable round cores, behind one interface so the async dispatch, the resume-completion loop
-/// and the per-tool wrappers share one body. Only `Worker` is dispatched fresh.
-#[derive(Copy, Clone)]
-pub(crate) enum SyncDurableCore {
-    Analyze,
-    Worker,
+/// Refuse a cancel that landed before this resume registered its guard.
+fn analyze_stopped_by_cancel(job_id: &str) -> bool {
+    if !crate::stop::cancelled(job_id) {
+        return false;
+    }
+    tracing::info!(job = %job_id, "Analyze round stopped by cancel — nothing delivered");
+    true
 }
 
-impl SyncDurableCore {
-    #[must_use]
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Analyze => "Analyze",
-            Self::Worker => "Worker",
-        }
-    }
+/// The answer a durable analyze round delivers, and the shape it came back in: its JSON form when
+/// the caller asked for a schema, else the round's own result. A failed transformation forwards the
+/// whole answer, so the round's work is never lost and the round is never re-run.
+async fn analyze_deliverable(
+    job_id: &str,
+    workspace: &str,
+    extract: Option<&crate::extract::Extract>,
+    result: anyhow::Result<String>,
+) -> anyhow::Result<Delivered> {
+    let answer = result?;
+    let Some(extract) = extract else {
+        return Ok(Delivered { answer });
+    };
+    let conversation = round_conversation(job_id).await;
+    let transformed = crate::extract::answer_as_json(
+        Some(extract),
+        &crate::extract::StepContext {
+            role: crate::Role::Analyst,
+            workspace,
+            conversation: conversation.as_deref(),
+            parent: None,
+        },
+        &answer,
+    )
+    .await;
+    Ok(Delivered {
+        answer: transformed,
+    })
+}
 
-    pub(crate) fn kind_str(self) -> &'static str {
-        match self {
-            Self::Analyze => crate::jobs::SpawnChild::Analyze.kind_str(),
-            Self::Worker => crate::jobs::SpawnChild::Implement.kind_str(),
+/// Shared sync resume of the durable analyze round: run the resume preamble, then the round as a
+/// resume (`spawn: None`), mapping the outcome to [`crate::jobs::SyncResumeOutcome`].
+pub(crate) async fn resume_analyze_sync_core(
+    ws: &crate::Workspace,
+    job_id: &str,
+) -> anyhow::Result<crate::jobs::SyncResumeOutcome> {
+    let (caller, caller_role) = match crate::jobs::resume_job_preamble_discrete(
+        &crate::session::store().conn,
+        job_id,
+        "Analyze resume",
+        "Analyze resume",
+    )
+    .await
+    {
+        crate::jobs::ResumePreamble::Proceed(caller, caller_role) => (caller, caller_role),
+        crate::jobs::ResumePreamble::DrainCut => {
+            return Ok(crate::jobs::SyncResumeOutcome::DrainCut);
         }
-    }
-
-    /// The role the round itself runs as — the model its answer's transformation runs on, never the
-    /// caller's role. Its arm keeps the mapping total.
-    #[must_use]
-    fn role(self) -> crate::Role {
-        match self {
-            Self::Analyze => crate::Role::Analyst,
-            Self::Worker => crate::Role::Worker,
-        }
-    }
-
-    /// Resolve a dangling tool call to the core that settles it, from the tool plus its choice
-    /// argument — never by matching a stored round kind; anything else resolves to `None` and is
-    /// re-executed instead. A recorded `analyze` never resolves: a call left dangling by a crash was
-    /// never acknowledged, so it is settled with a note instead of dispatching again.
-    #[must_use]
-    pub(crate) fn from_call(name: &str, args: &serde_json::Value) -> Option<Self> {
-        // A chain call is never settled as an ordinary round: binding its first step would deliver
-        // an intermediate answer and drop the rest. It is re-executed instead.
-        if args
-            .get(crate::tools::send::FOR_ARG)
-            .is_some_and(|value| !value.is_null())
-        {
-            return None;
-        }
-        // Each tool's sync form is its narrowest choice: the worker addressee. An absent or null
-        // choice is that kind — how a frame predating the merge reconnects to its unfinished round.
-        let (core, argument, own_choice) = match name {
-            "send" => (Self::Worker, Addressee::ARG, Addressee::Worker.as_str()),
-            // The merged tool's dispatch is the old `send`; any other action is never resumed.
-            crate::tools::agents::NAME
-                if args.get("action").and_then(serde_json::Value::as_str) == Some("dispatch") =>
-            {
-                (Self::Worker, Addressee::ARG, Addressee::Worker.as_str())
-            }
-            _ => return None,
-        };
-        match args.get(argument) {
-            None | Some(serde_json::Value::Null) => {}
-            Some(serde_json::Value::String(value)) if value == own_choice => {}
-            Some(_) => return None,
-        }
-        Some(core)
-    }
-
-    pub(crate) async fn run(
-        self,
-        ws: &crate::Workspace,
-        task: &str,
-        args: CoreJobArgs<'_>,
-    ) -> anyhow::Result<SyncCoreOutcome> {
-        match self {
-            Self::Analyze => {
-                crate::tools::analyze::run_analyze_with_job(ws, task, args.job_id).await
-            }
-            Self::Worker => crate::tools::implement::run_implement_with_job(ws, task, args).await,
-        }
-    }
-
-    /// Abandon this dispatch's own row after the call already failed: the failure IS the result. A
-    /// drain-cut keeps the row.
-    async fn abandon_failed_dispatch(conn: &crate::db::Connection, job_id: &str, label: &str) {
-        if let Err(e) = crate::jobs::terminalize_job(conn, job_id).await {
-            tracing::warn!(
-                job = %job_id,
-                error = %e,
-                "Failed to abandon the failed {label} dispatch's row",
-            );
-        }
-    }
-
-    fn cancel_guard(self, job_id: &str) -> Option<crate::stop::RunGuard> {
-        match self {
-            Self::Analyze => Some(crate::stop::register(job_id)),
-            Self::Worker => None,
-        }
-    }
-
-    fn stopped_by_cancel(self, job_id: &str) -> bool {
-        if !crate::stop::cancelled(job_id) {
-            return false;
-        }
-        tracing::info!(job = %job_id, "{} round stopped by cancel — nothing delivered", self.label());
-        true
-    }
-
-    /// Shared sync dispatch: read the task-locals, generate a job id, run the core as a fresh spawn
-    /// (it writes the jobs row), then terminalize or surface [`CallSuspended`] on a drain-cut.
-    pub(crate) async fn run_sync_dispatch(
-        self,
-        ws: &crate::Workspace,
-        task: &str,
-        caller_role: crate::Role,
-    ) -> anyhow::Result<String> {
-        let caller_agent_id = crate::agent::CURRENT_TOOL_AGENT_ID
-            .try_with(Clone::clone)
-            .unwrap_or(None);
-        let user_name = crate::agent::tool_user_name();
-        let channel = crate::agent::tool_channel();
-        let conn = &crate::session::store().conn;
-
-        let job_id = crate::generate_id();
-        let custom = crate::agent::tool_delegation_launch();
-        let args = CoreJobArgs {
-            job_id: &job_id,
-            caller_role: caller_role.for_launch(custom.as_ref()),
-            user_name: &user_name,
-            channel: &channel,
-            spawn: Some(SpawnRecord {
-                delivery_name: &ws.name,
-                exec_dir: None,
-                custom_launch: custom.as_ref(),
-                suppressed: false,
-            }),
-            caller_agent_id: caller_agent_id.as_deref(),
-            fail_on_checkpoint_error: caller_agent_id.is_some(),
-            chain: None,
-            extract: None,
-        };
-        let outcome = match self.run(ws, task, args).await {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                Self::abandon_failed_dispatch(conn, &job_id, self.label()).await;
-                return Err(e);
-            }
-        };
-        match outcome {
-            SyncCoreOutcome::Terminal(Ok(text)) => {
-                crate::jobs::terminalize_job(conn, &job_id).await?;
-                Ok(text)
-            }
-            SyncCoreOutcome::Terminal(Err(e)) => {
-                Self::abandon_failed_dispatch(conn, &job_id, self.label()).await;
-                Err(e)
-            }
-            SyncCoreOutcome::DrainCut => {
-                tracing::info!(
-                    job = %job_id,
-                    "{} round cut short by drain — job stays launched for deterministic resume",
-                    self.label(),
-                );
-                Err(anyhow::Error::new(crate::tools::CallSuspended))
-            }
-            SyncCoreOutcome::Cancelled => Err(crate::tools::internal_fault(
-                "a sync round observed a cancel signal it never registered",
-            )),
-        }
-    }
-
-    /// Shared sync resume: run the resume preamble, then the core as a resume (`spawn: None`),
-    /// mapping the outcome to [`crate::jobs::SyncResumeOutcome`]. A live resume passes `true` (fail
-    /// the round), the boot-resume `false`.
-    pub(crate) async fn resume_sync_core(
-        self,
-        ws: &crate::Workspace,
-        job_id: &str,
-        sync_resume: bool,
-    ) -> anyhow::Result<crate::jobs::SyncResumeOutcome> {
-        let label = self.label();
-        let (caller, caller_role) = match crate::jobs::resume_job_preamble_discrete(
-            &crate::session::store().conn,
-            job_id,
-            &format!("{label} resume"),
-            &format!("{label} resume"),
-        )
-        .await
-        {
-            crate::jobs::ResumePreamble::Proceed(caller, caller_role) => (caller, caller_role),
-            crate::jobs::ResumePreamble::DrainCut => {
-                return Ok(crate::jobs::SyncResumeOutcome::DrainCut);
-            }
-            crate::jobs::ResumePreamble::Gone => {
-                return Ok(crate::jobs::SyncResumeOutcome::Gone);
-            }
-            // An unreadable row is an infra failure, not an abandon: fail the round so the
-            // caller-driven path never surfaces an "explicitly abandoned" note for a live job.
-            crate::jobs::ResumePreamble::Unreadable(e) => {
-                return Err(e.context(format!("{label} resume: job row unreadable")));
-            }
-        };
-        let chain = caller.chain.step().cloned();
-        // A chain step whose record can no longer be read must not deliver as an ordinary
-        // delegation — its answer would reach the caller mid-chain, so the round is abandoned.
-        if crate::tools::chain::abandon_unreadable(
-            &caller.chain,
-            &crate::launch::Step::worker(),
-            &ws.name,
-            Some(job_id),
-        )
-        .await
-        {
+        crate::jobs::ResumePreamble::Gone => {
             return Ok(crate::jobs::SyncResumeOutcome::Gone);
         }
-        let args = CoreJobArgs {
-            job_id,
+        // An unreadable row is an infra failure, not an abandon: fail the round so the
+        // caller-driven path never surfaces an "explicitly abandoned" note for a live job.
+        crate::jobs::ResumePreamble::Unreadable(e) => {
+            return Err(e.context("Analyze resume: job row unreadable"));
+        }
+    };
+    let run = crate::tools::analyze::run_analyze_with_job(ws, &caller.task, job_id).await;
+    match run {
+        Ok(SyncCoreOutcome::Terminal(result)) => Ok(crate::jobs::SyncResumeOutcome::Terminal(
             caller_role,
-            user_name: &caller.user_name,
-            channel: &caller.channel,
-            spawn: None,
-            caller_agent_id: None,
-            fail_on_checkpoint_error: sync_resume,
-            chain: chain.as_ref(),
-            extract: None,
-        };
-        let run = self.run(ws, &caller.task, args).await;
-        match run {
-            Ok(SyncCoreOutcome::Terminal(result)) => Ok(crate::jobs::SyncResumeOutcome::Terminal(
-                caller_role,
-                caller,
-                result,
-            )),
-            Ok(SyncCoreOutcome::DrainCut) => {
-                tracing::info!(
-                    job = %job_id,
-                    "{label} resume drain-cut — outcome checkpointed, job stays for next boot",
-                );
-                Ok(crate::jobs::SyncResumeOutcome::DrainCut)
-            }
-            // A cancel landed during this resume: the round stopped and its rows are the cancel
-            // action's, so there is nothing to deliver.
-            Ok(SyncCoreOutcome::Cancelled) => Ok(crate::jobs::SyncResumeOutcome::Gone),
-            Err(e) => Err(e),
+            caller,
+            result,
+        )),
+        Ok(SyncCoreOutcome::DrainCut) => {
+            tracing::info!(
+                job = %job_id,
+                "Analyze resume drain-cut — outcome checkpointed, job stays for next boot",
+            );
+            Ok(crate::jobs::SyncResumeOutcome::DrainCut)
         }
+        // A cancel landed during this resume: the round stopped and its rows are the cancel
+        // action's, so there is nothing to deliver.
+        Ok(SyncCoreOutcome::Cancelled) => Ok(crate::jobs::SyncResumeOutcome::Gone),
+        Err(e) => Err(e),
     }
+}
 
-    #[must_use]
-    pub(crate) fn message_kind(self) -> MessageKind {
-        match self {
-            Self::Analyze => MessageKind::AnalyzeToolResult,
-            Self::Worker => MessageKind::ImplementResult,
-        }
+/// Boot-resume a durable analyze round: resolve the execution workspace, run the round as a
+/// resume, then terminalize and route to the ORIGINAL caller — never the Manager. A panicking round
+/// is reported; drain aborts quietly, a cancel discards the result.
+#[expect(clippy::too_many_lines)] // one round's whole resume: run, settle, deliver
+pub(crate) async fn resume_analyze_round(
+    job_id: &str,
+    delivery: &crate::Workspace,
+    exec_dir: Option<&str>,
+) {
+    let _cancel_guard = crate::stop::register(job_id);
+    // A cancel can land between the boot scan and the registration above; its mark reaches that
+    // registration, so the signal is already fired.
+    if analyze_stopped_by_cancel(job_id) {
+        return;
     }
-
-    /// Build the async result envelope: the analyze one keeps the caller-generated `job_id` as its
-    /// first body line so the result correlates with the ack; the worker's is the
-    /// `<worker-report>`.
-    #[must_use]
-    pub(crate) fn build_async_message(
-        self,
-        job_id: &str,
-        result: &anyhow::Result<String>,
-        exec_dir: Option<&str>,
-        delivery: &crate::Workspace,
-    ) -> String {
-        match self {
-            Self::Analyze => {
-                build_async_result_envelope(job_id, result, "analyze-tool-result", exec_dir)
-            }
-            Self::Worker => build_worker_envelope(
-                exec_dir.unwrap_or(&delivery.path),
-                None,
-                &worker_report_text(result),
-            ),
-        }
-    }
-
-    /// The answer a durable round delivers, and the shape it came back in: its JSON form when the
-    /// caller asked for a schema, else the round's own result. A failed transformation forwards the
-    /// whole answer, so the round's work is never lost and the round is never re-run.
-    async fn deliverable(
-        self,
-        job_id: &str,
-        workspace: &str,
-        extract: Option<&crate::extract::Extract>,
-        result: anyhow::Result<String>,
-    ) -> anyhow::Result<Delivered> {
-        let answer = result?;
-        let Some(extract) = extract else {
-            return Ok(Delivered { answer });
-        };
-        let conversation = round_conversation(job_id).await;
-        let transformed = crate::extract::answer_as_json(
-            Some(extract),
-            &crate::extract::StepContext {
-                role: self.role(),
-                workspace,
-                conversation: conversation.as_deref(),
-                parent: None,
+    let resumed = caught_round("Analyze resume", async {
+        match exec_dir {
+            None => resume_analyze_sync_core(delivery, job_id).await,
+            Some(dir) => match crate::tools::delegation::workspace_at_dir(dir).await {
+                Ok(exec) => {
+                    // Released however this ends: a directory's engine is registered for the
+                    // process lifetime, which a panic must not leave behind.
+                    let _engine = ExecEngineGuard(&exec);
+                    resume_analyze_sync_core(&exec, job_id).await
+                }
+                Err(e) => Err(e),
             },
-            &answer,
-        )
-        .await;
-        Ok(Delivered {
-            answer: transformed,
-        })
-    }
-
-    /// Boot-resume a durable round: resolve the execution workspace, run the core as a resume, then
-    /// terminalize and route to the ORIGINAL caller — never the Manager. A panicking round is
-    /// reported; drain aborts quietly, a cancel discards the result.
-    #[expect(clippy::too_many_lines)] // one round's whole resume: run, settle, deliver
-    pub(crate) async fn resume_durable_round(
-        self,
-        job_id: &str,
-        delivery: &crate::Workspace,
-        exec_dir: Option<&str>,
-    ) {
-        let label = self.label();
-        let _cancel_guard = self.cancel_guard(job_id);
-        // A cancel can land between the boot scan and the registration above; its mark reaches that
-        // registration, so the signal is already fired.
-        if self.stopped_by_cancel(job_id) {
+        }
+    })
+    .await
+    .unwrap_or_else(|panic| Err(anyhow::anyhow!("the round panicked: {panic}")));
+    let (caller_role, caller, custom, result) = match resumed {
+        Ok(crate::jobs::SyncResumeOutcome::Terminal(caller_role, caller, result)) => {
+            let custom = caller.custom_launch.as_deref().cloned();
+            (caller_role, caller, custom, result)
+        }
+        // Drain-cut mid-resume: abort quietly — the row is left `launched` for the boot resume.
+        // A row gone (an explicit abandon, or a cancel) has nothing to answer. Neither is a
+        // verdict.
+        Ok(crate::jobs::SyncResumeOutcome::DrainCut | crate::jobs::SyncResumeOutcome::Gone) => {
             return;
         }
-        let resumed = caught_round(&format!("{label} resume"), async {
-            match exec_dir {
-                None => self.resume_sync_core(delivery, job_id, false).await,
-                Some(dir) => match crate::tools::delegation::workspace_at_dir(dir).await {
-                    Ok(exec) => {
-                        // Released however this ends: a directory's engine is registered for the
-                        // process lifetime, which a panic must not leave behind.
-                        let _engine = ExecEngineGuard(&exec);
-                        self.resume_sync_core(&exec, job_id, false).await
-                    }
-                    Err(e) => Err(e),
-                },
-            }
-        })
-        .await
-        .unwrap_or_else(|panic| Err(anyhow::anyhow!("the round panicked: {panic}")));
-        let (caller_role, caller, custom, result) = match resumed {
-            Ok(crate::jobs::SyncResumeOutcome::Terminal(caller_role, caller, result)) => {
-                let custom = caller.custom_launch.as_deref().cloned();
-                (caller_role, caller, custom, result)
-            }
-            // Drain-cut mid-resume: abort quietly — the row is left `launched` for the boot resume.
-            // A row gone (an explicit abandon, or a cancel) has nothing to answer. Neither is a
-            // verdict.
-            Ok(crate::jobs::SyncResumeOutcome::DrainCut | crate::jobs::SyncResumeOutcome::Gone) => {
-                return;
-            }
-            // Resume infra failure, an unusable recorded directory, or a panicked round: deliver an
-            // error envelope to the ORIGINAL caller.
-            Err(e) => {
-                let (caller, caller_role) = match crate::jobs::resume_job_preamble_discrete(
-                    &crate::session::store().conn,
-                    job_id,
-                    &format!("{label} resume"),
-                    &format!("{label} resume"),
-                )
-                .await
-                {
-                    crate::jobs::ResumePreamble::Proceed(caller, caller_role) => {
-                        (caller, caller_role)
-                    }
-                    // A row gone under this resume has no caller to report to and no record to
-                    // settle; a drain keeps it, an unreadable one is retried.
-                    crate::jobs::ResumePreamble::Gone
-                    | crate::jobs::ResumePreamble::DrainCut
-                    | crate::jobs::ResumePreamble::Unreadable(_) => return,
-                };
-                let custom = caller.custom_launch.as_deref().cloned();
-                // A chain step whose record can no longer be read is abandoned here too: a gone
-                // recorded directory reaches this arm without `resume_sync_core` reading the
-                // preamble.
-                if crate::tools::chain::abandon_unreadable(
-                    &caller.chain,
-                    &crate::launch::Step::worker(),
-                    &delivery.name,
-                    Some(job_id),
-                )
-                .await
-                {
-                    return;
-                }
-                if let Some(chain) = caller.chain.step() {
-                    crate::tools::chain::fail(chain, &e.to_string()).await;
-                    return;
-                }
-                let envelope = crate::jobs::complete_durable_job(
-                    job_id,
-                    self.build_async_message(job_id, &Err(e), exec_dir, delivery),
-                    self.message_kind(),
-                    caller_role,
-                    &caller.user_name,
-                    &caller.channel,
-                    &delivery.name,
-                    custom,
-                    caller.target_agent_id.as_deref(),
-                    None,
-                    caller.suppressed,
-                )
-                .await;
-                if self.stopped_by_cancel(job_id) {
-                    return;
-                }
-                crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
-                return;
-            }
-        };
-        // Drain/shutdown fired after the round returned: abort quietly without routing or deleting
-        // the row — the outcomes are checkpointed, and routing a partial result here would race the
-        // exit.
-        if crate::shutdown::aborting() {
-            tracing::info!(
-                job = %job_id,
-                "{label} resume aborted after the round completed — job stays for next boot",
-            );
-            return;
-        }
-        // A chain step's answer goes on to the next step, or comes back as the chain's final
-        // answer. The hand-off consumes this round's row, so a replay finds the next step instead
-        // of delivering the answer to the caller.
-        if let Some(chain) = caller.chain.step() {
-            if let Err(e) = &result
-                && crate::launch::is_paused(e)
+        // Resume infra failure, an unusable recorded directory, or a panicked round: deliver an
+        // error envelope to the ORIGINAL caller.
+        Err(e) => {
+            let (caller, caller_role) = match crate::jobs::resume_job_preamble_discrete(
+                &crate::session::store().conn,
+                job_id,
+                "Analyze resume",
+                "Analyze resume",
+            )
+            .await
             {
-                crate::tools::chain::stop_quietly(chain).await;
+                crate::jobs::ResumePreamble::Proceed(caller, caller_role) => (caller, caller_role),
+                // A row gone under this resume has no caller to report to and no record to
+                // settle; a drain keeps it, an unreadable one is retried.
+                crate::jobs::ResumePreamble::Gone
+                | crate::jobs::ResumePreamble::DrainCut
+                | crate::jobs::ResumePreamble::Unreadable(_) => return,
+            };
+            let custom = caller.custom_launch.as_deref().cloned();
+            let envelope = crate::jobs::complete_durable_job(
+                job_id,
+                build_async_result_envelope(job_id, &Err(e), exec_dir),
+                MessageKind::AnalyzeToolResult,
+                caller_role,
+                &caller.user_name,
+                &caller.channel,
+                &delivery.name,
+                custom,
+                caller.target_agent_id.as_deref(),
+                None,
+                caller.suppressed,
+            )
+            .await;
+            if analyze_stopped_by_cancel(job_id) {
                 return;
             }
-            let conversation = if chain.current.extract.is_some() {
-                round_conversation(job_id).await
-            } else {
-                None
-            };
-            let (answer, reason) = match &result {
-                Ok(answer) => (
-                    Some(answer.as_str()),
-                    "the step ended without an answer".to_string(),
-                ),
-                Err(e) => (None, e.to_string()),
-            };
-            crate::tools::chain::settle(chain, conversation.as_deref(), answer, &reason).await;
+            crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
             return;
         }
-        let delivered = self
-            .deliverable(job_id, &delivery.name, caller.extract.as_ref(), result)
-            .await;
-        // A workspace freeze cut the round short: stopped, not failed. The row stays `launched` for
-        // the unpause re-drive.
-        if let Err(e) = &delivered
-            && crate::launch::is_paused(e)
-        {
-            tracing::info!(
-                job = %job_id,
-                "{} round stopped by a workspace pause — resumes at unpause",
-                self.label(),
-            );
-            return;
-        }
-        let result = delivered.map(Delivered::into_answer);
-        let envelope = crate::jobs::complete_durable_job(
-            job_id,
-            self.build_async_message(job_id, &result, exec_dir, delivery),
-            self.message_kind(),
-            caller_role,
-            &caller.user_name,
-            &caller.channel,
-            &delivery.name,
-            custom,
-            caller.target_agent_id.as_deref(),
-            result.as_deref().ok(),
-            caller.suppressed,
-        )
-        .await;
-        // A cancel landed while this resume ran: its result is never delivered — the last look
-        // before the route.
-        if self.stopped_by_cancel(job_id) {
-            return;
-        }
-        // A drain that began while this round ran routes nothing: a waiting stage's result is
-        // already queued, and a routed one would start a turn the drain is winding down.
-        if crate::shutdown::aborting() {
-            return;
-        }
-        crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
+    };
+    // Drain/shutdown fired after the round returned: abort quietly without routing or deleting
+    // the row — the outcomes are checkpointed, and routing a partial result here would race the
+    // exit.
+    if crate::shutdown::aborting() {
+        tracing::info!(
+            job = %job_id,
+            "Analyze resume aborted after the round completed — job stays for next boot",
+        );
+        return;
     }
+    let delivered =
+        analyze_deliverable(job_id, &delivery.name, caller.extract.as_ref(), result).await;
+    // A workspace freeze cut the round short: stopped, not failed. The row stays `launched` for
+    // the unpause re-drive.
+    if let Err(e) = &delivered
+        && crate::launch::is_paused(e)
+    {
+        tracing::info!(
+            job = %job_id,
+            "Analyze round stopped by a workspace pause — resumes at unpause",
+        );
+        return;
+    }
+    let result = delivered.map(Delivered::into_answer);
+    let envelope = crate::jobs::complete_durable_job(
+        job_id,
+        build_async_result_envelope(job_id, &result, exec_dir),
+        MessageKind::AnalyzeToolResult,
+        caller_role,
+        &caller.user_name,
+        &caller.channel,
+        &delivery.name,
+        custom,
+        caller.target_agent_id.as_deref(),
+        result.as_deref().ok(),
+        caller.suppressed,
+    )
+    .await;
+    // A cancel landed while this resume ran: its result is never delivered — the last look
+    // before the route.
+    if analyze_stopped_by_cancel(job_id) {
+        return;
+    }
+    // A drain that began while this round ran routes nothing: a waiting stage's result is
+    // already queued, and a routed one would start a turn the drain is winding down.
+    if crate::shutdown::aborting() {
+        return;
+    }
+    crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
 }
 
 /// Wrap a sub-agent/tool result in the async `<tag>` envelope: the `job_id` is the first body line
@@ -1063,9 +746,9 @@ impl SyncDurableCore {
 pub(crate) fn build_async_result_envelope(
     job_id: &str,
     result: &anyhow::Result<String>,
-    tag: &str,
     exec_dir: Option<&str>,
 ) -> String {
+    let tag = "analyze-tool-result";
     let dir_line = exec_dir.map_or_else(String::new, |dir| {
         format!(
             "\n\nDirectory: {}",
@@ -1089,16 +772,6 @@ async fn round_conversation(job_id: &str) -> Option<String> {
         .ok()?
         .first()
         .map(|row| row.agent_id.clone())
-}
-
-fn worker_report_text(result: &anyhow::Result<String>) -> String {
-    match result {
-        Ok(text) => text.clone(),
-        Err(e) => {
-            tracing::debug!(error = %e, "worker report failed");
-            format!("An error occurred: {e}")
-        }
-    }
 }
 
 /// Render a branch report: the `<worker-report>` envelope every worker answer uses, with the folder
@@ -1186,7 +859,6 @@ pub(crate) async fn image_payloads_from_markers(text: &str, limit: usize) -> Vec
         payloads.push(ImagePayload::from_compressed_meta(
             path,
             meta,
-            None,
             ImagePayloadSource::Generated,
         ));
         if payloads.len() >= limit {
@@ -1314,12 +986,11 @@ impl ImagePayload {
     }
 
     /// Build an [`ImagePayload`] from a post-decode [`crate::util::CompressedImageMeta`] and the
-    /// caller's path, recovery note and tool: the infallible tail after the fallible decode.
+    /// caller's path and tool: the infallible tail after the fallible decode.
     #[must_use]
     pub(crate) fn from_compressed_meta(
         path: &std::path::Path,
         meta: crate::util::CompressedImageMeta,
-        recovery_note: Option<String>,
         source: ImagePayloadSource,
     ) -> Self {
         let crate::util::CompressedImageMeta {
@@ -1333,83 +1004,10 @@ impl ImagePayload {
             picture_size: sizes.file_size,
             copy_size: sizes.copy_size,
             format,
-            recovery_note,
+            recovery_note: None,
             note: None,
             source,
         }
-    }
-}
-
-/// Normalize a tool call name and arguments, repairing common agent mistakes; stats and dispatch
-/// use the result so recovered calls are attributed to the real tool.
-#[must_use]
-pub(crate) fn normalize_tool_call(
-    name: &str,
-    mut args: serde_json::Value,
-) -> (String, serde_json::Value) {
-    if name == "glob"
-        && let Some(obj) = args.as_object_mut()
-        && !obj.contains_key("mode")
-    {
-        obj.insert("mode".to_string(), serde_json::json!("files"));
-    }
-    let normalized_name = normalize_tool_name(name).to_string();
-    normalize_tool_arguments(&normalized_name, &mut args);
-    (normalized_name, args)
-}
-
-/// Map known tool-name aliases to their canonical names — shared by [`normalize_tool_call`] and
-/// [`find_tool`]. The `"glob"` alias resolves to `"search"` regardless of arguments.
-pub(crate) fn normalize_tool_name(name: &str) -> &str {
-    match name {
-        "bash" | "run_terminal_cmd" => "shell",
-        "grep" | "rg" | "grep_search" | "glob" => "search",
-        "read_file" => "read",
-        "str_replace" => "edit",
-        // pre-rename persisted tool calls (mahbot <0.6) still rebind across restarts
-        "browser" => "chrome",
-        _ => name,
-    }
-}
-
-fn normalize_tool_arguments(name: &str, args: &mut serde_json::Value) {
-    let Some(obj) = args.as_object_mut() else {
-        return;
-    };
-
-    // Apply path aliases for every tool call; a tool that does not take a "path" ignores the extra
-    // key — except `edit` and `computer`, whose contract refuses every argument an action does not
-    // take.
-    if name != "edit" && name != "computer" {
-        for &alias in PATH_ALIAS_KEYS {
-            remap_arg_key(obj, alias, "path");
-        }
-    }
-
-    match name {
-        "edit" => {
-            // Per-tool argument remaps specific to "edit".
-            remap_arg_key(obj, "old_str", "old_string");
-            remap_arg_key(obj, "new_str", "new_string");
-        }
-        "shell" => {
-            remap_arg_key(obj, "cmd", "command");
-            remap_arg_key(obj, "script", "command");
-        }
-        "get_ticket" | "update_ticket" | "add_comment" | "workspace" => {
-            remap_arg_key(obj, "id", "ticket_id");
-            remap_arg_key(obj, "ticket", "ticket_id");
-        }
-        _ => {}
-    }
-}
-
-/// Move `from` → `to` only when the canonical key is absent; the canonical value always wins.
-fn remap_arg_key(obj: &mut serde_json::Map<String, serde_json::Value>, from: &str, to: &str) {
-    if !obj.contains_key(to)
-        && let Some(v) = obj.remove(from)
-    {
-        obj.insert(to.to_string(), v);
     }
 }
 
@@ -1437,20 +1035,15 @@ impl ToolAnswer {
     }
 }
 
-/// Look up a tool by name, resolving aliases via [`normalize_tool_name`]. The slice is the set
-/// [`crate::agent::role_tools_and_specs`] assembled — registry entries through [`registry::build`]
-/// plus the run-scoped `chrome`, `reference`, `read` and a held `custom` — so a registered tool is
-/// dispatched here without a second table.
+/// Look up a tool by name. The slice is the set [`crate::agent::role_tools_and_specs`] assembled —
+/// registry entries through [`registry::build`] plus the run-scoped `chrome`, `reference`, `read`
+/// and a held `custom` — so a registered tool is dispatched here without a second table.
 #[must_use]
 pub(crate) fn find_tool<'a>(tools: &'a [Box<dyn Tool>], name: &str) -> Option<&'a dyn Tool> {
-    let normalized = normalize_tool_name(name);
-    tools
-        .iter()
-        .find(|t| t.name() == normalized)
-        .map(Box::as_ref)
+    tools.iter().find(|t| t.name() == name).map(Box::as_ref)
 }
 
-pub(crate) const GENERATED_DIR: &str = "generated";
+pub(crate) use crate::users::GENERATED_DIR;
 
 pub(crate) fn output_directory(ws: &Workspace, fallback: &str) -> PathBuf {
     crate::agent::tool_output_dir().unwrap_or_else(|| ws.as_path().join(fallback))
@@ -1822,7 +1415,6 @@ async fn fetch_async_video(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Role;
     use crate::Tool;
     use tempfile::TempDir;
 
@@ -1924,7 +1516,7 @@ mod tests {
             .await
             .unwrap();
         let payload =
-            ImagePayload::from_compressed_meta(&path, meta, None, ImagePayloadSource::Generated);
+            ImagePayload::from_compressed_meta(&path, meta, ImagePayloadSource::Generated);
 
         assert_eq!(
             payload.picture_size,
@@ -1983,7 +1575,7 @@ mod tests {
             .await
             .unwrap();
         let payload =
-            ImagePayload::from_compressed_meta(&path, meta, None, ImagePayloadSource::Generated);
+            ImagePayload::from_compressed_meta(&path, meta, ImagePayloadSource::Generated);
 
         assert_eq!(payload.picture_size, (width, height));
         assert_eq!(payload.copy_size, (width, height));
@@ -2148,95 +1740,5 @@ mod tests {
                 .contains("must be a file inside your own workspace"),
             "unexpected error: {err}"
         );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(provider, drain, handover_records)]
-    async fn a_frozen_durable_round_stays_launched_for_the_unpause_re_drive() {
-        use std::sync::Arc;
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
-        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
-        let _policy_guard =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let fake = Arc::new(
-            crate::util::test::FakeProvider::new()
-                .ok_tool_call("read")
-                .ok("never reached")
-                .hold_call(1, gate.clone()),
-        );
-        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("frozen_durable_round")
-                .to_string_lossy(),
-            "frozen_durable_round_ws",
-        )
-        .await;
-        let job_id = format!("frozen_round_{}", crate::generate_suffix());
-        let worker = format!("frozen_worker_{}", crate::generate_suffix());
-        crate::jobs::spawn_job(
-            &crate::session::store().conn,
-            &job_id,
-            "do the work",
-            &ws.name,
-            crate::users::ADMIN_USER_NAME,
-            "cli",
-            Role::Assistant,
-            &[crate::jobs::NewAgent {
-                agent_id: worker,
-                kind: crate::jobs::AgentKind::Worker,
-                idx: Some(0),
-                task: "do the work".to_string(),
-            }],
-            &crate::jobs::SpawnChild::Implement,
-            crate::jobs::Dispatch::default(),
-        )
-        .await
-        .expect("the round's own row");
-        let target = crate::jobs::target_agent_id(
-            None,
-            crate::users::ADMIN_USER_NAME,
-            Role::Assistant.as_str(),
-            &ws.name,
-        );
-        let mut report = crate::agent::message_router::register_agent(&target);
-
-        let round = {
-            let job_id = job_id.clone();
-            let ws = ws.clone();
-            tokio::spawn(async move {
-                crate::tools::implement::resume_implement_round(&job_id, &ws, None).await;
-            })
-        };
-        for _ in 0..500 {
-            if !fake.request_fingerprints.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        crate::agent::registry::AGENT_REGISTRY.cancel_by_workspace_pause(&ws.name);
-        gate.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(30), round)
-            .await
-            .expect("the round finishes in time")
-            .expect("the round finishes");
-
-        assert!(
-            report.try_recv().is_err(),
-            "a stopped round delivers no failure envelope — nothing went wrong"
-        );
-        let resumable = crate::jobs::resumable_for_workspace(&ws.name)
-            .await
-            .expect("the rounds a resume would re-drive");
-        assert!(
-            resumable
-                .iter()
-                .any(|job| matches!(job, crate::jobs::ResumableJob::Implement { job_id: id, .. } if *id == job_id)),
-            "the stopped round is exactly what the unpause re-drive resumes"
-        );
-        crate::agent::message_router::unregister_agent(&target);
     }
 }

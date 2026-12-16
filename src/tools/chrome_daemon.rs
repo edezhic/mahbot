@@ -164,13 +164,7 @@ struct AttemptBudget {
 impl AttemptBudget {
     /// Decide whether an attempt is allowed, updating the bookkeeping. Backoff is checked before
     /// the attempt cap, so the final grace after the last attempt is honored before the halt fires.
-    fn gate(
-        &mut self,
-        max: u32,
-        backoff: &[Duration],
-        cooldown: Duration,
-        now: Instant,
-    ) -> RecoveryGate {
+    fn gate(&mut self, max: u32, backoff: &[Duration], now: Instant) -> RecoveryGate {
         if self.halted {
             if self.halted_until.is_some_and(|until| now < until) {
                 return RecoveryGate::Cooldown;
@@ -185,7 +179,7 @@ impl AttemptBudget {
         }
         if self.attempts >= max {
             self.halted = true;
-            self.halted_until = Some(now + cooldown);
+            self.halted_until = Some(now + HALT_COOLDOWN);
             return RecoveryGate::Halted;
         }
         let attempt = self.attempts + 1;
@@ -237,12 +231,12 @@ enum RecoveryGate {
 impl DaemonHealth {
     fn gate_restart(&mut self, now: Instant) -> RecoveryGate {
         self.restart_budget
-            .gate(MAX_RESTART_ATTEMPTS, &RESTART_BACKOFF, HALT_COOLDOWN, now)
+            .gate(MAX_RESTART_ATTEMPTS, &RESTART_BACKOFF, now)
     }
 
     fn gate_launch(&mut self, now: Instant) -> RecoveryGate {
         self.launch_budget
-            .gate(MAX_LAUNCH_ATTEMPTS, &LAUNCH_BACKOFF, HALT_COOLDOWN, now)
+            .gate(MAX_LAUNCH_ATTEMPTS, &LAUNCH_BACKOFF, now)
     }
 
     /// Apply a health observation. Both budgets reset only once a healthy verdict has held for
@@ -1976,8 +1970,8 @@ async fn registered_sessions() -> Option<Vec<String>> {
     )
 }
 
-async fn wait_for_relay(budget: Duration) {
-    let deadline = Instant::now() + budget;
+async fn wait_for_relay() {
+    let deadline = Instant::now() + RELAY_REVIVE_WAIT;
     while Instant::now() < deadline {
         if relay_up().await == Some(true) {
             return;
@@ -2060,7 +2054,7 @@ async fn attempt_chrome_launch() {
         max = MAX_LAUNCH_ATTEMPTS,
         "launched the user's Chrome; waiting for the extension relay to come up"
     );
-    wait_for_relay(RELAY_REVIVE_WAIT).await;
+    wait_for_relay().await;
     // The post-launch verification must not seed the sustained-healthy window (same rationale as
     // the restart path): the launch budget resets only on sustained health.
     let outcome = probe_and_record(false).await.outcome();
@@ -2294,7 +2288,7 @@ async fn attempt_recovery(mut failure: ProbeFailure) {
     // A relay drop is waited out before any session-disrupting restart, and a drop that self-heals
     // consumes no restart attempt.
     if failure == ProbeFailure::RelayDown {
-        wait_for_relay(RELAY_REVIVE_WAIT).await;
+        wait_for_relay().await;
         let outcome = probe_and_record(true).await.outcome();
         match outcome {
             ProbeOutcome::Healthy => {
@@ -2343,7 +2337,7 @@ async fn attempt_recovery(mut failure: ProbeFailure) {
     // it can cold-restart the user's Chrome or open the Web Store.
     let _ = run_cli(&["daemon", "restart"]).await;
     if failure == ProbeFailure::RelayDown {
-        wait_for_relay(RELAY_REVIVE_WAIT).await;
+        wait_for_relay().await;
     }
 
     // Post-restart verification must not seed the sustained-healthy window: the budget resets only

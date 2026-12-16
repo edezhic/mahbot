@@ -321,29 +321,17 @@ impl Operations for ProductOperations {
                 format!("Failed to clear the session: {e:#}")
             }
         };
-        crate::agent::message_router::deliver_unregistered_user_response(
-            &reply,
-            &crate::agent::message_router::AgentJob {
-                content: reply.clone(),
-                workspace_name: workspace.name,
-                user_name: message.user_name.clone(),
-                channel: message.channel.clone(),
-                kind: crate::agent::message_router::MessageKind::UserMessage,
-                role,
-                reply_target: Some(message.reply_target.clone()),
-                pending_job_id: None,
-                pause_notice_id: None,
-                originating_workspace: None,
-                custom_role: None,
-                reply_to_custom: None,
-                urgent: false,
-                extract: None,
-                suppressed: false,
-            },
-            &role,
-            &[],
-        )
-        .await;
+        let mut job = crate::agent::message_router::AgentJob::new(
+            reply.clone(),
+            workspace.name,
+            message.user_name.clone(),
+            message.channel.clone(),
+            crate::agent::message_router::MessageKind::UserMessage,
+            role,
+        );
+        job.reply_target = Some(message.reply_target.clone());
+        crate::agent::message_router::deliver_unregistered_user_response(&reply, &job, &role, &[])
+            .await;
     }
 
     fn unreadable_notice(&self) -> &'static str {

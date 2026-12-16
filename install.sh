@@ -512,21 +512,17 @@ no_registration() {
 }
 
 login_entry_on_disk() {
-    for entry in "$AUTOSTART_ENTRY" "$AUTOSTART_ENTRY_HOME"; do
-        if [ -e "$entry" ]; then
-            printf '%s\n' "$entry"
-            return 0
-        fi
-    done
+    if [ -e "$AUTOSTART_ENTRY" ]; then
+        printf '%s\n' "$AUTOSTART_ENTRY"
+        return 0
+    fi
     return 1
 }
 
 remove_login_entries() {
-    for entry in "$AUTOSTART_ENTRY" "$AUTOSTART_ENTRY_HOME"; do
-        [ -e "$entry" ] || continue
-        rm -f "$entry" 2>/dev/null ||
-            fail "the login entry $entry could not be removed, so this host would keep two registrations; remove it as its owner."
-    done
+    [ -e "$AUTOSTART_ENTRY" ] || return 0
+    rm -f "$AUTOSTART_ENTRY" 2>/dev/null ||
+        fail "the login entry $AUTOSTART_ENTRY could not be removed, so this host would keep two registrations; remove it as its owner."
 }
 
 # Whether the unit has settled: `active` with no restart for longer than its own `RestartSec`, so a
@@ -762,9 +758,7 @@ UNIT_PATH="/etc/systemd/system/$UNIT_NAME"
 # The entry's directory is the product's own (`directories::BaseDirs::config_dir`, read by
 # `src/autostart.rs`): `$XDG_CONFIG_HOME` when that is absolute, `$HOME/.config` otherwise — a
 # relative value is ignored there, so it is ignored here, and every trailing separator is dropped there,
-# so it is dropped here too and the entry joins onto what is left with one separator. The home path is
-# what a service start computes, and the one an earlier release wrote whatever this shell holds: both
-# are removed when the unit goes into service, or a host could keep two registrations.
+# so it is dropped here too and the entry joins onto what is left with one separator.
 AUTOSTART_DIR="$HOME/.config"
 case "${XDG_CONFIG_HOME:-}" in
     /*)
@@ -775,7 +769,6 @@ case "${XDG_CONFIG_HOME:-}" in
         ;;
 esac
 AUTOSTART_ENTRY="$AUTOSTART_DIR/autostart/mahbot.desktop"
-AUTOSTART_ENTRY_HOME="$HOME/.config/autostart/mahbot.desktop"
 # What this run has done to the host's service, for the paths that must put it back: `UNIT_STOPPED`
 # when the lock block stopped it, `UNIT_STATE` as the manager last reported it.
 UNIT_STOPPED=''
@@ -1049,22 +1042,7 @@ if ! path_has_dir "$INSTALL_DIR"; then
     fi
 fi
 
-# ── 8. Remove the copy the old way of installing left behind ──────────────
-
-# Installing from the package registry (`cargo install mahbot`) puts the command
-# in the toolchain's own directory. That copy is the owner's file, so a removal
-# that fails is said plainly and the install goes on. The two locations are compared
-# as the files they are, not as text: a `$CARGO_HOME` spelled with a redundant
-# separator names the very file just installed, and removing that would leave the
-# owner with nothing at all — `-ef` asks the filesystem instead of the strings.
-LEGACY="${CARGO_HOME:-$HOME/.cargo}/bin/mahbot"
-if [ -f "$LEGACY" ] && [ ! "$LEGACY" -ef "$DEST" ]; then
-    if ! rm -f "$LEGACY" 2>/dev/null; then
-        warn "the copy the old way of installing left at $LEGACY could not be removed; MahBot is installed at $DEST."
-    fi
-fi
-
-# ── 9. Give the speech models their machine-wide home ─────────────────────
+# ── 8. Give the speech models their machine-wide home ─────────────────────
 
 # Both speech engines read one fixed folder per system. The product creates it when
 # it is missing, but the folder is outside what an ordinary user may create on Linux,
@@ -1100,7 +1078,7 @@ else
     fi
 fi
 
-# ── 10. What MahBot needs from this host ──────────────────────────────────
+# ── 9. What MahBot needs from this host ──────────────────────────────────
 
 # Said once, on every host: these hold however the product is started. The audio library is
 # named apart from them because only voice needs it — a server with no sound card runs
@@ -1118,7 +1096,7 @@ say "  - one operating-system user per machine"
 say "  - no inbound network ports: MahBot talks out, and Telegram delivers its messages"
 say "  - for voice only, the audio library (libasound2 on Linux) — the service does not need it"
 
-# ── 11. Register the service, or start at login ───────────────────────────
+# ── 10. Register the service, or start at login ───────────────────────────
 
 if [ "$REGISTRATION" = service ]; then
     # A unit the host already has is the host's registration: nothing is replaced, and nothing is
@@ -1200,7 +1178,7 @@ if [ "$REGISTRATION" = service ]; then
     exit 0
 fi
 
-# ── 12. Start at login ────────────────────────────────────────────────────
+# ── 11. Start at login ────────────────────────────────────────────────────
 
 # A graphical host starts the product at login, and the entry that does it is the product's own
 # (`src/autostart.rs`): this install writes none and reports where it goes. A mask starts nothing —

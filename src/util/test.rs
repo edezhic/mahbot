@@ -122,6 +122,61 @@ pub(crate) fn temp_workspace_path(files: &[(&str, &[u8])]) -> (tempfile::TempDir
     (dir, path)
 }
 
+/// A minimal launch for tests: only its role and address matter; callers set the rest.
+pub(crate) fn launch(role: crate::Role, agent_id: &str) -> crate::Launch {
+    crate::Launch {
+        role,
+        name: String::new(),
+        identifier: None,
+        prompt: String::new(),
+        tools: Vec::new(),
+        agent_id: agent_id.to_string(),
+        reply_to: None,
+        chain: None,
+        extract: None,
+    }
+}
+
+/// The asking stage's address for a worker branch's report.
+pub(crate) fn stage_asker(stage_id: &str, workspace: &str) -> crate::agent::message_router::Asker {
+    crate::agent::message_router::Asker {
+        launch: launch(crate::Role::Engineer, stage_id),
+        workspace: workspace.to_string(),
+    }
+}
+
+/// A worker branch launch reporting to `asker`, under the given branch identifier.
+pub(crate) fn worker_launch(
+    branch: &str,
+    identifier: &str,
+    asker: Option<crate::agent::message_router::Asker>,
+) -> crate::Launch {
+    let mut launch = launch(crate::Role::Worker, branch);
+    launch.identifier = Some(identifier.to_string());
+    launch.reply_to = asker.map(Box::new);
+    launch
+}
+
+/// A worker branch launch envelope with the standard admin/gui identity, for tests.
+pub(crate) fn worker_launch_job(
+    content: &str,
+    workspace: &str,
+    branch: &str,
+    identifier: &str,
+    asker: Option<crate::agent::message_router::Asker>,
+) -> crate::agent::message_router::AgentJob {
+    let mut job = crate::agent::message_router::AgentJob::new(
+        content,
+        workspace,
+        crate::users::ADMIN_USER_NAME,
+        "gui",
+        crate::agent::message_router::MessageKind::UserMessage,
+        crate::Role::Worker,
+    );
+    job.custom_role = Some(worker_launch(branch, identifier, asker));
+    job
+}
+
 pub(crate) fn docx_with_images(body: &[u8], count: usize) -> Vec<u8> {
     let png = noisy_png(16, 16);
     let names: Vec<String> = (1..=count)
@@ -1084,30 +1139,22 @@ pub async fn unconfirm_test_workspace(name: &str) {
         .expect("unconfirm test workspace");
 }
 
-/// Register a running agent the way a real run does, so a fixture never re-spells the folder's
-/// single-writer rule.
+/// Register a running agent the way a real run does, so a fixture never re-spells the work-unit
+/// descriptor.
 pub fn register_running_agent(
     agent_id: &str,
     role: crate::Role,
     ws: &crate::Workspace,
-    ticket: Option<&str>,
-    parent: Option<crate::agent::registry::ParentKey>,
+    work: crate::work_unit::WorkUnit,
 ) -> u64 {
-    let holds = crate::work_unit::holds_folder_for(
-        parent.as_ref(),
-        role.as_str(),
-        crate::work_unit::role_edits_tree(role),
-    );
     crate::agent::registry::AGENT_REGISTRY.register(
         agent_id.to_string(),
         role.to_string(),
         None,
-        ticket.map(str::to_string),
         ws,
         Arc::new(crate::stop::Stop::default()),
-        parent,
+        work,
         None,
-        holds,
     )
 }
 
@@ -1120,12 +1167,11 @@ impl RunningAgent {
         agent_id: &str,
         role: crate::Role,
         ws: &crate::Workspace,
-        ticket: Option<&str>,
-        parent: Option<crate::agent::registry::ParentKey>,
+        work: crate::work_unit::WorkUnit,
     ) -> Self {
         Self(
             agent_id.to_string(),
-            register_running_agent(agent_id, role, ws, ticket, parent),
+            register_running_agent(agent_id, role, ws, work),
         )
     }
 }
@@ -1173,15 +1219,9 @@ fn launch_at(role: crate::Role, conversation: &str) -> crate::Launch {
         _ => (String::new(), None),
     };
     crate::Launch {
-        role,
         name,
         identifier,
-        prompt: String::new(),
-        tools: Vec::new(),
-        agent_id: conversation.to_string(),
-        reply_to: None,
-        chain: None,
-        extract: None,
+        ..launch(role, conversation)
     }
 }
 
@@ -1249,9 +1289,30 @@ pub(crate) async fn seed_session_row(
     role: &str,
     content: &str,
 ) {
+    seed_session_row_with_identity(conn, agent_id, role, content, None, None).await;
+}
+
+/// Seed one session row carrying its turn and pending-envelope identity.
+pub(crate) async fn seed_session_row_with_identity(
+    conn: &crate::db::Connection,
+    agent_id: &str,
+    role: &str,
+    content: &str,
+    turn_id: Option<&str>,
+    pending_job_id: Option<&str>,
+) {
     conn.execute(
-        "INSERT INTO sessions (agent_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4)",
-        db::params![agent_id, role, content, crate::db::now()],
+        "INSERT INTO sessions \
+         (agent_id, role, content, created_at, turn_id, pending_job_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        db::params![
+            agent_id,
+            role,
+            content,
+            crate::db::now(),
+            turn_id,
+            pending_job_id
+        ],
     )
     .await
     .unwrap();

@@ -134,6 +134,7 @@ impl AgentAddress {
     /// A sub-agent analyze round. The suffix is generated here: a transient address is fresh per
     /// run.
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn analyze(workspace: &str, role: &str) -> Self {
         Self::Analyze {
             workspace: workspace.to_string(),

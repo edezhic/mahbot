@@ -70,17 +70,12 @@ struct PendingRunRelease {
 struct PersistedRunRelease {
     namespace: String,
     names: Vec<String>,
-    #[serde(default)]
     attempts: u32,
     /// Epoch seconds at which the record becomes eligible (`0` = now).
-    #[serde(default)]
     next_attempt_at: u64,
-    #[serde(default)]
     held: bool,
-    /// `default` is mandatory on `run` and `left_open`: an old record file carries neither.
-    #[serde(default)]
     run: String,
-    #[serde(default)]
+    /// Passes the browser answered for and left standing, concluded at [`MAX_LEFT_OPEN_ATTEMPTS`].
     left_open: u32,
 }
 
@@ -2906,7 +2901,7 @@ exit 0
 
             fs::write(
                 guard.store_path(),
-                r#"[{"namespace":"agent-tab-absurd-","names":["agent-tab-absurd-default"],"next_attempt_at":18446744073709551615}]"#,
+                r#"[{"namespace":"agent-tab-absurd-","names":["agent-tab-absurd-default"],"attempts":0,"next_attempt_at":18446744073709551615,"held":false,"run":"","left_open":0}]"#,
             )
             .expect("write absurd record file");
 
@@ -2926,8 +2921,8 @@ exit 0
 
             fs::write(
                 guard.store_path(),
-                r#"[{"namespace":"","names":["agent-tab-ns-less-default"]},
-                    {"namespace":"agent-tab-nameless-","names":[]}]"#,
+                r#"[{"namespace":"","names":["agent-tab-ns-less-default"],"attempts":0,"next_attempt_at":0,"held":false,"run":"","left_open":0},
+                    {"namespace":"agent-tab-nameless-","names":[],"attempts":0,"next_attempt_at":0,"held":false,"run":"","left_open":0}]"#,
             )
             .expect("write refused record file");
 
@@ -2948,7 +2943,7 @@ exit 0
             clear_pending_releases();
             fs::write(
                 guard.store_path(),
-                r#"[{"namespace":"agent-tab-written-","names":["default","link-enricher-x","","agent-tab-other-default","agent-tab-written-kept"]},{"namespace":"agent-tab-nameless-","names":[]}]"#,
+                r#"[{"namespace":"agent-tab-written-","names":["default","link-enricher-x","","agent-tab-other-default","agent-tab-written-kept"],"attempts":0,"next_attempt_at":0,"held":false,"run":"","left_open":0},{"namespace":"agent-tab-nameless-","names":[],"attempts":0,"next_attempt_at":0,"held":false,"run":"","left_open":0}]"#,
             )
             .expect("write record file naming foreign sessions");
 

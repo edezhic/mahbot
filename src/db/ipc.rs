@@ -5,15 +5,12 @@
 //! on Windows).
 //!
 //! Three request shapes share it, all length-prefixed JSON (`[u32 LE payload_len][payload]`): a
-//! diagnostic query (`IpcRequest` with no `call` → `QueryResponse`), a command-line operation (adds
-//! `call` and names its family's protocol value in `store` → `CallReply`), and a second launch
-//! asking the running copy to raise its window ([`crate::window_requests`]).
+//! diagnostic query (`IpcRequest` with no `call` → `QueryResponse`), a command-line operation (the
+//! frame carries `call` → `CallReply`), and a second launch asking the running copy to raise its
+//! window ([`crate::window_requests`]).
 //!
-//! An operation frame carries a magic `store` value — its family's generation ([`CALL_STORES`]),
-//! never a store name — so a product that does not know it parses the frame as a diagnostic query
-//! and refuses it as an unknown store: an honest "not served here", the only shape that degrades
-//! honestly. The value belongs to the FAMILY, so an unchanged family works one build behind, while
-//! one that gained arguments an older build would ignore is refused. The call channel is
+//! A frame that carries a `call` is an operation; a diagnostic query names a physical store
+//! (`core` or `logs`), and an unknown store is refused as before. The call channel is
 //! same-user-only like the diagnostic one, and FAIL-CLOSED: if the socket could not be restricted
 //! to the instance's own user, queries keep working and operations are refused.
 //!
@@ -145,7 +142,7 @@ impl WireValue {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IpcRequest {
-    pub store: String, // "core" or "logs" (physical store names), or the call's protocol value (CALL_STORES)
+    pub store: String, // "core" or "logs" (physical store names); empty on an operation frame
     pub sql: String,
     #[serde(default)]
     pub params: Vec<WireValue>,
@@ -153,104 +150,6 @@ pub(crate) struct IpcRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<CallRequest>,
 }
-
-/// Second generation: an older product refuses the frame as an unknown store, nothing having run.
-pub(crate) const CALL_STORE: &str = "cli2";
-
-/// The base generation, still served for a frontend one build behind.
-pub(crate) const CALL_STORE_BASE: &str = "cli";
-
-/// The video family's value since it gained the reference, frame-anchor and reference-image
-/// arguments: an older product would ignore them and bill a fresh clip.
-pub(crate) const CALL_STORE_VIDEO: &str = "cli3";
-
-/// The photograph family's value.
-pub(crate) const CALL_STORE_PHOTO: &str = "cli4";
-
-/// `config` and `workspace` after their surfaces widened: an older product would drop the new
-/// arguments, so the frame is refused. Still served one build behind.
-pub(crate) const CALL_STORE_SETTINGS: &str = "cli5";
-/// `send` since it gained `extract`; still served one build behind.
-pub(crate) const CALL_STORE_SEND: &str = "cli7";
-
-/// `send` since it gained `for`; still served one build behind.
-pub(crate) const CALL_STORE_SEND_CHAIN: &str = "cli6";
-
-/// `send` since a chain step with no folder inherits the nearest earlier one: an older product
-/// would run it in the caller's folder, silently.
-pub(crate) const CALL_STORE_SEND_FOLDER: &str = "cli10";
-
-/// `workspace` and `config` since they gained the profile actions; still served one build behind.
-pub(crate) const CALL_STORE_WORKSPACE_PROFILE: &str = "cli11";
-
-/// `config` and `workspace` since the profile became per-slot staffing and per-role criteria: an
-/// older product would call a stage and a role a usage error.
-pub(crate) const CALL_STORE_PROFILE_STAFFING: &str = "cli12";
-
-/// `config` and `workspace` since the staffable stages became development, reviewer and tester.
-pub(crate) const CALL_STORE_PROFILE_STAGES: &str = "cli13";
-
-/// The `read` family's value.
-pub(crate) const CALL_STORE_READ: &str = "cli14";
-
-/// The `ask` command's value — the one operation that is not a tool.
-pub(crate) const CALL_STORE_ASK: &str = "cli15";
-
-/// The `mcp` family's original value: management operations alone.
-pub(crate) const CALL_MCP: &str = "cli16";
-
-/// `send` since it gained the delivery switch: an older product would ignore it and deliver what
-/// was suppressed, so the whole family is refused — the accepted price of never delivering
-/// silently.
-pub(crate) const CALL_STORE_SEND_DELIVER: &str = "cli17";
-
-/// `mcp` since it gained `call` and `describe`: an older product knows neither and would report a
-/// failed tool as a success.
-pub(crate) const CALL_MCP_INVOKE: &str = "cli18";
-
-/// `agents` — the family that replaced `send`, `analyze` and the `jobs` reader. A product built
-/// before it serves no such tool, so the frame is refused as an unknown store and nothing runs.
-pub(crate) const CALL_STORE_AGENTS: &str = "cli19";
-
-/// `edit` since it replaced `document`: `create`/`replace` and every document action under one
-/// tool, with no `render`.
-pub(crate) const CALL_STORE_EDIT: &str = "cli20";
-
-/// `config` since the workspace profile left it for `workspace`: an older product would run a
-/// profile action under the settings surface.
-pub(crate) const CALL_STORE_CONFIG: &str = "cli21";
-
-/// `workspace` since it became the one place a workspace's profile is read and changed.
-pub(crate) const CALL_STORE_WORKSPACE: &str = "cli22";
-
-/// `read` since it gained `page`, `format` and `size`: an older product would answer a render
-/// request with a plain reading and write no picture.
-pub(crate) const CALL_STORE_READ_RENDER: &str = "cli23";
-
-/// Every protocol value this build serves.
-pub(crate) const CALL_STORES: &[&str] = &[
-    CALL_STORE,
-    CALL_STORE_BASE,
-    CALL_STORE_VIDEO,
-    CALL_STORE_PHOTO,
-    CALL_STORE_SETTINGS,
-    CALL_STORE_SEND,
-    CALL_STORE_SEND_CHAIN,
-    CALL_STORE_SEND_FOLDER,
-    CALL_STORE_WORKSPACE_PROFILE,
-    CALL_STORE_PROFILE_STAFFING,
-    CALL_STORE_PROFILE_STAGES,
-    CALL_STORE_READ,
-    CALL_STORE_ASK,
-    CALL_MCP,
-    CALL_STORE_SEND_DELIVER,
-    CALL_MCP_INVOKE,
-    CALL_STORE_AGENTS,
-    CALL_STORE_EDIT,
-    CALL_STORE_CONFIG,
-    CALL_STORE_WORKSPACE,
-    CALL_STORE_READ_RENDER,
-];
 
 /// A second launch's value: not a store, nothing queried — it asks this copy to raise its window
 /// ([`crate::window_requests`]).
@@ -469,16 +368,8 @@ async fn handle_connection(
         return Ok(());
     }
 
-    // Operation shape: the magic store plus its `call`; nothing to run makes it malformed.
-    if CALL_STORES.contains(&req.store.as_str()) {
-        let Some(call) = req.call else {
-            let resp = malformed_response(format!(
-                "store \"{}\" carries no `call` to operate",
-                req.store
-            ));
-            write_json_frame(&mut stream, &resp).await?;
-            return Ok(());
-        };
+    // Operation shape: the frame carries a `call`.
+    if let Some(call) = req.call {
         // One guard covers the whole flight, so a drain or update hand-off cannot end the process
         // with an accepted operation unanswered.
         let _flight = serve_calls.then(crate::cli::instance::hold_flight);
@@ -933,14 +824,7 @@ fn ask_raise(storage_root: &Path) -> Result<(), String> {
         return Err(raise_line(crate::window_requests::NO_ANSWER));
     };
     // The instance's answer is the whole sentence.
-    match response.error {
-        // An older copy answers as an unknown store: say that, not its parser's wording.
-        Some(reason) if reason.contains(&format!("unknown store '{RAISE_STORE}'")) => {
-            Err(raise_line("that copy is an older build"))
-        }
-        Some(reason) => Err(reason),
-        None => Ok(()),
-    }
+    response.error.map_or(Ok(()), Err)
 }
 
 /// Hand the running instance the foreground right, and only it. Windows refuses a foreground change
@@ -969,33 +853,21 @@ pub(crate) enum CallAttempt {
     /// The instance never took it on: nothing ran, and it may be served later. Carries a COMPLETE
     /// caller-facing reason, never re-wrapped.
     NotServed(String),
-    /// The product does not know the protocol value. Nothing ran.
-    TooOld,
     /// No decodable answer, so whether the operation ran is unknown: the diagnostic stays neutral
     /// and it must never be sent again.
     Severed(anyhow::Error),
 }
 
 /// Classify one reply frame. A `CallReply` is the answer — except [`NotAccepted`], which means the
-/// instance did not take it on, so it reads as "nothing ran, may be served later". A
-/// `QueryResponse` whose error is `unknown store '<value>'` is the unknown-store shape: [`TooOld`],
-/// not a severed answer.
+/// instance did not take it on, so it reads as "nothing ran, may be served later".
 ///
-/// [`NotAccepted`]: CallOutcome::NotAccepted [`TooOld`]: CallAttempt::TooOld
-fn classify_reply(payload: &[u8], protocol: &str) -> CallAttempt {
+/// [`NotAccepted`]: CallOutcome::NotAccepted
+fn classify_reply(payload: &[u8]) -> CallAttempt {
     if let Ok(reply) = serde_json::from_slice::<CallReply>(payload) {
         return match reply.outcome {
             CallOutcome::NotAccepted => CallAttempt::NotServed(reply.answer),
             _ => CallAttempt::Answered(reply),
         };
-    }
-    if let Ok(resp) = serde_json::from_slice::<QueryResponse>(payload)
-        && resp
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains(&format!("unknown store '{protocol}'")))
-    {
-        return CallAttempt::TooOld;
     }
     CallAttempt::Severed(anyhow::anyhow!(
         "the instance answered in a form this command cannot read"
@@ -1015,9 +887,8 @@ fn call_not_served(socket: &Path, detail: &str) -> String {
 
 /// One attempt: connect, write the frame, then read the answer with NO timeout. The write is the
 /// point of no return — an incomplete frame is never executed — so a connect, serialization or
-/// write failure is `NotServed` and may be retried, while a sent frame never is. `protocol` is the
-/// value the family declares, carried in `store`.
-async fn ipc_call_once(storage_root: &Path, call: &CallRequest, protocol: &str) -> CallAttempt {
+/// write failure is `NotServed` and may be retried, while a sent frame never is.
+async fn ipc_call_once(storage_root: &Path, call: &CallRequest) -> CallAttempt {
     let socket = socket_path(storage_root);
     let name = match socket.as_path().to_fs_name::<GenericFilePath>() {
         Ok(name) => name,
@@ -1030,7 +901,7 @@ async fn ipc_call_once(storage_root: &Path, call: &CallRequest, protocol: &str) 
         Err(e) => return CallAttempt::NotServed(call_not_served(&socket, &e.to_string())),
     };
     let req = IpcRequest {
-        store: protocol.to_string(),
+        store: String::new(),
         // Never reached on the operation shape.
         sql: String::new(),
         params: Vec::new(),
@@ -1044,7 +915,7 @@ async fn ipc_call_once(storage_root: &Path, call: &CallRequest, protocol: &str) 
         return CallAttempt::NotServed(call_not_served(&socket, &e.to_string()));
     }
     match read_frame(&mut stream).await {
-        Ok(payload) => classify_reply(&payload, protocol),
+        Ok(payload) => classify_reply(&payload),
         Err(e) => CallAttempt::Severed(
             anyhow::Error::new(e).context("the answer could not be read off the exchange"),
         ),
@@ -1057,19 +928,14 @@ async fn ipc_call_once(storage_root: &Path, call: &CallRequest, protocol: &str) 
 /// [`NotServed`](CallAttempt::NotServed), always a COMPLETE caller-facing sentence, while
 /// [`Unavailable`](CallOutcome::Unavailable) comes back AT ONCE as
 /// [`Answered`](CallAttempt::Answered). A sent frame is NEVER written again: the answer is read
-/// with NO timeout, and a broken or undecodable reply is [`Severed`](CallAttempt::Severed), or
-/// [`TooOld`](CallAttempt::TooOld) for the unknown-store shape. Deliberately not via
-/// [`ipc_query_with_wait`], whose read budget an operation must not inherit. [`NotAccepted`]:
-/// CallOutcome::NotAccepted
-pub(crate) async fn ipc_call_with_wait(
-    storage_root: &Path,
-    call: &CallRequest,
-    protocol: &str,
-) -> CallAttempt {
+/// with NO timeout, and a broken or undecodable reply is [`Severed`](CallAttempt::Severed).
+/// Deliberately not via [`ipc_query_with_wait`], whose read budget an operation must not inherit.
+/// [`NotAccepted`]: CallOutcome::NotAccepted
+pub(crate) async fn ipc_call_with_wait(storage_root: &Path, call: &CallRequest) -> CallAttempt {
     let deadline = std::time::Instant::now() + ipc_bound_timeout();
     let mut attempt = 0usize;
     loop {
-        let reason = match ipc_call_once(storage_root, call, protocol).await {
+        let reason = match ipc_call_once(storage_root, call).await {
             CallAttempt::NotServed(reason) => reason,
             other => return other,
         };
@@ -1375,7 +1241,7 @@ mod tests {
             args: serde_json::json!({}),
             output_dir: None,
         };
-        match crate::db::ipc::ipc_call_with_wait(&root, &call, CALL_STORE).await {
+        match crate::db::ipc::ipc_call_with_wait(&root, &call).await {
             CallAttempt::Answered(reply) => {
                 assert_eq!(
                     reply.outcome,
@@ -1389,8 +1255,8 @@ mod tests {
                     reply.answer
                 );
                 assert!(
-                    reply.answer.contains("restart it from this build"),
-                    "a product that cannot take the operation on says to restart: {}",
+                    reply.answer.contains("nothing ran"),
+                    "the refusal must say nothing ran: {}",
                     reply.answer
                 );
             }

@@ -150,10 +150,6 @@ fn synthesis_pair() -> Result<Vec<ModelFile>> {
     ])
 }
 
-/// Names dropped from [`model_files`] move here, so the leftover file is removed once; the folder
-/// is never scanned for candidates.
-const RETIRED: &[&str] = &[];
-
 /// The large files need a long request; the 44 MB tagger finishes far inside a shorter one.
 const LARGE_FILE_TIMEOUT: Duration = Duration::from_mins(30);
 const SMALL_FILE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -239,7 +235,6 @@ pub(crate) async fn ensure_in(
         Purpose::Synthesis => SYNTHESIS_FETCH.lock().await,
     };
     ensure_root(dir)?;
-    remove_retired(dir);
 
     let files = model_files(purpose)?;
     for file in &files {
@@ -317,20 +312,6 @@ async fn download(client: &reqwest::Client, file: &ModelFile, path: &Path) -> Re
     )
     .await
     .with_context(|| format!("fetching {}", path.display()))
-}
-
-/// A name outside the list is somebody else's, and a missing file is not an error.
-fn remove_retired(dir: &Path) {
-    for name in RETIRED {
-        let path = dir.join(name);
-        match std::fs::remove_file(&path) {
-            Ok(()) => info!(file = %path.display(), "Removed a retired model file"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                warn!(file = %path.display(), error = %e, "Could not remove a retired model file");
-            }
-        }
-    }
 }
 
 /// No client-wide timeout — each request carries its own bound — and the aws-lc-rs TLS provider the

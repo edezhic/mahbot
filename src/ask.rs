@@ -117,7 +117,7 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
         ticket_id: None,
     });
     let _visible =
-        crate::agent::registry::NON_AGENT_CALLS.register(OPERATION, &ws.name, None, false, None);
+        crate::agent::registry::NON_AGENT_CALLS.register(OPERATION, &ws.name, None, false);
     let response = match answer_of(&mut request, &mut selection).await {
         Ok(response) => response,
         Err(reason) => return Ok(Answer::Failed(reason)),
@@ -231,6 +231,8 @@ async fn messages_in(
         let message = ChatMessage {
             role: turn.role,
             content,
+            turn_id: None,
+            pending_job_id: None,
         };
         if turn.role != ChatRole::User && has_media_marker(&message.content, MediaMarkerKind::Image)
         {

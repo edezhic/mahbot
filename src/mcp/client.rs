@@ -965,7 +965,7 @@ async fn open_local(
     }
     let environment = credentials::environment(&row.name, &row.env_keys).await?;
     let log_path = log_path(&row.name)?;
-    let mut child = transport::spawn_local(&invocation, &environment, None)?;
+    let mut child = transport::spawn_local(&invocation, &environment)?;
     // A child with no id has already exited; pid 0 would name the daemon's own group.
     let Some(pid) = child.id() else {
         anyhow::bail!("{} exited as soon as it started", invocation.describe());

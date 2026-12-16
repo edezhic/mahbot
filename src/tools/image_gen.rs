@@ -114,7 +114,6 @@ impl Generated {
         Some(super::ImagePayload::from_compressed_meta(
             &self.path,
             meta,
-            None,
             super::ImagePayloadSource::Generated,
         ))
     }

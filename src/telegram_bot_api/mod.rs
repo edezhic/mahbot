@@ -34,20 +34,36 @@ use crate::channels::telegram::NAME;
 use crate::config::CONFIG;
 use crate::util::UnwrapPoison;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Mode {
-    Cloud,
-    Local,
+macro_rules! modes {
+    ($($variant:ident => $relay:ident),+ $(,)?) => {
+        #[derive(
+            Clone, Copy, PartialEq, Eq, Debug, strum::EnumString, strum::IntoStaticStr,
+        )]
+        #[strum(serialize_all = "snake_case")]
+        #[strum(ascii_case_insensitive)]
+        pub(crate) enum Mode {
+            $($variant),+
+        }
+
+        impl From<Mode> for crate::channels::RelayMode {
+            fn from(mode: Mode) -> Self {
+                match mode {
+                    $(Mode::$variant => crate::channels::RelayMode::$relay),+
+                }
+            }
+        }
+    };
+}
+
+modes! {
+    Cloud => Platform,
+    Local => Local,
 }
 
 impl Mode {
     /// The mode a stored value names, strictly; anything else names none.
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value.trim() {
-            value if value.eq_ignore_ascii_case("local") => Some(Mode::Local),
-            value if value.eq_ignore_ascii_case("cloud") => Some(Mode::Cloud),
-            _ => None,
-        }
+        value.trim().parse().ok()
     }
 
     /// The configured mode, falling back to the cloud: an absent setting means nothing else was
@@ -57,10 +73,7 @@ impl Mode {
     }
 
     pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Mode::Cloud => "cloud",
-            Mode::Local => "local",
-        }
+        self.into()
     }
 }
 
@@ -172,7 +185,7 @@ fn set_status(update: impl FnOnce(&mut Status)) {
         let mut guard = status_cell().lock().unwrap_poison();
         update(&mut guard);
     }
-    crate::runtime_events::publish(crate::runtime_events::RuntimeEvent::TelegramLocal);
+    crate::runtime_events::publish();
 }
 
 /// The server's Bot API base, when it is serving. `None` in local mode means no endpoint exists and
@@ -362,7 +375,7 @@ fn api_cause(reason: &str) -> &str {
 
 /// Send one chat notice to the owner, best-effort.
 async fn send_owner_notice(text: &str) -> bool {
-    match crate::channels::notify_user(crate::users::ADMIN_USER_NAME, text).await {
+    match crate::channels::notify_user(text).await {
         Ok(crate::channels::Delivery::Delivered) => true,
         Ok(crate::channels::Delivery::Unbound) => {
             tracing::info!("telegram-bot-api: no owner channel to notify");
@@ -644,10 +657,7 @@ struct RelayState;
 
 impl crate::channels::LocalRelay for RelayState {
     fn mode(&self) -> crate::channels::RelayMode {
-        match serving_mode() {
-            Mode::Cloud => crate::channels::RelayMode::Platform,
-            Mode::Local => crate::channels::RelayMode::Local,
-        }
+        serving_mode().into()
     }
 
     fn address(&self) -> Option<String> {

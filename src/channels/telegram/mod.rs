@@ -27,7 +27,7 @@ use crate::channels::contract::{
     SendOutcome, SenderIdentity, Staging, UnwrapPoison, canonical_or_self, decode_html_entities,
     escape_html, has_extension, is_http_url, is_video_extension, name_stem, neutralized_name,
     normalize_reply_text, parse_media_marker, push_escaped, strip_verbatim_prefix, take_urgent,
-    truncate, truncate_bytes, with_block_in_place,
+    truncate, truncate_bytes, video_extension, with_block_in_place,
 };
 use crate::channels::telegram::commands::ACTION_PREFIX;
 use anyhow::Context;
@@ -424,12 +424,7 @@ const MESSAGE_ENVELOPE_FIELDS: &[&str] = &[
     "entities",
     "ephemeral_message_id",
     "external_reply",
-    "forward_date",
-    "forward_from",
-    "forward_from_chat",
-    "forward_from_message_id",
     "forward_origin",
-    "forward_signature",
     "from",
     "guest_bot_caller_chat",
     "guest_bot_caller_user",
@@ -570,23 +565,36 @@ fn unreadable_kind(fields: &[String]) -> Option<&'static str> {
     Some("a message of an unsupported kind")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TelegramAttachmentKind {
-    Image,
-    Document,
-    Video,
-    Audio,
+macro_rules! telegram_attachment_kinds {
+    ($($variant:ident => $marker:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum TelegramAttachmentKind {
+            $($variant),+
+        }
+
+        impl From<MediaMarkerKind> for TelegramAttachmentKind {
+            fn from(kind: MediaMarkerKind) -> Self {
+                match kind {
+                    $(MediaMarkerKind::$marker => Self::$variant),+
+                }
+            }
+        }
+
+        impl TelegramAttachmentKind {
+            const fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($variant)),+
+                }
+            }
+        }
+    };
 }
 
-impl From<MediaMarkerKind> for TelegramAttachmentKind {
-    fn from(kind: MediaMarkerKind) -> Self {
-        match kind {
-            MediaMarkerKind::Image => Self::Image,
-            MediaMarkerKind::Audio => Self::Audio,
-            MediaMarkerKind::Video => Self::Video,
-            MediaMarkerKind::File => Self::Document,
-        }
-    }
+telegram_attachment_kinds! {
+    Image => Image,
+    Document => File,
+    Video => Video,
+    Audio => Audio,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -605,15 +613,6 @@ struct AttachmentMeta {
 }
 
 impl TelegramAttachmentKind {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Image => "Image",
-            Self::Document => "Document",
-            Self::Video => "Video",
-            Self::Audio => "Audio",
-        }
-    }
-
     const fn meta(self) -> AttachmentMeta {
         match self {
             Self::Image => AttachmentMeta {
@@ -797,12 +796,9 @@ fn normalize_video_filename(
         else {
             return filename.to_string();
         };
-        // From the declared type, so webm or quicktime is not mislabeled `mp4`.
-        let extension = match mime_type {
-            Some("video/webm") => "webm",
-            Some("video/quicktime") => "mov",
-            _ => "mp4",
-        };
+        // From the declared type through the shared vocabulary, so webm or quicktime is not
+        // mislabeled `mp4`.
+        let extension = mime_type.and_then(video_extension).unwrap_or("mp4");
         format!("{stem}.{extension}")
     } else {
         filename.to_string()
@@ -1919,25 +1915,6 @@ struct Forward {
     prefix: Option<String>,
 }
 
-type ForwardLabel = fn(&serde_json::Value) -> Option<String>;
-
-/// The older forward fields in reading order: flag and label both come from this list, since a
-/// field can be present without a nameable target.
-const LEGACY_FORWARD_FIELDS: [(&str, ForwardLabel); 3] = [
-    ("forward_from_chat", |chat| {
-        Some(format!(
-            "channel: {}",
-            chat.get("title")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown channel")
-        ))
-    }),
-    ("forward_from", |user| Some(format_sender_label(user))),
-    ("forward_sender_name", |name| {
-        name.as_str().map(String::from)
-    }),
-];
-
 impl TelegramChannel {
     #[must_use]
     fn new_with(
@@ -2630,27 +2607,19 @@ impl TelegramChannel {
         ctx.into_channel_message(content, None)
     }
 
-    /// What Telegram says about a forwarded message: `forward_origin` first, the older fields only
-    /// where it names nothing, so an update carrying both yields ONE attribution.
+    /// What Telegram says about a forwarded message.
     fn forward(message: &serde_json::Value) -> Forward {
-        let mut forwarded = false;
-        let mut label = None;
-        if let Some(origin) = message.get("forward_origin") {
-            forwarded = true;
-            label = Self::forward_origin_label(origin);
-        }
-        for (field, render) in LEGACY_FORWARD_FIELDS {
-            let Some(value) = message.get(field) else {
-                continue;
+        let Some(origin) = message.get("forward_origin") else {
+            return Forward {
+                forwarded: false,
+                prefix: None,
             };
-            forwarded = true;
-            if label.is_none() {
-                label = render(value);
-            }
-        }
+        };
+        let prefix = Self::forward_origin_label(origin)
+            .map(|label| format!("{FORWARD_ATTRIBUTION_PREFIX}{label}] "));
         Forward {
-            forwarded,
-            prefix: label.map(|label| format!("{FORWARD_ATTRIBUTION_PREFIX}{label}] ")),
+            forwarded: true,
+            prefix,
         }
     }
 
@@ -4289,8 +4258,8 @@ pub async fn build_models_keyboard(
         .await;
     let mut models = services.operations.media_models(kind);
     let action_prefix = match kind {
-        GenerationKind::Image => "__act__set_image_model",
-        GenerationKind::Video => "__act__set_video_model",
+        GenerationKind::Image => format!("{ACTION_PREFIX}set_image_model"),
+        GenerationKind::Video => format!("{ACTION_PREFIX}set_video_model"),
     };
     // Merged in when the rendered list omits it, so the ✓ unambiguously shows the active model.
     if !models.iter().any(|m| m == &active) {

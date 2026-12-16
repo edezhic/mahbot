@@ -221,8 +221,8 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
     };
     let resume = !roster.is_empty();
     let profile = round_profile(&ws, &ticket, &job_id, resume).await;
-    // An unreadable assignment, or one editing a held folder, waits a tick.
-    let Some(staffing) = round_staffing(&profile, &ws, &ticket.id).await else {
+    // An unreadable assignment waits a tick.
+    let Some(staffing) = round_staffing(&profile).await else {
         return;
     };
     if !resume {
@@ -289,12 +289,8 @@ struct RoundStaffing {
 }
 
 /// Staffing, or `None` when the round must wait: the reviewer may be dropped and the tester may
-/// not; an unreadable role or a held folder waits.
-async fn round_staffing(
-    profile: &Profile,
-    ws: &Workspace,
-    ticket_id: &str,
-) -> Option<RoundStaffing> {
+/// not; an unreadable role waits.
+async fn round_staffing(profile: &Profile) -> Option<RoundStaffing> {
     // An unreadable reviewer is not a dropped one: the round waits rather than drop the review the
     // owner asked for.
     let reviewer = match profile.staffed(Slot::Reviewer).await {
@@ -303,10 +299,6 @@ async fn round_staffing(
         SlotRole::Waiting(_) => return None,
     };
     let tester = profile.staffed(Slot::Tester).await.run()?;
-    let edits = reviewer.as_ref().is_some_and(Staffed::edits_tree) || tester.edits_tree();
-    if super::waits_for_folder(ws, ticket_id, edits) {
-        return None;
-    }
     Some(RoundStaffing { reviewer, tester })
 }
 
@@ -484,7 +476,7 @@ async fn run_project_commands(
         let Some(cmd) = cmd else {
             continue;
         };
-        if crate::workspace::paused_now(&ws.name).await? {
+        if crate::launch::paused(ws).await? {
             return Ok(None);
         }
         let started = std::time::Instant::now();
@@ -1046,8 +1038,8 @@ pub(crate) async fn compute_reviewer_count(ticket: &Ticket, repo_path: &Path) ->
 /// the index must end a recorded round holding the working tree; it runs under the round's own
 /// gate.
 ///
-/// Nothing holds the folder for this: a verification round reads, so an agent may be editing the
-/// tree while it runs, and what is staged is the tree as it then stands.
+/// A verification round reads, so an agent may be editing the tree while it runs, and what is
+/// staged is the tree as it then stands.
 async fn record_reviewed_base(
     ws: &Workspace,
     ticket_id: &str,
@@ -1240,7 +1232,10 @@ mod tests {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_test_stores().await;
 
-        let owned = Profile::resolve(Some(r#"{"criteria":{"reviewer":"no dead code"}}"#)).unwrap();
+        let owned = Profile::resolve(Some(
+            r#"{"roles":{},"criteria":{"reviewer":"no dead code"}}"#,
+        ))
+        .unwrap();
         assert_eq!(
             criteria_block(&owned, REVIEWER, &Staffed::builtin(Slot::Reviewer)),
             "## Approval criteria\n\nno dead code",
@@ -1272,8 +1267,10 @@ mod tests {
         )
         .await
         .expect("create the custom role");
-        let profile = Profile::resolve(Some(&format!(r#"{{"roles":{{"reviewer":"{name}"}}}}"#)))
-            .expect("a legal profile");
+        let profile = Profile::resolve(Some(&format!(
+            r#"{{"roles":{{"reviewer":"{name}"}},"criteria":{{}}}}"#
+        )))
+        .expect("a legal profile");
         let staffed = profile
             .staffed(Slot::Reviewer)
             .await
@@ -1321,13 +1318,16 @@ mod tests {
         .expect("seed the round's job row");
 
         // The round starts under one profile and the workspace is edited to another mid-round.
-        let started = Profile::resolve(Some(r#"{"criteria":{"tester":"be kind"}}"#))
+        let started = Profile::resolve(Some(r#"{"roles":{},"criteria":{"tester":"be kind"}}"#))
             .expect("a legal profile");
         crate::jobs::set_round_profile(job_id, &started.to_json())
             .await
             .expect("record the round's profile");
         crate::workspace::store()
-            .set_profile(&ws.name, Some(r#"{"criteria":{"tester":"be strict"}}"#))
+            .set_profile(
+                &ws.name,
+                Some(r#"{"roles":{},"criteria":{"tester":"be strict"}}"#),
+            )
             .await
             .expect("edit the workspace's profile mid-round");
         let edited = crate::workspace::store()

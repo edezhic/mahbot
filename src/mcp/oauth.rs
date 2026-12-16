@@ -535,7 +535,7 @@ fn authorization_url(server_url: &str, prepared: &Prepared) -> Result<String> {
         let mut query = url.query_pairs_mut();
         query.append_pair("response_type", "code");
         query.append_pair("client_id", &prepared.client_id);
-        query.append_pair("redirect_uri", super::CALLBACK_URL);
+        query.append_pair("redirect_uri", super::CALLBACK_URL.as_str());
         query.append_pair("code_challenge", &prepared.challenge);
         query.append_pair("code_challenge_method", "S256");
         query.append_pair("state", &prepared.state);
@@ -645,7 +645,7 @@ async fn exchange(
     let mut form: Vec<(&str, String)> = vec![
         ("grant_type", "authorization_code".to_string()),
         ("code", code.to_string()),
-        ("redirect_uri", super::CALLBACK_URL.to_string()),
+        ("redirect_uri", super::CALLBACK_URL.as_str().to_string()),
         ("client_id", prepared.client_id.clone()),
         ("code_verifier", prepared.verifier.clone()),
     ];

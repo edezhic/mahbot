@@ -160,6 +160,7 @@ impl ChannelRegistry {
     }
 
     /// Withdraw a declaration: the transport is no longer configured.
+    #[cfg(test)]
     pub fn undeclare(&self, name: &str) {
         self.declared.lock().unwrap_poison().remove(name);
     }

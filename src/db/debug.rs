@@ -260,7 +260,7 @@ fn classify_family(root: &Path, id: String, meta: FamilyMeta) -> FamilyInfo {
         .all(|(_, label)| members.contains(label));
     let class = if !members.contains(&"db") {
         FamilyClass::SidecarOnly
-    } else if !db_header_ok(&db_path) {
+    } else if wal_guard::classify_store_shape(&db_path) != wal_guard::StoreShape::Present {
         FamilyClass::BadHeader
     } else if complete {
         FamilyClass::Complete
@@ -276,16 +276,6 @@ fn classify_family(root: &Path, id: String, meta: FamilyMeta) -> FamilyInfo {
         class,
         files: members.join(","),
     }
-}
-
-fn db_header_ok(db_path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(db_path) else {
-        return false;
-    };
-    if meta.len() < wal_guard::DB_HEADER_MIN_SIZE {
-        return false; // empty or truncated header
-    }
-    wal_guard::read_db_header(db_path).is_some_and(|h| wal_guard::db_header_valid(&h))
 }
 
 /// `mahbot debug families [--db <name>]` — list all forensic families, never an engine open.
@@ -646,11 +636,6 @@ fn open_and_query_readonly(read: Read<'_>, file_path: &Path, sql: &str) -> Resul
     write_stdout(&output)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ending {
-    Watchdog,
-}
-
 /// Open a store read-only and run `runner` against it — the one open+limit stack every direct read
 /// shares; the watchdog covers the READ alone.
 fn open_and_run_readonly<T>(
@@ -663,13 +648,12 @@ fn open_and_run_readonly<T>(
         &Path,
     ) -> Result<T>,
 ) -> Result<T> {
-    open_and_read(read, file_path, Ending::Watchdog, runner)
+    open_and_read(read, file_path, runner)
 }
 
 fn open_and_read<T>(
     read: Read<'_>,
     file_path: &Path,
-    ending: Ending,
     runner: impl FnOnce(
         Read<'_>,
         &std::sync::Arc<dyn turso::core::IO>,
@@ -678,9 +662,7 @@ fn open_and_read<T>(
     ) -> Result<T>,
 ) -> Result<T> {
     guard_panics(|| {
-        let _watchdog = match ending {
-            Ending::Watchdog => Some(read.arm()?),
-        };
+        let _watchdog = read.arm()?;
         let (io, db) = open_readonly(file_path, turso_mod::experimental_database_opts())?;
         let out = runner(read, &io, &db, file_path)?;
         // A read that came back past the limit is not an answer.

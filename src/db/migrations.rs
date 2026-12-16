@@ -20,7 +20,7 @@
 //! An entry stays only if it changes the end state of a brand-new database, or if it can still be
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
-//! `24`/`26` always stay and of the upgrade half only `79`–`85` and `87`–`97`.
+//! `24`/`26` always stay and of the upgrade half only `79`–`85` and `87`–`99`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -33,12 +33,12 @@
 //! - `86` — retired: the `send_outcomes` table, shipped in 0.11.2, so a store that applied it may
 //!   hold a receipt written on that build. **Never reuse this id**; entry `88` carries those rows
 //!   onto their `turn` records and drops the table.
-//! - `88`–`97` — no shipped build records them. Next id: `98`.
+//! - `88`–`99` — no shipped build records them. Next id: `100`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
-//! baseline); `69` — the seed that wrote `audio_transcription_use_local = "false"`, an orphan the
-//! config reload purges, and every 0.10.x store recorded it; and `86` above. None is still needed
+//! baseline); `69` — the seed that wrote `audio_transcription_use_local = "false"`, an orphan
+//! setting nothing reads, and every 0.10.x store recorded it; and `86` above. None is still needed
 //! on a supported store: a store a 0.10.0 release created is built by the baselines, and a store
 //! that ran the chain recorded whichever parts it ran.
 //!
@@ -68,7 +68,7 @@ use anyhow::Context;
 use futures_util::future::BoxFuture;
 use std::collections::HashSet;
 
-use crate::db::{Connection, params};
+use crate::db::{Connection, TxGuard, params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetDb {
@@ -96,7 +96,7 @@ pub(crate) struct Migration {
 /// core index a product query's plan reaches. Every statement is `IF NOT EXISTS`, so on an existing
 /// store the batch is a no-op.
 ///
-/// `jobs` is created WITH `caller_agent_id`, `mode`, `exec_dir` and `custom_launch` as its trailing
+/// `jobs` is created WITH `caller_agent_id`, `exec_dir` and `custom_launch` as its trailing
 /// columns, and `session_metadata` WITH `provider`/`provider_model`, so `idx_jobs_phase_ticket`
 /// (which references `jobs.ticket_id`) is safe to create in the same batch.
 ///
@@ -156,11 +156,13 @@ CREATE TABLE IF NOT EXISTS ticket_counters (
 );
 -- ── Sessions / jobs / agents ───────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS sessions (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    agent_id    TEXT NOT NULL,
-    role        TEXT NOT NULL,
-    content     TEXT NOT NULL,
-    created_at  TEXT NOT NULL
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id       TEXT NOT NULL,
+    role           TEXT NOT NULL,
+    content        TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    turn_id        TEXT,
+    pending_job_id TEXT
 );
 CREATE TABLE IF NOT EXISTS session_metadata (
     agent_id      TEXT PRIMARY KEY,
@@ -183,7 +185,6 @@ CREATE TABLE IF NOT EXISTS session_metadata (
     image_count    INTEGER,
     provider       TEXT,
     provider_model TEXT,
-    chain          TEXT,
     extract        TEXT
 );
 CREATE TABLE IF NOT EXISTS session_personal_changes (
@@ -204,10 +205,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at     TEXT NOT NULL,
     ticket_id      TEXT REFERENCES tickets(id),
     caller_agent_id TEXT,
-    mode           TEXT,
     exec_dir       TEXT,
     custom_launch  TEXT,
-    chain          TEXT,
     extract        TEXT,
     round_profile  TEXT,
     reason         TEXT,
@@ -246,7 +245,6 @@ CREATE TABLE IF NOT EXISTS workspaces (
     updated_at TEXT NOT NULL,
     maintenance INTEGER NOT NULL DEFAULT 0,
     paused      INTEGER NOT NULL DEFAULT 1,
-    maintainer_debounce_mins INTEGER NOT NULL DEFAULT 5,
     maintainer_last_run_at TEXT,
     maintainer_recommendations TEXT,
     diagnostics TEXT,
@@ -301,8 +299,7 @@ CREATE TABLE IF NOT EXISTS config_kv (
 );
 CREATE TABLE IF NOT EXISTS config_model_routing (
     model              TEXT PRIMARY KEY,
-    provider_order     TEXT,
-    allow_fallbacks    INTEGER
+    provider_order     TEXT
 );
 -- ── Chat history ───────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS chat_history (
@@ -355,7 +352,6 @@ CREATE TABLE IF NOT EXISTS automations (
     user_name           TEXT NOT NULL,
     kind                TEXT NOT NULL,
     text                TEXT NOT NULL,
-    fire_at             TEXT,
     interval_seconds    INTEGER,
     next_fire_at        TEXT NOT NULL,
     status              TEXT NOT NULL DEFAULT 'active',
@@ -410,6 +406,8 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 -- constant's doc comment.
 CREATE INDEX IF NOT EXISTS idx_ticket_comments_ticket_id ON ticket_comments(ticket_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_agent_id ON sessions(agent_id, id);
+CREATE INDEX IF NOT EXISTS idx_sessions_pending_job ON sessions(agent_id, pending_job_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_turn ON sessions(agent_id, turn_id, id);
 CREATE INDEX IF NOT EXISTS idx_jobs_kind_status ON jobs(kind, status);
 CREATE INDEX IF NOT EXISTS idx_jobs_target_agent ON jobs(target_agent_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_anchor ON agents(agent_id) WHERE job_id IS NULL;
@@ -635,6 +633,8 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 /// - `96` drops `workspaces.notes`, the free-text rules field the markdown files replaced.
 /// - `97` repoints stored grants, custom-role tool lists and automation triggers to the surviving
 ///   tool names.
+/// - `98` removes stored records the strict decoders no longer read.
+/// - `99` adds the turn and pending-job identity columns to session messages.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -735,6 +735,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "97",
         target: TargetDb::Core,
         body: MigrationBody::Rust(migrate_tool_names),
+    },
+    Migration {
+        id: "98",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(clean_stored_records),
+    },
+    Migration {
+        id: "99",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_session_message_identity),
     },
 ];
 
@@ -1105,6 +1115,314 @@ async fn run_drop_workspace_notes(conn: &Connection) -> anyhow::Result<()> {
             .await
             .context("Failed to drop workspaces.notes")?;
     }
+    Ok(())
+}
+
+/// Entry `98`: remove the stored records this build's strict decoders no longer read — retired
+/// workspace-profile settings/slots are stripped (a profile left empty returns to the default), jobs
+/// of removed kinds and jobs with unreadable JSON fields are deleted, unreadable `pending_jobs`
+/// envelopes and unreadable `research_jobs` checkpoints are deleted with their job rows, accounts
+/// with unreadable stored grants have their grants cleared, and unreadable optional stored JSON in
+/// `session_metadata`/`jobs.extract` is cleared. Nothing is tolerated in code after this one pass.
+fn clean_stored_records(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_clean_stored_records(conn))
+}
+
+async fn run_clean_stored_records(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.begin_tx().await?;
+    sanitize_workspace_profiles(&tx).await?;
+    delete_removed_kind_jobs(&tx).await?;
+    clean_job_json_fields(&tx).await?;
+    clean_pending_jobs(&tx).await?;
+    clean_research_jobs(&tx).await?;
+    clean_users_grants(&tx).await?;
+    clean_session_metadata_json(&tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Entry `99`: add the turn and pending-job identity columns to session messages so a pending
+/// launch, its message and its answer are bound by identity rather than content or arrival time.
+/// Every pending envelope written before this entry has no message binding, so it cannot be
+/// recognised as appended; delete those old envelopes once here instead of re-running them.
+fn add_session_message_identity(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_add_session_message_identity(conn))
+}
+
+async fn run_add_session_message_identity(conn: &Connection) -> anyhow::Result<()> {
+    add_column_if_missing(conn, "sessions", "turn_id", "TEXT").await?;
+    add_column_if_missing(conn, "sessions", "pending_job_id", "TEXT").await?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_pending_job ON sessions(agent_id, pending_job_id); \
+         CREATE INDEX IF NOT EXISTS idx_sessions_turn ON sessions(agent_id, turn_id, id);",
+    )
+    .await
+    .context("index the session messages' turn and pending-envelope identity")?;
+    let tx = conn.begin_tx().await?;
+    let rows = tx
+        .query("SELECT id FROM pending_jobs", ())
+        .await
+        .context("read pre-identity pending envelopes")?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(row.get::<String>(0)?);
+    }
+    for id in &ids {
+        delete_job_completely(&tx, id).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn sanitize_workspace_profiles(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+    let rows = tx
+        .query("SELECT name, profile FROM workspaces", ())
+        .await
+        .context("read workspace profiles")?;
+    for row in rows {
+        let Ok(name) = row.get::<String>(0) else {
+            continue;
+        };
+        let Ok(Some(raw)) = row.get::<Option<String>>(1) else {
+            continue;
+        };
+        let sanitized = sanitize_profile(&raw);
+        if sanitized.as_deref() == Some(raw.as_str()) {
+            continue;
+        }
+        tx.execute(
+            "UPDATE workspaces SET profile = ?1 WHERE name = ?2",
+            params![sanitized, name.as_str()],
+        )
+        .await
+        .with_context(|| format!("sanitize the profile of workspace {name}"))?;
+    }
+    Ok(())
+}
+
+/// Keep only this build's profile settings/slots; `None` when nothing remains.
+fn sanitize_profile(raw: &str) -> Option<String> {
+    let Ok(serde_json::Value::Object(object)) = serde_json::from_str(raw) else {
+        return None;
+    };
+    let mut document = crate::workspace_profile::StoredProfile::default();
+    if let Some(serde_json::Value::Object(roles)) = object.get("roles") {
+        for (key, value) in roles {
+            let Some(slot) = crate::workspace_profile::Slot::parse(key) else {
+                continue;
+            };
+            let Some(text) = value.as_str() else {
+                continue;
+            };
+            if crate::workspace_profile::Staffing::parse(text)
+                == crate::workspace_profile::Staffing::Dropped
+                && !slot.droppable()
+            {
+                continue;
+            }
+            document
+                .roles
+                .insert(slot.token().to_string(), value.clone());
+        }
+    }
+    if let Some(serde_json::Value::Object(criteria)) = object.get("criteria") {
+        for (key, value) in criteria {
+            let Some(slot) = crate::workspace_profile::Slot::parse(key) else {
+                continue;
+            };
+            if slot.judges_by_criteria() && value.is_string() {
+                document
+                    .criteria
+                    .insert(slot.token().to_string(), value.clone());
+            }
+        }
+    }
+    if document.is_empty() {
+        None
+    } else {
+        Some(document.to_json())
+    }
+}
+
+async fn delete_removed_kind_jobs(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+    let rows = tx
+        .query("SELECT id, kind FROM jobs", ())
+        .await
+        .context("read job kinds")?;
+    for row in rows {
+        let Ok(id) = row.get::<String>(0) else {
+            continue;
+        };
+        let Ok(kind) = row.get::<String>(1) else {
+            continue;
+        };
+        if crate::jobs::is_known_kind(&kind) {
+            continue;
+        }
+        delete_job_completely(tx, &id).await?;
+    }
+    Ok(())
+}
+
+async fn clean_job_json_fields(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+    let rows = tx
+        .query(
+            "SELECT id, custom_launch, extract, round_profile FROM jobs",
+            (),
+        )
+        .await
+        .context("read job JSON fields")?;
+    for row in rows {
+        let Ok(id) = row.get::<String>(0) else {
+            continue;
+        };
+        let custom_launch = row.get::<Option<String>>(1).ok().flatten();
+        if custom_launch
+            .as_deref()
+            .is_some_and(|raw| serde_json::from_str::<crate::Launch>(raw).is_err())
+        {
+            delete_job_completely(tx, &id).await?;
+            continue;
+        }
+        let extract = row.get::<Option<String>>(2).ok().flatten();
+        if extract
+            .as_deref()
+            .is_some_and(|raw| serde_json::from_str::<crate::extract::Extract>(raw).is_err())
+        {
+            tx.execute(
+                "UPDATE jobs SET extract = NULL WHERE id = ?1",
+                params![id.as_str()],
+            )
+            .await
+            .with_context(|| format!("clear an unreadable extract on job {id}"))?;
+        }
+        let round_profile = row.get::<Option<String>>(3).ok().flatten();
+        if let Some(raw) = round_profile {
+            let sanitized = sanitize_profile(&raw);
+            if sanitized.as_deref() != Some(raw.as_str()) {
+                tx.execute(
+                    "UPDATE jobs SET round_profile = ?1 WHERE id = ?2",
+                    params![sanitized, id.as_str()],
+                )
+                .await
+                .with_context(|| format!("sanitize the round profile of job {id}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn clean_pending_jobs(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+    let rows = tx
+        .query("SELECT id, envelope FROM pending_jobs", ())
+        .await
+        .context("read pending jobs")?;
+    for row in rows {
+        let Ok(id) = row.get::<String>(0) else {
+            continue;
+        };
+        let Ok(envelope) = row.get::<String>(1) else {
+            continue;
+        };
+        if serde_json::from_str::<crate::agent::message_router::AgentJob>(&envelope).is_ok() {
+            continue;
+        }
+        delete_job_completely(tx, &id).await?;
+    }
+    Ok(())
+}
+
+async fn clean_research_jobs(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+    let rows = tx
+        .query("SELECT id, state FROM research_jobs", ())
+        .await
+        .context("read research checkpoints")?;
+    for row in rows {
+        let Ok(id) = row.get::<String>(0) else {
+            continue;
+        };
+        let Ok(state) = row.get::<String>(1) else {
+            continue;
+        };
+        if crate::tools::research::checkpoint_is_readable(&state) {
+            continue;
+        }
+        delete_job_completely(tx, &id).await?;
+    }
+    Ok(())
+}
+
+async fn clean_users_grants(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+    let rows = tx
+        .query("SELECT name, granted_tools FROM users", ())
+        .await
+        .context("read stored account grants")?;
+    for row in rows {
+        let Ok(name) = row.get::<String>(0) else {
+            continue;
+        };
+        let Ok(Some(raw)) = row.get::<Option<String>>(1) else {
+            continue;
+        };
+        if serde_json::from_str::<Vec<String>>(&raw).is_ok() {
+            continue;
+        }
+        tx.execute(
+            "UPDATE users SET granted_tools = NULL WHERE name = ?1",
+            params![name.as_str()],
+        )
+        .await
+        .with_context(|| format!("clear unreadable grants on account {name}"))?;
+    }
+    Ok(())
+}
+
+async fn clean_session_metadata_json(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+    let rows = tx
+        .query(
+            "SELECT agent_id, reply_to, extract FROM session_metadata",
+            (),
+        )
+        .await
+        .context("read session metadata JSON fields")?;
+    for row in rows {
+        let Ok(agent_id) = row.get::<String>(0) else {
+            continue;
+        };
+        let reply_to = row.get::<Option<String>>(1).ok().flatten();
+        if reply_to.as_deref().is_some_and(|raw| {
+            serde_json::from_str::<crate::agent::message_router::Asker>(raw).is_err()
+        }) {
+            tx.execute(
+                "UPDATE session_metadata SET reply_to = NULL WHERE agent_id = ?1",
+                params![agent_id.as_str()],
+            )
+            .await
+            .with_context(|| format!("clear an unreadable reply_to on session {agent_id}"))?;
+        }
+        let extract = row.get::<Option<String>>(2).ok().flatten();
+        if extract
+            .as_deref()
+            .is_some_and(|raw| serde_json::from_str::<crate::extract::Extract>(raw).is_err())
+        {
+            tx.execute(
+                "UPDATE session_metadata SET extract = NULL WHERE agent_id = ?1",
+                params![agent_id.as_str()],
+            )
+            .await
+            .with_context(|| format!("clear an unreadable extract on session {agent_id}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn delete_job_completely(tx: &TxGuard<'_>, id: &str) -> anyhow::Result<()> {
+    tx.execute("DELETE FROM pending_jobs WHERE id = ?1", params![id])
+        .await
+        .with_context(|| format!("delete pending job {id}"))?;
+    tx.execute("DELETE FROM jobs WHERE id = ?1", params![id])
+        .await
+        .with_context(|| format!("delete job {id}"))?;
     Ok(())
 }
 
@@ -1603,7 +1921,6 @@ mod tests {
                 "user_name",
                 "kind",
                 "text",
-                "fire_at",
                 "interval_seconds",
                 "next_fire_at",
                 "status",
@@ -1633,10 +1950,7 @@ mod tests {
             ],
         ),
         ("config_kv", &["key", "value"]),
-        (
-            "config_model_routing",
-            &["model", "provider_order", "allow_fallbacks"],
-        ),
+        ("config_model_routing", &["model", "provider_order"]),
         (
             "custom_roles",
             &["name", "prompt", "tools", "behavior", "created_at"],
@@ -1669,7 +1983,6 @@ mod tests {
                 "updated_at",
                 "ticket_id",
                 "caller_agent_id",
-                "mode",
                 "exec_dir",
                 "custom_launch",
                 "chain",
@@ -1754,7 +2067,15 @@ mod tests {
         ("session_personal_changes", &["agent_id", "baseline"]),
         (
             "sessions",
-            &["id", "agent_id", "role", "content", "created_at"],
+            &[
+                "id",
+                "agent_id",
+                "role",
+                "content",
+                "created_at",
+                "turn_id",
+                "pending_job_id",
+            ],
         ),
         (
             "telegram_bursts",
@@ -1861,7 +2182,6 @@ mod tests {
                 "updated_at",
                 "maintenance",
                 "paused",
-                "maintainer_debounce_mins",
                 "maintainer_last_run_at",
                 "maintainer_recommendations",
                 "diagnostics",
@@ -1879,6 +2199,8 @@ mod tests {
     const EXPECTED_CORE_INDEXES: &[&str] = &[
         "idx_ticket_comments_ticket_id",
         "idx_sessions_agent_id",
+        "idx_sessions_pending_job",
+        "idx_sessions_turn",
         "idx_jobs_kind_status",
         "idx_jobs_target_agent",
         "idx_agents_anchor",
@@ -1968,7 +2290,7 @@ mod tests {
             applied,
             [
                 "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89", "91", "92", "93",
-                "94", "95", "96", "97"
+                "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -2800,6 +3122,244 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             trigger_of(&conn, "j").await["tool"],
             "analyze",
             "a row without the bit names a script"
+        );
+    }
+
+    #[tokio::test]
+    async fn entry_98_strips_old_profiles_and_deletes_unreadable_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_consolidated_store(tmp.path())
+            .await
+            .expect("fresh store");
+        conn.execute(
+            "INSERT INTO workspaces (name, path, status, created_at, updated_at, profile_confirmed, profile) \
+             VALUES ('ws98', '/tmp/ws98', 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, ?1)",
+            params![
+                r#"{"stages":{"planning":["manager"]},"roles":{" analysis ":"builtin"," reviewer ":"mine"},"criteria":{" reviewer ":"only diff","analysis":"old","in_development":"ignored"}}"#
+            ],
+        )
+        .await
+        .unwrap();
+        let insert_job = |id: &str, kind: &str, custom_launch: Option<&str>| {
+            let conn = &conn;
+            let id = id.to_string();
+            let kind = kind.to_string();
+            let custom_launch = custom_launch.map(str::to_string);
+            async move {
+                conn.execute(
+                    "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, custom_launch) \
+                     VALUES (?1, ?2, 'launched', 'ws98', 'engineer', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?3)",
+                    params![id.as_str(), kind.as_str(), custom_launch],
+                )
+                .await
+                .unwrap();
+            }
+        };
+        insert_job("removed_kind", "implement", None).await;
+        insert_job("bad_launch", "turn", Some("{not json")).await;
+        insert_job("bad_research", "research", None).await;
+        insert_job("empty_research", "research", None).await;
+        insert_job("bad_pending", "turn", None).await;
+        conn.execute(
+            "INSERT INTO research_jobs (id, state) VALUES ('bad_research', 'not-json')",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO research_jobs (id, state) VALUES ('empty_research', '   ')",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
+             VALUES ('bad_pending', 'target', '{not json', '2026-01-01T00:00:00Z')",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, reply_to, extract) \
+             VALUES ('bad_session', '2026-01-01T00:00:00Z', '{not json', '{not json')",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO users (name, granted_tools) \
+             VALUES ('bad_grants', '{not json'), ('good_grants', '[\"alpha\"]')",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO user_channels (user_name, channel, identifier) \
+             VALUES ('bad_grants', 'gui', 'bad')",
+            (),
+        )
+        .await
+        .unwrap();
+
+        run_clean_stored_records(&conn).await.expect("entry 98");
+
+        let rows = conn
+            .query("SELECT profile FROM workspaces WHERE name = 'ws98'", ())
+            .await
+            .unwrap();
+        let profile = rows[0].get::<Option<String>>(0).unwrap().unwrap();
+        assert!(profile.contains(r#""reviewer":"mine""#), "{profile}");
+        assert!(profile.contains(r#""reviewer":"only diff""#), "{profile}");
+        assert!(!profile.contains("analysis"), "{profile}");
+        assert!(!profile.contains("stages"), "{profile}");
+        assert!(!profile.contains("in_development"), "{profile}");
+
+        for id in [
+            "removed_kind",
+            "bad_launch",
+            "bad_research",
+            "empty_research",
+            "bad_pending",
+        ] {
+            let left = conn
+                .query("SELECT 1 FROM jobs WHERE id = ?1", params![id])
+                .await
+                .unwrap();
+            assert!(left.is_empty(), "job {id} is gone");
+        }
+        let pending = conn
+            .query("SELECT 1 FROM pending_jobs WHERE id = 'bad_pending'", ())
+            .await
+            .unwrap();
+        assert!(pending.is_empty(), "the unreadable pending row is gone");
+        for id in ["bad_research", "empty_research"] {
+            let research = conn
+                .query("SELECT 1 FROM research_jobs WHERE id = ?1", params![id])
+                .await
+                .unwrap();
+            assert!(research.is_empty(), "research row {id} is gone");
+        }
+        let meta = conn
+            .query(
+                "SELECT reply_to, extract FROM session_metadata WHERE agent_id = 'bad_session'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert!(meta[0].get::<Option<String>>(0).unwrap().is_none());
+        assert!(meta[0].get::<Option<String>>(1).unwrap().is_none());
+        let bad_user = conn
+            .query(
+                "SELECT granted_tools FROM users WHERE name = 'bad_grants'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_user[0].get::<Option<String>>(0).unwrap(),
+            None,
+            "the account survives with its unreadable grants cleared"
+        );
+        let bad_channels = conn
+            .query(
+                "SELECT 1 FROM user_channels WHERE user_name = 'bad_grants'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert!(!bad_channels.is_empty(), "its channel bindings survive");
+        let good_user = conn
+            .query(
+                "SELECT granted_tools FROM users WHERE name = 'good_grants'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            good_user[0].get::<Option<String>>(0).unwrap().as_deref(),
+            Some(r#"["alpha"]"#),
+            "a readable account keeps its grants"
+        );
+    }
+
+    #[tokio::test]
+    async fn entry_99_drops_pre_identity_pending_envelopes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = v0_10_0_store(
+            &crate::db::store_db_path(
+                &tmp.path().join("identity"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            V0_10_0_CORE_SCHEMA,
+            V0_10_0_CORE_IDS,
+        )
+        .await;
+        let before_99: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id != "99")
+            .collect();
+        run_catalog(&conn, TargetDb::Core, &before_99)
+            .await
+            .expect("upgrade the store to entry 98");
+        assert!(
+            !column_exists(&conn, "sessions", "turn_id").await.unwrap(),
+            "the pre-99 store predates the identity columns"
+        );
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at) \
+             VALUES ('old_pending', 'turn', 'launched', 'ws99', 'worker', \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
+             VALUES ('old_pending', 'target', '{\"kind\":\"ImplementResult\"}', \
+                     '2026-01-01T00:00:00Z')",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (agent_id, role, content, created_at) \
+             VALUES ('target', 'user', 'already landed before the update', \
+                     '2026-01-01T00:00:00Z')",
+            (),
+        )
+        .await
+        .unwrap();
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("apply entry 99 through the catalog");
+
+        assert!(
+            column_exists(&conn, "sessions", "turn_id").await.unwrap()
+                && column_exists(&conn, "sessions", "pending_job_id")
+                    .await
+                    .unwrap(),
+            "entry 99 adds the identity columns"
+        );
+        for table in ["pending_jobs", "jobs"] {
+            let left = conn
+                .query(
+                    &format!("SELECT 1 FROM {table} WHERE id = 'old_pending'"),
+                    (),
+                )
+                .await
+                .unwrap();
+            assert!(left.is_empty(), "the pre-identity row is gone from {table}");
+        }
+        let rows = conn
+            .query("SELECT content FROM sessions WHERE agent_id = 'target'", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0].get::<String>(0).unwrap(),
+            "already landed before the update",
+            "the delivered message stays in the conversation"
         );
     }
 }

@@ -129,10 +129,11 @@ async fn run_synthesis(
         "synthesis",
         request,
         &round.issues,
-        Some(crate::agent::registry::ParentKey::Ticket(
-            ticket_id.to_string(),
-        )),
-        Some(ticket_title.to_string()),
+        Some(crate::work_unit::WorkUnit::Ticket {
+            id: ticket_id.to_string(),
+            title: Some(ticket_title.to_string()),
+            board: None,
+        }),
     )
     .await
 }
@@ -271,14 +272,12 @@ pub(crate) fn review_agent_count(base: usize, priority: i64) -> usize {
 }
 
 /// Resolve a stage-name comment role back to the role whose badge the GUI renders; the merged stage
-/// renders with the functional tester's identity, while "Review"/"QA" are the retired stages'
-/// labels, kept for historical comments.
+/// renders with the functional tester's identity.
 #[must_use]
 pub(crate) fn stage_role(name: &str) -> Option<Role> {
     match name {
         crate::pipeline::analysis::STAGE => Some(Role::Analyst),
-        crate::pipeline::verification::STAGE | "QA" => Some(Role::Qa),
-        "Review" => Some(Role::Reviewer),
+        crate::pipeline::verification::STAGE => Some(Role::Qa),
         _ => None,
     }
 }

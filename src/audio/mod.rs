@@ -91,24 +91,6 @@ pub fn open_speech_output_if_enabled() {
     }
 }
 
-/// Nothing reads it now — recognition and synthesis use [`crate::speech::models`] — and its weights
-/// are gigabytes. A failure is said plainly: dead weight, not a reason to refuse anything.
-pub(crate) fn remove_retired_models() {
-    let Some(root) = crate::config::CONFIG.try_storage_root() else {
-        return;
-    };
-    let dir = root.join("models");
-    if !dir.exists() {
-        return;
-    }
-    match std::fs::remove_dir_all(&dir) {
-        Ok(()) => tracing::info!(dir = %dir.display(), "Removed the retired speech model tree"),
-        Err(e) => {
-            tracing::warn!(dir = %dir.display(), error = %e, "Could not remove the retired speech model tree");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use sha2::Digest as _;

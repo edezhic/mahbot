@@ -207,28 +207,16 @@ pub(crate) fn hold_flight() -> crate::agent::registry::NonAgentCallGuard {
         &ws.name,
         None,
         false,
-        None,
     )
 }
 
 /// The answer for a tool this command line does not serve: [`Unavailable`](CallReply::unavailable),
-/// NOT `Refused`. A name no family fronts is the safety net for a frontend this build does not
-/// know, so the sentence carries restart advice; a tool a family DOES front that the toolset lacks
-/// is a product-side inconsistency, where a restart is wrong.
+/// NOT `Refused` — nothing ran.
 fn unknown_tool_refusal(call: &CallRequest) -> CallReply {
-    let wording = if crate::cli::fronts_tool(&call.tool) {
-        format!(
-            "the running product's command line holds no tool named '{}' — nothing ran",
-            call.tool
-        )
-    } else {
-        format!(
-            "the running product does not serve '{}' on its command line — it was built before \
-             that command existed, so restart it from this build and try again; nothing ran",
-            call.tool
-        )
-    };
-    CallReply::unavailable(wording)
+    CallReply::unavailable(format!(
+        "the running product's command line holds no tool named '{}' — nothing ran",
+        call.tool
+    ))
 }
 
 /// What a partly carried-out operation's row says, beside the unset `success`.

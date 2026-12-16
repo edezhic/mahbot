@@ -375,32 +375,32 @@ pub(crate) enum OutKind {
 }
 
 impl OutKind {
+    /// The one representation: each kind's emitted `kind` token and its exit code.
+    const fn spec(self) -> (&'static str, i32) {
+        match self {
+            Self::Ok => ("ok", 0),
+            Self::Empty => ("empty", 0),
+            Self::Timeout => ("timeout", 1),
+            Self::Network => ("network", 1),
+            Self::Redesign => ("redesign", 1),
+            Self::NotFound => ("not-found", 1),
+            Self::Error => ("error", 1),
+            Self::Environment => ("environment", 2),
+            Self::Usage => ("usage", 3),
+            Self::Conflict => ("conflict", 2),
+        }
+    }
+
     #[must_use]
     pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Empty => "empty",
-            Self::Timeout => "timeout",
-            Self::Network => "network",
-            Self::Redesign => "redesign",
-            Self::NotFound => "not-found",
-            Self::Error => "error",
-            Self::Environment => "environment",
-            Self::Usage => "usage",
-            Self::Conflict => "conflict",
-        }
+        self.spec().0
     }
 
     /// Exit code for this kind: site/data problems rc 1, environment rc 2, usage rc 3. A profile
     /// conflict shares the environment class.
     #[must_use]
     pub(crate) const fn exit_code(self) -> i32 {
-        match self {
-            Self::Ok | Self::Empty => 0,
-            Self::Timeout | Self::Network | Self::Redesign | Self::NotFound | Self::Error => 1,
-            Self::Environment | Self::Conflict => 2,
-            Self::Usage => 3,
-        }
+        self.spec().1
     }
 }
 

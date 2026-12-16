@@ -929,10 +929,6 @@ impl Tool for WebSearchTool {
         true
     }
 
-    fn side_effects(&self, _args: &serde_json::Value) -> bool {
-        false // web search has no workspace side effects
-    }
-
     async fn execute(
         &self,
         _ws: &crate::Workspace,

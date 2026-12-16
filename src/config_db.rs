@@ -46,9 +46,6 @@ const INSERT_KV_SQL: &str = "INSERT INTO config_kv (key, value) VALUES (?1, ?2) 
 
 const DELETE_KV_SQL: &str = "DELETE FROM config_kv WHERE key = ?1";
 
-const MIGRATE_KV_IF_EQUALS_SQL: &str = "UPDATE config_kv SET value = ?3 \
-     WHERE key = ?1 AND value = ?2";
-
 const UPDATE_MODEL_ROUTING_SQL: &str =
     "UPDATE config_model_routing SET provider_order = ?1 WHERE model = ?2";
 
@@ -96,24 +93,6 @@ impl ConfigStore {
         }
         tx.commit().await?;
         Ok(())
-    }
-
-    /// Set `value` to `new_value` only when the row holds exactly `old_value`, returning the rows
-    /// changed; idempotent, and the count lets the caller log a real change.
-    pub async fn migrate_kv_if_equals(
-        &self,
-        key: &str,
-        old_value: &str,
-        new_value: &str,
-    ) -> Result<u64> {
-        let changed = self
-            .conn
-            .execute(
-                MIGRATE_KV_IF_EQUALS_SQL,
-                db::params![key, old_value, new_value],
-            )
-            .await?;
-        Ok(changed)
     }
 
     pub async fn get_kv(&self, key: &str) -> Result<Option<String>> {

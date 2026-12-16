@@ -12,7 +12,7 @@ One tool, three actions: `add`, `list` and `remove`. Only `action` is required; 
 - `trigger` — an optional check, `{"tool": …, "args": …}`: `tool` names one usable custom tool from your shared folder **or** one of the built-in tools your own tool list holds, and `args` holds the arguments a normal call of that tool would take, keyed by the parameter names it declares. A trigger names one tool, never a chain, and the whole stored trigger — the name plus its arguments as JSON — is limited to 2000 characters. *The trigger* below says which tools can be one and what is refused when the automation is armed.
 - `role` — address the automation to a custom role instead of yourself, by the role's name. Only the administrator may do this, and the role must exist.
 - `identifier` — that role's branch, created on first use; omit for the role's default behaviour. Only with `role`.
-- `workspace` — the folder the role works in: a managed workspace name, an absolute path, or `personal:<user>`; omit for your personal folder. Only with `role`.
+- `workspace` — the folder the role works in: a folder path or `personal:<user>`; omit for your personal folder. A managed workspace is entered from outside its pipeline only through its Manager, so a role-addressed automation aimed at one is refused when armed and again when fired if it then points at one. Only with `role`.
 
 `identifier` and `workspace` without `role` are refused: they are companions of `role`, never a target of their own.
 
@@ -38,6 +38,8 @@ The check runs as you, in your personal workspace: a custom tool with the same g
 ### Role-addressed automations
 
 `role` wakes a custom role's launch with `text` as its launch message, and the role's result comes back to you. Such an automation cannot carry a `trigger` — the text is the whole message — and only the administrator may arm one.
+
+An automation aimed at a managed workspace from outside its pipeline is refused when armed, and again at fire time if it comes to point at one — it is not deleted: a periodic one stays armed for its next period, while a one-shot is marked fired.
 
 ### Result
 

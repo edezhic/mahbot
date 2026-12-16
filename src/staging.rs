@@ -5,19 +5,9 @@
 //! what a crash leaves behind.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// The staging root's name below the temp root.
 pub const ROOT_DIR: &str = "mahbot_files";
-
-/// The staging root's name before the rename.
-const LEGACY_ROOT_DIR: &str = "mahbot_telegram_files";
-
-/// Age at which a pre-rename staging entry counts as abandoned. The temp root is shared by every
-/// instance on the machine, so another instance's live entry looks exactly like a leftover — age is
-/// the only thing that tells them apart, and a message's files are read within the run that owns
-/// them, whose longest bound is the round timeout.
-const LEGACY_ENTRY_MAX_AGE: Duration = Duration::from_hours(24);
 
 /// The staging root; `cfg(test)` resolves below the test root, never a live daemon's dir.
 #[must_use]
@@ -30,58 +20,6 @@ pub fn root() -> PathBuf {
     {
         std::env::temp_dir().join(ROOT_DIR)
     }
-}
-
-/// Reclaim the pre-rename staging root a previous build left behind. Called once at boot, after the
-/// temp root is pinned: the old name is read by nothing, so leaving it would keep media there for
-/// ever — but the root is shared, so only what is provably abandoned goes.
-pub fn remove_legacy_root() {
-    reclaim_legacy_root(&legacy_root(), LEGACY_ENTRY_MAX_AGE);
-}
-
-fn legacy_root() -> PathBuf {
-    root().with_file_name(LEGACY_ROOT_DIR)
-}
-
-/// Remove every entry of `legacy` untouched for `max_age`, then the directory itself.
-fn reclaim_legacy_root(legacy: &Path, max_age: Duration) {
-    let Ok(entries) = std::fs::read_dir(legacy) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !abandoned(&path, max_age) {
-            continue;
-        }
-        // A link is removed as the link it is, never followed.
-        let is_dir = path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
-        let _ = if is_dir {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-    }
-    // Succeeds only when every entry was reclaimed: a live entry keeps the root.
-    let _ = std::fs::remove_dir(legacy);
-}
-
-/// Whether nothing at or below `path` was modified within `max_age`.
-///
-/// `symlink_metadata`: a link is a leaf, never a tree to walk.
-fn abandoned(path: &Path, max_age: Duration) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    let untouched = meta
-        .modified()
-        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= max_age));
-    untouched
-        && (!meta.is_dir()
-            || std::fs::read_dir(path).is_ok_and(|entries| {
-                entries
-                    .flatten()
-                    .all(|entry| abandoned(&entry.path(), max_age))
-            }))
 }
 
 /// One message's attachment directory name, unique per message.
@@ -147,20 +85,5 @@ mod tests {
         assert!(!is_dir_name("."));
         assert!(!is_dir_name(".."));
         assert!(!is_dir_name("a/b"));
-    }
-
-    /// A link inside the legacy tree is a leaf, never a tree to walk: one pointing back at the root
-    /// would otherwise be followed into itself.
-    #[cfg(unix)]
-    #[test]
-    fn a_link_inside_the_legacy_root_is_reclaimed_as_a_link() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let legacy = dir.path().join(LEGACY_ROOT_DIR);
-        std::fs::create_dir_all(&legacy).expect("the legacy root");
-        let link = legacy.join("loop");
-        std::os::unix::fs::symlink(&legacy, &link).expect("a link back at the root");
-
-        reclaim_legacy_root(&legacy, Duration::ZERO);
-        assert!(!legacy.exists(), "the link is removed, never followed");
     }
 }

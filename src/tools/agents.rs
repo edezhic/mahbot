@@ -9,14 +9,15 @@
 //! job id; `result` reads a branch's or a job's state and answer without waiting.
 //!
 //! The two engines stay where they were — [`SendTool`] and [`AnalyzeTool`] — and this tool is the
-//! single door onto them. Research, listing and reading a result report `side_effects` false, so
-//! they keep running in parallel with other read-only calls.
+//! single door onto them.
 
 use crate::agent::registry::AGENT_REGISTRY;
 use crate::db::Connection;
-use crate::jobs::DispatchKind;
+use crate::jobs::{
+    ANALYZE_KIND, CHAIN_KIND, RESEARCH_CLEANUP_KIND, RESEARCH_KIND, TURN_KIND, is_dispatch_kind,
+};
 use crate::tools::analyze::{AnalyzeDepth, AnalyzeTool};
-use crate::tools::send::{Addressee, SendTool};
+use crate::tools::send::{Addressee, Argument, Requirement, SendTool};
 use crate::util::json::{get_opt_str, get_str};
 use crate::{Role, Tool, Workspace};
 use anyhow::Result;
@@ -64,12 +65,6 @@ impl AgentsAction {
         Self::ALL
             .into_iter()
             .find(|action| action.as_str() == value)
-    }
-
-    /// Whether the call can change what a sibling observes. Research, listing and reading a result
-    /// stay read-only, so those three run beside other read-only calls; `stop` writes job state.
-    const fn writes(self) -> bool {
-        matches!(self, Self::Dispatch | Self::Message | Self::Stop)
     }
 }
 
@@ -130,12 +125,6 @@ impl AgentsKind {
             .find(|(_, spelling)| *spelling == value)
             .map(|(kind, _)| *kind)
     }
-
-    /// Whether this kind lets the holder write the workspace's tree: a dispatch or a note starts a
-    /// worker that edits it.
-    pub(crate) const fn edits_tree(self) -> bool {
-        matches!(self, Self::Dispatch(_) | Self::Message)
-    }
 }
 
 /// A report waiting in `pending_jobs`: the conversation it waits for and the instant it was queued.
@@ -168,7 +157,7 @@ impl Waiting {
 #[derive(Default)]
 struct Queued {
     ids: Vec<String>,
-    report: Option<Waiting>,
+    reports: Vec<Waiting>,
     handover: bool,
 }
 
@@ -217,7 +206,7 @@ impl Queued {
         let mut queued = Self::default();
         for (id, asker, queued_at) in measured {
             if waiting_ids.contains(&id) {
-                queued.report.get_or_insert(Waiting { asker, queued_at });
+                queued.reports.push(Waiting { asker, queued_at });
             } else {
                 queued.handover = true;
             }
@@ -226,18 +215,24 @@ impl Queued {
         Ok(queued)
     }
 
-    /// The clause a reply adds for a result or report `stop` dropped, naming the `noun` it dropped.
+    /// The clause a reply adds for the results or reports `stop` dropped, naming the `noun` it
+    /// dropped.
     fn clause(&self, noun: &str) -> String {
-        let Some(waiting) = &self.report else {
+        if self.reports.is_empty() {
             return String::new();
+        }
+        let plural = if self.reports.len() > 1 {
+            "s are"
+        } else {
+            " is"
         };
-        if waiting.races_a_running_turn() {
+        if self.reports.iter().any(Waiting::races_a_running_turn) {
             format!(
-                ", and its undelivered {noun} is dropped — unless the asker's running turn already \
-                 took it"
+                ", and its undelivered {noun}{plural} dropped — unless the asker's running turn \
+                 already took it"
             )
         } else {
-            format!(", and its undelivered {noun} is dropped")
+            format!(", and its undelivered {noun}{plural} dropped")
         }
     }
 
@@ -297,10 +292,10 @@ impl AgentsTool {
 
     /// The owner's Assistant and its command-line twin: every action, every addressee.
     #[must_use]
-    pub fn admin(caller_role: Role) -> Self {
+    pub fn admin() -> Self {
         Self::build(
-            caller_role,
-            Some(SendTool::admin(caller_role)),
+            Role::Assistant,
+            Some(SendTool::admin()),
             Some(AnalyzeTool::admin()),
             true,
             &Self::WATCH,
@@ -308,7 +303,7 @@ impl AgentsTool {
         )
     }
 
-    /// The Engineer: a synchronous worker dispatch, a research round, and the stop that ends one.
+    /// The Engineer: a worker dispatch, a research round, and the stop that ends one.
     #[must_use]
     pub fn engineer() -> Self {
         Self::build(
@@ -364,12 +359,7 @@ impl AgentsTool {
     /// A custom role: exactly the granted kinds.
     #[must_use]
     pub fn granted(kinds: &[AgentsKind]) -> Self {
-        let kinds = if kinds.is_empty() {
-            // A bare `agents` entry takes the narrowest kind — the one `held_kinds` displays for it.
-            vec![AgentsKind::ALL[0].0]
-        } else {
-            kinds.to_vec()
-        };
+        let kinds = kinds.to_vec();
         let depths: Vec<AnalyzeDepth> = kinds
             .iter()
             .flat_map(|kind| match kind {
@@ -593,6 +583,40 @@ impl AgentsTool {
         Ok(exists.then(|| spelled.to_string()))
     }
 
+    /// The spelling an address call names, if it names one.
+    fn named_spelling(args: &Value) -> Option<&str> {
+        get_opt_str(args, "agent")
+            .or_else(|| get_opt_str(args, "branch"))
+            .map(str::trim)
+            .filter(|spelled| !spelled.is_empty())
+    }
+
+    /// Resolve an address this holder may act on, refusing a misspelling or another holder's work.
+    async fn resolve_named(&self, args: &Value, action: &str, doc: &str) -> Result<String> {
+        let spelled = Self::named_spelling(args);
+        let Some(agent_id) = self.resolve_agent(args).await? else {
+            anyhow::bail!(match spelled {
+                Some(spelled) => format!(
+                    "usage: `{spelled}` names no agent or branch — hint: `list` shows the active \
+                     ones, and a job's {doc} is read by its id"
+                ),
+                None => format!(
+                    "usage: `{action}` needs `agent` (a branch name or agent id) or `job_id`"
+                ),
+            });
+        };
+        self.require_owned(&agent_id).await?;
+        Ok(agent_id)
+    }
+
+    async fn require_owned(&self, agent_id: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.mine(agent_id).await?,
+            "usage: `{agent_id}` is not this holder's work"
+        );
+        Ok(())
+    }
+
     /// `list` — every active agent and dispatched job with its latest action.
     async fn list(&self) -> Result<String> {
         let handles = AGENT_REGISTRY.list();
@@ -642,8 +666,8 @@ impl AgentsTool {
                 (None, None) => last_call.unwrap_or_else(|| "working".to_string()),
             };
             let board = handle
-                .ticket_id
-                .as_deref()
+                .work
+                .ticket_id()
                 .map(|ticket| format!(" [ticket {ticket} — the board owns its life]"))
                 .unwrap_or_default();
             rows.push(format!(
@@ -706,24 +730,7 @@ impl AgentsTool {
         {
             return self.stop_job(job_id).await;
         }
-        let Some(agent_id) = self.resolve_agent(args).await? else {
-            anyhow::bail!(match get_opt_str(args, "agent")
-                .or_else(|| get_opt_str(args, "branch"))
-                .map(str::trim)
-                .filter(|spelled| !spelled.is_empty())
-            {
-                Some(spelled) => format!(
-                    "usage: `{spelled}` names no agent or branch — hint: `list` shows the active \
-                     ones, and a job's result is read by its id"
-                ),
-                None => "usage: `stop` needs `agent` (a branch name or agent id) or `job_id`"
-                    .to_string(),
-            });
-        };
-        anyhow::ensure!(
-            self.mine(&agent_id).await?,
-            "usage: `{agent_id}` is not this holder's work"
-        );
+        let agent_id = self.resolve_named(args, "stop", "result").await?;
         // `stop` ends a branch, a research round or a dispatched job. A ticket's stage agent
         // belongs to the board; a Manager's conversation is the workspace's own memory; an
         // Assistant's, a direct chat's and a Maintainer's are their account's. Cancelling one of
@@ -766,8 +773,7 @@ impl AgentsTool {
         let Some(job) = crate::jobs::job_row(conn, job_id).await? else {
             // A round that finished deletes its `jobs` row and leaves its result queued, so the
             // queued envelope is all `stop` has left. Only a round's result may be dropped this
-            // way: with no row to ask, anything else — the engineer's synchronous worker round
-            // included — is refused rather than treated as a dispatch.
+            // way: with no row to ask, anything else is refused rather than treated as a dispatch.
             let Some((envelope, target)) = crate::jobs::pending_envelope(conn, job_id).await?
             else {
                 anyhow::bail!("usage: no job is recorded under `{job_id}`");
@@ -787,7 +793,7 @@ impl AgentsTool {
             );
             let queued = Queued::measure(conn, &[job_id.to_string()], None).await?;
             anyhow::ensure!(
-                queued.report.is_some(),
+                !queued.reports.is_empty(),
                 "usage: research round `{job_id}` is over and nothing of it is left to deliver"
             );
             crate::jobs::withdraw_pending(conn, &queued.ids).await?;
@@ -803,24 +809,27 @@ impl AgentsTool {
              the ticket there"
         );
         // The id names a branch, a research round or a dispatched job, or it names nothing `stop`
-        // can end: the product's own maintenance, a ticket stage and the engineer's synchronous
-        // worker round are all refused here rather than ended as a dispatch.
-        let Some(dispatch) = DispatchKind::of(&job.kind) else {
-            anyhow::bail!(
-                "usage: job `{job_id}` is not a branch, a research round or a dispatched job — \
-                 `stop` ends only those"
-            );
-        };
+        // can end: the product's own maintenance and a ticket stage are both refused here rather
+        // than ended as a dispatch.
+        anyhow::ensure!(
+            is_dispatch_kind(&job.kind),
+            "usage: job `{job_id}` is not a branch, a research round or a dispatched job — `stop` \
+             ends only those"
+        );
         anyhow::ensure!(
             self.owns(conn, &job).await?,
             "usage: `{job_id}` is not this holder's work"
         );
-        match dispatch {
-            DispatchKind::QuickRound => Self::stop_round(job_id).await,
-            DispatchKind::DeepRound => Self::stop_deep_round(job_id).await,
-            DispatchKind::Cleanup => Self::stop_cleanup(job_id).await,
-            DispatchKind::Chain => Self::stop_chain(&job).await,
-            DispatchKind::Message => Self::stop_dispatch(conn, &job).await,
+        match job.kind.as_str() {
+            ANALYZE_KIND => Self::stop_round(job_id).await,
+            RESEARCH_KIND => Self::stop_deep_round(job_id).await,
+            RESEARCH_CLEANUP_KIND => Self::stop_cleanup(job_id).await,
+            CHAIN_KIND => Self::stop_chain(&job).await,
+            TURN_KIND => Self::stop_dispatch(conn, &job).await,
+            other => anyhow::bail!(
+                "usage: job `{job_id}` is not a branch, a research round or a dispatched job \
+                 (kind `{other}`) — `stop` ends only those"
+            ),
         }
     }
 
@@ -830,16 +839,16 @@ impl AgentsTool {
         let caller = Self::stop_caller();
         // Measured before the cancel deletes anything, so the reply states what was really dropped.
         let queued = Queued::measure(conn, &[job_id.to_string()], None).await?;
-        match crate::analyze_cancel::cancel_round(job_id, &caller).await? {
-            crate::analyze_cancel::Cancelled::Stopped => {
-                Ok(format!("Stopped research round `{job_id}`."))
-            }
-            crate::analyze_cancel::Cancelled::Discarded => Ok(format!(
+        let Some(outcome) = crate::cancel::cancel_round(job_id, &caller).await? else {
+            anyhow::bail!("usage: research round `{job_id}` is not this holder's work");
+        };
+        match outcome {
+            crate::cancel::CancelOutcome::Swept => Ok(format!(
                 "Stopped research round `{job_id}`{}.",
                 queued.clause("result")
             )),
-            crate::analyze_cancel::Cancelled::NotMine => {
-                anyhow::bail!("usage: research round `{job_id}` is not this holder's work")
+            crate::cancel::CancelOutcome::Signalled => {
+                Ok(format!("Stopped research round `{job_id}`."))
             }
         }
     }
@@ -850,24 +859,25 @@ impl AgentsTool {
         // Measured before the cancel sweeps anything.
         let queued =
             Queued::measure(&crate::session::store().conn, &[job_id.to_string()], None).await?;
-        Ok(
-            match crate::research_cancel::cancel_research_run(job_id).await {
-                crate::research_cancel::ResearchStop::Cooperative => format!(
-                    "Stopped research round `{job_id}` — it ends at its next stage boundary and \
+        Ok(match crate::cancel::cancel_research_run(job_id).await {
+            Ok(crate::cancel::CancelOutcome::Signalled) => format!(
+                "Stopped research round `{job_id}` — it ends at its next stage boundary and \
                      delivers no report."
-                ),
-                crate::research_cancel::ResearchStop::Swept => {
-                    format!(
-                        "Stopped research round `{job_id}`{}.",
-                        queued.clause("result")
-                    )
-                }
-                crate::research_cancel::ResearchStop::SweepFailed => format!(
+            ),
+            Ok(crate::cancel::CancelOutcome::Swept) => {
+                format!(
+                    "Stopped research round `{job_id}`{}.",
+                    queued.clause("result")
+                )
+            }
+            Err(e) => {
+                tracing::warn!(job = %job_id, error = %e, "Deep research cancel sweep failed");
+                format!(
                     "Stopped research round `{job_id}` — the run is signalled, but its rows could \
                      not be swept and stay for the boot resume."
-                ),
-            },
-        )
+                )
+            }
+        })
     }
 
     /// Drop a finished round's undelivered result. The row under the id is the cleanup pass that
@@ -882,7 +892,7 @@ impl AgentsTool {
         )
         .await?;
         anyhow::ensure!(
-            queued.report.is_some(),
+            !queued.reports.is_empty(),
             "usage: research round `{job_id}` is over and nothing of it is left to deliver"
         );
         crate::jobs::withdraw_pending(conn, &queued.ids).await?;
@@ -901,7 +911,7 @@ impl AgentsTool {
         let queued = Queued::measure(conn, &crate::jobs::chain_report_ids(job_id), None).await?;
         let settled = record_settled(&job.status);
         anyhow::ensure!(
-            !settled || queued.report.is_some(),
+            !settled || !queued.reports.is_empty(),
             "usage: job `{job_id}` is already {} — `stop` does not end a finished record",
             state_phrase(&job.status)
         );
@@ -977,7 +987,7 @@ impl AgentsTool {
         }
         // A finished record has nothing left to end: only a report waiting to be dropped is `stop`'s.
         anyhow::ensure!(
-            !settled || queued.report.is_some(),
+            !settled || !queued.reports.is_empty(),
             "usage: job `{job_id}` is already {} — `stop` does not end a finished record",
             state_phrase(&job.status)
         );
@@ -1084,13 +1094,11 @@ impl AgentsTool {
     /// Whether the conversation has a run in flight. Read only, so a stop that decides to refuse
     /// has touched nothing.
     fn is_running(agent_id: &str) -> bool {
-        let launch = Some(crate::agent::registry::ParentKey::Launch(
-            agent_id.to_string(),
-        ));
+        let launch = crate::work_unit::WorkUnit::launch(agent_id.to_string());
         AGENT_REGISTRY
             .list()
             .iter()
-            .any(|handle| handle.agent_id == agent_id || handle.parent_key == launch)
+            .any(|handle| handle.agent_id == agent_id || handle.work == launch)
     }
 
     /// End the conversation: a branch through its own launch, anything else through the registry.
@@ -1112,24 +1120,7 @@ impl AgentsTool {
         {
             return self.job_result(job_id).await;
         }
-        let spelled = get_opt_str(args, "agent")
-            .or_else(|| get_opt_str(args, "branch"))
-            .map(str::trim)
-            .filter(|spelled| !spelled.is_empty());
-        let Some(agent_id) = self.resolve_agent(args).await? else {
-            anyhow::bail!(match spelled {
-                Some(spelled) => format!(
-                    "usage: `{spelled}` names no agent or branch — hint: `list` shows the active \
-                     ones, and a job's answer is read by its id"
-                ),
-                None => "usage: `result` needs `agent` (a branch name or agent id) or `job_id`"
-                    .to_string(),
-            });
-        };
-        anyhow::ensure!(
-            self.mine(&agent_id).await?,
-            "usage: `{agent_id}` is not this holder's work"
-        );
+        let agent_id = self.resolve_named(args, "result", "answer").await?;
         if let Some(handle) = AGENT_REGISTRY
             .list()
             .into_iter()
@@ -1170,28 +1161,31 @@ impl AgentsTool {
             self.owns(&crate::session::store().conn, &job).await?,
             "usage: `{job_id}` is not this holder's work"
         );
-        let Some(dispatch) = DispatchKind::of(&job.kind) else {
-            anyhow::bail!(
-                "usage: job `{job_id}` is not a branch, a research round or a dispatched job — \
-                 `result` reads only those"
-            );
-        };
-        match dispatch {
-            DispatchKind::QuickRound | DispatchKind::DeepRound => {
+        anyhow::ensure!(
+            is_dispatch_kind(&job.kind),
+            "usage: job `{job_id}` is not a branch, a research round or a dispatched job — \
+             `result` reads only those"
+        );
+        match job.kind.as_str() {
+            ANALYZE_KIND | RESEARCH_KIND => {
                 return Ok(format!(
                     "Job `{job_id}` is a research round ({}): its findings arrive on their own; \
                      `result` does not read them.",
                     state_phrase(&job.status)
                 ));
             }
-            DispatchKind::Cleanup => {
+            RESEARCH_CLEANUP_KIND => {
                 return Ok(format!(
                     "Job `{job_id}` — the round is over; its cleanup pass is {} (created {}).",
                     state_phrase(&job.status),
                     job.created_at
                 ));
             }
-            DispatchKind::Message | DispatchKind::Chain => {}
+            TURN_KIND | CHAIN_KIND => {}
+            other => anyhow::bail!(
+                "usage: job `{job_id}` is not a branch, a research round or a dispatched job \
+                 (kind `{other}`) — `result` reads only those"
+            ),
         }
         let state = crate::outcome::Outcome::parse(&job.status);
         if state == Some(crate::outcome::Outcome::Running) {
@@ -1259,14 +1253,14 @@ impl AgentsTool {
             // note starts.
             crate::address::AgentAddress::custom_role(spelled, None).id()
         };
-        anyhow::ensure!(
-            self.mine(&agent_id).await?,
-            "usage: `{agent_id}` is not this holder's work"
-        );
+        self.require_owned(&agent_id).await?;
         let address = crate::address::AgentAddress::parse(&agent_id);
         // Injected at the agent's next step, exactly as a ticket comment is: the queue a running
-        // conversation drains before each model call.
-        if crate::agent::message_router::route_note(&agent_id, &sender, note) {
+        // conversation drains before each model call. The branch managed-workspace rule is checked
+        // against the same live handle that takes the note.
+        let allow_managed = crate::launch::in_pipeline_stage().then_some(ws);
+        if crate::agent::message_router::route_note(&agent_id, &sender, note, allow_managed).await?
+        {
             return Ok(format!("Note delivered to `{agent_id}` at its next step."));
         }
         let framed = crate::agent::format_note_message(&sender, note);
@@ -1294,7 +1288,13 @@ impl AgentsTool {
             // message addressed to it does.
             _ => {
                 anyhow::ensure!(
-                    crate::agent::message_router::queue_note(&agent_id, &sender, note).await,
+                    crate::agent::message_router::queue_note(
+                        &agent_id,
+                        &sender,
+                        note,
+                        allow_managed
+                    )
+                    .await?,
                     "usage: `{agent_id}` is not running and nothing is recorded for it, so a note \
                      cannot reach it"
                 );
@@ -1396,6 +1396,46 @@ fn caller_user(agent_id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// One optional dispatch argument's description, grouped by the addressees that share its note.
+fn send_argument_description(send: &SendTool, arg: Argument) -> Option<String> {
+    if !send.declares(arg) {
+        return None;
+    }
+    let takers: Vec<(Addressee, &'static Requirement)> = Addressee::OFFERED
+        .into_iter()
+        .filter(|addressee| send.kinds.contains(addressee))
+        .filter_map(|addressee| {
+            addressee
+                .requirements()
+                .iter()
+                .find(|requirement| requirement.arg == arg)
+                .map(|requirement| (addressee, requirement))
+        })
+        .collect();
+    let mut grouped: Vec<(Vec<&'static str>, &'static Requirement)> = Vec::new();
+    for (addressee, requirement) in &takers {
+        let same = grouped
+            .iter_mut()
+            .find(|(_, held)| held.note == requirement.note);
+        match same {
+            Some((labels, _)) => labels.push(addressee.as_str()),
+            None => grouped.push((vec![addressee.as_str()], requirement)),
+        }
+    }
+    let parts: Vec<String> = grouped
+        .iter()
+        .map(|(labels, requirement)| {
+            let names = labels
+                .iter()
+                .map(|label| format!("`{label}`"))
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{names}: {}", requirement.note)
+        })
+        .collect();
+    Some(parts.join("; "))
+}
+
 #[async_trait]
 impl Tool for AgentsTool {
     fn name(&self) -> &'static str {
@@ -1407,13 +1447,7 @@ impl Tool for AgentsTool {
         false
     }
 
-    fn description(&self) -> String {
-        crate::tools::tool_reference::standing(
-            self.name(),
-            &crate::prompt::load_prompt("tool/agents.md"),
-        )
-    }
-
+    #[expect(clippy::too_many_lines)] // one tool schema, declared once
     fn parameters_schema(&self) -> Value {
         let mut properties = serde_json::Map::new();
         properties.insert(
@@ -1424,8 +1458,6 @@ impl Tool for AgentsTool {
                 "description": "`dispatch` starts or continues a conversation; `message` puts a note into an agent at its next step; `research` runs a research round; `list` shows every active agent and job; `stop` ends a branch, a round or a job at its next round boundary; `result` reads a branch's or a job's state and answer."
             }),
         );
-        // The tool's own arguments, declared once here: a holder granted `agents:message` alone has
-        // no engine to bring them, and an engine's wording would read as one action's own.
         let carries_text = self.actions.iter().any(|action| {
             matches!(
                 action,
@@ -1459,9 +1491,6 @@ impl Tool for AgentsTool {
                     "description": "(message / stop / result) The branch name or the agent id, as `list` shows it."
                 }),
             );
-            // A holder that cannot dispatch has no engine declaring `branch` or `name`: the watch
-            // actions read `branch` as the address `agent` spells, and `message` reads `name` as a
-            // custom role it starts.
             if self.send.is_none() {
                 properties.insert(
                     "branch".to_string(),
@@ -1490,47 +1519,82 @@ impl Tool for AgentsTool {
                 }),
             );
         }
-        // The engines' own parameters, so a holder's addressees and depths are exactly the ones it
-        // may name; what the tool declared above keeps its own wording.
-        if let Some(send) = &self.send
-            && let Some(props) = send.parameters_schema()["properties"].as_object()
-        {
-            for (key, value) in props {
-                properties
-                    .entry(key.clone())
-                    .or_insert_with(|| value.clone());
+        // The dispatch engine's own choices and optional arguments, declared here once.
+        if let Some(send) = &self.send {
+            let clauses: Vec<String> = send
+                .kinds
+                .iter()
+                .map(|addressee| format!("`{}` {}", addressee.as_str(), addressee.clause()))
+                .collect();
+            properties.insert(
+                Addressee::ARG.to_string(),
+                json!({
+                    "type": "string",
+                    "enum": send.kinds.iter().map(|addressee| addressee.as_str()).collect::<Vec<_>>(),
+                    "description": format!("Who receives it. {}", clauses.join("; ")),
+                }),
+            );
+            for arg in Argument::ALL {
+                let description = if arg == Argument::Place {
+                    send.declares(arg).then(|| {
+                        "The folder the work runs in: for `dispatch`, where the addressee works (for `manager`, the managed workspace); for `research`, where the round runs (`quick` only — a `deep` round refuses `place`). A managed workspace is entered from outside its pipeline only through its Manager: a worker, custom role or research round pointed at one is refused, while a pipeline stage's own dispatch or quick research may use its own. Omit to use your own workspace. The `agents` reference on `place` has each addressee's rules.".to_string()
+                    })
+                } else {
+                    send_argument_description(send, arg)
+                };
+                if let Some(description) = description {
+                    properties.insert(
+                        arg.as_str().to_string(),
+                        json!({ "type": "string", "description": description }),
+                    );
+                }
+            }
+            if send.caller_role.is_owner_assistant() {
+                properties.insert(
+                    crate::tools::send::FOR_ARG.to_string(),
+                    json!({
+                        "type": ["object", "string"],
+                        "description": crate::prompt::load_prompt("tool/agents_for_schema.md").trim(),
+                    }),
+                );
+                properties.insert(
+                    crate::extract::ARG.to_string(),
+                    json!({
+                        "type": ["object", "string"],
+                        "description": crate::prompt::load_prompt("tool/agents_extract_schema.md").trim(),
+                    }),
+                );
             }
         }
-        if let Some(research) = &self.research
-            && let Some(props) = research.parameters_schema()["properties"].as_object()
-        {
-            for (key, value) in props {
-                properties
-                    .entry(key.clone())
-                    .or_insert_with(|| value.clone());
+        // The research engine's own choices and optional argument.
+        if let Some(research) = &self.research {
+            if research.kinds.len() > 1 {
+                let choices: Vec<&str> =
+                    research.kinds.iter().map(|depth| depth.as_str()).collect();
+                properties.insert(
+                    AnalyzeDepth::ARG.to_string(),
+                    json!({
+                        "type": "string",
+                        "enum": choices,
+                        "description": "`quick` one round, `deep` multi-round"
+                    }),
+                );
+            }
+            if research.accepts_place {
+                properties.entry("place".to_string()).or_insert_with(|| {
+                    json!({
+                        "type": "string",
+                        "description": "The folder the work runs in: for `research`, where the round runs (`quick` only — a `deep` round refuses `place`). A managed workspace is entered from outside its pipeline only through its Manager; a pipeline stage's own quick research may use its own. Omit to run in your own workspace. The `agents` reference on `place` has the exact rules."
+                    })
+                });
             }
         }
-        if let Some(place) = properties.get_mut("place") {
-            *place = json!({
-                "type": "string",
-                "description": "The folder the work runs in: for `dispatch`, where the addressee works; for `research`, where the round runs. Omit to use your own workspace."
-            });
-        }
-        // What each action cannot run without, stated by the tool itself: the engines' `required`
-        // lists are not merged, and one action's needs are not another's.
         let mut schema = super::tool_params_schema(&Value::Object(properties), &["action"]);
         let clauses = Self::action_requirements(&self.actions, &schema);
         if !clauses.is_empty() {
             schema["allOf"] = Value::Array(clauses);
         }
         schema
-    }
-
-    fn side_effects(&self, args: &Value) -> bool {
-        get_str(args, "action")
-            .ok()
-            .and_then(|action| AgentsAction::parse(action.trim()))
-            .is_none_or(AgentsAction::writes)
     }
 
     /// A listing, a round's findings and an answer are cut only by the engines that bound them.
@@ -1589,7 +1653,7 @@ mod tests {
     #[test]
     fn the_owner_holds_six_actions_and_a_guest_four() {
         assert_eq!(
-            actions(&AgentsTool::admin(Role::Assistant)),
+            actions(&AgentsTool::admin()),
             ["dispatch", "message", "research", "list", "stop", "result"]
         );
         assert_eq!(
@@ -1611,23 +1675,6 @@ mod tests {
     }
 
     #[test]
-    fn research_listing_and_results_are_read_only() {
-        let tool = AgentsTool::admin(Role::Assistant);
-        for action in ["research", "list", "result"] {
-            assert!(
-                !tool.side_effects(&json!({ "action": action })),
-                "`{action}` runs beside other read-only calls"
-            );
-        }
-        for action in ["dispatch", "message", "stop"] {
-            assert!(
-                tool.side_effects(&json!({ "action": action })),
-                "`{action}` writes"
-            );
-        }
-    }
-
-    #[test]
     fn a_guest_is_offered_no_addressee_and_no_place() {
         let schema = AgentsTool::guest().parameters_schema();
         let properties = schema["properties"].as_object().expect("properties");
@@ -1641,7 +1688,7 @@ mod tests {
 
     #[test]
     fn the_research_action_no_longer_carries_a_cancel() {
-        let tool = AgentsTool::admin(Role::Assistant);
+        let tool = AgentsTool::admin();
         let schema = tool.parameters_schema();
         let properties = schema["properties"].as_object().expect("properties");
         assert!(properties.contains_key("depth"), "the depth stays");
@@ -1719,7 +1766,6 @@ mod tests {
                 None,
                 Some("own_branch"),
                 Some(&asker),
-                None,
                 None,
             )
             .await
@@ -1954,7 +2000,6 @@ mod tests {
         }
         // A bare `agents` entry is the narrowest kind: one quick research round, and the tool it
         // builds offers nothing but research.
-        assert_eq!(AgentsTool::granted(&[]).actions(), vec!["research"]);
     }
 
     /// A holder granted only `agents:message` advertises the note and its addressee, and a
@@ -1983,7 +2028,7 @@ mod tests {
             );
         }
 
-        let admin = AgentsTool::admin(Role::Assistant).parameters_schema();
+        let admin = AgentsTool::admin().parameters_schema();
         assert_eq!(admin["required"], json!(["action"]));
         let clauses = admin["allOf"].as_array().expect("per-action requirements");
         let clause = |action: &str| {
@@ -2080,34 +2125,29 @@ mod tests {
             .expect("the queued report");
     }
 
-    /// The engineer's synchronous worker round as production writes it: an `implement` row in sync
-    /// mode, its caller pin set to the engineer's session, with the worker on the roster.
-    async fn seed_implement_record(id: &str) {
-        let caller = crate::address::AgentAddress::ticket("t-1", Role::Engineer.as_str()).id();
-        let worker = crate::address::AgentAddress::analyze("agents_ws", Role::Worker.as_str()).id()
-            + &crate::generate_suffix();
+    /// A record of work `stop` and `result` do not own: the product's own maintenance.
+    async fn seed_non_dispatch_record(id: &str) {
+        let conn = &crate::session::store().conn;
         crate::jobs::spawn_job(
-            &crate::session::store().conn,
+            conn,
             id,
             "the work",
             "agents_ws",
             crate::users::ADMIN_USER_NAME,
             "gui",
             Role::Engineer,
-            &[crate::jobs::NewAgent {
-                agent_id: worker,
-                kind: crate::jobs::AgentKind::Worker,
-                idx: Some(0),
-                task: "the work".to_string(),
-            }],
-            &crate::jobs::SpawnChild::Implement,
-            crate::jobs::Dispatch {
-                caller: Some(&caller),
-                ..crate::jobs::Dispatch::default()
-            },
+            &[],
+            &crate::jobs::SpawnChild::Analyze,
+            crate::jobs::Dispatch::default(),
         )
         .await
-        .expect("the worker round's row");
+        .expect("the maintenance row");
+        conn.execute(
+            "UPDATE jobs SET kind = ?2 WHERE id = ?1",
+            crate::db::params![id, crate::jobs::TEMP_CLEANUP_KIND],
+        )
+        .await
+        .expect("mark the maintenance record");
     }
 
     /// A completed round deletes its `jobs` row and leaves its result queued: `stop` drops that
@@ -2124,7 +2164,7 @@ mod tests {
         )
         .await;
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job("agents_stop_queued")
             .await
             .expect("a queued result is stoppable");
@@ -2165,7 +2205,7 @@ mod tests {
         );
 
         // Nothing under the id at all keeps the refusal it always had.
-        let err = AgentsTool::admin(Role::Assistant)
+        let err = AgentsTool::admin()
             .stop_job("agents_stop_unknown")
             .await
             .unwrap_err()
@@ -2196,7 +2236,7 @@ mod tests {
         .await
         .expect("the round's row");
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("the round stops");
@@ -2248,12 +2288,11 @@ mod tests {
             &branch,
             Role::Worker,
             &crate::workspace::test_ws("agents-note-branch"),
-            None,
-            None,
+            crate::work_unit::WorkUnit::Turn,
         );
         let mut inbox = crate::agent::message_router::register_agent(&branch);
         let ws = crate::workspace::test_ws("agents-note");
-        let delivered = AgentsTool::admin(Role::Assistant)
+        let delivered = AgentsTool::admin()
             .message(&ws, &json!({ "agent": name, "message": "a note" }))
             .await;
         let note = inbox.try_recv();
@@ -2287,7 +2326,7 @@ mod tests {
         // nothing consumes it.
         let mut inbox = crate::agent::message_router::register_agent(&branch);
         let ws = crate::workspace::test_ws("agents-note-home");
-        AgentsTool::admin(Role::Assistant)
+        AgentsTool::admin()
             .message(
                 &ws,
                 &json!({ "agent": "agents_noted_home", "message": "a note" }),
@@ -2303,6 +2342,179 @@ mod tests {
         );
     }
 
+    /// A note into a live branch in a managed workspace obeys the launch rule: an external caller
+    /// is refused, while a pipeline stage may note a branch in its own managed workspace.
+    #[tokio::test]
+    async fn a_note_to_a_live_branch_in_a_managed_workspace_needs_its_pipeline() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let managed = crate::util::test::create_test_workspace(
+            dir.path().to_str().unwrap(),
+            "agents_msg_managed",
+        )
+        .await;
+        let branch = crate::address::AgentAddress::worker_branch("agents_managed_msg").id();
+        let _running = crate::util::test::RunningAgent::register(
+            &branch,
+            Role::Worker,
+            &managed,
+            crate::work_unit::WorkUnit::Turn,
+        );
+        let mut inbox = crate::agent::message_router::register_agent(&branch);
+        let outside = crate::workspace::test_ws("agents_msg_outside");
+        let refused = AgentsTool::admin()
+            .message(
+                &outside,
+                &json!({ "agent": branch.clone(), "message": "a note" }),
+            )
+            .await
+            .expect_err("an external note into a managed workspace is refused")
+            .to_string();
+        assert!(
+            refused.contains(&managed.name),
+            "the refusal names the managed workspace: {refused}"
+        );
+        assert!(
+            refused.contains("Manager"),
+            "the refusal names the Manager route: {refused}"
+        );
+        assert!(
+            inbox.try_recv().is_err(),
+            "the refused note never reaches the branch"
+        );
+
+        let delivered = crate::agent::CURRENT_TOOL_WORK
+            .scope(
+                crate::work_unit::WorkUnit::Ticket {
+                    id: "agents_msg_ticket".to_string(),
+                    title: None,
+                    board: None,
+                },
+                AgentsTool::admin().message(
+                    &managed,
+                    &json!({ "agent": branch.clone(), "message": "a note" }),
+                ),
+            )
+            .await
+            .expect("a stage may note a branch in its own managed workspace");
+        assert!(
+            delivered.contains("at its next step"),
+            "the stage's note is delivered: {delivered}"
+        );
+        let note = inbox
+            .try_recv()
+            .expect("the stage's note reaches the branch's inbox");
+        assert!(note.content.contains("a note"), "got: {}", note.content);
+        crate::agent::message_router::unregister_agent(&branch);
+    }
+
+    /// The Manager is the sanctioned way into a managed workspace: a note to a live Manager is not
+    /// refused by the branch rule, whichever workspace the caller works in.
+    #[tokio::test]
+    async fn a_note_to_a_live_manager_in_a_managed_workspace_is_allowed() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let managed = crate::util::test::create_test_workspace(
+            dir.path().to_str().unwrap(),
+            "agents_msg_manager",
+        )
+        .await;
+        let manager = crate::address::AgentAddress::manager(&managed.name).id();
+        let _running = crate::util::test::RunningAgent::register(
+            &manager,
+            Role::Manager,
+            &managed,
+            crate::work_unit::WorkUnit::Turn,
+        );
+        let mut inbox = crate::agent::message_router::register_agent(&manager);
+        let outside = crate::workspace::test_ws("agents_msg_manager_outside");
+        let delivered = AgentsTool::admin()
+            .message(
+                &outside,
+                &json!({ "agent": manager, "message": "a note for the manager" }),
+            )
+            .await
+            .expect("the Manager route stays open");
+        assert!(
+            delivered.contains("at its next step"),
+            "the Manager's note is delivered: {delivered}"
+        );
+        let note = inbox
+            .try_recv()
+            .expect("the note reaches the Manager's inbox");
+        assert!(
+            note.content.contains("a note for the manager"),
+            "got: {}",
+            note.content
+        );
+        crate::agent::message_router::unregister_agent(&manager);
+    }
+
+    /// A one-off custom role run is a custom role for the managed-workspace note rule, live or
+    /// queued, and the refusal names what was refused.
+    #[tokio::test]
+    async fn a_note_to_a_one_off_custom_role_in_a_managed_workspace_is_refused() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let managed = crate::util::test::create_test_workspace(
+            dir.path().to_str().unwrap(),
+            &format!("agents_msg_run_{}", crate::generate_suffix()),
+        )
+        .await;
+        let run = crate::address::AgentAddress::custom_role_run("auditor").id();
+        let _running = crate::util::test::RunningAgent::register(
+            &run,
+            Role::Custom,
+            &managed,
+            crate::work_unit::WorkUnit::Turn,
+        );
+        let _inbox = crate::agent::message_router::register_agent(&run);
+        let outside = crate::workspace::test_ws("agents_msg_run_outside");
+        let refused = AgentsTool::admin()
+            .message(
+                &outside,
+                &json!({ "agent": run.clone(), "message": "a note" }),
+            )
+            .await
+            .expect_err("a live one-off custom role is refused from outside its pipeline")
+            .to_string();
+        assert!(
+            refused.contains(&managed.name) && refused.contains("a note to a custom role"),
+            "the refusal names the managed workspace and the refused note: {refused}"
+        );
+        crate::agent::message_router::unregister_agent(&run);
+
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, channel, user_name, \
+             workspace_name, role, message_count, image_count, created_at) \
+             VALUES (?1, ?2, 'gui', ?3, ?4, 'custom', 1, 0, ?2)",
+            crate::db::params![
+                run.as_str(),
+                crate::db::now(),
+                crate::users::ADMIN_USER_NAME,
+                managed.name.as_str()
+            ],
+        )
+        .await
+        .expect("seed the one-off role's session");
+        let refused = AgentsTool::admin()
+            .message(
+                &outside,
+                &json!({ "agent": run, "message": "a queued note" }),
+            )
+            .await
+            .expect_err("a queued note to a one-off custom role is refused too")
+            .to_string();
+        assert!(
+            refused.contains(&managed.name) && refused.contains("a note to a custom role"),
+            "the queued refusal names the managed workspace: {refused}"
+        );
+    }
+
     /// A note to a spelling nothing resolves to is refused rather than started as a branch named
     /// after the typo.
     #[tokio::test]
@@ -2310,7 +2522,7 @@ mod tests {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let ws = crate::workspace::test_ws("agents-note-typo");
-        let err = AgentsTool::admin(Role::Assistant)
+        let err = AgentsTool::admin()
             .message(
                 &ws,
                 &json!({ "agent": "no_such_agent_or_role", "message": "a note" }),
@@ -2339,7 +2551,7 @@ mod tests {
             .await
             .expect("the managed workspace");
         let manager = crate::address::AgentAddress::manager(&workspace).id();
-        let tool = AgentsTool::admin(Role::Assistant);
+        let tool = AgentsTool::admin();
         assert_eq!(
             tool.resolve_agent(&json!({ "agent": manager }))
                 .await
@@ -2386,7 +2598,7 @@ mod tests {
                 .expect("the branch's session");
             id
         };
-        let tool = AgentsTool::admin(Role::Assistant);
+        let tool = AgentsTool::admin();
         let branch = seed("agents_bare_role").await;
         assert_eq!(
             tool.resolve_agent(&json!({ "agent": "step-1" }))
@@ -2419,7 +2631,7 @@ mod tests {
             "agents_ws",
         )
         .await;
-        let err = AgentsTool::admin(Role::Assistant)
+        let err = AgentsTool::admin()
             .stop(&json!({ "agent": agent_id }))
             .await
             .unwrap_err()
@@ -2440,7 +2652,7 @@ mod tests {
             .await
             .expect("the managed workspace");
         let manager = crate::address::AgentAddress::manager(&workspace).id();
-        let err = AgentsTool::admin(Role::Assistant)
+        let err = AgentsTool::admin()
             .stop(&json!({ "agent": manager }))
             .await
             .unwrap_err()
@@ -2455,7 +2667,7 @@ mod tests {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let assistant = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
-        let err = AgentsTool::admin(Role::Assistant)
+        let err = AgentsTool::admin()
             .stop(&json!({ "agent": assistant }))
             .await
             .unwrap_err()
@@ -2484,7 +2696,7 @@ mod tests {
         // The handover's own envelope is still queued: a stopped record must not be replayable.
         crate::util::test::queue_handover(id, &dispatch).await;
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("the record stops");
@@ -2545,7 +2757,7 @@ mod tests {
         crate::jobs::settle_record_answered(id, crate::outcome::Outcome::Done, Some("the answer"))
             .await;
 
-        let err = AgentsTool::admin(Role::Assistant)
+        let err = AgentsTool::admin()
             .stop_job(id)
             .await
             .unwrap_err()
@@ -2567,7 +2779,7 @@ mod tests {
         // The last step's report is still on its way: that is `stop`'s to drop.
         let step = crate::launch::record_id(id, 1);
         queue_report(&step).await;
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("a waiting report is the holder's to drop");
@@ -2596,7 +2808,7 @@ mod tests {
         let id = "agents_stop_chain_running";
         seed_chain_record(id).await;
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("a chain is a job `stop` ends");
@@ -2612,16 +2824,16 @@ mod tests {
         assert_eq!(row.status, crate::outcome::Outcome::Stopped.as_str());
     }
 
-    /// A record of work `stop` does not own — the engineer's synchronous worker round, the
-    /// product's own maintenance — is refused, so its work is never settled while it runs on.
+    /// A record of work `stop` does not own — the product's own maintenance — is refused, so its
+    /// work is never settled while it runs on.
     #[tokio::test]
     async fn stop_refuses_a_record_that_is_not_a_dispatch() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let id = "agents_stop_implement";
+        let id = "agents_stop_maintenance";
         let conn = &crate::session::store().conn;
-        seed_implement_record(id).await;
-        let err = AgentsTool::admin(Role::Assistant)
+        seed_non_dispatch_record(id).await;
+        let err = AgentsTool::admin()
             .stop_job(id)
             .await
             .unwrap_err()
@@ -2649,7 +2861,7 @@ mod tests {
             crate::agent::message_router::MessageKind::ImplementResult,
         )
         .await;
-        let err = AgentsTool::admin(Role::Assistant)
+        let err = AgentsTool::admin()
             .stop_job(orphan)
             .await
             .unwrap_err()
@@ -2690,10 +2902,14 @@ mod tests {
         // alone cannot make the record look like one that never started.
         crate::util::test::queue_handover(id, &dispatch).await;
         let (_dir, ws) = crate::util::test::temp_workspace(&[]);
-        let _running =
-            crate::util::test::RunningAgent::register(&manager, Role::Manager, &ws, None, None);
+        let _running = crate::util::test::RunningAgent::register(
+            &manager,
+            Role::Manager,
+            &ws,
+            crate::work_unit::WorkUnit::Turn,
+        );
 
-        let err = AgentsTool::admin(Role::Assistant)
+        let err = AgentsTool::admin()
             .stop_job(id)
             .await
             .unwrap_err()
@@ -2739,7 +2955,7 @@ mod tests {
         .await;
         crate::util::test::queue_handover(id, &dispatch).await;
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("a record that has not run is the holder's to stop");
@@ -2779,7 +2995,7 @@ mod tests {
         .await;
         queue_report(id).await;
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("a waiting report is the holder's to drop");
@@ -2820,10 +3036,14 @@ mod tests {
         .await;
         crate::util::test::queue_handover(id, &dispatch).await;
         let (_dir, ws) = crate::util::test::temp_workspace(&[]);
-        let _running =
-            crate::util::test::RunningAgent::register(&branch, Role::Worker, &ws, None, None);
+        let _running = crate::util::test::RunningAgent::register(
+            &branch,
+            Role::Worker,
+            &ws,
+            crate::work_unit::WorkUnit::Turn,
+        );
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("the branch is `stop`'s to end");
@@ -2868,15 +3088,12 @@ mod tests {
             .await
             .expect("the cleanup row");
         // The listing names what is really running, and `result` does not read the pass as the round.
-        let listed = AgentsTool::admin(Role::Assistant)
-            .list()
-            .await
-            .expect("the listing");
+        let listed = AgentsTool::admin().list().await.expect("the listing");
         assert!(
             listed.contains("cleanup pass"),
             "the pass is named for what it is: {listed}"
         );
-        let read = AgentsTool::admin(Role::Assistant)
+        let read = AgentsTool::admin()
             .job_result(id)
             .await
             .expect("the record is readable");
@@ -2902,7 +3119,7 @@ mod tests {
         )
         .await;
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("the waiting report is the holder's to drop");
@@ -2959,7 +3176,7 @@ mod tests {
 
         // Nothing has been produced: the settled record has nothing left to end, and the refusal
         // claims nothing about a delivery it did not touch.
-        let err = AgentsTool::admin(Role::Assistant)
+        let err = AgentsTool::admin()
             .stop_job(id)
             .await
             .unwrap_err()
@@ -2986,7 +3203,7 @@ mod tests {
         let report = crate::jobs::report_id(id);
         queue_report(id).await;
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("a waiting report is the holder's to drop");
@@ -3030,10 +3247,14 @@ mod tests {
         queue_report(id).await;
         // The branch now runs a later dispatch of its own.
         let (_dir, ws) = crate::util::test::temp_workspace(&[]);
-        let _running =
-            crate::util::test::RunningAgent::register(&branch, Role::Worker, &ws, None, None);
+        let _running = crate::util::test::RunningAgent::register(
+            &branch,
+            Role::Worker,
+            &ws,
+            crate::work_unit::WorkUnit::Turn,
+        );
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("the waiting report is the holder's to drop");
@@ -3075,9 +3296,13 @@ mod tests {
         queue_report(id).await;
         // The asker's turn starts after the report was queued, so its batch may already hold it.
         let taken = {
-            let _running =
-                crate::util::test::RunningAgent::register(&me, Role::Assistant, &ws, None, None);
-            AgentsTool::admin(Role::Assistant)
+            let _running = crate::util::test::RunningAgent::register(
+                &me,
+                Role::Assistant,
+                &ws,
+                crate::work_unit::WorkUnit::Turn,
+            );
+            AgentsTool::admin()
                 .stop_job(id)
                 .await
                 .expect("a waiting report is the holder's to drop")
@@ -3098,10 +3323,14 @@ mod tests {
             crate::outcome::Outcome::Done,
         )
         .await;
-        let _running =
-            crate::util::test::RunningAgent::register(&me, Role::Assistant, &ws, None, None);
+        let _running = crate::util::test::RunningAgent::register(
+            &me,
+            Role::Assistant,
+            &ws,
+            crate::work_unit::WorkUnit::Turn,
+        );
         queue_report(id).await;
-        let dropped = AgentsTool::admin(Role::Assistant)
+        let dropped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("a waiting report is the holder's to drop");
@@ -3138,7 +3367,7 @@ mod tests {
         let report = crate::jobs::report_id(id);
         queue_report(id).await;
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop(&json!({ "agent": "named-stop" }))
             .await
             .expect("the branch is the holder's to stop");
@@ -3176,7 +3405,7 @@ mod tests {
         )
         .await;
 
-        let err = AgentsTool::admin(Role::Assistant)
+        let err = AgentsTool::admin()
             .stop_job(id)
             .await
             .unwrap_err()
@@ -3186,7 +3415,7 @@ mod tests {
             "got: {err}"
         );
         assert!(
-            AgentsTool::admin(Role::Assistant)
+            AgentsTool::admin()
                 .job_result(id)
                 .await
                 .expect("the record is still readable")
@@ -3201,9 +3430,9 @@ mod tests {
     async fn result_refuses_a_record_that_is_not_a_dispatch() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let id = "agents_result_implement";
-        seed_implement_record(id).await;
-        let err = AgentsTool::admin(Role::Assistant)
+        let id = "agents_result_maintenance";
+        seed_non_dispatch_record(id).await;
+        let err = AgentsTool::admin()
             .job_result(id)
             .await
             .unwrap_err()
@@ -3243,16 +3472,9 @@ mod tests {
         )
         .await
         .expect("the round's row");
-        crate::jobs::upsert_job_agent(
-            conn,
-            round,
-            &analyst,
-            crate::jobs::AgentKind::Analyst,
-            None,
-            crate::outcome::Outcome::Running,
-        )
-        .await
-        .expect("the round's analyst");
+        crate::jobs::upsert_job_agent(conn, round, &analyst, crate::jobs::AgentKind::Analyst, None)
+            .await
+            .expect("the round's analyst");
 
         let jobs = crate::jobs::active_jobs(&[]).await.expect("the list").jobs;
         let job = jobs
@@ -3307,7 +3529,7 @@ mod tests {
         )
         .await;
 
-        let stopped = AgentsTool::admin(Role::Assistant)
+        let stopped = AgentsTool::admin()
             .stop_job(id)
             .await
             .expect("a record that has not run is the holder's to stop");
@@ -3354,15 +3576,16 @@ mod tests {
             Role::Assistant,
             &[],
             &crate::jobs::SpawnChild::Analyze,
-            crate::jobs::Dispatch::default(),
+            crate::jobs::Dispatch {
+                target: Some(&owner),
+                ..Default::default()
+            },
         )
         .await
         .expect("the round's row");
 
         let stopped = crate::agent::CURRENT_TOOL_COMMAND_LINE
-            .scope(true, async {
-                AgentsTool::admin(Role::Assistant).stop_job(id).await
-            })
+            .scope(true, async { AgentsTool::admin().stop_job(id).await })
             .await
             .expect("the command line stops its own round");
         assert!(
@@ -3404,10 +3627,7 @@ mod tests {
             .await
             .expect("the call record");
 
-        let listed = AgentsTool::admin(Role::Assistant)
-            .list()
-            .await
-            .expect("the listing");
+        let listed = AgentsTool::admin().list().await.expect("the listing");
         assert!(listed.contains(&format!("- job `{id}`")), "got: {listed}");
         assert!(
             listed.contains("latest: shell"),
@@ -3421,8 +3641,7 @@ mod tests {
             &live_branch,
             Role::Worker,
             &crate::workspace::test_ws("agents-listing-live"),
-            None,
-            None,
+            crate::work_unit::WorkUnit::Turn,
         );
         crate::logs::LOG_STORE
             .get()
@@ -3435,10 +3654,7 @@ mod tests {
             )
             .await
             .expect("the branch's call record");
-        let listed = AgentsTool::admin(Role::Assistant)
-            .list()
-            .await
-            .expect("the listing");
+        let listed = AgentsTool::admin().list().await.expect("the listing");
         assert!(
             listed.contains(&format!("`{live_branch}`")) && listed.contains("edit at "),
             "a live branch row names what it last did: {listed}"
@@ -3456,12 +3672,8 @@ mod tests {
             "agents_ws",
             None,
             false,
-            None,
         );
-        let listed = AgentsTool::admin(Role::Assistant)
-            .list()
-            .await
-            .expect("the listing");
+        let listed = AgentsTool::admin().list().await.expect("the listing");
         drop(caller);
         assert!(
             !listed.contains(crate::agent::registry::COMMAND_LINE_CALL),
@@ -3474,12 +3686,8 @@ mod tests {
             "agents_ws",
             None,
             false,
-            None,
         );
-        let listed = AgentsTool::admin(Role::Assistant)
-            .list()
-            .await
-            .expect("the listing");
+        let listed = AgentsTool::admin().list().await.expect("the listing");
         drop(call);
         assert!(
             listed.contains(crate::agent::registry::call_kind_label(

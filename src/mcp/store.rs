@@ -32,8 +32,19 @@ crate::columns! {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum ServerKind {
     Remote,
     Local,
@@ -41,25 +52,31 @@ pub enum ServerKind {
 
 impl ServerKind {
     #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Remote => "remote",
-            Self::Local => "local",
-        }
+    pub(crate) fn as_str(self) -> &'static str {
+        self.into()
     }
 
     pub(crate) fn parse(value: &str) -> Result<Self> {
-        match value {
-            "remote" => Ok(Self::Remote),
-            "local" => Ok(Self::Local),
-            other => anyhow::bail!("unknown connection kind '{other}'"),
-        }
+        value
+            .parse()
+            .map_err(|_| anyhow::anyhow!("unknown connection kind '{value}'"))
     }
 }
 
 /// A connection's state. A sign-in the server no longer accepts is a failure, not a state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum ServerState {
     Connected,
     AwaitingSignIn,
@@ -70,14 +87,8 @@ pub enum ServerState {
 
 impl ServerState {
     #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Connected => "connected",
-            Self::AwaitingSignIn => "awaiting_sign_in",
-            Self::NotStarted => "not_started",
-            Self::Failed => "failed",
-            Self::Disabled => "disabled",
-        }
+    pub(crate) fn as_str(self) -> &'static str {
+        self.into()
     }
 
     #[must_use]
@@ -92,14 +103,9 @@ impl ServerState {
     }
 
     pub(crate) fn parse(value: &str) -> Result<Self> {
-        match value {
-            "connected" => Ok(Self::Connected),
-            "awaiting_sign_in" => Ok(Self::AwaitingSignIn),
-            "not_started" => Ok(Self::NotStarted),
-            "failed" => Ok(Self::Failed),
-            "disabled" => Ok(Self::Disabled),
-            other => anyhow::bail!("unknown connection state '{other}'"),
-        }
+        value
+            .parse()
+            .map_err(|_| anyhow::anyhow!("unknown connection state '{value}'"))
     }
 }
 

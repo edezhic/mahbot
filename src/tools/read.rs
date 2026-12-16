@@ -949,9 +949,10 @@ async fn ensure_out_dir(out_dir: &Path) -> anyhow::Result<()> {
 /// artifacts go somewhere it can reach. Nothing is created here.
 fn artifact_dir(ws: &Workspace, access: PathAccess) -> PathBuf {
     let parent = if access == PathAccess::Workspace {
-        ws.as_path().join("uploads")
+        ws.as_path().join(crate::users::UPLOADS_DIR)
     } else {
-        crate::tools::shell::agent_temp_dir().unwrap_or_else(|| ws.as_path().join("uploads"))
+        crate::tools::shell::agent_temp_dir()
+            .unwrap_or_else(|| ws.as_path().join(crate::users::UPLOADS_DIR))
     };
     parent.join(format!("read_{:016x}", rand::random::<u64>()))
 }
@@ -1080,23 +1081,6 @@ fn read_parameters_schema(path_desc: &str) -> serde_json::Value {
     )
 }
 
-/// The one line a call that still passes a retired argument gets, naming only the ones it passed:
-/// `mode` and `symbol` were the old symbol machinery's.
-fn retired_arguments(args: &serde_json::Value, display: &str) -> Option<String> {
-    let mode = super::get_opt_str(args, "mode").is_some_and(|value| value != "content");
-    let symbol = super::get_opt_str(args, "symbol").is_some_and(|value| !value.is_empty());
-    let retired = match (mode, symbol) {
-        (true, true) => "\"mode\"/\"symbol\" no longer exist",
-        (true, false) => "\"mode\" no longer exists",
-        (false, true) => "\"symbol\" no longer exists",
-        (false, false) => return None,
-    };
-    Some(note_line(
-        display,
-        format!("{retired} — a read returns the file's text; use the search tool to find a symbol"),
-    ))
-}
-
 #[async_trait]
 impl Tool for ReadTool {
     fn name(&self) -> &'static str {
@@ -1134,13 +1118,7 @@ impl Tool for ReadTool {
     async fn execute(&self, ws: &Workspace, args: serde_json::Value) -> anyhow::Result<String> {
         let ask = ask_of(&args)?;
         let (reading, _dir) = self.read(ws, &ask).await?;
-        Ok(Self::answer(reading, &ask, &args, None))
-    }
-
-    fn side_effects(&self, _args: &serde_json::Value) -> bool {
-        // Inspection: the pictures it writes go to a path unique to the call. Two address reads
-        // share the run's tab but serialise on its lock.
-        false
+        Ok(Self::answer(reading, &ask, None))
     }
 
     fn format_output(&self, output: &str) -> String {
@@ -1199,9 +1177,9 @@ impl Tool for ReadTool {
         // The claim text is replaced by the picture's annotation, so the call's own notes must ride
         // the annotation.
         if !text_is_content {
-            Self::carry_call_notes(&mut image_payloads, &reading, &args, &ask);
+            Self::carry_call_notes(&mut image_payloads, &reading);
         }
-        let text = Self::answer(reading, &ask, &args, Some((&dir, unattached)));
+        let text = Self::answer(reading, &ask, Some((&dir, unattached)));
         Ok(crate::tools::ToolOutput {
             text,
             image_payloads,
@@ -1241,15 +1219,10 @@ impl ReadTool {
         Ok((reading, keep_scratch(dir).await))
     }
 
-    /// The text one call answers with: the reading's own text, its notes, the line a retired
-    /// argument earns, and where an unencodable picture was left. Notes are worded with the path
-    /// they resolve — the reading's, or the one the caller named.
-    fn answer(
-        reading: Reading,
-        ask: &Ask<'_>,
-        args: &serde_json::Value,
-        unattached: Option<(&Path, usize)>,
-    ) -> String {
+    /// The text one call answers with: the reading's own text, its notes, and where an
+    /// unencodable picture was left. Notes are worded with the path they resolve — the reading's,
+    /// or the one the caller named.
+    fn answer(reading: Reading, ask: &Ask<'_>, unattached: Option<(&Path, usize)>) -> String {
         let mut lines: Vec<String> = Vec::with_capacity(reading.notes.len() + 4);
         if !reading.text.is_empty() {
             lines.push(reading.text);
@@ -1258,9 +1231,6 @@ impl ReadTool {
             lines.push(note.clone());
         }
         lines.extend(reading.notes);
-        if let Some(line) = retired_arguments(args, ask.path) {
-            lines.push(line);
-        }
         if let Some((dir, unattached)) = unattached
             && unattached > 0
         {
@@ -1277,25 +1247,12 @@ impl ReadTool {
     }
 
     /// Carry the call's own notes onto the picture's annotation when the claim text is replaced:
-    /// the recovery note first, a retired argument's line last.
-    fn carry_call_notes(
-        payloads: &mut [crate::tools::ImagePayload],
-        reading: &Reading,
-        args: &serde_json::Value,
-        ask: &Ask<'_>,
-    ) {
+    /// the recovery note.
+    fn carry_call_notes(payloads: &mut [crate::tools::ImagePayload], reading: &Reading) {
         for payload in payloads.iter_mut() {
             if payload.recovery_note.is_none() {
                 payload.recovery_note.clone_from(&reading.recovery_note);
             }
-        }
-        if let Some(line) = retired_arguments(args, ask.path)
-            && let Some(first) = payloads.first_mut()
-        {
-            first.note = Some(match first.note.take() {
-                Some(note) => format!("{note}\n{line}"),
-                None => line,
-            });
         }
     }
 }
@@ -1430,7 +1387,6 @@ pub(super) async fn attach(pictures: Vec<Picture>) -> (Vec<crate::tools::ImagePa
                 let mut payload = crate::tools::ImagePayload::from_compressed_meta(
                     &picture.path,
                     meta,
-                    None,
                     picture.source,
                 );
                 payload.note = picture.note;
@@ -1459,7 +1415,7 @@ async fn recover_wildcard_path(ws: &Workspace, path: &str) -> anyhow::Result<Str
     if matches.is_empty() {
         anyhow::bail!(
             "No files matching wildcard path '{path}' found in workspace.\n\
-                 Use the search tool with mode='files' to browse paths."
+                 Use the search tool with a path filter to browse paths."
         );
     }
     let mut output = format!("Wildcard path '{path}' matched:\n");

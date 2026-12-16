@@ -34,10 +34,6 @@ impl Tool for DebugTool {
         )
     }
 
-    fn side_effects(&self, _args: &serde_json::Value) -> bool {
-        false // read-only
-    }
-
     async fn execute(&self, _ws: &Workspace, args: serde_json::Value) -> anyhow::Result<String> {
         let db = super::get_opt_str(&args, "db").unwrap_or("core");
         let query = super::get_str(&args, "query")?;

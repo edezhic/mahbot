@@ -27,23 +27,22 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
+/// The document actions with `replace` beside `create`.
+const fn edit_actions() -> [&'static str; DOCUMENT_ACTIONS.len() + 1] {
+    let document = DOCUMENT_ACTIONS;
+    let mut actions = [""; DOCUMENT_ACTIONS.len() + 1];
+    actions[0] = document[0];
+    actions[1] = "replace";
+    let mut i = 1;
+    while i < document.len() {
+        actions[i + 1] = document[i];
+        i += 1;
+    }
+    actions
+}
+
 /// The fourteen actions, in the schema's order.
-pub(crate) const ACTIONS: [&str; 14] = [
-    "create",
-    "replace",
-    "fill_template",
-    "docx_edit",
-    "xlsx_edit",
-    "pptx_edit",
-    "pdf_merge",
-    "pdf_split",
-    "pdf_rotate",
-    "pdf_crop",
-    "pdf_resize",
-    "pdf_text",
-    "pdf_image",
-    "pdf_form_fill",
-];
+pub(crate) const ACTIONS: [&str; DOCUMENT_ACTIONS.len() + 1] = edit_actions();
 
 /// The one marker a probe writes so the count comes from the produced file, never from a reading of
 /// the input.
@@ -279,11 +278,9 @@ impl EditTool {
                      .docx, .xlsx, .pptx or .pdf, or a text file with its own extension"
                 );
             }
-            let content = super::get_opt_str(args, "content")
-                .or_else(|| super::get_opt_str(args, "new_string"))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("usage: `create` needs `content` for a text file")
-                })?;
+            let content = super::get_opt_str(args, "content").ok_or_else(|| {
+                anyhow::anyhow!("usage: `create` needs `content` for a text file")
+            })?;
             return Ok(ToolAnswer::done(
                 self.execute_write(ws, path, content).await?,
             ));
@@ -1233,7 +1230,7 @@ mod tests {
         let result = EditTool::confined()
             .execute(
                 &test_ws(dir.path()),
-                json!({ "action": "create","path": "a/b/c/deep.txt", "new_string": "deep"}),
+                json!({ "action": "create","path": "a/b/c/deep.txt", "content": "deep"}),
             )
             .await;
         assert!(result.is_ok(), "write with parent dirs: {result:?}");
@@ -1247,7 +1244,7 @@ mod tests {
             ("an empty old_string", Some("")),
         ] {
             let dir = TempDir::new().unwrap();
-            let mut args = json!({ "action": "create","path": "out.txt", "new_string": "written!"});
+            let mut args = json!({ "action": "create","path": "out.txt", "content": "written!"});
             if let Some(old) = old_string {
                 args["old_string"] = json!(old);
             }
@@ -1279,7 +1276,7 @@ mod tests {
         let result = EditTool::confined()
             .execute(
                 &test_ws(dir.path()),
-                json!({ "action": "create","path": "MEMORY.md", "new_string": memory}),
+                json!({ "action": "create","path": "MEMORY.md", "content": memory}),
             )
             .await;
         assert!(
@@ -1373,7 +1370,7 @@ mod tests {
                         json!({
                             "action": "create",
                             "path": absolute_write.to_string_lossy().to_string(),
-                            "new_string": "written",
+                            "content": "written",
                         }),
                     )
                     .await;
@@ -1791,7 +1788,7 @@ mod document_tests {
         let refused = EditTool::confined()
             .execute(
                 &test_ws(dir.path()),
-                json!({"action": "create", "path": "keep.txt", "new_string": "replacement"}),
+                json!({"action": "create", "path": "keep.txt", "content": "replacement"}),
             )
             .await
             .expect_err("an existing file is never overwritten");

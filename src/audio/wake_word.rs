@@ -48,7 +48,6 @@ pub(crate) struct WakeWordEnrollment {
     #[serde(default)]
     pub(crate) negative_prototypes: Vec<Vec<f32>>,
     pub(crate) created_at: String,
-    pub(crate) trained_at: String,
 }
 
 impl WakeWordEnrollment {
@@ -81,11 +80,7 @@ impl WakeWordEnrollment {
         }
     }
 
-    pub(crate) fn from_engine(
-        enrollment: &Enrollment,
-        created_at: String,
-        trained_at: String,
-    ) -> Self {
+    pub(crate) fn from_engine(enrollment: &Enrollment, created_at: String) -> Self {
         Self {
             schema_version: ENROLLMENT_SCHEMA_VERSION,
             prototype: enrollment.prototype.clone(),
@@ -96,7 +91,6 @@ impl WakeWordEnrollment {
             n_negatives: enrollment.calibration.n_negatives,
             negative_prototypes: enrollment.negative_prototypes.clone(),
             created_at,
-            trained_at,
         }
     }
 }
@@ -404,8 +398,7 @@ mod tests {
         let record: WakeWordEnrollment = serde_json::from_str(v2).expect("v2 still parses");
         assert!(!record.usable(), "an old encoder's record is refused");
 
-        let current =
-            WakeWordEnrollment::from_engine(&enrollment(), "now".to_string(), "now".to_string());
+        let current = WakeWordEnrollment::from_engine(&enrollment(), "now".to_string());
         let round_trip: WakeWordEnrollment =
             serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
         assert!(round_trip.usable());

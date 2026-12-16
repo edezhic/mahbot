@@ -19,12 +19,11 @@ use serde_json::json;
 use super::path::{
     closed_area, is_root_memory_file, resolve_workspace_relative, under_root_memory,
 };
+use crate::users::{ARCHIVE_DIR, GENERATED_DIR, UPLOADS_DIR};
 use crate::{Tool, Workspace};
 
-const ARCHIVE_DIR: &str = "archive";
-
 /// Folders that are not operands, though what they hold is; none is a destination.
-const SERVICE_AREAS: &[&str] = &["generated", "uploads", ARCHIVE_DIR];
+const SERVICE_AREAS: &[&str] = &[GENERATED_DIR, UPLOADS_DIR, ARCHIVE_DIR];
 
 /// Whether the media sweep empties `area`; `archive/` is the one it never visits.
 fn is_swept(area: &str) -> bool {

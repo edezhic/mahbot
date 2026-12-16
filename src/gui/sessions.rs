@@ -171,9 +171,8 @@ fn custom_role_title(name: &str, identifier: Option<&str>) -> String {
 }
 
 /// The named branch an agent id spells — a worker branch's name, or a custom role's branch
-/// identifier — read through the one addressing type. The stored `custom_identifier` is written by
-/// the branch's own turn, so a row that never got one (a launch whose first turn has not landed, or
-/// one swept and restarted) still shows the name it runs under.
+/// identifier — read through the one addressing type for a live handle, whose registry fields do
+/// not carry the branch.
 fn branch_identifier_of(agent_id: &str) -> Option<String> {
     crate::address::AgentAddress::parse(agent_id)
         .and_then(|address| address.branch_identifier().map(str::to_string))
@@ -210,10 +209,7 @@ fn session_rows(
             title: crate::util::truncate(name, CARD_TITLE_MAX_CHARS),
             workspace_name: session.workspace_name.clone().filter(|n| !n.is_empty()),
             custom_role: session.custom_role.clone(),
-            custom_identifier: session
-                .custom_identifier
-                .clone()
-                .or_else(|| branch_identifier_of(&session.agent_id)),
+            custom_identifier: session.custom_identifier.clone(),
             msg_count_label: Some(format!("{} msgs", session.message_count)),
             token_label: session.token_length.map(theme::format_compact_tokens),
             last_activity: session.last_activity,
@@ -453,11 +449,6 @@ impl SessionsState {
             }
             SessionsMessage::DeleteSession(key) => Task::perform(
                 async move {
-                    // User-initiated deletion: abandon the session's unfinished jobs before the
-                    // rows go.
-                    crate::jobs::abandon_session_jobs(&key)
-                        .await
-                        .map_err(|e| e.to_string())?;
                     let store = crate::session::store();
                     let deleted = store.delete(&key).await.map_err(|e| e.to_string())?;
                     Ok::<_, String>((key, deleted))

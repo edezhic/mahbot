@@ -9,19 +9,18 @@ Bracketed fields are the ones the action reads.
 
 - `reference` — this text, whole: every action, every field, and what is inert where.
 - `list` (`workspace`) — the managed workspaces, read live: name, status in parentheses together
-  with `, paused`, `, maintenance on` and the reason it is waiting, then the project folder; the
-  active one is marked, or the listing says none is. Without `workspace`, every managed workspace;
-  with it, only the one named. Use it for any question about current state — the
-  `<managed-workspaces>` block is a session-start snapshot and carries neither state.
+  with `, paused`, `, maintenance on` and the reason it is waiting when its profile is unconfirmed or
+  its confirmed profile is invalid, then the project folder; the active one is marked, or the listing
+  says none is. Without `workspace`, every managed workspace; with it, only the one named. Use it for
+  any question about current state — the `<managed-workspaces>` block is a session-start snapshot and
+  carries neither state.
 - `show` (`workspace`) — one workspace: path, status, pipeline, maintenance, active, commands.
-  The `- pipeline:` line is `running`, `paused`, `waiting for its profile to be confirmed`,
-  `nothing to claim` while its first discovery has not run or has failed, or `<agent> is editing the
-  folder, so the stages that edit the folder wait` while another agent holds it — the hold covers the
-  development claim, sanitation and every stage whose staffed role can change the tree, while
-  analysis and verification read the folder unless a role that edits staffs verification.
+  The `- pipeline:` line is `paused`, `waiting for its profile to be confirmed`, `its confirmed
+  profile is invalid — running on the default`, `nothing to claim` while its first discovery has not
+  run or has failed, or `running`.
   A confirmed profile this build cannot read never stops the workspace: the line says it runs on the
   default, and the line under it names what cannot be read. A workspace being re-analysed is
-  `running`: reading never holds the pipeline out.
+  `running`.
 - `add` (`name`, `path`) — add a project directory and make it active; it starts pending, and its
   pipeline does not run until its profile is confirmed. Its first discovery pass begins by itself
   once the model provider is configured. Managed workspaces are for software projects only —
@@ -44,12 +43,11 @@ Bracketed fields are the ones the action reads.
   nothing else.
 - `maintenance` (`workspace`, `maintenance`) — turn the background maintainer on or off.
 - `rediscover` (`workspace`) — re-analyse a project: its per-role contexts are cleared and discovery
-  starts again; the answer says so. Nothing refuses it: reading is outside both the freeze and the
-  folder's single-writer hold, so a paused workspace and one another agent is editing are both
-  re-analysed, and a re-analysis never lifts a pause.
+  starts again; the answer says so. Nothing refuses it, and a pause does not stop it: a paused
+  workspace is re-analysed too, and a re-analysis never lifts a pause.
 - `rediscover_diagnostics` (`workspace`) — re-detect only the project's commands: the stored ones
   are cleared while they are; status, pause and per-role contexts are untouched. Nothing refuses it
-  either, for the same reason: it reads the folder, so neither a pause nor another editor stops it.
+  either: a pause does not stop it.
 - `set_diagnostics` (`workspace`, `format`, `format_check`, `lint`, `lint_fix`, `type_check`,
   `build`, `unit_test`) — write the project's commands by hand: omit a field to keep it, pass an
   empty string to clear it, and name at least one.
@@ -62,10 +60,8 @@ Bracketed fields are the ones the action reads.
   returns is readable before it is made.
   A workspace added after the profile shipped waits until its profile is confirmed — its pipeline
   does not run, and it says so; a workspace that predates it is confirmed automatically. For an
-  unconfirmed workspace it shows what confirmation puts in force. Reading is lenient: a removed
-  setting, or a custom role deleted since, reads as the shipped default and the rest survives; a
-  confirmed profile this build cannot read never stops the workspace — it is reported and the
-  default runs.
+  unconfirmed workspace it shows what confirmation puts in force. Reading is strict: a stored
+  profile this build cannot read never stops the workspace — it is reported and the default runs.
 - `confirm_profile` (`workspace`) — accept the workspace's profile as it stands. It copies no value:
   a slot the owner did not staff keeps following the default, so a later change to the default
   reaches it. Confirmation takes effect from the next stage round; a round already running finishes

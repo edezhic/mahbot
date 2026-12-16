@@ -265,9 +265,8 @@ pub(crate) async fn finalize_sanitation_stage(
 }
 
 async fn dispatch_sanitation(ticket: Arc<Ticket>, ws: Workspace, job_id: &str) {
-    // No slot: the stage runs the shipped sanitation role, which edits the tree, so another
-    // editor's folder makes it wait.
-    let Some(staffed) = super::fixed_staffing(&ws, &ticket.id, TicketPhase::InSanitation) else {
+    // No slot: the stage runs the shipped sanitation role.
+    let Some(staffed) = super::fixed_staffing(TicketPhase::InSanitation) else {
         return;
     };
     let untracked_files = match list_new_or_untracked_files(ws.as_path()).await {

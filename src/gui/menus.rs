@@ -40,12 +40,12 @@ where
 }
 
 /// The item index at a y-offset (relative to the menu origin, minus padding).
-fn item_index_from_y(rel_y: f32, item_height: f32, item_count: usize) -> Option<usize> {
+fn item_index_from_y(rel_y: f32, item_count: usize) -> Option<usize> {
     if rel_y < 0.0 {
         return None;
     }
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let idx = (rel_y / item_height) as usize;
+    let idx = (rel_y / MENU_ITEM_HEIGHT) as usize;
     (idx < item_count).then_some(idx)
 }
 
@@ -528,11 +528,7 @@ where
         match event {
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 *self.hovered = cursor.position_in(bounds).and_then(|pos| {
-                    item_index_from_y(
-                        pos.y - CONTEXT_MENU_PADDING,
-                        MENU_ITEM_HEIGHT,
-                        self.menu_items.len(),
-                    )
+                    item_index_from_y(pos.y - CONTEXT_MENU_PADDING, self.menu_items.len())
                 });
                 shell.request_redraw();
             }
@@ -541,7 +537,6 @@ where
                     if bounds.contains(cursor_pos) {
                         if let Some(idx) = item_index_from_y(
                             cursor_pos.y - bounds.y - CONTEXT_MENU_PADDING,
-                            MENU_ITEM_HEIGHT,
                             self.menu_items.len(),
                         ) {
                             if let Some(action) = self.menu_items[idx].action.clone() {

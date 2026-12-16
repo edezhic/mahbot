@@ -130,11 +130,11 @@ pub fn skills_to_prompt(skills: &[Skill], ws: &crate::Workspace) -> String {
     let mut skills_xml = String::new();
     for skill in skills {
         let _ = writeln!(skills_xml, "  <skill>");
-        write_xml_text_element(&mut skills_xml, 4, "name", &skill.name);
-        write_xml_text_element(&mut skills_xml, 4, "description", &skill.description);
+        write_xml_text_element(&mut skills_xml, "name", &skill.name);
+        write_xml_text_element(&mut skills_xml, "description", &skill.description);
 
         let location = render_skill_location(skill, ws.as_path());
-        write_xml_text_element(&mut skills_xml, 4, "location", &location);
+        write_xml_text_element(&mut skills_xml, "location", &location);
 
         let _ = writeln!(skills_xml, "  </skill>");
     }
@@ -144,10 +144,9 @@ pub fn skills_to_prompt(skills: &[Skill], ws: &crate::Workspace) -> String {
     )
 }
 
-fn write_xml_text_element(w: &mut String, indent: usize, name: &str, value: &str) {
-    let padding = " ".repeat(indent);
+fn write_xml_text_element(w: &mut String, name: &str, value: &str) {
     let escaped = crate::util::escape_html(value);
-    let _ = writeln!(w, "{padding}<{name}>{escaped}</{name}>");
+    let _ = writeln!(w, "    <{name}>{escaped}</{name}>");
 }
 
 fn render_skill_location(skill: &Skill, workspace: &Path) -> String {
@@ -222,10 +221,10 @@ mod tests {
     #[test]
     fn write_xml_text_element_escapes_special_chars() {
         let mut out = String::new();
-        write_xml_text_element(&mut out, 0, "test", "<hello> & \"world\" 'test'");
+        write_xml_text_element(&mut out, "test", "<hello> & \"world\" 'test'");
         assert_eq!(
             out,
-            "<test>&lt;hello&gt; &amp; &quot;world&quot; &#39;test&#39;</test>\n"
+            "    <test>&lt;hello&gt; &amp; &quot;world&quot; &#39;test&#39;</test>\n"
         );
     }
 }

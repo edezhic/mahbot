@@ -2,9 +2,12 @@
 //! `mahbot chrome` CLI help, so the two cannot drift; each action's flags are declared once
 //! ([`CliFlag`]) and read by both.
 
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
+use strum::IntoEnumIterator as _;
 
 use crate::chrome::CHROME_USE_DECLARED_BUDGET;
 use crate::chrome::contract::OutKind;
@@ -12,6 +15,156 @@ use crate::chrome::contract::OutKind;
 pub(crate) struct ToolParams {
     pub(crate) required: &'static [&'static str],
     pub(crate) properties: Value,
+    /// Compact shape for the corrective error, without the action key.
+    pub(crate) shape: &'static str,
+}
+
+macro_rules! chrome_tool_actions {
+    (
+        $(
+            $(#[$meta:meta])*
+            $variant:ident $payload:tt
+        ),+ $(,)?
+    ) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::EnumIter)]
+        #[strum(serialize_all = "snake_case")]
+        enum ChromeActionKind {
+            $($variant),+
+        }
+
+        impl ChromeActionKind {
+            fn name(self) -> &'static str {
+                self.into()
+            }
+        }
+
+        #[derive(Debug, Clone, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub(crate) enum ChromeAction {
+            $(
+                $(#[$meta])*
+                $variant $payload,
+            )+
+        }
+    };
+}
+
+chrome_tool_actions! {
+    Open { url: String },
+    /// Accessibility snapshot with element refs (`@e1`, …); take a fresh one before using refs.
+    Snapshot {
+        #[serde(default)]
+        interactive_only: bool,
+        #[serde(default = "true_val")]
+        compact: bool,
+        depth: Option<u32>,
+    },
+    Click { selector: String },
+    /// `get text`: rendered text, except an element with none, where `textContent` adds
+    /// rendered-out script/style.
+    GetText { selector: String },
+    /// The `innerText` eval, falling back to `get text` (the helper's own reader, not page-world
+    /// JS).
+    GetInnertext { selector: String },
+    GetUrl {},
+    /// Press a key at the current focus, e.g. after filling inputs. `selector` focuses the element
+    /// first, but only if it is focusable (input, textarea, button, …); for a non-focusable one
+    /// (e.g. `body`) the key lands wherever focus already is.
+    Press {
+        key: String,
+        #[serde(default)]
+        selector: Option<String>,
+    },
+    /// Clear the field and fill it, reading the value back to verify.
+    Fill { selector: String, text: String },
+    /// Appends without clearing; newlines press Enter — use fill for multiline.
+    Type {
+        selector: String,
+        text: String,
+        #[serde(default)]
+        key_events: bool,
+    },
+    Eval { js: String },
+    Find {
+        /// text, role (`name` filtering the accessible name), label, placeholder/alt/title, testid,
+        /// first/last/nth (CSS selector).
+        by: String,
+        /// For `text` the substring, for `role` the role name, for `first`/`last`/`nth` a selector.
+        value: String,
+        action: String,
+        text: Option<String>,
+        /// Accessible-name filter for role finding; when it fails where the snapshot shows a match,
+        /// retry with `by: "text"` or `by: "first"` with CSS.
+        name: Option<String>,
+        exact: Option<bool>,
+        index: Option<u32>,
+    },
+    /// A PNG on disk, injected as a native image part; the path is the tool's, never the model's.
+    Screenshot {},
+    /// Attach local files to the page's file input; the answer names the absolute file each
+    /// resolved to.
+    Upload {
+        selector: String,
+        /// Local paths; a single string becomes a one-element list.
+        #[serde(deserialize_with = "one_or_many_paths")]
+        files: Vec<String>,
+    },
+    /// Wait until a selector matches, the URL matches or text appears; bounded mahbot-side.
+    Wait {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    /// Assert a page condition with a bounded wait — PASS/FAIL.
+    Expect {
+        condition: String,
+        /// CSS selector (all but url).
+        #[serde(default)]
+        selector: Option<String>,
+        /// count comparison: == != > < >= <= (default ==).
+        #[serde(default)]
+        op: Option<String>,
+        #[serde(default)]
+        count: Option<u64>,
+        /// equals | contains | matches (default equals).
+        #[serde(default)]
+        predicate: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        /// Expected value, or the URL pattern.
+        #[serde(default)]
+        expected: Option<String>,
+    },
+    /// An empty region is reported honestly; `limit` trims rows, `total` stays honest.
+    Extract {
+        /// A "rows" CSS selector plus one field per selector.
+        schema: Value,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+}
+
+const fn true_val() -> bool {
+    true
+}
+
+fn one_or_many_paths<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(path) => vec![path],
+        OneOrMany::Many(paths) => paths,
+    })
 }
 
 pub(crate) struct CliFlag {
@@ -169,10 +322,11 @@ fn build_actions() -> Vec<ActionDesc> {
             }),
         },
         ActionDesc {
-            name: "open",
+            name: ChromeActionKind::Open.name(),
             purpose: "open a URL, returning the snapshot",
             tool: Some(ToolParams {
                 required: &["url"],
+                shape: r#"{"url":"https://..."}"#,
                 properties: json!({
                     "url": {
                         "type": "string",
@@ -237,10 +391,11 @@ fn build_actions() -> Vec<ActionDesc> {
             }),
         },
         ActionDesc {
-            name: "wait",
+            name: ChromeActionKind::Wait.name(),
             purpose: "wait for exactly one of selector/url/text",
             tool: Some(ToolParams {
                 required: &[],
+                shape: r#"{"selector":"..."}"#,
                 properties: json!({
                     "selector": {
                         "type": "string",
@@ -271,10 +426,11 @@ fn build_actions() -> Vec<ActionDesc> {
             }),
         },
         ActionDesc {
-            name: "expect",
+            name: ChromeActionKind::Expect.name(),
             purpose: "assert a condition, PASS/FAIL",
             tool: Some(ToolParams {
                 required: &["condition"],
+                shape: r#"{"condition":"visible|hidden|present|count|text|value|attr|url","selector":"...","count":int,"op":"==","predicate":"equals|contains|matches","name":"...","expected":"..."}"#,
                 properties: json!({
                     "condition": {
                         "type": "string",
@@ -318,10 +474,11 @@ fn build_actions() -> Vec<ActionDesc> {
             }),
         },
         ActionDesc {
-            name: "eval",
+            name: ChromeActionKind::Eval.name(),
             purpose: "run JavaScript",
             tool: Some(ToolParams {
                 required: &["js"],
+                shape: r#"{"js":"..."}"#,
                 properties: json!({
                     "js": {
                         "type": "string",
@@ -339,10 +496,11 @@ fn build_actions() -> Vec<ActionDesc> {
             }),
         },
         ActionDesc {
-            name: "extract",
+            name: ChromeActionKind::Extract.name(),
             purpose: "extract rows with a schema",
             tool: Some(ToolParams {
                 required: &["schema"],
+                shape: r#"{"schema":{...},"limit":int}"#,
                 properties: json!({
                     "schema": {
                         "type": "object",
@@ -374,10 +532,11 @@ fn build_actions() -> Vec<ActionDesc> {
             }),
         },
         ActionDesc {
-            name: "click",
+            name: ChromeActionKind::Click.name(),
             purpose: "click an element",
             tool: Some(ToolParams {
                 required: &["selector"],
+                shape: r#"{"selector":"..."}"#,
                 properties: json!({
                     "selector": {
                         "type": "string",
@@ -404,10 +563,11 @@ fn build_actions() -> Vec<ActionDesc> {
             }),
         },
         ActionDesc {
-            name: "fill",
+            name: ChromeActionKind::Fill.name(),
             purpose: "fill a field, read back",
             tool: Some(ToolParams {
                 required: &["selector", "text"],
+                shape: r#"{"selector":"...","text":"..."}"#,
                 properties: json!({
                     "selector": {
                         "type": "string",
@@ -439,10 +599,11 @@ fn build_actions() -> Vec<ActionDesc> {
             }),
         },
         ActionDesc {
-            name: "type",
+            name: ChromeActionKind::Type.name(),
             purpose: "type, appending (no clear)",
             tool: Some(ToolParams {
                 required: &["selector", "text"],
+                shape: r#"{"selector":"...","text":"...","key_events":bool}"#,
                 properties: json!({
                     "selector": {
                         "type": "string",
@@ -477,10 +638,11 @@ fn build_actions() -> Vec<ActionDesc> {
             }),
         },
         ActionDesc {
-            name: "press",
+            name: ChromeActionKind::Press.name(),
             purpose: "press a key",
             tool: Some(ToolParams {
                 required: &["key"],
+                shape: r#"{"key":"...","selector":"..."}"#,
                 properties: json!({
                     "key": {
                         "type": "string",
@@ -514,10 +676,11 @@ fn build_actions() -> Vec<ActionDesc> {
             }),
         },
         ActionDesc {
-            name: "upload",
+            name: ChromeActionKind::Upload.name(),
             purpose: "attach local files",
             tool: Some(ToolParams {
                 required: &["selector", "files"],
+                shape: r#"{"selector":"...","files":["..."]}"#,
                 properties: json!({
                     "selector": {
                         "type": "string"
@@ -564,10 +727,11 @@ fn build_actions() -> Vec<ActionDesc> {
             }),
         },
         ActionDesc {
-            name: "snapshot",
+            name: ChromeActionKind::Snapshot.name(),
             purpose: "accessibility tree with refs",
             tool: Some(ToolParams {
                 required: &[],
+                shape: r#"{"interactive_only":bool,"compact":bool,"depth":int}"#,
                 properties: json!({
                     "interactive_only": {
                         "type": "boolean"
@@ -584,10 +748,11 @@ fn build_actions() -> Vec<ActionDesc> {
             cli: None,
         },
         ActionDesc {
-            name: "get_text",
+            name: ChromeActionKind::GetText.name(),
             purpose: "get rendered text",
             tool: Some(ToolParams {
                 required: &["selector"],
+                shape: r#"{"selector":"..."}"#,
                 properties: json!({
                     "selector": {
                         "type": "string",
@@ -598,10 +763,11 @@ fn build_actions() -> Vec<ActionDesc> {
             cli: None,
         },
         ActionDesc {
-            name: "get_innertext",
+            name: ChromeActionKind::GetInnertext.name(),
             purpose: "innerText eval; prefer get_text",
             tool: Some(ToolParams {
                 required: &["selector"],
+                shape: r#"{"selector":"..."}"#,
                 properties: json!({
                     "selector": {
                         "type": "string",
@@ -612,19 +778,21 @@ fn build_actions() -> Vec<ActionDesc> {
             cli: None,
         },
         ActionDesc {
-            name: "get_url",
+            name: ChromeActionKind::GetUrl.name(),
             purpose: "get the current URL",
             tool: Some(ToolParams {
                 required: &[],
+                shape: r"{}",
                 properties: json!({}),
             }),
             cli: None,
         },
         ActionDesc {
-            name: "find",
+            name: ChromeActionKind::Find.name(),
             purpose: "find an element and act",
             tool: Some(ToolParams {
                 required: &["by", "value", "action"],
+                shape: r#"{"by":"text|role|label|placeholder|alt|title|testid|first|last|nth","value":"...","action":"click|fill|hover|check|text"}"#,
                 properties: json!({
                     "by": {
                         "type": "string",
@@ -656,10 +824,11 @@ fn build_actions() -> Vec<ActionDesc> {
             cli: None,
         },
         ActionDesc {
-            name: "screenshot",
+            name: ChromeActionKind::Screenshot.name(),
             purpose: "capture the page as an image",
             tool: Some(ToolParams {
                 required: &[],
+                shape: r"{}",
                 properties: json!({}),
             }),
             cli: Some(CliHelp {
@@ -691,6 +860,31 @@ fn build_actions() -> Vec<ActionDesc> {
 #[must_use]
 pub(crate) fn desc(name: &str) -> Option<&'static ActionDesc> {
     ACTIONS.iter().find(|a| a.name == name)
+}
+
+/// Whether `name` is one of the tool's actions, derived from the shared registry.
+#[must_use]
+pub(crate) fn is_tool_action(name: &str) -> bool {
+    desc(name).is_some_and(|action| action.tool.is_some())
+}
+
+/// The corrective shape summary, derived from the registry's tool actions.
+#[must_use]
+pub(crate) fn expected_action_shape() -> &'static str {
+    static SHAPE: LazyLock<String> = LazyLock::new(|| {
+        let mut shape = String::from("one of: ");
+        for (index, kind) in ChromeActionKind::iter().enumerate() {
+            let Some(tool) = desc(kind.name()).and_then(|action| action.tool.as_ref()) else {
+                continue;
+            };
+            if index > 0 {
+                shape.push_str(", ");
+            }
+            let _ = write!(shape, "{{\"{}\":{}}}", kind.name(), tool.shape);
+        }
+        shape
+    });
+    &SHAPE
 }
 
 #[must_use]

@@ -78,8 +78,8 @@ const fn badge_bg(fg: Color) -> Color {
 }
 
 /// The badge (foreground, background) color for a role name: canonical names, derivative names with
-/// a trailing `_<digits>` suffix, and the joint-comment stage roles (the retired stages' labels
-/// included). Unknown strings — LLM API roles included — fall back to a muted grey.
+/// a trailing `_<digits>` suffix, and the joint-comment stage roles. Unknown strings — LLM API roles
+/// included — fall back to a muted grey.
 #[must_use]
 #[allow(clippy::trivially_copy_pass_by_ref)]
 pub const fn role_badge_color_for(role: &crate::Role) -> (Color, Color) {
@@ -151,7 +151,7 @@ pub fn workspace_profile_icon() -> iced::widget::Text<'static, iced::Theme, iced
 /// The role icon and badge foreground for a ticket-comment author label, or `None` when the label
 /// renders as plain muted text. Only the values the pipeline writes resolve: the joint-verdict
 /// stage names (via [`crate::pipeline::verdict::stage_role`]), the canonical agent names and
-/// `diagnostics`; legacy ones return `None`.
+/// `diagnostics`.
 #[must_use]
 pub fn comment_author_icon(
     author: &str,
@@ -967,14 +967,6 @@ mod tests {
         );
         assert_eq!(
             role_badge_color("Verification"),
-            role_badge_color_for(&crate::Role::Qa)
-        );
-        assert_eq!(
-            role_badge_color("Review"),
-            role_badge_color_for(&crate::Role::Reviewer)
-        );
-        assert_eq!(
-            role_badge_color("QA"),
             role_badge_color_for(&crate::Role::Qa)
         );
     }

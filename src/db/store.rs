@@ -161,8 +161,8 @@ impl Connection {
     }
 
     /// Set how long a lock wait may take before it is reported as busy.
-    pub(crate) fn busy_timeout(&self, duration: Duration) {
-        self.inner.set_busy_timeout(duration);
+    pub(crate) fn busy_timeout(&self) {
+        self.inner.set_busy_timeout(super::BUSY_TIMEOUT);
     }
 
     #[must_use]

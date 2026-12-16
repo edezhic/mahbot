@@ -189,9 +189,6 @@ impl Exit {
 pub(crate) struct Family {
     pub(crate) word: &'static str,
     pub(crate) tool: &'static str,
-    /// The protocol value this family's operation frames carry: the generation of the surface it
-    /// needs. A newer value makes an older product refuse the call instead of misanswering it.
-    pub(crate) protocol: &'static str,
     pub(crate) purpose: &'static str,
     pub(crate) surface: Surface,
     /// The family's own `reference` text, as an embedded asset path. Only a family that publishes
@@ -436,12 +433,15 @@ const AGENTS_PLACE_FLAG: Flag = Flag {
     kind: FlagKind::Value,
     purpose: "The folder the addressee works in: for 'manager', the managed \
               workspace to message, by its managed name or its own folder; for \
-              'role', a managed workspace, a folder path, or 'personal:<user>'; a \
-              worker or a worker branch works in a directory outside the managed \
-              workspaces (one inside is refused). A step that names no 'place' works \
-              in the folder the nearest earlier step named — with none named \
-              anywhere before it, in your own workspace — and a folder named here is \
-              the one the chain's later steps work in when they name none",
+              'role', a folder path, or 'personal:<user>'; a worker or a worker \
+              branch works in a directory outside the managed workspaces (one \
+              inside is refused), and a managed workspace is entered from outside \
+              its pipeline only through its Manager — a pipeline stage's own \
+              dispatch may use its own managed workspace. A step that names no \
+              'place' works in the folder the nearest earlier step named — with \
+              none named anywhere before it, in your own workspace — and a folder \
+              named here is the one the chain's later steps work in when they name \
+              none",
 };
 
 const AGENTS_BRANCH_FLAG: Flag = Flag {
@@ -526,7 +526,11 @@ const AGENTS_DEPTH_FLAG: Flag = Flag {
 const AGENTS_RESEARCH_PLACE_FLAG: Flag = Flag {
     arg: "place",
     kind: FlagKind::Value,
-    purpose: "The folder the round runs in; omit it for your own workspace",
+    purpose: "The folder a 'quick' round runs in: a managed workspace name \
+              or an absolute path — a managed workspace is entered from \
+              outside its pipeline only through its Manager, while a pipeline \
+              stage's own quick round may use its own managed workspace; a \
+              'deep' round refuses 'place'. Omit it for your own workspace",
 };
 
 const AGENTS_JOB_ID_FLAG: Flag = Flag {
@@ -543,9 +547,6 @@ pub(crate) const FAMILIES: &[Family] = &[
         word: "config",
         tool: "config",
         reference: None,
-        // The profile actions left this surface for `workspace`, so it carries the generation that
-        // knows the settings alone: an older product would run a profile action here.
-        protocol: crate::db::ipc::CALL_STORE_CONFIG,
         purpose: "Read and write the running product's settings — provider and endpoint, models, \
                   media, web search, Telegram, audio, updates, accounts, grants and custom roles — \
                   and set it all up in one command",
@@ -812,9 +813,6 @@ pub(crate) const FAMILIES: &[Family] = &[
         word: "workspace",
         tool: "workspace",
         reference: Some("workspace_reference.md"),
-        // A workspace's profile lives here and nowhere else now, so it carries the generation that
-        // knows the profile actions on this surface.
-        protocol: crate::db::ipc::CALL_STORE_WORKSPACE,
         purpose: "Work with the running product's workspaces — add, delete or re-analyse one, \
                   its commands, its profile, the active project and its maintenance — \
                   plus their tickets and board",
@@ -1054,10 +1052,6 @@ pub(crate) const FAMILIES: &[Family] = &[
         word: "agents",
         tool: "agents",
         reference: None,
-        // The family that replaced `send` and `analyze`: a product built before it serves no such
-        // tool, so the frame comes back as the environment's class — nothing ran — rather than as
-        // a failed operation.
-        protocol: crate::db::ipc::CALL_STORE_AGENTS,
         purpose: "Hand work to any agent — dispatch a message, put a note into a running one, \
                   start a research round, list the active ones, stop one, or read a dispatch's \
                   result. A dispatch finishes at once: its answer arrives later in your \
@@ -1117,10 +1111,6 @@ pub(crate) const FAMILIES: &[Family] = &[
         word: "edit",
         tool: "edit",
         reference: None,
-        // The family that replaced `document`: a product built before it serves no such tool, so
-        // the call comes back as the environment's class — nothing ran — rather than as a failed
-        // operation.
-        protocol: crate::db::ipc::CALL_STORE_EDIT,
         purpose: "Write with the running product's edit tool — plain text, and documents: create, \
                   replace, fill a template, edit an Office file, and every PDF operation",
         surface: Surface::Operations(&[
@@ -1309,10 +1299,6 @@ pub(crate) const FAMILIES: &[Family] = &[
         word: READ_WORD,
         tool: "read",
         reference: None,
-        // The family this build added whose surface is a reading, and since then a page drawn as
-        // a picture: a product built before that would answer a render request with plain text and
-        // write no picture, so the frame is refused as an unknown store — nothing ran.
-        protocol: crate::db::ipc::CALL_STORE_READ_RENDER,
         purpose: "Read a file, a folder or an http(s) address with the running product's own \
                   reader — its text, its pictures, or both, written into a folder of their own — \
                   and draw a document's page as a picture",
@@ -1332,7 +1318,6 @@ pub(crate) const FAMILIES: &[Family] = &[
         word: "image",
         tool: "image_gen",
         reference: None,
-        protocol: crate::db::ipc::CALL_STORE,
         purpose: "Produce a picture with the running product's own picture tool",
         surface: Surface::Operations(&[Operation {
             action: None,
@@ -1350,10 +1335,6 @@ pub(crate) const FAMILIES: &[Family] = &[
         word: "video",
         tool: "video_gen",
         reference: None,
-        // The video family's surface gained the reference, frame-anchor and reference-image
-        // arguments. A product one build behind accepts the frame and ignores them, billing a fresh
-        // clip where an edit was asked for.
-        protocol: crate::db::ipc::CALL_STORE_VIDEO,
         purpose: "Produce a clip from a description, or from a reference — a clip to edit, a \
                   picture to start from, or its first and last frames",
         surface: Surface::Operations(&[Operation {
@@ -1379,9 +1360,6 @@ pub(crate) const FAMILIES: &[Family] = &[
         word: "photocraft",
         tool: "photocraft",
         reference: None,
-        // A family this build added: a product built before it does not know this value, so the
-        // frame is refused as an unknown store — nothing ran.
-        protocol: crate::db::ipc::CALL_STORE_PHOTO,
         purpose: "Edit an existing image with the running product's own PhotoCraft engine",
         surface: Surface::Operations(&[
             Operation {
@@ -1426,10 +1404,6 @@ pub(crate) const FAMILIES: &[Family] = &[
         word: "mcp",
         tool: crate::tools::McpTool::NAME,
         reference: Some("mcp_reference.md"),
-        // The surface gained `call` and `describe`: an older product would answer a failed tool as
-        // a success and spill a large answer into a pointer file, so the frame is refused as an
-        // unknown store.
-        protocol: crate::db::ipc::CALL_MCP_INVOKE,
         purpose: "Add, connect and grant MCP servers — remote over HTTP or local through bun or \
                   uvx — inspect what they offer, and call one of their tools",
         surface: Surface::Operations(&[
@@ -2989,7 +2963,7 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
     };
     let decision = verdict(
         family.word,
-        crate::db::ipc::ipc_call_with_wait(&root, &call, family.protocol).await,
+        crate::db::ipc::ipc_call_with_wait(&root, &call).await,
     );
     if let Some(answer) = decision.answer {
         crate::util::print_stdout(&answer);
@@ -3075,9 +3049,7 @@ pub async fn run_ask(args: &[String]) -> i32 {
         args: parsed,
         output_dir: None,
     };
-    let decision = ask_verdict(
-        crate::db::ipc::ipc_call_with_wait(&root, &call, crate::db::ipc::CALL_STORE_ASK).await,
-    );
+    let decision = ask_verdict(crate::db::ipc::ipc_call_with_wait(&root, &call).await);
     if let Some(answer) = decision.answer {
         crate::util::print_stdout(&answer);
     }
@@ -3414,14 +3386,6 @@ fn verdict(word: &str, attempt: CallAttempt) -> Verdict {
         CallAttempt::NotServed(reason) => Verdict {
             answer: None,
             diagnostic: Some(format!("mahbot {word}: {reason}")),
-            code: Exit::Environment,
-        },
-        CallAttempt::TooOld => Verdict {
-            answer: None,
-            diagnostic: Some(format!(
-                "mahbot {word}: the running product is older than this command line and cannot \
-                 serve its operations — restart it from this build and try again"
-            )),
             code: Exit::Environment,
         },
         // Nothing readable came back after the frame went out: the operation may have been carried
@@ -3957,103 +3921,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    /// Every family declares a protocol value the listener serves, so nothing can send a family
-    /// under an unknown value, whose every call would come back as an unknown store (see
-    /// [`crate::db::ipc`]).
-    #[test]
-    fn every_family_carries_a_protocol_value_the_listener_serves() {
-        for cli in FAMILIES {
-            assert!(
-                crate::db::ipc::CALL_STORES.contains(&cli.protocol),
-                "'mahbot {}' carries '{}', which the listener does not serve",
-                cli.word,
-                cli.protocol
-            );
-        }
-        // Only a family whose surface this build added or changed carries a newer value: one the
-        // channel has already served keeps the older value, so a product one build behind still
-        // serves it.
-        let carrying = |protocol: &str| -> Vec<&str> {
-            FAMILIES
-                .iter()
-                .filter(|cli| cli.protocol == protocol)
-                .map(|cli| cli.word)
-                .collect()
-        };
-        assert_eq!(
-            carrying(crate::db::ipc::CALL_STORE),
-            vec!["image"],
-            "the families the channel's second generation added"
-        );
-        assert_eq!(
-            carrying(crate::db::ipc::CALL_STORE_AGENTS),
-            vec!["agents"],
-            "the family that replaced `send` and `analyze` — a product built before it serves no \
-             such tool"
-        );
-        assert_eq!(
-            carrying(crate::db::ipc::CALL_STORE_EDIT),
-            vec!["edit"],
-            "the family that replaced `document`: `create`/`replace` and the document actions \
-             under one tool, with no `render`"
-        );
-        assert_eq!(
-            carrying(crate::db::ipc::CALL_STORE_CONFIG),
-            vec!["config"],
-            "the settings family after the workspace profile left it for `workspace`"
-        );
-        assert_eq!(
-            carrying(crate::db::ipc::CALL_STORE_WORKSPACE),
-            vec!["workspace"],
-            "the family that became the one place a workspace's profile is read and changed"
-        );
-        assert_eq!(
-            carrying(crate::db::ipc::CALL_STORE_READ_RENDER),
-            vec!["read"],
-            "the reading family since a page can be drawn as a picture — an older product would \
-             answer the request with plain text"
-        );
-        assert_eq!(
-            carrying(crate::db::ipc::CALL_STORE_VIDEO),
-            vec!["video"],
-            "the family whose surface changed after the channel had served it"
-        );
-        assert_eq!(
-            carrying(crate::db::ipc::CALL_STORE_PHOTO),
-            vec!["photocraft"],
-            "the family added after the channel had served its second generation"
-        );
-        assert_eq!(
-            carrying(crate::db::ipc::CALL_MCP_INVOKE),
-            vec!["mcp"],
-            "the family whose surface gained `call` and `describe` — a product built before them \
-             would answer a failed tool as a success and a large answer with a pointer file"
-        );
-        // The generations this build has outgrown are served but carried by no family any more: a
-        // frontend one build behind still sends them, so the listener must keep answering them.
-        for retired in [
-            crate::db::ipc::CALL_STORE_BASE,
-            crate::db::ipc::CALL_STORE_SETTINGS,
-            crate::db::ipc::CALL_STORE_SEND_CHAIN,
-            crate::db::ipc::CALL_STORE_SEND,
-            crate::db::ipc::CALL_STORE_WORKSPACE_PROFILE,
-            crate::db::ipc::CALL_STORE_PROFILE_STAFFING,
-            crate::db::ipc::CALL_STORE_PROFILE_STAGES,
-            crate::db::ipc::CALL_STORE_READ,
-            crate::db::ipc::CALL_STORE_SEND_DELIVER,
-            crate::db::ipc::CALL_MCP,
-        ] {
-            assert!(
-                crate::db::ipc::CALL_STORES.contains(&retired),
-                "the retired generation '{retired}' is still served for older frontends"
-            );
-            assert!(
-                FAMILIES.iter().all(|cli| cli.protocol != retired),
-                "the retired generation '{retired}' is served for older frontends only"
-            );
         }
     }
 
@@ -4626,18 +4493,6 @@ mod tests {
             "a diagnostic of ours names this command"
         );
         assert_eq!(not_served.code, Exit::Environment);
-
-        let too_old = verdict("workspace", CallAttempt::TooOld);
-        assert_eq!(too_old.answer, None);
-        assert!(
-            too_old
-                .diagnostic
-                .as_deref()
-                .is_some_and(|line| line.contains("older") && line.contains("restart")),
-            "a too-old product must say what to do: {:?}",
-            too_old.diagnostic
-        );
-        assert_eq!(too_old.code, Exit::Environment);
 
         let severed = verdict(
             "workspace",

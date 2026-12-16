@@ -16,7 +16,6 @@ use futures_util::future::join_all;
 
 use crate::pipeline::board::BOARD;
 use crate::prompt::{build_workspace_context, format_ticket_block, load_prompt, substitute};
-use crate::runtime_events::RuntimeEvent;
 use crate::tools::custom::AccountTools;
 use crate::workspace::WORKSPACES;
 
@@ -61,6 +60,8 @@ pub(crate) struct Session {
     /// The provider this conversation holds, so every model call of a run goes to the same one,
     /// across a restart, a resume and a re-dispatch.
     provider: Option<crate::providers::selection::StoredProvider>,
+    /// The turn this run writes into; every row persisted during the turn carries it.
+    turn_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -176,14 +177,55 @@ impl Session {
         Ok(())
     }
 
+    /// Begin a fresh turn: all its rows share a new identity.
+    pub(crate) fn begin_turn(&mut self) {
+        self.turn_id = Some(crate::generate_id());
+    }
+
+    /// Continue the last persisted identity-bearing user turn: a recovery retry injects no new
+    /// message, and a new launch arriving while that turn is unanswered shares its turn so one
+    /// answer settles both. Follow-up rows with no turn id are not turn boundaries.
+    pub(crate) fn continue_last_turn(&mut self) {
+        self.turn_id = self
+            .history
+            .iter()
+            .rev()
+            .filter(|msg| msg.role == ChatRole::User)
+            .find_map(|msg| msg.turn_id.clone())
+            .or_else(|| Some(crate::generate_id()));
+    }
+
+    /// Whether the last identity-bearing user turn already has a final answer: a launch arriving
+    /// while that turn is still unanswered continues it instead of opening a turn of its own.
+    #[must_use]
+    pub(crate) fn last_user_turn_answered(&self) -> bool {
+        let Some(at) = self
+            .history
+            .iter()
+            .rposition(|msg| msg.role == ChatRole::User && msg.turn_id.is_some())
+        else {
+            return true;
+        };
+        self.history[at + 1..].iter().any(|msg| {
+            msg.role == ChatRole::Assistant
+                && !super::is_dangling_tool_call_frame(ChatRole::Assistant, &msg.content)
+        })
+    }
+
+    fn current_turn_id(&mut self) -> String {
+        self.turn_id.get_or_insert_with(crate::generate_id).clone()
+    }
+
     /// Append a turn's messages and session context into the loaded session. A turn answers one
     /// message, or several when an urgent one cut the previous turn, in arrival order. The per-turn
-    /// blocks ride the FIRST message only.
+    /// blocks ride the FIRST message only. `pending_job_ids` aligns with `messages`; a message
+    /// persisted on behalf of a pending envelope records that row's id.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn append_turn_messages(
         &mut self,
         agent_id: &str,
         messages: &[&str],
+        pending_job_ids: &[Option<&str>],
         ws: &Workspace,
         role: &Role,
         work: &crate::work_unit::WorkUnit,
@@ -191,15 +233,17 @@ impl Session {
         user_name: &str,
         round_ts: Option<&str>,
     ) -> Result<()> {
-        let present: Vec<&str> = messages
+        let present: Vec<(&str, Option<&str>)> = messages
             .iter()
-            .copied()
-            .filter(|message| !message.is_empty())
+            .enumerate()
+            .filter(|(_, message)| !message.is_empty())
+            .map(|(i, message)| (*message, pending_job_ids.get(i).copied().flatten()))
             .collect();
-        for (at, message) in present.iter().enumerate() {
+        for (at, (message, pending_job_id)) in present.into_iter().enumerate() {
             self.append_turn_message(
                 agent_id,
                 message,
+                pending_job_id,
                 ws,
                 role,
                 work,
@@ -217,12 +261,14 @@ impl Session {
     /// lives here so the orchestrator can run the resume-completion step in between: the session
     /// loads WITHOUT the new message, the dangling calls are settled, then it lands. An empty `msg`
     /// is a no-op; `turn_first` marks the turn's first message; `round_ts` pins the timestamp so
-    /// parallel members write byte-identical first messages.
+    /// parallel members write byte-identical first messages. `pending_job_id` binds the message to
+    /// the durable envelope that produced it.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn append_turn_message(
         &mut self,
         agent_id: &str,
         msg: &str,
+        pending_job_id: Option<&str>,
         ws: &Workspace,
         role: &Role,
         work: &crate::work_unit::WorkUnit,
@@ -238,7 +284,7 @@ impl Session {
                 content,
                 snapshot: new_snapshot,
                 activity,
-                unreadable_lines,
+                mut unreadable_lines,
             } = Self::turn_blocks(
                 agent_id,
                 msg,
@@ -250,6 +296,13 @@ impl Session {
                 turn_first,
             )
             .await;
+            let turn_id = self.current_turn_id();
+            for line in &mut unreadable_lines {
+                line.turn_id = Some(turn_id.clone());
+            }
+            let mut user_msg = crate::session::user_msg_with_ts(&content, round_ts);
+            user_msg.turn_id = Some(turn_id);
+            user_msg.pending_job_id = pending_job_id.map(str::to_string);
 
             if is_new {
                 let (mut msgs, snapshot) = Self::build_context_messages(
@@ -262,7 +315,7 @@ impl Session {
                     self.staffs_stage,
                 )
                 .await;
-                msgs.push(crate::session::user_msg_with_ts(&content, round_ts));
+                msgs.push(user_msg);
 
                 // Batch-write all messages and session context atomically. A launch session's
                 // leading context block is `msgs` minus the turn message, and its length is
@@ -302,7 +355,6 @@ impl Session {
                 }
                 // Caching: the system prompt is NOT rebuilt every turn; the session DB caches the
                 // first-turn message set. Only the folder change above and `apply_summary` rebuild.
-                let user_msg = crate::session::user_msg_with_ts(&content, round_ts);
                 let mut batch = unreadable_lines;
                 batch.push(user_msg);
                 crate::session::store()
@@ -353,7 +405,6 @@ impl Session {
                     (launch.role == Role::Custom).then_some(launch.name.as_str()),
                     launch.identifier.as_deref(),
                     launch.reply_to.as_deref(),
-                    launch.chain.as_deref(),
                     launch.extract.as_ref(),
                 )
                 .await
@@ -377,21 +428,15 @@ impl Session {
         work: &crate::work_unit::WorkUnit,
         user_name: &str,
     ) -> Result<()> {
-        let previous_block_len = crate::session::store()
-            .context_block_len(agent_id)
-            .await
-            .unwrap_or_else(|| {
-                // Recorded before the column existed: the block is the leading run of system
-                // messages, which stops at an unreadable-message row — the product speaking
-                // mid-conversation.
-                self.history
-                    .iter()
-                    .take_while(|message| {
-                        message.role == ChatRole::System && !super::unreadable::is_notice(message)
-                    })
-                    .count()
-            })
-            .min(self.history.len());
+        let previous_block_len = match crate::session::store().context_block_len(agent_id).await {
+            Some(len) => len,
+            None => self
+                .history
+                .iter()
+                .take_while(|message| message.role == ChatRole::System)
+                .count(),
+        };
+        let previous_block_len = previous_block_len.min(self.history.len());
         let (fresh, _) = Self::build_context_messages(
             ws,
             role,
@@ -429,7 +474,7 @@ impl Session {
                 token_count: self.token_length,
             };
             holder.store(Arc::new(snapshot));
-            crate::runtime_events::publish(RuntimeEvent::Registries);
+            crate::runtime_events::publish();
         }
     }
 
@@ -495,27 +540,40 @@ impl Session {
     }
 
     pub(crate) fn push_assistant(&mut self, content: String) {
-        self.history.push(ChatMessage::assistant(content));
+        let mut message = ChatMessage::assistant(content);
+        message.turn_id.clone_from(&self.turn_id);
+        self.history.push(message);
         self.publish_transcript();
     }
 
     /// Persist any unpersisted tail plus `messages` in one transaction, then deliver `messages` to
     /// memory and advance `persisted_len` over the whole span. On failure nothing is delivered.
+    /// Unstamped messages belong to the current turn.
     pub(crate) async fn persist_messages(
         &mut self,
         agent_id: &str,
         messages: &[ChatMessage],
     ) -> Result<()> {
         debug_assert!(self.persisted_len <= self.history.len());
-        let mut batch =
-            Vec::with_capacity(self.history.len() - self.persisted_len + messages.len());
+        let mut stored = messages.to_vec();
+        for message in &mut stored {
+            if message.turn_id.is_none() {
+                message.turn_id.clone_from(&self.turn_id);
+            }
+        }
+        let mut batch = Vec::with_capacity(self.history.len() - self.persisted_len + stored.len());
         batch.extend_from_slice(&self.history[self.persisted_len..]);
-        batch.extend_from_slice(messages);
+        for message in &mut batch {
+            if message.turn_id.is_none() {
+                message.turn_id.clone_from(&self.turn_id);
+            }
+        }
+        batch.extend_from_slice(&stored);
         crate::session::store()
             .batch_append(agent_id, &batch)
             .await?;
         self.persisted_len += batch.len();
-        self.take_persisted(messages.iter().cloned());
+        self.take_persisted(stored);
         self.publish_transcript();
         Ok(())
     }
@@ -595,6 +653,8 @@ impl Session {
             self.take_persisted(std::iter::once(ChatMessage {
                 role,
                 content: row.content,
+                turn_id: row.turn_id,
+                pending_job_id: row.pending_job_id,
             }));
         }
         self.persisted_len = self.history.len();
@@ -1512,6 +1572,7 @@ mod tests {
             .append_turn_message(
                 agent_id,
                 "next message",
+                None,
                 &ws,
                 &crate::Role::Worker,
                 &crate::work_unit::WorkUnit::Turn,
@@ -1640,5 +1701,167 @@ mod tests {
             "the rest of the workspace context must still render"
         );
         assert!(messages.iter().all(|m| !m.content.contains(MEMORY)));
+    }
+
+    /// A real turn stamps every row with its turn id and each message with its own pending-envelope
+    /// binding; a launch arriving on an unanswered turn continues that turn.
+    #[tokio::test]
+    async fn a_real_turn_stamps_pending_and_turn_identity() {
+        crate::util::test::init_test_stores().await;
+        let ws = crate::workspace::test_ws_named("/tmp/identity_turn", "identity_turn_ws");
+        let agent_id = "identity_turn_agent";
+        let mut session = Session::default();
+        session.init(agent_id).await.unwrap();
+        session.begin_turn();
+        session
+            .append_turn_messages(
+                agent_id,
+                &["first task", "second task"],
+                &[Some("launch_first"), Some("launch_second")],
+                &ws,
+                &crate::Role::Worker,
+                &crate::work_unit::WorkUnit::Turn,
+                "gui",
+                "tester",
+                None,
+            )
+            .await
+            .unwrap();
+        session.push_assistant("the answer".to_string());
+        session.finalize(agent_id).await.unwrap();
+        assert!(session.last_user_turn_answered());
+
+        let rows = crate::session::store().load(agent_id).await;
+        let users: Vec<_> = rows
+            .iter()
+            .filter(|row| row.role == crate::ChatRole::User)
+            .collect();
+        assert_eq!(users.len(), 2);
+        let turn = users[0].turn_id.clone().expect("the turn id");
+        assert_eq!(users[1].turn_id.as_deref(), Some(turn.as_str()));
+        assert_eq!(users[0].pending_job_id.as_deref(), Some("launch_first"));
+        assert_eq!(users[1].pending_job_id.as_deref(), Some("launch_second"));
+        let assistant = rows.last().expect("the answer row");
+        assert_eq!(assistant.turn_id.as_deref(), Some(turn.as_str()));
+        assert_eq!(
+            crate::session::store()
+                .completed_answer_for(agent_id, "launch_first")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("the answer")
+        );
+
+        let cut = "identity_turn_cut";
+        let mut session = Session::default();
+        session.init(cut).await.unwrap();
+        session.begin_turn();
+        session
+            .append_turn_message(
+                cut,
+                "cut task",
+                Some("launch_cut"),
+                &ws,
+                &crate::Role::Worker,
+                &crate::work_unit::WorkUnit::Turn,
+                "gui",
+                "tester",
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        session.finalize(cut).await.unwrap();
+        assert!(!session.last_user_turn_answered());
+        session.continue_last_turn();
+        session
+            .append_turn_message(
+                cut,
+                "next launch",
+                Some("launch_next"),
+                &ws,
+                &crate::Role::Worker,
+                &crate::work_unit::WorkUnit::Turn,
+                "gui",
+                "tester",
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        session.push_assistant("both answered".to_string());
+        session.finalize(cut).await.unwrap();
+
+        let ids = crate::session::store()
+            .pending_job_ids_in_turn(cut, "launch_cut")
+            .await
+            .unwrap();
+        assert_eq!(ids, vec!["launch_cut", "launch_next"]);
+        assert_eq!(
+            crate::session::store()
+                .completed_answer_for(cut, "launch_cut")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("both answered"),
+            "the continued turn's answer belongs to both launches"
+        );
+
+        let follow = "identity_turn_followup";
+        crate::util::test::seed_session_row_with_identity(
+            &crate::session::store().conn,
+            follow,
+            "user",
+            "cut task",
+            Some("turn_followup"),
+            Some("launch_followup"),
+        )
+        .await;
+        crate::util::test::seed_session_row_with_identity(
+            &crate::session::store().conn,
+            follow,
+            "user",
+            "[image]",
+            None,
+            None,
+        )
+        .await;
+        let mut session = Session::default();
+        session.init(follow).await.unwrap();
+        assert!(
+            !session.last_user_turn_answered(),
+            "a follow-up row with no turn id is not a turn boundary"
+        );
+        session.continue_last_turn();
+        session
+            .append_turn_message(
+                follow,
+                "next launch",
+                Some("launch_followup_next"),
+                &ws,
+                &crate::Role::Worker,
+                &crate::work_unit::WorkUnit::Turn,
+                "gui",
+                "tester",
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        session.push_assistant("followed answer".to_string());
+        session.finalize(follow).await.unwrap();
+        let ids = crate::session::store()
+            .pending_job_ids_in_turn(follow, "launch_followup")
+            .await
+            .unwrap();
+        assert_eq!(ids, vec!["launch_followup", "launch_followup_next"]);
+        assert_eq!(
+            crate::session::store()
+                .completed_answer_for(follow, "launch_followup")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("followed answer")
+        );
     }
 }

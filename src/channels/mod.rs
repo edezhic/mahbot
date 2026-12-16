@@ -109,7 +109,7 @@ pub enum Delivery {
     Unbound,
 }
 
-/// Deliver a plain text reply to every channel the account is bound to.
+/// Deliver a plain text reply to the admin on every channel the account is bound to.
 ///
 /// `Err` only when a send was attempted and every attempt failed, or the bindings' store could not
 /// be read; the error names every failure. [`Delivery::Unbound`] is not one: a notice with nowhere
@@ -117,7 +117,11 @@ pub enum Delivery {
 ///
 /// Both store and registry may be absent during boot, so a missing one is an error, not a panic. A
 /// caller running inside boot must have settled reachability itself.
-pub async fn notify_user(user_name: &str, content: impl Into<String>) -> anyhow::Result<Delivery> {
+pub async fn notify_user(content: impl Into<String>) -> anyhow::Result<Delivery> {
+    notify_user_to(crate::users::ADMIN_USER_NAME, content).await
+}
+
+async fn notify_user_to(user_name: &str, content: impl Into<String>) -> anyhow::Result<Delivery> {
     let Some(store) = crate::users::store_if_ready() else {
         anyhow::bail!("the user store is not running yet");
     };
@@ -269,13 +273,14 @@ pub async fn notify_bindings(
     )
 }
 
-/// Wait until every channel the account is bound to can deliver, then send; `false` only when
+/// Wait until every channel the admin is bound to can deliver, then send; `false` only when
 /// shutdown ended the wait — the caller sends nothing and keeps its place.
 ///
 /// An unregistered transport is waited for as long as it takes. A registered but not-ready channel
 /// is waited for at most [`USER_DELIVERY_NOT_READY_LIMIT`]; a binding that cannot become
 /// deliverable is not waited for.
-pub async fn wait_for_user_delivery(user_name: &str) -> bool {
+pub async fn wait_for_user_delivery() -> bool {
+    let user_name = crate::users::ADMIN_USER_NAME;
     let mut wait = USER_DELIVERY_WAIT_FIRST;
     let mut not_ready_until = None;
     let mut read_failure_reported = false;
@@ -817,7 +822,7 @@ mod tests {
         crate::util::test::init_test_stores().await;
         CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
         assert_eq!(
-            notify_user(UNBOUND_ACCOUNT, "a notice").await.unwrap(),
+            notify_user_to(UNBOUND_ACCOUNT, "a notice").await.unwrap(),
             Delivery::Unbound
         );
     }
@@ -846,7 +851,7 @@ mod tests {
         registry.register(Arc::new(ReadyChannel { delivers: false }));
 
         assert_eq!(
-            notify_user(HALF_DELIVERED_ACCOUNT, "a notice")
+            notify_user_to(HALF_DELIVERED_ACCOUNT, "a notice")
                 .await
                 .unwrap(),
             Delivery::Delivered

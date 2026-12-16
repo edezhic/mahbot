@@ -41,9 +41,8 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
     if guard_job_phase(&ticket.id, TicketPhase::Analysis, &job_id).await {
         return;
     }
-    // Analysis has no slot: it always runs the shipped analyst, and a folder another editor holds
-    // is no reason to wait — reading never holds it.
-    let Some(staffed) = super::fixed_staffing(&ws, &ticket.id, TicketPhase::Analysis) else {
+    // Analysis has no slot: it always runs the shipped analyst.
+    let Some(staffed) = super::fixed_staffing(TicketPhase::Analysis) else {
         return;
     };
     dispatch_backlog_analysts(ticket, ws, &job_id, &staffed).await;
@@ -191,9 +190,6 @@ pub(crate) fn apply_blocker_verification(
 /// Marker `format_blocker_list` emits before the numbered entries: the resume parser anchors on
 /// THIS line, so edits to `analyze/blocker_verification.md` cannot break crash-resume.
 const BLOCKER_LIST_MARKER: &str = "Blocker list:";
-
-/// Legacy prompt lead-in from tasks baked before [`BLOCKER_LIST_MARKER`].
-const LEGACY_BLOCKER_LIST_MARKER: &str = "matching index.";
 
 fn format_blocker_list(entries: &[EscalationEntry]) -> String {
     let mut out = format!("{BLOCKER_LIST_MARKER}\n");
@@ -368,21 +364,14 @@ fn escalation_groups(
 }
 
 /// Parse the numbered blocker list baked into a stored escalation slot's task, anchored on
-/// [`BLOCKER_LIST_MARKER`] with the legacy lead-in as a fallback. The marker is code-owned and
-/// co-located with its generator, so a prompt-asset edit cannot silently break crash-resume.
+/// [`BLOCKER_LIST_MARKER`]. The marker is code-owned and co-located with its generator, so a
+/// prompt-asset edit cannot silently break crash-resume.
 fn parse_escalation_entries(task: &str) -> Vec<EscalationEntry> {
-    let anchor = task
-        .find(BLOCKER_LIST_MARKER)
-        .map(|p| (p, BLOCKER_LIST_MARKER.len()))
-        .or_else(|| {
-            task.find(LEGACY_BLOCKER_LIST_MARKER)
-                .map(|p| (p, LEGACY_BLOCKER_LIST_MARKER.len()))
-        });
-    let Some((start, marker_len)) = anchor else {
+    let Some(start) = task.find(BLOCKER_LIST_MARKER) else {
         return Vec::new();
     };
     let mut entries = Vec::new();
-    for line in task[start + marker_len..].lines() {
+    for line in task[start + BLOCKER_LIST_MARKER.len()..].lines() {
         let Some(text) = split_numbered(line.trim()) else {
             continue;
         };
@@ -856,10 +845,10 @@ async fn process_analyst_verdicts(
 mod tests {
     use super::*;
 
-    /// Pins the [`parse_escalation_entries`] dual-anchor contract: both anchors recover the full
-    /// per-entry text, and a task with neither yields an empty list (fail-open).
+    /// Pins the [`parse_escalation_entries`] marker contract: the anchor recovers the full
+    /// per-entry text, and a task without it yields an empty list (fail-open).
     #[test]
-    fn parse_escalation_entries_recover_marker_and_legacy_anchor() {
+    fn parse_escalation_entries_recovers_the_marker() {
         let current = "report the outcome for each blocker using the matching index.\n\n\
                        Blocker list:\n\
                        0. Score-less verdict model: the shared type is unspecified\n\
@@ -873,16 +862,6 @@ mod tests {
         assert_eq!(
             entries[1].text,
             "Crash-resume reconciliation: the divergence is inconsistent"
-        );
-
-        let legacy = "report the outcome for each blocker using the matching index.\n\n\
-                      0. Score-less verdict model: the shared type is unspecified\n\
-                      1. Crash-resume reconciliation: the divergence is inconsistent";
-        let entries = parse_escalation_entries(legacy);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(
-            entries[0].text,
-            "Score-less verdict model: the shared type is unspecified"
         );
 
         assert!(parse_escalation_entries("no blocker list anywhere").is_empty());

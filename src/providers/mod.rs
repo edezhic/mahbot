@@ -149,7 +149,7 @@ fn build_provider(config: &crate::config::ConfigData) -> Arc<dyn Provider> {
     // A persisted custom endpoint uses its own key; the OpenRouter key is never sent to it.
     let endpoint = crate::config::effective_chat_endpoint(config);
     let credential = crate::config::chat_credential(config);
-    create_provider(credential.as_deref(), Some(&endpoint)).into()
+    create_provider(credential.as_deref(), &endpoint).into()
 }
 
 /// Non-blocking by design: the global is swapped in BEFORE the warmup round-trip, so boot never
@@ -177,7 +177,7 @@ pub(crate) async fn warmup_provider_from_config(
     // The effective endpoint (a persisted custom value is honored) and the credential it would use.
     let endpoint = crate::config::effective_chat_endpoint(config);
     let credential = crate::config::chat_credential(config);
-    let provider = create_provider(credential.as_deref(), Some(&endpoint));
+    let provider = create_provider(credential.as_deref(), &endpoint);
     provider.warmup().await?;
     Ok(())
 }
@@ -265,12 +265,11 @@ pub(crate) fn snapshot_provider_for_test() -> Option<Arc<dyn Provider>> {
 /// Identity headers (`X-Title`, `HTTP-Referrer`) are sent unconditionally (most providers ignore
 /// them). The display name follows the endpoint — "Custom endpoint" off the default — so
 /// custom-endpoint errors never falsely say "OpenRouter".
-pub(crate) fn create_provider(api_key: Option<&str>, endpoint: Option<&str>) -> Box<dyn Provider> {
+pub(crate) fn create_provider(api_key: Option<&str>, endpoint: &str) -> Box<dyn Provider> {
     let key_owned = api_key.and_then(trimmed_or_none);
     let resolved_key = key_owned.as_deref();
-    let base_url = endpoint
-        .and_then(trimmed_or_none)
-        .unwrap_or(crate::config::DEFAULT_PROVIDER_ENDPOINT.to_string());
+    let base_url = trimmed_or_none(endpoint)
+        .unwrap_or_else(|| crate::config::DEFAULT_PROVIDER_ENDPOINT.to_string());
 
     let mut headers = std::collections::HashMap::new();
     headers.insert("X-Title".to_string(), "MahBot".to_string());

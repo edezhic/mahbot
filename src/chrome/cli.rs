@@ -166,7 +166,6 @@ async fn probe_session_liveness(session: &str) -> Liveness {
         &["get", "url"],
         Some(session),
         StepClocks::probe(SESSION_PROBE_TIMEOUT),
-        None,
     )
     .await
     {
@@ -932,7 +931,7 @@ fn parse_open(
     allowed: &[&CliFlag],
 ) -> Result<Invocation, String> {
     let (positionals, flags) = parse_flags(rest, allowed)?;
-    let url = take_positional(&positionals, 0, "url")?;
+    let url = take_positional(&positionals, "url")?;
     reject_extra_positionals(&positionals, 1)?;
     Ok(Invocation {
         action: Action::Open {
@@ -951,7 +950,7 @@ fn parse_count(
     allowed: &[&CliFlag],
 ) -> Result<Invocation, String> {
     let (positionals, flags) = parse_flags(rest, allowed)?;
-    let selector = take_positional(&positionals, 0, "selector")?;
+    let selector = take_positional(&positionals, "selector")?;
     reject_extra_positionals(&positionals, 1)?;
     Ok(Invocation {
         action: Action::Count {
@@ -1114,7 +1113,7 @@ fn parse_eval(
     allowed: &[&CliFlag],
 ) -> Result<Invocation, String> {
     let (positionals, flags) = parse_flags(rest, allowed)?;
-    let js = take_positional(&positionals, 0, "js")?;
+    let js = take_positional(&positionals, "js")?;
     reject_extra_positionals(&positionals, 1)?;
     Ok(Invocation {
         action: Action::Eval {
@@ -1154,7 +1153,7 @@ fn parse_click(
     allowed: &[&CliFlag],
 ) -> Result<Invocation, String> {
     let (positionals, flags) = parse_flags(rest, allowed)?;
-    let selector = take_positional(&positionals, 0, "selector")?;
+    let selector = take_positional(&positionals, "selector")?;
     reject_extra_positionals(&positionals, 1)?;
     Ok(Invocation {
         action: Action::Click {
@@ -1311,7 +1310,7 @@ fn parse_session(rest: &[String], allowed: &[&CliFlag]) -> Result<Invocation, St
     let (positionals, flags) = parse_flags(&rest[1..], &accepted)?;
     let action = match sub {
         "stop" => {
-            let name = take_positional(&positionals, 0, "name")?;
+            let name = take_positional(&positionals, "name")?;
             validate_session_name(&name)?;
             reject_extra_positionals(&positionals, 1)?;
             Action::SessionStop {
@@ -1320,7 +1319,7 @@ fn parse_session(rest: &[String], allowed: &[&CliFlag]) -> Result<Invocation, St
             }
         }
         "status" => {
-            let name = take_positional(&positionals, 0, "name")?;
+            let name = take_positional(&positionals, "name")?;
             validate_session_name(&name)?;
             reject_extra_positionals(&positionals, 1)?;
             Action::SessionStatus { name }
@@ -1336,9 +1335,9 @@ fn parse_session(rest: &[String], allowed: &[&CliFlag]) -> Result<Invocation, St
     })
 }
 
-fn take_positional(positionals: &[String], idx: usize, name: &str) -> Result<String, String> {
+fn take_positional(positionals: &[String], name: &str) -> Result<String, String> {
     positionals
-        .get(idx)
+        .first()
         .cloned()
         .ok_or_else(|| format!("missing positional: {name}"))
 }
@@ -1939,17 +1938,16 @@ impl StepClocks {
 }
 
 /// Run one product-internal chrome-use step under `clocks` and classify its output: a probe, a
-/// settle, a capture or a recovery read. `session` scopes the call, `None` leaving it unscoped;
-/// `input` pipes a stdin payload. It never opens an unfocused window for the pinned profile —
-/// only the caller's own action may ([`spawn_action_step`]).
+/// settle, a capture or a recovery read. `session` scopes the call, `None` leaving it unscoped.
+/// It never opens an unfocused window for the pinned profile — only the caller's own action may
+/// ([`spawn_action_step`]).
 async fn spawn_step(
     path: &Path,
     args: &[&str],
     session: Option<&str>,
     clocks: StepClocks,
-    input: Option<&[u8]>,
 ) -> StepOutcome {
-    spawn_step_kind(path, args, session, clocks, ProfileWindow::Internal, input).await
+    spawn_step_kind(path, args, session, clocks, ProfileWindow::Internal, None).await
 }
 
 /// Run one chrome-use step that IS the caller's own action, so a named profile connected without a
@@ -1957,11 +1955,19 @@ async fn spawn_step(
 async fn spawn_action_step(
     path: &Path,
     args: &[&str],
-    session: Option<&str>,
+    session: &str,
     clocks: StepClocks,
     input: Option<&[u8]>,
 ) -> StepOutcome {
-    spawn_step_kind(path, args, session, clocks, ProfileWindow::Caller, input).await
+    spawn_step_kind(
+        path,
+        args,
+        Some(session),
+        clocks,
+        ProfileWindow::Caller,
+        input,
+    )
+    .await
 }
 
 /// The one spawn funnel; the forms differ only in whether the extension may open a window.
@@ -2321,8 +2327,7 @@ async fn open(
     let total = timeout + KILL_SLACK;
     // The operation's own step: neither `timeout` nor `total` bounds the NAVIGATION.
     let operation = StepClocks::operation();
-    let resp = match spawn_action_step(&path, &["open", url], Some(session), operation, None).await
-    {
+    let resp = match spawn_action_step(&path, &["open", url], session, operation, None).await {
         Ok(resp) => resp,
         Err(f) => return f.envelope("open", json!({ "url": url }), operation),
     };
@@ -2352,7 +2357,6 @@ async fn open(
             &["eval", ERROR_PAGE_PROBE_JS],
             Some(session),
             StepClocks::bounded(CHROME_USE_DECLARED_BUDGET, probe_budget),
-            None,
         )
         .await
         && let Some(ErrorPageProbe {
@@ -2404,7 +2408,7 @@ async fn open(
         let wait_clocks = StepClocks::forwarded(wait_budget);
         let wargs = wait_args(&target, wait_budget.as_millis());
         let refs: Vec<&str> = wargs.iter().map(String::as_str).collect();
-        let waited = spawn_step(&path, &refs, Some(session), wait_clocks, None).await;
+        let waited = spawn_step(&path, &refs, Some(session), wait_clocks).await;
         // The page is open regardless, so content rides on failure envelopes too.
         let content =
             capture_open_content(&path, session, total.saturating_sub(started.elapsed())).await;
@@ -2447,7 +2451,6 @@ async fn open(
             &["wait", "--load", "networkidle"],
             Some(session),
             StepClocks::bounded(budget, budget),
-            None,
         )
         .await;
     }
@@ -2471,7 +2474,6 @@ async fn capture_open_content(path: &Path, session: &str, budget: Duration) -> O
         &["snapshot", "-c"],
         Some(session),
         StepClocks::bounded(CHROME_USE_DECLARED_BUDGET, budget),
-        None,
     )
     .await
     .ok()?;
@@ -2497,7 +2499,7 @@ async fn count_via_eval(
     let js = count_eval_js(selector);
     let args = ["eval".to_string(), js];
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let resp = spawn_action_step(path, &refs, Some(session), clocks, None).await?;
+    let resp = spawn_action_step(path, &refs, session, clocks, None).await?;
     eval_count(&resp).ok_or(StepFailure {
         kind: OutKind::Error,
         message: "count eval returned a non-numeric result".to_string(),
@@ -2535,7 +2537,7 @@ async fn wait(target: &WaitTarget, timeout: Duration, session: &str) -> OutEnvel
     let clocks = StepClocks::forwarded(timeout);
     let args = wait_args(target, timeout.as_millis());
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match spawn_action_step(&path, &refs, Some(session), clocks, None).await {
+    match spawn_action_step(&path, &refs, session, clocks, None).await {
         Ok(_) => out_env(
             "wait",
             true,
@@ -2585,7 +2587,7 @@ async fn expect(cond: &ExpectCond, timeout: Duration, session: &str) -> OutEnvel
     let clocks = StepClocks::forwarded(timeout);
     let args = expect_args(cond, timeout.as_millis());
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match spawn_action_step(&path, &refs, Some(session), clocks, None).await {
+    match spawn_action_step(&path, &refs, session, clocks, None).await {
         Ok(resp) => match resp.data.as_ref().and_then(expect_outcome) {
             Some(outcome) => expect_envelope(&condition, outcome),
             None => out_env(
@@ -2609,7 +2611,7 @@ async fn eval(js: &str, bound: Option<Duration>, session: &str) -> OutEnvelope {
         Err(e) => return e,
     };
     let clocks = StepClocks::tool_clock(bound);
-    match spawn_action_step(&path, &["eval", js], Some(session), clocks, None).await {
+    match spawn_action_step(&path, &["eval", js], session, clocks, None).await {
         Ok(resp) => {
             let result = eval_result(&resp).cloned().unwrap_or(Value::Null);
             out_env("eval", true, OutKind::Ok, json!({ "result": result }))
@@ -2681,7 +2683,7 @@ async fn extract(
         schema_file.to_string(),
     ];
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match spawn_action_step(&path, &refs, Some(session), clocks, None).await {
+    match spawn_action_step(&path, &refs, session, clocks, None).await {
         Ok(resp) => out_env(
             "extract",
             true,
@@ -2709,7 +2711,7 @@ async fn click(
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let clocks = StepClocks::tool_clock(bound);
-    match spawn_action_step(&path, &refs, Some(session), clocks, None).await {
+    match spawn_action_step(&path, &refs, session, clocks, None).await {
         Ok(resp) => {
             // A page the click opens is named in the reply, which is why the id rides back.
             let opened = resp
@@ -2813,7 +2815,7 @@ async fn fill(
     };
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let clocks = StepClocks::tool_clock(bound);
-    match spawn_action_step(&path, &refs, Some(session), clocks, input.as_deref()).await {
+    match spawn_action_step(&path, &refs, session, clocks, input.as_deref()).await {
         Ok(resp) => text_input_ok_envelope(action, &Value::Object(base.clone()), resp),
         Err(f) => f.envelope(action, Value::Object(base), clocks),
     }
@@ -2841,7 +2843,7 @@ async fn r#type(
     argv.extend(text_value_argv(text));
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let clocks = StepClocks::tool_clock(bound);
-    match spawn_action_step(&path, &refs, Some(session), clocks, None).await {
+    match spawn_action_step(&path, &refs, session, clocks, None).await {
         Ok(resp) => text_input_ok_envelope(action, &Value::Object(base.clone()), resp),
         Err(f) => f.envelope(action, Value::Object(base), clocks),
     }
@@ -2878,7 +2880,7 @@ async fn press(
     }
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let clocks = StepClocks::tool_clock(bound);
-    match spawn_action_step(&path, &refs, Some(session), clocks, None).await {
+    match spawn_action_step(&path, &refs, session, clocks, None).await {
         Ok(resp) => text_input_ok_envelope(action, &Value::Object(base.clone()), resp),
         Err(f) => f.envelope(action, Value::Object(base), clocks),
     }
@@ -2986,7 +2988,7 @@ async fn upload(
     let argv = crate::chrome::files::upload_argv(selector, &resolved);
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let clocks = StepClocks::tool_clock(bound);
-    match spawn_action_step(&path, &refs, Some(session), clocks, None).await {
+    match spawn_action_step(&path, &refs, session, clocks, None).await {
         Ok(resp) => upload_ok_envelope(selector, files, &resolved, &resp, unchecked),
         Err(f) => {
             let note = if f.kind == OutKind::Timeout {
@@ -3017,7 +3019,6 @@ async fn probe_one_file_target(
         &["eval", &probe],
         Some(session),
         StepClocks::probe(DEFAULT_STEP_TIMEOUT),
-        None,
     )
     .await
     else {
@@ -3087,7 +3088,7 @@ async fn screenshot(output_dir: Option<&str>, session: &str) -> OutEnvelope {
     match spawn_action_step(
         &path,
         &["screenshot", written.as_str()],
-        Some(session),
+        session,
         clocks,
         None,
     )
@@ -3150,7 +3151,7 @@ async fn session_stop(name: &str, force: bool) -> OutEnvelope {
     // A product probe ([`StepClocks::probe`]), not agent work: bounded by the shared
     // [`SESSION_STOP_TIMEOUT`] with the relay self-heal suppressed.
     let clocks = StepClocks::probe(SESSION_STOP_TIMEOUT);
-    match spawn_step(&path, &["session", "stop", &target], None, clocks, None).await {
+    match spawn_step(&path, &["session", "stop", &target], None, clocks).await {
         Ok(_) => {
             // The mark holds only until an explicit stop.
             cli_sessions::forget(&target);
@@ -3169,7 +3170,6 @@ async fn session_running(path: &std::path::Path, name: &str) -> bool {
         &["session", "list"],
         None,
         StepClocks::probe(SESSION_LIST_TIMEOUT),
-        None,
     )
     .await
     {
@@ -3216,7 +3216,7 @@ async fn session_status(name: &str) -> OutEnvelope {
     }
     // Both steps are the product's own probes ([`StepClocks::probe`]).
     let enumerate = StepClocks::probe(SESSION_LIST_TIMEOUT);
-    let list = match spawn_step(&path, &["session", "list"], None, enumerate, None).await {
+    let list = match spawn_step(&path, &["session", "list"], None, enumerate).await {
         Ok(resp) => resp,
         Err(f) => {
             return f.envelope(
@@ -3235,7 +3235,7 @@ async fn session_status(name: &str) -> OutEnvelope {
         );
     }
     let probe = StepClocks::probe(SESSION_PROBE_TIMEOUT);
-    match spawn_step(&path, &["get", "url"], Some(&target), probe, None).await {
+    match spawn_step(&path, &["get", "url"], Some(&target), probe).await {
         Ok(resp) => {
             let url = resp
                 .data

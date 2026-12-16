@@ -15,7 +15,6 @@ use serde_json::json;
 
 use crate::Workspace;
 use crate::guest_report::{DAILY_REPORT_CAP, Filed, MAX_REPORT_CHARS, MIN_REPORT_CHARS};
-use crate::prompt::load_prompt;
 use crate::tools::Tool;
 
 pub(crate) struct ReportGapTool;
@@ -37,10 +36,6 @@ const NO_IDENTITY: &str =
 impl Tool for ReportGapTool {
     fn name(&self) -> &'static str {
         "report_gap"
-    }
-
-    fn description(&self) -> String {
-        crate::tools::tool_reference::standing(self.name(), &load_prompt("tool/report_gap.md"))
     }
 
     fn parameters_schema(&self) -> serde_json::Value {

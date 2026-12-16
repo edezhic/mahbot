@@ -9,9 +9,11 @@
 //! stays the caller's own workspace name (`jobs.workspace_name`), so the result lands in the
 //! conversation that asked.
 //!
-//! A worker round additionally refuses a managed workspace, anything inside one, the filesystem
-//! root and the product's own data directory: a ticket-less worker must never write into a tree
-//! whose workspace pipeline owns it. Guardrails, not a security boundary — the shell is unchanged.
+//! A round refuses a managed workspace and anything inside one: a managed workspace is entered from
+//! outside only through its Manager. A pipeline stage's own dispatch — a worker's or a quick
+//! research round's — may name the workspace it works a ticket of, or a directory inside it. It
+//! also refuses the filesystem root and the product's own data directory. Guardrails, not a security
+//! boundary — the shell is unchanged.
 //!
 //! A chain step that names no folder inherits the nearest earlier step's, with the refusals
 //! addressed to that step: the folder was never written there.
@@ -26,7 +28,7 @@ use std::path::{Path, PathBuf};
 pub(crate) enum DelegationKind {
     /// The read-only analyst round.
     Analyze,
-    /// Refuses managed workspaces, and anything inside one.
+    /// A worker dispatch.
     Worker,
 }
 
@@ -102,12 +104,18 @@ fn refuse_not_managed(raw: &str) -> anyhow::Error {
     )
 }
 
-pub(crate) async fn resolve(kind: DelegationKind, args: &Value) -> Result<Option<Workspace>> {
+pub(crate) async fn resolve(
+    kind: DelegationKind,
+    args: &Value,
+    allow_managed: Option<&Workspace>,
+) -> Result<Option<Workspace>> {
     let raw = super::get_opt_str_strict(args, "place")?.map(str::trim);
     let Some(raw) = raw.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    resolve_place(kind, raw, Provenance::Named).await.map(Some)
+    resolve_place(kind, raw, Provenance::Named, allow_managed)
+        .await
+        .map(Some)
 }
 
 /// A folder handed on by name becomes the directory it names first, so one folder spelled either
@@ -120,48 +128,44 @@ pub(crate) async fn resolve_inherited(
     let Some(workspace) = crate::users::resolve_workspace(address).await? else {
         return Err(refuse_missing(address).say(provenance));
     };
-    resolve_place(DelegationKind::Worker, &workspace.path, provenance).await
+    resolve_place(DelegationKind::Worker, &workspace.path, provenance, None).await
 }
 
 async fn resolve_place(
     kind: DelegationKind,
     raw: &str,
     provenance: Provenance<'_>,
+    allow_managed: Option<&Workspace>,
 ) -> Result<Workspace> {
     let expanded = crate::util::expand_tilde(raw);
     if !expanded.is_absolute() {
         let Some(ws) = crate::workspace::get_by_name(raw).await? else {
             return Err(refuse_unresolvable(kind, raw));
         };
-        if kind == DelegationKind::Worker {
-            return Err(refuse_managed_workspace(raw, &ws.name).say(provenance));
+        if crate::launch::within_allowed(allow_managed, &ws.name) {
+            return Ok(ws);
         }
-        return Ok(ws);
+        return Err(refuse_managed_workspace(raw, &ws.name).say(provenance));
     }
 
     let dir = canonical_dir(raw, &expanded, provenance)?;
     let managed = stored_workspaces().await?;
-    let exact = managed_at(&managed, &dir);
-    if kind == DelegationKind::Worker {
-        if let Some(ws) = exact {
-            return Err(refuse_managed_workspace(raw, &ws.name).say(provenance));
+    if let Some(ws) = managed_at(&managed, &dir) {
+        if crate::launch::within_allowed(allow_managed, &ws.name) {
+            return Ok(ws);
         }
-        if let Some(ws) = managed
-            .iter()
-            .find(|ws| crate::util::is_within(&dir, ws.as_path()))
-        {
-            return Err(refuse_inside(raw, &ws.name).say(provenance));
-        }
-        if let Some(root) = data_dir(&dir) {
-            return Err(refuse_data_dir(raw, &root).say(provenance));
-        }
-        return Ok(dir_workspace(&dir));
+        return Err(refuse_managed_workspace(raw, &ws.name).say(provenance));
     }
-    // The analyst may be pointed at a managed workspace, and then carries its context.
-    match exact {
-        Some(ws) => Ok(ws),
-        None => Ok(dir_workspace(&dir)),
+    if let Some(ws) = crate::launch::containing_managed(&managed, &dir) {
+        if crate::launch::within_allowed(allow_managed, &ws.name) {
+            return Ok(dir_workspace(&dir));
+        }
+        return Err(refuse_inside(raw, &ws.name).say(provenance));
     }
+    if let Some(root) = data_dir(&dir) {
+        return Err(refuse_data_dir(raw, &root).say(provenance));
+    }
+    Ok(dir_workspace(&dir))
 }
 
 pub(crate) async fn workspace_at_dir(dir: &str) -> Result<Workspace> {
@@ -299,7 +303,7 @@ fn refuse_unresolvable(kind: DelegationKind, raw: &str) -> anyhow::Error {
     }
 }
 
-const THROUGH_THE_BOARD: &str = "work in a managed workspace goes through that workspace's board \
+pub(crate) const THROUGH_THE_BOARD: &str = "work in a managed workspace goes through that workspace's board \
      and its Manager, never through this tool; pass an absolute path to a directory outside the \
      managed workspaces";
 
@@ -352,20 +356,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let canonical = canon(dir.path());
 
-        let not_managed = resolve(DelegationKind::Analyze, &json!({ "place": "no_such_ws" }))
-            .await
-            .expect_err("a name that is not a managed workspace")
-            .to_string();
+        let not_managed = resolve(
+            DelegationKind::Analyze,
+            &json!({ "place": "no_such_ws" }),
+            None,
+        )
+        .await
+        .expect_err("a name that is not a managed workspace")
+        .to_string();
         assert!(not_managed.starts_with("usage:"), "{not_managed}");
         assert!(
             not_managed.contains("not a managed workspace"),
             "{not_managed}"
         );
 
-        let worker_not_managed = resolve(DelegationKind::Worker, &json!({ "place": "no_such_ws" }))
-            .await
-            .expect_err("a workspace name that is not managed, for the worker")
-            .to_string();
+        let worker_not_managed = resolve(
+            DelegationKind::Worker,
+            &json!({ "place": "no_such_ws" }),
+            None,
+        )
+        .await
+        .expect_err("a workspace name that is not managed, for the worker")
+        .to_string();
         assert!(
             worker_not_managed.starts_with("usage:"),
             "{worker_not_managed}"
@@ -379,10 +391,14 @@ mod tests {
             "the worker's hint must not offer the managed-name form: {worker_not_managed}"
         );
 
-        let relative = resolve(DelegationKind::Analyze, &json!({ "place": "sub/dir" }))
-            .await
-            .expect_err("relative value")
-            .to_string();
+        let relative = resolve(
+            DelegationKind::Analyze,
+            &json!({ "place": "sub/dir" }),
+            None,
+        )
+        .await
+        .expect_err("relative value")
+        .to_string();
         assert!(relative.starts_with("usage:"), "{relative}");
         assert!(relative.contains("not an absolute path"), "{relative}");
 
@@ -390,6 +406,7 @@ mod tests {
         let missing = resolve(
             DelegationKind::Worker,
             &json!({ "place": missing_path.to_str().unwrap() }),
+            None,
         )
         .await
         .expect_err("missing absolute path")
@@ -409,6 +426,7 @@ mod tests {
         let file_err = resolve(
             DelegationKind::Worker,
             &json!({ "place": file.to_str().unwrap() }),
+            None,
         )
         .await
         .expect_err("a file place")
@@ -423,7 +441,7 @@ mod tests {
             "and neither does this one"
         );
 
-        let non_string = resolve(DelegationKind::Analyze, &json!({ "place": 5 }))
+        let non_string = resolve(DelegationKind::Analyze, &json!({ "place": 5 }), None)
             .await
             .expect_err("a non-string place")
             .to_string();
@@ -439,6 +457,7 @@ mod tests {
         let err = resolve(
             DelegationKind::Worker,
             &json!({ "place": probe.to_str().unwrap() }),
+            None,
         )
         .await
         .expect_err("the data directory is refused for the worker")
@@ -451,6 +470,7 @@ mod tests {
         let err = resolve(
             DelegationKind::Worker,
             &json!({ "place": container.to_str().unwrap() }),
+            None,
         )
         .await
         .expect_err("the userspaces container itself is refused for the worker")
@@ -463,11 +483,94 @@ mod tests {
         let ws = resolve(
             DelegationKind::Worker,
             &json!({ "place": personal.to_str().unwrap() }),
+            None,
         )
         .await
         .expect("a personal workspace directory is allowed")
         .expect("a target is present");
         assert!(ws.name.starts_with("dir-"), "got {}", ws.name);
+    }
+
+    #[tokio::test]
+    async fn managed_workspace_subdirectories_follow_the_containment_rule() {
+        init_management_test_stores().await;
+        let project = tempfile::tempdir().unwrap();
+        let canonical = canon(project.path());
+        let stored = add_managed_workspace(&canonical, "ws_subdir_containment").await;
+        let allowed = crate::workspace::get_by_name("ws_subdir_containment")
+            .await
+            .unwrap()
+            .expect("the managed workspace is stored");
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_canonical = canon(other_dir.path());
+        add_managed_workspace(&other_canonical, "ws_subdir_other").await;
+        let other_nested = other_canonical.join("inner");
+        std::fs::create_dir(&other_nested).unwrap();
+        let nested = canonical.join("inner");
+        std::fs::create_dir(&nested).unwrap();
+        let nested_str = nested.to_string_lossy().into_owned();
+        // A managed workspace nested inside the allowed one is still its own policy, not the
+        // outer workspace's.
+        let child_managed = canonical.join("managed_child");
+        std::fs::create_dir(&child_managed).unwrap();
+        add_managed_workspace(&child_managed, "ws_subdir_nested_child").await;
+        let child_nested = child_managed.join("inner");
+        std::fs::create_dir(&child_nested).unwrap();
+
+        for kind in [DelegationKind::Analyze, DelegationKind::Worker] {
+            let err = resolve(kind, &json!({ "place": stored }), None)
+                .await
+                .expect_err("a managed workspace is refused without an allowance")
+                .to_string();
+            assert!(err.contains("is the managed workspace"), "{kind:?}: {err}");
+            assert!(err.contains("Manager"), "{kind:?}: {err}");
+
+            let err = resolve(kind, &json!({ "place": nested_str }), None)
+                .await
+                .expect_err("a directory inside a managed workspace is refused")
+                .to_string();
+            assert!(
+                err.contains("is inside the managed workspace \"ws_subdir_containment\""),
+                "{kind:?}: {err}"
+            );
+
+            let named = resolve(
+                kind,
+                &json!({ "place": "ws_subdir_containment" }),
+                Some(&allowed),
+            )
+            .await
+            .expect("a pipeline stage may name its own managed workspace")
+            .expect("a place is present");
+            assert_eq!(named.name, allowed.name, "{kind:?}");
+
+            let inside = resolve(kind, &json!({ "place": nested_str }), Some(&allowed))
+                .await
+                .expect("a pipeline stage may work in a directory inside its own workspace")
+                .expect("a place is present");
+            assert!(inside.name.starts_with("dir-"), "{kind:?}: {}", inside.name);
+            assert_eq!(inside.path, nested_str, "{kind:?}");
+
+            let err = resolve(
+                kind,
+                &json!({ "place": other_nested.to_string_lossy() }),
+                Some(&allowed),
+            )
+            .await
+            .expect_err("another managed workspace's directory stays refused")
+            .to_string();
+            assert!(err.contains("ws_subdir_other"), "{kind:?}: {err}");
+
+            let err = resolve(
+                kind,
+                &json!({ "place": child_nested.to_string_lossy() }),
+                Some(&allowed),
+            )
+            .await
+            .expect_err("a managed workspace nested inside the allowed one stays refused")
+            .to_string();
+            assert!(err.contains("ws_subdir_nested_child"), "{kind:?}: {err}");
+        }
     }
 
     fn inherited() -> Provenance<'static> {

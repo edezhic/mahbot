@@ -13,31 +13,22 @@ use ignore::WalkBuilder;
 use serde_json::json;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 const DEFAULT_MAX_RESULTS: usize = 50;
 const MAX_RESULTS_LIMIT: usize = 500;
 /// Matches collected before the display cap applies: enough to say how much a cut answer skipped.
 const COLLECT_CAP: usize = 5_000;
 
-/// Argument aliases for `"query"`, in priority order (the first present wins);
-/// [`normalize_search_args`] rewrites the first one into `"query"`.
-pub(crate) const QUERY_ALIAS_KEYS: &[&str] = &["pattern", "search", "search_term", "grep_search"];
-
-/// Valid parameter keys, for unknown-parameter detection; a new alias propagates via [`LazyLock`].
-static KNOWN_KEYS: LazyLock<Vec<&str>> = LazyLock::new(|| {
-    let mut keys = vec![
-        "mode",
-        "query",
-        "case_sensitive",
-        "max_results",
-        "context_lines",
-        "path",
-        "ext",
-    ];
-    keys.extend_from_slice(QUERY_ALIAS_KEYS);
-    keys
-});
+/// Valid parameter keys, for unknown-parameter detection.
+const KNOWN_KEYS: &[&str] = &[
+    "mode",
+    "query",
+    "case_sensitive",
+    "max_results",
+    "context_lines",
+    "path",
+    "ext",
+];
 
 /// The two modes; anything else is a usage error rather than a silent fallback.
 #[derive(Debug)]
@@ -54,22 +45,6 @@ impl Mode {
             other => anyhow::bail!(
                 "usage: unknown mode '{other}'. Allowed values: 'fuzzy' (default), 'exact'."
             ),
-        }
-    }
-}
-
-/// Repair the common agent mistake of naming the query after something else.
-fn normalize_search_args(args: &mut serde_json::Value) {
-    let Some(obj) = args.as_object_mut() else {
-        return;
-    };
-    if obj.contains_key("query") {
-        return;
-    }
-    for alias in QUERY_ALIAS_KEYS {
-        if let Some(value) = obj.remove(*alias) {
-            obj.insert("query".to_string(), value);
-            break;
         }
     }
 }
@@ -601,7 +576,7 @@ fn render_hits(files: &[FileHits]) -> String {
 /// The one missing-query error, naming the parameter and the filters that can stand alone.
 fn missing_query() -> anyhow::Error {
     anyhow::anyhow!(
-        "usage: missing required field 'query' (not 'pattern' or 'search'). \
+        "usage: missing required field 'query'. \
          For 'fuzzy' it may be omitted when 'path'/'ext' alone are enough, \
          e.g. {{\"query\": \"my_search\", \"path\": \"src\", \"ext\": \"rs\"}}."
     )
@@ -650,15 +625,10 @@ impl Tool for SearchTool {
         )
     }
 
-    fn side_effects(&self, _args: &serde_json::Value) -> bool {
-        // The lazy git-init is idempotent and read-only, so search stays groupable.
-        false
-    }
-
     async fn execute(
         &self,
         ws: &crate::Workspace,
-        mut args: serde_json::Value,
+        args: serde_json::Value,
     ) -> anyhow::Result<String> {
         // Personal workspaces have no `workspaces` row and may lack a git repo, though a repo
         // ensures dot-prefixed content is indexed.
@@ -670,8 +640,6 @@ impl Tool for SearchTool {
                 .report_personal_workspace_failure(user, &e)
                 .await;
         }
-
-        normalize_search_args(&mut args);
 
         let mode = Mode::parse(super::get_opt_str(&args, "mode"))?;
         let case_sensitive = super::get_bool(&args, "case_sensitive", true)?;
@@ -685,7 +653,7 @@ impl Tool for SearchTool {
             );
         }
 
-        // Schema keys and aliases valid in args; any other top-level key is an agent mistake.
+        // Schema keys valid in args; any other top-level key is an agent mistake.
         let unknown_keys: Vec<&str> = args
             .as_object()
             .map(|obj| {
@@ -766,24 +734,6 @@ mod tests {
         let err = Mode::parse(Some("grep")).unwrap_err().to_string();
         assert!(err.starts_with("usage: "), "got: {err}");
         assert!(err.contains("'fuzzy'"), "got: {err}");
-    }
-
-    #[test]
-    fn normalize_search_args_rewrites_the_first_alias() {
-        let mut args = json!({"pattern": "struct Foo"});
-        normalize_search_args(&mut args);
-        assert_eq!(args["query"], "struct Foo");
-        assert!(args.get("pattern").is_none());
-
-        let mut args = json!({"query": "primary", "search": "secondary"});
-        normalize_search_args(&mut args);
-        assert_eq!(args["query"], "primary");
-        assert_eq!(args["search"], "secondary");
-
-        // A call carrying only filters stays as it is.
-        let mut args = json!({"path": "src"});
-        normalize_search_args(&mut args);
-        assert_eq!(args, json!({"path": "src"}));
     }
 
     #[test]

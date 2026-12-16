@@ -16,12 +16,9 @@
 //!
 //! The gate ([`process_single_workspace`]) runs the pipeline only for a workspace that is unpaused,
 //! past its first discovery and staffed with a confirmed profile: a freeze, an unrun or failed
-//! discovery and an unconfirmed profile hold every claim and job creation. The folder's
-//! single-writer hold is narrower — asked only where an editor would start, the `Queued ->
-//! InDevelopment` claim and a writing stage's dispatch, a stage that shipped as a reader counting
-//! as writing once the role staffing it can edit — so a ticket being analysed or verified neither
-//! keeps a writer out nor waits for one. A workspace holding a failed ticket awaiting
-//! Manager triage skips the `Queued -> InDevelopment` claim.
+//! discovery and an unconfirmed profile hold every claim and job creation. A workspace runs one
+//! ticket at a time through development, verification and sanitation. A workspace holding a failed
+//! ticket awaiting Manager triage skips the `Queued -> InDevelopment` claim.
 //!
 //! A stage whose death STOPS the workspace — development, verification, sanitation — records a
 //! [`notice`] for its Manager: the row is the death, not its text, and only a Manager turn that ran
@@ -163,7 +160,7 @@ pub(crate) async fn poll_round() {
 
 async fn process_single_workspace(ws: Workspace) {
     // 0. Pending-workspace pickup, ahead of the gate below because a pending row fails that gate by
-    //    its status alone. The claim is reading, so neither a pause nor another writer refuses it.
+    //    its status alone. The claim is reading, so a pause does not refuse it.
     let ws = match pickup_pending_workspace(&ws).await {
         Some(claimed) => claimed,
         None => ws,
@@ -189,7 +186,6 @@ async fn process_single_workspace(ws: Workspace) {
     }
 
     // The pipeline's own gate: an unconfirmed profile means no claim and no phase job this round.
-    // The folder hold is not a workspace gate — only the decisions that start an editor ask it.
     let read = crate::workspace_profile::read(&ws);
     if let Some(reason) = crate::workspace::pipeline_gate(&read) {
         tracing::debug!(
@@ -199,39 +195,29 @@ async fn process_single_workspace(ws: Workspace) {
         );
         return;
     }
-    // The folder's hold and the staffing, read once and shared by the claim and the dispatch: only
-    // an agent that edits the tree holds the folder. The hold is bounded by its holder's run and by
-    // `FOLDER_HOLD_CEILING`.
-    let folder = FolderHold::read(&ws, &read.profile).await;
+    // The staffing, read once and shared by the claim and the dispatch: a stage whose staffed role
+    // cannot be read is not dispatched at all, since its body would only bail and be re-driven
+    // every tick.
+    let staffing = StageStaffing::resolve(&read.profile).await;
 
-    run_claim_pipeline(&ws, &folder).await;
+    run_claim_pipeline(&ws, &staffing).await;
 
-    dispatch_working_phases(&ws, &folder).await;
+    dispatch_working_phases(&ws, &staffing).await;
 }
 
-/// What one tick decided about the folder and the staffing. The claim and the dispatch read this
-/// one decision, so a stage cannot be dispatched believing it reads while its run registers as a
-/// holder; a stage whose staffed role cannot be read is not dispatched at all, since its body would
-/// only bail and be re-driven every tick.
-struct FolderHold {
-    held: bool,
+/// What one tick decided about the stage staffing: the claim and the dispatch read one decision,
+/// and a stage whose staffed role cannot be read runs nothing.
+struct StageStaffing {
     slots: BTreeMap<Slot, SlotRole>,
 }
 
-impl FolderHold {
-    async fn read(ws: &Workspace, profile: &Profile) -> Self {
-        let held = crate::agent::registry::AGENT_REGISTRY
-            .folder_holder(ws.as_path(), &[])
-            .is_some();
-        Self::resolve(profile, held).await
-    }
-
-    async fn resolve(profile: &Profile, held: bool) -> Self {
+impl StageStaffing {
+    async fn resolve(profile: &Profile) -> Self {
         let mut slots = BTreeMap::new();
         for slot in Slot::ALL {
             slots.insert(slot, profile.staffed(slot).await);
         }
-        Self { held, slots }
+        Self { slots }
     }
 
     fn roles(&self, phase: TicketPhase) -> impl Iterator<Item = &SlotRole> + '_ {
@@ -239,18 +225,6 @@ impl FolderHold {
             .iter()
             .filter(move |(slot, _)| slot.stage() == phase)
             .map(|(_, role)| role)
-    }
-
-    /// Whether `phase` waits for the folder: another editor holds it and the stage's role can
-    /// change the tree — the tick's form of [`waits_for_folder`].
-    fn waits(&self, phase: TicketPhase) -> bool {
-        if !self.held {
-            return false;
-        }
-        match fixed_role(phase) {
-            Some(role) => crate::work_unit::role_edits_tree(role),
-            None => self.roles(phase).any(SlotRole::edits_tree),
-        }
     }
 
     /// Whether `phase` can run at all: a slot staffed with a role the store could not be read for
@@ -288,9 +262,8 @@ async fn pickup_pending_workspace(ws: &Workspace) -> Option<Workspace> {
 /// and the atomic claim without spawning real discovery agents. `Some((discovery_generation,
 /// discover_diagnostics))` when the workspace was atomically claimed, `None` when it stays pending.
 ///
-/// Nothing about an editor holds a first discovery back: it only reads, so neither a pause nor an
-/// editor in the folder refuses it. A pause seen here is the owner's, and it holds the ticket
-/// pipeline once the discovery is done.
+/// Nothing holds a first discovery back: it only reads, so a pause does not refuse it. A pause seen
+/// here is the owner's, and it holds the ticket pipeline once the discovery is done.
 async fn pickup_claim(ws: &Workspace) -> Option<(i64, bool)> {
     if ws.status != WorkspaceStatus::Pending {
         return None;
@@ -328,23 +301,16 @@ async fn pickup_claim(ws: &Workspace) -> Option<(i64, bool)> {
     Some((generation, discover_diagnostics))
 }
 
-/// The role that staffs a stage this round, or `None` when it must wait for a later tick: the
-/// owner's named role could not be read, or it edits the tree while another editor holds the
-/// folder.
-async fn stage_staffing(
-    profile: &Profile,
-    ws: &Workspace,
-    slot: Slot,
-    ticket_id: &str,
-) -> Option<Staffed> {
-    staffed_stage(profile.staffed(slot).await, ws, ticket_id)
+/// The role that staffs a stage this round, or `None` when the owner's named role could not be
+/// read.
+async fn stage_staffing(profile: &Profile, slot: Slot) -> Option<Staffed> {
+    profile.staffed(slot).await.run()
 }
 
 /// The role that runs a stage the profile does not staff: analysis and sanitation always run their
-/// shipped role, under the same folder rule.
-fn fixed_staffing(ws: &Workspace, ticket_id: &str, phase: TicketPhase) -> Option<Staffed> {
-    let role = fixed_role(phase)?;
-    staffed_stage(SlotRole::Run(Staffed::fixed(role)), ws, ticket_id)
+/// shipped role.
+fn fixed_staffing(phase: TicketPhase) -> Option<Staffed> {
+    fixed_role(phase).map(Staffed::fixed)
 }
 
 fn fixed_role(phase: TicketPhase) -> Option<crate::Role> {
@@ -355,46 +321,16 @@ fn fixed_role(phase: TicketPhase) -> Option<crate::Role> {
     }
 }
 
-fn staffed_stage(role: SlotRole, ws: &Workspace, ticket_id: &str) -> Option<Staffed> {
-    let staffed = role.run()?;
-    if waits_for_folder(ws, ticket_id, staffed.edits_tree()) {
-        return None;
-    }
-    Some(staffed)
-}
-
-/// Whether a stage that edits the tree must wait for the folder: exactly when another editor holds
-/// it. The one spelling of the single-writer gate.
-fn waits_for_folder(ws: &Workspace, ticket_id: &str, edits_tree: bool) -> bool {
-    edits_tree && !folder_free_for(ws, ticket_id)
-}
-
-/// Whether no other agent edits the workspace folder. The run asking has not registered yet, so any
-/// holder is another editor.
-fn folder_free_for(ws: &Workspace, ticket_id: &str) -> bool {
-    if crate::agent::registry::AGENT_REGISTRY
-        .folder_holder(ws.as_path(), &[])
-        .is_none()
-    {
-        return true;
-    }
-    info!(
-        ticket = %ticket_id,
-        "Workspace folder held by another editor — this stage waits for a later tick"
-    );
-    false
-}
-
 /// The stages whose phase jobs this round may create or re-drive. A stage whose staffed role cannot
-/// be read waits; a writing stage waits while another editor holds the folder.
+/// be read waits.
 fn dispatchable_stages(
     tickets: Vec<(TicketPhase, Ticket)>,
-    folder: &FolderHold,
+    staffing: &StageStaffing,
 ) -> Vec<(TicketPhase, Ticket)> {
     tickets
         .into_iter()
         .filter(|(phase, ticket)| {
-            if !folder.runnable(*phase) {
+            if !staffing.runnable(*phase) {
                 debug!(
                     ticket = %ticket.id,
                     phase = %phase,
@@ -402,15 +338,7 @@ fn dispatchable_stages(
                 );
                 return false;
             }
-            if !folder.waits(*phase) {
-                return true;
-            }
-            debug!(
-                ticket = %ticket.id,
-                phase = %phase,
-                "Workspace folder held by another editor — this writing stage waits"
-            );
-            false
+            true
         })
         .collect()
 }
@@ -418,7 +346,7 @@ fn dispatchable_stages(
 /// Create a phase job (and spawn its body) for every ticket in a working phase that has no launched
 /// job, from one snapshot per tick in phase-major dispatch order; the unique `(kind, ticket_id)`
 /// index makes the create-once claim atomic.
-async fn dispatch_working_phases(ws: &Workspace, folder: &FolderHold) {
+async fn dispatch_working_phases(ws: &Workspace, staffing: &StageStaffing) {
     let conn = &crate::session::store().conn;
     let tickets = match board().list_working_tickets(&ws.name).await {
         Ok(t) => t,
@@ -427,7 +355,7 @@ async fn dispatch_working_phases(ws: &Workspace, folder: &FolderHold) {
             return;
         }
     };
-    for (phase, ticket) in dispatchable_stages(tickets, folder) {
+    for (phase, ticket) in dispatchable_stages(tickets, staffing) {
         match crate::jobs::find_phase_job(conn, &ticket.id, phase).await {
             Ok(Some(job)) => {
                 // Re-drive a job whose body is NOT running: a crash or pause-freeze leaves it in
@@ -564,15 +492,12 @@ fn spawn_phase_body(phase: TicketPhase, ticket: Arc<Ticket>, ws: Workspace, job_
 /// The single prompt-driven claim pipeline: Backlog→Analysis (5s grace) and Queued→InDevelopment
 /// (occupancy and failed-sibling gates enforced).
 ///
-/// `folder` is the tick's reading. Backlog→Analysis is reading, so a writer never holds it back.
-/// Queued→InDevelopment starts an editor only when the staffed development role can change the tree
-/// — the same answer the dispatch got. That, plus the claim's own single-occupancy rule, keeps two
-/// editors out of one folder.
+/// `staffing` is the tick's reading: a stage whose staffed role cannot be read runs nothing.
 ///
 /// Each claim is gated on a read-only existence probe over the SAME predicate and now/cutoff, so no
 /// one-tick false negative. The probe is a cost gate only; probe errors MUST fail open
 /// (`unwrap_or(true)`), since a false negative would stall the pipeline.
-async fn run_claim_pipeline(ws: &Workspace, folder: &FolderHold) {
+async fn run_claim_pipeline(ws: &Workspace, staffing: &StageStaffing) {
     // The claim-time clock, computed once per round and shared by the probes AND the claims, so
     // eligibility is never evaluated against a different instant.
     let now = crate::db::now();
@@ -588,8 +513,7 @@ async fn run_claim_pipeline(ws: &Workspace, folder: &FolderHold) {
     {
         info!(ticket = %ticket.id, workspace = %ws.name, "Claimed Backlog → Analysis");
     }
-    if folder.runnable(TicketPhase::InDevelopment)
-        && !folder.waits(TicketPhase::InDevelopment)
+    if staffing.runnable(TicketPhase::InDevelopment)
         && board()
             .queued_claim_candidate_exists(&ws.name)
             .await
@@ -598,7 +522,7 @@ async fn run_claim_pipeline(ws: &Workspace, folder: &FolderHold) {
     {
         info!(ticket = %ticket.id, workspace = %ws.name, "Claimed Queued → InDevelopment");
         // Best-effort and non-fatal: the pin only preserves the engineer session across bounces.
-        let development = folder
+        let development = staffing
             .slots
             .get(&Slot::InDevelopment)
             .and_then(|role| role.clone().run());
@@ -607,7 +531,6 @@ async fn run_claim_pipeline(ws: &Workspace, folder: &FolderHold) {
                 &crate::session::store().conn,
                 &ticket.id,
                 &ticket.title,
-                crate::outcome::Outcome::Running,
                 crate::jobs::AgentKind::Engineer,
                 &development.pin_role(),
                 development.name(),
@@ -933,7 +856,9 @@ pub(crate) async fn pause_workspace_on_failure(ticket: &Ticket, reason: &str) ->
         // Already frozen — the owner's pause, or a stage death's that landed without signalling the
         // registry. Signal it here so the freeze stops in-flight agents at their next round
         // boundary.
-        crate::agent::registry::AGENT_REGISTRY.cancel_by_workspace_pause(&ws.name);
+        crate::agent::registry::AGENT_REGISTRY
+            .cancel_by_workspace_pause(&ws)
+            .await;
         return false;
     }
     match crate::workspace::store().set_paused(&ws.name, true).await {
@@ -1146,23 +1071,14 @@ async fn notify_ticket(ctx: &TransitionCtx<'_, '_>) {
 
     let agent_id = crate::address::AgentAddress::manager(ws.name.clone()).id();
     message_router::stamp_and_route(
-        message_router::AgentJob {
-            content: message,
-            workspace_name: ws.name,
-            user_name: String::new(),
-            channel: String::new(),
-            kind: message_router::MessageKind::TicketNotify,
-            role: crate::Role::Manager,
-            reply_target: None,
-            pending_job_id: None,
-            pause_notice_id: None,
-            originating_workspace: None,
-            custom_role: None,
-            reply_to_custom: None,
-            urgent: false,
-            extract: None,
-            suppressed: false,
-        },
+        message_router::AgentJob::new(
+            message,
+            ws.name,
+            String::new(),
+            String::new(),
+            message_router::MessageKind::TicketNotify,
+            crate::Role::Manager,
+        ),
         &agent_id,
         "ticket-notify",
     )
@@ -1185,7 +1101,6 @@ async fn register_running_agent(
         agent_id,
         kind,
         role_name,
-        crate::outcome::Outcome::Running,
     )
     .await
     {
@@ -1588,20 +1503,24 @@ fn raw_response_dump_section(failure: &crate::retry::RetryExhausted) -> String {
     }
 }
 
-#[derive(Clone, Copy)]
-enum StageRunKind {
-    Engineer,
-    Sanitation,
+macro_rules! stage_run_kinds {
+    ($($variant:ident),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        enum StageRunKind {
+            $($variant),+
+        }
+
+        impl StageRunKind {
+            fn agent_kind(self) -> crate::jobs::AgentKind {
+                match self {
+                    $(Self::$variant => crate::jobs::AgentKind::$variant),+
+                }
+            }
+        }
+    };
 }
 
-impl StageRunKind {
-    fn agent_kind(self) -> crate::jobs::AgentKind {
-        match self {
-            Self::Engineer => crate::jobs::AgentKind::Engineer,
-            Self::Sanitation => crate::jobs::AgentKind::Sanitation,
-        }
-    }
-}
+stage_run_kinds!(Engineer, Sanitation);
 
 /// Run one stage's single agent in the stage's own session pin. `staffed` is its role, its launch
 /// when a custom role runs it, and the name recorded on the roster row.
@@ -1611,7 +1530,6 @@ async fn run_single_agent(
     ticket: &std::sync::Arc<Ticket>,
     message: &str,
     incoming_rx: tokio::sync::mpsc::UnboundedReceiver<message_router::AgentJob>,
-    resume: bool,
     staffed: &Staffed,
 ) -> (Agent, Option<String>) {
     run_agent(
@@ -1623,7 +1541,7 @@ async fn run_single_agent(
         String::new(),
         String::new(),
         Some(incoming_rx),
-        resume,
+        false,
         None,
         staffed.run_as(&agent_id).map(crate::agent::RunAs::Staffed),
     )
@@ -1672,7 +1590,6 @@ async fn run_stage_agent(
         &crate::session::store().conn,
         &ticket.id,
         task,
-        crate::outcome::Outcome::Running,
         kind.agent_kind(),
         &pin_role,
         staffed.name(),
@@ -1708,7 +1625,7 @@ async fn run_stage_agent(
 
     let message = task.to_string();
     let (mut agent, response) =
-        run_single_agent(agent_id, ws, ticket, &message, incoming_rx, false, staffed).await;
+        run_single_agent(agent_id, ws, ticket, &message, incoming_rx, staffed).await;
 
     // The typed pause-freeze is an IMMUTABLE snapshot captured at the agent's LLM-boundary bail
     // (`is_paused_frozen`), so an unpause racing in cannot clear it.
@@ -1915,11 +1832,6 @@ pub(crate) async fn resume_jobs(jobs: Vec<crate::jobs::ResumableJob>) {
                 workspace_name,
                 ..
             }
-            | crate::jobs::ResumableJob::Implement {
-                job_id,
-                workspace_name,
-                ..
-            }
             | crate::jobs::ResumableJob::ResearchCleanup {
                 job_id,
                 workspace_name,
@@ -1945,25 +1857,8 @@ pub(crate) async fn resume_jobs(jobs: Vec<crate::jobs::ResumableJob>) {
             } => {
                 info!(job = %job_id, "Resuming analyze round");
                 tokio::spawn(async move {
-                    crate::tools::analyze::resume_analyze_round(
-                        &job_id,
-                        &workspace,
-                        exec_dir.as_deref(),
-                    )
-                    .await;
-                });
-            }
-            crate::jobs::ResumableJob::Implement {
-                job_id, exec_dir, ..
-            } => {
-                info!(job = %job_id, "Resuming implement round");
-                tokio::spawn(async move {
-                    crate::tools::implement::resume_implement_round(
-                        &job_id,
-                        &workspace,
-                        exec_dir.as_deref(),
-                    )
-                    .await;
+                    crate::tools::resume_analyze_round(&job_id, &workspace, exec_dir.as_deref())
+                        .await;
                 });
             }
             crate::jobs::ResumableJob::ResearchCleanup { job_id, .. } => {

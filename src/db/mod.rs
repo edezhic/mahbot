@@ -611,7 +611,7 @@ impl Connection {
         .context("failed to open local database")?;
         let db = Arc::new(db);
         let conn = db.connect()?;
-        conn.busy_timeout(BUSY_TIMEOUT);
+        conn.busy_timeout();
         // In-memory temp storage: every intermediate query structure stays in RAM. turso_core's
         // tempdir creation has no parent-creation and no fallback and resolves through $TMPDIR,
         // which the instance pins to its private root, so a missing root fails every eager-temp
@@ -1507,7 +1507,7 @@ async fn read_only_connection(
 ) -> Result<store::Connection, String> {
     let conn = crate::util::with_block_in_place(|| db.connect())
         .map_err(|e| format!("could not connect {what}: {e}"))?;
-    conn.busy_timeout(BUSY_TIMEOUT);
+    conn.busy_timeout();
     conn.execute("PRAGMA temp_store = MEMORY;", ())
         .await
         .map_err(|e| format!("failed to set in-memory temp storage for {what}: {e}"))?;
@@ -2620,22 +2620,18 @@ pub(crate) fn text_is_actionable_signal(text: &str) -> bool {
 /// else the call refuses with a [`StoreRefusal`] and leaves the file exactly as it is. The repairs
 /// run only when [`open_present_store`] finds a reason for them, and only a repair that *fails*
 /// refuses — a report-only condition opens the store as it does today.
-pub(crate) async fn open_store(
-    root: &Path,
-    name: &'static str,
-    schema: &str,
-) -> anyhow::Result<Connection> {
+pub(crate) async fn open_store(root: &Path, name: &'static str) -> anyhow::Result<Connection> {
     let db_path = store_db_path(root, name);
     match crate::db::wal_guard::classify_store_shape(&db_path) {
         // No data file: a genuine first launch, the only path that builds a schema from nothing.
-        crate::db::wal_guard::StoreShape::Absent => open_with_schema(&db_path, schema).await,
+        crate::db::wal_guard::StoreShape::Absent => open_with_schema(&db_path, "").await,
         crate::db::wal_guard::StoreShape::Unusable(defect) => {
             Err(StoreRefusal::new(name, &db_path, defect.reason())
                 .with_environment(defect.is_environment_caused())
                 .into())
         }
         crate::db::wal_guard::StoreShape::Present => {
-            let opened = AssertUnwindSafe(open_present_store(root, &db_path, name, schema))
+            let opened = AssertUnwindSafe(open_present_store(root, &db_path, name, ""))
                 .catch_unwind()
                 .await;
             match opened {
@@ -2851,7 +2847,7 @@ async fn run_repairs(
 /// Returns a **fresh** connection: production shares it via [`DOMAIN_CONN`].
 pub(crate) async fn open_consolidated_store(root: &Path) -> anyhow::Result<Connection> {
     // The catalog owns the ENTIRE schema: open the raw connection (no DDL) and run it.
-    let conn = open_store(root, CONSOLIDATED_DB_NAME, "").await?;
+    let conn = open_store(root, CONSOLIDATED_DB_NAME).await?;
     migrations::run_migrations(&conn, migrations::TargetDb::Core).await?;
 
     // CDC on the FINAL connection, after all migrations, so boot-time schema writes are not
@@ -4078,7 +4074,7 @@ mod tests {
             "the fixture must leave frames in the journal, not just its header"
         );
 
-        let conn = open_store(root, CONSOLIDATED_DB_NAME, "")
+        let conn = open_store(root, CONSOLIDATED_DB_NAME)
             .await
             .expect("the store opens");
         assert!(
@@ -4097,7 +4093,7 @@ mod tests {
             "a clean exit leaves no journal behind"
         );
 
-        let conn = open_store(root, CONSOLIDATED_DB_NAME, "")
+        let conn = open_store(root, CONSOLIDATED_DB_NAME)
             .await
             .expect("the store opens");
         assert!(

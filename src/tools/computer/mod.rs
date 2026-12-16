@@ -789,7 +789,6 @@ async fn captured_payload(
     Ok(Some(crate::tools::ImagePayload::from_compressed_meta(
         &path,
         meta,
-        None,
         crate::tools::ImagePayloadSource::Computer,
     )))
 }
@@ -1073,7 +1072,7 @@ async fn surface_state(surface: &TargetSpec) -> String {
 /// The surface an action addresses: the target, else the last observed one, else the focus.
 fn resolve_action_target(target: Option<&str>) -> anyhow::Result<TargetSpec> {
     if let Some(t) = target {
-        return core::resolve_target(Some(t));
+        return core::resolve_target(t);
     }
     Ok(core::last_surface().unwrap_or(TargetSpec::Focused))
 }
@@ -1379,7 +1378,7 @@ fn ensure_ref_target_match(
     let Some(t) = target else {
         return Ok(());
     };
-    let given = core::resolve_target(Some(t))?;
+    let given = core::resolve_target(t)?;
     let same_app =
         matches!(given, TargetSpec::App { .. }) && core::same_application(&given, cache_target);
     if given != *cache_target && !same_app {

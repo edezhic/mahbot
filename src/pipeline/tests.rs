@@ -17,16 +17,6 @@ fn ws_named(name: &str) -> Workspace {
     crate::workspace::test_ws_named("/tmp/ws", name)
 }
 
-/// The tick's reading of a folder another editor holds, for a profile.
-async fn held_folder(profile: &Profile) -> super::FolderHold {
-    super::FolderHold::resolve(profile, true).await
-}
-
-/// The tick's reading of a free folder: nothing waits, the staffing is resolved.
-async fn free_folder(profile: &Profile) -> super::FolderHold {
-    super::FolderHold::resolve(profile, false).await
-}
-
 #[tokio::test]
 async fn claim_queued_blocks_on_pipeline_occupancy() {
     let (store, _dir) = crate::open_test_store!(BoardStore, "board");
@@ -71,12 +61,7 @@ async fn claim_queued_blocked_by_failed_sibling_until_cancelled() {
     );
 
     store
-        .transition_to(
-            &failed,
-            Some(TicketPhase::Failed),
-            TicketPhase::Cancelled,
-            "test",
-        )
+        .transition_to(&failed, TicketPhase::Cancelled, "test")
         .await
         .unwrap();
     let (probe, claimed) = probe_then_claim_queued(&store, &ws).await;
@@ -111,7 +96,7 @@ async fn done_ticket_phase_is_immutable() {
         TicketPhase::Failed,
     ] {
         let err = store
-            .transition_to(&id, None, target, "manager")
+            .transition_to(&id, target, "manager")
             .await
             .unwrap_err()
             .to_string();
@@ -123,12 +108,22 @@ async fn done_ticket_phase_is_immutable() {
     }
 
     // A stale CAS guard does not hide the finished reason.
-    let err = store
-        .transition_to(&id, Some(TicketPhase::Backlog), TicketPhase::Queued, "user")
+    let err = crate::db::with_tx_outcome(&store.conn, &id, "transition", async |tx| {
+        BoardStore::transition_to_tx(
+            tx,
+            &id,
+            Some(TicketPhase::Backlog),
+            TicketPhase::Queued,
+            "user",
+        )
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("finished (phase 'done')"), "{err}");
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("finished (phase 'done')"),
+        "{err:#}"
+    );
 
     // The transactional finalizer refuses identically.
     let err = crate::db::with_tx_outcome(&store.conn, &id, "transition", async |tx| {
@@ -150,7 +145,7 @@ async fn done_ticket_phase_is_immutable() {
 
     // Re-writing `done` is not a transition and stays allowed.
     store
-        .transition_to(&id, Some(TicketPhase::Done), TicketPhase::Done, "user")
+        .transition_to(&id, TicketPhase::Done, "user")
         .await
         .unwrap();
 
@@ -177,7 +172,7 @@ async fn done_ticket_phase_is_immutable() {
 
     store.set_archived(&id).await.unwrap();
     let err = store
-        .transition_to(&id, None, TicketPhase::Backlog, "user")
+        .transition_to(&id, TicketPhase::Backlog, "user")
         .await
         .unwrap_err()
         .to_string();
@@ -647,7 +642,7 @@ async fn wait_for_agent_registered(ticket_id: &str, timeout: std::time::Duration
             if crate::agent::registry::AGENT_REGISTRY
                 .list()
                 .iter()
-                .any(|h| h.ticket_id.as_deref() == Some(ticket_id))
+                .any(|h| h.work.ticket_id() == Some(ticket_id))
             {
                 break;
             }
@@ -841,7 +836,7 @@ async fn cancel_requested_engineer_goes_to_cancelled() {
         .await;
         crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(&id);
         store
-            .transition_to(&id, None, TicketPhase::Cancelled, "test")
+            .transition_to(&id, TicketPhase::Cancelled, "test")
             .await
             .unwrap();
         handle.await.unwrap();
@@ -1317,93 +1312,6 @@ async fn board_comments_mask_model_control_tokens_on_read() {
     );
 }
 
-/// Poll one workspace the way the management loop does.
-async fn poll_once(name: &str) {
-    let live = crate::workspace::store()
-        .get_by_name(name)
-        .await
-        .unwrap()
-        .unwrap();
-    super::process_single_workspace(live).await;
-}
-
-/// A writing stage is not dispatched while another editor holds the folder: two editors would
-/// overwrite each other.
-#[tokio::test]
-async fn a_writing_stage_is_not_dispatched_onto_a_held_folder() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
-    let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/held_dispatch_ws", "held_dispatch_ws").await;
-    crate::workspace::store()
-        .set_status(&ws.name, &WorkspaceStatus::Ready)
-        .await
-        .unwrap();
-    let id = make_ticket(store, &ws, "Held dispatch", TicketPhase::InDevelopment).await;
-
-    let branch = format!("branch_{}", crate::generate_suffix());
-    let generation = crate::util::test::register_running_agent(
-        &branch,
-        crate::Role::Custom,
-        &ws,
-        None,
-        Some(crate::agent::registry::ParentKey::Launch(branch.clone())),
-    );
-    poll_once(&ws.name).await;
-    assert!(
-        expect_phase_job(store, &id, TicketPhase::InDevelopment)
-            .await
-            .is_none(),
-        "a writing stage waits for the folder to be free"
-    );
-
-    crate::agent::registry::AGENT_REGISTRY.deregister(&branch, generation);
-}
-
-/// While an editor holds the folder, a reading stage's job is still created.
-#[tokio::test]
-async fn a_reading_stage_is_dispatched_beside_a_held_folder() {
-    let held = held_folder(&Profile::default()).await;
-    let dispatched = |folder: &super::FolderHold| {
-        let dispatched: Vec<TicketPhase> = super::dispatchable_stages(
-            [
-                TicketPhase::Analysis,
-                TicketPhase::Verification,
-                TicketPhase::InDevelopment,
-                TicketPhase::InSanitation,
-            ]
-            .into_iter()
-            .map(|phase| {
-                (
-                    phase,
-                    crate::util::test::TicketFixture::new("dispatch_gate", phase).build(),
-                )
-            })
-            .collect(),
-            folder,
-        )
-        .into_iter()
-        .map(|(phase, _)| phase)
-        .collect();
-        dispatched
-    };
-    assert_eq!(
-        dispatched(&held),
-        vec![TicketPhase::Analysis, TicketPhase::Verification],
-        "a reader is dispatched beside an editor; a writing stage waits for the folder"
-    );
-    assert_eq!(
-        dispatched(&free_folder(&Profile::default()).await),
-        vec![
-            TicketPhase::Analysis,
-            TicketPhase::Verification,
-            TicketPhase::InDevelopment,
-            TicketPhase::InSanitation,
-        ],
-        "a free folder dispatches every stage"
-    );
-}
-
 /// A ticket-transition notification is durable: it rides the one outbox.
 #[tokio::test]
 async fn a_manager_notification_rides_the_durable_outbox() {
@@ -1476,8 +1384,10 @@ async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
     let ticket = std::sync::Arc::new(expect_ticket(store, &id).await);
 
     let name = staffed_role("review it your own way", &["read"]).await;
-    let profile = Profile::resolve(Some(&format!(r#"{{"roles":{{"reviewer":"{name}"}}}}"#)))
-        .expect("a legal profile");
+    let profile = Profile::resolve(Some(&format!(
+        r#"{{"roles":{{"reviewer":"{name}"}},"criteria":{{}}}}"#
+    )))
+    .expect("a legal profile");
     let staffed = profile
         .staffed(Slot::Reviewer)
         .await
@@ -1495,7 +1405,6 @@ async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
         &ticket,
         "review the ticket",
         rx,
-        false,
         &staffed,
     )
     .await;
@@ -1531,55 +1440,33 @@ async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
     crate::agent::message_router::unregister_agent(&agent_id);
 }
 
-/// The stage gate: an editing role waits, a reading role runs beside the holder.
+/// A stage whose staffed role cannot be read waits rather than run the shipped one.
 #[tokio::test]
-async fn the_stage_gate_waits_only_for_an_editing_role_behind_a_writer() {
+async fn a_waiting_role_dispatches_no_stage() {
     let _guard = STORE_LOCK.lock().await;
     init_management_test_stores().await;
-    let ws = create_test_workspace("/tmp/stage_gate_ws", "stage_gate_ws").await;
     let editor = staffed_role("fix what you find", &["edit"]).await;
-    let reader = staffed_role("only look", &["read"]).await;
-    let staffing = |name: &str| {
-        Profile::resolve(Some(&format!(r#"{{"roles":{{"tester":"{name}"}}}}"#)))
-            .expect("a legal profile")
-    };
-
-    let editing = staffing(&editor).staffed(Slot::Tester).await;
-    let reading = staffing(&reader).staffed(Slot::Tester).await;
+    let profile = Profile::resolve(Some(&format!(
+        r#"{{"roles":{{"tester":"{editor}"}},"criteria":{{}}}}"#
+    )))
+    .expect("a legal profile");
+    let waiting = crate::workspace_profile::SlotRole::Waiting(editor);
     assert!(
-        super::staffed_stage(editing.clone(), &ws, "t1").is_some(),
-        "a free folder runs the stage"
-    );
-
-    let holder = format!("gate_holder_{}", crate::generate_suffix());
-    let generation =
-        crate::util::test::register_running_agent(&holder, crate::Role::Engineer, &ws, None, None);
-    assert!(
-        super::staffed_stage(editing, &ws, "t1").is_none(),
-        "an editing stage waits for the writer"
+        waiting.clone().run().is_none(),
+        "a waiting role runs nothing"
     );
     assert!(
-        super::staffed_stage(reading, &ws, "t1").is_some(),
-        "a reading stage works beside the writer"
+        profile.staffed(Slot::Tester).await.run().is_some(),
+        "a readable role runs the stage"
     );
     assert!(
-        super::staffed_stage(
-            crate::workspace_profile::SlotRole::Waiting(editor),
-            &ws,
-            "t1",
-        )
-        .is_none(),
-        "a role that could not be read waits rather than run the shipped one"
+        super::fixed_staffing(TicketPhase::Analysis).is_some(),
+        "analysis always runs its shipped role"
     );
     assert!(
-        super::fixed_staffing(&ws, "t1", TicketPhase::Analysis).is_some(),
-        "analysis has no slot and reads, so it runs beside the writer"
+        super::fixed_staffing(TicketPhase::InSanitation).is_some(),
+        "sanitation always runs its shipped role"
     );
-    assert!(
-        super::fixed_staffing(&ws, "t1", TicketPhase::InSanitation).is_none(),
-        "sanitation always runs a role that edits the tree, so it waits for the writer"
-    );
-    crate::agent::registry::AGENT_REGISTRY.deregister(&holder, generation);
 }
 
 /// A roster written by another staffing is not this round's.

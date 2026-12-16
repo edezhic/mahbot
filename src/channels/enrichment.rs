@@ -697,7 +697,7 @@ fn composed(annotations: &[Annotation], body: &str, pick: fn(&Annotation) -> &st
 pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&std::path::Path>) {
     let mut batch = EnrichmentBatch::default();
     let mut result = msg.content.clone();
-    let uploads_dir = workspace_path.map(|p| p.join("uploads"));
+    let uploads_dir = workspace_path.map(|p| p.join(crate::users::UPLOADS_DIR));
     let staging_dirs = msg.attachment_dirs.clone();
     // Automatic processing stops at the transport's bound for whole-file reads.
     let processing_bound = msg.attachment_limit;

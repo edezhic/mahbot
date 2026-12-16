@@ -29,9 +29,7 @@ const TAB_LEDGER_FILE_NAME: &str = "chrome-agent-tabs.json";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct NamespaceRecord {
-    #[serde(default)]
     seq: u64,
-    #[serde(default)]
     tabs: Vec<TabEntry>,
 }
 
@@ -47,10 +45,8 @@ impl NamespaceRecord {
 struct TabEntry {
     name: String,
     /// Recency of the call that last addressed this tab.
-    #[serde(default)]
     seq: u64,
     /// Addressing it errors until a reached call revives it.
-    #[serde(default)]
     closed: bool,
     /// Picked by the cap, not yet confirmed gone. Never serialized.
     #[serde(skip)]

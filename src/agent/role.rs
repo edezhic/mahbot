@@ -335,9 +335,9 @@ impl Role {
         // `place` belongs to the admin's Assistant: a guest's round runs in its own workspace.
         if account.holds(GATED_AGENTS) {
             t.push(if is_admin {
-                Self::from_registry(GATED_AGENTS, ToolGrant::AgentsAdmin)
+                Self::from_registry(GATED_AGENTS, ToolGrant::Agents(Role::Assistant))
             } else {
-                Self::from_registry(GATED_AGENTS, ToolGrant::AgentsGuest)
+                Box::new(AgentsTool::guest())
             });
         }
         t.extend([
@@ -459,7 +459,10 @@ impl Role {
         let mut tools: Vec<Box<dyn Tool>> = match self {
             Role::Engineer => {
                 let mut t = Self::full_core_tools(&chrome_sessions);
-                t.push(Self::from_registry("agents", ToolGrant::AgentsEngineer));
+                t.push(Self::from_registry(
+                    "agents",
+                    ToolGrant::Agents(Role::Engineer),
+                ));
                 t
             }
             Role::Manager => {
@@ -471,7 +474,7 @@ impl Role {
                     Box::new(GetTicketTool::new(reporter, ws)),
                     Box::new(AddCommentTool::new(ws)),
                     Self::from_registry("search_archived_tickets", ToolGrant::Default),
-                    Self::from_registry("agents", ToolGrant::AgentsManager),
+                    Self::from_registry("agents", ToolGrant::Agents(Role::Manager)),
                     // The Manager often has nothing to say until a ticket advances or an async
                     // analysis lands.
                     Self::from_registry("sleep", ToolGrant::Default),
@@ -502,7 +505,10 @@ impl Role {
             }
             Role::Maintainer => {
                 let mut t = Self::inspector_core_tools(Some(ShellMode::ReadOnly), &chrome_sessions);
-                t.push(Self::from_registry("agents", ToolGrant::AgentsMaintainer));
+                t.push(Self::from_registry(
+                    "agents",
+                    ToolGrant::Agents(Role::Maintainer),
+                ));
                 t.push(Box::new(CreateTicketTool::new("maintainer", ws)));
                 t
             }
@@ -577,12 +583,14 @@ impl Role {
                 continue;
             };
             match tool.as_str() {
-                crate::tools::agents::NAME => tools.push(Box::new(AgentsTool::granted(
-                    &kinds
+                crate::tools::agents::NAME => {
+                    let held = crate::tools::grants::held_kinds(grant);
+                    let kinds: Vec<AgentsKind> = held
                         .iter()
                         .filter_map(|kind| AgentsKind::parse(kind))
-                        .collect::<Vec<_>>(),
-                ))),
+                        .collect();
+                    tools.push(Box::new(AgentsTool::granted(&kinds)));
+                }
                 "automations" => {
                     tools.push(Box::new(crate::tools::AutomationsTool::granted(kinds)));
                 }

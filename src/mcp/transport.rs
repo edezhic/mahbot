@@ -272,7 +272,6 @@ pub(crate) fn stderr_needs_uvx(stderr: &str) -> bool {
 pub(crate) fn spawn_local(
     invocation: &LocalInvocation,
     environment: &[(String, String)],
-    working_dir: Option<&std::path::Path>,
 ) -> Result<tokio::process::Child> {
     let (program, args) = match invocation {
         LocalInvocation::Direct { program, args } => (PathBuf::from(program), args.clone()),
@@ -295,9 +294,6 @@ pub(crate) fn spawn_local(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(dir) = working_dir {
-        command.current_dir(dir);
-    }
     if let Some(owner) = crate::shell_env::snapshot() {
         command.env_clear();
         for (name, value) in owner.vars() {
@@ -392,7 +388,6 @@ mod tests {
                 args: Vec::new(),
             },
             &[],
-            None,
         )
         .expect_err("a program that does not exist");
         let text = error.to_string();
@@ -409,7 +404,6 @@ mod tests {
                 args: Vec::new(),
             },
             &[],
-            None,
         )
         .expect_err("a program that does not exist");
         let text = error.to_string();

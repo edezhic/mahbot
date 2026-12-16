@@ -10,10 +10,6 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::fmt::Write;
 
-pub(crate) const GET_TICKET_DESC_MAX: usize = 500;
-pub(crate) const GET_TICKET_COMMENT_MAX: usize = 200;
-pub(crate) const GET_TICKET_LAST_N_FULL: usize = 3;
-
 /// A bare number resolves to `{ws}-{number}`; a foreign prefix is rejected.
 fn resolve_ticket_id(ws_name: &str, raw: &str) -> Result<String> {
     let (prefix, id) = parse_ticket_id(raw)?;
@@ -287,7 +283,7 @@ impl Tool for UpdateTicketTool {
         guard_not_pipeline_occupied(store, &ticket_id).await?;
 
         store
-            .transition_to(&ticket_id, None, parsed_phase, Role::Manager.as_str())
+            .transition_to(&ticket_id, parsed_phase, Role::Manager.as_str())
             .await?;
 
         let mut reply = format!("Ticket {ticket_id} phase updated to '{new_phase}'");
@@ -329,10 +325,6 @@ impl Tool for ListTicketsTool {
             }),
             &[],
         )
-    }
-
-    fn side_effects(&self, _args: &serde_json::Value) -> bool {
-        false // read-only board query
     }
 
     async fn execute(&self, _ws: &Workspace, args: serde_json::Value) -> Result<String> {
@@ -418,10 +410,6 @@ impl Tool for GetTicketTool {
         )
     }
 
-    fn side_effects(&self, _args: &serde_json::Value) -> bool {
-        false // read-only board query
-    }
-
     fn preserve_full_output(&self) -> bool {
         // Ticket content can exceed the ~5 KB tool-output trigger — the LLM needs it in full.
         true
@@ -440,11 +428,7 @@ impl Tool for GetTicketTool {
         if full || ticket.reporter != self.reporter {
             Ok(ticket.detailed_display())
         } else {
-            Ok(ticket.detailed_display_limited(
-                GET_TICKET_DESC_MAX,
-                GET_TICKET_COMMENT_MAX,
-                GET_TICKET_LAST_N_FULL,
-            ))
+            Ok(ticket.detailed_display_limited())
         }
     }
 }

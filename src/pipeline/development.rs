@@ -59,8 +59,7 @@ async fn dispatch_engineer(ticket: Arc<Ticket>, ws: Workspace, job_id: &str) {
     // Staffing is resolved before the work message: the shipped prompt names tools that a custom
     // role may not hold.
     let profile = crate::workspace_profile::read(&ws).profile;
-    let Some(staffed) = super::stage_staffing(&profile, &ws, Slot::InDevelopment, &ticket.id).await
-    else {
+    let Some(staffed) = super::stage_staffing(&profile, Slot::InDevelopment).await else {
         return;
     };
     let message = engineer_work_message(&ticket, staffed.name().is_some());

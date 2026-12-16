@@ -151,7 +151,7 @@ async fn usable(root: &Path, platform: &str) -> Result<Option<PathBuf>, Unavaila
         }
         match prove_it_runs(&binary, root).await {
             Ok(()) => return Ok(Some(binary)),
-            Err(Unproven::DoesNotRun) => record_unproven(root, version, DOES_NOT_RUN),
+            Err(Unproven::DoesNotRun) => record_unproven(root, version),
             Err(Unproven::Stopped(reason)) => {
                 stopped.get_or_insert(reason);
             }
@@ -201,10 +201,10 @@ fn recorded_unproven(root: &Path, version: ChromeVersion) -> Option<String> {
         .map(|(_, reason)| reason)
 }
 
-fn record_unproven(root: &Path, version: ChromeVersion, reason: &str) {
+fn record_unproven(root: &Path, version: ChromeVersion) {
     let _ = fs::write(
         root.join(UNPROVEN),
-        format!("{}\n{reason}", version.spelling()),
+        format!("{}\n{DOES_NOT_RUN}", version.spelling()),
     );
 }
 
@@ -373,7 +373,7 @@ async fn refused(
 ) -> Unavailable {
     match unproven {
         Unproven::DoesNotRun => {
-            record_unproven(root, version, DOES_NOT_RUN);
+            record_unproven(root, version);
             Unavailable::Missing(DOES_NOT_RUN.to_string())
         }
         Unproven::Stopped(reason) => {

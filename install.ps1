@@ -413,29 +413,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint M
         Write-Host 'the start menu entry for MahBot could not be created.'
     }
 
-    # ── 7. Remove the copy the old way of installing left behind ──────────────
-
-    # Installing from the package registry (`cargo install mahbot`) puts the command
-    # in the toolchain's own directory. That copy is the owner's file, so a removal
-    # that fails is said plainly and the install goes on.
-    $CargoHome = [Environment]::GetEnvironmentVariable('CARGO_HOME')
-    if (-not $CargoHome) {
-        $CargoHome = Join-Path $HOME '.cargo'
-    }
-    $Legacy = Join-Path (Join-Path $CargoHome 'bin') 'mahbot.exe'
-    # The two locations compared as the files they are, not as text: a `CARGO_HOME`
-    # spelled with a redundant separator or another capitalisation names the very file
-    # just installed, and removing that would leave the owner with nothing at all.
-    if ((Test-Path -LiteralPath $Legacy) -and
-        ([IO.Path]::GetFullPath($Legacy) -ine [IO.Path]::GetFullPath($InstalledExe))) {
-        try {
-            Remove-Item -LiteralPath $Legacy -Force
-        } catch {
-            Write-Host "the copy the old way of installing left at $Legacy could not be removed; MahBot is installed at $InstalledExe."
-        }
-    }
-
-    # ── 8. Smart App Control, when it is on ───────────────────────────────────
+    # ── 7. Smart App Control, when it is on ───────────────────────────────────
 
     # Said honestly rather than silently: the policy lets no exception be made for a
     # single program, so the only remedy is turning it off altogether — and it
@@ -450,7 +428,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint M
         Write-Host 'Smart App Control is on, and it allows no exception for a single program: the only remedy is turning it off wholesale, and it also blocks the browser helper and the runtime MahBot installs.'
     }
 
-    # ── 9. Give the speech models their machine-wide home ─────────────────────
+    # ── 8. Give the speech models their machine-wide home ─────────────────────
 
     # Both speech engines read one fixed folder. The product creates it when it is
     # missing, but a standard user may create a folder under ProgramData and write
@@ -469,7 +447,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint M
         }
     }
 
-    # ── 10. Start the product ─────────────────────────────────────────────────
+    # ── 9. Start the product ──────────────────────────────────────────────────
 
     try {
         Start-Process -FilePath $InstalledExe

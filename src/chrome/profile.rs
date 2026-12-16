@@ -41,8 +41,8 @@ const BRING_UP_BUDGET: Duration = Duration::from_secs(45);
 /// The relay wait declared to `chrome-use connect`, inside [`BRING_UP_BUDGET`].
 const BRING_UP_WAIT_SECS: u64 = 40;
 
-const PINS_FILE_NAME: &str = "chrome-session-profiles.json";
-const LOCK_FILE_NAME: &str = "chrome-session-profiles.lock";
+pub(crate) const PINS_FILE_NAME: &str = "chrome-session-profiles.json";
+pub(crate) const LOCK_FILE_NAME: &str = "chrome-session-profiles.lock";
 
 /// One Chrome profile as the helper reports it; e-mail and id serve NAME matching only.
 #[expect(clippy::struct_excessive_bools)]
@@ -153,7 +153,7 @@ pub(crate) fn launch_target(owned: impl Fn(&str) -> bool) -> LaunchTarget {
     // The CLI record supplies ownership; its lock is released before the pin lock, so the two never
     // nest.
     let recorded = crate::chrome::cli_sessions::recorded_names();
-    let Some(mut store) = LockedJson::<Pins>::open_existing(PINS_FILE_NAME, LOCK_FILE_NAME) else {
+    let Some(mut store) = LockedJson::<Pins>::open_existing() else {
         return LaunchTarget::None;
     };
     // An unreadable record says nothing about which profiles are live: launch nothing.
@@ -482,7 +482,7 @@ pub(crate) fn forget(session: &str) {
 }
 
 pub(crate) fn forget_all<'a>(sessions: impl IntoIterator<Item = &'a str>) {
-    let Some(mut store) = LockedJson::<Pins>::open_existing(PINS_FILE_NAME, LOCK_FILE_NAME) else {
+    let Some(mut store) = LockedJson::<Pins>::open_existing() else {
         return;
     };
     // A record that cannot be read is left for the owner rather than emptied.

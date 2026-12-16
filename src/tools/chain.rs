@@ -4,9 +4,9 @@
 //! same shape as the call minus `message`, and may nest its own `for` — the call is step one, so
 //! ten steps is nine nested.
 //!
-//! A step's durable record is one a hop already has: a worker round's `jobs` row, a branch launch's
-//! queued envelope, or — for a role or worker-branch step, which has no round of its own — the
-//! conversation's `session_metadata.chain`.
+//! A step's durable record is its pending envelope in `pending_jobs` for a branch launch or a
+//! worker-branch step with no round of its own, and its `jobs` row for a worker round; the chain
+//! mark is derived from that record.
 //!
 //! A step that names no `place` works in the folder the nearest earlier step that named one moved
 //! the chain to — the outer call included — handed on in the form the next step resolves (a
@@ -24,22 +24,32 @@ use anyhow::{Context as _, Result, bail};
 
 use crate::Workspace;
 use crate::agent::message_router::AnsweredFor;
-use crate::agent::registry::ParentKey;
-use crate::launch::{BusyFolder, Chain, MAX_STEPS, Step, Stored, record_id};
+use crate::launch::{Chain, MAX_STEPS, Step, record_id};
 use crate::outcome::Outcome;
 use crate::tools::delegation::Provenance;
 use crate::tools::send::{Addressee, Argument, FOR_ARG};
 use crate::util::UnwrapPoison as _;
+use crate::work_unit::WorkUnit;
 
 /// Marks a suppressed chain apart from a delivering one.
 const SUPPRESSED_MARKER: &[u8] = b"suppressed";
 
 /// The chain's id, derived from the call: a re-issue resumes the chain it started.
 #[must_use]
-pub(crate) fn id_of(task: &str, outer: &Step, next: &[Step], suppressed: bool) -> String {
+pub(crate) fn id_of(
+    task: &str,
+    workspace: &str,
+    outer: &Step,
+    next: &[Step],
+    suppressed: bool,
+) -> String {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
     let mut hasher = Sha256::new();
+    // The workspace is part of the identity: two identical dispatches in different workspaces
+    // are two chains.
+    hasher.update((workspace.len() as u64).to_le_bytes());
+    hasher.update(workspace.as_bytes());
     hasher.update(task.as_bytes());
     // Length-prefixed, and only when on, so a delivering call's id is unchanged.
     if suppressed {
@@ -307,6 +317,7 @@ async fn place_of(
                 crate::tools::delegation::resolve(
                     crate::tools::delegation::DelegationKind::Worker,
                     &serde_json::json!({ "place": raw }),
+                    None,
                 )
                 .await
             }
@@ -397,9 +408,7 @@ pub(crate) async fn start(
     // After a stop a re-issued call is a NEW chain: the mark belonged to the run that was going.
     STOPPED.lock().unwrap_poison().remove(&chain.id);
     // The record row is written before step one leaves, and a re-issued identical chain re-arms it.
-    if id.is_some()
-        && let Err(e) = crate::jobs::open_chain_record(&chain).await
-    {
+    if let Err(e) = crate::jobs::open_chain_record(&chain).await {
         tracing::warn!(chain = %chain.id, error = %e, "Failed to open a chain's record row");
     }
     let message = first_message(&chain);
@@ -493,8 +502,6 @@ pub(crate) async fn dispatch(
         // `worker` step runs on the deterministic name its chain and step number give it, so a
         // re-issued chain continues the same branch.
         Addressee::Worker | Addressee::WorkerBranch => {
-            // A step waits in the conversation it names; another agent in the folder still fails
-            // it.
             crate::launch::worker_branch(
                 origin,
                 &branch_of(chain),
@@ -502,7 +509,7 @@ pub(crate) async fn dispatch(
                 place.as_ref(),
                 None,
                 None,
-                BusyFolder::Chain(chain),
+                Some(chain),
                 // The chain record owns the step's schema, so the launch carries none: two carriers
                 // could disagree.
                 None,
@@ -520,15 +527,15 @@ pub(crate) async fn dispatch(
             // A step is a branch, not the role's memory: an unnamed one runs on the name its chain
             // gives it, so the role's own conversation is never drafted into a chain.
             let branch = branch_of(chain);
-            // The launch owns the folder rule: only it knows which conversation is named.
             crate::launch::custom_role(
                 step.name.as_deref().unwrap_or_default(),
                 message,
                 Some(&branch),
                 workspace,
+                crate::launch::in_pipeline_stage().then_some(origin),
                 None,
                 None,
-                BusyFolder::Chain(chain),
+                Some(chain),
                 // The chain record owns the step's schema — see the worker-branch arm.
                 None,
                 answered_for,
@@ -641,7 +648,10 @@ pub(crate) async fn settle(
                     role: chain.current.role(),
                     workspace: &chain.workspace,
                     conversation,
-                    parent: Some(ParentKey::Chain(chain.id.clone())),
+                    parent: Some(WorkUnit::Chain {
+                        id: chain.id.clone(),
+                        label: chain.task.clone(),
+                    }),
                 },
                 answer,
             )
@@ -660,14 +670,6 @@ async fn consume(chain: &Chain) {
             step = chain.step,
             error = %e,
             "Failed to consume a chain step's record",
-        );
-    }
-    if let Err(e) = crate::jobs::clear_chain_step(&chain.id, chain.step).await {
-        tracing::warn!(
-            chain = %chain.id,
-            step = chain.step,
-            error = %e,
-            "Failed to clear a chain step's conversation mark",
         );
     }
 }
@@ -746,63 +748,6 @@ pub(crate) async fn stop_quietly(chain: &Chain) {
 
 /// Abandon a chain step whose record cannot be read: nothing is handed on and the caller gets the
 /// failure wording. `false` for a value that is no unreadable chain step.
-pub(crate) async fn abandon_unreadable(
-    stored: &Stored,
-    step: &Step,
-    workspace: &str,
-    record: Option<&str>,
-) -> bool {
-    if !stored.is_unreadable() {
-        return false;
-    }
-    // A round's row names the chain AND the step; a corrupt conversation pointer names only the
-    // chain.
-    let named = record.and_then(crate::launch::record_parts);
-    let chain_id = named
-        .map(|(chain_id, _)| chain_id)
-        .or(stored.unreadable_chain());
-    tracing::error!(
-        chain = ?chain_id,
-        record = ?record,
-        "a chain step's stored record is unreadable — the chain is abandoned",
-    );
-    let position = named.map_or_else(
-        || "A chain step".to_string(),
-        |(_, step)| format!("Step {step}"),
-    );
-    let message = failure_message(
-        &position,
-        "its stored record could not be read, so the chain stopped",
-    );
-    let (folder, root) = match crate::users::resolve_workspace(workspace)
-        .await
-        .ok()
-        .flatten()
-    {
-        Some(origin) => step_place(step, None, &origin).await,
-        None => (workspace.to_string(), workspace.to_string()),
-    };
-    let record = named.map(|(chain_id, step)| crate::launch::record_id(chain_id, step));
-    crate::agent::message_router::deliver_chain_message(
-        step,
-        &message,
-        &folder,
-        &root,
-        record.as_deref(),
-    )
-    .await;
-    if let Some(chain_id) = chain_id {
-        crate::jobs::settle_record(
-            chain_id,
-            Outcome::Failed,
-            Some("its stored record could not be read, so the chain stopped"),
-        )
-        .await;
-        end_quietly(chain_id).await;
-    }
-    true
-}
-
 /// Tear a chain down: its group goes, its conversations are retired so none resumes as an ordinary
 /// delegation, its rows dropped so no step replays. Both halves run; the first failure is returned.
 /// A chain that finishes normally is not torn down — its last step is consumed instead.
@@ -841,9 +786,11 @@ pub(crate) fn keep_visible(chain: &Chain) {
     let guard = crate::agent::registry::NON_AGENT_CALLS.register(
         "chain",
         &chain.workspace,
-        Some(crate::agent::registry::ParentKey::Chain(chain.id.clone())),
+        Some(WorkUnit::Chain {
+            id: chain.id.clone(),
+            label: chain.task.clone(),
+        }),
         true,
-        Some(chain.task.clone()),
     );
     // The marker belongs to the chain, not to this call: hold it until the chain ends.
     CHAIN_VISIBLE
@@ -883,9 +830,7 @@ fn forget(chain_id: &str) {
 pub(crate) async fn stop(chain_id: &str) -> Result<()> {
     // The mark keeps a queued step from running; the step running now still needs cancelling.
     mark_stopped(chain_id);
-    crate::agent::registry::AGENT_REGISTRY.cancel_by_parent_key(
-        &crate::agent::registry::ParentKey::Chain(chain_id.to_string()),
-    );
+    crate::agent::registry::AGENT_REGISTRY.cancel_by_work(&WorkUnit::chain(chain_id.to_string()));
     // The owner stopped it: stopped, not failed — nothing went wrong.
     crate::jobs::settle_record(chain_id, Outcome::Stopped, Some("the chain was stopped")).await;
     end(chain_id).await
@@ -939,10 +884,10 @@ mod tests {
         let steps = vec![branch("kept"), worker(), role("briefer")];
         let outer = steps[0].clone();
         let next = steps[1..].to_vec();
-        let id = id_of("draft it", &outer, &next, false);
+        let id = id_of("draft it", "ws", &outer, &next, false);
         assert_eq!(
             id,
-            id_of("draft it", &outer, &next, false),
+            id_of("draft it", "ws", &outer, &next, false),
             "the same call is the same chain"
         );
         assert_eq!(
@@ -1041,7 +986,7 @@ mod tests {
             &chain.channel,
             crate::Role::Worker,
             &[],
-            &crate::jobs::SpawnChild::Implement,
+            &crate::jobs::SpawnChild::Analyze,
             crate::jobs::Dispatch::default(),
         )
         .await
@@ -1053,49 +998,23 @@ mod tests {
         let outer = branch("one");
         let next = vec![role("editor")];
         assert_eq!(
-            id_of("draft it", &outer, &next, false),
-            id_of("draft it", &outer, &next, false)
+            id_of("draft it", "ws", &outer, &next, false),
+            id_of("draft it", "ws", &outer, &next, false)
         );
         assert_ne!(
-            id_of("draft it", &outer, &next, false),
-            id_of("edit it", &outer, &next, false)
+            id_of("draft it", "ws", &outer, &next, false),
+            id_of("edit it", "ws", &outer, &next, false)
         );
         assert_ne!(
-            id_of("draft it", &outer, &next, false),
-            id_of("draft it", &branch("two"), &next, false)
+            id_of("draft it", "ws", &outer, &next, false),
+            id_of("draft it", "ws", &branch("two"), &next, false)
         );
     }
 
-    /// An unknown field in a stored record makes the whole record unreadable: a schema step must
-    /// not come back as a delegation.
+    /// An unknown field on an envelope makes it fail to decode whole: a schema step must not come
+    /// back as a delegation.
     #[test]
-    fn an_unknown_field_makes_a_stored_record_unreadable() {
-        let base = json!({
-            "id": "drifted",
-            "task": "draft it",
-            "user": crate::users::ADMIN_USER_NAME,
-            "channel": "gui",
-            "workspace": "ws",
-            "current": {"addressee": "worker"},
-            "step": 1,
-        });
-        assert!(
-            Stored::parse(Some(base.to_string())).step().is_some(),
-            "the shape this build knows reads as a step"
-        );
-        let mut drifted = base.clone();
-        drifted["current"]["unknown"] = json!(1);
-        assert!(
-            Stored::parse(Some(drifted.to_string())).is_unreadable(),
-            "an unknown field of a step"
-        );
-        let mut drifted = base;
-        drifted["unknown"] = json!(1);
-        assert!(
-            Stored::parse(Some(drifted.to_string())).is_unreadable(),
-            "an unknown field of the chain itself"
-        );
-
+    fn an_unknown_field_makes_a_record_unreadable() {
         // The envelopes that carry a schema fail to decode whole for the same reason.
         let launch = crate::Launch {
             role: crate::Role::Worker,
@@ -1199,16 +1118,11 @@ mod tests {
     async fn an_answer_goes_to_the_next_step_not_the_caller() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_next")
-                .to_string_lossy(),
-            "chain_next_ws",
-        )
-        .await;
+        let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
+        std::fs::create_dir_all(&ws.path).unwrap();
         let chain = chain(
             "nextstep",
-            "chain_next_ws",
+            &ws.name,
             1,
             2,
             branch("one"),
@@ -1489,7 +1403,7 @@ mod tests {
         crate::jobs::delete_chain_step(&record_id(&chain.id, 1))
             .await
             .expect("consume the envelope");
-        // Only the conversation of step two exists — a role or worker-branch step has no round.
+        // Only the conversation of step two exists — its pending handover is its record.
         let conversation = crate::address::AgentAddress::worker_branch("two".to_owned()).id();
         let second = Chain {
             step: 2,
@@ -1497,92 +1411,47 @@ mod tests {
             ..chain.clone()
         };
         crate::session::store()
-            .set_branch(&conversation, None, Some("two"), None, Some(&second), None)
+            .set_branch(&conversation, None, Some("two"), None, None)
             .await
-            .expect("the step's conversation records its chain");
+            .expect("the step's conversation records its branch");
+        let mut job = crate::agent::message_router::AgentJob::new(
+            "the step".to_string(),
+            ws.name.clone(),
+            chain.user.clone(),
+            chain.channel.clone(),
+            crate::agent::message_router::MessageKind::UserMessage,
+            crate::Role::Worker,
+        );
+        job.custom_role = Some(crate::Launch {
+            role: crate::Role::Worker,
+            name: String::new(),
+            identifier: Some("two".to_string()),
+            prompt: String::new(),
+            tools: Vec::new(),
+            agent_id: conversation.clone(),
+            reply_to: None,
+            chain: Some(Box::new(second)),
+            extract: None,
+        });
+        crate::agent::message_router::persist_pending(&job, record_id(&chain.id, 2))
+            .await
+            .expect("queue the step's handover");
         assert_eq!(
             crate::jobs::chain_has_records(&chain.id, 1..=chain.total()).await,
             Some(true),
-            "a step's conversation is its record when it has no round of its own"
+            "a step's pending envelope is its record"
         );
         assert_eq!(
             crate::jobs::chain_has_records(&chain.id, [2]).await,
             Some(true),
-            "the hand-off's idempotency check sees a step that only a conversation records"
+            "the hand-off's idempotency check sees a step whose conversation holds its envelope"
         );
         crate::jobs::retire_chain_session(&conversation)
             .await
             .expect("retire the test's conversation");
-    }
-
-    /// An unreadable chain ends once: the caller gets the failure and every conversation is
-    /// retired, so a sibling step's death cannot report it again.
-    #[tokio::test]
-    #[serial_test::serial(drain)]
-    async fn an_unreadable_chain_ends_once_and_retires_its_conversations() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_unreadable")
-                .to_string_lossy(),
-            "chain_unreadable_ws",
-        )
-        .await;
-        let chain = chain(
-            "corrupt",
-            &ws.name,
-            2,
-            3,
-            branch("two"),
-            vec![branch("three")],
-        );
-        let sibling = crate::address::AgentAddress::worker_branch("one".to_owned()).id();
-        crate::session::store()
-            .set_branch(&sibling, None, Some("one"), None, Some(&chain), None)
+        crate::jobs::delete_chain_step(&record_id(&chain.id, 2))
             .await
-            .expect("an earlier step's conversation records the chain");
-        let admin = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
-        let mut admin_rx = crate::agent::message_router::register_agent(&admin);
-
-        assert!(
-            abandon_unreadable(
-                &Stored::Unreadable(None),
-                &branch("two"),
-                &ws.name,
-                Some(&record_id(&chain.id, 2)),
-            )
-            .await,
-            "an unreadable step is abandoned"
-        );
-
-        let job = tokio::time::timeout(std::time::Duration::from_secs(2), admin_rx.recv())
-            .await
-            .expect("the chain's failure is delivered")
-            .expect("the failure envelope");
-        assert!(job.content.contains("Step 2 failed"), "{}", job.content);
-        assert!(
-            job.content.contains("stored record could not be read"),
-            "{}",
-            job.content
-        );
-        assert!(
-            crate::session::store().get_launch_stopped(&sibling).await,
-            "a sibling step's conversation is retired with the chain"
-        );
-        assert!(
-            crate::jobs::chain_sessions(&chain.id)
-                .await
-                .expect("read the chain's conversations")
-                .is_empty(),
-            "so no step of it can report the ending again"
-        );
-        assert_eq!(
-            crate::jobs::chain_has_records(&chain.id, 1..=chain.total()).await,
-            Some(false),
-            "and its rows are gone"
-        );
-        crate::agent::message_router::unregister_agent(&admin);
+            .expect("clean up the step's envelope");
     }
 
     async fn managed_workspace(dir: &str, name: &str) -> crate::Workspace {
@@ -1680,42 +1549,13 @@ mod tests {
         assert!(err.contains("hint:"), "{err}");
         assert!(err.contains("do not chain it"), "{err}");
         assert_eq!(
-            crate::jobs::chain_has_records(&id_of("draft it", &outer, &next, false), 1..=2).await,
+            crate::jobs::chain_has_records(
+                &id_of("draft it", &managed.name, &outer, &next, false),
+                1..=2
+            )
+            .await,
             Some(false),
             "nothing ran"
-        );
-    }
-
-    /// A chain recorded before a step could hand its folder on still reads, keeping today's folders
-    /// for the rest.
-    #[tokio::test]
-    #[serial_test::serial(drain)]
-    async fn a_chain_recorded_before_a_step_handed_its_folder_on_keeps_todays_folders() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
-        let stored = Stored::parse(Some(
-            json!({
-                "id": "old_chain",
-                "task": "draft it",
-                "user": crate::users::ADMIN_USER_NAME,
-                "channel": "gui",
-                "workspace": "personal:admin",
-                "current": {"addressee": "worker"},
-                "step": 2,
-                "next": [],
-            })
-            .to_string(),
-        ));
-        let chain = stored
-            .step()
-            .expect("an older record still reads as a chain step");
-        assert_eq!(
-            chain.inherited, None,
-            "a folder it never recorded is not invented"
-        );
-        assert!(
-            worked_in(chain).await.is_none(),
-            "a worker keeps the chain's own workspace"
         );
     }
 
@@ -1757,16 +1597,11 @@ mod tests {
     async fn a_command_line_chain_opens_its_own_record() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_record")
-                .to_string_lossy(),
-            "chain_record_ws",
-        )
-        .await;
+        let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
+        std::fs::create_dir_all(&ws.path).unwrap();
         let chain = chain(
             "recorded",
-            "chain_record_ws",
+            &ws.name,
             1,
             2,
             branch("recorded_one"),
@@ -1842,16 +1677,11 @@ mod tests {
     async fn the_chains_final_answer_completes_its_record() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_record_final")
-                .to_string_lossy(),
-            "chain_record_final_ws",
-        )
-        .await;
+        let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
+        std::fs::create_dir_all(&ws.path).unwrap();
         let chain = chain(
             "recorded_final",
-            "chain_record_final_ws",
+            &ws.name,
             1,
             1,
             branch("recorded_final_one"),

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use crate::ChatRole;
-use crate::agent::registry::{AgentHandle, NonAgentCallHandle, ParentKey};
+use crate::agent::registry::{AgentHandle, NonAgentCallHandle};
 use crate::gui::dialog;
 use crate::gui::session_view::{
     MAX_TOOL_TOOLTIP_WIDTH, SessionEntry, ToolBlockView, ToolCallEntry, build_ledger, tool_block,
@@ -27,6 +27,7 @@ use crate::gui::session_view::{
 };
 use crate::gui::theme;
 use crate::gui::widgets;
+use crate::work_unit::WorkUnit;
 use chrono::{DateTime, Utc};
 
 use iced::widget::{Column, Row, Space, button, column, container, mouse_area, row, text, tooltip};
@@ -48,10 +49,11 @@ const MAX_GROUP_LABEL_CHARS: usize = 104;
 /// Maximum width of a metric tooltip body.
 const MAX_METRIC_TOOLTIP_WIDTH: f32 = 360.0;
 
-/// What a stop action stops: a research run, one branch launch or one `dispatch` chain; never
-/// rendered as text.
+/// What a stop action stops: a quick analysis round, a research run, one branch launch or one
+/// `dispatch` chain; never rendered as text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StopTarget {
+    AnalyzeRound(String),
     Research(String),
     Launch(String),
     Chain(String),
@@ -189,14 +191,15 @@ impl DisplayGroup {
     }
 }
 
-/// Map a parent key to its display group kind.
-fn parent_group_kind(parent: &ParentKey) -> GroupKind {
-    match parent {
-        ParentKey::Ticket(_) => GroupKind::Ticket,
-        ParentKey::AnalyzeRound(_) => GroupKind::AnalyzeRound,
-        ParentKey::Research(_) => GroupKind::Research,
-        ParentKey::Launch(_) => GroupKind::Launch,
-        ParentKey::Chain(_) => GroupKind::Chain,
+/// Map a work unit to its display group kind.
+fn parent_group_kind(work: &WorkUnit) -> GroupKind {
+    match work {
+        WorkUnit::Ticket { .. } => GroupKind::Ticket,
+        WorkUnit::AnalyzeRound { .. } => GroupKind::AnalyzeRound,
+        WorkUnit::Research { .. } => GroupKind::Research,
+        WorkUnit::Launch { .. } => GroupKind::Launch,
+        WorkUnit::Chain { .. } => GroupKind::Chain,
+        WorkUnit::Turn => GroupKind::Singleton,
     }
 }
 
@@ -249,14 +252,14 @@ fn build_groups(
 
     for agent in agents {
         let workspace = agent.workspace_name.clone();
-        if let Some(parent) = &agent.parent_key {
+        if agent.work != WorkUnit::Turn {
             let idx = find_group(
-                parent_group_kind(parent),
-                parent.key(),
+                parent_group_kind(&agent.work),
+                agent.work.key(),
                 &workspace,
                 &mut groups,
             );
-            adopt_label(&agent.parent_label, &mut groups[idx]);
+            adopt_label(&agent.work.label().map(str::to_string), &mut groups[idx]);
             groups[idx]
                 .items
                 .push(DisplayItem::Agent(Box::new(AgentCard {
@@ -275,14 +278,9 @@ fn build_groups(
 
     for call in calls {
         let workspace = call.workspace.clone();
-        if let Some(parent) = &call.parent_key {
-            let idx = find_group(
-                parent_group_kind(parent),
-                parent.key(),
-                &workspace,
-                &mut groups,
-            );
-            adopt_label(&call.parent_label, &mut groups[idx]);
+        if let Some(work) = &call.work {
+            let idx = find_group(parent_group_kind(work), work.key(), &workspace, &mut groups);
+            adopt_label(&work.label().map(str::to_string), &mut groups[idx]);
             // Run-lifetime orchestrator markers render as an indicator on the group, not a call
             // card.
             if call.run_lifetime {
@@ -438,6 +436,9 @@ fn render_group(
     // carried by the message, never rendered. A job or ticket group has none: its card is shown only
     // while nothing of the record is live, and a ticket's stage agents are stopped on the board.
     let stop = match group.kind {
+        GroupKind::AnalyzeRound => {
+            Some(("Cancel run", StopTarget::AnalyzeRound(group.key.clone())))
+        }
         GroupKind::Research => Some(("Cancel run", StopTarget::Research(group.key.clone()))),
         GroupKind::Launch => Some(("Stop launch", StopTarget::Launch(group.key.clone()))),
         GroupKind::Chain => Some(("Stop chain", StopTarget::Chain(group.key.clone()))),
@@ -484,6 +485,19 @@ fn render_group(
 /// target's key is never displayed.
 fn stop_confirm_dialog(target: &StopTarget) -> Element<'static, RunningMessage> {
     let (title, body, keep, confirm): (&str, &[&str], &str, &str) = match target {
+        StopTarget::AnalyzeRound(_) => (
+            "Cancel this analysis round?",
+            &[
+                "Confirming will:",
+                "• stop all agents of this round — an in-flight tool or LLM call \
+                 may finish, but no further work happens;\n\
+                 • drop its result — nothing is delivered to the conversation that \
+                 dispatched it;\n\
+                 • remove the round permanently — it can never resume.",
+            ],
+            "Keep round",
+            "Cancel run",
+        ),
         StopTarget::Research(_) => (
             "Cancel this research run?",
             &[

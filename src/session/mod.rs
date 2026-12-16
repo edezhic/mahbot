@@ -59,6 +59,8 @@ fn is_dangling_tool_call_frame(role: ChatRole, content: &str) -> bool {
     decoded_tool_calls(&ChatMessage {
         role,
         content: content.to_string(),
+        turn_id: None,
+        pending_job_id: None,
     })
     .is_some_and(|calls| !calls.is_empty())
 }
@@ -114,8 +116,10 @@ crate::define_store! {
 
 crate::columns! {
     SESSION_MESSAGE_COLUMNS [SM] {
-        ROLE    => "role",
-        CONTENT => "content",
+        ROLE           => "role",
+        CONTENT        => "content",
+        TURN_ID        => "turn_id",
+        PENDING_JOB_ID => "pending_job_id",
     }
 }
 
@@ -178,9 +182,9 @@ pub(crate) struct SessionContext {
     /// The conversation that asked for this branch's launch: its branch and folder, so a worker
     /// branch's report returns there ([`crate::Launch::reply_to`]).
     pub reply_to: Option<crate::agent::message_router::Asker>,
-    /// The chain this branch is a step of: the recovered turn hands its answer on as the
+    /// The chain step this branch is a step of: the recovered turn hands its answer on as the
     /// interrupted one would have.
-    pub chain: crate::launch::Stored,
+    pub chain: Option<Box<crate::launch::Chain>>,
     /// The schema this branch's answer must come back as.
     pub extract: Option<crate::extract::Extract>,
 }
@@ -226,10 +230,13 @@ impl NoteContext {
 
 /// The conversation an [`Asker`](crate::agent::message_router::Asker) stored as JSON names; `None`
 /// when nothing is stored or it does not read.
-fn asker_of(stored: Option<String>) -> Option<String> {
-    serde_json::from_str::<crate::agent::message_router::Asker>(&stored?)
-        .ok()
-        .map(|asker| asker.launch.agent_id)
+fn asker_of(stored: Option<String>) -> anyhow::Result<Option<String>> {
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    let asker: crate::agent::message_router::Asker =
+        serde_json::from_str(&stored).context("a conversation's reply_to is unreadable")?;
+    Ok(Some(asker.launch.agent_id))
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -263,8 +270,9 @@ fn session_metadata_from_row(
 }
 
 /// Row insert shared by the append and settle paths.
-const INSERT_SESSION_ROW: &str =
-    "INSERT INTO sessions (agent_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4)";
+const INSERT_SESSION_ROW: &str = "INSERT INTO sessions \
+     (agent_id, role, content, created_at, turn_id, pending_job_id) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 
 /// The session metadata a message batch writes in the SAME transaction as its rows.
 #[derive(Clone, Copy, Default)]
@@ -319,7 +327,9 @@ async fn insert_messages_in_transaction(
                 agent_id,
                 msg.role.to_string(),
                 msg.content.clone(),
-                now.clone()
+                now.clone(),
+                msg.turn_id.clone(),
+                msg.pending_job_id.clone()
             ],
         )
         .await?;
@@ -399,6 +409,11 @@ fn counter_clause(column: MetadataColumn, param: usize, replace: bool) -> String
     } else {
         format!("{col} = {col} + ?{param}")
     }
+}
+
+/// The `session_metadata.launch_stopped` marker value: `"1"` when stopped, `"0"` when cleared.
+fn launch_stopped_value(stopped: bool) -> Value {
+    Value::Text(if stopped { "1" } else { "0" }.into())
 }
 
 /// Upsert one `session_metadata` column in a caller-owned transaction; `created_at` is INSERT-only.
@@ -522,6 +537,8 @@ fn session_message_from_row(row: &Row) -> Result<ChatMessage> {
             .parse::<ChatRole>()
             .map_err(|e| anyhow!(e))?,
         content: row.get(COL_SM_CONTENT)?,
+        turn_id: row.get(COL_SM_TURN_ID)?,
+        pending_job_id: row.get(COL_SM_PENDING_JOB_ID)?,
     })
 }
 
@@ -535,7 +552,6 @@ enum MetadataColumn {
     CustomRole,
     CustomIdentifier,
     ReplyTo,
-    Chain,
     Extract,
     LaunchStopped,
     WorkspaceName,
@@ -554,7 +570,6 @@ impl MetadataColumn {
             Self::CustomRole => "custom_role",
             Self::CustomIdentifier => "custom_identifier",
             Self::ReplyTo => "reply_to",
-            Self::Chain => "chain",
             Self::Extract => "extract",
             Self::LaunchStopped => "launch_stopped",
             Self::WorkspaceName => "workspace_name",
@@ -571,6 +586,8 @@ pub(crate) struct SettledRow {
     pub role: String,
     pub content: String,
     pub created_at: String,
+    pub turn_id: Option<String>,
+    pub pending_job_id: Option<String>,
 }
 
 /// Build the final post-frame session-row sequence for a settle: results must appear in FRAME CALL
@@ -600,6 +617,10 @@ fn build_settle_sequence(
         .collect();
 
     let mut sequence = Vec::new();
+    let turn_id = captured
+        .iter()
+        .find_map(|row| row.turn_id.clone())
+        .or_else(|| follow_up.iter().find_map(|msg| msg.turn_id.clone()));
     for call in frame_calls {
         if let Some(content) = new_results.get(call.id.as_str()) {
             let payload = crate::ToolResultPayload {
@@ -610,6 +631,8 @@ fn build_settle_sequence(
                 role: "tool".to_string(),
                 content: serde_json::to_string(&payload)?,
                 created_at: now.to_string(),
+                turn_id: turn_id.clone(),
+                pending_job_id: None,
             });
         } else if let Some(&i) = captured_by_call_id.get(&call.id) {
             sequence.push(captured[i].clone());
@@ -620,6 +643,8 @@ fn build_settle_sequence(
             role: msg.role.to_string(),
             content: msg.content.clone(),
             created_at: now.to_string(),
+            turn_id: msg.turn_id.clone(),
+            pending_job_id: msg.pending_job_id.clone(),
         });
     }
     Ok(sequence)
@@ -813,6 +838,8 @@ impl SessionStore {
             let msg = ChatMessage {
                 role: ChatRole::Assistant,
                 content,
+                turn_id: None,
+                pending_job_id: None,
             };
             if let Some(calls) = decoded_tool_calls(&msg) {
                 // Frame call order is the provider-valid result order.
@@ -831,13 +858,16 @@ impl SessionStore {
         let captured: Vec<SettledRow> = tx
             // Raw indices: `created_at` is not part of SESSION_MESSAGE_COLUMNS.
             .query_map_strict(
-                "SELECT role, content, created_at FROM sessions WHERE agent_id = ?1 AND id > ?2 ORDER BY id",
+                "SELECT role, content, created_at, turn_id, pending_job_id FROM sessions \
+                 WHERE agent_id = ?1 AND id > ?2 ORDER BY id",
                 params![agent_id, frame_row_id],
                 |row| {
                     Ok::<_, anyhow::Error>(SettledRow {
                         role: row.get(0)?,
                         content: row.get(1)?,
                         created_at: row.get(2)?,
+                        turn_id: row.get(3)?,
+                        pending_job_id: row.get(4)?,
                     })
                 },
             )
@@ -861,7 +891,9 @@ impl SessionStore {
                     agent_id,
                     row.role.clone(),
                     row.content.clone(),
-                    row.created_at.clone()
+                    row.created_at.clone(),
+                    row.turn_id.clone(),
+                    row.pending_job_id.clone()
                 ],
             )
             .await
@@ -971,14 +1003,15 @@ impl SessionStore {
     /// Like [`Self::list_sessions_with_metadata_checked`], but excludes sessions whose `agent_id`
     /// starts with any of the given prefixes (`"manager_"`, `"ticket_"`, …) via parameterised
     /// `NOT LIKE ?N` placeholders — no string interpolation into SQL. A chain-step session is
-    /// always listed: its conversation is the step's only durable record, and a one-off role's
-    /// transient `rolerun_` conversation would otherwise lose its chain entirely.
+    /// always listed through its pending envelope (`keep_agent_ids`) — so a one-off role's transient
+    /// `rolerun_` conversation would not lose its chain entirely.
     ///
     /// Strict, unlike the plain list: the dead-session poller prunes its records against this list,
     /// so a failed read must not look like "no sessions".
     pub(crate) async fn list_sessions_with_metadata_excluding(
         &self,
         exclude_prefixes: &[&str],
+        keep_agent_ids: &[String],
     ) -> Result<Vec<SessionMetadata>> {
         if exclude_prefixes.is_empty() {
             return self.list_sessions_with_metadata_checked().await;
@@ -991,14 +1024,24 @@ impl SessionStore {
             .collect::<Vec<_>>()
             .join(" AND ");
 
-        let params: Vec<db::Value> = exclude_prefixes
+        let mut params: Vec<db::Value> = exclude_prefixes
             .iter()
             .map(|p| db::Value::Text(format!("{p}%")))
             .collect();
+        let kept = if keep_agent_ids.is_empty() {
+            String::new()
+        } else {
+            let first = params.len() + 1;
+            let placeholders: Vec<String> = (0..keep_agent_ids.len())
+                .map(|offset| format!("?{}", first + offset))
+                .collect();
+            params.extend(keep_agent_ids.iter().cloned().map(db::Value::Text));
+            format!(" OR sm.agent_id IN ({})", placeholders.join(", "))
+        };
 
         self.conn
             .query_map_strict(
-                &sessions_list_sql(&format!("WHERE ({excluded}) OR sm.chain IS NOT NULL")),
+                &sessions_list_sql(&format!("WHERE ({excluded}){kept}")),
                 params,
                 session_metadata_row,
             )
@@ -1025,43 +1068,163 @@ impl SessionStore {
         })
     }
 
-    async fn get_session_context(&self, agent_id: &str) -> Option<SessionContext> {
+    /// The pending-envelope id bound to the conversation's last user message, when one is.
+    pub(crate) async fn last_user_pending_job_id(&self, agent_id: &str) -> Result<Option<String>> {
+        let rows = self
+            .conn
+            .query(
+                "SELECT pending_job_id FROM sessions \
+                 WHERE agent_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT 1",
+                params![agent_id],
+            )
+            .await
+            .context("read the last user message's pending-envelope binding")?;
+        match rows.first() {
+            Some(row) => Ok(row.get::<Option<String>>(0)?),
+            None => Ok(None),
+        }
+    }
+
+    /// The persisted final answer of the turn the pending launch `pending_job_id` started, when
+    /// that turn finalized before the process died. Both the launch message and the answer are
+    /// found by identity — the message by its pending-job binding, the answer by the turn that
+    /// message opened — never by content or arrival time, so a note mid-turn is not a boundary and
+    /// two identical launches never bind to each other's answer. A re-delivered launch keeps the
+    /// same binding, so the latest occurrence whose turn produced an answer wins.
+    pub(crate) async fn completed_answer_for(
+        &self,
+        agent_id: &str,
+        pending_job_id: &str,
+    ) -> Result<Option<String>> {
+        let launch_rows = self
+            .conn
+            .query(
+                "SELECT id, turn_id FROM sessions \
+                 WHERE agent_id = ?1 AND role = 'user' AND pending_job_id = ?2 \
+                 ORDER BY id DESC",
+                params![agent_id, pending_job_id],
+            )
+            .await
+            .context("find a launch message in its conversation")?;
+        for row in &launch_rows {
+            let message_id: i64 = row.get(0)?;
+            let Some(turn_id): Option<String> = row.get(1)? else {
+                continue;
+            };
+            let rows = self
+                .conn
+                .query(
+                    "SELECT content FROM sessions \
+                     WHERE agent_id = ?1 AND role = 'assistant' AND id > ?2 AND turn_id = ?3 \
+                     ORDER BY id DESC LIMIT 1",
+                    params![agent_id, message_id, turn_id],
+                )
+                .await
+                .context("read a launch turn's final answer")?;
+            if let Some(row) = rows.first() {
+                let answer: String = row.get(0)?;
+                if !is_dangling_tool_call_frame(ChatRole::Assistant, &answer) {
+                    return Ok(Some(answer));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every pending-envelope id whose launch message shares the turn of `pending_job_id`'s latest
+    /// message — the launches one answer answers.
+    pub(crate) async fn pending_job_ids_in_turn(
+        &self,
+        agent_id: &str,
+        pending_job_id: &str,
+    ) -> Result<Vec<String>> {
+        let rows = self
+            .conn
+            .query(
+                "SELECT turn_id FROM sessions \
+                 WHERE agent_id = ?1 AND role = 'user' AND pending_job_id = ?2 \
+                 ORDER BY id DESC LIMIT 1",
+                params![agent_id, pending_job_id],
+            )
+            .await
+            .context("find a launch message's turn")?;
+        let Some(turn_id) = rows
+            .first()
+            .map(|row| row.get::<Option<String>>(0))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(Vec::new());
+        };
+        let rows = self
+            .conn
+            .query(
+                "SELECT pending_job_id FROM sessions \
+                 WHERE agent_id = ?1 AND role = 'user' AND turn_id = ?2 \
+                 AND pending_job_id IS NOT NULL ORDER BY id",
+                params![agent_id, turn_id],
+            )
+            .await
+            .context("list a turn's launch messages")?;
+        let mut ids = Vec::new();
+        for row in &rows {
+            let id: String = row.get(0)?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub(crate) async fn get_session_context(
+        &self,
+        agent_id: &str,
+    ) -> anyhow::Result<Option<SessionContext>> {
         let rows = self
             .conn
             .query(
                 "SELECT channel, user_name, workspace_name, role, custom_role, custom_identifier, \
-                 reply_to, chain, extract FROM session_metadata WHERE agent_id = ?1",
+                 reply_to, extract FROM session_metadata WHERE agent_id = ?1",
                 params![agent_id],
             )
             .await
-            .ok()?;
-        rows.first().and_then(|row| {
-            let channel: Option<String> = row.get(0).ok();
-            let user_name: Option<String> = row.get(1).ok();
-            let workspace_name: Option<String> = row.get(2).ok();
-            let role: Option<String> = row.get(3).ok();
-            let custom_role: Option<String> = row.get(4).ok().flatten();
-            let custom_identifier: Option<String> = row.get(5).ok().flatten();
-            let reply_to = row
-                .get::<Option<String>>(6)
-                .ok()
-                .flatten()
-                .and_then(|json| serde_json::from_str(&json).ok());
-            let chain = crate::launch::Stored::parse(row.get::<Option<String>>(7).ok().flatten());
-            let extract =
-                crate::extract::Extract::from_stored(row.get::<Option<String>>(8).ok().flatten());
-            Some(SessionContext {
-                channel: channel?,
-                user_name: user_name?,
-                workspace_name: workspace_name?,
-                role: role?,
-                custom_role,
-                custom_identifier,
-                reply_to,
-                chain,
-                extract,
+            .context("read a conversation's metadata")?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let channel: Option<String> = row.get(0)?;
+        let user_name: Option<String> = row.get(1)?;
+        let workspace_name: Option<String> = row.get(2)?;
+        let role: Option<String> = row.get(3)?;
+        let custom_role: Option<String> = row.get(4)?;
+        let custom_identifier: Option<String> = row.get(5)?;
+        let reply_to = row
+            .get::<Option<String>>(6)?
+            .map(|json| {
+                serde_json::from_str(&json).context("a conversation's reply_to is unreadable")
             })
-        })
+            .transpose()?;
+        let extract = crate::extract::Extract::from_stored(row.get::<Option<String>>(7)?)?;
+        let (Some(channel), Some(user_name), Some(workspace_name), Some(role)) =
+            (channel, user_name, workspace_name, role)
+        else {
+            return Ok(None);
+        };
+        let chain = crate::jobs::pending_chain_for(agent_id)
+            .await
+            .context("read a conversation's pending chain envelope")?
+            .map(Box::new);
+        Ok(Some(SessionContext {
+            channel,
+            user_name,
+            workspace_name,
+            role,
+            custom_role,
+            custom_identifier,
+            reply_to,
+            chain,
+            extract,
+        }))
     }
 
     /// Upsert one `session_metadata` column; `last_activity` is stamped only when the row is
@@ -1317,10 +1480,10 @@ impl SessionStore {
     }
 
     /// Record this session's branch kind and address — a custom role's name plus the branch it
-    /// continues, or a worker branch's `None` role plus its branch name — the conversation that
-    /// asked for it, and the chain step it runs, so the session resumes as the same branch without
-    /// parsing the agent ID. All four columns go in ONE upsert on every turn, so a single failed
-    /// write cannot leave the branch without a recorded role.
+    /// continues, or a worker branch's `None` role plus its branch name — and the conversation that
+    /// asked for it, so the session resumes as the same branch without parsing the agent ID. All
+    /// four columns go in ONE upsert on every turn, so a single failed write cannot leave the
+    /// branch without a recorded role.
     ///
     /// `reply_to` ([`crate::Launch::reply_to`]) is stored as JSON, `extract`
     /// ([`crate::Launch::extract`]) as the answer's schema.
@@ -1330,7 +1493,6 @@ impl SessionStore {
         role_name: Option<&str>,
         identifier: Option<&str>,
         reply_to: Option<&crate::agent::message_router::Asker>,
-        chain: Option<&crate::launch::Chain>,
         extract: Option<&crate::extract::Extract>,
     ) -> Result<()> {
         let now = db::now();
@@ -1338,39 +1500,33 @@ impl SessionStore {
         let role_col = MetadataColumn::CustomRole.as_str();
         let id_col = MetadataColumn::CustomIdentifier.as_str();
         let reply_col = MetadataColumn::ReplyTo.as_str();
-        let chain_col = MetadataColumn::Chain.as_str();
         let extract_col = MetadataColumn::Extract.as_str();
         let reply_json = reply_to
             .map(serde_json::to_string)
             .transpose()
             .context("Failed to encode the branch's reply-to")?;
-        let chain_json = chain
-            .map(serde_json::to_string)
-            .transpose()
-            .context("Failed to encode the branch's chain")?;
         // The canonical text, so two spellings of one schema are one stored value.
         let extract_json = extract.map(crate::extract::Extract::canonical);
         self.conn
             .upsert_row(
                 &format!(
                     "UPDATE session_metadata SET {role_col} = ?1, {id_col} = ?2, {reply_col} = ?3, \
-                     {chain_col} = ?4, {extract_col} = ?5 WHERE agent_id = ?6"
+                     {extract_col} = ?4 WHERE agent_id = ?5"
                 ),
                 || {
                     params![
                         role_name,
                         identifier,
                         reply_json.clone(),
-                        chain_json.clone(),
                         extract_json.clone(),
                         agent_id
                     ]
                 },
                 &format!(
                     "INSERT INTO session_metadata \
-                     (agent_id, last_activity, {role_col}, {id_col}, {reply_col}, {chain_col}, \
+                     (agent_id, last_activity, {role_col}, {id_col}, {reply_col}, \
                      {extract_col}, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
                      ON CONFLICT(agent_id) DO NOTHING"
                 ),
                 params![
@@ -1379,7 +1535,6 @@ impl SessionStore {
                     role_name,
                     identifier,
                     reply_json.clone(),
-                    chain_json.clone(),
                     extract_json.clone(),
                     created_at.as_str()
                 ],
@@ -1396,28 +1551,24 @@ impl SessionStore {
 
     /// Persist the launch-stopped marker (`"1"`) or clear it (`"0"`).
     pub(crate) async fn set_launch_stopped(&self, agent_id: &str, stopped: bool) -> Result<()> {
-        let flag = if stopped { "1" } else { "0" };
         self.set_metadata_value(
             agent_id,
             MetadataColumn::LaunchStopped,
-            db::Value::Text(flag.into()),
+            launch_stopped_value(stopped),
         )
         .await
     }
 
-    /// Record (or clear) the chain step a conversation is running. Stored as JSON.
-    pub(crate) async fn set_chain(
-        &self,
-        agent_id: &str,
-        chain: Option<&crate::launch::Chain>,
-    ) -> Result<()> {
-        let value = chain
-            .map(serde_json::to_string)
-            .transpose()
-            .context("Failed to encode a chain step")?
-            .map_or(db::Value::Null, db::Value::Text);
-        self.set_metadata_value(agent_id, MetadataColumn::Chain, value)
-            .await
+    /// The launch-stopped marker inside a caller-owned transaction, so abandoning a branch's
+    /// launches and marking it stopped commit together or not at all.
+    pub(crate) async fn set_launch_stopped_in_tx(tx: &TxGuard<'_>, agent_id: &str) -> Result<()> {
+        set_metadata_value_in_tx(
+            tx,
+            agent_id,
+            MetadataColumn::LaunchStopped,
+            launch_stopped_value(true),
+        )
+        .await
     }
 
     /// Whether a conversation still exists. A read fault is an error, never "gone" — a caller that
@@ -1536,7 +1687,7 @@ impl SessionStore {
             .await
             .context("read the asker of the branches asked about")?;
         for row in &rows {
-            if asker_of(row.get::<Option<String>>(1).ok().flatten()).as_deref() == Some(caller)
+            if asker_of(row.get::<Option<String>>(1)?)?.as_deref() == Some(caller)
                 && let Ok(agent_id) = row.get::<String>(0)
             {
                 asked.insert(agent_id);
@@ -1554,14 +1705,13 @@ impl SessionStore {
             .await
             .context("read the asker of the queued handovers asked about")?;
         for row in &rows {
-            let asked_by = row
-                .get::<Option<String>>(1)
-                .ok()
-                .flatten()
-                .and_then(|envelope| {
-                    serde_json::from_str::<crate::agent::message_router::AgentJob>(&envelope).ok()
-                })
-                .and_then(|job| job.custom_role)
+            let envelope = row
+                .get::<Option<String>>(1)?
+                .context("a pending job carries no envelope")?;
+            let job: crate::agent::message_router::AgentJob =
+                serde_json::from_str(&envelope).context("a pending job envelope is unreadable")?;
+            let asked_by = job
+                .custom_role
                 .and_then(|launch| launch.reply_to)
                 .map(|asker| asker.launch.agent_id);
             if asked_by.as_deref() == Some(caller)
@@ -1780,8 +1930,8 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
             .iter()
             .map(|prefix| Value::Text(format!("{prefix}%"))),
     );
-    // A session with a live agent is never purged: a stage or maintainer waiting for its analysis
-    // keeps it.
+    // A session with a live agent is never purged: a stage or maintainer waiting for its rounds
+    // and workers keeps it.
     let (live_in, live_params) = crate::agent::registry::AgentRegistry::live_agent_in("agent_id");
     let live_predicate = live_in.map_or_else(String::new, |p| format!(" AND NOT ({p})"));
     build_params.extend(live_params);
@@ -1952,11 +2102,9 @@ pub(crate) fn normalize_user_name<'a>(user_name: &'a str, context: &str) -> &'a 
     }
 }
 
-/// Clear the session for a user/role/workspace. Fail-closed: unfinished sync jobs are abandoned
-/// FIRST and a failed abandon aborts the clear, which would otherwise orphan them.
+/// Clear the session for a user/role/workspace.
 pub async fn clear_session(user_name: &str, role: &str, ws_name: &str) -> anyhow::Result<String> {
     let agent_id = crate::address::AgentAddress::routed(user_name, role, ws_name).id();
-    crate::jobs::abandon_session_jobs(&agent_id).await?;
     crate::session::store().delete(&agent_id).await?;
     Ok("Session cleared. Starting fresh.".to_string())
 }
@@ -2008,6 +2156,7 @@ mod tests {
             .append_turn_message(
                 agent_id,
                 msg,
+                None,
                 ws,
                 &crate::Role::Assistant,
                 &crate::work_unit::WorkUnit::Turn,
@@ -2055,47 +2204,6 @@ mod tests {
             store().load(&k).await.len(),
             1,
             "the infallible reader keeps its skip-undecodable-rows contract"
-        );
-    }
-
-    #[tokio::test]
-    async fn clear_session_abandons_owned_sync_jobs() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
-        // clear_session resolves the pin internally, so the sync job must be owned by that agent
-        // id.
-        let agent_id =
-            crate::address::AgentAddress::routed("clear_user", "engineer", "clear_ws").id();
-
-        crate::jobs::spawn_job(
-            conn,
-            "clear_sess_sync",
-            "task",
-            "clear_ws",
-            "clear_user",
-            "telegram",
-            crate::Role::Engineer,
-            &[],
-            &crate::jobs::SpawnChild::Analyze,
-            crate::jobs::Dispatch {
-                caller: Some(&agent_id),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        crate::session::clear_session("clear_user", "engineer", "clear_ws")
-            .await
-            .unwrap();
-
-        let rows = conn
-            .query("SELECT id FROM jobs WHERE id = 'clear_sess_sync'", ())
-            .await
-            .unwrap();
-        assert!(
-            rows.is_empty(),
-            "clear_session abandoned the session's sync job"
         );
     }
 
@@ -2368,8 +2476,7 @@ mod tests {
             &live,
             crate::Role::Worker,
             &ws,
-            None,
-            Some(crate::agent::registry::ParentKey::Launch(live.clone())),
+            crate::work_unit::WorkUnit::launch(live.clone()),
         );
         // A branch a launched job targets is waiting for its round.
         crate::jobs::spawn_job(
@@ -2491,7 +2598,7 @@ mod tests {
         )
         .expect("the schema is accepted");
         store
-            .set_branch(&agent_id, None, Some("night"), None, None, Some(&extract))
+            .set_branch(&agent_id, None, Some("night"), None, Some(&extract))
             .await
             .expect("the conversation records the schema");
         let rows = store
@@ -2520,13 +2627,14 @@ mod tests {
         let ctx = store
             .get_session_context(&agent_id)
             .await
-            .expect("the conversation reads back");
+            .expect("the conversation reads back")
+            .expect("the conversation exists");
         assert_eq!(ctx.extract.as_ref(), Some(&extract));
 
         // A later turn with no schema records none, so an ordinary turn is never shaped by an
         // earlier one's.
         store
-            .set_branch(&agent_id, None, Some("night"), None, None, None)
+            .set_branch(&agent_id, None, Some("night"), None, None)
             .await
             .expect("the conversation is rewritten");
         assert!(
@@ -2534,9 +2642,176 @@ mod tests {
                 .get_session_context(&agent_id)
                 .await
                 .expect("the conversation reads back")
+                .expect("the conversation exists")
                 .extract
                 .is_none(),
             "a turn with no schema records none"
+        );
+    }
+
+    /// A conversation's chain step derives from its pending envelope alone.
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)] // one crash window: replay, derive, then consume
+    async fn chain_context_derives_from_the_pending_envelope() {
+        crate::util::test::init_test_stores().await;
+        let k = unique_key();
+        let agent = crate::address::AgentAddress::worker_branch(k.clone()).id();
+        store()
+            .batch_append_with_context(
+                &agent,
+                &[ChatMessage::user("step")],
+                BatchMetadata::context("gui", "tester", "test_ws", "worker"),
+            )
+            .await
+            .unwrap();
+        let chain = crate::launch::Chain {
+            id: format!("chain_{k}"),
+            task: "draft it".to_string(),
+            user: "tester".to_string(),
+            channel: "gui".to_string(),
+            workspace: "test_ws".to_string(),
+            inherited: None,
+            current: crate::launch::Step {
+                addressee: crate::tools::send::Addressee::WorkerBranch,
+                place: None,
+                branch: Some(k.clone()),
+                name: None,
+                extract: None,
+            },
+            step: 1,
+            next: Vec::new(),
+            suppressed: false,
+        };
+        let mut job = crate::agent::message_router::AgentJob::new(
+            "step",
+            "test_ws",
+            "tester",
+            "gui",
+            crate::agent::message_router::MessageKind::UserMessage,
+            crate::Role::Worker,
+        );
+        job.custom_role = Some(crate::Launch {
+            role: crate::Role::Worker,
+            name: String::new(),
+            identifier: Some(k.clone()),
+            prompt: String::new(),
+            tools: Vec::new(),
+            agent_id: agent.clone(),
+            reply_to: None,
+            chain: Some(Box::new(chain.clone())),
+            extract: None,
+        });
+        let record = crate::launch::record_id(&chain.id, chain.step);
+        crate::agent::message_router::persist_pending(&job, record.clone())
+            .await
+            .expect("persist the chain step");
+
+        let ctx = store()
+            .get_session_context(&agent)
+            .await
+            .expect("the conversation reads back")
+            .expect("the conversation exists");
+        let seen = ctx.chain.expect("the pending envelope's chain step");
+        assert_eq!(seen.id, chain.id);
+
+        // Remove the envelope: the conversation is ordinary again.
+        store()
+            .conn
+            .execute(
+                "DELETE FROM pending_jobs WHERE id = ?1",
+                params![record.as_str()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            store()
+                .get_session_context(&agent)
+                .await
+                .expect("the conversation reads back")
+                .expect("the conversation exists")
+                .chain
+                .is_none(),
+            "without an envelope the conversation is ordinary"
+        );
+    }
+
+    /// The dead-session list keeps a pending chain envelope's target even under an excluded
+    /// prefix, because its pending envelope is the step's durable record.
+    #[tokio::test]
+    async fn list_excluding_keeps_a_pending_chain_target() {
+        crate::util::test::init_test_stores().await;
+        let k = unique_key();
+        let agent = format!("rolerun_{k}");
+        store()
+            .conn
+            .execute(
+                "INSERT INTO session_metadata \
+                 (agent_id, last_activity, message_count, image_count, created_at) \
+                 VALUES (?1, ?2, 0, 0, ?2)",
+                params![agent.as_str(), db::now()],
+            )
+            .await
+            .unwrap();
+        let chain = crate::launch::Chain {
+            id: format!("kept_chain_{k}"),
+            task: "draft it".to_string(),
+            user: "tester".to_string(),
+            channel: "gui".to_string(),
+            workspace: "test_ws".to_string(),
+            inherited: None,
+            current: crate::launch::Step {
+                addressee: crate::tools::send::Addressee::Role,
+                place: None,
+                branch: None,
+                name: Some(k.clone()),
+                extract: None,
+            },
+            step: 1,
+            next: Vec::new(),
+            suppressed: false,
+        };
+        let mut job = crate::agent::message_router::AgentJob::new(
+            "step",
+            "test_ws",
+            "tester",
+            "gui",
+            crate::agent::message_router::MessageKind::UserMessage,
+            crate::Role::Custom,
+        );
+        job.custom_role = Some(crate::Launch {
+            role: crate::Role::Custom,
+            name: k.clone(),
+            identifier: None,
+            prompt: String::new(),
+            tools: Vec::new(),
+            agent_id: agent.clone(),
+            reply_to: None,
+            chain: Some(Box::new(chain.clone())),
+            extract: None,
+        });
+        crate::agent::message_router::persist_pending(
+            &job,
+            crate::launch::record_id(&chain.id, chain.step),
+        )
+        .await
+        .expect("persist the chain step envelope");
+
+        let excluded = store()
+            .list_sessions_with_metadata_excluding(&["rolerun_"], &[])
+            .await
+            .unwrap();
+        assert!(
+            !excluded.iter().any(|s| s.agent_id == agent),
+            "the excluded prefix alone hides the session"
+        );
+        let targets = crate::jobs::pending_chain_targets().await.unwrap();
+        let listed = store()
+            .list_sessions_with_metadata_excluding(&["rolerun_"], &targets)
+            .await
+            .unwrap();
+        assert!(
+            listed.iter().any(|s| s.agent_id == agent),
+            "the pending chain target is listed despite its excluded prefix"
         );
     }
 

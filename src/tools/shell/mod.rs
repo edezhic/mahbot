@@ -3101,11 +3101,6 @@ impl Tool for ShellTool {
         }
     }
 
-    fn side_effects(&self, _args: &serde_json::Value) -> bool {
-        // ReadOnly validates against a mutating-command blocklist — best-effort, not a sandbox.
-        self.mode != ShellMode::ReadOnly
-    }
-
     async fn execute(&self, ws: &Workspace, args: serde_json::Value) -> anyhow::Result<String> {
         self.execute_with_status(ws, args)
             .await

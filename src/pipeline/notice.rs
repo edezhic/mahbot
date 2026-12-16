@@ -38,46 +38,47 @@ const TICK: Duration = Duration::from_secs(5);
 const FIRST_RETRY_SECS: i64 = 60;
 const MAX_RETRY_SECS: i64 = 1_800;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Stage {
-    Development,
-    Verification,
-    Sanitation,
+macro_rules! stages {
+    ($($variant:ident => $phase:ident),+ $(,)?) => {
+        #[derive(
+            Clone, Copy, PartialEq, Eq, Debug, strum::EnumString, strum::IntoStaticStr,
+        )]
+        #[strum(serialize_all = "snake_case")]
+        pub(crate) enum Stage {
+            $($variant),+
+        }
+
+        impl Stage {
+            #[must_use]
+            pub(crate) fn of_phase(phase: TicketPhase) -> Option<Self> {
+                match phase {
+                    $(TicketPhase::$phase => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($variant),)+
+                }
+            }
+
+            /// The stored form.
+            fn token(self) -> &'static str {
+                self.into()
+            }
+
+            fn from_token(token: &str) -> Option<Self> {
+                token.parse().ok()
+            }
+        }
+    };
 }
 
-impl Stage {
-    #[must_use]
-    pub(crate) fn of_phase(phase: TicketPhase) -> Option<Self> {
-        match phase {
-            TicketPhase::InDevelopment => Some(Self::Development),
-            TicketPhase::Verification => Some(Self::Verification),
-            TicketPhase::InSanitation => Some(Self::Sanitation),
-            _ => None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Development => "Development",
-            Self::Verification => "Verification",
-            Self::Sanitation => "Sanitation",
-        }
-    }
-
-    /// The stored form; never renamed, so a row written by an older build stays readable.
-    fn token(self) -> &'static str {
-        match self {
-            Self::Development => "development",
-            Self::Verification => "verification",
-            Self::Sanitation => "sanitation",
-        }
-    }
-
-    fn from_token(token: &str) -> Option<Self> {
-        [Self::Development, Self::Verification, Self::Sanitation]
-            .into_iter()
-            .find(|stage| stage.token() == token)
-    }
+stages! {
+    Development => InDevelopment,
+    Verification => Verification,
+    Sanitation => InSanitation,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -326,8 +327,8 @@ async fn deliver_row(row: &Notice) {
     match workspace::store().get_by_name(&row.workspace_name).await {
         Ok(Some(ws)) => route(row, ws.paused),
         // Nothing will ever deliver this row, so it goes rather than retrying forever.
-        // `WorkspaceStore::delete` already removes a deleted workspace's notices with it, so this
-        // only catches a row an older build left behind.
+        // `WorkspaceStore::delete` already removes a deleted workspace's notices with it; this
+        // catches an orphaned row.
         Ok(None) => {
             warn!(
                 notice = %row.id,
@@ -381,22 +382,17 @@ fn route(row: &Notice, paused_now: bool) {
     let content = render(row, paused_now);
     message_router::route(
         &crate::address::AgentAddress::manager(&row.workspace_name).id(),
-        AgentJob {
-            content,
-            workspace_name: row.workspace_name.clone(),
-            user_name: "system".to_string(),
-            channel: String::new(),
-            kind: MessageKind::UserMessage,
-            role: crate::Role::Manager,
-            reply_target: None,
-            pending_job_id: None,
-            pause_notice_id: Some(row.id.clone()),
-            originating_workspace: None,
-            custom_role: None,
-            reply_to_custom: None,
-            urgent: false,
-            extract: None,
-            suppressed: false,
+        {
+            let mut job = AgentJob::new(
+                content,
+                row.workspace_name.clone(),
+                "system",
+                String::new(),
+                MessageKind::UserMessage,
+                crate::Role::Manager,
+            );
+            job.pause_notice_id = Some(row.id.clone());
+            job
         },
     );
 }

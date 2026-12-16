@@ -273,7 +273,7 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
                 let branches = mahbot::session::cleanup_stale_branches().await?;
                 // Media keep-detection, after the purge so the jobs state is final. Research run
                 // folders are NOT swept here.
-                let media = mahbot::research_cleanup::sweep_media().await?;
+                let media = mahbot::media_sweep::sweep_media().await?;
                 Ok(purged + cleaned + branches + media)
             },
         ),
@@ -624,8 +624,8 @@ async fn shutdown_service() {
         "{} — shutting down",
         mahbot::shutdown::exit_trigger().unwrap_or("window close")
     );
-    // No shutdown() here — the token is already cancelled whenever this runs: `save_and_exit` fires
-    // it before leaving the iced runtime.
+    // No force_cancel() here — the token is already cancelled whenever this runs: `save_and_exit`
+    // fires it before leaving the iced runtime.
     mahbot::agent::registry::AGENT_REGISTRY.shutdown_all();
 
     let release = mahbot::tools::chrome_release::flush_ended_run_chrome_releases();
@@ -933,10 +933,6 @@ fn main() -> Result<()> {
         e
     })?;
 
-    // The temp root is stable across runs, so an install predating the staging root's rename still
-    // holds the old directory; boot reclaims what is provably abandoned there.
-    mahbot::staging::remove_legacy_root();
-
     // Acquired before the Iced runtime starts and stored in a global so the update flow can release
     // and re-acquire it.
     //
@@ -981,8 +977,6 @@ fn main() -> Result<()> {
         return Err(refusal);
     }
 
-    // A retired document kit only the lock holder may remove: another build may still use it.
-    mahbot::boot::reclaim_retired_document_kit();
     // The service owns the root from here; the record says how this launch started.
     let _ = mahbot::trace::record_start(&storage_root, &launch);
     // The waiting launcher's first word: the service is alive and writing its own record.

@@ -25,7 +25,7 @@ const LOW_FREE_PCT: u64 = 5;
 /// Prompt asset carrying the fixed notice text.
 const NOTICE_PROMPT_KEY: &str = "disk_space_notice.md";
 
-/// `config_kv` key holding the ladder, preserved by the config orphan purge.
+/// `config_kv` key holding the ladder.
 pub(crate) const LADDER_KV_KEY: &str = "disk_notice_ladder";
 
 /// One escalation's progress; absent means no crossing is in progress.
@@ -97,7 +97,7 @@ static MIRROR: Mutex<Option<Ladder>> = Mutex::new(None);
 /// The low-disk notice's cadence loop, spawned once; the next boot resumes from the record.
 pub async fn run_low_disk_notice_loop() {
     // Boot waits for the reply channels: a self-hosted start opens before its server is published.
-    if !crate::channels::wait_for_user_delivery(crate::users::ADMIN_USER_NAME).await {
+    if !crate::channels::wait_for_user_delivery().await {
         return;
     }
     loop {

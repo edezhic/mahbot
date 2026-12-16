@@ -137,32 +137,6 @@ pub(crate) fn tool_name(entry: &str) -> &str {
     entry.split(':').next().unwrap_or(entry)
 }
 
-/// Whether one entry lets the role change the workspace's files: the editor, a shell, `custom`,
-/// every tool that writes into the workspace, and an `agents` entry that can dispatch or leave a
-/// note (its worker edits the tree). A reader's entry is not one — an `agents` entry that only
-/// researches, lists, reads or stops never writes here — and an unknown entry grants nothing.
-#[must_use]
-pub(crate) fn edits_tree(entry: &str) -> bool {
-    match tool_name(entry) {
-        "edit"
-        | "shell"
-        | "custom"
-        | "files"
-        | "hyperframes"
-        | "image_gen"
-        | "video_gen"
-        | "photocraft"
-        // An MCP server can do anything its author wrote, the same class as `custom`.
-        | "mcp" => true,
-        "agents" => entry.split_once(':').is_some_and(|(_, kinds)| {
-            kinds
-                .split(',')
-                .any(|kind| AgentsKind::parse(kind.trim()).is_some_and(AgentsKind::edits_tree))
-        }),
-        _ => false,
-    }
-}
-
 fn canonical_kinds(tool: &str, kinds: &mut [String]) {
     if let Some(vocab) = kinds_of(tool) {
         kinds.sort_by_key(|kind| vocab.iter().position(|v| v == kind).unwrap_or(usize::MAX));
@@ -373,54 +347,6 @@ fn encode(grant: &Grant) -> String {
 mod tests {
     use super::*;
 
-    /// Every registered tool is classified here, so a new one cannot silently pass as a reader.
-    #[test]
-    fn every_registered_tool_is_classified() {
-        let (mut writers, mut readers) = (Vec::new(), Vec::new());
-        for name in crate::tools::registry::names() {
-            if edits_tree(name) {
-                writers.push(name);
-            } else {
-                readers.push(name);
-            }
-        }
-        assert_eq!(
-            writers,
-            [
-                "shell",
-                "edit",
-                "image_gen",
-                "video_gen",
-                "hyperframes",
-                "photocraft",
-                "files",
-                "custom",
-                "mcp",
-            ],
-            "the tools that write the workspace tree"
-        );
-        assert_eq!(
-            readers,
-            [
-                "automations",
-                "agents",
-                "search",
-                "stray_processes",
-                "sleep",
-                "report_gap",
-                "computer",
-                "show_tab",
-                "config",
-                "debug",
-                "workspace",
-                "say",
-                "search_archived_tickets",
-            ],
-            "the tools that cannot write the workspace tree"
-        );
-        // `read` is composed per run, so it cannot be named here; it is still a reader.
-    }
-
     fn entries(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
     }
@@ -450,7 +376,6 @@ mod tests {
             connections_of(&entries(&["mcp:a", "mcp:b", "read"])),
             entries(&["a", "b"])
         );
-        assert!(edits_tree("mcp:filesystem"));
         assert_eq!(
             describe_all(&entries(&["mcp:filesystem"])),
             entries(&["mcp:filesystem"])
@@ -521,38 +446,6 @@ mod tests {
             1,
             "the repeat is dropped like any other refused entry"
         );
-    }
-
-    /// An entry naming a tool this build no longer knows is not write access.
-    #[test]
-    fn a_stored_rasterize_entry_never_counts_as_write_access() {
-        assert!(
-            !edits_tree("rasterize"),
-            "an entry this build cannot build cannot write the tree"
-        );
-        // The grammar knows no tool names; the registry is what drops it.
-        assert_eq!(parse_lossy(&entries(&["rasterize"])).len(), 1);
-    }
-
-    /// An `agents` entry writes the tree exactly when a dispatch or a note kind is granted — the
-    /// same vocabulary the grammar validates against, never a second spelling of it.
-    #[test]
-    fn an_agents_entry_writes_the_tree_only_for_a_dispatch_or_a_note() {
-        for entry in [
-            "agents:message",
-            "agents:dispatch:worker",
-            "agents:list,dispatch:role",
-        ] {
-            assert!(edits_tree(entry), "{entry} starts a worker");
-        }
-        for entry in [
-            "agents",
-            "agents:list",
-            "agents:research",
-            "agents:stop,result",
-        ] {
-            assert!(!edits_tree(entry), "{entry} starts no writer");
-        }
     }
 
     /// The automations vocabulary is the tool's own list, and a bare entry takes its first kind —

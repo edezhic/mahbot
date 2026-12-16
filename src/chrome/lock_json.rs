@@ -43,12 +43,15 @@ where
     }
 
     /// Like [`Self::open`], but `None` when the record does not exist, creating no file.
-    pub(crate) fn open_existing(file_name: &'static str, lock_name: &'static str) -> Option<Self> {
+    pub(crate) fn open_existing() -> Option<Self> {
         let root = crate::config::storage_root()?;
-        if !root.join(file_name).exists() {
+        if !root.join(crate::chrome::profile::PINS_FILE_NAME).exists() {
             return None;
         }
-        Self::open(file_name, lock_name)
+        Self::open(
+            crate::chrome::profile::PINS_FILE_NAME,
+            crate::chrome::profile::LOCK_FILE_NAME,
+        )
     }
 
     /// The record as written, read WITHOUT the lock: the writer renames a whole file into place, so

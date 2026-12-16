@@ -12,7 +12,6 @@ use std::fmt::Write as _;
 
 use crate::pipeline::board::{TicketPhase, store as board_store};
 use crate::tools::ToolAnswer;
-use crate::tools::ticket::{GET_TICKET_COMMENT_MAX, GET_TICKET_DESC_MAX, GET_TICKET_LAST_N_FULL};
 use crate::workspace::WorkspaceStore;
 use crate::workspace_profile;
 use crate::workspace_profile::{Profile, Runs, Slot, SlotRole};
@@ -355,7 +354,7 @@ async fn list_workspaces(only: Option<&str>) -> anyhow::Result<String> {
         } else {
             ""
         };
-        let waiting = crate::workspace::status_reason(ws, &workspace_profile::read(ws))
+        let waiting = crate::workspace::status_reason(&workspace_profile::read(ws))
             .map(|reason| format!(", {reason}"))
             .unwrap_or_default();
         let _ = writeln!(
@@ -406,7 +405,7 @@ fn pipeline_line(ws: &crate::Workspace, read: &workspace_profile::ProfileRead) -
     if ws.paused {
         return "paused".to_string();
     }
-    if let Some(reason) = crate::workspace::status_reason(ws, read) {
+    if let Some(reason) = crate::workspace::status_reason(read) {
         return reason;
     }
     if matches!(
@@ -415,7 +414,7 @@ fn pipeline_line(ws: &crate::Workspace, read: &workspace_profile::ProfileRead) -
     ) {
         return format!("nothing to claim while the workspace is {}", ws.status);
     }
-    // Ready or re-analysing: a pass over the folder only reads, so it never holds the pipeline out.
+    // Ready or re-analysing: the pipeline runs.
     "running".to_string()
 }
 
@@ -774,8 +773,8 @@ async fn set_maintenance(args: &serde_json::Value) -> anyhow::Result<String> {
 }
 
 /// Re-analyse a workspace: the store sets it to `analyzing`, clears the per-role contexts and
-/// spawns a fresh discovery. Nothing refuses it — reading is outside the freeze and the folder's
-/// hold — so the answer says the pipeline keeps running beside the pass.
+/// spawns a fresh discovery. Nothing refuses it and a pause does not stop it — a re-analysis never
+/// lifts a pause — so the answer says the pipeline keeps running beside the pass.
 async fn rediscover(name: &str) -> anyhow::Result<String> {
     let ws = managed_workspace(name).await?;
     crate::workspace::store().rediscover(&ws.name).await?;
@@ -1047,11 +1046,7 @@ async fn show_ticket(ticket_id: &str, full: bool) -> anyhow::Result<String> {
     if full {
         return Ok(ticket.detailed_display());
     }
-    let shortened = ticket.detailed_display_limited(
-        GET_TICKET_DESC_MAX,
-        GET_TICKET_COMMENT_MAX,
-        GET_TICKET_LAST_N_FULL,
-    );
+    let shortened = ticket.detailed_display_limited();
     // The newest comments come back in full, so this still bounds a huge one; `full: true` is the
     // unbounded read.
     if shortened.len() <= OUTPUT_BYTE_LIMIT {
@@ -1157,8 +1152,7 @@ mod tests {
     }
 
     /// The unnamed form is the fleet-wide write, so it may only be reached by a call naming nothing
-    /// else: any other declared field — `add`'s `name`/`path`, a ticket id, or the `ticket_id` the
-    /// argument repair makes of a mistaken `id` — is a usage error.
+    /// else: any other declared field — `add`'s `name`/`path` or a ticket id — is a usage error.
     #[tokio::test]
     async fn a_misspelled_address_never_escalates_to_the_fleet() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -1175,11 +1169,6 @@ mod tests {
             json!({ "action": "pause", "name": "ws_address" }),
             json!({ "action": "resume", "path": "/tmp/ws_address" }),
             json!({ "action": "resume", "ticket_id": "ws_address-1" }),
-            crate::tools::normalize_tool_call(
-                "workspace",
-                json!({ "action": "pause", "id": "ws_address" }),
-            )
-            .1,
         ] {
             let err = tool
                 .execute(&ws, call.clone())
@@ -1594,7 +1583,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stored_profile_that_still_staffs_the_retired_stages_reads_as_absent() {
+    async fn a_stored_profile_that_staffs_retired_stages_is_not_read() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/ws_retired_stages");
@@ -1609,21 +1598,21 @@ mod tests {
                 ),
             )
             .await
-            .expect("seed a document an older build wrote");
+            .expect("seed a stored document");
 
         let read = show_profile("ws_retired_stages")
             .await
             .expect("read the profile");
         assert!(
-            !read.contains("analysis") && !read.contains("in_sanitation"),
-            "the retired stages are not named: {read}"
+            read.contains("the confirmed profile is invalid"),
+            "a document this build cannot read is refused: {read}"
         );
         assert!(
-            read.contains("- reviewer: none"),
-            "the live entries beside them survive: {read}"
+            !read.contains("- analysis") && !read.contains("- in_sanitation"),
+            "the retired stages are not named as staffed slots: {read}"
         );
 
-        WorkspaceTool
+        let error = WorkspaceTool
             .execute(
                 &ws,
                 json!({
@@ -1634,20 +1623,10 @@ mod tests {
                 }),
             )
             .await
-            .expect("write the profile");
-        let stored = crate::workspace::get_by_name("ws_retired_stages")
-            .await
-            .expect("read the workspace")
-            .expect("the workspace exists")
-            .profile
-            .expect("the profile is not the default");
+            .expect_err("a document this build cannot read is not edited");
         assert!(
-            !stored.contains("analysis") && !stored.contains("in_sanitation"),
-            "the write drops the retired stages: {stored}"
-        );
-        assert!(
-            stored.contains(r#""reviewer":"none""#),
-            "the live entries survive: {stored}"
+            error.to_string().contains("unknown profile slot"),
+            "the refusal names the foreign slot, got: {error}"
         );
     }
 

@@ -28,9 +28,16 @@ struct UploadRequest<'a> {
 type Uploader<'a> =
     fn(&'a UploadRequest<'a>) -> futures_util::future::BoxFuture<'a, anyhow::Result<String>>;
 
-/// Every clip on this path is mp4, and the verified URL must be served back as `video/*`.
+/// A clip's declared MIME type follows its real container extension, and the verified URL must be
+/// served back as `video/*`.
 pub(crate) async fn upload_video_ephemeral(path: &std::path::Path) -> anyhow::Result<String> {
-    upload_ephemeral(path, "video/mp4", "video/").await
+    let mime = crate::util::mime_for_extension(path);
+    anyhow::ensure!(
+        mime.starts_with("video/"),
+        "the clip has no known video container type: {}",
+        path.display()
+    );
+    upload_ephemeral(path, mime, "video/").await
 }
 
 pub(crate) async fn upload_image_ephemeral(path: &std::path::Path) -> anyhow::Result<String> {

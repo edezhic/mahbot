@@ -398,8 +398,8 @@ fn offers_default(info: Option<&VideoModelInfo>) -> bool {
         })
 }
 
-/// The containers the editing provider takes as an uploaded clip — narrower than
-/// `VIDEO_EXTENSIONS`.
+/// The containers the editing provider takes as an uploaded clip — narrower than the video
+/// extensions table.
 const UPLOADABLE_CLIPS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm"];
 
 /// Resolve the video reference: public URL as-is, local file → pre-flight validation → upload

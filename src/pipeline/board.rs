@@ -255,6 +255,11 @@ pub struct Ticket {
     pub bounce_count: i64,
 }
 
+/// Limits for the shortened ticket view: description, each comment, and newest comments kept whole.
+const DETAILED_DESC_MAX_CHARS: usize = 500;
+const DETAILED_COMMENT_MAX_CHARS: usize = 200;
+const DETAILED_LAST_N_FULL: usize = 3;
+
 impl Ticket {
     /// Whether the maintainer filed this ticket — the workspace-cleanup tickets only it creates.
     #[must_use]
@@ -286,17 +291,14 @@ impl Ticket {
     }
 
     /// A truncated [`Self::detailed_display`]: description and comments capped (with a trailing
-    /// ellipsis), except the newest `last_n_full`. Header metadata is never truncated.
+    /// ellipsis), except the newest [`DETAILED_LAST_N_FULL`]. Header metadata is never truncated.
     #[must_use]
-    pub(crate) fn detailed_display_limited(
-        &self,
-        desc_max_chars: usize,
-        comment_max_chars: usize,
-        last_n_full: usize,
-    ) -> String {
-        let description = crate::util::truncate(&self.description, desc_max_chars);
+    pub(crate) fn detailed_display_limited(&self) -> String {
+        let description = crate::util::truncate(&self.description, DETAILED_DESC_MAX_CHARS);
         let mut out = self.header(&description);
-        out.push_str(&self.format_comments_limited(comment_max_chars, last_n_full));
+        out.push_str(
+            &self.format_comments_limited(DETAILED_COMMENT_MAX_CHARS, DETAILED_LAST_N_FULL),
+        );
         out
     }
 
@@ -495,7 +497,7 @@ impl std::str::FromStr for TicketPhase {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Case-sensitive, for backward compatibility with the previous `strum::EnumString` derive.
+        // Case-sensitive.
         <TicketPhase as strum::IntoEnumIterator>::iter()
             .find(|p| p.as_ref() == s)
             .ok_or_else(|| {
@@ -987,16 +989,12 @@ impl BoardStore {
 
     /// Fetch multiple tickets by their IDs; an empty `ids` skips the round trip. The order is
     /// **arbitrary**.
-    pub(crate) async fn get_tickets_by_ids(
-        &self,
-        ids: &[String],
-        load_comments: LoadComments,
-    ) -> Result<Vec<Ticket>> {
+    pub(crate) async fn get_tickets_by_ids(&self, ids: &[String]) -> Result<Vec<Ticket>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let (suffix, params) = Self::in_clause_for_ids(ids);
-        self.select_tickets(&suffix, params, load_comments).await
+        self.select_tickets(&suffix, params, LoadComments::No).await
     }
 
     /// Build a `WHERE id IN (?, …)` suffix and params. `ids` must be non-empty — Turso rejects an
@@ -1082,16 +1080,14 @@ impl BoardStore {
         }
     }
 
-    /// Update ticket phase, optionally guarded by an expected phase for CAS-style atomicity. Always
-    /// cancels running agents.
+    /// Update ticket phase. Always cancels running agents.
     pub async fn transition_to(
         &self,
         ticket_id: &str,
-        expected_phase: Option<TicketPhase>,
         target_phase: TicketPhase,
         actor: &str,
     ) -> Result<()> {
-        let prepared = Self::build_transition_sql(ticket_id, expected_phase, target_phase, actor);
+        let prepared = Self::build_transition_sql(ticket_id, None, target_phase, actor);
         let rows = self.conn.execute(&prepared.sql, prepared.params).await?;
         if rows == 0 {
             let current = self.get_ticket_phase(ticket_id).await?;
@@ -1319,23 +1315,14 @@ impl BoardStore {
             // direct inbox delivery, so `AgentJob.role` never matters.
             let commenter_role = role.parse::<crate::Role>().unwrap_or(crate::Role::Manager);
 
-            let job = crate::agent::message_router::AgentJob {
-                content: content.to_string(),
-                workspace_name: ticket.workspace_name.clone(),
-                user_name: role.to_string(),
-                channel: String::new(),
-                kind: crate::agent::message_router::MessageKind::TicketComment,
-                role: commenter_role,
-                reply_target: None,
-                pending_job_id: None,
-                pause_notice_id: None,
-                originating_workspace: None,
-                custom_role: None,
-                reply_to_custom: None,
-                urgent: false,
-                extract: None,
-                suppressed: false,
-            };
+            let job = crate::agent::message_router::AgentJob::new(
+                content.to_string(),
+                ticket.workspace_name.clone(),
+                role.to_string(),
+                String::new(),
+                crate::agent::message_router::MessageKind::TicketComment,
+                commenter_role,
+            );
 
             if crate::agent::message_router::try_route(&agent_id, job) {
                 debug!(
@@ -1486,9 +1473,10 @@ impl BoardStore {
         let mut buckets: Vec<Vec<Ticket>> = vec![Vec::new(); WORKING_PHASES.len()];
         for row in rows {
             let ticket = self.ticket_from_row(&row, LoadComments::No).await?;
-            let Some(idx) = WORKING_PHASES.iter().position(|p| *p == ticket.phase) else {
-                continue; // defensive: unreachable via the IN filter
-            };
+            let idx = WORKING_PHASES
+                .iter()
+                .position(|p| *p == ticket.phase)
+                .expect("the IN filter admits only WORKING_PHASES");
             buckets[idx].push(ticket);
         }
         let mut out = Vec::with_capacity(buckets.iter().map(Vec::len).sum());

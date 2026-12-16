@@ -52,8 +52,8 @@ pub(crate) struct Automation {
     pub trigger: Option<StoredTrigger>,
     pub role: Option<String>,
     pub identifier: Option<String>,
-    /// The folder the role's launch runs in (a managed workspace name, a `personal:{user}` key, or
-    /// an absolute path); `None` = the owner's personal folder.
+    /// The folder the role's launch runs in (a `personal:{user}` key or a folder path); `None` =
+    /// the owner's personal folder.
     pub workspace: Option<String>,
     pub interval_seconds: Option<i64>,
     /// RFC3339 UTC next fire time: the moment the pending occurrence is due for.
@@ -92,17 +92,13 @@ pub(crate) struct AutomationTarget {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Trigger {
     pub tool: String,
-    /// Defaulted so a row written without the key still decodes; the product always stores it.
-    #[serde(default)]
     pub args: serde_json::Map<String, serde_json::Value>,
     /// Whether [`Self::tool`] names a built-in rather than a shared-folder script, settled when the
     /// automation was armed. Recorded because the two namespaces overlap: a script since deleted
     /// must report itself broken rather than quietly become the built-in of the same name.
-    #[serde(default)]
     pub builtin: bool,
     /// The custom role whose record entitled the check, or `None` when the account's own Assistant
     /// armed it: the fire-time check rebuilds the very set the arming check built.
-    #[serde(default)]
     pub entitled_by_role: Option<String>,
 }
 
@@ -311,11 +307,17 @@ async fn validate_automation_target(
         .filter(|w| !w.is_empty())
     {
         None => None,
-        Some(raw) => Some(
-            crate::launch::launch_workspace(Some(raw.as_str()))
-                .await?
-                .name,
-        ),
+        Some(raw) => {
+            let resolved = crate::launch::launch_workspace(Some(raw.as_str())).await?;
+            if let Some(managed) = crate::launch::managed_name_of(&resolved).await? {
+                return Err(crate::launch::ManagedWorkspaceEntry {
+                    workspace: managed,
+                    subject: "a role-addressed automation",
+                }
+                .into());
+            }
+            Some(resolved.name)
+        }
     };
     anyhow::ensure!(
         !has_trigger,
@@ -433,15 +435,14 @@ pub(crate) async fn add_automation(
         .conn
         .execute(
             "INSERT INTO automations \
-             (id, session_id, user_name, kind, text, fire_at, interval_seconds, next_fire_at, status, created_at, trigger, role, identifier, workspace) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?10, ?11, ?12, ?13)",
+             (id, session_id, user_name, kind, text, interval_seconds, next_fire_at, status, created_at, trigger, role, identifier, workspace) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?11, ?12)",
             db::params![
                 id.clone(),
                 session_id.as_str(),
                 user_name,
                 kind,
                 text,
-                normalized_fire_at.clone(),
                 interval_secs,
                 next_fire_at.clone(),
                 created_at.clone(),
@@ -602,10 +603,19 @@ async fn fire_automation(automation: &Automation) -> Result<()> {
 }
 
 /// Wake the custom role an automation is addressed to, with its text as the launch message.
+#[expect(clippy::too_many_lines)] // every launch-failure class has its own state advance and notice
 async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
+    const ARMED_OUTCOME: &str = "The automation stays armed and will fire again at its next \
+                                  scheduled time.";
+    const FIRED_OUTCOME: &str = "The automation was marked fired and will not fire again.";
+    const REMOVED_OUTCOME: &str = "The automation was removed.";
     let role = automation.role.as_deref().unwrap_or_default();
-    let (reason, removed) = if crate::custom_role::get(role).await?.is_none() {
-        ("the custom role no longer exists".to_string(), true)
+    let (reason, removed, outcome) = if crate::custom_role::get(role).await?.is_none() {
+        (
+            "the custom role no longer exists".to_string(),
+            true,
+            REMOVED_OUTCOME,
+        )
     } else {
         // The launch runs in the folder the automation was armed for; one that no longer resolves
         // is a launch failure like any other.
@@ -619,7 +629,8 @@ async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
                     &workspace,
                     None,
                     None,
-                    crate::launch::BusyFolder::Refuse,
+                    None,
+                    None,
                     None,
                     crate::agent::message_router::AnsweredFor::Nobody,
                     // An automation always delivers: only the command line can ask for none.
@@ -636,13 +647,34 @@ async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
                 advance_automation_state(automation, &db::now()).await?;
                 return Ok(());
             }
-            Err(e) if crate::launch::waits_for_later(&e) => {
-                // A freeze or another writer's hold: no caller to refuse, so the fire waits and the
-                // next sweep retries — a one-shot automation stays armed.
+            // A role-addressed automation pointed at a managed workspace from outside its pipeline
+            // is refused and kept, never deleted: a periodic one stays armed for its next period,
+            // a one-shot is marked fired, and its record survives either way.
+            Err(e)
+                if e.downcast_ref::<crate::launch::ManagedWorkspaceEntry>()
+                    .is_some() =>
+            {
+                tracing::warn!(
+                    automation = %automation.id,
+                    role = %role,
+                    error = %e,
+                    "Automation refused: a managed workspace is entered only through its Manager"
+                );
+                advance_automation_state(automation, &db::now()).await?;
+                let outcome = if automation.kind == "one-shot" {
+                    FIRED_OUTCOME
+                } else {
+                    ARMED_OUTCOME
+                };
+                (e.to_string(), false, outcome)
+            }
+            Err(e) if crate::launch::is_paused(&e) => {
+                // A freeze: no caller to refuse, so the fire waits and the next sweep retries — a
+                // one-shot automation stays armed.
                 tracing::debug!(
                     automation = %automation.id,
                     role = %role,
-                    "Automation's workspace is paused or its folder held — waiting for the next sweep"
+                    "Automation's workspace is paused — waiting for the next sweep"
                 );
                 return Ok(());
             }
@@ -665,13 +697,13 @@ async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
                     "Failed to launch a custom role automation"
                 );
                 if automation.kind == "one-shot" {
-                    (e.to_string(), true)
+                    (e.to_string(), true, REMOVED_OUTCOME)
                 } else {
                     // A periodic automation must survive a transient launch failure: advance its
                     // state like a completed fire so it retries at its next scheduled time instead
                     // of every sweep tick.
                     advance_automation_state(automation, &db::now()).await?;
-                    (e.to_string(), false)
+                    (e.to_string(), false, ARMED_OUTCOME)
                 }
             }
         }
@@ -682,11 +714,6 @@ async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
     let workspace_line = match &automation.workspace {
         Some(workspace) => format!(" in {workspace}"),
         None => String::new(),
-    };
-    let outcome = if removed {
-        "The automation was removed."
-    } else {
-        "The automation stays armed and will fire again at its next scheduled time."
     };
     let content = crate::prompt::substitute(
         &crate::prompt::load_prompt("automation_role_notification.md"),
@@ -1539,16 +1566,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_stored_trigger_without_the_bit_is_a_script() {
-        let stored: Trigger = serde_json::from_str(r#"{"tool":"weather","args":{}}"#)
-            .expect("a row from before the bit was recorded decodes");
-        assert!(!stored.builtin, "an older row names a script");
-        let builtin: Trigger = serde_json::from_str(r#"{"tool":"sleep","args":{},"builtin":true}"#)
-            .expect("a built-in row decodes");
-        assert!(builtin.builtin);
-    }
-
     #[tokio::test]
     async fn a_custom_roles_trigger_is_fired_under_its_own_grants() {
         crate::util::test::init_management_test_stores().await;
@@ -2143,6 +2160,123 @@ mod tests {
             "fired",
             "one-shot must be terminalized"
         );
+    }
+
+    async fn managed_workspace(dir: &str, name: &str) -> crate::Workspace {
+        let path = crate::util::test::test_root().join(dir);
+        std::fs::create_dir_all(&path).unwrap();
+        let canonical = crate::stored_workspace_path(&path)
+            .to_string_lossy()
+            .into_owned();
+        crate::util::test::create_test_workspace(&canonical, name).await
+    }
+
+    async fn point_at_workspace(automation: &mut Automation, workspace: &str) {
+        automation.workspace = Some(workspace.to_string());
+        store()
+            .conn
+            .execute(
+                "UPDATE automations SET workspace = ?1 WHERE id = ?2",
+                db::params![workspace, automation.id.as_str()],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_role_automation_refused_for_a_managed_workspace_reports_its_real_state() {
+        crate::util::test::init_management_test_stores().await;
+        crate::custom_role::create(
+            "managed_refused_runner",
+            "do the thing",
+            &[],
+            crate::custom_role::CustomRoleBehavior::Continuous,
+        )
+        .await
+        .unwrap();
+        let managed =
+            managed_workspace("automation-managed-refused", "automation_managed_ws").await;
+        let session = "assistant:automation-managed-refused";
+        let nested =
+            crate::stored_workspace_path(std::path::Path::new(&managed.path)).join("inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        let err = add_automation(
+            session,
+            crate::users::ADMIN_USER_NAME,
+            "run inside",
+            Some("2099-01-01T00:00:00Z"),
+            None,
+            None,
+            Some(AutomationTarget {
+                role: "managed_refused_runner".to_string(),
+                identifier: None,
+                workspace: Some(nested.to_string_lossy().into_owned()),
+            }),
+        )
+        .await
+        .expect_err("a directory inside a managed workspace is refused at arm time");
+        assert!(
+            err.downcast_ref::<crate::launch::ManagedWorkspaceEntry>()
+                .is_some(),
+            "{err}"
+        );
+        let mut rx = crate::agent::message_router::register_agent(session);
+        let target = || AutomationTarget {
+            role: "managed_refused_runner".to_string(),
+            identifier: None,
+            workspace: None,
+        };
+
+        let mut one_shot = add_automation(
+            session,
+            crate::users::ADMIN_USER_NAME,
+            "run once",
+            Some("2099-01-01T00:00:00Z"),
+            None,
+            None,
+            Some(target()),
+        )
+        .await
+        .unwrap();
+        point_at_workspace(&mut one_shot, &managed.name).await;
+        fire_automation(&one_shot).await.unwrap();
+        let notice = next_notice(&mut rx).await;
+        assert!(
+            notice.content.contains("marked fired") && !notice.content.contains("stays armed"),
+            "a refused one-shot is fired, not left armed: {}",
+            notice.content
+        );
+        assert_eq!(
+            automation_status(&one_shot.id).await,
+            "fired",
+            "the one-shot is marked fired and its record survives"
+        );
+
+        let mut periodic = add_automation(
+            session,
+            crate::users::ADMIN_USER_NAME,
+            "run often",
+            None,
+            Some(3600),
+            None,
+            Some(target()),
+        )
+        .await
+        .unwrap();
+        point_at_workspace(&mut periodic, &managed.name).await;
+        fire_automation(&periodic).await.unwrap();
+        let notice = next_notice(&mut rx).await;
+        assert!(
+            notice.content.contains("stays armed") && !notice.content.contains("marked fired"),
+            "a refused periodic automation stays armed for its next period: {}",
+            notice.content
+        );
+        assert_eq!(
+            automation_status(&periodic.id).await,
+            "active",
+            "the periodic automation survives its refusal"
+        );
+        crate::agent::message_router::unregister_agent(session);
     }
 
     #[tokio::test]

@@ -7,35 +7,14 @@
 //!
 //! The command line (`mahbot agents dispatch`) has no agent session behind it: there the owner's
 //! own assistant is an address too (what an unnamed address means), and every handover is durable
-//! before that caller is answered. The Engineer's instance addresses a worker only and runs it
-//! synchronously; the others dispatch asynchronously, and only the owner's Assistant and its
-//! command-line twin may chain with `for` or ask for JSON with `extract`.
+//! before that caller is answered. Every dispatch is asynchronous; only the owner's Assistant and
+//! its command-line twin may chain with `for` or ask for JSON with `extract`.
 //!
-//! A call that would start a worker or a custom role first refuses a folder another agent that
-//! edits the tree already holds; a reading run holds nothing, so a ticket being analysed or
-//! verified never refuses one, and the refusal names which agent holds it (see
-//! [`crate::launch::FolderHeld`]).
+//! A call that would start a worker or a custom role first refuses a frozen workspace.
 
-use crate::prompt::load_prompt;
 use crate::{Role, Workspace};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-
-/// How a worker run is handed over: [`Sync`](DispatchMode::Sync) blocks the caller until the
-/// sub-agent completes; [`Async`](DispatchMode::Async) acknowledges and delivers the result later.
-/// Only a dispatch's worker round has both forms — a research round is always asynchronous.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum DispatchMode {
-    Sync,
-    Async,
-}
-
-impl DispatchMode {
-    const fn is_async(self) -> bool {
-        matches!(self, Self::Async)
-    }
-}
 
 /// One of `dispatch`'s optional arguments — the shared `message` is not one.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -68,15 +47,15 @@ pub(crate) const FOR_ARG: &str = "for";
 pub(crate) const DELIVER_ARG: &str = "deliver";
 
 /// What one addressee takes besides `message`: the argument, its note.
-struct Requirement {
-    arg: Argument,
-    note: &'static str,
-    required: bool,
+pub(crate) struct Requirement {
+    pub(crate) arg: Argument,
+    pub(crate) note: &'static str,
+    pub(crate) required: bool,
 }
 
-/// Exactly one addressee of a call. [`Self::OFFERED`] is the dispatch tool's own set and
-/// [`Self::COMMAND_LINE`] what the command line may name; a custom role's grant names the
-/// addressees through [`super::grants::AgentsKind`].
+/// Exactly one addressee of a call. [`Self::OFFERED`] is the dispatch tool's own set; the command
+/// line adds the owner's own assistant to it, and a custom role's grant names the addressees
+/// through [`super::grants::AgentsKind`].
 ///
 /// The wire spelling is [`Self::as_str`]/[`Self::parse`] alone: serde goes through them, so a
 /// stored chain or launch can never spell an address differently from a call.
@@ -96,40 +75,48 @@ pub enum Addressee {
     Guest,
 }
 
-/// What the command line shows for its `--addressee` flag; it lives beside the vocabulary it
-/// describes so the two cannot drift.
-pub(crate) const ADDRESSEE_FLAG_HELP: &str = "Who receives it: 'assistant' (your own \
-     assistant — the same as naming none), 'worker' (a fresh worker branch in the folder \
-     --place names, named by --branch or generated), 'worker_branch' (a continuable worker \
-     conversation, named by `--branch` or generated), 'manager' (the Manager of the project \
-     `--place` names — what a script aiming at a project should use), 'role' (a custom role, \
-     needs `--name`), or 'guest' (another account's own assistant, one-way — nothing comes \
-     back, needs `--name` with that account's name). A step that names no `--place` works in \
-     the folder the nearest earlier step named; with none named anywhere before it, it keeps \
-     its default — your own workspace. An address takes only its own flags: a flag the address \
-     does not take is refused rather than ignored — `--place` with 'assistant' fails the call";
+/// The command-line surface of the addressee set: its clauses, the offered list, the ordered
+/// command-line list and the help sentence, all generated from the one table so the prose cannot
+/// drift from the vocabulary.
+macro_rules! addressee_command_line {
+    ($assistant:literal, $( $variant:ident => $clause:literal ),+ $(,)?) => {
+        pub(crate) const ADDRESSEE_FLAG_HELP: &str = concat!(
+            "Who receives it: ",
+            $assistant,
+            ", ",
+            addressee_command_line!(@join $($clause),+),
+            ". A step that names no `--place` works in the folder the nearest earlier step named; \
+             with none named anywhere before it, it keeps its default — your own workspace. An \
+             address takes only its own flags: a flag the address does not take is refused rather \
+             than ignored — `--place` with 'assistant' fails the call"
+        );
+
+        impl Addressee {
+            /// Every addressee an agent's holder can have, narrowest first.
+            pub const OFFERED: [Self; 5] = [$(Self::$variant),+];
+
+            /// The command line's set: the offered addressees plus the owner's own assistant.
+            const COMMAND_LINE: &'static [Self] =
+                &[Self::Assistant, $(Self::$variant),+];
+        }
+    };
+    (@join $one:literal) => { $one };
+    (@join $first:literal, $($rest:literal),+) => {
+        concat!($first, ", ", addressee_command_line!(@join $($rest),+))
+    };
+}
+
+addressee_command_line!(
+    "'assistant' (your own assistant — the same as naming none)",
+    Worker => "'worker' (a fresh worker branch in the folder --place names, named by --branch or generated)",
+    WorkerBranch => "'worker_branch' (a continuable worker conversation, named by `--branch` or generated)",
+    Manager => "'manager' (the Manager of the project `--place` names — what a script aiming at a project should use)",
+    Role => "'role' (a custom role, needs `--name`)",
+    Guest => "or 'guest' (another account's own assistant, one-way — nothing comes back, needs `--name` with that account's name)",
+);
 
 impl Addressee {
     pub const ARG: &'static str = "addressee";
-
-    /// Every addressee an agent's holder can have, narrowest first.
-    pub const OFFERED: [Self; 5] = [
-        Self::Worker,
-        Self::WorkerBranch,
-        Self::Manager,
-        Self::Role,
-        Self::Guest,
-    ];
-
-    /// Every addressee the COMMAND LINE may name.
-    pub const COMMAND_LINE: [Self; 6] = [
-        Self::Assistant,
-        Self::Worker,
-        Self::WorkerBranch,
-        Self::Manager,
-        Self::Role,
-        Self::Guest,
-    ];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -146,7 +133,10 @@ impl Addressee {
     /// Parse a wire spelling of a CALL.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Self::COMMAND_LINE.into_iter().find(|a| a.as_str() == value)
+        Self::COMMAND_LINE
+            .iter()
+            .copied()
+            .find(|a| a.as_str() == value)
     }
 
     /// What this addressee does, in the choice declaration's own words.
@@ -180,7 +170,7 @@ impl Addressee {
     }
 
     /// The arguments this addressee takes besides the shared `message`.
-    fn requirements(self) -> &'static [Requirement] {
+    pub(crate) fn requirements(self) -> &'static [Requirement] {
         /// The worker's folder rule, shared by both worker kinds.
         const OUTSIDE_MANAGED_WORKSPACES: &str = "a folder outside managed workspaces";
         match self {
@@ -250,7 +240,7 @@ impl Addressee {
     }
 
     /// The choice declaration's clause: what this addressee does.
-    fn clause(self) -> String {
+    pub(crate) fn clause(self) -> String {
         let required: Vec<String> = self
             .requires()
             .into_iter()
@@ -278,70 +268,65 @@ impl TryFrom<String> for Addressee {
     }
 }
 
-/// One note under its label(s) as the model reads it.
-fn labelled(labels: &[&str], note: &str) -> String {
-    let names = labels
-        .iter()
-        .map(|label| format!("`{label}`"))
-        .collect::<Vec<_>>()
-        .join("/");
-    format!("{names}: {note}")
+/// The asking launch a built-in pipeline stage reports to: its own stage conversation, so a
+/// worker's report returns to the stage and never to the owner's Assistant.
+fn stage_asker(caller_role: Role) -> Option<crate::Launch> {
+    let agent_id = crate::agent::current_agent_id()?;
+    if !crate::jobs::is_awaited_session(&agent_id) {
+        return None;
+    }
+    Some(crate::Launch {
+        role: caller_role,
+        name: String::new(),
+        identifier: None,
+        prompt: String::new(),
+        tools: Vec::new(),
+        agent_id,
+        reply_to: None,
+        chain: None,
+        extract: None,
+    })
 }
 
 pub struct SendTool {
-    /// Controls how a worker run is dispatched (see [`DispatchMode`]).
-    dispatch_mode: DispatchMode,
     /// The calling agent's role, for routing async results.
     pub caller_role: Role,
     /// The addressees this holder may use, in interface order.
-    kinds: Vec<Addressee>,
+    pub(crate) kinds: Vec<Addressee>,
     /// Whether the optional `place` is accepted.
-    accepts_place: bool,
+    pub(crate) accepts_place: bool,
 }
 
 impl SendTool {
-    /// The Engineer's instance: a worker only, synchronously, no `place`.
+    /// The Engineer's instance: a worker only, no `place`.
     #[must_use]
     pub fn engineer() -> Self {
         Self {
-            dispatch_mode: DispatchMode::Sync,
             caller_role: Role::Engineer,
             kinds: vec![Addressee::Worker],
             accepts_place: false,
         }
     }
 
-    /// The admin Assistant's variant: every addressee, asynchronously, with `place`.
+    /// The admin Assistant's variant: every addressee, with `place`.
     #[must_use]
-    pub fn admin(caller_role: Role) -> Self {
+    pub fn admin() -> Self {
         Self {
-            dispatch_mode: DispatchMode::Async,
-            caller_role,
+            caller_role: Role::Assistant,
             kinds: Addressee::OFFERED.to_vec(),
             accepts_place: true,
         }
     }
 
-    /// A custom role's variant: exactly the granted addressees, asynchronously, with the optional
-    /// `place`. Never empty — a grant entry naming no kind takes the narrowest addressee
-    /// (`worker`), so such a holder never has the `guest` handover.
+    /// A custom role's variant: exactly the granted addressees, with the optional `place`.
     #[must_use]
     pub fn granted(kinds: &[Addressee]) -> Self {
-        let kinds = if kinds.is_empty() {
-            vec![Addressee::Worker]
-        } else {
-            kinds.to_vec()
-        };
+        let kinds = kinds.to_vec();
         Self {
-            dispatch_mode: DispatchMode::Async,
             caller_role: Role::Custom,
             kinds,
             accepts_place: true,
         }
-    }
-
-    fn allowed(&self) -> Vec<&'static str> {
-        self.kinds.iter().map(|kind| kind.as_str()).collect()
     }
 
     /// Whether this call is the COMMAND LINE's — the owner acting through `mahbot agents dispatch`,
@@ -454,7 +439,7 @@ impl SendTool {
     }
 
     /// Whether this holder's interface declares `arg`.
-    fn declares(&self, arg: Argument) -> bool {
+    pub(crate) fn declares(&self, arg: Argument) -> bool {
         (arg != Argument::Place || self.accepts_place)
             && self.kinds.iter().any(|addressee| addressee.takes(arg))
     }
@@ -468,9 +453,16 @@ impl SendTool {
     }
 
     /// The optional `place` this call names, `None` when undeclared.
-    async fn optional_place(&self, args: &serde_json::Value) -> Result<Option<Workspace>> {
+    async fn optional_place(
+        &self,
+        args: &serde_json::Value,
+        ws: &Workspace,
+    ) -> Result<Option<Workspace>> {
         if self.declares(Argument::Place) {
-            super::delegation::resolve(super::delegation::DelegationKind::Worker, args).await
+            // A pipeline stage may point a worker at its own managed workspace, or a directory
+            // inside it; anyone else cannot enter one through `place`.
+            let allow = crate::launch::in_pipeline_stage().then_some(ws);
+            super::delegation::resolve(super::delegation::DelegationKind::Worker, args, allow).await
         } else {
             Ok(None)
         }
@@ -534,7 +526,7 @@ impl SendTool {
         // Everything knowable is checked now, in step order.
         super::chain::precheck(&current, &next).await?;
         Ok(Some(crate::launch::Chain {
-            id: super::chain::id_of(task, &current, &next, suppressed),
+            id: super::chain::id_of(task, &ws.name, &current, &next, suppressed),
             task: task.to_string(),
             user: crate::agent::tool_user_name(),
             channel: crate::agent::tool_channel(),
@@ -568,99 +560,9 @@ impl SendTool {
             .ok_or_else(|| anyhow::anyhow!("usage: `--{DELIVER_ARG}` takes true or false"))?;
         Ok(!deliver)
     }
-
-    /// The description of one optional argument.
-    fn describe(&self, arg: Argument) -> Option<String> {
-        if !self.declares(arg) {
-            return None;
-        }
-        let takers: Vec<(Addressee, &'static Requirement)> = Addressee::OFFERED
-            .into_iter()
-            .filter(|addressee| self.kinds.contains(addressee))
-            .filter_map(|addressee| {
-                addressee
-                    .requirements()
-                    .iter()
-                    .find(|requirement| requirement.arg == arg)
-                    .map(|requirement| (addressee, requirement))
-            })
-            .collect();
-        // Addressees that share a note read as one entry under their joint label.
-        let mut grouped: Vec<(Vec<&'static str>, &'static Requirement)> = Vec::new();
-        for (addressee, requirement) in &takers {
-            let same = grouped
-                .iter_mut()
-                .find(|(_, held)| held.note == requirement.note);
-            match same {
-                Some((labels, _)) => labels.push(addressee.as_str()),
-                None => grouped.push((vec![addressee.as_str()], requirement)),
-            }
-        }
-        let mut parts: Vec<String> = grouped
-            .iter()
-            .map(|(labels, requirement)| labelled(labels, requirement.note))
-            .collect();
-        // A folder named on a step is where the chain's later steps work: only the holder of `for`
-        // can name one that moves a chain, so only its `place` says so.
-        if arg == Argument::Place && self.owner_surface() {
-            parts.push(load_prompt("tool/agents_place_chain.md").trim().to_string());
-        }
-        Some(parts.join("; "))
-    }
 }
 
 impl SendTool {
-    pub(crate) fn parameters_schema(&self) -> serde_json::Value {
-        let mut properties = json!({
-            "message": {
-                "type": "string",
-                "description": "The work to hand over — self-contained: the addressee cannot see this conversation."
-            }
-        });
-        let mut required = vec!["message"];
-        // The choice names only the addressees this holder has.
-        let clauses: Vec<String> = self
-            .kinds
-            .iter()
-            .map(|addressee| format!("`{}` {}", addressee.as_str(), addressee.clause()))
-            .collect();
-        properties[Addressee::ARG] = json!({
-            "type": "string",
-            "enum": self.allowed(),
-            "description": format!("Who receives it. {}", clauses.join("; ")),
-        });
-        required.push(Addressee::ARG);
-        // Every optional argument the holder's addressees take.
-        for arg in Argument::ALL {
-            if let Some(description) = self.describe(arg) {
-                properties[arg.as_str()] = json!({
-                    "type": "string",
-                    "description": description
-                });
-            }
-        }
-        // A one-addressee holder states that addressee's required arguments as required.
-        if let [only] = self.kinds.as_slice() {
-            required.extend(only.requires().into_iter().map(Argument::as_str));
-        }
-        // The chain argument's shape lives in its description.
-        if self.owner_surface() {
-            // The command line carries the value as JSON text.
-            properties[FOR_ARG] = json!({
-                "type": ["object", "string"],
-                "description": load_prompt("tool/agents_for_schema.md").trim(),
-            });
-        }
-        // Likewise `extract`: an object or its JSON text.
-        if self.owner_surface() {
-            properties[crate::extract::ARG] = json!({
-                "type": ["object", "string"],
-                "description": load_prompt("tool/agents_extract_schema.md").trim(),
-            });
-        }
-        super::tool_params_schema(&properties, &required)
-    }
-
     #[expect(clippy::too_many_lines)] // one call's whole dispatch: its address, its chain, its path
     pub(crate) async fn execute(&self, ws: &Workspace, args: serde_json::Value) -> Result<String> {
         let message = super::get_dispatch_message(&args)?;
@@ -698,23 +600,17 @@ impl SendTool {
                     id.as_deref(),
                 ))
             }
-            // The Engineer's sync worker run: the report returns inline, so nothing is started
-            // that could be come back to.
-            Addressee::Worker if !self.dispatch_mode.is_async() => {
-                crate::launch::refuse_busy_folder(ws).await?;
-                super::SyncDurableCore::Worker
-                    .run_sync_dispatch(ws, message, self.caller_role)
-                    .await
-            }
-            // Everything else that works is a named branch: an unnamed `worker` starts a fresh one
-            // under a generated name, and `worker_branch` continues the one it names.
+            // An unnamed `worker` starts a fresh branch under a generated name, and
+            // `worker_branch` continues the one it names.
             Addressee::Worker | Addressee::WorkerBranch => {
                 let branch =
                     super::get_opt_str(&args, Argument::Branch.as_str()).unwrap_or_default();
                 // A branch is pointed at a folder by the worker's own rule.
-                let place = self.optional_place(&args).await?;
-                // Read the asker before the launch: the report returns to it.
-                let asker = crate::agent::tool_delegation_launch();
+                let place = self.optional_place(&args, ws).await?;
+                // Read the asker before the launch: the report returns to it. A pipeline stage
+                // has no branch launch, so its own conversation is the asker.
+                let asker = crate::agent::tool_delegation_launch()
+                    .or_else(|| stage_asker(self.caller_role));
                 crate::launch::worker_branch(
                     ws,
                     branch,
@@ -722,7 +618,7 @@ impl SendTool {
                     place.as_ref(),
                     None,
                     asker,
-                    crate::launch::BusyFolder::Refuse,
+                    None,
                     extract.as_ref(),
                     Self::answered_for(),
                     suppressed,
@@ -794,9 +690,10 @@ impl SendTool {
                     message,
                     self.optional(&args, Argument::Branch)?,
                     &workspace,
+                    crate::launch::in_pipeline_stage().then_some(ws),
                     None,
                     asker,
-                    crate::launch::BusyFolder::Refuse,
+                    None,
                     extract.as_ref(),
                     Self::answered_for(),
                     suppressed,
@@ -842,6 +739,24 @@ impl SendTool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn command_line_lists_the_offered_addressees_after_assistant() {
+        assert_eq!(
+            Addressee::COMMAND_LINE,
+            std::iter::once(Addressee::Assistant)
+                .chain(Addressee::OFFERED)
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        assert_eq!(Addressee::OFFERED.len(), 5);
+        assert_eq!(Addressee::COMMAND_LINE[0], Addressee::Assistant);
+        assert!(ADDRESSEE_FLAG_HELP.starts_with(
+            "Who receives it: 'assistant' (your own assistant — the same as naming none), \
+             'worker'"
+        ));
+        assert!(ADDRESSEE_FLAG_HELP.contains("or 'guest'"));
+    }
 
     /// Run a dispatch tool the way a turn does: `channel` is the transport the message arrived
     /// over and `agent_id` the session driving the turn — `None` for no session. A turn is an
@@ -985,153 +900,6 @@ mod tests {
         }
     }
 
-    /// The ids of the durable rounds of `kind` ONE PRODUCER's call wrote.
-    async fn job_ids_of_kind(kind: &str, channel: &str) -> Vec<String> {
-        crate::session::store()
-            .conn
-            .query(
-                "SELECT id FROM jobs WHERE kind = ?1 AND channel = ?2",
-                crate::db::params![kind, channel],
-            )
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.get::<String>(0).unwrap())
-            .collect()
-    }
-
-    /// One folder holds one worker: a second dispatch there is refused before it starts.
-    #[tokio::test]
-    #[serial_test::serial(provider, channel_registry, drain)]
-    async fn a_busy_folder_is_refused_until_the_running_worker_finishes() {
-        use std::sync::Arc;
-
-        crate::util::test::init_management_test_stores().await;
-        let _policy =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let _provider = crate::util::test::install_fake_provider(Arc::new(
-            crate::util::test::FakeProvider::new().ok("the work is done"),
-        ));
-        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
-
-        let home = tempfile::tempdir().unwrap();
-        let caller = crate::workspace::test_ws_named(
-            home.path().to_str().unwrap(),
-            &crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME),
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let folder =
-            crate::util::strip_verbatim_prefix(&std::fs::canonicalize(dir.path()).unwrap())
-                .to_str()
-                .unwrap()
-                .to_string();
-
-        let send = SendTool::admin(Role::Assistant);
-
-        // A worker working in that folder, registered the way a running one is.
-        let running = format!("busy_folder_{}", crate::generate_suffix());
-        let generation = crate::util::test::register_running_agent(
-            &running,
-            Role::Worker,
-            &crate::Workspace::ephemeral_run(&running, dir.path()),
-            None,
-            None,
-        );
-
-        let jobs_before = job_ids_of_kind("implement", TURN_CHANNEL).await;
-        // The folder by its RAW temp path: the guard resolves it first.
-        let err = dispatch(
-            &send,
-            &caller,
-            json!({
-                "message": "write it",
-                "addressee": "worker",
-                "place": dir.path().to_str().unwrap(),
-            }),
-        )
-        .await
-        .expect_err("a worker is already working in that folder");
-        assert!(
-            err.downcast_ref::<crate::launch::FolderHeld>().is_some(),
-            "the refusal is typed, so a caller with no one to refuse (an automation's fire) \
-             waits instead of failing the work"
-        );
-        let err = err.to_string();
-        for expected in [
-            "usage: a worker is already working in",
-            folder.as_str(),
-            "the message was not sent",
-            "parallel agents that can collide must not be started in one folder",
-            "split the work across different folders",
-            "wait for the running one to finish",
-        ] {
-            assert!(
-                err.contains(expected),
-                "the refusal must say {expected:?}: {err}"
-            );
-        }
-        assert!(
-            !job_ids_of_kind("implement", TURN_CHANNEL)
-                .await
-                .iter()
-                .any(|id| !jobs_before.contains(id)),
-            "a refused call dispatches nothing: {err}"
-        );
-        // It is the folder that is busy, not the tool: another folder is fine.
-        let elsewhere = tempfile::tempdir().unwrap();
-        assert!(
-            crate::launch::refuse_busy_folder(&crate::Workspace::ephemeral_run(
-                "elsewhere",
-                elsewhere.path()
-            ))
-            .await
-            .is_ok(),
-            "a folder nothing runs in is never refused"
-        );
-
-        // The run finishes — no release, no timeout: the entry is simply gone.
-        crate::agent::registry::AGENT_REGISTRY.deregister(&running, generation);
-
-        // What is left is the CALLER's own run.
-        let own = format!("busy_folder_own_{}", crate::generate_suffix());
-        let own_generation = crate::util::test::register_running_agent(
-            &own,
-            Role::Custom,
-            &crate::Workspace::ephemeral_run(&own, dir.path()),
-            None,
-            None,
-        );
-        crate::agent::CURRENT_TOOL_AGENT_ID
-            .scope(Some(own.clone()), async {
-                crate::launch::refuse_busy_folder(&crate::Workspace::ephemeral_run(
-                    "own",
-                    dir.path(),
-                ))
-                .await
-            })
-            .await
-            .expect("the caller's own run never blocks its own call");
-        crate::agent::registry::AGENT_REGISTRY.deregister(&own, own_generation);
-
-        // The very same call to that folder now goes through.
-        let mut spy = Spy::register(
-            &crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id(),
-        );
-        dispatch(
-            &send,
-            &caller,
-            json!({ "message": "write it", "addressee": "worker", "place": &folder }),
-        )
-        .await
-        .expect("an idle folder takes a worker");
-        let report = spy.report("<worker-report").await;
-        assert!(
-            report.content.contains(&folder),
-            "the worker really ran in that folder: {}",
-            report.content
-        );
-    }
-
     /// The id an acknowledgement prints — `(job <id>)`.
     fn ack_job_id(ack: &str) -> Option<String> {
         ack.split("(job ")
@@ -1144,7 +912,7 @@ mod tests {
     #[tokio::test]
     async fn the_delivery_switch_is_refused_where_the_message_is_the_work() {
         let ws = crate::workspace::test_ws("/tmp/test_ws_send_deliver_refusal");
-        let send = SendTool::admin(Role::Assistant);
+        let send = SendTool::admin();
 
         let err = dispatch_command_line(
             &send,
@@ -1231,7 +999,7 @@ mod tests {
                 .collect();
 
         let ack = dispatch_command_line(
-            &SendTool::admin(Role::Assistant),
+            &SendTool::admin(),
             &caller,
             json!({
                 "message": "do it quietly",
@@ -1302,7 +1070,7 @@ mod tests {
         let mut assistant_spy = Spy::register(&assistant);
 
         let ack = dispatch_command_line(
-            &SendTool::admin(Role::Assistant),
+            &SendTool::admin(),
             &caller,
             json!({ "message": "go", "addressee": "worker" }),
         )
@@ -1352,61 +1120,6 @@ mod tests {
             .expect("delete the harness's own envelope");
     }
 
-    /// The Engineer's sync dispatch end to end: the report comes back inline.
-    #[tokio::test]
-    #[serial_test::serial(provider, channel_registry, drain)] // serializes the process-global fake provider + channel registry + shutdown drain flag
-    async fn engineer_send_returns_the_worker_report_inline() {
-        use std::sync::Arc;
-
-        crate::util::test::init_management_test_stores().await;
-        let _policy =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let _provider = crate::util::test::install_fake_provider(Arc::new(
-            crate::util::test::FakeProvider::new().ok("the worker's report"),
-        ));
-
-        let ws = crate::workspace::test_ws("/tmp/test_ws_send_engineer_sync");
-        let result = dispatch(
-            &SendTool::engineer(),
-            &ws,
-            json!({ "message": "do the thing", "addressee": "worker" }),
-        )
-        .await
-        .expect("the engineer's sync worker dispatch succeeds");
-
-        assert!(
-            result.contains("the worker's report"),
-            "the worker's report returns inline: {result}"
-        );
-        assert!(
-            !result.contains("<worker-report"),
-            "the sync path returns the report itself, never the async envelope: {result}"
-        );
-        assert!(
-            !result.contains("job "),
-            "a sync worker dispatch names no job number: {result}"
-        );
-
-        // The engineer declares no `place`: naming one is inert and still runs.
-        dispatch(
-            &SendTool::engineer(),
-            &ws,
-            json!({ "message": "again", "addressee": "worker", "place": "/no/such/folder" }),
-        )
-        .await
-        .expect("an undeclared argument is inert for the holder that does not declare it");
-
-        // The address is never assumed, not even for the one-addressee holder.
-        let err = dispatch(&SendTool::engineer(), &ws, json!({ "message": "again" }))
-            .await
-            .expect_err("a call that names no addressee is refused");
-        let err = err.to_string();
-        assert!(
-            err.contains("`addressee`") && err.to_lowercase().contains("required"),
-            "{err}"
-        );
-    }
-
     /// Regression: the manager send stays fully internal, nothing mirrored into chat history.
     #[tokio::test]
     #[serial_test::serial(channel_registry, drain)] // serializes the process-global channel registry + shutdown drain flag
@@ -1454,7 +1167,7 @@ mod tests {
             .scope("mirror_user".to_string(), async {
                 crate::agent::CURRENT_TOOL_AGENT_ID
                     .scope(Some("agent_mirror".to_string()), async {
-                        SendTool::admin(Role::Assistant)
+                        SendTool::admin()
                             .execute(
                                 &ws,
                                 json!({
@@ -1536,7 +1249,7 @@ mod tests {
             home.path().to_str().unwrap(),
             &crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME),
         );
-        let send = SendTool::admin(Role::Assistant);
+        let send = SendTool::admin();
         let guest_target = crate::address::AgentAddress::assistant("guesty").id();
         let mut guest_spy = Spy::register(&guest_target);
         // The sender's own conversation: the handover must never reach it.
@@ -1701,7 +1414,7 @@ mod tests {
             for (key, value) in extra.as_object().expect("object") {
                 args[key] = value.clone();
             }
-            let err = dispatch(&SendTool::admin(Role::Assistant), &ws, args)
+            let err = dispatch(&SendTool::admin(), &ws, args)
                 .await
                 .expect_err("a chain cannot start there")
                 .to_string();
@@ -1710,7 +1423,7 @@ mod tests {
 
         // The command line may name the owner's own assistant.
         let err = dispatch_command_line(
-            &SendTool::admin(Role::Assistant),
+            &SendTool::admin(),
             &ws,
             json!({"message": "x", "addressee": "assistant", "for": next}),
         )
@@ -1721,7 +1434,7 @@ mod tests {
 
         // The command line's unnamed address is the owner's assistant, never a step.
         let err = dispatch_command_line(
-            &SendTool::admin(Role::Assistant),
+            &SendTool::admin(),
             &ws,
             json!({"message": "x", "for": next}),
         )
@@ -1732,7 +1445,7 @@ mod tests {
 
         // A step that names no such role is refused whole, before anything runs.
         let err = dispatch(
-            &SendTool::admin(Role::Assistant),
+            &SendTool::admin(),
             &ws,
             json!({
                 "message": "x",
@@ -1770,7 +1483,7 @@ mod tests {
         // The addresses that return no answer refuse a schema whole, on either path.
         let guest =
             json!({"message": "x", "addressee": "guest", "name": "someone", "extract": schema});
-        let err = dispatch(&SendTool::admin(Role::Assistant), &ws, guest.clone())
+        let err = dispatch(&SendTool::admin(), &ws, guest.clone())
             .await
             .expect_err("a guest returns no answer to shape")
             .to_string();
@@ -1778,7 +1491,7 @@ mod tests {
             err.contains("`extract`") && err.contains("`guest`"),
             "{err}"
         );
-        let err = dispatch_command_line(&SendTool::admin(Role::Assistant), &ws, guest)
+        let err = dispatch_command_line(&SendTool::admin(), &ws, guest)
             .await
             .expect_err("a guest returns no answer to shape")
             .to_string();
@@ -1787,7 +1500,7 @@ mod tests {
             "{err}"
         );
         let err = dispatch_command_line(
-            &SendTool::admin(Role::Assistant),
+            &SendTool::admin(),
             &ws,
             json!({"message": "x", "addressee": "assistant", "extract": schema}),
         )
@@ -1800,7 +1513,7 @@ mod tests {
         );
         // The command line's unnamed address is that assistant.
         let err = dispatch_command_line(
-            &SendTool::admin(Role::Assistant),
+            &SendTool::admin(),
             &ws,
             json!({"message": "x", "extract": schema}),
         )
@@ -1818,7 +1531,7 @@ mod tests {
     async fn a_guest_address_refuses_a_schema_even_for_the_holder_that_has_it() {
         let ws = crate::workspace::test_ws("send_schema_guest");
         let err = dispatch(
-            &SendTool::admin(Role::Assistant),
+            &SendTool::admin(),
             &ws,
             json!({
                 "message": "x",
@@ -1877,7 +1590,7 @@ mod tests {
             json!(oversized),
         ] {
             let err = dispatch(
-                &SendTool::admin(Role::Assistant),
+                &SendTool::admin(),
                 &ws,
                 json!({"message": "x", "addressee": "worker", "extract": bad}),
             )
@@ -1930,9 +1643,12 @@ mod tests {
         };
         let before = pending().await;
 
-        // A role may be pointed at a managed workspace.
+        // This chain has a role step naming a managed workspace and a following worker step that
+        // would inherit it: the inherited-folder precheck refuses the whole chain before anything
+        // is dispatched or queued. (A role step's own managed-workspace refusal is a separate
+        // dispatch-time check; what this call observes is the worker step's refusal.)
         let err = dispatch(
-            &SendTool::admin(Role::Assistant),
+            &SendTool::admin(),
             &ws,
             json!({
                 "message": "write it, then polish it",

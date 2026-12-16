@@ -762,8 +762,8 @@ async fn dispatch_temp_cleanup(roots: &[CleanupRoot]) -> Result<()> {
     Ok(())
 }
 
-/// Run the cleaner agent and terminalize the job row on EVERY exit path, a panic included. No
-/// folder hold exists for this cleaner: the row is deleted when the run finishes.
+/// Run the cleaner agent and terminalize the job row on EVERY exit path, a panic included: the row
+/// is deleted when the run finishes.
 async fn run_temp_cleanup_and_finish(job_id: &str, ws: &Workspace, prompt: &str) {
     let agent_id = crate::address::AgentAddress::cleanup(job_id).id();
     let run = std::panic::AssertUnwindSafe(crate::agent::run_default_agent(

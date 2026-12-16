@@ -137,7 +137,7 @@ pub(crate) fn of(bindings: &[ChannelBinding]) -> Option<&ChannelBinding> {
     bindings.iter().find(|c| c.channel == CHANNEL)
 }
 
-/// The refusal for a Telegram value another account already holds, which `bind_channel` would
+/// The refusal for a Telegram value another account already holds, which `attach_in` would
 /// silently take over. It names a remedy any surface can act on — unbind the binding in place —
 /// because the same text reaches a tool caller, a terminal caller and the Users page.
 fn taken_refusal(identifier: &str, owner: &str) -> anyhow::Error {
@@ -162,10 +162,10 @@ pub(crate) struct TelegramRebind {
     pub changed: bool,
 }
 
-/// Ready for [`crate::users::UserStore::bind_channel`]. Refuses, in order: a value that can never
+/// Ready for [`attach`]. Refuses, in order: a value that can never
 /// belong to a person ([`normalize`]); an account that already holds a Telegram binding (at most
 /// one — switching ways is remove-then-attach, so re-attaching even the same value is refused); and
-/// a value bound to another account (anti-steal: `bind_channel` would silently reassign it). The
+/// a value bound to another account (anti-steal: `attach_in` would silently reassign it). The
 /// at-most-one rule is Telegram-only.
 ///
 /// Both refusals say what happened and name a remedy any surface can act on — unbind the binding
@@ -195,8 +195,7 @@ pub(crate) async fn bind(user_name: &str, value: &str) -> Result<String> {
 /// The admin's Telegram binding replaced in one step: remove-then-attach in ONE transaction rather
 /// than the refusal [`validate`] makes for a second attach, so a failed attach cannot leave the
 /// admin with no binding. Idempotent — rebinding the value already held keeps the binding and its
-/// earned address, except for the legacy repair that clears an address an older bind stored as the
-/// nickname itself; [`TelegramRebind`] says which happened. A value bound to ANOTHER account is
+/// earned address; [`TelegramRebind`] says which happened. A value bound to ANOTHER account is
 /// refused.
 pub(crate) async fn rebind_for_admin(value: &str) -> Result<TelegramRebind> {
     let identifier = normalize(value)?;
@@ -213,13 +212,9 @@ pub(crate) async fn rebind_for_admin(value: &str) -> Result<TelegramRebind> {
         });
     };
     // Re-attaching a NUMBER would drop the address it earned, so the value the admin already holds
-    // is left as it is; a nickname's earned address is kept likewise. The one write worth making is
-    // the legacy repair, cleared so the owner's first message records the real address.
+    // is left as it is; a nickname's earned address is kept likewise.
     let replaced = existing.identifier != identifier;
-    let repaired = !replaced
-        && !is_number(&identifier)
-        && existing.reply_target.as_deref() == Some(identifier.as_str());
-    if !replaced && !repaired {
+    if !replaced {
         return Ok(TelegramRebind {
             identifier,
             changed: false,
@@ -480,10 +475,9 @@ mod tests {
         );
     }
 
-    /// The two writers of the admin's binding agree on what "no address yet" means: a nickname has
-    /// none. An address an older Settings bind stored as the nickname is cleared by the re-run.
+    /// A re-run with the value already held keeps its earned address and is a true no-op.
     #[tokio::test]
-    async fn a_rebind_clears_an_address_stored_as_the_nickname() {
+    async fn a_rebind_of_the_same_value_keeps_the_earned_address() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_test_stores().await;
         let store = store().expect("the test store is up");
@@ -491,34 +485,14 @@ mod tests {
         clear_admin_bindings().await;
         bind(ADMIN_USER_NAME, "legacy_owner").await.unwrap();
         store
-            .update_channel_contact(CHANNEL, "legacy_owner", "legacy_owner")
-            .await
-            .unwrap();
-        assert_eq!(owner_targets(store).await, vec!["legacy_owner".to_string()]);
-
-        let repaired = rebind_for_admin("legacy_owner").await.unwrap();
-        assert_eq!(repaired.identifier, "legacy_owner");
-        assert!(
-            repaired.changed,
-            "clearing the stored nickname is a write, and the report must say so"
-        );
-        assert!(
-            owner_targets(store).await.is_empty(),
-            "a nickname is no delivery address, so the re-run must leave none"
-        );
-
-        // With the address gone, the same run is a true no-op.
-        let settled = rebind_for_admin("legacy_owner").await.unwrap();
-        assert!(!settled.changed);
-
-        // An address the account EARNED at first contact is not the legacy artifact: the same
-        // idempotent re-run keeps it, so the owner stays reachable.
-        store
             .update_channel_contact(CHANNEL, "legacy_owner", "424242")
             .await
             .unwrap();
+        assert_eq!(owner_targets(store).await, vec!["424242".to_string()]);
+
         let kept = rebind_for_admin("legacy_owner").await.unwrap();
-        assert!(!kept.changed, "an earned address is not a repair");
+        assert_eq!(kept.identifier, "legacy_owner");
+        assert!(!kept.changed, "an earned address is kept");
         assert_eq!(owner_targets(store).await, vec!["424242".to_string()]);
 
         unbind(ADMIN_USER_NAME).await.unwrap();

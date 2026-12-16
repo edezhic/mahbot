@@ -1,49 +1,132 @@
-//! The deep-research cancel action and the cancelled-run sweep; live runs' stops live in
-//! [`crate::stop`].
+//! Cancellation of a dispatched round — quick analysis and deep research share one path. The one
+//! real difference: a live deep run owns its exit and its cleanup tail; a quick round's rows are
+//! swept here.
 //!
-//! A manual cancel is PERMANENT — the run can never resume, re-dispatch or deliver an answer — and
-//! the ORCHESTRATOR's cancelled exit owns dump finalization, cleanup dispatch and folder release.
+//! A manual cancel is PERMANENT — the run can never resume, re-dispatch or deliver an answer.
 
 use crate::Workspace;
-use crate::agent::registry::ParentKey;
+use crate::db::Connection;
 use crate::research_cleanup::COMMAND_DUMP_FILE;
+use crate::work_unit::WorkUnit;
 
-/// What a cancel did to a deep round, so the caller can say what actually happened.
-pub(crate) enum ResearchStop {
-    /// An orchestrator is alive: it ends at its next stage boundary, and its cancelled exit never
-    /// delivers a report.
-    Cooperative,
-    /// No orchestrator was alive, so the run's durable rows — a queued report included — were
-    /// swept here.
+/// What a cancel did to a round, so the caller can say what actually happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelOutcome {
+    /// A live run was signalled: a quick round is stopped and cleared here; a live deep run ends
+    /// at its next stage boundary and owns its exit and its cleanup tail.
+    Signalled,
+    /// Nothing was live: the round's durable rows (a queued result included) were swept here.
     Swept,
-    /// No orchestrator was alive and the sweep failed: the rows stay for the boot resume.
-    SweepFailed,
 }
 
-/// The manual cancel action, run from the GUI on confirm and the workspace abandon path. The run's
-/// cancel signal is fired FIRST, before any row deletion, so the orchestrator observes it at its
-/// next boundary and stops; every agent of the run is then cancelled as a group via its parent key,
-/// and the run's call-registry rows are removed so the group leaves Running Agents at once.
-/// Cancellation is cooperative, so an in-flight call may finish but no new sub-agents spawn. With
-/// no orchestrator alive to observe the signal, the durable rows are swept directly (the folder
-/// release is dump-guarded); otherwise its cancelled-exit handoff owns the rest. Infallible by
-/// design: some path always makes progress, and the answer says which one.
-pub(crate) async fn cancel_research_run(job_id: &str) -> ResearchStop {
+/// Fire the cancel signal, stop the round's agents and drop its live call cards: the one stop step
+/// every cancellation shares.
+fn signal_round(job_id: &str, work: &WorkUnit) {
     crate::stop::fire(job_id);
-    crate::agent::registry::AGENT_REGISTRY
-        .cancel_by_parent_key(&ParentKey::Research(job_id.to_string()));
-    crate::agent::registry::NON_AGENT_CALLS
-        .remove_by_parent_key(&ParentKey::Research(job_id.to_string()));
-    if crate::stop::is_registered(job_id) {
-        return ResearchStop::Cooperative;
+    crate::agent::registry::AGENT_REGISTRY.cancel_by_work(work);
+    crate::agent::registry::NON_AGENT_CALLS.remove_by_work(work);
+}
+
+/// Cancellation of a live quick round and deletion of its durable rows, the shared tail.
+pub(crate) async fn clear_quick_round(
+    conn: &Connection,
+    job_id: &str,
+    exec_dir: Option<&str>,
+) -> anyhow::Result<()> {
+    signal_round(job_id, &WorkUnit::analyze_round(job_id.to_string(), ""));
+    // Row removal is what makes the stop durable: a failure means no cancellation.
+    crate::jobs::delete_round_rows(conn, job_id).await?;
+    // A cancelled round never resumes: its placed engine goes now, by path.
+    if let Some(dir) = exec_dir {
+        crate::tools::delegation::release_placed_engine(dir);
     }
-    match sweep_cancelled_run(job_id).await {
-        Ok(()) => ResearchStop::Swept,
-        Err(e) => {
-            tracing::warn!(job = %job_id, error = %e, "cancel sweep failed — durable rows left for boot resume");
-            ResearchStop::SweepFailed
+    Ok(())
+}
+
+/// Stop `caller`'s quick round `job_id` and durably discard its result; `None` when the round is
+/// not the caller's own work and nothing was touched.
+pub(crate) async fn cancel_round(
+    job_id: &str,
+    caller: &str,
+) -> anyhow::Result<Option<CancelOutcome>> {
+    let conn = &crate::session::store().conn;
+    let Some((outcome, place)) = locate(conn, job_id, caller)
+        .await
+        .map_err(|e| e.context(not_located(job_id)))?
+    else {
+        return Ok(None);
+    };
+    clear_quick_round(conn, job_id, place.as_deref())
+        .await
+        .map_err(|e| e.context(not_discarded(job_id)))?;
+    tracing::info!(job = %job_id, ?outcome, "Analyze round cancelled");
+    Ok(Some(outcome))
+}
+
+/// Stop one quick round by its id alone — the Running Agents view's cancel door.
+pub(crate) async fn cancel_quick_run(job_id: &str) -> anyhow::Result<CancelOutcome> {
+    let conn = &crate::session::store().conn;
+    let exec_dir = crate::jobs::job_row(conn, job_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|job| job.exec_dir);
+    clear_quick_round(conn, job_id, exec_dir.as_deref()).await?;
+    Ok(CancelOutcome::Signalled)
+}
+
+/// The round could not be looked up: nothing was changed.
+fn not_located(job_id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the cancellation of analysis job {job_id} could not be put in place — \
+         the round was not touched and carries on"
+    )
+}
+
+/// The rows could not be removed: the cancellation did not happen.
+fn not_discarded(job_id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the cancellation of analysis job {job_id} could not be put in place — its rows could \
+         not be removed, so this round's live run delivers nothing but a later start of the \
+         product may still deliver its result"
+    )
+}
+
+/// Find the caller's quick round: the live `jobs` row, then a queued result.
+async fn locate(
+    conn: &Connection,
+    job_id: &str,
+    caller: &str,
+) -> anyhow::Result<Option<(CancelOutcome, Option<String>)>> {
+    if let Some(round) = crate::jobs::analyze_round_owned_by(conn, job_id, caller).await? {
+        return Ok(Some((CancelOutcome::Signalled, round.exec_dir)));
+    }
+    if let Some((envelope, target)) = crate::jobs::pending_envelope(conn, job_id).await? {
+        // Only an analyze result addressed to this caller is a discard.
+        if envelope.kind == crate::agent::message_router::MessageKind::AnalyzeToolResult
+            && target == caller
+        {
+            return Ok(Some((CancelOutcome::Swept, None)));
         }
     }
+    Ok(None)
+}
+
+/// The manual cancel action for a deep run, run from the GUI on confirm and the workspace abandon
+/// path. The run's cancel signal is fired FIRST, before any row deletion, so the orchestrator
+/// observes it at its next boundary and stops; every agent of the run is then cancelled as a group
+/// via its work unit, and the run's call-registry rows are removed so the group leaves Running
+/// Agents at once. Cancellation is cooperative, so an in-flight call may finish but no new
+/// sub-agents spawn. With no orchestrator alive to observe the signal, the durable rows are swept
+/// directly (the folder release is dump-guarded); otherwise its cancelled-exit handoff owns the
+/// rest.
+pub(crate) async fn cancel_research_run(job_id: &str) -> anyhow::Result<CancelOutcome> {
+    signal_round(job_id, &WorkUnit::research(job_id.to_string(), ""));
+    if crate::stop::is_registered(job_id) {
+        return Ok(CancelOutcome::Signalled);
+    }
+    sweep_cancelled_run(job_id).await?;
+    Ok(CancelOutcome::Swept)
 }
 
 /// Remove a cancelled run's durable state terminally — the no-orchestrator path. The pending_jobs
@@ -53,11 +136,9 @@ pub(crate) async fn cancel_research_run(job_id: &str) -> ResearchStop {
 /// The folder goes ONLY when it has NO `commands.dump` — the dump is the cleanup intent and must
 /// survive for the cleanup tail — then the archive and its detail companion. Every statement is a
 /// no-op on missing rows.
-pub(crate) async fn sweep_cancelled_run(job_id: &str) -> Result<(), String> {
+pub(crate) async fn sweep_cancelled_run(job_id: &str) -> anyhow::Result<()> {
     let conn = &crate::session::store().conn;
-    crate::jobs::delete_round_rows(conn, job_id)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    crate::jobs::delete_round_rows(conn, job_id).await?;
     if crate::research_cleanup::command_dump_exists(job_id).await {
         tracing::warn!(
             job = %job_id,
@@ -78,7 +159,7 @@ pub(crate) async fn hand_off_cancelled_run(
     ws: &Workspace,
     question: &str,
     known_asker: Option<&str>,
-) -> Result<(), String> {
+) -> anyhow::Result<()> {
     if let Some(prompt) = hand_off_rows(job_id, ws, known_asker).await? {
         crate::research_cleanup::spawn_cleanup_agent(job_id, question, ws, &prompt);
     }
@@ -91,12 +172,9 @@ async fn hand_off_rows(
     job_id: &str,
     ws: &Workspace,
     known_asker: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> anyhow::Result<Option<String>> {
     let conn = &crate::session::store().conn;
-    if crate::research_cleanup::research_cleanup_row_exists(conn, job_id)
-        .await
-        .map_err(|e| format!("{e:#}"))?
-    {
+    if crate::research_cleanup::research_cleanup_row_exists(conn, job_id).await? {
         // DEFENSIVE: not expected on the Cancelled exits — cleanup dispatch follows a completion
         // boundary they never reach; this keeps the racing-completion window safe.
         if let Err(e) = conn
@@ -117,14 +195,11 @@ async fn hand_off_rows(
     }
     // Canonical run root — NEVER ensure_run_root: a manual cancel must not resurrect a folder the
     // temp cleaner already removed.
-    let run_root = crate::research_cleanup::canonical_run_root(job_id)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let run_root = crate::research_cleanup::canonical_run_root(job_id).await?;
     let dump_path = run_root.join(COMMAND_DUMP_FILE);
     let prompt = crate::research_cleanup::build_cleanup_prompt(job_id, &run_root, &dump_path, ws);
     crate::jobs::transition_research_to_cleanup(conn, job_id, &prompt, &ws.name, known_asker)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+        .await?;
     delete_results_archive(job_id).await;
     Ok(Some(prompt))
 }

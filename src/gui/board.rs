@@ -356,7 +356,7 @@ impl BoardState {
                 async move {
                     let board = crate::pipeline::board::store();
                     match board
-                        .get_tickets_by_ids(&[id], crate::pipeline::board::LoadComments::No)
+                        .get_tickets_by_ids(&[id])
                         .await
                         .map_err(|e| e.to_string())
                     {
@@ -819,7 +819,7 @@ impl BoardState {
                             crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(&ticket_id);
                         }
                         board
-                            .transition_to(&ticket_id, None, phase, "user")
+                            .transition_to(&ticket_id, phase, "user")
                             .await
                             .map_err(|e| e.to_string())?;
                         Ok(())

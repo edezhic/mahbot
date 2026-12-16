@@ -425,8 +425,7 @@ mod tests {
             &agent_id,
             crate::Role::Maintainer,
             &ws,
-            None,
-            None,
+            crate::work_unit::WorkUnit::Turn,
         );
         let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok("must not run"));
         let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());

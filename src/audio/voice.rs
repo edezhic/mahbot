@@ -15,7 +15,6 @@ use crate::audio::wake_word::{self, Detection, WakeDetector, WakeWordEnrollment}
 use crate::config::CONFIG;
 use crate::config::{CONFIG_KEY_VOICE_ENABLED, CONFIG_KEY_WAKE_WORD_TEMPLATES};
 use crate::db;
-use crate::runtime_events::RuntimeEvent;
 use crate::speech::ListeningTier;
 use crate::util::UnwrapPoison;
 use crate::util::model_state::ModelState;
@@ -34,8 +33,8 @@ const SAMPLE_RATE: u32 = 16_000;
 
 /// Truncating; callers rely on exact threshold semantics.
 #[must_use]
-fn samples_to_ms(len: usize, rate: u32) -> u64 {
-    (len as u64 * 1000) / u64::from(rate)
+fn samples_to_ms(len: usize) -> u64 {
+    (len as u64 * 1000) / u64::from(SAMPLE_RATE)
 }
 
 /// Frame size for VAD / quality frames: 512 samples = 32 ms at 16 kHz.
@@ -506,12 +505,12 @@ fn set_resting_status(when_enabled: VoiceStatus) {
     set_status_and_notify(&mut state, status);
 }
 
-/// Broadcast [`RuntimeEvent::VoiceStatus`] only on a real change: enrollment variants update per
+/// Broadcast a runtime change only on a real status change: enrollment variants update per
 /// sample.
 fn set_status_and_notify(state: &mut VoicePipelineState, status: VoiceStatus) {
     if state.status != status {
         state.status = status;
-        crate::runtime_events::publish(RuntimeEvent::VoiceStatus);
+        crate::runtime_events::publish();
     }
 }
 
@@ -905,7 +904,7 @@ async fn transcribe_audio(samples: &[f32]) -> Result<String> {
 /// any sample at i16::MAX) and SNR (25%, from `noise_rms` when present).
 #[expect(clippy::cast_precision_loss)]
 fn compute_utterance_quality(samples: &[f32], noise_rms: Option<f32>) -> UtteranceQuality {
-    let duration_ms = samples_to_ms(samples.len(), SAMPLE_RATE);
+    let duration_ms = samples_to_ms(samples.len());
 
     let clipping_detected = samples
         .iter()
@@ -1010,38 +1009,16 @@ pub fn enrollment_prompt_for_sample(sample: usize) -> &'static str {
     "Say the wake word clearly"
 }
 
-struct VadSegmentationConfig {
-    frame_length: usize,
-    hop_length: usize,
-    /// VAD-positive frames in a row that confirm sustained speech; at 1 the first one confirms,
-    /// like streaming detection.
-    consecutive_required: usize,
-    silence_threshold_samples: usize,
-}
-
-const DEFAULT_VAD_SEGMENTATION_CONFIG: VadSegmentationConfig = VadSegmentationConfig {
-    frame_length: FRAME_LENGTH,
-    hop_length: HOP_LENGTH,
-    consecutive_required: ENROLLMENT_VAD_CONSECUTIVE_REQUIRED,
-    silence_threshold_samples: ENROLLMENT_SILENCE_THRESHOLD_SAMPLES,
-};
-
 /// Segment raw audio into utterances from per-frame VAD decisions, with the boundary algorithm of
 /// the enrollment streaming handler. Pure with respect to VAD state — it never touches
-/// [`VAD_DETECTOR`]; the caller supplies one decision per `config.hop_length` frame. The result is
+/// [`VAD_DETECTOR`]; the caller supplies one decision per [`HOP_LENGTH`] frame. The result is
 /// raw audio segments (**not** VAD-subsampled), with no context padding so segmentation matches
 /// streaming.
-fn segment_utterances_by_vad(
-    raw_audio: &[f32],
-    vad_decisions: &[bool],
-    config: &VadSegmentationConfig,
-) -> Vec<Vec<f32>> {
-    let VadSegmentationConfig {
-        frame_length,
-        hop_length,
-        consecutive_required,
-        silence_threshold_samples,
-    } = *config;
+fn segment_utterances_by_vad(raw_audio: &[f32], vad_decisions: &[bool]) -> Vec<Vec<f32>> {
+    let frame_length = FRAME_LENGTH;
+    let hop_length = HOP_LENGTH;
+    let consecutive_required = ENROLLMENT_VAD_CONSECUTIVE_REQUIRED;
+    let silence_threshold_samples = ENROLLMENT_SILENCE_THRESHOLD_SAMPLES;
 
     assert!(
         !vad_decisions.is_empty(),
@@ -2098,11 +2075,10 @@ async fn finalize_enrollment_pipeline() -> bool {
     }
 
     let calibration = wake::calibrate_negatives(&prototype, &negative_embeddings);
-    // Keep the original creation timestamp; `trained_at` is now.
+    // Keep the original creation timestamp.
     let created_at = get_enrollment()
         .filter(|e| !e.created_at.is_empty())
         .map_or_else(db::now, |e| e.created_at.clone());
-    let trained_at = db::now();
 
     let Some(enrollment) =
         wake_word::build_enrollment(&utterance_embeddings, calibration, &negative_embeddings)
@@ -2135,7 +2111,7 @@ async fn finalize_enrollment_pipeline() -> bool {
     }
     info!("Enrollment self-test: passed — deploying model");
 
-    let record = WakeWordEnrollment::from_engine(&enrollment, created_at, trained_at);
+    let record = WakeWordEnrollment::from_engine(&enrollment, created_at);
     set_enrollment(record.clone());
 
     if !persist_enrollment(&record).await {
@@ -2521,7 +2497,7 @@ async fn handle_enrollment_sample(samples: Vec<f32>, noise_rms: Option<f32>) {
         return;
     }
 
-    let duration_ms = samples_to_ms(samples.len(), SAMPLE_RATE);
+    let duration_ms = samples_to_ms(samples.len());
 
     if let Err(msg) = check_enrollment_utterance_length(duration_ms) {
         warn!("{msg}");
@@ -2671,7 +2647,6 @@ fn handle_wake_word_detection(samples: &[f32], ctx: &mut PipelineCtx) {
 /// [`segment_utterances_by_vad`] and queue newly completed utterances in `enrollment_pending` for
 /// the main loop. Non-VAD frames before the first speech and between utterances accumulate into
 /// `negative_audio_buf` as real negatives. No speech for ~5 s raises the "speak louder" warning.
-#[expect(clippy::too_many_lines)] // `ctx.wake.` pushes the frame loop past the line cap
 fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize, total: usize) {
     ctx.wake.audio_buffer.extend_from_slice(samples);
 
@@ -2798,11 +2773,7 @@ fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize
     // Hand the accumulated audio and VAD decisions to the same boundary algorithm;
     // `emitted_utterances` counts what was already processed.
     if !ctx.wake.frame_vad.is_empty() {
-        let utterances = segment_utterances_by_vad(
-            &ctx.wake.frame_raw_audio,
-            &ctx.wake.frame_vad,
-            &DEFAULT_VAD_SEGMENTATION_CONFIG,
-        );
+        let utterances = segment_utterances_by_vad(&ctx.wake.frame_raw_audio, &ctx.wake.frame_vad);
 
         while utterances.len() > ctx.wake.emitted_utterances {
             let new_idx = ctx.wake.emitted_utterances;

@@ -131,7 +131,7 @@ impl LogStore {
     /// store must be usable ([`crate::db::open_store`] refuses otherwise); a missing file is a
     /// first launch.
     pub(crate) async fn open(root: &Path) -> anyhow::Result<Self> {
-        let conn = crate::db::open_store(root, "logs", "").await?;
+        let conn = crate::db::open_store(root, "logs").await?;
         // The catalog owns the logs schema; a catalog failure is a hard boot failure.
         crate::db::migrations::run_migrations(&conn, crate::db::migrations::TargetDb::Logs).await?;
         Ok(Self { conn })

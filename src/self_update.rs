@@ -668,7 +668,7 @@ fn set_availability(latest: Option<semver::Version>) {
     };
     if changed {
         cache.available.store(available, Ordering::SeqCst);
-        crate::runtime_events::publish(crate::runtime_events::RuntimeEvent::UpdateAvailability);
+        crate::runtime_events::publish();
     }
 }
 
@@ -1118,8 +1118,7 @@ const STANDARD_DIR_UNUSABLE: UnfinishedStep = UnfinishedStep {
     stops_update: true,
 };
 
-/// A second copy of the product — the one this instance came from, or the one `cargo install` left
-/// in the toolchain's directory — could not be removed.
+/// A second copy of the product — the one this instance came from — could not be removed.
 const SECOND_COPY_REMAINS: UnfinishedStep = UnfinishedStep {
     reason: "a second copy of the product could not be taken away",
     stops_update: false,
@@ -1364,17 +1363,11 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
         (dest.clone(), true)
     };
 
-    // Remove the copies a working installation must not leave behind — this instance's own, and
-    // `cargo install mahbot`'s in the toolchain directory — retried every update. The running image
-    // needs `self_delete`; a leftover is recorded durably, never fatal.
+    // Remove the copy a working installation must not leave behind — this instance's own — retried
+    // every update. The running image needs `self_delete`; a leftover is recorded durably, never
+    // fatal.
     if relocated && let Err(e) = self_replace::self_delete() {
         debug!(error = %e, "Could not remove the copy this instance came from");
-        record_update_unfinished(SECOND_COPY_REMAINS).await;
-    }
-    if let Some(legacy) = legacy_copy(&dest)
-        && let Err(e) = fs::remove_file(&legacy)
-    {
-        debug!(error = %e, "Could not remove the copy the old way of installing left behind");
         record_update_unfinished(SECOND_COPY_REMAINS).await;
     }
 
@@ -1385,24 +1378,6 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
 
     // The temp dir is never the spawn target: that is always the file the update left in place.
     finalize_update_and_restart(&spawn_path, vec![temp_dir.path().to_path_buf()]).await
-}
-
-/// The copy the old way of installing leaves behind — the product's file in the toolchain's binary
-/// directory (`$CARGO_HOME/bin`, else `~/.cargo/bin`) — when it is neither the running file nor the
-/// one this update placed. Computed fresh from the convention, so a failed move's leftover is found
-/// later. `dest` is excluded: a `CARGO_HOME` may name the install directory itself (`~/.local`),
-/// whose binary directory *is* the standard location.
-fn legacy_copy(dest: &Path) -> Option<PathBuf> {
-    let path = crate::util::cargo_bin_dir()?.join(crate::util::managed_bin::product_file_name());
-    if !path.is_file() {
-        return None;
-    }
-    let path = canonicalize_safe(&path);
-    if path == canonicalize_safe(&std::env::current_exe().ok()?) || path == canonicalize_safe(dest)
-    {
-        return None;
-    }
-    Some(path)
 }
 
 fn temp_bin_path(install_root: &Path) -> PathBuf {
@@ -1623,7 +1598,7 @@ async fn run_cargo_with_timeout(
 /// Send a notification to the admin on every bound channel. A failed send is logged and left alone,
 /// and this never waits.
 pub async fn notify_admin(message: &str) {
-    if let Err(e) = crate::channels::notify_user(crate::users::ADMIN_USER_NAME, message).await {
+    if let Err(e) = crate::channels::notify_user(message).await {
         error!(error = %e, "Failed to send update notification to admin");
     }
 }
@@ -1663,7 +1638,7 @@ pub fn back_online_message(started_paused: bool) -> String {
 /// ([`notify_admin`] must not wait), and it ends with the process or with a channel reporting
 /// itself not ready, which is sent to anyway.
 pub async fn announce_startup(started_paused: bool) {
-    if !crate::channels::wait_for_user_delivery(crate::users::ADMIN_USER_NAME).await {
+    if !crate::channels::wait_for_user_delivery().await {
         return;
     }
     notify_admin(&back_online_message(started_paused)).await;
@@ -2395,28 +2370,5 @@ mod tests {
         );
         assert_eq!(linux_refusal(None, false), None);
         assert_eq!(linux_refusal(Some("musl libc (x86_64)"), false), None);
-    }
-
-    #[test]
-    fn the_leftover_is_never_the_file_just_put_in_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let copy = bin.join(crate::util::managed_bin::product_file_name());
-        std::fs::write(&copy, b"a copy").unwrap();
-        // A `CARGO_HOME` whose binary directory is the install directory itself, so the convention
-        // names the file just placed.
-        let _cargo_home = crate::util::test::set_env_var(
-            "CARGO_HOME",
-            Some(dir.path().to_str().expect("a UTF-8 temp path")),
-        );
-        let placed = legacy_copy(&copy);
-        let elsewhere = legacy_copy(&bin.join("somewhere_else"));
-        assert_eq!(placed, None, "the file just placed is not a leftover");
-        assert_eq!(
-            elsewhere,
-            Some(canonicalize_safe(&copy)),
-            "a copy that is neither is a leftover"
-        );
     }
 }

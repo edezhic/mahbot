@@ -2142,10 +2142,7 @@ pub(crate) fn forget_target(id: &str) {
     }
 }
 
-pub(crate) fn resolve_target(target: Option<&str>) -> anyhow::Result<TargetSpec> {
-    let Some(target) = target else {
-        return Ok(TargetSpec::Focused);
-    };
+pub(crate) fn resolve_target(target: &str) -> anyhow::Result<TargetSpec> {
     if target == "screen" {
         return Ok(TargetSpec::Screen);
     }
@@ -3578,21 +3575,21 @@ mod tests {
             set_last_surface(window.clone());
 
             cleanup_turn(key);
-            assert_eq!(resolve_target(Some(&app_id)).unwrap(), app);
-            assert_eq!(resolve_target(Some(&window_id)).unwrap(), window);
+            assert_eq!(resolve_target(&app_id).unwrap(), app);
+            assert_eq!(resolve_target(&window_id).unwrap(), window);
             assert_eq!(last_surface(), Some(window.clone()));
 
             forget_target(&window_id);
-            assert!(resolve_target(Some(&window_id)).is_err());
-            assert_eq!(resolve_target(Some(&app_id)).unwrap(), app);
+            assert!(resolve_target(&window_id).is_err());
+            assert_eq!(resolve_target(&app_id).unwrap(), app);
 
             end_session(key);
-            assert!(resolve_target(Some(&app_id)).is_err());
+            assert!(resolve_target(&app_id).is_err());
             assert_eq!(last_surface(), None);
 
             let fresh = store_app_targets(std::slice::from_ref(&app))[0].clone();
             assert_ne!(fresh, app_id);
-            assert!(resolve_target(Some(&app_id)).is_err());
+            assert!(resolve_target(&app_id).is_err());
         });
     }
 
@@ -3621,7 +3618,7 @@ mod tests {
         assert_eq!(after[0], first[0]);
         assert_ne!(after[1], first[1]);
         assert_eq!(
-            resolve_target(Some(&first[1])).unwrap(),
+            resolve_target(&first[1]).unwrap(),
             window("Beta", "k2"),
             "the id of a vanished window must not name its replacement"
         );
@@ -3635,7 +3632,7 @@ mod tests {
         };
         assert_eq!(store_window_targets(&[renamed])[0], first[0]);
         assert_eq!(
-            resolve_target(Some(&first[0])).unwrap().describe(),
+            resolve_target(&first[0]).unwrap().describe(),
             "window \"a new title\" of Beta (renamed)"
         );
     }

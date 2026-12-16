@@ -44,7 +44,7 @@ pub(crate) use crate::channels::contract::{
     RECORDED_PATH_MAX_CHARS, canonical_or_self, caseless_name_key, escape_html, extension_of,
     file_name_or_path, has_extension, image_format_native_label, is_http_url, is_video_extension,
     name_stem, neutralized_name, none_if_empty, normalize_reply_text, strip_verbatim_prefix,
-    take_urgent, truncate_bytes, with_block_in_place,
+    take_urgent, truncate_bytes, video_extension, video_mime_type, with_block_in_place,
 };
 use crate::channels::contract::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 pub use crate::channels::contract::{UnwrapPoison, truncate};
@@ -987,22 +987,18 @@ pub(crate) fn is_image_extension(path: &std::path::Path) -> bool {
 }
 
 pub(crate) fn mime_for_extension(path: &std::path::Path) -> &'static str {
-    match path
+    let extension = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("webp") => "image/webp",
         Some("heic") => "image/heic",
         Some("heif") => "image/heif",
-        Some("mp4") => "video/mp4",
-        Some("mpeg") => "video/mpeg",
-        Some("mov") => "video/quicktime",
-        Some("webm") => "video/webm",
-        _ => "application/octet-stream",
+        Some(ext) => video_mime_type(ext).unwrap_or("application/octet-stream"),
+        None => "application/octet-stream",
     }
 }
 

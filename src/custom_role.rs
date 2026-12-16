@@ -76,7 +76,7 @@ fn custom_role_from_row(row: &db::Row) -> Result<CustomRole> {
     Ok(CustomRole {
         name: row.get(COL_CR_NAME)?,
         prompt: row.get(COL_CR_PROMPT)?,
-        tools: decode_tools(&row.get::<String>(COL_CR_TOOLS)?),
+        tools: serde_json::from_str(&row.get::<String>(COL_CR_TOOLS)?)?,
         behavior: CustomRoleBehavior::parse(&row.get::<String>(COL_CR_BEHAVIOR)?)?,
     })
 }
@@ -84,12 +84,6 @@ fn custom_role_from_row(row: &db::Row) -> Result<CustomRole> {
 /// Encode the `tools` column; only this module writes it.
 fn encode_tools(tools: &[String]) -> String {
     serde_json::to_string(tools).expect("a tool name list is always serializable")
-}
-
-/// Decode the `tools` column; an undecodable value reads as the empty subset rather than failing
-/// the listing.
-fn decode_tools(raw: &str) -> Vec<String> {
-    serde_json::from_str(raw).unwrap_or_default()
 }
 
 pub(crate) async fn list() -> Result<Vec<CustomRole>> {
@@ -455,7 +449,7 @@ mod tests {
                 crate::address::AgentAddress::custom_role("namer", Some(&pair)).id()
             };
             crate::session::store()
-                .set_branch(&agent_id, None, Some(&pair), None, None, None)
+                .set_branch(&agent_id, None, Some(&pair), None, None)
                 .await
                 .expect("seed a taken branch name");
         }

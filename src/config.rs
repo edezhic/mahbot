@@ -14,10 +14,7 @@
 //! `provider_endpoint_key` is its own optional key and is **only** ever sent to it. Media always
 //! uses `DEFAULT_PROVIDER_ENDPOINT` + `provider_key` whatever the chat endpoint is.
 //!
-//! `config_kv` rows with no [`ConfigData`] field are lazily purged on reload, except the
-//! intentional shared namespaces (listed by name) and any key carrying a `':'` — an integration's
-//! own namespace (`mail:api_key`) that this module must not judge. The settings path cannot create
-//! new ones.
+//! Unknown `config_kv` rows are ignored on reload; the settings path cannot create new ones.
 
 use crate::Role;
 use crate::util::{UnwrapPoison, is_http_url};
@@ -34,21 +31,6 @@ pub(crate) const DEFAULT_PROVIDER_ENDPOINT: &str = "https://openrouter.ai/api/v1
 const DEFAULT_CHAT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
 pub(crate) const DEFAULT_MANAGER_MODEL: &str = DEFAULT_CHAT_MODEL;
 pub(crate) const DEFAULT_WORKER_MODEL: &str = DEFAULT_CHAT_MODEL;
-
-// Every value a release ever compiled as a slot default, newest first: one stored verbatim was
-// never chosen, so `migrate_old_default_models` rewrites it on boot.
-const OLD_DEFAULT_MANAGER_MODELS: &[&str] = &[
-    "deepseek/deepseek-v4.1-flash",
-    "z-ai/glm-5.3-flash",
-    "deepseek/deepseek-v4-flash-vision-exp",
-    "deepseek/deepseek-v4-pro-0813",
-];
-const OLD_DEFAULT_WORKER_MODELS: &[&str] = &[
-    "deepseek/deepseek-v4.1-flash",
-    "deepseek/deepseek-v4-flash-vision-exp",
-    "deepseek/deepseek-v4-flash-0731",
-];
-
 /// Used by every account with no explicit pick; it must be in [`SHIPPED_IMAGE_GEN_MODELS`].
 pub(crate) const DEFAULT_IMAGE_GEN_MODEL: &str = "google/gemini-nano-banana-3";
 /// Used by every account with no explicit pick; every default must be in [`SHIPPED_VIDEO_MODELS`].
@@ -137,8 +119,7 @@ pub struct ConfigData {
     /// JSON wake word enrollment (schema 3), owned by the voice pipeline; an older record is
     /// refused.
     pub wake_word_templates: Option<String>,
-    /// Onboarding state: "init" | "finished"; absent = Init, legacy `"welcomed"` reads as
-    /// `Finished`.
+    /// Onboarding state: "init" | "finished"; absent = Init.
     pub onboarding_state: Option<String>,
     /// Start at login: `"false"` means off, anything else (or no row) on; `crate::autostart` owns
     /// it.
@@ -148,8 +129,8 @@ pub struct ConfigData {
     pub model_routings: Vec<ModelRouting>,
 }
 
-/// Generate the field lists, the `CONFIG_KEY_<FIELD>` constants and the typed accessors from one
-/// annotated field list.
+/// Generate the field lists, the `CONFIG_KEY_<FIELD>` and `CONFIG_FIELD_<FIELD>` constants and the
+/// typed accessors from one annotated field list.
 macro_rules! string_config_fields {
     (
         $(
@@ -159,6 +140,8 @@ macro_rules! string_config_fields {
         ::paste::paste! {
             $(
                 pub const [<CONFIG_KEY_ $field:upper>]: &str = stringify!($field);
+                pub const [<CONFIG_FIELD_ $field:upper>]: &str =
+                    concat!("config:", stringify!($field));
             )*
         }
 
@@ -171,6 +154,7 @@ macro_rules! string_config_fields {
             };
 
             /// All string fields as (db_key, value) pairs; `model_routings` has its own table.
+            #[cfg(test)]
             #[must_use]
             pub fn string_fields(&self) -> Vec<(&'static str, Option<&str>)> {
                 vec![$((stringify!($field), self.$field.as_deref())),*]
@@ -742,40 +726,6 @@ async fn seed_fresh_install_defaults_from_flag(
     seed_fresh_install_defaults(fresh, store).await
 }
 
-/// Idempotent: rewrite persisted manager/worker rows holding any historical compiled default, exact
-/// match on the full provider-prefixed string, so an installation that skipped releases migrates
-/// too.
-async fn migrate_old_default_models(store: &crate::config_db::ConfigStore) -> Result<()> {
-    let mut changed_manager = 0;
-    for old in OLD_DEFAULT_MANAGER_MODELS {
-        changed_manager += store
-            .migrate_kv_if_equals(CONFIG_KEY_MANAGER_MODEL, old, DEFAULT_MANAGER_MODEL)
-            .await?;
-    }
-    let mut changed_worker = 0;
-    for old in OLD_DEFAULT_WORKER_MODELS {
-        changed_worker += store
-            .migrate_kv_if_equals(CONFIG_KEY_WORKER_MODEL, old, DEFAULT_WORKER_MODEL)
-            .await?;
-    }
-    for (changed, model) in [
-        (changed_manager, DEFAULT_MANAGER_MODEL),
-        (changed_worker, DEFAULT_WORKER_MODEL),
-    ] {
-        if changed > 0 {
-            seed_default_routing_row(store, model).await?;
-        }
-    }
-    if changed_manager > 0 || changed_worker > 0 {
-        tracing::info!(
-            manager_rows = changed_manager,
-            worker_rows = changed_worker,
-            "Migrated stored old default models to the current defaults"
-        );
-    }
-    Ok(())
-}
-
 /// Overlay persisted settings on the hardcoded defaults, atomically; called after `config_db` init.
 pub async fn reload_from_db() -> Result<()> {
     let store = crate::config_db::store();
@@ -783,17 +733,12 @@ pub async fn reload_from_db() -> Result<()> {
 
     seed_fresh_install_defaults_from_flag(store).await?;
 
-    // Rewrite old-default manager/worker rows before the overlay below, so this boot serves the
-    // migrated value.
-    migrate_old_default_models(store).await?;
-
     let kvs = store.get_all_kv().await?;
     for (key, value) in &kvs {
         if !config.set_string_field(key, value) {
             tracing::debug!(key, "Unknown config key, ignoring");
         }
     }
-    purge_unknown_kv_orphans(store, &kvs).await;
 
     let routings = store.get_all_model_routings().await?;
     config.model_routings = routings;
@@ -807,39 +752,9 @@ pub async fn reload_from_db() -> Result<()> {
 }
 
 /// Whether `key` belongs to an integration's own namespace: a key carrying a `':'` is that
-/// integration's own, never purged here.
+/// integration's own.
 fn is_integration_key(key: &str) -> bool {
     key.contains(':')
-}
-
-/// Delete `config_kv` rows whose key is no longer a recognized field, so a stale value cannot
-/// resurface; namespaced keys are untouched.
-async fn purge_unknown_kv_orphans(store: &crate::config_db::ConfigStore, kvs: &[(String, String)]) {
-    let orphans: Vec<String> = kvs
-        .iter()
-        .filter(|(key, _)| {
-            !ConfigData::STRUCT_FIELDS_DEFAULT.has_string_field(key)
-                && !is_integration_key(key)
-                && key != crate::workspace::NIGHTLY_DISCOVERY_LAST_PASS_KV_KEY
-                && key != crate::temp::TEMP_CLEANUP_LAST_RUN_KV_KEY
-                && key != crate::temp::TEMP_CLEANUP_MODE_KV_KEY
-                && key != crate::self_update::UPDATE_LAST_RUN_VERSION_KV_KEY
-                && key != crate::self_update::UPDATE_PENDING_CHANGELOG_KV_KEY
-                && key != crate::disk_notice::LADDER_KV_KEY
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
-    if !orphans.is_empty() {
-        tracing::debug!(keys=?orphans, "Purging unknown config_kv orphans");
-    }
-    for key in orphans {
-        match store.delete_kv(&key).await {
-            Ok(()) => tracing::debug!(key, "Purged unknown config_kv orphan"),
-            Err(e) => {
-                tracing::warn!(key, error=%e, "Failed to purge unknown config_kv orphan (transient, ignoring)");
-            }
-        }
-    }
 }
 
 // Per-field persistence (settings-page autosave): one KV row or one routing row per settled field,
@@ -1135,9 +1050,7 @@ impl OnboardingState {
     #[must_use]
     pub fn from_raw(s: Option<&str>) -> Self {
         match s {
-            // Legacy `"welcomed"` reads as `Finished`; a user stuck there is deliberately NOT
-            // migrated back.
-            Some("welcomed" | "finished") => Self::Finished,
+            Some("finished") => Self::Finished,
             _ => Self::Init,
         }
     }
@@ -1280,161 +1193,11 @@ mod tests {
         validate_config(&config).unwrap();
     }
 
-    /// Only exact full-string matches are rewritten; re-running is a no-op.
-    #[tokio::test]
-    async fn migrate_old_default_models_rewrites_every_previous_default() {
-        let (store, _dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
-
-        // A stale video-transcription row and an unrelated key must survive.
-        store
-            .set_kv("video_transcription_model", "qwen/qwen3.7-flash")
-            .await
-            .unwrap();
-        store
-            .set_kv(CONFIG_KEY_PROVIDER_KEY, "sk-example")
-            .await
-            .unwrap();
-
-        // Every manager default of every earlier release, not just the last one.
-        for old in [
-            "deepseek/deepseek-v4.1-flash",
-            "z-ai/glm-5.3-flash",
-            "deepseek/deepseek-v4-flash-vision-exp",
-            "deepseek/deepseek-v4-pro-0813",
-        ] {
-            store.set_kv(CONFIG_KEY_MANAGER_MODEL, old).await.unwrap();
-            migrate_old_default_models(&store).await.unwrap();
-            assert_eq!(
-                store
-                    .get_kv(CONFIG_KEY_MANAGER_MODEL)
-                    .await
-                    .unwrap()
-                    .as_deref(),
-                Some(DEFAULT_MANAGER_MODEL),
-                "manager slot holding the retired default {old} must be migrated"
-            );
-        }
-        for old in [
-            "deepseek/deepseek-v4.1-flash",
-            "deepseek/deepseek-v4-flash-vision-exp",
-            "deepseek/deepseek-v4-flash-0731",
-        ] {
-            store.set_kv(CONFIG_KEY_WORKER_MODEL, old).await.unwrap();
-            migrate_old_default_models(&store).await.unwrap();
-            assert_eq!(
-                store
-                    .get_kv(CONFIG_KEY_WORKER_MODEL)
-                    .await
-                    .unwrap()
-                    .as_deref(),
-                Some(DEFAULT_WORKER_MODEL),
-                "worker slot holding the retired default {old} must be migrated"
-            );
-        }
-
-        assert_eq!(
-            store
-                .get_kv("video_transcription_model")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("qwen/qwen3.7-flash"),
-            "migrate only rewrites manager/worker old-default rows"
-        );
-        assert_eq!(
-            store
-                .get_kv(CONFIG_KEY_PROVIDER_KEY)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("sk-example"),
-            "unrelated config keys must never be touched"
-        );
-        // The target default has a built-in list, so migrating to it writes no routing row.
-        assert!(
-            store.get_all_model_routings().await.unwrap().is_empty(),
-            "migrating a slot to a model with a built-in list must not write a routing row"
-        );
-
-        migrate_old_default_models(&store).await.unwrap();
-        assert_eq!(
-            store
-                .get_kv(CONFIG_KEY_MANAGER_MODEL)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(DEFAULT_MANAGER_MODEL),
-            "re-running the migration must be a no-op"
-        );
-        assert_eq!(
-            store
-                .get_kv(CONFIG_KEY_WORKER_MODEL)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(DEFAULT_WORKER_MODEL),
-            "re-running the migration must be a no-op"
-        );
-        assert!(
-            store.get_all_model_routings().await.unwrap().is_empty(),
-            "re-running the migration must not add or drop a routing row"
-        );
-    }
-
-    /// Regression for retired slots: the orphan purge must delete a pre-hardcode row.
-    #[tokio::test]
-    async fn purge_unknown_kv_orphans_deletes_retired_rows() {
-        let (store, _dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
-        // The video slot and the removed transcription switch: both must go at the next start.
-        for (key, value) in [
-            ("video_transcription_model", "qwen/qwen3.7-flash"),
-            ("audio_transcription_use_local", "false"),
-        ] {
-            store.set_kv(key, value).await.unwrap();
-        }
-        let kept = [
-            (CONFIG_KEY_PROVIDER_KEY, "sk-example"),
-            (
-                crate::workspace::NIGHTLY_DISCOVERY_LAST_PASS_KV_KEY,
-                "2026-08-29",
-            ),
-            (
-                crate::temp::TEMP_CLEANUP_LAST_RUN_KV_KEY,
-                "2026-08-29T00:00:00Z",
-            ),
-            (crate::temp::TEMP_CLEANUP_MODE_KV_KEY, "daily"),
-            (crate::self_update::UPDATE_LAST_RUN_VERSION_KV_KEY, "1.2.3"),
-            (crate::self_update::UPDATE_PENDING_CHANGELOG_KV_KEY, "{}"),
-            (crate::disk_notice::LADDER_KV_KEY, "2@2026-10-28T00:00:00Z"),
-        ];
-        for (key, value) in kept {
-            store.set_kv(key, value).await.unwrap();
-        }
-
-        let kvs = store.get_all_kv().await.unwrap();
-        purge_unknown_kv_orphans(&store, &kvs).await;
-
-        for key in ["video_transcription_model", "audio_transcription_use_local"] {
-            assert_eq!(
-                store.get_kv(key).await.unwrap(),
-                None,
-                "a retired setting's row must be purged: {key}"
-            );
-        }
-        for (key, value) in kept {
-            assert_eq!(
-                store.get_kv(key).await.unwrap().as_deref(),
-                Some(value),
-                "a known key or shared namespace must survive the purge: {key}"
-            );
-        }
-    }
-
-    /// A `config_kv` key carrying a `':'` is an integration's own slot: a reload keeps it, while an
-    /// unknown unnamespaced key is purged.
+    /// A `config_kv` key carrying a `':'` is an integration's own slot: a reload keeps it, and the
+    /// write guard accepts it.
     #[tokio::test]
     #[serial_test::serial(config_persist)]
-    async fn an_integration_namespace_survives_the_reload_that_purges_unknown_keys() {
+    async fn an_integration_namespace_survives_the_reload() {
         crate::util::test::init_test_stores().await;
         let store = crate::config_db::store();
         // The reload below swaps the process-global CONFIG; nothing may leak into parallel tests.
@@ -1456,9 +1219,13 @@ mod tests {
             "a namespaced key belongs to an integration and must survive the reload"
         );
         assert_eq!(
-            store.get_kv("video_transcription_model").await.unwrap(),
-            None,
-            "an unknown unnamespaced key is still an orphan"
+            store
+                .get_kv("video_transcription_model")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("qwen/qwen3.7-flash"),
+            "an unknown row stays where nothing reads it"
         );
 
         write_kv_and_update_config("mail:api_key", "k-456")
@@ -1477,5 +1244,6 @@ mod tests {
         );
 
         let _ = store.delete_kv("mail:api_key").await;
+        let _ = store.delete_kv("video_transcription_model").await;
     }
 }

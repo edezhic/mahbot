@@ -33,11 +33,8 @@ const STATE_FILE_RETENTION: Duration = Duration::from_hours(24);
 pub(super) struct Instance {
     pub(super) pid: u32,
     pub(super) port: u16,
-    #[serde(default)]
     pub(super) version: Option<String>,
-    #[serde(default)]
     pub(super) credentials: String,
-    #[serde(default)]
     pub(super) start: u64,
 }
 
@@ -545,19 +542,19 @@ async fn terminate_pid(pid: u32) {
         return;
     }
     signal_terminate(pid);
-    if wait_until_gone(pid, STOP_GRACE).await {
+    if wait_until_gone(pid).await {
         return;
     }
     signal_kill(pid);
     // A following start must not put a second poller beside one still shutting down: the kill is
     // waited out.
-    if !wait_until_gone(pid, STOP_GRACE).await {
+    if !wait_until_gone(pid).await {
         tracing::warn!(pid, "telegram-bot-api: the server survived its kill");
     }
 }
 
-async fn wait_until_gone(pid: u32, bound: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + bound;
+async fn wait_until_gone(pid: u32) -> bool {
+    let deadline = tokio::time::Instant::now() + STOP_GRACE;
     loop {
         if !process_alive(pid) {
             return true;

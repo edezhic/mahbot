@@ -41,16 +41,10 @@ pub enum ToolGrant {
     PathWorkspace,
     /// `read` under the general allowlist (pipeline roles).
     PathAllowlisted,
-    /// `agents`: the Engineer's synchronous worker dispatch plus a research round.
-    AgentsEngineer,
-    /// `agents`: a research round only.
-    AgentsMaintainer,
-    /// `agents`: a research round plus the stop that ends one.
-    AgentsManager,
-    /// `agents`: every action, every addressee (the owner's Assistant).
-    AgentsAdmin,
-    /// `agents`: research, list, result and stop over the guest's own work.
-    AgentsGuest,
+    /// `agents` for `role`: the Engineer's worker dispatch plus research, the Maintainer's and
+    /// Manager's research, or the owner's Assistant's full surface. A custom role's and a guest's
+    /// `agents` are built from their own records, not from this grant.
+    Agents(Role),
 }
 
 /// The registered tools, in registration order.
@@ -167,14 +161,27 @@ pub(crate) fn path_access(grant: ToolGrant) -> PathAccess {
 }
 
 fn build_agents(grant: ToolGrant) -> Box<dyn Tool> {
-    let tool = match grant {
-        ToolGrant::AgentsEngineer => AgentsTool::engineer(),
-        ToolGrant::AgentsMaintainer => AgentsTool::maintainer(),
-        ToolGrant::AgentsManager => AgentsTool::manager(),
-        ToolGrant::AgentsAdmin => AgentsTool::admin(Role::Assistant),
-        _ => AgentsTool::guest(),
-    };
-    Box::new(tool)
+    match grant {
+        ToolGrant::Agents(Role::Engineer) => Box::new(AgentsTool::engineer()),
+        ToolGrant::Agents(Role::Maintainer) => Box::new(AgentsTool::maintainer()),
+        ToolGrant::Agents(Role::Manager) => Box::new(AgentsTool::manager()),
+        ToolGrant::Agents(Role::Assistant) => Box::new(AgentsTool::admin()),
+        ToolGrant::Agents(
+            Role::Analyst
+            | Role::Worker
+            | Role::Qa
+            | Role::Reviewer
+            | Role::Discovery
+            | Role::Sanitation
+            | Role::Custom,
+        ) => unreachable!("these roles never build `agents` from the registry"),
+        ToolGrant::Default
+        | ToolGrant::ShellFull
+        | ToolGrant::ShellReadOnly
+        | ToolGrant::PathUnrestricted
+        | ToolGrant::PathWorkspace
+        | ToolGrant::PathAllowlisted => unreachable!("only an agents grant builds `agents`"),
+    }
 }
 
 #[cfg(test)]
@@ -190,7 +197,12 @@ mod tests {
         let mut seen = HashSet::new();
         for name in &names {
             assert!(seen.insert(*name), "`{name}` is registered twice");
-            let tool = build(name, ToolGrant::Default)
+            let grant = if *name == "agents" {
+                ToolGrant::Agents(Role::Assistant)
+            } else {
+                ToolGrant::Default
+            };
+            let tool = build(name, grant)
                 .unwrap_or_else(|| panic!("`{name}` is registered but does not build"));
             assert_eq!(tool.name(), *name);
         }

@@ -13,10 +13,7 @@ use crate::providers::reasoning::assistant_replay_payload;
 use crate::session::Session;
 use crate::stop::StopReason;
 use crate::tools::custom::AccountTools;
-use crate::tools::{
-    ImagePayload, ToolExecutionOutcome, find_tool, format_tool_failure_feedback,
-    normalize_tool_call,
-};
+use crate::tools::{ImagePayload, ToolExecutionOutcome, find_tool, format_tool_failure_feedback};
 use crate::util::UnwrapPoison;
 use crate::{Agent, ChatMessage, ChatRequest, ChatResponse, Tool, ToolCall};
 
@@ -81,20 +78,6 @@ pub(crate) fn current_agent_id() -> Option<String> {
         .ok()
         .flatten()
         .filter(|agent_id| !agent_id.is_empty())
-}
-
-/// The calling agent's group — the identity its own run occupies its workspace folder with, so a
-/// launch it hands that folder is not a second writer. `None` outside an agent run.
-pub(crate) fn tool_group() -> Option<String> {
-    let agent_id = current_agent_id()?;
-    let parent = CURRENT_TOOL_PARENT_KEY
-        .try_with(Option::clone)
-        .ok()
-        .flatten();
-    Some(crate::agent::registry::group_key(
-        parent.as_ref(),
-        &agent_id,
-    ))
 }
 
 #[derive(Default)]
@@ -171,10 +154,9 @@ tokio::task_local! {
     /// with no agent session behind it. Set ONLY by [`crate::cli::instance`]; never inferred from
     /// values a call carries, since other executors carry the same ones.
     pub(crate) static CURRENT_TOOL_COMMAND_LINE: bool;
-    /// The caller's DIRECT PARENT INVOCATION key, so tools that spawn sub-agents (`agents`) land in
-    /// the caller's Running Agents group. `None` = workspace singleton.
-    pub(crate) static CURRENT_TOOL_PARENT_KEY: Option<crate::agent::registry::ParentKey>;
-    pub(crate) static CURRENT_TOOL_PARENT_LABEL: Option<String>;
+    /// The caller's work — the DIRECT PARENT INVOCATION, with its label and ticket snapshot — so
+    /// tools that spawn sub-agents (`agents`) land in the caller's Running Agents group.
+    pub(crate) static CURRENT_TOOL_WORK: crate::work_unit::WorkUnit;
     /// The caller's background shell session registry, so the shell tool (Full roles only)
     /// registers sessions that are force-killed when the agent drops. `None` outside an agent run.
     pub(crate) static CURRENT_TOOL_BACKGROUND_SESSIONS:
@@ -330,17 +312,15 @@ fn injected_images_message(
     )))
 }
 
-/// A stage staffed by a custom role: the launch carrying the role's own instructions and tools, and
-/// whether those tools can change the tree — which decides the stage's folder hold.
+/// A stage staffed by a custom role: the launch carrying the role's own instructions and tools.
 pub(crate) struct StaffedRun {
     pub launch: crate::Launch,
-    pub edits_tree: bool,
 }
 
 pub(crate) enum RunAs {
     /// A branch role's launch: its record's tool subset, and no stage.
     Launch(crate::Launch),
-    /// A stage staffed by a custom role: its launch and whether its tools edit the tree.
+    /// A stage staffed by a custom role: its launch.
     Staffed(StaffedRun),
 }
 
@@ -374,15 +354,11 @@ pub(crate) fn role_tools_and_specs(
 }
 
 #[must_use]
-pub(crate) fn role_tool_specs(
-    role: crate::Role,
-    ws: &crate::Workspace,
-    account: &AccountTools,
-) -> Vec<crate::ToolSpec> {
+pub(crate) fn role_tool_specs(ws: &crate::Workspace) -> Vec<crate::ToolSpec> {
     role_tools_and_specs(
-        role,
+        crate::Role::Analyst,
         ws,
-        account,
+        &AccountTools::default(),
         std::sync::Arc::new(crate::tools::chrome::ChromeRunSessions::default()),
         None,
     )
@@ -456,10 +432,10 @@ impl Agent {
         account: AccountTools,
         run: Option<RunAs>,
     ) -> Self {
-        let (launch, stage_edits) = match run {
-            Some(RunAs::Launch(launch)) => (Some(launch), None),
-            Some(RunAs::Staffed(run)) => (Some(run.launch), Some(run.edits_tree)),
-            None => (None, None),
+        let (launch, staffs_stage) = match run {
+            Some(RunAs::Launch(launch)) => (Some(launch), false),
+            Some(RunAs::Staffed(run)) => (Some(run.launch), true),
+            None => (None, false),
         };
         let chrome_sessions = crate::tools::chrome::ChromeRunSessions::for_run(&agent_id);
         let (tools, tool_specs) = role_tools_and_specs(
@@ -471,21 +447,12 @@ impl Agent {
         );
 
         let stop = Arc::new(crate::stop::Stop::default());
-        let parent_key = work.parent();
-        let parent_label = work.label().map(str::to_string);
-        // The folder's hold: a shipped role follows its own line; a custom-role stage answers with
-        // that role's own tools.
-        let edits_tree = stage_edits.unwrap_or_else(|| crate::work_unit::role_edits_tree(role));
-        let holds_folder =
-            crate::work_unit::holds_folder_for(parent_key.as_ref(), role.as_str(), edits_tree);
         // Registration-time manual-cancel check: a sub-agent whose cancel signal already fired must
         // never run a round — even when it registers AFTER the registry's cancel sweep (the
         // late-register race).
-        if let Some(
-            crate::agent::registry::ParentKey::Research(run_id)
-            | crate::agent::registry::ParentKey::AnalyzeRound(run_id),
-        ) = &parent_key
-            && crate::stop::cancelled(run_id)
+        if let crate::work_unit::WorkUnit::Research { id, .. }
+        | crate::work_unit::WorkUnit::AnalyzeRound { id, .. } = &work
+            && crate::stop::cancelled(id)
         {
             stop.fire(StopReason::Cancelled);
         }
@@ -493,16 +460,15 @@ impl Agent {
             .as_ref()
             .filter(|launch| launch.role == crate::Role::Custom && !launch.name.is_empty())
             .map(|launch| launch.name.clone());
+        let note_sink = crate::agent::message_router::note_sink(&agent_id);
         let generation = crate::agent::registry::AGENT_REGISTRY.register(
             agent_id.clone(),
             role.to_string(),
             role_name,
-            work.ticket_id().map(str::to_string),
             ws,
             Arc::clone(&stop),
-            parent_key,
-            parent_label,
-            holds_folder,
+            work.clone(),
+            note_sink,
         );
 
         // A fresh live-transcript snapshot holder for this run, so the Running Agents GUI reads the
@@ -512,7 +478,7 @@ impl Agent {
             crate::session::TRANSCRIPT_REGISTRY.register(agent_id.clone(), generation),
         );
         session.launch = launch;
-        session.staffs_stage = stage_edits.is_some();
+        session.staffs_stage = staffs_stage;
         session.account = account;
 
         Self {
@@ -562,32 +528,11 @@ impl Drop for Agent {
 
 /// Why a dangling call is settled rather than re-executed, or `None` when re-running it is safe.
 ///
-/// A retired tool name is settled under its new home. So is a call whose re-run would duplicate
-/// work the product cannot take back: a dispatch (the async ones have no durable round to resume),
-/// a research round (acknowledged only after its round is durable), a note (it would arrive twice),
-/// a document action (the same file would be produced twice) and an automation being armed.
+/// A call whose re-run would duplicate work the product cannot take back is settled: a dispatch
+/// (its work already left and its answer arrives asynchronously), a research round (acknowledged
+/// only after its round is durable), a note (it would arrive twice), an edit (the same file would be
+/// produced twice) and an automation being armed.
 fn settle_instead_of_rerun(name: &str, args: &serde_json::Value) -> Option<String> {
-    let replacement = match name {
-        "send" => Some("agents"),
-        // Page drawing moved to `read`, which has no action; every other `document` action writes.
-        "document" => Some(
-            if args.get("action").and_then(serde_json::Value::as_str) == Some("render") {
-                "read"
-            } else {
-                "edit"
-            },
-        ),
-        "add_automation" | "list_automations" | "remove_automation" => Some("automations"),
-        "mahbot_config" => Some("config"),
-        "mahbot_debug" => Some("debug"),
-        _ => None,
-    };
-    if let Some(replacement) = replacement {
-        return Some(format!(
-            "`{name}` no longer exists — it is `{replacement}` now; this recorded call was \
-             settled, not run again"
-        ));
-    }
     let action = args.get("action").and_then(serde_json::Value::as_str);
     match (name, action) {
         ("agents", Some("research")) => Some(
@@ -795,6 +740,16 @@ impl Agent {
     /// finalize. `messages` arrives in arrival order; each is its own user message, while the
     /// per-turn blocks ride the first one only.
     pub async fn work(&mut self, messages: &[&str], resume: bool) -> anyhow::Result<String> {
+        self.work_with_sources(messages, resume, &[]).await
+    }
+
+    /// [`Self::work`] with the pending-envelope identity each message was delivered under.
+    pub(crate) async fn work_with_sources(
+        &mut self,
+        messages: &[&str],
+        resume: bool,
+        pending_job_ids: &[Option<&str>],
+    ) -> anyhow::Result<String> {
         let span = tracing::info_span!(
             "agent",
             agent_id = %self.agent_id,
@@ -802,27 +757,34 @@ impl Agent {
             workspace = %self.workspace.name,
             ticket = self.work.ticket_id()
         );
-        self.run_turn(messages, resume).instrument(span).await
+        self.run_turn(messages, resume, pending_job_ids)
+            .instrument(span)
+            .await
     }
 
-    async fn run_turn(&mut self, messages: &[&str], resume: bool) -> anyhow::Result<String> {
+    async fn run_turn(
+        &mut self,
+        messages: &[&str],
+        resume: bool,
+        pending_job_ids: &[Option<&str>],
+    ) -> anyhow::Result<String> {
         // The freeze, read live at the one point every run it stops passes: a pause that landed
-        // after this run was decided stops it here, before the work starts. The pause is wider than
-        // the folder's hold — it stops every round on a ticket, the reading analysis and
-        // verification stages included, while a discovery pass, a research round and a research
-        // run's analysts run on.
+        // after this run was decided stops it here, before the work starts. The pause stops every
+        // round on a ticket, the reading analysis and verification stages included, while a
+        // discovery pass, a research round and a research run's analysts run on.
         //
         // A pause that cannot be read is no pause at all: nothing would lift it, so it is the fault
         // it is.
-        if crate::work_unit::stops_on_pause(self.work.parent().as_ref(), self.role.as_str()) {
-            match crate::workspace::paused_now(&self.workspace.name).await {
+        if crate::work_unit::stops_on_pause(&self.work, self.role.as_str()) {
+            let workspace = crate::launch::pause_name(&self.workspace).await?;
+            match crate::workspace::paused_now(&workspace).await {
                 Ok(false) => {}
                 Ok(true) => {
                     // The immutable record, so every finalizer classifies this as obeying the
                     // pause.
                     self.stop.obey_pause();
                     return Err(anyhow::Error::new(crate::launch::WorkspacePaused {
-                        workspace: self.workspace.name.clone(),
+                        workspace,
                     }));
                 }
                 Err(e) => {
@@ -836,6 +798,8 @@ impl Agent {
         // Load the session WITHOUT the turn message: completion below must settle dangling calls
         // BEFORE the new message lands.
         self.session.init(&self.agent_id).await?;
+        // A recovery retry continues the last user turn until a new message opens another one.
+        self.session.continue_last_turn();
 
         // The provider this conversation holds: the one stored with the session, kept while it
         // serves the model and its outage is young, re-selected otherwise.
@@ -886,10 +850,18 @@ impl Agent {
         // The index the turn's messages start at: a compaction below must keep every one of them.
         let turn_start = self.session.history().len();
         if messages.iter().any(|msg| !msg.is_empty()) {
+            if self.session.last_user_turn_answered() {
+                self.session.begin_turn();
+            } else {
+                // A crash or freeze cut the last launch's turn before its answer: a new launch
+                // continues that turn so one answer settles every launch it carries.
+                self.session.continue_last_turn();
+            }
             self.session
                 .append_turn_messages(
                     &self.agent_id,
                     messages,
+                    pending_job_ids,
                     &self.workspace,
                     &self.role,
                     &self.work,
@@ -938,15 +910,13 @@ impl Agent {
     }
 
     /// Universal resume-completion: settle the last tool-call frame's result-less calls BEFORE any
-    /// LLM call, on every role/path. Durable sync rounds owned by this session pin are
-    /// slot-resumed, everything else re-executed; only rounds the frame itself dispatched are
-    /// bindable. Settlement and terminalization commit in ONE transaction, so a crash rolls back
-    /// both and the next cycle re-settles idempotently.
+    /// LLM call, on every role/path. A call only this frame dispatched is settled, never re-run;
+    /// settlement commits in ONE transaction, so a crash rolls back and the next cycle re-settles
+    /// idempotently.
     ///
     /// Intentionally ungated: drain mid-call, hard crash and stage re-drive all converge here.
     /// Completed calls are never re-run. Returns `true` when anything settled — the gate both
     /// summarization checks skip a resume-like turn from.
-    #[expect(clippy::too_many_lines)] // deliberate: one cohesive resume+settle path
     fn complete_pending_tool_calls(&mut self) -> CompletePendingToolCallsFuture<'_> {
         Box::pin(async move {
             let Some(frame) = self.session.pending_tool_frame() else {
@@ -961,110 +931,14 @@ impl Agent {
             );
 
             let conn = &crate::session::store().conn;
-            // Launched jobs, fetched ONCE (newest-first) and CONSUMED per call, so two same-kind
-            // calls bind DISTINCT jobs; each call takes the OLDEST remaining one.
-            let pool = crate::jobs::find_owned_launched_jobs(conn, &self.agent_id).await?;
-            // Bind only rounds THIS frame dispatched: the frame row precedes its calls, so its own
-            // rounds are strictly newer, while a leftover from an earlier frame is older. The split
-            // is frame OWNERSHIP.
-            let (pre_frame, mut owned) = match crate::session::store()
-                .last_assistant_created_at(&self.agent_id)
-                .await?
-                .and_then(|frame| crate::db::parse_utc_timestamp(&frame).ok())
-            {
-                Some(frame) => pool.into_iter().partition(|j| {
-                    crate::db::parse_utc_timestamp(&j.created_at).is_ok_and(|c| c < frame)
-                }),
-                // No frame row to anchor against: NOTHING is bindable, so every call is re-run.
-                None => (pool, Vec::new()),
-            };
-            if !pre_frame.is_empty() {
-                tracing::info!(
-                    agent_id = %self.agent_id,
-                    count = pre_frame.len(),
-                    "Abandoning launched rounds this frame did not dispatch"
-                );
-            }
-
             let mut pairs: Vec<(String, String)> = Vec::with_capacity(calls.len());
             let mut follow_up: Vec<ChatMessage> = Vec::new();
-            let mut terminalize: Vec<String> = Vec::new();
             // Fresh images of the resumed round, injected as ONE message after the loop.
             let mut fresh_images: Vec<ImagePayload> = Vec::new();
             let mut seen_data_uris: Option<std::collections::HashSet<String>> = None;
 
             for call in calls {
-                // Durable-resume attempt: the JOBS ROW is the source of truth. A terminal job
-                // yields content, a DrainCut stops the completion, a gone job surfaces a short
-                // note.
-                let mut resumed_content: Option<String> = None;
-                if let Some(core) =
-                    crate::tools::SyncDurableCore::from_call(&call.name, &call.arguments)
-                    && let Some(pos) = owned.iter().rposition(|j| j.kind == core.kind_str())
-                {
-                    // `rposition`, not `position`: the FIRST call must bind the OLDEST matching
-                    // job.
-                    let job = owned.swap_remove(pos);
-                    let outcome = core.resume_sync_core(&self.workspace, &job.id, true).await;
-                    match outcome {
-                        Ok(crate::jobs::SyncResumeOutcome::Terminal(_, _, res)) => {
-                            terminalize.push(job.id);
-                            resumed_content = Some(match res {
-                                Ok(text) => text,
-                                Err(e) => e.to_string(),
-                            });
-                        }
-                        Ok(crate::jobs::SyncResumeOutcome::DrainCut) => {
-                            Self::log_drain_cut(&call.name);
-                            return Ok(false);
-                        }
-                        Ok(crate::jobs::SyncResumeOutcome::Gone) => {
-                            // Explicitly abandoned (session /clear, workspace deletion): the row is
-                            // gone, so do NOT push onto `terminalize`.
-                            tracing::info!(
-                                job = %job.id,
-                                "Job row gone (explicitly abandoned) — surfacing note instead of re-executing"
-                            );
-                            resumed_content = Some(
-                                "The durable job behind this call was explicitly abandoned — \
-                                 no result is available. Re-issue the call if the work is still needed."
-                                    .to_string(),
-                            );
-                        }
-                        Err(e) => {
-                            // An INFRA failure must fail the round rather than spawn a duplicate
-                            // fresh job.
-                            tracing::error!(
-                                job = %job.id,
-                                error = %e,
-                                "Resume-core infra failure — failing the round"
-                            );
-                            return Err(e).context("resume-core infra failure");
-                        }
-                    }
-                } else if call.name == "analyze" {
-                    // A recorded `analyze` call is acknowledged only after its round is durable, so
-                    // a call left dangling was never acknowledged: it is settled with a note and
-                    // never dispatched again.
-                    let cancel = crate::tools::analyze::is_cancel_call(&call.arguments);
-                    resumed_content = Some(if cancel {
-                        "This analyze cancel was interrupted before it ran — the round it named \
-                         was not cancelled, and its analysis still arrives as an \
-                         <analyze-tool-result> message."
-                            .to_string()
-                    } else {
-                        "This analyze call was interrupted before it was acknowledged — no second \
-                         round was dispatched for it. Any analysis it did dispatch arrives as an \
-                         <analyze-tool-result> message."
-                            .to_string()
-                    });
-                }
-
-                let formatted = if let Some(content) = resumed_content {
-                    find_tool(&self.tools, &call.name)
-                        .map(|t| t.format_output(&content))
-                        .unwrap_or(content)
-                } else if call.name == "sleep"
+                let formatted = if call.name == "sleep"
                     && let Some(reason) =
                         sleep_rejection_reason(frame.has_text, frame.call_count > 1)
                 {
@@ -1126,8 +1000,8 @@ impl Agent {
                 follow_up.push(message);
             }
 
-            // Settle + terminalize + abandon in ONE transaction: a crash rolls back BOTH, so the
-            // next cycle re-settles idempotently.
+            // Settlement commits in ONE transaction: a crash rolls back all of it, so the next
+            // cycle re-settles idempotently.
             if !pairs.is_empty() || !follow_up.is_empty() {
                 let tx = conn
                     .begin_tx()
@@ -1137,25 +1011,7 @@ impl Agent {
                     .settle_tool_results_tx(&tx, &self.agent_id, &pairs, &follow_up)
                     .await
                     .context("settle resumed results")?;
-                for id in terminalize {
-                    tx.execute(
-                        "DELETE FROM jobs WHERE id = ?1",
-                        crate::db::params![id.as_str()],
-                    )
-                    .await
-                    .with_context(|| format!("terminalize job {id}"))?;
-                }
-                // Everything this frame cannot own is abandoned with the settle. Repeating a
-                // cut-mid-flight call is the accepted cost; a crossed report is not.
-                for job in pre_frame.iter().chain(owned.iter()) {
-                    tx.execute(
-                        "DELETE FROM jobs WHERE id = ?1",
-                        crate::db::params![job.id.as_str()],
-                    )
-                    .await
-                    .with_context(|| format!("abandon job {}", job.id))?;
-                }
-                tx.commit().await.context("commit settle+terminalize tx")?;
+                tx.commit().await.context("commit settle tx")?;
                 self.session
                     .mirror_settled(settled)
                     .context("mirror settled results")?;
@@ -1175,8 +1031,11 @@ impl Agent {
             // commits first.
             if self.stop.pause_requested() {
                 self.stop.obey_pause();
+                let workspace = crate::launch::pause_name(&self.workspace)
+                    .await
+                    .unwrap_or_else(|_| self.workspace.name.clone());
                 return Err(anyhow::Error::new(crate::launch::WorkspacePaused {
-                    workspace: self.workspace.name.clone(),
+                    workspace,
                 }));
             }
             // Shutdown/drain: checked at round top, after the previous group's commit, so the
@@ -1310,58 +1169,20 @@ impl Agent {
         String::new()
     }
 
-    /// Execute a batch of tool calls respecting side-effect ordering: consecutive read-only calls
-    /// run in parallel, a side-effecting call runs alone. Outcomes stay one-to-one with
-    /// `tool_calls`; `None` is a call the urgent interrupt cut.
+    /// Execute a batch of tool calls: every call starts at the same time and each is raced on its
+    /// own interrupt. Outcomes stay one-to-one with `tool_calls`; `None` is a call the urgent
+    /// interrupt cut.
     async fn execute_tool_group(
         &self,
         tool_calls: &[ToolCall],
     ) -> Vec<Option<ToolExecutionOutcome>> {
-        let side_flags: Vec<bool> = tool_calls
-            .iter()
-            .map(|call| {
-                find_tool(&self.tools, &call.name)
-                    .is_none_or(|tool| tool.side_effects(&call.arguments))
-            })
-            .collect();
-
-        let mut outcomes: Vec<Option<ToolExecutionOutcome>> = Vec::with_capacity(tool_calls.len());
-        let mut i = 0usize;
-
         self.in_tool_context(async {
-            while i < tool_calls.len() {
-                if side_flags[i] {
-                    let outcome = self
-                        .race_interrupt(
-                            self.execute_tool(&tool_calls[i].name, tool_calls[i].arguments.clone()),
-                        )
-                        .await;
-                    outcomes.push(outcome);
-                    i += 1;
-                } else {
-                    let group_start = i;
-                    while i < tool_calls.len() && !side_flags[i] {
-                        i += 1;
-                    }
-                    let group_calls = &tool_calls[group_start..i];
-
-                    // The whole group runs in parallel, each call raced on its own, so a returned
-                    // call keeps its real result while cut siblings settle as interrupted.
-                    let group_outcomes: Vec<_> =
-                        futures_util::future::join_all(group_calls.iter().map(|call| {
-                            self.race_interrupt(
-                                self.execute_tool(&call.name, call.arguments.clone()),
-                            )
-                        }))
-                        .await;
-
-                    outcomes.extend(group_outcomes);
-                }
-            }
+            futures_util::future::join_all(tool_calls.iter().map(|call| {
+                self.race_interrupt(self.execute_tool(&call.name, call.arguments.clone()))
+            }))
+            .await
         })
-        .await;
-
-        outcomes
+        .await
     }
 
     /// Run one tool call against the urgent interrupt: `None` when the cut came first, which drops
@@ -1435,12 +1256,11 @@ impl Agent {
     }
 
     /// Run `fut` under this agent's `CURRENT_TOOL_*` task-locals, scoped once per tool batch so
-    /// concurrent read-only tools never interleave their user context.
+    /// concurrent tools never interleave their user context.
     async fn in_tool_context<T>(&self, fut: impl std::future::Future<Output = T>) -> T {
         let user_name = self.user_name.clone();
         let channel = self.channel.clone();
-        let parent_key = self.work.parent();
-        let parent_label = self.work.label().map(str::to_string);
+        let work = self.work.clone();
         let background_sessions = Some(self.background_sessions.clone());
         let agent_id = Some(self.agent_id.clone());
         let agent_tracking = Some(crate::agent::registry::AgentTracking {
@@ -1456,20 +1276,16 @@ impl Agent {
             .scope(user_name, async {
                 CURRENT_TOOL_CHANNEL
                     .scope(channel, async {
-                        CURRENT_TOOL_PARENT_KEY
-                            .scope(parent_key, async {
-                                CURRENT_TOOL_PARENT_LABEL
-                                    .scope(parent_label, async {
-                                        CURRENT_TOOL_BACKGROUND_SESSIONS
-                                            .scope(background_sessions, async {
-                                                CURRENT_TOOL_AGENT_ID
-                                                    .scope(agent_id, async {
-                                                        CURRENT_TOOL_AGENT_TRACKING
-                                                            .scope(agent_tracking, async {
-                                                                CURRENT_TOOL_CUSTOM_LAUNCH
-                                                                    .scope(launch, fut)
-                                                                    .await
-                                                            })
+                        CURRENT_TOOL_WORK
+                            .scope(work, async {
+                                CURRENT_TOOL_BACKGROUND_SESSIONS
+                                    .scope(background_sessions, async {
+                                        CURRENT_TOOL_AGENT_ID
+                                            .scope(agent_id, async {
+                                                CURRENT_TOOL_AGENT_TRACKING
+                                                    .scope(agent_tracking, async {
+                                                        CURRENT_TOOL_CUSTOM_LAUNCH
+                                                            .scope(launch, fut)
                                                             .await
                                                     })
                                                     .await
@@ -1549,14 +1365,8 @@ impl Agent {
         }
 
         let start = Instant::now();
-        let (tool_name, tool_arguments) = normalize_tool_call(call_name, call_arguments);
-        if tool_name != call_name {
-            tracing::debug!(
-                original = %call_name,
-                normalized = %tool_name,
-                "Repaired tool call name"
-            );
-        }
+        let tool_name = call_name.to_string();
+        let tool_arguments = call_arguments;
 
         let (outcome, error_reason) = match find_tool(&self.tools, &tool_name) {
             None => {
@@ -2588,6 +2398,41 @@ pub(crate) async fn run_agent(
     round: Option<RoundOpts>,
     run: Option<RunAs>,
 ) -> (Agent, Option<String>) {
+    run_agent_with_sources(
+        agent_id,
+        role,
+        ws,
+        work,
+        messages,
+        &[],
+        user_name,
+        channel,
+        incoming_rx,
+        resume,
+        round,
+        run,
+    )
+    .await
+}
+
+/// [`run_agent`] carrying the pending-envelope identity behind each turn message.
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn run_agent_with_sources(
+    agent_id: String,
+    role: crate::Role,
+    ws: &crate::Workspace,
+    work: crate::work_unit::WorkUnit,
+    messages: &[&str],
+    pending_job_ids: &[Option<&str>],
+    user_name: String,
+    channel: String,
+    incoming_rx: Option<
+        tokio::sync::mpsc::UnboundedReceiver<crate::agent::message_router::AgentJob>,
+    >,
+    resume: bool,
+    round: Option<RoundOpts>,
+    run: Option<RunAs>,
+) -> (Agent, Option<String>) {
     // Unregister from the message router on EVERY exit path, a mid-work panic included — a leaked
     // entry keeps routing comments to a dead agent.
     struct UnregisterOnDrop(String);
@@ -2620,7 +2465,9 @@ pub(crate) async fn run_agent(
         agent.agent_id.clone(),
         std::sync::Arc::clone(&agent.chrome_sessions),
     );
-    let first = agent.work(messages, resume).await;
+    let first = agent
+        .work_with_sources(messages, resume, pending_job_ids)
+        .await;
     let result = agent.run_with_rounds(first).await;
 
     // Absorb the product's own writes into a personal folder before the turn ends, or a later
@@ -4417,109 +4264,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn complete_pending_tool_calls_never_binds_a_job_older_than_its_frame() {
-        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new());
-        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
-        crate::util::test::init_test_stores().await;
-        let ws = crate::workspace::test_ws("/tmp/test_ws_frame_window");
-        let pin = "frame_window_pin";
-        let conn = &crate::session::store().conn;
-
-        let mut session = Session::default();
-        let frame = assistant_replay_payload(
-            Some(""),
-            &[crate::ToolCall {
-                id: "call_worker_now".to_string(),
-                name: "send".to_string(),
-                arguments: serde_json::json!({"message": "the new task", "addressee": "worker"}),
-            }],
-            None,
-        )
-        .to_string();
-        session
-            .persist_messages(
-                pin,
-                &[
-                    ChatMessage::user("code the new task"),
-                    ChatMessage::assistant(frame),
-                ],
-            )
-            .await
-            .unwrap();
-
-        crate::jobs::spawn_job(
-            conn,
-            "stale_frame_job",
-            "the old task",
-            &ws.name,
-            "caller-user",
-            "telegram",
-            crate::Role::Engineer,
-            &[crate::jobs::NewAgent {
-                agent_id: "stale_frame_job_worker".to_string(),
-                kind: crate::jobs::AgentKind::Worker,
-                idx: Some(0),
-                task: "the old task".to_string(),
-            }],
-            &crate::jobs::SpawnChild::Implement,
-            crate::jobs::Dispatch {
-                caller: Some(pin),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        crate::jobs::write_agent_outcome(
-            conn,
-            "stale_frame_job",
-            "stale_frame_job_worker",
-            crate::outcome::Outcome::Done,
-            Some("STALE_RESULT"),
-        )
-        .await
-        .unwrap();
-        conn.execute(
-            "UPDATE jobs SET created_at = '2024-01-01T00:00:00+00:00' WHERE id = 'stale_frame_job'",
-            crate::db::params![],
-        )
-        .await
-        .unwrap();
-
-        let mut agent = make_agent_on(vec![], pin, ws);
-        agent.session = session;
-        let settled = agent.complete_pending_tool_calls().await.unwrap();
-        assert!(settled, "the call settles a result of its own");
-
-        let mut per_call: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for msg in agent.session.history() {
-            if msg.role != crate::ChatRole::Tool {
-                continue;
-            }
-            let payload: crate::ToolResultPayload = serde_json::from_str(&msg.content).unwrap();
-            per_call.insert(payload.tool_call_id, payload.content);
-        }
-        let content = per_call.get("call_worker_now").expect("the call settles");
-        assert!(
-            !content.contains("STALE_RESULT"),
-            "the earlier frame's report must never become this call's result: {content}"
-        );
-
-        let jobs = conn
-            .query(
-                "SELECT id FROM jobs WHERE caller_agent_id = ?1 AND status = 'launched'",
-                crate::db::params![pin],
-            )
-            .await
-            .unwrap();
-        assert!(
-            jobs.is_empty(),
-            "the pre-frame row is abandoned with the settle, not left for a later call"
-        );
-    }
-
     /// A spill file owned by a test-only agent and a run tracker with one name; hold the dir.
     async fn seed_run_owned_state(
         agent_id: &str,
@@ -4625,10 +4369,6 @@ mod tests {
 
         fn parameters_schema(&self) -> serde_json::Value {
             serde_json::json!({})
-        }
-
-        fn side_effects(&self, _args: &serde_json::Value) -> bool {
-            false
         }
 
         async fn execute(
@@ -4771,12 +4511,7 @@ mod tests {
     }
 
     fn result_envelope(job_id: &str, content: &str) -> String {
-        crate::tools::build_async_result_envelope(
-            job_id,
-            &Ok(content.to_string()),
-            "analyze-tool-result",
-            None,
-        )
+        crate::tools::build_async_result_envelope(job_id, &Ok(content.to_string()), None)
     }
 
     #[tokio::test]
@@ -4862,18 +4597,22 @@ mod tests {
         let fake = std::sync::Arc::new(FakeProvider::new());
         let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
         queue_result(session, "appended_round", "the round's findings").await;
-        for message in [
-            result_envelope("appended_round", "the round's findings"),
-            "Implement ticket Appended".to_string(),
-        ] {
-            crate::util::test::seed_session_row(
-                &crate::session::store().conn,
-                session,
-                "user",
-                &message,
-            )
-            .await;
-        }
+        crate::util::test::seed_session_row_with_identity(
+            &crate::session::store().conn,
+            session,
+            "user",
+            &result_envelope("appended_round", "the round's findings"),
+            Some("turn_result"),
+            Some("appended_round"),
+        )
+        .await;
+        crate::util::test::seed_session_row(
+            &crate::session::store().conn,
+            session,
+            "user",
+            "Implement ticket Appended",
+        )
+        .await;
 
         let mut agent = make_agent_on(
             vec![],
@@ -4893,6 +4632,51 @@ mod tests {
         assert!(
             !pending_row_exists("appended_round").await,
             "its row is settled with it"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_finished_stage_drains_its_inbox_before_closing() {
+        crate::util::test::init_test_stores().await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut agent = make_agent_on(
+            vec![],
+            "ticket_inbox_drain_1_engineer",
+            crate::workspace::test_ws("/tmp/test_ws_round_wait_inbox"),
+        );
+        agent.incoming_rx = Some(rx);
+        tx.send(crate::agent::message_router::AgentJob {
+            content: "a report for the stage inbox".to_string(),
+            workspace_name: "test_ws".to_string(),
+            user_name: String::new(),
+            channel: String::new(),
+            kind: crate::agent::message_router::MessageKind::CustomRoleNotify,
+            role: crate::Role::Custom,
+            reply_target: None,
+            pending_job_id: None,
+            pause_notice_id: None,
+            originating_workspace: None,
+            custom_role: None,
+            reply_to_custom: None,
+            urgent: false,
+            extract: None,
+            suppressed: false,
+        })
+        .unwrap();
+
+        let answer = agent
+            .run_with_rounds(Ok("the stage's answer".to_string()))
+            .await
+            .expect("the wait ends");
+        assert_eq!(answer, "the stage's answer");
+        assert!(
+            agent
+                .session
+                .history()
+                .iter()
+                .any(|message| message.content.contains("a report for the stage inbox")),
+            "a report routed to the stage's inbox is drained at Done, never dropped on unregister"
         );
     }
 
@@ -5038,57 +4822,5 @@ mod tests {
             job_row_exists("drained_turn_round").await,
             "the stage keeps its round instead of cancelling it"
         );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn the_wait_releases_the_folder_hold_and_takes_it_back() {
-        crate::util::test::init_test_stores().await;
-        let ws =
-            crate::workspace::test_ws_named("/tmp/test_ws_round_wait_hold", "round_wait_hold_ws");
-        let session = "ticket_hold_1_engineer";
-        let fake = std::sync::Arc::new(FakeProvider::new().ok("second answer"));
-        let _seam = crate::util::test::install_retry_seam_dyn(fake);
-        seed_launched_round(session, "hold_round").await;
-
-        let mut agent = make_agent_on(vec![], session, ws.clone());
-        agent.generation = crate::util::test::register_running_agent(
-            session,
-            crate::Role::Engineer,
-            &ws,
-            None,
-            None,
-        );
-        let holds_folder = || {
-            crate::agent::registry::AGENT_REGISTRY
-                .list()
-                .into_iter()
-                .find(|handle| handle.agent_id == session)
-                .map(|handle| handle.holds_folder)
-        };
-        assert_eq!(holds_folder(), Some(true), "a writing run holds the folder");
-
-        let waiting = tokio::spawn(async move {
-            let answer = agent.run_with_rounds(Ok("first answer".to_string())).await;
-            (agent, answer)
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while holds_folder() != Some(false) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the wait never released the folder"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-
-        queue_result(session, "hold_round", "the round's findings").await;
-        let (agent, answer) = waiting.await.expect("the wait task must not panic");
-        assert_eq!(answer.expect("the wait ends in an answer"), "second answer");
-        assert_eq!(
-            holds_folder(),
-            Some(true),
-            "the hold is taken back once the wait ends"
-        );
-        drop(agent);
     }
 }

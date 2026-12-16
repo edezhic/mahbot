@@ -40,7 +40,7 @@ pub use primitives::{
     extension_of, file_name_or_path, has_extension, image_format_native_label, is_http_url,
     is_line_break, is_video_extension, name_stem, neutralized_name, none_if_empty,
     normalize_reply_text, push_escaped, strip_verbatim_prefix, take_urgent, truncate,
-    truncate_bytes, with_block_in_place,
+    truncate_bytes, video_extension, video_mime_type, with_block_in_place,
 };
 
 use async_trait::async_trait;
@@ -52,16 +52,12 @@ use std::time::Duration;
 /// What a channel can do beyond carrying text; every operation defaults to a no-op, so a caller
 /// asks before it uses one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[expect(clippy::struct_excessive_bools)] // independent capabilities, not states of one thing
 #[non_exhaustive]
 pub struct Capabilities {
     pub typing: bool,
     pub edit: bool,
     /// Answering an interaction after the fact — dismissing the spinner a button press left.
     pub interactions: bool,
-    pub attachments: bool,
-    pub buttons: bool,
-    pub grouping: bool,
 }
 
 impl Capabilities {
@@ -71,9 +67,6 @@ impl Capabilities {
             typing: true,
             edit: true,
             interactions: true,
-            attachments: true,
-            buttons: true,
-            grouping: true,
         }
     }
 }

@@ -1,24 +1,22 @@
-//! What one agent invocation works for: the single descriptor every dispatch path builds, instead
-//! of threading the ticket, the parent key and the parent label separately. A ticket is one kind of
-//! work: a stage round, an analyze round, a research run, a branch launch, a chain step and an
-//! ungrouped turn are the others.
+//! What one agent invocation works for: the single descriptor every dispatch path builds and the
+//! Running Agents view reads. A ticket is one kind of work: a stage round, an analyze round, a
+//! research run, a branch launch, a chain step and an ungrouped turn are the others.
 //!
-//! Two things are deliberately not universal. [`WorkUnit::Turn`] answers `None` from
-//! [`WorkUnit::parent`], which the Running Agents view reads as a workspace singleton. A round
-//! another agent dispatched inside a ticket carries the id and title but not the board row, because
-//! only the dispatcher's own turn renders the ticket block.
+//! [`WorkUnit::Ticket`] carries the board row snapshot when the dispatcher holds it (its phase is
+//! load-bearing), and the id and title alone otherwise. [`WorkUnit::Turn`] is a workspace singleton.
 
 use std::sync::Arc;
 
-use crate::agent::registry::ParentKey;
 use crate::pipeline::board::Ticket;
 
+#[derive(Clone, Debug, serde::Serialize)]
 pub(crate) enum WorkUnit {
     /// A board ticket: a stage round, or a round dispatched inside one. `board` is the row when the
     /// dispatcher holds it, shared so a stage's roster reads one row.
     Ticket {
         id: String,
         title: Option<String>,
+        #[serde(skip)]
         board: Option<Arc<Ticket>>,
     },
     /// A parallel analyze round; `label` is its question.
@@ -33,7 +31,40 @@ pub(crate) enum WorkUnit {
     Turn,
 }
 
+/// Work is identified by its kind and key; a label or a refreshed snapshot does not make a second
+/// invocation.
+impl PartialEq for WorkUnit {
+    fn eq(&self, other: &Self) -> bool {
+        self.token() == other.token() && self.key() == other.key()
+    }
+}
+
 impl WorkUnit {
+    #[must_use]
+    fn token(&self) -> &'static str {
+        match self {
+            Self::Ticket { .. } => "ticket",
+            Self::AnalyzeRound { .. } => "analyze",
+            Self::Research { .. } => "research",
+            Self::Launch { .. } => "launch",
+            Self::Chain { .. } => "chain",
+            Self::Turn => "turn",
+        }
+    }
+
+    /// The payload this work is keyed by; empty for a plain turn.
+    #[must_use]
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            Self::Ticket { id, .. }
+            | Self::AnalyzeRound { id, .. }
+            | Self::Research { id, .. }
+            | Self::Launch { id, .. }
+            | Self::Chain { id, .. } => id,
+            Self::Turn => "",
+        }
+    }
+
     /// The board row, when the dispatcher holds it; a round dispatched inside a ticket has none.
     #[must_use]
     pub(crate) fn ticket(&self) -> Option<&Ticket> {
@@ -66,19 +97,6 @@ impl WorkUnit {
         (!label.is_empty()).then_some(label)
     }
 
-    /// The DIRECT PARENT INVOCATION grouping key; `None` for a plain turn.
-    #[must_use]
-    pub(crate) fn parent(&self) -> Option<ParentKey> {
-        match self {
-            Self::Ticket { id, .. } => Some(ParentKey::Ticket(id.clone())),
-            Self::AnalyzeRound { id, .. } => Some(ParentKey::AnalyzeRound(id.clone())),
-            Self::Research { id, .. } => Some(ParentKey::Research(id.clone())),
-            Self::Launch { id, .. } => Some(ParentKey::Launch(id.clone())),
-            Self::Chain { id, .. } => Some(ParentKey::Chain(id.clone())),
-            Self::Turn => None,
-        }
-    }
-
     /// The work a dispatcher holding the row hands to an agent; the row is shared, not cloned.
     pub(crate) fn of_ticket(ticket: Arc<Ticket>) -> Self {
         Self::Ticket {
@@ -88,44 +106,56 @@ impl WorkUnit {
         }
     }
 
-    /// The work a dispatched round inherits: the caller's key and label. A ticket-parented round
-    /// gets the id and title but not the row. No caller grouping is a plain turn.
-    pub(crate) fn of_parent(parent: Option<ParentKey>, label: Option<String>) -> Self {
-        match parent {
-            Some(ParentKey::Ticket(id)) => Self::Ticket {
-                id,
-                title: label,
-                board: None,
-            },
-            Some(ParentKey::AnalyzeRound(id)) => Self::AnalyzeRound {
-                id,
-                label: label.unwrap_or_default(),
-            },
-            Some(ParentKey::Research(id)) => Self::Research {
-                id,
-                label: label.unwrap_or_default(),
-            },
-            Some(ParentKey::Launch(id)) => Self::Launch {
-                id,
-                label: label.unwrap_or_default(),
-            },
-            Some(ParentKey::Chain(id)) => Self::Chain {
-                id,
-                label: label.unwrap_or_default(),
-            },
-            None => Self::Turn,
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn ticket_of(id: impl Into<String>) -> Self {
+        Self::Ticket {
+            id: id.into(),
+            title: None,
+            board: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn analyze_round(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::AnalyzeRound {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn research(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::Research {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn launch(id: impl Into<String>) -> Self {
+        Self::Launch {
+            id: id.into(),
+            label: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn chain(id: impl Into<String>) -> Self {
+        Self::Chain {
+            id: id.into(),
+            label: String::new(),
         }
     }
 }
 
-/// Whether a workspace pause stops this run — the freeze's own line, not the folder's. Every
-/// round held on a ticket stops, editing or reading, plus the maintainer's pass, a launch and a
-/// chain step; a launched analysis, a research run's analysts and synthesis worker and a discovery
-/// pass run on. The line is the work, not the role: a research run's cleanup deletes the folder, so
-/// it stops. The Manager's triage is exempt so the pause notice stays deliverable, and an unknown
-/// role stops.
+/// Whether a workspace pause stops this run — the freeze's own line. Every round held on a ticket
+/// stops, editing or reading, plus the maintainer's pass, a launch and a chain step; a launched
+/// analysis, a research run's analysts and synthesis worker and a discovery pass run on. The line
+/// is the work, not the role: a research run's cleanup deletes the folder, so it stops. The
+/// Manager's triage is exempt so the pause notice stays deliverable, and an unknown role stops.
 #[must_use]
-pub(crate) fn stops_on_pause(parent: Option<&ParentKey>, role: &str) -> bool {
+pub(crate) fn stops_on_pause(work: &WorkUnit, role: &str) -> bool {
     if role == crate::Role::Manager.as_str() {
         return false;
     }
@@ -136,87 +166,50 @@ pub(crate) fn stops_on_pause(parent: Option<&ParentKey>, role: &str) -> bool {
             Ok(parsed) if reading.contains(&parsed)
         )
     };
-    match parent {
-        Some(ParentKey::AnalyzeRound(_)) => false,
+    match work {
+        WorkUnit::AnalyzeRound { .. } => false,
         // A research run's analysts and synthesis worker read; its cleanup step writes, as does an
         // unknown role string.
-        Some(ParentKey::Research(_)) => !reads(&[crate::Role::Analyst, crate::Role::Worker]),
-        Some(_) => true,
-        None => !reads(&[crate::Role::Discovery]),
+        WorkUnit::Research { .. } => !reads(&[crate::Role::Analyst, crate::Role::Worker]),
+        WorkUnit::Turn => !reads(&[crate::Role::Discovery]),
+        WorkUnit::Ticket { .. } | WorkUnit::Launch { .. } | WorkUnit::Chain { .. } => true,
     }
-}
-
-/// Whether a run takes the folder's single-writer hold: two agents that edit the tree cannot share
-/// one folder, because each overwrites the other's edits. It is [`stops_on_pause`]'s line narrowed
-/// to the roles that edit ([`role_edits_tree`]); a reader holds nothing and waits for nothing.
-#[must_use]
-pub(crate) fn holds_folder_for(parent: Option<&ParentKey>, role: &str, edits_tree: bool) -> bool {
-    stops_on_pause(parent, role) && edits_tree
-}
-
-/// Whether a role edits the tree: an engineer, a sanitation step, a worker, a custom role and the
-/// admin Assistant do; an analyst, a reviewer and the functional tester (they run the product, not
-/// edit it), discovery, the maintainer and the Manager's triage read — by what an agent does, not
-/// by the tools it holds.
-#[must_use]
-pub(crate) fn role_edits_tree(role: crate::Role) -> bool {
-    !matches!(
-        role,
-        crate::Role::Analyst
-            | crate::Role::Reviewer
-            | crate::Role::Qa
-            | crate::Role::Discovery
-            | crate::Role::Maintainer
-            | crate::Role::Manager
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The pause's line and the folder's line differ.
+    /// The pause stops every ticket round and the work that edits or cleans a workspace, while
+    /// reading outside a ticket runs on.
     #[test]
-    fn a_pause_stops_every_ticket_round_and_only_editors_hold_the_folder() {
+    fn a_pause_stops_every_ticket_round_and_the_writing_work() {
         use crate::Role;
-        let ticket = Some(ParentKey::Ticket("t1".to_string()));
-        let round = Some(ParentKey::AnalyzeRound("r1".to_string()));
-        let run = Some(ParentKey::Research("run1".to_string()));
-        let holds = |parent: Option<&ParentKey>, role: Role| {
-            holds_folder_for(parent, role.as_str(), role_edits_tree(role))
-        };
+        let ticket = WorkUnit::ticket_of("t1");
+        let round = WorkUnit::analyze_round("r1", "");
+        let run = WorkUnit::research("run1", "");
 
-        for reading in [Role::Analyst, Role::Reviewer, Role::Qa] {
+        for role in [Role::Analyst, Role::Reviewer, Role::Qa] {
             assert!(
-                stops_on_pause(ticket.as_ref(), reading.as_str()),
-                "the {reading} stage stops on a pause"
-            );
-            assert!(
-                !holds(ticket.as_ref(), reading),
-                "the {reading} stage reads: it holds nothing"
+                stops_on_pause(&ticket, role.as_str()),
+                "the {role} stage stops on a pause"
             );
         }
-        for editing in [Role::Engineer, Role::Sanitation, Role::Worker] {
-            assert!(holds(ticket.as_ref(), editing));
+        for role in [Role::Engineer, Role::Sanitation, Role::Worker] {
+            assert!(stops_on_pause(&ticket, role.as_str()));
         }
-        assert!(!stops_on_pause(round.as_ref(), Role::Analyst.as_str()));
-        assert!(!holds(round.as_ref(), Role::Analyst));
-        assert!(!stops_on_pause(run.as_ref(), Role::Worker.as_str()));
-        assert!(!holds(run.as_ref(), Role::Worker));
+        assert!(!stops_on_pause(&round, Role::Analyst.as_str()));
+        assert!(!stops_on_pause(&run, Role::Worker.as_str()));
         assert!(
-            holds(run.as_ref(), Role::Sanitation),
-            "a research run's cleanup deletes the run's folder: it holds"
+            stops_on_pause(&run, Role::Sanitation.as_str()),
+            "a research run's cleanup deletes the run's folder: it stops"
         );
-        assert!(!holds(None, Role::Discovery));
-        assert!(stops_on_pause(None, Role::Maintainer.as_str()));
+        assert!(!stops_on_pause(&WorkUnit::Turn, Role::Discovery.as_str()));
+        assert!(stops_on_pause(&WorkUnit::Turn, Role::Maintainer.as_str()));
+        assert!(!stops_on_pause(&WorkUnit::Turn, "manager"));
+        assert!(stops_on_pause(&WorkUnit::Turn, "worker"));
         assert!(
-            !holds(None, Role::Maintainer),
-            "the maintainer reads the tree and files tickets: it holds nothing"
-        );
-        assert!(!holds(None, Role::Manager));
-        assert!(holds(None, Role::Worker));
-        assert!(
-            stops_on_pause(None, "no-such-role"),
+            stops_on_pause(&WorkUnit::Turn, "no-such-role"),
             "the rule fails closed"
         );
     }

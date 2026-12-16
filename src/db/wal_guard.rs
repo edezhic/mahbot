@@ -160,11 +160,6 @@ pub(crate) fn db_page_size_valid(header: &[u8; 18]) -> bool {
     (512..=65_536).contains(&page_size) && page_size.is_power_of_two()
 }
 
-#[must_use]
-pub(crate) fn db_header_valid(header: &[u8; 18]) -> bool {
-    &header[..16] == DB_HEADER_MAGIC && db_page_size_valid(header)
-}
-
 #[derive(Debug)]
 pub(crate) struct UnusableStore {
     /// Physical store name (`core` or `logs`).

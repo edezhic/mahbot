@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::agent::registry::ParentKey;
+use crate::work_unit::WorkUnit;
 
 /// `agents` `dispatch`'s argument carrying the schema, declared by the Assistant and its CLI twin.
 pub(crate) const ARG: &str = "extract";
@@ -137,18 +137,14 @@ impl Extract {
     }
 
     /// Read a schema back from a stored column, validated like any other — one this build would
-    /// refuse is never applied as a looser one; an unreadable value is treated as absent.
-    pub(crate) fn from_stored(raw: Option<String>) -> Option<Self> {
-        match serde_json::from_str::<Self>(&raw?) {
-            Ok(extract) => Some(extract),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "stored `extract` schema is unreadable — delivering the answer whole",
-                );
-                None
-            }
-        }
+    /// refuse is an error, never silently delivered as a looser answer.
+    pub(crate) fn from_stored(raw: Option<String>) -> anyhow::Result<Option<Self>> {
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str::<Self>(&raw).with_context(
+            || "stored `extract` schema is unreadable",
+        )?))
     }
 
     /// The schema's canonical text.
@@ -169,7 +165,7 @@ pub(crate) struct StepContext<'a> {
     /// The conversation that produced the answer: its provider and model run the call.
     pub conversation: Option<&'a str>,
     /// The Running Agents group this call appears under.
-    pub parent: Option<ParentKey>,
+    pub parent: Option<WorkUnit>,
 }
 
 /// Turn one finished answer into JSON matching `extract`; `Err` is why it could not be produced,
@@ -185,7 +181,6 @@ pub(crate) async fn transform(
         step.workspace,
         step.parent.clone(),
         false,
-        None,
     );
     // ONE user turn carrying the answer and the schema: some model families refuse a conversation
     // whose first non-system message is not `user`, and the failure would be silent.
@@ -529,18 +524,20 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_schema_reads_back_and_an_unreadable_one_is_absent() {
+    fn a_stored_schema_reads_back_and_an_unreadable_one_is_an_error() {
         let schema = schema(json!({ "type": "string" }));
         assert_eq!(
-            Extract::from_stored(Some(schema.canonical())),
+            Extract::from_stored(Some(schema.canonical())).expect("a stored schema reads"),
             Some(schema),
             "a stored schema reads back as itself"
         );
-        assert_eq!(Extract::from_stored(None), None);
-        assert_eq!(Extract::from_stored(Some("{not json".to_string())), None);
-        assert_eq!(
-            Extract::from_stored(Some(r#"{"type":"object","allOf":[]}"#.to_string())),
-            None,
+        assert_eq!(Extract::from_stored(None).expect("absent"), None);
+        assert!(
+            Extract::from_stored(Some("{not json".to_string())).is_err(),
+            "an unreadable stored schema is not silently dropped"
+        );
+        assert!(
+            Extract::from_stored(Some(r#"{"type":"object","allOf":[]}"#.to_string())).is_err(),
             "a stored schema this build would refuse is not applied as a looser one"
         );
     }
@@ -660,7 +657,7 @@ mod tests {
         let conversation =
             crate::address::AgentAddress::worker_branch("schema_model".to_owned()).id();
         crate::session::store()
-            .set_branch(&conversation, None, None, None, None, None)
+            .set_branch(&conversation, None, None, None, None)
             .await
             .expect("the step's conversation exists");
         let stored = crate::providers::selection::StoredProvider {

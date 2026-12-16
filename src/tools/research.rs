@@ -16,14 +16,13 @@ use crate::providers::selection::ProviderSelection;
 use crate::retry::FailureClass;
 use crate::tools::analyze::{
     AnalystFindings, Claim, RoundMember, VerificationResult, VerificationTarget, VerifierFamily,
-    await_round_members, dispatch_claim_verifiers, escape_fences, extract_query_telemetry,
+    dispatch_claim_verifiers, escape_fences, extract_query_telemetry,
     extract_query_telemetry_from_history, load_analyst_angles, max_confidence, normalize_claim,
     round_timeout,
 };
 use crate::tools::build_async_result_envelope;
-use crate::tools::custom::AccountTools;
 use crate::{ChatMessage, ChatRequest, ChatRequestMeta, Role, ToolSpec, Workspace};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -67,8 +66,6 @@ enum ResearchStage {
     Decompose,
     Round1,
     GapRounds,
-    /// Legacy checkpoint value from before the Verification collapse: resumes at synthesis.
-    #[serde(alias = "verification")]
     Synthesis,
 }
 
@@ -97,13 +94,9 @@ struct ResearchState {
     #[serde(skip)]
     seen_commands: std::collections::HashSet<String>,
     /// Gap rounds after which a worker round already ran (0 = pre-loop); never re-run on resume.
-    #[serde(default)]
     worker_rounds_done: Vec<usize>,
-    /// Indices of the plan directions round 1 examined. An old checkpoint has this empty: every
-    /// direction is then named open — hiding an unexamined direction is the failure the answer
-    /// must never make. A gap round's follow-up does not add one: it answers part of a direction,
-    /// so the direction stays open.
-    #[serde(default)]
+    /// Indices of the plan directions round 1 examined. A gap round's follow-up does not add one:
+    /// it answers part of a direction, so the direction stays open.
     examined: Vec<usize>,
     /// Worker-round reports (detail-file material, never the answer). Not in the blob: a response
     /// can be large, so the run folder holds them.
@@ -111,8 +104,19 @@ struct ResearchState {
     worker_reports: Vec<String>,
 }
 
+pub(crate) fn checkpoint_is_readable(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && serde_json::from_str::<ResearchState>(trimmed).is_ok()
+}
+
+/// The valid state a newly spawned research run stores before its first checkpoint.
+pub(crate) fn initial_checkpoint() -> String {
+    serde_json::to_string(&ResearchState::default())
+        .expect("a fresh research checkpoint serializes")
+}
+
 impl ResearchState {
-    async fn load(job_id: &str) -> Self {
+    async fn load(job_id: &str) -> anyhow::Result<Self> {
         let row = crate::session::store()
             .conn
             .query_optional(
@@ -121,30 +125,18 @@ impl ResearchState {
                 |r| r.get::<String>(0),
             )
             .await
-            .ok()
-            .flatten();
+            .context("read a research checkpoint")?;
         let Some(json) = row else {
-            return Self::default();
+            return Ok(Self::default());
         };
-        // state='{}' is the spawn-time seed — never a valid state, so it is a silent fresh run, not
-        // corruption.
-        if json.trim().is_empty() || json == "{}" {
-            return Self::default();
-        }
-        match serde_json::from_str::<ResearchState>(&json) {
-            Ok(mut s) => {
-                s.acc.rebuild_keys();
-                let run_root = crate::research_cleanup::run_root_path(job_id);
-                s.commands = crate::research_cleanup::read_command_dump(&run_root).await;
-                s.seen_commands = s.commands.iter().cloned().collect();
-                s.worker_reports = crate::research_cleanup::read_worker_reports(&run_root).await;
-                s
-            }
-            Err(e) => {
-                tracing::warn!(job = %job_id, error = %e, "Research state unreadable — fresh run");
-                Self::default()
-            }
-        }
+        let mut state: Self =
+            serde_json::from_str(&json).context("a research checkpoint is unreadable")?;
+        state.acc.rebuild_keys();
+        let run_root = crate::research_cleanup::run_root_path(job_id);
+        state.commands = crate::research_cleanup::read_command_dump(&run_root).await;
+        state.seen_commands = state.commands.iter().cloned().collect();
+        state.worker_reports = crate::research_cleanup::read_worker_reports(&run_root).await;
+        Ok(state)
     }
 
     /// Checkpoint the state blob + jobs updated_at in ONE transaction, so a crash can't advance one
@@ -223,13 +215,9 @@ struct DecompositionPlan {
 struct MergedSubQuestion {
     /// Flat id of the input-plan item this sub-question is built from — (plan, item) order.
     from_id: usize,
-    #[serde(default)]
     also_ids: Vec<usize>,
-    #[serde(default)]
     question: String,
-    #[serde(default)]
     evidence_needed: String,
-    #[serde(default)]
     risk: String,
 }
 
@@ -367,8 +355,9 @@ fn merge_directions(mut first: MergedSubQuestion, second: MergedSubQuestion) -> 
 }
 
 /// The plan directions round 1 dispatches: the prefix the slot allowance carries, so the reserve is
-/// untouched. On a fresh run it is the whole plan; it cuts only a checkpoint from an older build or
-/// one direction too costly to narrow. The rest stay unexamined and are named in the answer.
+/// untouched. On a fresh run it is the whole plan; it cuts only a checkpoint whose saved plan no
+/// longer fits or one direction too costly to narrow. The rest stay unexamined and are named in
+/// the answer.
 fn plan_prefix(costs: &[usize], slots: usize) -> (usize, usize) {
     let mut spent = 0usize;
     for (i, &cost) in costs.iter().enumerate() {
@@ -527,9 +516,13 @@ async fn terminalize_research(
         hand_off_cancelled_or_warn(job_id, ws, question, asker).await;
         return None;
     }
-    let state = ResearchState::load(job_id).await;
-    let delivered = match result {
-        Ok(out) => {
+    let loaded = ResearchState::load(job_id).await;
+    let delivered = match (loaded, result) {
+        (Err(e), _) => {
+            tracing::error!(job = %job_id, error = %e, "Research checkpoint unreadable at terminalization");
+            build_async_research_message(job_id, &Err(e))
+        }
+        (Ok(state), Ok(out)) => {
             // Artifacts BEFORE the exactly-once boundary. The aborted flag (not the global shutdown
             // state) gated aborts above: a shutdown after a successful run must not skip them.
             let answer =
@@ -537,7 +530,7 @@ async fn terminalize_research(
             build_async_research_message(job_id, &Ok(answer))
         }
         // A round that produced no answer archives its error envelope instead.
-        Err(e) => {
+        (Ok(state), Err(e)) => {
             let delivered = build_async_research_message(job_id, &Err(anyhow::anyhow!("{e:#}")));
             write_terminalization_artifacts(job_id, &delivered, "", &state).await;
             delivered
@@ -582,9 +575,7 @@ async fn terminalize_research(
 
 /// Dispatch the cancelled-run handoff, warning on failure — rows stay for boot resume.
 async fn hand_off_cancelled_or_warn(job_id: &str, ws: &Workspace, question: &str, asker: &str) {
-    if let Err(e) =
-        crate::research_cancel::hand_off_cancelled_run(job_id, ws, question, Some(asker)).await
-    {
+    if let Err(e) = crate::cancel::hand_off_cancelled_run(job_id, ws, question, Some(asker)).await {
         tracing::warn!(job = %job_id, error = %e, "cancelled-run cleanup handoff failed — rows stay for boot resume");
     }
 }
@@ -614,7 +605,7 @@ pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
         caller_role,
         &ws.name,
     );
-    let result = match run_deep_research(ws, &caller.task, job_id, true).await {
+    let result = match run_deep_research(ws, &caller.task, job_id).await {
         ResearchExit::Aborted => {
             tracing::info!(
                 job = %job_id,
@@ -656,7 +647,7 @@ pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
 /// Build the `<analyze-tool-result>` envelope both depths use; the caller's `job_id` is embedded so
 /// the answer correlates with the ack.
 fn build_async_research_message(job_id: &str, answer: &anyhow::Result<String>) -> String {
-    build_async_result_envelope(job_id, answer, "analyze-tool-result", None)
+    build_async_result_envelope(job_id, answer, None)
 }
 
 #[derive(Debug, Default)]
@@ -943,7 +934,7 @@ fn wrap_up_params(ws: &Workspace, agent_id: &str, tool_specs: Vec<ToolSpec>) -> 
 }
 
 /// RAII guard for a research-run LLM call: registers with `NON_AGENT_CALLS` under the run's
-/// `ParentKey::Research` group; dropping it removes the entry, so keep the binding alive.
+/// `WorkUnit::Research` group; dropping it removes the entry, so keep the binding alive.
 fn research_call_guard(
     kind: &'static str,
     ws_name: &str,
@@ -954,11 +945,11 @@ fn research_call_guard(
     crate::agent::registry::NON_AGENT_CALLS.register(
         kind,
         ws_name,
-        Some(crate::agent::registry::ParentKey::Research(
+        Some(crate::work_unit::WorkUnit::research(
             run_key.to_string(),
+            question.to_string(),
         )),
         run_lifetime,
-        Some(question.to_string()),
     )
 }
 
@@ -1145,7 +1136,6 @@ fn resolve_round_members_with_timeouts<T>(
 /// timeout resolution against the wrap-up snapshots.
 async fn dispatch_analyst_round<T, Fut, F>(
     members: Vec<F>,
-    resume: bool,
     deadline: std::time::Instant,
     snapshots: &[WrapUpEntry],
 ) -> (Vec<AnalystRun<T>>, Vec<WrapUpEntry>)
@@ -1154,8 +1144,7 @@ where
     Fut: std::future::Future<Output = AnalystRun<T>> + Send + 'static,
     F: FnOnce(crate::agent::RoundOpts) -> Fut + Send + 'static,
 {
-    let handles = crate::agent::spawn_staggered_round(members, resume).await;
-    let members_out = await_round_members(handles, deadline).await;
+    let members_out = crate::tools::analyze::run_round(members, deadline).await;
     resolve_round_members_with_timeouts(members_out, snapshots)
 }
 
@@ -1368,7 +1357,6 @@ async fn round0_decompose(
     budget: &mut ResearchBudget,
     run_stats: &mut RunStats,
     deadline: std::time::Instant,
-    resume: bool,
     run_root: &str,
     captured: &mut Vec<String>,
     run_key: &str,
@@ -1406,9 +1394,7 @@ async fn round0_decompose(
             )
         })
         .collect();
-    let plans: Vec<_> = dispatch_analyst_round(members, resume, deadline, &[])
-        .await
-        .0;
+    let plans: Vec<_> = dispatch_analyst_round(members, deadline, &[]).await.0;
     let mut valid = Vec::new();
     for run in plans {
         match run {
@@ -1680,7 +1666,6 @@ async fn round1_research(
     ledger: &mut QueryLedger,
     run_stats: &mut RunStats,
     deadline: std::time::Instant,
-    resume: bool,
     run_root: &str,
     captured: &mut Vec<String>,
     run_key: &str,
@@ -1716,7 +1701,7 @@ async fn round1_research(
     let extraction_prompt = load_prompt("extraction/findings.md");
     let angles = load_analyst_angles();
     // Dispatch-time wrap-up snapshots: frozen params + tool schemas captured before spawn.
-    let wrap_up_specs = role_tool_specs(Role::Analyst, ws, &AccountTools::default());
+    let wrap_up_specs = role_tool_specs(ws);
     let mut settled = vec![false; plan.sub_questions.len()];
     let mut idx = 0usize;
     let ledger_snapshot = ledger.render();
@@ -1763,7 +1748,7 @@ async fn round1_research(
             ));
         }
     }
-    let (runs, timed_out) = dispatch_analyst_round(members, resume, deadline, &snapshots).await;
+    let (runs, timed_out) = dispatch_analyst_round(members, deadline, &snapshots).await;
     // A direction is examined when at least one of its analysts produced a response.
     for (dir, run) in member_dirs.iter().zip(&runs) {
         if !matches!(run, AnalystRun::NoResponse) {
@@ -1845,7 +1830,6 @@ async fn run_gap_round(
     gaps: &[&Gap],
     ledger: &QueryLedger,
     deadline: std::time::Instant,
-    resume: bool,
     run_root: &str,
     captured: &mut Vec<String>,
     run_key: &str,
@@ -1855,7 +1839,7 @@ async fn run_gap_round(
     let ledger_snapshot = ledger.render();
     let mut members: Vec<_> = Vec::new();
     let mut snapshots: Vec<WrapUpEntry> = Vec::new();
-    let wrap_up_specs = role_tool_specs(Role::Analyst, ws, &AccountTools::default());
+    let wrap_up_specs = role_tool_specs(ws);
     for (i, gap) in gaps.iter().enumerate() {
         let ws = ws.clone();
         let question = question.to_string();
@@ -1889,7 +1873,7 @@ async fn run_gap_round(
             question.clone(),
         ));
     }
-    dispatch_analyst_round(members, resume, deadline, &snapshots).await
+    dispatch_analyst_round(members, deadline, &snapshots).await
 }
 
 /// Record a worker-round marker — a GATE-SKIP or an OUTCOME; one per key. Only the PRE-LOOP key-0
@@ -2031,7 +2015,6 @@ async fn gap_rounds(
     deadline: std::time::Instant,
     job_id: &str,
     run_root: &str,
-    resume: bool,
     recovered: &mut Vec<AnalystFindings>,
     held: &mut ProviderSelection,
 ) -> GapRoundsOutcome {
@@ -2098,7 +2081,6 @@ async fn gap_rounds(
             &targeted,
             &state.ledger,
             deadline,
-            resume,
             run_root,
             &mut round_agents,
             job_id,
@@ -2708,7 +2690,6 @@ async fn research_verification_pass(
     ledger: &mut QueryLedger,
     run_stats: &mut RunStats,
     deadline: std::time::Instant,
-    resume: bool,
     run_root: &str,
     captured: &mut Vec<String>,
     run_key: &str,
@@ -2738,11 +2719,7 @@ async fn research_verification_pass(
             &targets[..n],
             &task_extra,
             deadline,
-            resume,
-            Some(crate::agent::registry::ParentKey::Research(
-                run_key.to_string(),
-            )),
-            question,
+            crate::work_unit::WorkUnit::research(run_key.to_string(), question.to_string()),
         )
         .await;
         captured.extend(verify_ids);
@@ -3234,12 +3211,7 @@ enum ResearchExit {
 /// verification — then the compact answer and the full detail. `job_id` names the durable job whose
 /// checkpoint is loaded on entry and saved at every boundary.
 #[expect(clippy::too_many_lines)]
-async fn run_deep_research(
-    ws: &Workspace,
-    question: &str,
-    job_id: &str,
-    resume: bool,
-) -> ResearchExit {
+async fn run_deep_research(ws: &Workspace, question: &str, job_id: &str) -> ResearchExit {
     // Hold a non-agent-call guard for the WHOLE run: the drain-watch fires the token only when both
     // registries are empty, and this guard bridges the inter-phase windows.
     let _orchestrator_guard =
@@ -3247,7 +3219,13 @@ async fn run_deep_research(
     let start = Instant::now();
     // One round-wide bound shared by every phase's member waits, so no phase can hang the round.
     let deadline = std::time::Instant::now() + round_timeout();
-    let mut state = ResearchState::load(job_id).await;
+    let mut state = match ResearchState::load(job_id).await {
+        Ok(state) => state,
+        Err(e) => {
+            tracing::error!(job = %job_id, error = %e, "Research checkpoint unreadable — failing the run instead of starting over");
+            return ResearchExit::Terminal(Err(e));
+        }
+    };
     let mut budget = ResearchBudget::new(RESEARCH_MAX_ANALYSTS);
     budget.spent = state.budget_spent;
     let mut run_stats = RunStats::default();
@@ -3275,7 +3253,6 @@ async fn run_deep_research(
             &mut budget,
             &mut run_stats,
             deadline,
-            resume,
             &run_root_str,
             &mut round_agents,
             job_id,
@@ -3352,7 +3329,6 @@ async fn run_deep_research(
                 &mut state.ledger,
                 &mut run_stats,
                 deadline,
-                resume,
                 &run_root_str,
                 &mut round_agents,
                 job_id,
@@ -3413,7 +3389,6 @@ async fn run_deep_research(
                 deadline,
                 job_id,
                 &run_root_str,
-                resume,
                 &mut recovered,
                 &mut held,
             )
@@ -3522,7 +3497,6 @@ async fn run_deep_research(
             &mut state.ledger,
             &mut run_stats,
             deadline,
-            resume,
             &run_root_str,
             &mut round_agents,
             job_id,
@@ -3608,21 +3582,6 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)] // serializes the process-global fake provider (providers::PROVIDER) + shutdown drain flag
     async fn resume_research_run_continues_at_synthesis_stage() {
-        // Pre-collapse blobs stored stage="verification"; without this alias the state fails to
-        // deserialize and the run silently restarts.
-        let legacy: ResearchStage =
-            serde_json::from_str(r#""verification""#).expect("the old stage reads");
-        assert_eq!(
-            legacy,
-            ResearchStage::Synthesis,
-            "the collapsed stage is Synthesis"
-        );
-        assert_eq!(
-            serde_json::to_string(&legacy).expect("the stage serializes"),
-            r#""synthesis""#,
-            "new checkpoints write the collapsed name"
-        );
-
         crate::util::test::init_management_test_stores().await;
         let report = format!(
             "final synthesized report for the resumed run {}",
@@ -3803,7 +3762,7 @@ mod tests {
         let job_id = "research_job_cancel_boundary_1";
         let _guard = crate::stop::register(job_id);
         crate::stop::fire(job_id);
-        let exit = run_deep_research(&ws, "question?", job_id, true).await;
+        let exit = run_deep_research(&ws, "question?", job_id).await;
         assert!(
             matches!(exit, ResearchExit::Cancelled),
             "fired cancel signal must yield Cancelled at the boundary"
@@ -3981,7 +3940,9 @@ mod tests {
             &["pre-crash cmd".to_string()],
         )
         .await;
-        let loaded = ResearchState::load(job_id).await;
+        let loaded = ResearchState::load(job_id)
+            .await
+            .expect("load the checkpoint");
         assert_eq!(
             loaded.commands,
             vec!["pre-crash cmd".to_string()],
@@ -3993,6 +3954,36 @@ mod tests {
         );
         // Clean up the run folder AND the DB rows (research_jobs FKs jobs(id) ON DELETE CASCADE).
         finish_research_run(job_id).await;
+    }
+
+    /// An empty or `{}` stored checkpoint is unreadable: no code path treats it as a fresh run.
+    #[tokio::test]
+    async fn an_empty_checkpoint_is_unreadable() {
+        crate::util::test::init_management_test_stores().await;
+        assert!(!checkpoint_is_readable(""));
+        assert!(!checkpoint_is_readable("   "));
+        assert!(!checkpoint_is_readable("{}"));
+        let job_id = format!("research_empty_{}", crate::generate_suffix());
+        let conn = &crate::session::store().conn;
+        crate::util::test::JobRowBuilder::new(conn, &job_id, "research", "assistant", "ws")
+            .task("question?")
+            .user_name("caller-user")
+            .channel("telegram")
+            .timestamps(crate::db::now())
+            .insert()
+            .await
+            .unwrap();
+        conn.execute(
+            "INSERT INTO research_jobs (id, state) VALUES (?1, '   ')",
+            crate::db::params![job_id.as_str()],
+        )
+        .await
+        .unwrap();
+        assert!(
+            ResearchState::load(&job_id).await.is_err(),
+            "an empty stored checkpoint is not loaded as a fresh run"
+        );
+        finish_research_run(&job_id).await;
     }
 
     /// The plan's slot cost is its directions plus a second analyst for each high-risk one.
@@ -4030,7 +4021,7 @@ mod tests {
         };
         seed_research_run(job_id, &ws, &state).await;
 
-        let exit = run_deep_research(&ws, "question?", job_id, true).await;
+        let exit = run_deep_research(&ws, "question?", job_id).await;
         let ResearchExit::Terminal(Ok(output)) = exit else {
             panic!("an exhausted run still terminalizes with an answer");
         };
@@ -4049,7 +4040,9 @@ mod tests {
             "an empty report is never a valid outcome: {}",
             output.answer
         );
-        let state = ResearchState::load(job_id).await;
+        let state = ResearchState::load(job_id)
+            .await
+            .expect("load the checkpoint");
         let answer =
             write_terminalization_artifacts(job_id, &output.answer, &output.detail, &state).await;
         assert!(
@@ -4152,7 +4145,7 @@ mod tests {
         let ws = crate::workspace::test_ws("/tmp/test_ws_research_merge_ok");
         let job_id = "research_job_merge_ok_1";
         let decomposed = r#"{"sub_questions":[{"question":"alpha direction","evidence_needed":"a docs","risk":"low"}]}"#;
-        let merged = r#"{"sub_questions":[{"from_id":0,"also_ids":[1]}],"dropped":[]}"#;
+        let merged = r#"{"sub_questions":[{"from_id":0,"also_ids":[1],"question":"alpha direction","evidence_needed":"a docs","risk":"low"}],"dropped":[]}"#;
         let findings = r#"{"claims":[{"claim":"alpha holds","source":"https://a","confidence":"high","contradictions":[]}],"unanswered":[]}"#;
         let fake = std::sync::Arc::new(
             crate::util::test::FakeProvider::new()
@@ -4172,7 +4165,7 @@ mod tests {
         let state = ResearchState::default();
         seed_research_run(job_id, &ws, &state).await;
 
-        let exit = run_deep_research(&ws, "question?", job_id, true).await;
+        let exit = run_deep_research(&ws, "question?", job_id).await;
         let ResearchExit::Terminal(Ok(output)) = exit else {
             panic!("an accepted merge must reach an answer");
         };
@@ -4190,7 +4183,9 @@ mod tests {
             output.detail.contains("alpha holds"),
             "the finding is in the detail file"
         );
-        let state = ResearchState::load(job_id).await;
+        let state = ResearchState::load(job_id)
+            .await
+            .expect("load the checkpoint");
         assert!(
             !state.markers.iter().any(|m| m == PLAN_MERGE_FAILED),
             "the merge was accepted, not fallen back from: {:?}",

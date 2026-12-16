@@ -1,23 +1,10 @@
-//! Runtime-change events for the GUI dashboard: a mutation of an in-memory registry broadcasts a
-//! [`RuntimeEvent`] and the page re-renders. Emit sites are fire-and-forget; the receiver
+//! Runtime-change notifications for the GUI dashboard: a mutation of an in-memory registry
+//! broadcasts a wake-up and the page re-renders. Emit sites are fire-and-forget; the receiver
 //! coalesces, so a burst settles into one re-render.
 
 use std::sync::OnceLock;
 
-/// A GUI-visible source changed; variants name sources, not deltas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuntimeEvent {
-    /// Agent registries, activity instrumentation, transcripts.
-    Registries,
-    TelegramLocal,
-    VoiceStatus,
-    /// MCP connections: sign-in, start, call, add, remove, grant.
-    Mcp,
-    UpdateAvailability,
-}
-
-pub(crate) static RUNTIME_EVENTS: OnceLock<tokio::sync::broadcast::Sender<RuntimeEvent>> =
-    OnceLock::new();
+pub(crate) static RUNTIME_EVENTS: OnceLock<tokio::sync::broadcast::Sender<()>> = OnceLock::new();
 
 /// Before iced runs: an uninitialised sender ends the stream on first poll. Idempotent.
 pub(crate) fn init_runtime_event_tx() {
@@ -25,8 +12,8 @@ pub(crate) fn init_runtime_event_tx() {
 }
 
 /// Best-effort: a no-op before initialisation.
-pub(crate) fn publish(event: RuntimeEvent) {
+pub(crate) fn publish() {
     if let Some(tx) = RUNTIME_EVENTS.get() {
-        let _ = tx.send(event);
+        let _ = tx.send(());
     }
 }

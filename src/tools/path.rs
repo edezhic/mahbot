@@ -482,7 +482,7 @@ pub(crate) fn is_path_under_roots(path: &Path, roots: &[PathBuf]) -> bool {
 const CLOSED_DIRS: &[&str] = &[".git", ".compaction", ".hyperframes", ".secrets"];
 
 /// The custom-tool catalogue's own directory, closed at the top level of a workspace only.
-const CLOSED_TOP_DIR: &str = "shared";
+const CLOSED_TOP_DIR: &str = crate::users::SHARED_DIR;
 
 /// The product-owned area a workspace-relative path lies in: [`CLOSED_DIRS`] at any depth,
 /// `shared/` at the top. Those tools refuse these, case-insensitively.

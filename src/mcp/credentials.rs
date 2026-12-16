@@ -1,8 +1,8 @@
 //! Per-connection credentials, in the product's configuration table.
 //!
-//! Keys live under `mcp:<server>:…` — a namespace `config list` never shows, never purges as an
-//! orphan and never accepts as a setting. Nothing here is printed: [`Credentials::describe`] gives
-//! set-or-not and the last four characters.
+//! Keys live under `mcp:<server>:…` — a namespace `config list` never shows and never accepts as
+//! a setting. Nothing here is printed: [`Credentials::describe`] gives set-or-not and the last
+//! four characters.
 
 use anyhow::Result;
 
