@@ -154,14 +154,14 @@ enum GroupKind {
 #[derive(Debug, Clone)]
 struct DisplayGroup {
     kind: GroupKind,
-    /// Group key (ticket id / round key / run key / launch agent id / workspace name).
+    /// Group key (ticket id / round key / run key / launch agent id / chain id / workspace name).
     key: String,
     workspace: String,
     /// Human-readable header label, captured observationally. `None` degrades to a generic label,
     /// never a raw key.
     label: Option<String>,
     items: Vec<DisplayItem>,
-    /// True when this research group carries a run-lifetime orchestrator marker.
+    /// True for a whole-run operation: a research orchestrator or a running chain.
     run_lifetime: bool,
 }
 
@@ -203,52 +203,89 @@ fn parent_group_kind(work: &WorkUnit) -> GroupKind {
     }
 }
 
-/// Group agents and non-agent calls by DIRECT PARENT INVOCATION: tickets, analyze rounds, research
-/// runs, branch launches, `dispatch` chains, workspace singletons and unattributed calls.
+/// Group agents, non-agent calls and dispatched jobs by DIRECT PARENT INVOCATION: tickets, analyze
+/// rounds, research runs, branch launches, `dispatch` chains, workspace singletons and unattributed
+/// calls. A chain's durable job row creates its Chain group — its task labels the group and marks
+/// it active — so a chain waiting on a step (even across a restart) is shown, and a live step joins
+/// the same group.
 ///
 /// Identity is (kind, key) plus the workspace for tickets/analyze rounds/singletons, closing
 /// cross-workspace collisions. Research, branch-launch and chain groups match on (kind, key) alone:
-/// a run or launch moves between workspaces, and its key is durable and unique, so the group's
-/// displayed workspace resolves to the REAL one.
+/// a run, launch or chain moves between workspaces, and its key is durable and unique, so the
+/// group's displayed workspace resolves to the REAL one.
+fn find_group(
+    kind: GroupKind,
+    key: &str,
+    workspace: &str,
+    groups: &mut Vec<DisplayGroup>,
+) -> usize {
+    let research = kind == GroupKind::Research;
+    let workspace_agnostic = research || matches!(kind, GroupKind::Launch | GroupKind::Chain);
+    if let Some(idx) = groups.iter().position(|g| {
+        g.kind == kind && g.key == key && (workspace_agnostic || g.workspace == workspace)
+    }) {
+        if research && groups[idx].workspace == key && workspace != key {
+            // The group shows the ephemeral per-run workspace; adopt the joining member's real one.
+            groups[idx].workspace = workspace.to_string();
+        }
+        return idx;
+    }
+    groups.push(DisplayGroup {
+        kind,
+        key: key.to_string(),
+        workspace: workspace.to_string(),
+        label: None,
+        items: Vec::new(),
+        run_lifetime: false,
+    });
+    groups.len() - 1
+}
+
+/// Adopt a member's parent label (first non-None wins — one invocation, one label).
+fn adopt_label(label: Option<&str>, group: &mut DisplayGroup) {
+    if group.label.is_none()
+        && let Some(label) = label
+    {
+        group.label = Some(label.to_string());
+    }
+}
+
+/// Group one dispatched job: a chain's durable row supplies its Chain group's label and active
+/// mark; any other job keeps its own card.
+fn add_job_group(job: &crate::jobs::ActiveJob, groups: &mut Vec<DisplayGroup>) {
+    if job.row.kind == crate::jobs::CHAIN_KIND {
+        let idx = find_group(
+            GroupKind::Chain,
+            &job.row.id,
+            &job.row.workspace_name,
+            groups,
+        );
+        adopt_label(
+            (!job.row.task.is_empty()).then_some(job.row.task.as_str()),
+            &mut groups[idx],
+        );
+        groups[idx].run_lifetime = true;
+        return;
+    }
+    let (kind, key) = job
+        .row
+        .ticket_id
+        .as_deref()
+        .map_or((GroupKind::Job, job.row.id.as_str()), |ticket| {
+            (GroupKind::Ticket, ticket)
+        });
+    let idx = find_group(kind, key, &job.row.workspace_name, groups);
+    groups[idx]
+        .items
+        .push(DisplayItem::Job(Box::new(job.clone())));
+}
+
 fn build_groups(
     agents: &[AgentHandle],
     calls: &[NonAgentCallHandle],
     jobs: &[crate::jobs::ActiveJob],
 ) -> Vec<DisplayGroup> {
     let mut groups: Vec<DisplayGroup> = Vec::new();
-
-    let find_group =
-        |kind: GroupKind, key: &str, workspace: &str, groups: &mut Vec<DisplayGroup>| -> usize {
-            let research = kind == GroupKind::Research;
-            let workspace_agnostic =
-                research || matches!(kind, GroupKind::Launch | GroupKind::Chain);
-            if let Some(idx) = groups.iter().position(|g| {
-                g.kind == kind && g.key == key && (workspace_agnostic || g.workspace == workspace)
-            }) {
-                if research && groups[idx].workspace == key && workspace != key {
-                    // The group shows the ephemeral per-run workspace; adopt the joining member's
-                    // real one.
-                    groups[idx].workspace = workspace.to_string();
-                }
-                return idx;
-            }
-            groups.push(DisplayGroup {
-                kind,
-                key: key.to_string(),
-                workspace: workspace.to_string(),
-                label: None,
-                items: Vec::new(),
-                run_lifetime: false,
-            });
-            groups.len() - 1
-        };
-
-    // Adopt a member's parent label (first non-None wins — one invocation, one label).
-    let adopt_label = |label: &Option<String>, group: &mut DisplayGroup| {
-        if group.label.is_none() && label.is_some() {
-            group.label.clone_from(label);
-        }
-    };
 
     for agent in agents {
         let workspace = agent.workspace_name.clone();
@@ -259,7 +296,7 @@ fn build_groups(
                 &workspace,
                 &mut groups,
             );
-            adopt_label(&agent.work.label().map(str::to_string), &mut groups[idx]);
+            adopt_label(agent.work.label(), &mut groups[idx]);
             groups[idx]
                 .items
                 .push(DisplayItem::Agent(Box::new(AgentCard {
@@ -280,7 +317,7 @@ fn build_groups(
         let workspace = call.workspace.clone();
         if let Some(work) = &call.work {
             let idx = find_group(parent_group_kind(work), work.key(), &workspace, &mut groups);
-            adopt_label(&work.label().map(str::to_string), &mut groups[idx]);
+            adopt_label(work.label(), &mut groups[idx]);
             // Run-lifetime orchestrator markers render as an indicator on the group, not a call
             // card.
             if call.run_lifetime {
@@ -305,17 +342,7 @@ fn build_groups(
         .map(|handle| handle.agent_id.clone())
         .collect();
     for job in jobs.iter().filter(|job| !job.is_live_agent(&live)) {
-        let (kind, key) = job
-            .row
-            .ticket_id
-            .as_deref()
-            .map_or((GroupKind::Job, job.row.id.as_str()), |ticket| {
-                (GroupKind::Ticket, ticket)
-            });
-        let idx = find_group(kind, key, &job.row.workspace_name, &mut groups);
-        groups[idx]
-            .items
-            .push(DisplayItem::Job(Box::new(job.clone())));
+        add_job_group(job, &mut groups);
     }
 
     groups
@@ -402,6 +429,21 @@ fn group_title(group: &DisplayGroup) -> (String, Option<String>) {
     }
 }
 
+/// The manual stop a group header offers: the button label and its target. A job or ticket group
+/// has none — a ticket's stage agents are stopped on the board; the key is carried by the message,
+/// never rendered.
+fn group_stop(group: &DisplayGroup) -> Option<(&'static str, StopTarget)> {
+    match group.kind {
+        GroupKind::AnalyzeRound => {
+            Some(("Cancel run", StopTarget::AnalyzeRound(group.key.clone())))
+        }
+        GroupKind::Research => Some(("Cancel run", StopTarget::Research(group.key.clone()))),
+        GroupKind::Launch => Some(("Stop launch", StopTarget::Launch(group.key.clone()))),
+        GroupKind::Chain => Some(("Stop chain", StopTarget::Chain(group.key.clone()))),
+        _ => None,
+    }
+}
+
 /// Render one group: header then its cards/rows directly on the page background.
 fn render_group(
     group: &DisplayGroup,
@@ -432,19 +474,7 @@ fn render_group(
                 .into(),
         );
     }
-    // Manual stop: danger button on research-run, branch-launch and chain headers. The group key is
-    // carried by the message, never rendered. A job or ticket group has none: its card is shown only
-    // while nothing of the record is live, and a ticket's stage agents are stopped on the board.
-    let stop = match group.kind {
-        GroupKind::AnalyzeRound => {
-            Some(("Cancel run", StopTarget::AnalyzeRound(group.key.clone())))
-        }
-        GroupKind::Research => Some(("Cancel run", StopTarget::Research(group.key.clone()))),
-        GroupKind::Launch => Some(("Stop launch", StopTarget::Launch(group.key.clone()))),
-        GroupKind::Chain => Some(("Stop chain", StopTarget::Chain(group.key.clone()))),
-        _ => None,
-    };
-    if let Some((label, target)) = stop {
+    if let Some((label, target)) = group_stop(group) {
         header_parts.push(Space::new().width(Length::Fill).into());
         header_parts.push(
             button(text(label).size(theme::TEXT_11))
@@ -1161,5 +1191,158 @@ mod tests {
                 assert_eq!(line.hover, Some(*hover), "case {name}: hover");
             }
         }
+    }
+
+    fn chain_job(id: &str, task: &str) -> crate::jobs::ActiveJob {
+        crate::jobs::ActiveJob {
+            row: crate::jobs::JobRow {
+                id: id.to_string(),
+                kind: crate::jobs::CHAIN_KIND.to_string(),
+                task: task.to_string(),
+                workspace_name: "ws".to_string(),
+                retry_count: 0,
+                ticket_id: None,
+                caller_agent_id: None,
+                exec_dir: None,
+                created_at: "2026-01-01T00:00:00+00:00".to_string(),
+                updated_at: "2026-01-01T00:00:00+00:00".to_string(),
+                status: crate::outcome::Outcome::Running.as_str().to_string(),
+                user_name: crate::users::ADMIN_USER_NAME.to_string(),
+                target_agent_id: String::new(),
+                conversation_agent_id: String::new(),
+            },
+            conversations: Vec::new(),
+            latest: String::new(),
+            label: "chain",
+        }
+    }
+
+    fn chain_step_agent(agent_id: &str, chain_id: &str, task: &str) -> AgentHandle {
+        AgentHandle {
+            agent_id: agent_id.to_string(),
+            role: "worker".to_string(),
+            role_name: None,
+            workspace_path: "/ws".to_string(),
+            workspace_name: "ws".to_string(),
+            work: WorkUnit::Chain {
+                id: chain_id.to_string(),
+                label: task.to_string(),
+            },
+            started_at: Utc::now(),
+            generation: 1,
+            activity: None,
+            paused: false,
+        }
+    }
+
+    /// A running chain is one Chain group: the durable row supplies its label and active mark, and
+    /// the live step joins that group instead of forming a second one.
+    #[test]
+    fn a_running_chain_is_one_group_from_its_durable_row() {
+        let job = chain_job("chain-1", "draft it");
+        let agent = chain_step_agent("c-chain-1-1", "chain-1", "draft it");
+
+        let groups = build_groups(&[agent], &[], &[job]);
+
+        assert_eq!(groups.len(), 1, "the chain is shown once");
+        let group = &groups[0];
+        assert_eq!(group.kind, GroupKind::Chain);
+        assert_eq!(group.key, "chain-1");
+        assert_eq!(group.label.as_deref(), Some("draft it"));
+        assert!(
+            group.run_lifetime,
+            "a running chain carries the active mark"
+        );
+        assert_eq!(
+            group.items.len(),
+            1,
+            "the live step is the group's only item"
+        );
+        assert!(matches!(group.items[0], DisplayItem::Agent(_)));
+        assert_eq!(group_title(group), ("draft it".to_string(), None));
+        assert_eq!(
+            group_stop(group),
+            Some(("Stop chain", StopTarget::Chain("chain-1".to_string())))
+        );
+    }
+
+    /// A chain waiting on its next step across a restart has no live agent or in-process marker:
+    /// its durable row alone still puts it in Running Agents as the Chain group.
+    #[test]
+    fn a_chain_waiting_on_a_step_is_one_group_from_its_durable_row() {
+        let job = chain_job("chain-2", "wait for the step");
+
+        let groups = build_groups(&[], &[], &[job]);
+
+        assert_eq!(groups.len(), 1, "the waiting chain is shown");
+        let group = &groups[0];
+        assert_eq!(group.kind, GroupKind::Chain);
+        assert_eq!(group.key, "chain-2");
+        assert_eq!(group.label.as_deref(), Some("wait for the step"));
+        assert!(group.run_lifetime);
+        assert!(
+            group.items.is_empty(),
+            "no step is live, so the row is the whole group"
+        );
+        assert_eq!(group_title(group), ("wait for the step".to_string(), None));
+        assert_eq!(
+            group_stop(group),
+            Some(("Stop chain", StopTarget::Chain("chain-2".to_string())))
+        );
+    }
+
+    /// A dispatched job of any other kind keeps its own card in its own group.
+    #[test]
+    fn a_dispatched_job_keeps_its_card_and_group() {
+        let mut job = chain_job("turn-1", "say it");
+        job.row.kind = crate::jobs::TURN_KIND.to_string();
+        job.label = "dispatched message";
+
+        let groups = build_groups(&[], &[], &[job]);
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, GroupKind::Job);
+        assert_eq!(groups[0].key, "turn-1");
+        assert!(!groups[0].run_lifetime);
+        assert_eq!(groups[0].items.len(), 1);
+        assert!(matches!(groups[0].items[0], DisplayItem::Job(_)));
+    }
+
+    /// The durable chain row the page polls carries the chain's task, so a chain waiting on a step
+    /// with no live agent reaches the page as the Chain group.
+    #[tokio::test]
+    async fn a_waiting_chain_row_reaches_the_page_from_the_store() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let chain = crate::launch::Chain {
+            id: "waiting_chain".to_string(),
+            task: "draft it".to_string(),
+            user: crate::users::ADMIN_USER_NAME.to_string(),
+            channel: "cli".to_string(),
+            workspace: "waiting_ws".to_string(),
+            inherited: None,
+            current: crate::launch::Step::worker(),
+            step: 1,
+            next: Vec::new(),
+            suppressed: false,
+        };
+        crate::jobs::open_chain_record(&chain)
+            .await
+            .expect("the chain's row");
+        let jobs = crate::jobs::active_jobs(&[])
+            .await
+            .expect("the active jobs")
+            .jobs;
+        let row = jobs
+            .into_iter()
+            .find(|job| job.row.id == chain.id)
+            .expect("the waiting chain is listed");
+
+        let groups = build_groups(&[], &[], &[row]);
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, GroupKind::Chain);
+        assert_eq!(groups[0].label.as_deref(), Some("draft it"));
+        assert!(groups[0].run_lifetime);
     }
 }

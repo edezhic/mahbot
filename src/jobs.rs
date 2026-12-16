@@ -55,6 +55,8 @@ pub const PURGE_CUTOFF_HOURS: i64 = 8;
 pub(crate) struct JobRow {
     pub id: String,
     pub kind: String,
+    /// The job's task text; a chain's original task labels its Running Agents group.
+    pub task: String,
     pub workspace_name: String,
     pub retry_count: i64,
     pub ticket_id: Option<String>,
@@ -102,6 +104,7 @@ crate::columns! {
     JOB_COLUMNS [JOB] {
         ID              => "id",
         KIND            => "kind",
+        TASK            => "task",
         WORKSPACE_NAME  => "workspace_name",
         RETRY_COUNT     => "retry_count",
         TICKET_ID       => "ticket_id",
@@ -120,6 +123,7 @@ fn job_row_from(row: &Row) -> anyhow::Result<JobRow> {
     Ok(JobRow {
         id: row.get(COL_JOB_ID)?,
         kind: row.get(COL_JOB_KIND)?,
+        task: row.get(COL_JOB_TASK)?,
         workspace_name: row.get(COL_JOB_WORKSPACE_NAME)?,
         retry_count: row.get(COL_JOB_RETRY_COUNT)?,
         ticket_id: row.get(COL_JOB_TICKET_ID)?,
@@ -3027,10 +3031,6 @@ async fn replay_pending_jobs_inner(
             );
             continue;
         }
-        // A replayed chain step stays visible in Running Agents exactly like a fresh dispatch.
-        if let Some(chain) = launch.as_ref().and_then(|launch| launch.chain.as_deref()) {
-            crate::tools::chain::keep_visible(chain);
-        }
         // No bound message exists for this envelope, so route the full content.
         crate::agent::message_router::route(&target, job);
         replayed += 1;
@@ -4972,6 +4972,15 @@ mod tests {
             .expect("backdate the first run");
 
         open_chain_record(&chain).await.expect("the re-issued row");
+        assert_eq!(
+            job_row(&crate::session::store().conn, &chain.id)
+                .await
+                .expect("read the row")
+                .expect("the row stands")
+                .task,
+            "draft it",
+            "the row projection carries the chain's task"
+        );
 
         let (status, reason, answer) = crate::util::test::record_row(&chain.id)
             .await

@@ -408,7 +408,6 @@ pub(crate) async fn start(chain: Chain, origin: &Workspace) -> Result<String> {
     crate::jobs::open_chain_record(&chain).await?;
     let message = first_message(&chain);
     if let Err(e) = dispatch(&chain, &message, origin).await {
-        forget(&chain.id);
         // A frozen workspace is not a failure: `dispatch` settles the chain as stopped first.
         if crate::launch::is_paused(&e) {
             return Err(e);
@@ -475,8 +474,6 @@ fn later_message(chain: &Chain, producer: &str, answer: &str) -> String {
 
 /// Dispatch one step's address through the launch authority that addressee already has.
 pub(crate) async fn dispatch(chain: &Chain, message: &str, origin: &Workspace) -> Result<()> {
-    // Every step re-asserts the marker, so the group stays visible across a restart.
-    keep_visible(chain);
     let step = &chain.current;
     let place = place_of(
         step,
@@ -563,7 +560,6 @@ async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
         return;
     }
     let Some(next) = chain.next.first() else {
-        forget(&chain.id);
         // The final answer is the chain's outcome and is final here, before the envelope wraps it.
         if let Some(conversation) = conversation
             && let Err(e) = crate::jobs::attach_conversation(&chain.id, conversation).await
@@ -728,13 +724,10 @@ pub(crate) async fn stop_quietly(chain: &Chain) {
     end_quietly(&chain.id).await;
 }
 
-/// Abandon a chain step whose record cannot be read: nothing is handed on and the caller gets the
-/// failure wording. `false` for a value that is no unreadable chain step.
-/// Tear a chain down: its group goes, its conversations are retired so none resumes as an ordinary
-/// delegation, its rows dropped so no step replays. Both halves run; the first failure is returned.
+/// Tear a chain down: its conversations are retired so none resumes as an ordinary delegation, its
+/// rows dropped so no step replays. Both halves run; the first failure is returned.
 /// A chain that finishes normally is not torn down — its last step is consumed instead.
 async fn end(chain_id: &str) -> Result<()> {
-    forget(chain_id);
     let retired = crate::jobs::retire_chain_sessions(chain_id)
         .await
         .context("retire an ended chain's conversations");
@@ -758,34 +751,6 @@ async fn origin(chain: &Chain) -> Result<Workspace> {
         .ok_or_else(|| anyhow::anyhow!("the chain's folder '{}' no longer exists", chain.workspace))
 }
 
-/// Keep the chain visible in Running Agents for its whole life, a queued step included: a marker on
-/// its group, in a global so it outlives the dispatch call, held under the stop lock.
-pub(crate) fn keep_visible(chain: &Chain) {
-    let marks = STOPPED.lock().unwrap_poison();
-    if marks.contains(&chain.id) {
-        return;
-    }
-    let guard = crate::agent::registry::NON_AGENT_CALLS.register(
-        "chain",
-        &chain.workspace,
-        Some(WorkUnit::Chain {
-            id: chain.id.clone(),
-            label: chain.task.clone(),
-        }),
-        true,
-    );
-    // The marker belongs to the chain, not to this call: hold it until the chain ends.
-    CHAIN_VISIBLE
-        .lock()
-        .unwrap_poison()
-        .insert(chain.id.clone(), guard);
-}
-
-/// The run-lifetime markers of the chains in flight.
-static CHAIN_VISIBLE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, crate::agent::registry::NonAgentCallGuard>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
 /// The chains the owner stopped in this process: only an already-queued envelope still needs the
 /// mark, so it has no deadline; a re-issue clears it.
 static STOPPED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -800,11 +765,6 @@ pub(crate) fn stopped(chain: &Chain) -> bool {
 /// stay stopped.
 fn mark_stopped(chain_id: &str) {
     STOPPED.lock().unwrap_poison().insert(chain_id.to_string());
-}
-
-/// Drop the chain's run-lifetime marker: the chain is over or was stopped.
-fn forget(chain_id: &str) {
-    CHAIN_VISIBLE.lock().unwrap_poison().remove(chain_id);
 }
 
 /// Stop one chain: cancel the running step, retire its conversations, drop its rows so no step
