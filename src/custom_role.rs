@@ -4,6 +4,7 @@
 use anyhow::Result;
 
 use crate::db;
+use crate::workspace_profile::PROFILE_TOKENS;
 
 crate::define_store! {
     pub(crate) static CUSTOM_ROLES: CustomRoleStore,
@@ -20,10 +21,6 @@ crate::columns! {
 }
 
 pub(crate) const MAX_ROLE_NAME_CHARS: usize = 32;
-
-/// The profile's staffing tokens: a role so named could never be staffed, since the profile reads
-/// it as its shipped role or a dropped slot.
-pub(crate) const PROFILE_TOKENS: [&str; 2] = ["builtin", "none"];
 
 pub(crate) const MAX_ROLE_IDENTIFIER_CHARS: usize = 32;
 

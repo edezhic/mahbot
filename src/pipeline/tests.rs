@@ -1459,14 +1459,6 @@ async fn a_waiting_role_dispatches_no_stage() {
         profile.staffed(Slot::Tester).await.run().is_some(),
         "a readable role runs the stage"
     );
-    assert!(
-        super::fixed_staffing(TicketPhase::Analysis).is_some(),
-        "analysis always runs its shipped role"
-    );
-    assert!(
-        super::fixed_staffing(TicketPhase::InSanitation).is_some(),
-        "sanitation always runs its shipped role"
-    );
 }
 
 /// A roster written by another staffing is not this round's.

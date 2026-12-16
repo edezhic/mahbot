@@ -83,7 +83,6 @@ pub(crate) struct NoteTarget {
 }
 
 struct AgentEntry {
-    generation: u64,
     handle: AgentHandle,
     /// Everything that can stop this run — the same handle the agent holds. See
     /// [`crate::stop::Stop`].
@@ -91,8 +90,6 @@ struct AgentEntry {
     /// Where a note reaches this run: the consumer loop's inbox or its queued sender. Carried on
     /// the entry so the managed-workspace check and the delivery use the same live run.
     note_sink: Option<crate::agent::message_router::NoteSink>,
-    /// Live activity label for the non-tool LLM phase inside this agent; single slot.
-    activity: Option<String>,
 }
 
 /// Flatten a tool's JSON arguments into display pairs: object arguments become one pair per key,
@@ -156,11 +153,9 @@ impl AgentRegistry {
         map.insert(
             agent_id,
             AgentEntry {
-                generation,
                 handle,
                 stop,
                 note_sink,
-                activity: None,
             },
         );
         publish();
@@ -187,9 +182,9 @@ impl AgentRegistry {
         {
             let mut map = self.inner.lock().unwrap_poison();
             if let Some(entry) = map.get_mut(agent_id)
-                && entry.generation == generation
+                && entry.handle.generation == generation
             {
-                entry.activity = Some(label.to_string());
+                entry.handle.activity = Some(label.to_string());
                 publish();
             }
         }
@@ -203,9 +198,9 @@ impl AgentRegistry {
     fn activity_finished(&self, agent_id: &str, generation: u64) {
         let mut map = self.inner.lock().unwrap_poison();
         if let Some(entry) = map.get_mut(agent_id)
-            && entry.generation == generation
+            && entry.handle.generation == generation
         {
-            entry.activity = None;
+            entry.handle.activity = None;
             publish();
         }
     }
@@ -308,7 +303,7 @@ impl AgentRegistry {
                 .map(|entry| {
                     (
                         entry.handle.agent_id.clone(),
-                        entry.generation,
+                        entry.handle.generation,
                         entry.handle.workspace_name.clone(),
                         entry.handle.workspace_path.clone(),
                     )
@@ -350,7 +345,7 @@ impl AgentRegistry {
             for entry in map.values() {
                 if targets
                     .iter()
-                    .any(|(id, g)| *id == entry.handle.agent_id && *g == entry.generation)
+                    .any(|(id, g)| *id == entry.handle.agent_id && *g == entry.handle.generation)
                     && stops_on_pause(&entry.handle)
                 {
                     changed |= entry.stop.fire(crate::stop::StopReason::Paused);
@@ -374,7 +369,7 @@ impl AgentRegistry {
             for entry in map.values() {
                 if targets
                     .iter()
-                    .any(|(id, g)| *id == entry.handle.agent_id && *g == entry.generation)
+                    .any(|(id, g)| *id == entry.handle.agent_id && *g == entry.handle.generation)
                 {
                     changed |= entry.stop.clear_pause();
                 }
@@ -407,7 +402,6 @@ impl AgentRegistry {
             .values()
             .map(|e| {
                 let mut handle = e.handle.clone();
-                handle.activity.clone_from(&e.activity);
                 handle.paused = e.stop.pause_requested();
                 handle
             })
@@ -455,7 +449,7 @@ impl AgentRegistry {
     pub fn deregister(&self, agent_id: &str, generation: u64) {
         let mut map = self.inner.lock().unwrap_poison();
         if let Some(entry) = map.get(agent_id)
-            && entry.generation == generation
+            && entry.handle.generation == generation
         {
             map.remove(agent_id);
             publish();

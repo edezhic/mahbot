@@ -44,14 +44,10 @@ impl JointVerdict {
     }
 }
 
-pub(crate) struct JointFailure {
-    pub dump: String,
-}
-
 pub(crate) struct JointRound {
     pub stage: &'static str,
     pub verdicts: Vec<JointVerdict>,
-    pub failures: Vec<JointFailure>,
+    pub failures: Vec<String>,
     /// Per-agent issue texts, indexed by dispatch index — the text-only input to the grouping core.
     pub issues: Vec<Vec<String>>,
     /// Per-agent per-issue grade (analysis only).
@@ -209,7 +205,7 @@ pub(crate) fn render_joint_comment(
     if !round.failures.is_empty() {
         out.push_str("\n\n### Plain participant responses");
         for f in &round.failures {
-            let _ = write!(out, "\n- {}\n", f.dump);
+            let _ = write!(out, "\n- {f}\n");
         }
     }
 
@@ -254,10 +250,10 @@ fn member_bullet(
 }
 
 #[must_use]
-pub(crate) fn review_base_from_signals(total_churn: i64, low_churn: i64, high_churn: i64) -> usize {
-    if total_churn <= low_churn {
+pub(crate) fn review_base_from_signals(total_churn: i64) -> usize {
+    if total_churn <= DEFAULT_REVIEW_COUNT_LOW_CHURN {
         1
-    } else if total_churn < high_churn {
+    } else if total_churn < DEFAULT_REVIEW_COUNT_HIGH_CHURN {
         2
     } else {
         MAX_REVIEWERS
@@ -475,7 +471,7 @@ pub(crate) async fn build_round_grouping(
 
 fn build_joint_round(stage: &'static str, results: &[ParallelVerdict]) -> JointRound {
     let mut verdicts: Vec<JointVerdict> = Vec::new();
-    let mut failures: Vec<JointFailure> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
     let mut issues: Vec<Vec<String>> = vec![Vec::new(); results.len()];
     let mut grades: Vec<Vec<Option<crate::IssueGrade>>> = vec![Vec::new(); results.len()];
     for (i, r) in results.iter().enumerate() {
@@ -491,14 +487,10 @@ fn build_joint_round(stage: &'static str, results: &[ParallelVerdict]) -> JointR
                 grades[i] = v.issues_detected.iter().map(|a| Some(a.grade)).collect();
             }
             ParallelVerdict::NoResponse(reason) => {
-                failures.push(JointFailure {
-                    dump: reason.clone(),
-                });
+                failures.push(reason.clone());
             }
             ParallelVerdict::ParseFailed(f) => {
-                failures.push(JointFailure {
-                    dump: raw_response_dump_section(f),
-                });
+                failures.push(raw_response_dump_section(f));
             }
             ParallelVerdict::BlockerVerification(_) => {}
         }

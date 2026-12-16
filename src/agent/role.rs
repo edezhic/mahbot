@@ -212,7 +212,7 @@ impl Role {
         crate::prompt::load_prompt(&format!("summarize/{}.md", self.as_str()))
     }
 
-    /// The roles holding a long-lived, owner-facing session — both Assistants, a project's Manager,
+    /// The roles holding a long-lived, owner-facing session — the Assistant, a project's Manager,
     /// a custom role. They are the `sleep` roles, whose over-limit sessions compact after a reply.
     #[must_use]
     pub(crate) const fn is_long_lived_chat(self) -> bool {
@@ -239,7 +239,7 @@ const CUSTOM_ROLE_WITHHELD_TOOLS: &[&str] = &["computer", "say", "show_tab"];
 #[must_use]
 pub(crate) fn builtin_tool_names() -> Vec<&'static str> {
     let mut names = crate::tools::registry::names();
-    // `read` is composed, not registered, so the grant surface must refuse it by name.
+    // These are composed rather than registered, so the grant surface must refuse them by name.
     names.extend([
         "read",
         "chrome",
@@ -250,6 +250,7 @@ pub(crate) fn builtin_tool_names() -> Vec<&'static str> {
         "list_tickets",
         "get_ticket",
         "add_comment",
+        "mcp",
     ]);
     names
 }

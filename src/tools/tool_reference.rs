@@ -65,10 +65,7 @@ pub(crate) struct ReferenceTool {
 }
 
 /// The detail a holder of the owner's own `agents` arguments may read on top.
-const ARGUMENT_DETAIL: &[(&str, &[&str])] = &[(
-    "agents",
-    &["reference/agents_extract.md", "reference/agents_for.md"],
-)];
+const AGENTS_ARGUMENT_DETAIL: &[&str] = &["reference/agents_extract.md", "reference/agents_for.md"];
 
 impl ReferenceTool {
     /// This tool's own name.
@@ -80,19 +77,6 @@ impl ReferenceTool {
             holders,
             owner_arguments,
         }
-    }
-
-    /// One tool's reference, scoped to the caller's arguments.
-    fn scoped(&self, tool: &str, text: String) -> String {
-        let Some((_, assets)) = ARGUMENT_DETAIL.iter().find(|(name, _)| *name == tool) else {
-            return text;
-        };
-        if !self.owner_arguments {
-            return text;
-        }
-        assets.iter().fold(text, |text, asset| {
-            format!("{text}\n\n{}", crate::prompt::load_prompt(asset).trim_end())
-        })
     }
 
     /// The index an argument-less call answers with.
@@ -180,9 +164,15 @@ impl Tool for ReferenceTool {
         if SELF_SERVING.contains(&tool.as_str()) {
             anyhow::bail!("`{tool}` answers for itself: ask it with its own `reference` action");
         }
-        let text = text(&tool)
+        let mut text = text(&tool)
             .ok_or_else(|| anyhow::anyhow!("`{tool}` has no reference — {}", self.index()))?;
-        Ok(self.scoped(&tool, text))
+        if tool == "agents" && self.owner_arguments {
+            for asset in AGENTS_ARGUMENT_DETAIL {
+                text.push_str("\n\n");
+                text.push_str(crate::prompt::load_prompt(asset).trim_end());
+            }
+        }
+        Ok(text)
     }
 }
 
@@ -323,7 +313,7 @@ mod tests {
         // The base reference states every argument once, for every holder; only the detail assets
         // are withheld. Each one opens with its own heading, which is what a plain holder never
         // reads.
-        for asset in ARGUMENT_DETAIL.iter().flat_map(|(_, assets)| *assets) {
+        for asset in AGENTS_ARGUMENT_DETAIL {
             let heading = crate::prompt::load_prompt(asset)
                 .lines()
                 .next()
@@ -340,7 +330,7 @@ mod tests {
             .expect("a held tool's reference arrives");
         // Every asset the table keeps for `agents`, in order.
         let mut expected = plain;
-        for asset in ARGUMENT_DETAIL.iter().flat_map(|(_, assets)| *assets) {
+        for asset in AGENTS_ARGUMENT_DETAIL {
             expected.push_str("\n\n");
             expected.push_str(crate::prompt::load_prompt(asset).trim_end());
         }

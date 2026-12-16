@@ -5,13 +5,14 @@ use std::sync::Arc;
 use crate::outcome::Outcome;
 use crate::pipeline::board::Ticket;
 use crate::prompt::{load_prompt, substitute};
+use crate::workspace_profile::Staffed;
 use crate::{Agent, Role, Workspace};
 
 use super::{
-    BoardStore, StageRunKind, TicketPhase, TransitionCtx, board, bounce_to_development,
-    clear_implementation_roster, error, guard_job_phase, guard_stage, info,
-    list_new_or_untracked_files, notice, pause_freezing, reset_phase_attempt, run_git_status,
-    run_stage_agent, sync_phase_job_task, warn, with_comment_and_transition,
+    BoardStore, StageRunKind, TicketPhase, TransitionCtx, board, bounce_to_development, error,
+    guard_job_phase, guard_stage, info, list_new_or_untracked_files, notice, pause_freezing,
+    reset_phase_attempt, run_git_status, run_stage_agent, sync_phase_job_task, warn,
+    with_comment_and_transition,
 };
 
 pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
@@ -66,7 +67,16 @@ async fn finalize_sanitation_ticket(
     ws: &Workspace,
     job_id: &str,
 ) -> Result<(), String> {
-    clear_implementation_roster(&crate::session::store().conn, job_id, &ticket.id).await;
+    if let Err(e) =
+        crate::jobs::clear_launched_agents_for_job(&crate::session::store().conn, job_id).await
+    {
+        warn!(
+            ticket = %ticket.id,
+            job = %job_id,
+            error = %e,
+            "Failed to clear running agents on stage handoff"
+        );
+    }
     let phase = TicketPhase::InSanitation;
 
     if let Some(reason) = missing_repo_reason(ws).await {
@@ -266,9 +276,7 @@ pub(crate) async fn finalize_sanitation_stage(
 
 async fn dispatch_sanitation(ticket: Arc<Ticket>, ws: Workspace, job_id: &str) {
     // No slot: the stage runs the shipped sanitation role.
-    let Some(staffed) = super::fixed_staffing(TicketPhase::InSanitation) else {
-        return;
-    };
+    let staffed = Staffed::fixed(Role::Sanitation);
     let untracked_files = match list_new_or_untracked_files(ws.as_path()).await {
         Ok(files) if files.is_empty() => {
             // No new/untracked files — commit straight to Done without the agent, no bounce budget.

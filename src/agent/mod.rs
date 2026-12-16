@@ -17,18 +17,15 @@ use crate::tools::{ImagePayload, ToolExecutionOutcome, find_tool, format_tool_fa
 use crate::util::UnwrapPoison;
 use crate::{Agent, ChatMessage, ChatRequest, ChatResponse, Tool, ToolCall};
 
+mod dispatch_wait;
 pub(crate) mod extraction;
 pub mod maintainer;
 pub mod message_router;
 pub mod registry;
 pub(crate) mod role;
-mod round_wait;
 pub(crate) mod skills;
 
-// Set once per tool batch (per `execute_tool_group` round), not per individual tool `execute()`,
-// and read synchronously — before any `tokio::spawn` boundary when the value must cross one.
-// Background agents (management, maintainer, workspace) fall back to an empty string.
-/// Synchronous read of [`CURRENT_TOOL_USER_NAME`]; the task-local contract above applies.
+/// Synchronous read of [`CURRENT_TOOL_USER_NAME`].
 pub(crate) fn tool_user_name() -> String {
     CURRENT_TOOL_USER_NAME
         .try_with(String::clone)
@@ -147,6 +144,9 @@ pub(crate) fn tool_output_dir() -> Option<std::path::PathBuf> {
         .unwrap_or(None)
 }
 
+// Set once per tool batch (per `execute_tool_group` round), not per individual tool `execute()`,
+// and read synchronously — before any `tokio::spawn` boundary when the value must cross one.
+// Background agents (management, maintainer, workspace) fall back to an empty string.
 tokio::task_local! {
     pub(crate) static CURRENT_TOOL_USER_NAME: String;
     pub(crate) static CURRENT_TOOL_CHANNEL: String;
@@ -177,7 +177,8 @@ tokio::task_local! {
 ///
 /// A tool round is the LLM call(s) that returned tool calls plus execution and commit of that
 /// group. The counter increments only after a committed group; the final-answer call and the
-/// image-rejection strip `continue` do not, so an agent can make more LLM calls than this cap.
+/// image-rejection and control-token repair `continue`s do not, so an agent can make more LLM calls
+/// than this cap.
 ///
 /// **DO NOT REDUCE without benchmarking against real ticket tool-round distributions.** 1000 is
 /// deliberate: legitimate work consumes hundreds of rounds and hitting the cap is EXTREMELY rare —
@@ -312,16 +313,13 @@ fn injected_images_message(
     )))
 }
 
-/// A stage staffed by a custom role: the launch carrying the role's own instructions and tools.
-pub(crate) struct StaffedRun {
-    pub launch: crate::Launch,
-}
-
+/// Who the run is made as beyond its role: a branch role's launch, or a stage staffed by a custom
+/// role — whose launch carries the role's own instructions and tools.
 pub(crate) enum RunAs {
     /// A branch role's launch: its record's tool subset, and no stage.
     Launch(crate::Launch),
     /// A stage staffed by a custom role: its launch.
-    Staffed(StaffedRun),
+    Staffed(crate::Launch),
 }
 
 /// One-pass derivation of a role's advertised tools and their specs — the single source for
@@ -434,7 +432,7 @@ impl Agent {
     ) -> Self {
         let (launch, staffs_stage) = match run {
             Some(RunAs::Launch(launch)) => (Some(launch), false),
-            Some(RunAs::Staffed(run)) => (Some(run.launch), true),
+            Some(RunAs::Staffed(launch)) => (Some(launch), true),
             None => (None, false),
         };
         let chrome_sessions = crate::tools::chrome::ChromeRunSessions::for_run(&agent_id);
@@ -938,7 +936,7 @@ impl Agent {
             let mut seen_data_uris: Option<std::collections::HashSet<String>> = None;
 
             for call in calls {
-                let formatted = if call.name == "sleep"
+                let settled = if call.name == "sleep"
                     && let Some(reason) =
                         sleep_rejection_reason(frame.has_text, frame.call_count > 1)
                 {
@@ -950,27 +948,27 @@ impl Agent {
                         reason,
                         "Sleep call rejected during resume-completion"
                     );
-                    self.push_tool_call_record(
-                        call.name.clone(),
-                        &call.arguments,
-                        0,
-                        false,
-                        Some(reason.to_string()),
-                    );
-                    Self::failure_outcome(&call.name, &call.arguments, reason)
-                        .0
-                        .output
-                } else if let Some(reason) = settle_instead_of_rerun(&call.name, &call.arguments) {
+                    Some((
+                        reason.to_string(),
+                        Self::failure_outcome(&call.name, &call.arguments, reason)
+                            .0
+                            .output,
+                    ))
+                } else {
                     // A call that must never run twice is settled, never re-executed: nothing is
                     // dispatched twice and no document is produced twice.
+                    settle_instead_of_rerun(&call.name, &call.arguments)
+                        .map(|reason| (reason.clone(), reason))
+                };
+                let formatted = if let Some((reason, formatted)) = settled {
                     self.push_tool_call_record(
                         call.name.clone(),
                         &call.arguments,
                         0,
                         false,
-                        Some(reason.clone()),
+                        Some(reason),
                     );
-                    reason
+                    formatted
                 } else {
                     let outcome = self
                         .in_tool_context(async {
@@ -2505,11 +2503,7 @@ pub(crate) async fn run_agent_with_sources(
             // leaves the run to carry on, so a turn that errored after one failed like any other.
             let stopped = agent.stop().is_some_and(StopReason::is_aborting)
                 || crate::launch::is_cooperative_end(&e);
-            agent.run_failure = Some(if stopped {
-                crate::RunFailure::CooperativeStop
-            } else {
-                crate::RunFailure::Technical
-            });
+            agent.run_failure = (!stopped).then_some(crate::RunFailure::Technical);
             run_end.ended(classification);
             let error_chain = crate::util::failure_detail(&format!("{e:#}"), "agent failure log");
             // Cooperative ends and a deliberate cancel get the same treatment; the classification
@@ -2769,9 +2763,10 @@ mod tests {
             crate::retry::FailureClass::InvalidRequest,
             None,
         );
-        let err = anyhow::Error::new(exhausted).context("LLM call exhausted retry budget");
+        let err =
+            anyhow::Error::new(exhausted).context(format!("LLM call {RETRY_EXHAUSTION_MARKER}"));
         // The {:#} chain must keep the marker engineer_failure_notice matches.
-        assert!(format!("{err:#}").contains("exhausted retry budget"));
+        assert!(format!("{err:#}").contains(RETRY_EXHAUSTION_MARKER));
 
         let agent = make_agent(vec![]);
         assert_eq!(
@@ -4470,7 +4465,7 @@ mod tests {
             &crate::session::store().conn,
             job_id,
             "the round's task",
-            "round_wait_ws",
+            "dispatch_wait_ws",
             "caller-user",
             "gui",
             crate::Role::Engineer,
@@ -4501,7 +4496,7 @@ mod tests {
             crate::Role::Engineer,
             "caller-user",
             "gui",
-            "round_wait_ws",
+            "dispatch_wait_ws",
             None,
             Some(session),
             None,
@@ -4539,7 +4534,7 @@ mod tests {
             let mut agent = make_agent_on(
                 vec![],
                 session,
-                crate::workspace::test_ws("/tmp/test_ws_round_wait"),
+                crate::workspace::test_ws("/tmp/test_ws_dispatch_wait"),
             );
             let first = agent.work(&["answer me"], false).await;
             let answer = agent
@@ -4576,7 +4571,7 @@ mod tests {
         let mut agent = make_agent_on(
             vec![],
             session,
-            crate::workspace::test_ws("/tmp/test_ws_round_wait_withheld"),
+            crate::workspace::test_ws("/tmp/test_ws_dispatch_wait_withheld"),
         );
         let first = agent.work(&["answer me"], false).await;
         let answer = agent.run_with_rounds(first).await;
@@ -4617,7 +4612,7 @@ mod tests {
         let mut agent = make_agent_on(
             vec![],
             session,
-            crate::workspace::test_ws("/tmp/test_ws_round_wait_appended"),
+            crate::workspace::test_ws("/tmp/test_ws_dispatch_wait_appended"),
         );
         let answer = agent
             .run_with_rounds(Ok("first answer".to_string()))
@@ -4643,7 +4638,7 @@ mod tests {
         let mut agent = make_agent_on(
             vec![],
             "ticket_inbox_drain_1_engineer",
-            crate::workspace::test_ws("/tmp/test_ws_round_wait_inbox"),
+            crate::workspace::test_ws("/tmp/test_ws_dispatch_wait_inbox"),
         );
         agent.incoming_rx = Some(rx);
         tx.send(crate::agent::message_router::AgentJob {
@@ -4688,8 +4683,8 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let store = crate::pipeline::board::store();
         let ws = crate::util::test::create_test_workspace(
-            "/tmp/test_ws_round_wait_ended",
-            "round_wait_ended_ws",
+            "/tmp/test_ws_dispatch_wait_ended",
+            "dispatch_wait_ended_ws",
         )
         .await;
         let ticket_id = crate::util::test::make_ticket(
@@ -4729,8 +4724,8 @@ mod tests {
     async fn a_paused_workspace_suspends_the_wait_and_keeps_its_round() {
         crate::util::test::init_management_test_stores().await;
         let ws = crate::util::test::create_test_workspace(
-            "/tmp/test_ws_round_wait_paused",
-            "round_wait_paused_ws",
+            "/tmp/test_ws_dispatch_wait_paused",
+            "dispatch_wait_paused_ws",
         )
         .await;
         let session = "ticket_paused_1_engineer";
@@ -4774,7 +4769,7 @@ mod tests {
         let mut agent = make_agent_on(
             vec![],
             session,
-            crate::workspace::test_ws("/tmp/test_ws_round_wait_drained"),
+            crate::workspace::test_ws("/tmp/test_ws_dispatch_wait_drained"),
         );
         let answer = agent.run_with_rounds(Ok("first answer".to_string())).await;
         crate::shutdown::drain_clear();
@@ -4804,7 +4799,7 @@ mod tests {
         let mut agent = make_agent_on(
             vec![],
             session,
-            crate::workspace::test_ws("/tmp/test_ws_round_wait_drained_turn"),
+            crate::workspace::test_ws("/tmp/test_ws_dispatch_wait_drained_turn"),
         );
         let answer = agent
             .run_with_rounds(Err(anyhow::anyhow!("the turn was cut by the drain")))

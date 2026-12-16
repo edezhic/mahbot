@@ -1266,10 +1266,8 @@ pub(crate) async fn pending_envelope(
     Ok(Some((job, target)))
 }
 
-/// The analysis results queued for a waiting session, oldest first, as `(row id, content)`.
-pub(crate) async fn pending_analysis_results(
-    target_agent_id: &str,
-) -> Result<Vec<(String, String)>> {
+/// The results queued for a waiting session, oldest first, as `(row id, content)`.
+pub(crate) async fn pending_results(target_agent_id: &str) -> Result<Vec<(String, String)>> {
     let rows = crate::session::store()
         .conn
         .query(
@@ -2144,15 +2142,6 @@ pub(crate) enum ResumePreamble {
     Gone,
     /// The job row could not be READ (transient DB error) — NOT an abandon; the error is carried.
     Unreadable(anyhow::Error),
-}
-
-pub(crate) enum SyncResumeOutcome {
-    /// The round reached a terminal result; the caller owns delivery and terminalization.
-    Terminal(Role, Box<JobCaller>, anyhow::Result<String>),
-    /// Drain-cut mid-resume — outcomes checkpointed, the job stays launched.
-    DrainCut,
-    /// The job row was gone between the ownership lookup and the resume.
-    Gone,
 }
 
 /// Parse a `jobs.custom_launch` value: NULL is no launch, and an unreadable value is an error —
@@ -4059,7 +4048,7 @@ mod tests {
             pending_row_exists(&report).await,
             "the report completed from the persisted answer is queued for the stage"
         );
-        let queued = pending_analysis_results(&stage_id)
+        let queued = pending_results(&stage_id)
             .await
             .expect("read the stage's queued results");
         assert_eq!(queued.len(), 1, "the stage has one report to consume");
@@ -4120,7 +4109,7 @@ mod tests {
 
         assert!(!pending_row_exists(&launch_id).await);
         let report = report_id(&launch_id);
-        let queued = pending_analysis_results(&stage_id)
+        let queued = pending_results(&stage_id)
             .await
             .expect("read the stage's queued results");
         assert_eq!(queued.len(), 1);
@@ -4191,7 +4180,7 @@ mod tests {
             "the worker is not re-run on unpause"
         );
         let report = report_id(&launch_id);
-        let queued = pending_analysis_results(&stage_id)
+        let queued = pending_results(&stage_id)
             .await
             .expect("read the stage's queued results");
         assert_eq!(queued.len(), 1, "exactly one report is queued");
@@ -4243,7 +4232,7 @@ mod tests {
 
         assert!(!pending_row_exists(&launch_id).await);
         let report = report_id(&launch_id);
-        let queued = pending_analysis_results(&stage_id)
+        let queued = pending_results(&stage_id)
             .await
             .expect("read the stage's queued results");
         assert_eq!(queued.len(), 1);
@@ -4506,7 +4495,7 @@ mod tests {
             0
         );
         assert!(
-            pending_analysis_results(&target)
+            pending_results(&target)
                 .await
                 .expect("the result scan skips the bad row")
                 .is_empty()

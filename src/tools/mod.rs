@@ -334,11 +334,10 @@ pub(crate) fn refuse_unknown_fields(
 /// string with its fields beside it, under the action's own key, or nested as `{"action": {"name":
 /// {…}}}`.
 ///
-/// The one statement of those spellings: [`crate::Tool::normalized_arguments`]'s default and
-/// the document engine's normalizer both resolve through it. A tool whose dispatch reads further
-/// spellings is read conservatively: it can under-refuse, never refuse a call the tool would run. A
-/// *string* action is left as it is, because the tool is the one that knows whether its own name is
-/// there.
+/// The one statement of those spellings: the document engine's normalizer and the arming check
+/// both resolve through it. A tool whose dispatch reads further spellings is read conservatively:
+/// it can under-refuse, never refuse a call the tool would run. A *string* action is left as it is,
+/// because the tool is the one that knows whether its own name is there.
 pub(crate) fn flatten_action(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
     let Some(object) = args.as_object() else {
         return Ok(args.clone());
@@ -499,25 +498,17 @@ impl std::fmt::Display for CallSuspended {
 
 impl std::error::Error for CallSuspended {}
 
-/// The single outcome form of the durable round: `Terminal` wraps a result, `DrainCut` means
-/// drain/shutdown (the job stays `launched` for resume), `Cancelled` means the round saw its cancel
-/// signal.
-pub(crate) enum SyncCoreOutcome {
-    Terminal(Result<String, anyhow::Error>),
+/// The outcome of a durable sync round: a terminal result bound to the caller that owns delivery,
+/// a drain-cut (the job stays `launched` for resume), or nothing to deliver (the row gone or a
+/// cancel stopped the round).
+pub(crate) enum SyncOutcome {
+    Terminal(
+        crate::Role,
+        Box<crate::jobs::JobCaller>,
+        anyhow::Result<String>,
+    ),
     DrainCut,
-    Cancelled,
-}
-
-/// A durable round's answer — what the conversation it is wrapped for receives. The record needs no
-/// copy: the answer is the conversation's own last message.
-pub(crate) struct Delivered {
-    pub answer: String,
-}
-
-impl Delivered {
-    fn into_answer(self) -> String {
-        self.answer
-    }
+    Gone,
 }
 
 /// Refuse a cancel that landed before this resume registered its guard.
@@ -537,10 +528,10 @@ async fn analyze_deliverable(
     workspace: &str,
     extract: Option<&crate::extract::Extract>,
     result: anyhow::Result<String>,
-) -> anyhow::Result<Delivered> {
+) -> anyhow::Result<String> {
     let answer = result?;
     let Some(extract) = extract else {
-        return Ok(Delivered { answer });
+        return Ok(answer);
     };
     let conversation = round_conversation(job_id).await;
     let transformed = crate::extract::answer_as_json(
@@ -554,17 +545,15 @@ async fn analyze_deliverable(
         &answer,
     )
     .await;
-    Ok(Delivered {
-        answer: transformed,
-    })
+    Ok(transformed)
 }
 
 /// Shared sync resume of the durable analyze round: run the resume preamble, then the round as a
-/// resume (`spawn: None`), mapping the outcome to [`crate::jobs::SyncResumeOutcome`].
+/// resume (`spawn: None`).
 pub(crate) async fn resume_analyze_sync_core(
     ws: &crate::Workspace,
     job_id: &str,
-) -> anyhow::Result<crate::jobs::SyncResumeOutcome> {
+) -> anyhow::Result<SyncOutcome> {
     let (caller, caller_role) = match crate::jobs::resume_job_preamble_discrete(
         &crate::session::store().conn,
         job_id,
@@ -575,10 +564,10 @@ pub(crate) async fn resume_analyze_sync_core(
     {
         crate::jobs::ResumePreamble::Proceed(caller, caller_role) => (caller, caller_role),
         crate::jobs::ResumePreamble::DrainCut => {
-            return Ok(crate::jobs::SyncResumeOutcome::DrainCut);
+            return Ok(SyncOutcome::DrainCut);
         }
         crate::jobs::ResumePreamble::Gone => {
-            return Ok(crate::jobs::SyncResumeOutcome::Gone);
+            return Ok(SyncOutcome::Gone);
         }
         // An unreadable row is an infra failure, not an abandon: fail the round so the
         // caller-driven path never surfaces an "explicitly abandoned" note for a live job.
@@ -586,25 +575,7 @@ pub(crate) async fn resume_analyze_sync_core(
             return Err(e.context("Analyze resume: job row unreadable"));
         }
     };
-    let run = crate::tools::analyze::run_analyze_with_job(ws, &caller.task, job_id).await;
-    match run {
-        Ok(SyncCoreOutcome::Terminal(result)) => Ok(crate::jobs::SyncResumeOutcome::Terminal(
-            caller_role,
-            caller,
-            result,
-        )),
-        Ok(SyncCoreOutcome::DrainCut) => {
-            tracing::info!(
-                job = %job_id,
-                "Analyze resume drain-cut — outcome checkpointed, job stays for next boot",
-            );
-            Ok(crate::jobs::SyncResumeOutcome::DrainCut)
-        }
-        // A cancel landed during this resume: the round stopped and its rows are the cancel
-        // action's, so there is nothing to deliver.
-        Ok(SyncCoreOutcome::Cancelled) => Ok(crate::jobs::SyncResumeOutcome::Gone),
-        Err(e) => Err(e),
-    }
+    crate::tools::analyze::run_analyze_with_job(ws, job_id, caller_role, caller).await
 }
 
 /// Boot-resume a durable analyze round: resolve the execution workspace, run the round as a
@@ -639,14 +610,14 @@ pub(crate) async fn resume_analyze_round(
     .await
     .unwrap_or_else(|panic| Err(anyhow::anyhow!("the round panicked: {panic}")));
     let (caller_role, caller, custom, result) = match resumed {
-        Ok(crate::jobs::SyncResumeOutcome::Terminal(caller_role, caller, result)) => {
+        Ok(SyncOutcome::Terminal(caller_role, caller, result)) => {
             let custom = caller.custom_launch.as_deref().cloned();
             (caller_role, caller, custom, result)
         }
         // Drain-cut mid-resume: abort quietly — the row is left `launched` for the boot resume.
         // A row gone (an explicit abandon, or a cancel) has nothing to answer. Neither is a
         // verdict.
-        Ok(crate::jobs::SyncResumeOutcome::DrainCut | crate::jobs::SyncResumeOutcome::Gone) => {
+        Ok(SyncOutcome::DrainCut | SyncOutcome::Gone) => {
             return;
         }
         // Resume infra failure, an unusable recorded directory, or a panicked round: deliver an
@@ -699,11 +670,10 @@ pub(crate) async fn resume_analyze_round(
         );
         return;
     }
-    let delivered =
-        analyze_deliverable(job_id, &delivery.name, caller.extract.as_ref(), result).await;
+    let result = analyze_deliverable(job_id, &delivery.name, caller.extract.as_ref(), result).await;
     // A workspace freeze cut the round short: stopped, not failed. The row stays `launched` for
     // the unpause re-drive.
-    if let Err(e) = &delivered
+    if let Err(e) = &result
         && crate::launch::is_paused(e)
     {
         tracing::info!(
@@ -712,7 +682,6 @@ pub(crate) async fn resume_analyze_round(
         );
         return;
     }
-    let result = delivered.map(Delivered::into_answer);
     let envelope = crate::jobs::complete_durable_job(
         job_id,
         build_async_result_envelope(job_id, &result, exec_dir),
@@ -1036,8 +1005,8 @@ impl ToolAnswer {
 }
 
 /// Look up a tool by name. The slice is the set [`crate::agent::role_tools_and_specs`] assembled —
-/// registry entries through [`registry::build`] plus the run-scoped `chrome`, `reference`, `read`
-/// and a held `custom` — so a registered tool is dispatched here without a second table.
+/// registry entries through [`registry::build`] plus the run-scoped `chrome`, `reference`, `read`,
+/// `mcp` and a held `custom` — so a registered tool is dispatched here without a second table.
 #[must_use]
 pub(crate) fn find_tool<'a>(tools: &'a [Box<dyn Tool>], name: &str) -> Option<&'a dyn Tool> {
     tools.iter().find(|t| t.name() == name).map(Box::as_ref)

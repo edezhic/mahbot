@@ -307,20 +307,6 @@ async fn stage_staffing(profile: &Profile, slot: Slot) -> Option<Staffed> {
     profile.staffed(slot).await.run()
 }
 
-/// The role that runs a stage the profile does not staff: analysis and sanitation always run their
-/// shipped role.
-fn fixed_staffing(phase: TicketPhase) -> Option<Staffed> {
-    fixed_role(phase).map(Staffed::fixed)
-}
-
-fn fixed_role(phase: TicketPhase) -> Option<crate::Role> {
-    match phase {
-        TicketPhase::Analysis => Some(crate::Role::Analyst),
-        TicketPhase::InSanitation => Some(crate::Role::Sanitation),
-        _ => None,
-    }
-}
-
 /// The stages whose phase jobs this round may create or re-drive. A stage whose staffed role cannot
 /// be read waits.
 fn dispatchable_stages(
@@ -1673,12 +1659,6 @@ async fn sync_phase_job_task(
             error = %e,
             "Failed to sync phase job task",
         );
-    }
-}
-
-async fn clear_implementation_roster(conn: &crate::db::Connection, job_id: &str, ticket_id: &str) {
-    if let Err(e) = crate::jobs::clear_launched_agents_for_job(conn, job_id).await {
-        warn!(ticket = %ticket_id, job = %job_id, error = %e, "Failed to clear running agents on stage handoff");
     }
 }
 

@@ -28,6 +28,10 @@ pub(crate) const BUILTIN: &str = "builtin";
 /// The staffing value that drops a slot — the reviewer's own.
 pub(crate) const NONE: &str = "none";
 
+/// The staffing tokens a custom role may not be named after: the profile would read such a name
+/// as its shipped role or a dropped slot.
+pub(crate) const PROFILE_TOKENS: [&str; 2] = [BUILTIN, NONE];
+
 /// The most a stored profile may occupy: the poll round reads it every tick. Sized so two criteria
 /// texts at [`MAX_CRITERIA_BYTES`] always fit, JSON escaping included.
 const MAX_STORED_PROFILE_BYTES: usize = 2 * MAX_CRITERIA_BYTES * 6 + 4_096;
@@ -750,22 +754,20 @@ impl Staffed {
     }
     /// The run a custom role's stage needs: its own instructions and tools.
     #[must_use]
-    pub(crate) fn run_as(&self, agent_id: &str) -> Option<crate::agent::StaffedRun> {
+    pub(crate) fn run_as(&self, agent_id: &str) -> Option<crate::Launch> {
         let StaffedKind::Custom(role) = &self.kind else {
             return None;
         };
-        Some(crate::agent::StaffedRun {
-            launch: crate::Launch {
-                role: crate::Role::Custom,
-                name: role.name.clone(),
-                identifier: None,
-                prompt: role.prompt.clone(),
-                tools: role.tools.clone(),
-                agent_id: agent_id.to_string(),
-                reply_to: None,
-                chain: None,
-                extract: None,
-            },
+        Some(crate::Launch {
+            role: crate::Role::Custom,
+            name: role.name.clone(),
+            identifier: None,
+            prompt: role.prompt.clone(),
+            tools: role.tools.clone(),
+            agent_id: agent_id.to_string(),
+            reply_to: None,
+            chain: None,
+            extract: None,
         })
     }
 
@@ -994,8 +996,8 @@ mod tests {
         let run = staffed
             .run_as("ticket_1_engineer~myengineer")
             .expect("a custom role runs under its own launch");
-        assert_eq!(run.launch.role, crate::Role::Custom);
-        assert_eq!(run.launch.prompt, "your own instructions");
+        assert_eq!(run.role, crate::Role::Custom);
+        assert_eq!(run.prompt, "your own instructions");
 
         let reader = Staffed::custom(Slot::Reviewer, custom("reader", &["read", "search"]));
         assert_eq!(reader.pin_role(), "reviewer~reader");

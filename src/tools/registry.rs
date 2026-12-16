@@ -4,9 +4,10 @@
 //! exactly, because the model's prompt-cache prefix depends on it.
 //!
 //! A tool needing the run's workspace, the holder list or the chrome tracker cannot be built from a
-//! [`ToolGrant`] alone: the ticket tools, `chrome`, `reference`, the held `custom` dispatcher and
-//! the configuration-gated `web_search` stay composed in [`crate::agent::role`] — a factory taking
-//! the whole agent would make the registry a second role table. Everything else is registered here.
+//! [`ToolGrant`] alone: the ticket tools, `chrome`, `reference`, the held `custom` dispatcher,
+//! `mcp` and the configuration-gated `web_search` stay composed in [`crate::agent::role`] — a
+//! factory taking the whole agent would make the registry a second role table. Everything else is
+//! registered here.
 
 use std::sync::{Mutex, Once};
 
@@ -18,7 +19,7 @@ use super::path::PathAccess;
 use super::shell::ShellMode;
 use super::{
     AgentsTool, AutomationsTool, ComputerTool, ConfigTool, CustomTool, DebugTool, EditTool,
-    FilesTool, HyperframesTool, ImageGenTool, McpTool, PhotocraftTool, ReportGapTool, SayTool,
+    FilesTool, HyperframesTool, ImageGenTool, PhotocraftTool, ReportGapTool, SayTool,
     SearchArchivedTicketsTool, SearchTool, ShellTool, ShowTabTool, SleepTool, StrayProcessesTool,
     VideoGenTool, WorkspaceTool,
 };
@@ -94,9 +95,6 @@ pub fn init_global() {
         add("search_archived_tickets", |_| {
             Box::new(SearchArchivedTicketsTool)
         });
-        // The account-scoped dispatcher is composed in `agent::role`; this registration only makes
-        // the name a known built-in. The instance it builds reaches nothing.
-        add("mcp", |_| Box::new(McpTool::granted(Vec::new())));
     });
 }
 

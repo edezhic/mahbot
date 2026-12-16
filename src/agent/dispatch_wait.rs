@@ -1,5 +1,5 @@
-//! A run's wait for the analysis rounds it dispatched: a ticket stage and the maintainer do not
-//! close on an answer while a round they started is still running or its result is undelivered.
+//! A run's wait for the rounds and reports it dispatched: a ticket stage and the maintainer do not
+//! close on an answer while a round they started is still running or its report is undelivered.
 //!
 //! The wait is durable, resting on the `jobs` rows and the `pending_jobs` outbox; a drain or pause
 //! suspends it, a ticket leaving its phase or a cancelled or failed run ends the stage and rounds.
@@ -208,7 +208,7 @@ impl Agent {
     async fn round_state(&self) -> anyhow::Result<(usize, Vec<(String, String)>)> {
         let rounds = crate::jobs::outstanding_rounds(&self.agent_id).await?
             + crate::jobs::outstanding_dispatches(&self.agent_id).await?;
-        let queued = crate::jobs::pending_analysis_results(&self.agent_id).await?;
+        let queued = crate::jobs::pending_results(&self.agent_id).await?;
         Ok((rounds, queued))
     }
 }

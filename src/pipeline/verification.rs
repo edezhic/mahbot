@@ -992,25 +992,19 @@ async fn working_tree_churn(repo_path: &Path) -> anyhow::Result<i64> {
     Ok(snapshot.stats.added + snapshot.stats.removed)
 }
 
-/// Compute the reviewer count: churn calibrates the band (1 below `DEFAULT_REVIEW_COUNT_LOW_CHURN`
-/// changed lines, 2 below `DEFAULT_REVIEW_COUNT_HIGH_CHURN`, `MAX_REVIEWERS` from there), the
-/// priority floor applies on top, and unmeasurable churn falls back to the ceiling.
+/// Compute the reviewer count: churn calibrates the band (1 below
+/// [`crate::pipeline::verdict::DEFAULT_REVIEW_COUNT_LOW_CHURN`] changed lines, 2 below
+/// [`crate::pipeline::verdict::DEFAULT_REVIEW_COUNT_HIGH_CHURN`], `MAX_REVIEWERS` from there),
+/// the priority floor applies on top, and unmeasurable churn falls back to the ceiling.
 ///
 /// Always between one reviewer and the ceiling: an empty cohort would be indistinguishable from the
 /// identical-content skip, which the *plan* decides.
 pub(crate) async fn compute_reviewer_count(ticket: &Ticket, repo_path: &Path) -> usize {
-    use crate::pipeline::verdict::{
-        DEFAULT_REVIEW_COUNT_HIGH_CHURN, DEFAULT_REVIEW_COUNT_LOW_CHURN, MAX_REVIEWERS,
-        review_agent_count, review_base_from_signals,
-    };
+    use crate::pipeline::verdict::{MAX_REVIEWERS, review_agent_count, review_base_from_signals};
 
     let base = match working_tree_churn(repo_path).await {
         Ok(total) => {
-            let base = review_base_from_signals(
-                total,
-                DEFAULT_REVIEW_COUNT_LOW_CHURN,
-                DEFAULT_REVIEW_COUNT_HIGH_CHURN,
-            );
+            let base = review_base_from_signals(total);
             debug!(
                 ticket = %ticket.id,
                 total_churn = total,

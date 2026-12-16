@@ -42,9 +42,7 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
         return;
     }
     // Analysis has no slot: it always runs the shipped analyst.
-    let Some(staffed) = super::fixed_staffing(TicketPhase::Analysis) else {
-        return;
-    };
+    let staffed = Staffed::fixed(Role::Analyst);
     dispatch_backlog_analysts(ticket, ws, &job_id, &staffed).await;
 }
 
@@ -110,12 +108,6 @@ async fn append_analysis_slots(
     Ok(slots)
 }
 
-/// One escalated deduplicated group; `text` is the display string baked into the verifier
-/// instructions, so a resume renders it without prose-splitting.
-pub(crate) struct EscalationEntry {
-    pub text: String,
-}
-
 pub(crate) struct ResolvedBlocker {
     pub text: String,
     pub kind: crate::BlockerKind,
@@ -146,7 +138,7 @@ fn display_severity(severity: crate::BlockerSeverity) -> &'static str {
 /// is `main_path_blocker` if any verifier chose it, and impact/reasoning concatenate. Every blocker
 /// survives enriched.
 pub(crate) fn apply_blocker_verification(
-    entries: &[EscalationEntry],
+    entries: &[String],
     verdicts: &[&crate::BlockerVerificationVerdict],
 ) -> Vec<ResolvedBlocker> {
     entries
@@ -177,7 +169,7 @@ pub(crate) fn apply_blocker_verification(
                 }
             }
             ResolvedBlocker {
-                text: entry.text.clone(),
+                text: entry.clone(),
                 kind,
                 severity,
                 impact: impact_parts.join(" — "),
@@ -191,10 +183,10 @@ pub(crate) fn apply_blocker_verification(
 /// THIS line, so edits to `analyze/blocker_verification.md` cannot break crash-resume.
 const BLOCKER_LIST_MARKER: &str = "Blocker list:";
 
-fn format_blocker_list(entries: &[EscalationEntry]) -> String {
+fn format_blocker_list(entries: &[String]) -> String {
     let mut out = format!("{BLOCKER_LIST_MARKER}\n");
     for (i, e) in entries.iter().enumerate() {
-        let text = e.text.replace('\r', "").replace('\n', " ");
+        let text = e.replace('\r', "").replace('\n', " ");
         let _ = writeln!(out, "{i}. {text}");
     }
     out
@@ -224,7 +216,7 @@ fn format_blocker_verification_report(blockers: &[ResolvedBlocker]) -> String {
 
 fn append_escalation_report(
     joint_comment: &mut String,
-    entries: &[EscalationEntry],
+    entries: &[String],
     escalation_results: &[ParallelVerdict],
 ) {
     let verification: Vec<&crate::BlockerVerificationVerdict> = escalation_results
@@ -304,10 +296,7 @@ fn format_grade_summary(results: &[ParallelVerdict]) -> String {
 
 /// Build the escalation entries (whole deduplicated groups): a group escalates when ANY member
 /// carries `grade = blocker`.
-fn escalation_groups(
-    round: &JointRound,
-    outcome: &crate::consensus::RepairOutcome,
-) -> Vec<EscalationEntry> {
+fn escalation_groups(round: &JointRound, outcome: &crate::consensus::RepairOutcome) -> Vec<String> {
     let table = crate::consensus::ItemTable::new(&round.issues);
     let first_blocker = |members: &[crate::consensus::GroupingMember]| {
         for member in members {
@@ -328,9 +317,7 @@ fn escalation_groups(
                         .resolve(id)
                         .map(|(_, t)| t.to_string())
                         .unwrap_or_default();
-                    entries.push(EscalationEntry {
-                        text: format!("{}: {}", group.heading, member_text),
-                    });
+                    entries.push(format!("{}: {}", group.heading, member_text));
                 }
             }
             // Ungrouped blockers still escalate (fail-open): the most severe finding must still be
@@ -339,9 +326,7 @@ fn escalation_groups(
                 if first_blocker(std::slice::from_ref(member)).is_some()
                     && let Some((_, text)) = table.resolve(member.id)
                 {
-                    entries.push(EscalationEntry {
-                        text: text.to_string(),
-                    });
+                    entries.push(text.to_string());
                 }
             }
             entries
@@ -353,9 +338,7 @@ fn escalation_groups(
                 if issue_grade(round, &table, id) == Some(crate::IssueGrade::Blocker)
                     && let Some((_, text)) = table.resolve(id)
                 {
-                    entries.push(EscalationEntry {
-                        text: text.to_string(),
-                    });
+                    entries.push(text.to_string());
                 }
             }
             entries
@@ -366,7 +349,7 @@ fn escalation_groups(
 /// Parse the numbered blocker list baked into a stored escalation slot's task, anchored on
 /// [`BLOCKER_LIST_MARKER`]. The marker is code-owned and co-located with its generator, so a
 /// prompt-asset edit cannot silently break crash-resume.
-fn parse_escalation_entries(task: &str) -> Vec<EscalationEntry> {
+fn parse_escalation_entries(task: &str) -> Vec<String> {
     let Some(start) = task.find(BLOCKER_LIST_MARKER) else {
         return Vec::new();
     };
@@ -375,9 +358,7 @@ fn parse_escalation_entries(task: &str) -> Vec<EscalationEntry> {
         let Some(text) = split_numbered(line.trim()) else {
             continue;
         };
-        entries.push(EscalationEntry {
-            text: text.to_string(),
-        });
+        entries.push(text.to_string());
     }
     entries
 }
@@ -398,7 +379,7 @@ fn split_numbered(line: &str) -> Option<&str> {
 struct AnalysisRoundState<'a> {
     results: &'a mut Vec<ParallelVerdict>,
     paused: &'a mut bool,
-    escalation_entries: &'a mut Vec<EscalationEntry>,
+    escalation_entries: &'a mut Vec<String>,
 }
 
 struct AnalysisVerdicts<'a> {
@@ -406,7 +387,7 @@ struct AnalysisVerdicts<'a> {
     escalation: &'a [ParallelVerdict],
     round: &'a JointRound,
     outcome: &'a crate::consensus::RepairOutcome,
-    escalation_entries: &'a [EscalationEntry],
+    escalation_entries: &'a [String],
 }
 
 /// Escalate a base analysis round that flagged blocker groups: run a blocker-verification cohort on
@@ -469,14 +450,13 @@ async fn run_blocker_verification(
     ticket: &Arc<Ticket>,
     ws: &Workspace,
     job_id: &str,
-    entries: &[EscalationEntry],
+    entries: &[String],
     slots: &[AgentSlot],
     resume: bool,
     staffed: &Staffed,
 ) -> (Vec<ParallelVerdict>, bool) {
     let extraction_prompt = load_prompt("extraction/blocker_verification.md");
-    let blockers_arc =
-        Arc::<[String]>::from(entries.iter().map(|e| e.text.clone()).collect::<Vec<_>>());
+    let blockers_arc = Arc::<[String]>::from(entries.to_vec());
     let (outcomes, paused) = run_parallel_agents(
         ticket,
         ws,
@@ -591,7 +571,7 @@ async fn finalize_analysis_round_with_grouping(
     ticket: &Ticket,
     base_results: &[ParallelVerdict],
     escalation_results: &[ParallelVerdict],
-    escalation_entries: &[EscalationEntry],
+    escalation_entries: &[String],
     job_id: &str,
     staffed: &Staffed,
 ) {
@@ -715,7 +695,7 @@ async fn run_analysis_round(
     )
     .await;
     let mut results = base_results;
-    let mut escalation_entries: Vec<EscalationEntry> = Vec::new();
+    let mut escalation_entries: Vec<String> = Vec::new();
     let mut paused = false;
     let state = AnalysisRoundState {
         results: &mut results,
@@ -856,11 +836,11 @@ mod tests {
         let entries = parse_escalation_entries(current);
         assert_eq!(entries.len(), 2);
         assert_eq!(
-            entries[0].text,
+            entries[0],
             "Score-less verdict model: the shared type is unspecified"
         );
         assert_eq!(
-            entries[1].text,
+            entries[1],
             "Crash-resume reconciliation: the divergence is inconsistent"
         );
 

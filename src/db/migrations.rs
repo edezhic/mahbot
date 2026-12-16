@@ -20,7 +20,7 @@
 //! An entry stays only if it changes the end state of a brand-new database, or if it can still be
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
-//! `24`/`26` always stay and of the upgrade half only `79`–`85` and `87`–`99`.
+//! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`99`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -30,6 +30,9 @@
 //! - `24`–`78` — recorded by 0.10.0 (0.10.1–0.10.3 shipped the same catalog); `79` — added by
 //!   0.10.4; `80`, `81` — added by 0.10.5; `82`–`85` — recorded by 0.11.0–0.11.2, added after the
 //!   `0.10.6` tag, which released nothing; `87` — the `pause_notices` table, recorded by 0.11.3.
+//! - `84` — retired: the `send` chain's nullable `jobs.chain` and `session_metadata.chain`
+//!   columns, read by nothing; a store that applied it keeps them, and the baseline never declares
+//!   them.
 //! - `86` — retired: the `send_outcomes` table, shipped in 0.11.2, so a store that applied it may
 //!   hold a receipt written on that build. **Never reuse this id**; entry `88` carries those rows
 //!   onto their `turn` records and drops the table.
@@ -38,9 +41,9 @@
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
 //! baseline); `69` — the seed that wrote `audio_transcription_use_local = "false"`, an orphan
-//! setting nothing reads, and every 0.10.x store recorded it; and `86` above. None is still needed
-//! on a supported store: a store a 0.10.0 release created is built by the baselines, and a store
-//! that ran the chain recorded whichever parts it ran.
+//! setting nothing reads, and every 0.10.x store recorded it; `84` and `86` above. None is still
+//! needed on a supported store: a store a 0.10.0 release created is built by the baselines, and a
+//! store that ran the chain recorded whichever parts it ran.
 //!
 //! Retired ids are retired, not recycled: the runner skips a recorded id, so a reused id would mean
 //! different things on different installations, and a brand-new database would execute it. A new id
@@ -518,9 +521,8 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_error_message ON tool_calls(error_mess
 CREATE INDEX IF NOT EXISTS idx_llm_requests_recorded_at ON llm_requests(recorded_at);
 CREATE INDEX IF NOT EXISTS idx_grep_telemetry_recorded_at ON grep_telemetry(recorded_at);
 -- ── Trace delivery position ────────────────────────────────────────────
--- Where delivery into the issues view has read the product's trace file to,
--- and whether the old panic file was imported. Its own table, so clearing
--- the issues view cannot move it (see [`TRACE_DELIVERY_TABLE`]).
+-- Where delivery into the issues view has read the product's trace file to.
+-- Its own table, so clearing the issues view cannot move it (see [`TRACE_DELIVERY_TABLE`]).
 CREATE TABLE IF NOT EXISTS trace_delivery (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -583,8 +585,8 @@ const PAUSE_NOTICES_TABLE: &str = "CREATE TABLE IF NOT EXISTS pause_notices (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id);";
 
 /// The delivery position for the trace file's panic and crash records: its own rows in the logs
-/// store, so clearing the issues view cannot move them. `key` is `position`, `anchor` (the file's
-/// head, so a rewrite is a reset) or `legacy_imported:<file>`.
+/// store, so clearing the issues view cannot move them. `key` is `position` or `anchor` (the
+/// file's head, so a rewrite is a reset).
 const TRACE_DELIVERY_TABLE: &str = "CREATE TABLE IF NOT EXISTS trace_delivery (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -616,14 +618,14 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
-/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`85` and `87`–`97`, the
-/// entries that can still be pending on a store that has run a 0.10.x build. `69` and `86` are
-/// retired and never reused; each entry's own doc says what it does.
+/// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and `87`–`99`, the
+/// entries that can still be pending on a store that has run a 0.10.x build. `69`, `84` and `86`
+/// are retired and never reused; each entry's own doc says what it does.
 ///
 /// - `24` builds the core schema and `26` the logs schema — strict no-ops on an existing store.
 /// - `79` creates `guest_reports`; `80` adds the conversation-pin columns; `81` deletes one stored
 ///   routing row; `82`/`83` overwrite the image/video model lists.
-/// - `84` adds the `send` chain's columns; `85` the `send` schema's.
+/// - `85` adds the `send` schema's columns.
 /// - `87` creates `pause_notices`; `88` adds the workspace profile's columns and the receipt's
 ///   `jobs.reason` / `jobs.chain_steps`, and drops `send_outcomes`.
 /// - `89` adds the custom-role snapshots; `90` creates `trace_delivery`; `91` adds
@@ -670,11 +672,6 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "83",
         target: TargetDb::Core,
         body: MigrationBody::Rust(set_media_model_lists),
-    },
-    Migration {
-        id: "84",
-        target: TargetDb::Core,
-        body: MigrationBody::Rust(add_chain_columns),
     },
     Migration {
         id: "85",
@@ -865,18 +862,6 @@ async fn add_column_if_missing(
             .with_context(|| format!("Failed to add {table}.{column}"))?;
     }
     Ok(())
-}
-
-fn add_chain_columns(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
-    Box::pin(run_add_chain_columns(conn))
-}
-
-/// Entry `84`: the nullable `jobs.chain` and `session_metadata.chain` columns — the remaining steps
-/// of a `send` chain, carried by the record a hop already has rather than a store of its own. A job
-/// with no chain behaves as before.
-async fn run_add_chain_columns(conn: &Connection) -> anyhow::Result<()> {
-    add_column_if_missing(conn, "jobs", "chain", "TEXT").await?;
-    add_column_if_missing(conn, "session_metadata", "chain", "TEXT").await
 }
 
 fn add_extract_columns(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -1985,7 +1970,6 @@ mod tests {
                 "caller_agent_id",
                 "exec_dir",
                 "custom_launch",
-                "chain",
                 "extract",
                 "round_profile",
                 "reason",
@@ -2055,7 +2039,6 @@ mod tests {
                 "custom_identifier",
                 "launch_stopped",
                 "reply_to",
-                "chain",
                 "context_block_len",
                 "user_activity",
                 "image_count",
@@ -2289,8 +2272,8 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89", "91", "92", "93",
-                "94", "95", "96", "97", "98", "99"
+                "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94",
+                "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \

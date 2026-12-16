@@ -583,8 +583,6 @@ pub(crate) struct TurnState {
 pub(crate) enum RunFailure {
     /// A genuine technical failure (the pipeline reset/discard path).
     Technical,
-    /// A cooperative stop (drain, shutdown, pause-freeze, deliberate cancel).
-    CooperativeStop,
 }
 
 pub struct Agent {
@@ -950,14 +948,6 @@ pub trait Tool: Send + Sync {
     /// acts through its channel says `false`, so arming it as a trigger is refused.
     fn runs_as_a_check(&self) -> bool {
         true
-    }
-
-    /// The call this tool reads, from any spelling it documents. The default resolves the action
-    /// envelope (`tools::flatten_action`); a tool whose dispatch reads beyond it overrides this, so
-    /// the arming check sees the call the tool sees. Until it does, it can under-refuse, never
-    /// refuse a call the tool would run.
-    fn normalized_arguments(&self, args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-        crate::tools::flatten_action(args)
     }
 
     /// The prefix wrapping a generated file path in the response, e.g. `"[IMAGE:"`; the full marker

@@ -496,7 +496,7 @@ fn resolved_schema<'a>(
 /// A field it does not declare, a `required` field that is missing, and a value of the wrong
 /// declared `type`: a call failing any of them can never run, which for a stored call is an
 /// automation that deletes itself on its first firing. The shape checked is the tool's own
-/// ([`crate::Tool::normalized_arguments`]), so it reads the very call the tool would dispatch; a
+/// ([`crate::tools::flatten_action`]), so it reads the very call the tool would dispatch; a
 /// multi-action envelope is resolved by the action the call names ([`resolved_schema`]). A `oneOf`
 /// of bare `required` lists means "exactly one of these sets per call" (`web_search` takes `query`
 /// or `expand`, never both).
@@ -516,9 +516,8 @@ pub(crate) fn refuse_unusable_arguments(
     {
         anyhow::bail!("unknown action '{action}' — {hint}");
     }
-    let args = tool
-        .normalized_arguments(args)
-        .map_err(|error| anyhow::anyhow!("{error} — {hint}"))?;
+    let args =
+        crate::tools::flatten_action(args).map_err(|error| anyhow::anyhow!("{error} — {hint}"))?;
     check_arguments(&schema, &args, hint, true)
 }
 

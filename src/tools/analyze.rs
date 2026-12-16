@@ -300,12 +300,14 @@ async fn spawn_round(
 /// an earlier resume; only ever entered as one.
 pub(crate) async fn run_analyze_with_job(
     ws: &Workspace,
-    message: &str,
     job_id: &str,
-) -> anyhow::Result<crate::tools::SyncCoreOutcome> {
+    caller_role: crate::Role,
+    caller: Box<crate::jobs::JobCaller>,
+) -> anyhow::Result<crate::tools::SyncOutcome> {
+    let message = caller.task.as_str();
     let deadline = std::time::Instant::now() + round_timeout();
     if crate::stop::cancelled(job_id) {
-        return Ok(crate::tools::SyncCoreOutcome::Cancelled);
+        return Ok(crate::tools::SyncOutcome::Gone);
     }
 
     // Reuse the stored roster — regenerating ids would conflict with the PK.
@@ -333,7 +335,7 @@ pub(crate) async fn run_analyze_with_job(
     // Cancelled as a group while the analysts ran: their runs already carry the stopped outcome, so
     // no checkpoint, extraction or consolidation.
     if crate::stop::cancelled(job_id) {
-        return Ok(crate::tools::SyncCoreOutcome::Cancelled);
+        return Ok(crate::tools::SyncOutcome::Gone);
     }
 
     let mut runs: Vec<AnalyzeRun> = Vec::with_capacity(slots.len());
@@ -388,15 +390,19 @@ pub(crate) async fn run_analyze_with_job(
     // Drain cut the round mid-flight: skip the consolidate call — the checkpointed outcomes serve
     // the next resume.
     if crate::shutdown::aborting() {
-        return Ok(crate::tools::SyncCoreOutcome::DrainCut);
+        tracing::info!(
+            job = %job_id,
+            "Analyze resume drain-cut — outcome checkpointed, job stays for next boot",
+        );
+        return Ok(crate::tools::SyncOutcome::DrainCut);
     }
 
     // Consolidation owns the round's last model calls, so a cancel inside it stops the round.
     Ok(
         match consolidate_analyst_runs(ws, message, runs, deadline, job_id).await {
-            Ok(Some(text)) => crate::tools::SyncCoreOutcome::Terminal(Ok(text)),
-            Ok(None) => crate::tools::SyncCoreOutcome::Cancelled,
-            Err(e) => crate::tools::SyncCoreOutcome::Terminal(Err(e)),
+            Ok(Some(text)) => crate::tools::SyncOutcome::Terminal(caller_role, caller, Ok(text)),
+            Ok(None) => crate::tools::SyncOutcome::Gone,
+            Err(e) => crate::tools::SyncOutcome::Terminal(caller_role, caller, Err(e)),
         },
     )
 }
@@ -2883,7 +2889,7 @@ mod tests {
         let outcome = crate::tools::resume_analyze_sync_core(&ws, job_id)
             .await
             .unwrap();
-        let crate::jobs::SyncResumeOutcome::Terminal(_, _, result) = outcome else {
+        let crate::tools::SyncOutcome::Terminal(_, _, result) = outcome else {
             panic!("expected a terminal resume outcome");
         };
         let text = result.expect("resumed analyze result");

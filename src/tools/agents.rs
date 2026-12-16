@@ -526,11 +526,7 @@ impl AgentsTool {
     /// Resolve an address a call names — a live agent id, a branch name, a custom role name — to the
     /// conversation's agent id. A job id is read before this is asked, so it is not an address here.
     async fn resolve_agent(&self, args: &Value) -> Result<Option<String>> {
-        let Some(spelled) = get_opt_str(args, "agent")
-            .or_else(|| get_opt_str(args, "branch"))
-            .map(str::trim)
-            .filter(|spelled| !spelled.is_empty())
-        else {
+        let Some(spelled) = Self::named_spelling(args) else {
             return Ok(None);
         };
         if AGENT_REGISTRY.list().iter().any(|h| h.agent_id == spelled) {
@@ -583,12 +579,16 @@ impl AgentsTool {
         Ok(exists.then(|| spelled.to_string()))
     }
 
-    /// The spelling an address call names, if it names one.
-    fn named_spelling(args: &Value) -> Option<&str> {
-        get_opt_str(args, "agent")
-            .or_else(|| get_opt_str(args, "branch"))
+    /// The first present spelling among `keys`, trimmed and non-empty.
+    fn spelling<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+        keys.iter()
+            .find_map(|key| get_opt_str(args, key))
             .map(str::trim)
             .filter(|spelled| !spelled.is_empty())
+    }
+    /// The spelling an address call names, if it names one.
+    fn named_spelling(args: &Value) -> Option<&str> {
+        Self::spelling(args, &["agent", "branch"])
     }
 
     /// Resolve an address this holder may act on, refusing a misspelling or another holder's work.
@@ -1061,14 +1061,12 @@ impl AgentsTool {
                 "`{agent_id}` is a cleanup pass; `stop` ends a branch, a research round or a \
                  dispatched job"
             ),
-            Some(
-                AgentAddress::AnalyzeVerifier { .. }
-                | AgentAddress::ResearchVerifier { .. }
-                | AgentAddress::ResearchOrchestrator { .. },
-            ) => format!(
-                "`{agent_id}` is a research round's own participant — the round is stopped by its \
+            Some(AgentAddress::AnalyzeVerifier { .. } | AgentAddress::ResearchVerifier { .. }) => {
+                format!(
+                    "`{agent_id}` is a research round's own participant — the round is stopped by its \
                  job id"
-            ),
+                )
+            }
             _ => format!(
                 "`{agent_id}` is a conversation of its own, not a branch, a research round or a \
                  dispatched job; `stop` ends only those"
@@ -1233,11 +1231,7 @@ impl AgentsTool {
             // Nothing resolved: a custom role that has never run is still a role, and the note
             // starts it; any other spelling is refused rather than started as a branch named after
             // a typo.
-            let spelled = get_opt_str(args, "agent")
-                .or_else(|| get_opt_str(args, "branch"))
-                .or_else(|| get_opt_str(args, "name"))
-                .map(str::trim)
-                .filter(|spelled| !spelled.is_empty());
+            let spelled = Self::spelling(args, &["agent", "branch", "name"]);
             let Some(spelled) = spelled else {
                 anyhow::bail!(
                     "usage: `message` needs `agent` (a branch name or agent id) or `name` (a \
@@ -1436,6 +1430,31 @@ fn send_argument_description(send: &SendTool, arg: Argument) -> Option<String> {
     Some(parts.join("; "))
 }
 
+const PLACE_LEAD: &str = "The folder the work runs in: ";
+const PLACE_RESEARCH: &str =
+    "for `research`, where the round runs (`quick` only — a `deep` round refuses `place`). ";
+const PLACE_MANAGED: &str =
+    "A managed workspace is entered from outside its pipeline only through its Manager";
+const PLACE_REFERENCE: &str = "The `agents` reference on `place` has ";
+
+/// The `place` argument's description, shared by the dispatch and research schemas: only the
+/// clauses naming each addressee differ.
+fn place_description(dispatch: bool) -> String {
+    if dispatch {
+        format!(
+            "{PLACE_LEAD}for `dispatch`, where the addressee works (for `manager`, the managed \
+             workspace); {PLACE_RESEARCH}{PLACE_MANAGED}: a worker, custom role or research round \
+             pointed at one is refused, while a pipeline stage's own dispatch or quick research may \
+             use its own. Omit to use your own workspace. {PLACE_REFERENCE}each addressee's rules."
+        )
+    } else {
+        format!(
+            "{PLACE_LEAD}{PLACE_RESEARCH}{PLACE_MANAGED}; a pipeline stage's own quick research \
+             may use its own. Omit to run in your own workspace. {PLACE_REFERENCE}the exact rules."
+        )
+    }
+}
+
 #[async_trait]
 impl Tool for AgentsTool {
     fn name(&self) -> &'static str {
@@ -1536,9 +1555,7 @@ impl Tool for AgentsTool {
             );
             for arg in Argument::ALL {
                 let description = if arg == Argument::Place {
-                    send.declares(arg).then(|| {
-                        "The folder the work runs in: for `dispatch`, where the addressee works (for `manager`, the managed workspace); for `research`, where the round runs (`quick` only — a `deep` round refuses `place`). A managed workspace is entered from outside its pipeline only through its Manager: a worker, custom role or research round pointed at one is refused, while a pipeline stage's own dispatch or quick research may use its own. Omit to use your own workspace. The `agents` reference on `place` has each addressee's rules.".to_string()
-                    })
+                    send.declares(arg).then(|| place_description(true))
                 } else {
                     send_argument_description(send, arg)
                 };
@@ -1584,7 +1601,7 @@ impl Tool for AgentsTool {
                 properties.entry("place".to_string()).or_insert_with(|| {
                     json!({
                         "type": "string",
-                        "description": "The folder the work runs in: for `research`, where the round runs (`quick` only — a `deep` round refuses `place`). A managed workspace is entered from outside its pipeline only through its Manager; a pipeline stage's own quick research may use its own. Omit to run in your own workspace. The `agents` reference on `place` has the exact rules."
+                        "description": place_description(false),
                     })
                 });
             }
