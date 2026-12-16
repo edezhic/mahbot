@@ -21,7 +21,7 @@ The command line refuses an argument the chosen address does not take; a tool ca
 - `worker_branch` — a worker conversation continued on `branch`, run as a normal worker; naming it again restores its history. Its report returns to the conversation that asked, as a `<worker-report>`.
 - `manager` — an internal message to the Manager of one managed workspace. The Manager sees it wrapped in an `<assistant-message from="<user>">` envelope naming the caller's user; users never see it. Its answer arrives as a `<manager-message>` naming its workspace.
 - `role` — starts an administrator-defined custom role. Its answer arrives as a `<custom-role-message>` naming the role, its branch when it has one, and the folder it ran in.
-- `guest` — another account's own assistant runs the message as that account, in its personal workspace. The recipient sees an `<owner-assistant-message one-way="no reply goes back through it">` envelope. Nothing — no answer, no notice, no failure — comes back.
+- `guest` — another account's own assistant runs the message as that account, in its personal workspace. The recipient sees an `<owner-assistant-message from="...">` envelope whose `from` names the sender — `the owner's assistant` or `the mahbot command line`. Nothing — no answer, no notice, no failure — comes back.
 
 ## Dispatch
 

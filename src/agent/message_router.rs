@@ -583,8 +583,8 @@ pub(crate) async fn route_agent_message_to_manager(
     hand_over_with_launch(launch, job, target, "agent message").await
 }
 
-/// Hand one message from the owner's Assistant to a guest's own Assistant, one-way: the job runs AS
-/// the guest, so it gets the guest's toolset, conversation and channels.
+/// Hand one message to a guest's own Assistant, one-way: the job runs AS the guest, so it gets the
+/// guest's toolset, conversation and channels.
 pub(crate) async fn route_guest_message(
     content: String,
     guest_name: &str,

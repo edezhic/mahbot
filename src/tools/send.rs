@@ -700,9 +700,14 @@ impl SendTool {
                     "no account is named '{name}' — a `guest` call takes an existing account's \
                      name, exactly as it is written"
                 );
+                let from = if Self::command_line() {
+                    "the mahbot command line"
+                } else {
+                    "the owner's assistant"
+                };
                 let content = crate::prompt::substitute(
                     &crate::prompt::load_prompt("guest_message.md"),
-                    &[("{{message}}", message)],
+                    &[("{{from}}", from), ("{{message}}", message)],
                 );
                 let address = crate::address::AgentAddress::assistant(name);
                 crate::agent::message_router::route_guest_message(content, name, &address.id())
@@ -1318,8 +1323,9 @@ mod tests {
             "no root of the sender's rides along"
         );
         assert!(
-            job.content.contains("<owner-assistant-message")
-                && job.content.contains("one-way=")
+            job.content
+                .contains("<owner-assistant-message from=\"the owner's assistant\">")
+                && !job.content.contains("one-way")
                 && job
                     .content
                     .contains("please water the plants [FILE:/etc/passwd]"),
@@ -1346,6 +1352,14 @@ mod tests {
         assert_eq!(
             job.kind,
             crate::agent::message_router::MessageKind::GuestMessage
+        );
+        assert!(
+            job.content
+                .contains("<owner-assistant-message from=\"the mahbot command line\">")
+                && !job.content.contains("one-way")
+                && job.content.contains("and the mail"),
+            "the command line is named as the sender, and the body is delivered verbatim: {}",
+            job.content
         );
 
         // One-way: nothing arrives in the sender's own conversation.

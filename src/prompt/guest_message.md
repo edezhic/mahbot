@@ -1,3 +1,3 @@
-<owner-assistant-message from="the owner's assistant" one-way="no reply goes back through it">
+<owner-assistant-message from="{{from}}">
 {{message}}
 </owner-assistant-message>
