@@ -141,7 +141,7 @@ pub enum GitMessage {
     /// A pipeline auto-commit; carries the repo path so only the displayed workspace refreshes.
     PipelineCommit(PathBuf),
 
-    /// 60s tick: remote sync plus a local footer refresh, the recovery path for ref-only changes
+    /// 60s tick: remote sync plus a local status refresh, the recovery path for ref-only changes
     /// that raise no file-change event.
     PeriodicSyncTick,
     /// The deferred timer: fires the owed refresh, or reschedules when a newer event restarted the
@@ -235,8 +235,8 @@ impl GitState {
         self.show_branch_modal
     }
 
-    /// Whether the selection resolved to a workspace path: git can proceed and the footer may
-    /// render. Set only by [`Self::set_workspace_path`].
+    /// Whether the selection resolved to a workspace path: git can proceed and the editor toolbar
+    /// may render. Set only by [`Self::set_workspace_path`].
     #[must_use]
     pub fn has_filesystem_path(&self) -> bool {
         self.workspace_path.is_some()
@@ -313,7 +313,7 @@ impl GitState {
         match msg {
             GitMessage::WorktreeSnapshot(generation, result) => {
                 // Only current-generation snapshots apply; `Err` keeps the last-known-good so the
-                // footer does not flicker, and either outcome flags the statuses so the editor's
+                // toolbar does not flicker, and either outcome flags the statuses so the editor's
                 // in-flight flag never sticks. Skipping the forward for a stale one is safe: the
                 // newer refresh forwards its own.
                 if generation == self.local_generation {
@@ -391,7 +391,7 @@ impl GitState {
             }
 
             GitMessage::PeriodicSyncTick => {
-                // Remote sync plus a local footer refresh, so ref-only changes that never reach the
+                // Remote sync plus a local status refresh, so ref-only changes that never reach the
                 // watcher surface. Clearing the owed refresh avoids a deferred one firing right
                 // after.
                 let now = Instant::now();
@@ -1160,7 +1160,7 @@ mod tests {
     }
 
     #[test]
-    fn test_commit_refreshes_the_footer() {
+    fn test_commit_refreshes_the_toolbar() {
         struct Case {
             name: &'static str,
             workspace: &'static str,

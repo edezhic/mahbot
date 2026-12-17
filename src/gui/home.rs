@@ -1,4 +1,4 @@
-//! Home page — native GUI chat with the Assistant in the admin's personal workspace. The footer
+//! Home page — native GUI chat with the Assistant in the admin's personal workspace. The
 //! workspace picker selects where the work that follows runs — never the conversation.
 
 use crate::ChatDirection;
@@ -11,7 +11,9 @@ use crate::util::normalize_reply_text;
 use chrono::{DateTime, Utc};
 use futures_util::SinkExt;
 use iced::widget::rule;
-use iced::widget::{Column, Id, Space, button, column, container, row, scrollable, text, tooltip};
+use iced::widget::{
+    Column, Id, Space, button, column, container, mouse_area, row, scrollable, text, tooltip,
+};
 use iced::{Alignment, Element, Length, Task};
 use iced_fonts::lucide;
 use std::collections::HashSet;
@@ -345,6 +347,10 @@ pub enum HomeMessage {
     /// once the transcript joins it.
     VoiceRecording(RecordingEvent),
     OnboardingKickoffDone,
+    /// The chat's empty background was pressed: drag the window where the title bar is hidden.
+    DragWindow,
+    /// A message bubble swallowed a press so the drag surface beneath it does not start a drag.
+    Noop,
 }
 
 pub struct HomeState {
@@ -419,6 +425,19 @@ fn compose_content(voice: Option<&str>, markers: &str, text: &str) -> String {
 /// accidentally the clock's.
 fn instant(timestamp: Option<&str>) -> Option<DateTime<Utc>> {
     timestamp.and_then(|ts| crate::db::parse_utc_timestamp(ts).ok())
+}
+
+/// The chat's empty background drags the window where the title bar is hidden; on a platform
+/// with a title bar the element passes through unchanged.
+fn drag_surface(element: Element<'_, HomeMessage>) -> Element<'_, HomeMessage> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        mouse_area(element).on_press(HomeMessage::DragWindow).into()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        element
+    }
 }
 
 impl HomeState {
@@ -859,6 +878,8 @@ impl HomeState {
                             },
                         ));
                     }
+                    let bubble_region: Element<'_, HomeMessage> =
+                        mouse_area(bubble_region).on_press(HomeMessage::Noop).into();
                     let bubble: Element<'_, HomeMessage> =
                         ContextMenu::new(bubble_region, menu_items).into();
 
@@ -880,12 +901,16 @@ impl HomeState {
                     _ => ".",
                 };
                 let typing_dots = text(dots).size(20).color(theme::TEXT_MUTED);
-                let typing_bubble = container(typing_dots)
+                let typing_bubble: Element<'_, HomeMessage> = container(typing_dots)
                     .padding(theme::PAD_10)
                     .style(theme::bubble_style(theme::BG_SURFACE, None))
-                    .width(Length::FillPortion(3));
+                    .width(Length::FillPortion(3))
+                    .into();
 
-                children.push(align_bubble(typing_bubble, BubbleSide::Right));
+                children.push(align_bubble(
+                    mouse_area(typing_bubble).on_press(HomeMessage::Noop),
+                    BubbleSide::Right,
+                ));
             }
 
             // A failed read must not leave the transcript looking current: the failure stays above
@@ -907,6 +932,7 @@ impl HomeState {
                 HomeMessage::ScrollChanged,
             ))
         };
+        let chat_area = drag_surface(chat_area);
 
         let voice_status = crate::audio::voice::get_status();
         let recording = matches!(self.voice_message, Some(VoiceMessage::Recording));
@@ -1368,7 +1394,9 @@ impl HomeState {
                 Task::none()
             }
             HomeMessage::VoiceRecording(event) => self.voice_recording(event),
-            HomeMessage::OnboardingKickoffDone => Task::none(),
+            HomeMessage::OnboardingKickoffDone | HomeMessage::DragWindow | HomeMessage::Noop => {
+                Task::none()
+            }
         }
     }
 

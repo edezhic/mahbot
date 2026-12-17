@@ -52,9 +52,7 @@ use crate::logs::LogStore;
 use crate::pipeline::board::Ticket;
 
 use iced::keyboard;
-use iced::widget::{
-    Column, Row, Space, column, container, image, pick_list, row, rule, text, tooltip,
-};
+use iced::widget::{Column, Row, Space, column, container, image, pick_list, row, text, tooltip};
 // The window-dragging area, where the title bar is hidden.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use iced::widget::mouse_area;
@@ -94,15 +92,7 @@ const WINDOW_CONTROL_WIDTH: f32 = WINDOW_CONTROL_HEIGHT * 4.0 / 3.0;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const WINDOW_CONTROL_PADDING: f32 = theme::WINDOW_CORNER_RADIUS + theme::PAD_2;
 
-/// The footer bar's fixed height in px; the toast stack clears it.
-const FOOTER_HEIGHT: f32 = 42.0;
-
-/// The footer's gaps and side padding, shared by its measurement and its layout.
-const FOOTER_ENTRY_GAP: f32 = theme::SPACE_6;
-const FOOTER_AGENT_GAP: f32 = theme::SPACE_12;
-const FOOTER_SIDE_PADDING: f32 = theme::PAD_18;
-
-/// The git diff-stats text size, which the width plan measures at.
+/// The git diff-stats text size.
 const GIT_STATS_TEXT_SIZE: f32 = 15.0;
 
 /// How Home's chat and ticket column split the content area.
@@ -164,7 +154,7 @@ pub enum Page {
     Sessions,
     Logs,
     Editor,
-    /// Reached from the footer's own entry.
+    /// Reached from the floating corner group's Settings entry.
     Settings,
     Automations,
     /// Live view of running agents and in-flight non-agent LLM work.
@@ -339,8 +329,7 @@ pub enum Message {
     ConfirmUpdate,
     CancelUpdate,
     UpdateResult(Result<String, String>),
-    Toggle(ToggleKind),
-    /// Footer workspace picker: switch the admin's workspace (managed workspaces only).
+    /// Workspace picker: switch the admin's workspace (managed workspaces only).
     WorkspacePick(String),
     /// A per-workspace toggle write's result: (kind, result, name, intended state).
     ToggleResult(ToggleKind, Result<(), String>, String, bool),
@@ -426,7 +415,7 @@ impl Message {
     /// Whether this message comes from a surface the provider picker covers: it is dropped while
     /// the picker is up, while results still fill the hidden pages.
     ///
-    /// Obligation: every new footer, dialog or shortcut message belongs here — a blacklist, since a
+    /// Obligation: every new chrome, dialog or shortcut message belongs here — a blacklist, since a
     /// page namespace carries both actions and results. The picker drops its own subscriptions
     /// already, so this is the backstop for a task created before it opened.
     fn is_covered_by_picker(&self) -> bool {
@@ -439,7 +428,7 @@ impl Message {
                 | Message::OpenEditor
                 | Message::OpenAutomations
                 | Message::EscapePressed
-                | Message::Toggle(_)
+                | Message::Settings(settings::SettingsMessage::ToggleWorkspaceState(..))
                 | Message::WorkspacePick(_)
                 | Message::UpdateBot
                 | Message::ConfirmUpdate
@@ -848,12 +837,6 @@ impl Dashboard {
         tasks
     }
 
-    fn selected_workspace_info(&self) -> Option<&Workspace> {
-        self.selected_workspace_name
-            .as_ref()
-            .and_then(|name| self.workspaces.get(name))
-    }
-
     /// The resolved selection: a managed workspace in the map with a non-empty path.
     fn resolved_workspace(&self) -> Option<(&str, &str)> {
         let name = self.selected_workspace_name.as_deref()?;
@@ -867,16 +850,6 @@ impl Dashboard {
     /// Whether `page` is offered: the editor needs a resolved workspace.
     fn page_available(&self, page: Page) -> bool {
         !matches!(page, Page::Editor) || self.resolved_workspace().is_some()
-    }
-
-    /// Whether the selected workspace's pipeline is paused (a strict freeze until resume).
-    fn paused(&self) -> bool {
-        self.selected_workspace_info().is_some_and(|w| w.paused)
-    }
-
-    fn maintenance_enabled(&self) -> bool {
-        self.selected_workspace_info()
-            .is_some_and(|w| w.maintenance_enabled)
     }
 
     pub const fn theme(&self) -> iced::Theme {
@@ -1116,20 +1089,12 @@ impl Dashboard {
         self.settings_state.workspaces_state.workspaces = list;
     }
 
-    /// Toggle the resolved project's pause or maintainer switch, writing the resolved name only.
-    fn toggle_workspace_state(&mut self, kind: ToggleKind) -> Task<Message> {
-        let Some(ws_name) = self.resolved_workspace().map(|(name, _)| name.to_string()) else {
-            return Task::none();
-        };
-        let current_state = match kind {
-            ToggleKind::Pause => self.paused(),
-            ToggleKind::Maintenance => self.maintenance_enabled(),
-        };
-        let new_state = !current_state;
-        let ws_name_clone = ws_name.clone();
+    /// Persist `state` on the named workspace's pause or maintainer switch.
+    fn set_workspace_state(kind: ToggleKind, ws_name: &str, state: bool) -> Task<Message> {
+        let ws_name = ws_name.to_string();
         Task::perform(
-            kind.persist_to_store(ws_name_clone, new_state),
-            move |result| Message::ToggleResult(kind, result, ws_name, new_state),
+            kind.persist_to_store(ws_name.clone(), state),
+            move |result| Message::ToggleResult(kind, result, ws_name, state),
         )
     }
 
@@ -1229,6 +1194,9 @@ impl Dashboard {
     }
 
     fn process_settings_message(&mut self, msg: settings::SettingsMessage) -> Task<Message> {
+        if let settings::SettingsMessage::ToggleWorkspaceState(kind, workspace, state) = &msg {
+            return Self::set_workspace_state(*kind, workspace, *state);
+        }
         // A Settings-side mutation activates at most one project: an add the new workspace, a
         // delete the admin's relocated selection.
         let mut activation = None;
@@ -1605,6 +1573,8 @@ impl Dashboard {
                     Task::none()
                 }
             }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            Message::Home(home::HomeMessage::DragWindow) => drag_window(),
             Message::Home(msg) => self.home_state.update(msg).map(Message::Home),
             Message::Logs(msg) => self
                 .logs_state
@@ -1659,7 +1629,7 @@ impl Dashboard {
             }
             Message::DiffModal(msg) => {
                 // A manual commit is a ref-only change the watcher never reports, so refresh the
-                // git footer.
+                // git toolbar.
                 let commit_succeeded = matches!(&msg, diff::DiffMessage::CommitResult(Ok(_)));
                 // `Message::DiffModal` belongs to the picked view, `Message::ForeignDiff` to the
                 // other, so neither receives the other's messages.
@@ -1800,7 +1770,6 @@ impl Dashboard {
                 }
                 Task::none()
             }
-            Message::Toggle(kind) => self.toggle_workspace_state(kind),
             Message::ToggleResult(kind, result, ws_name, intended_state) => {
                 self.finish_toggle(kind, result, &ws_name, intended_state)
             }
@@ -1975,8 +1944,8 @@ impl Dashboard {
         propagate
     }
 
-    /// The one workspace-switch path, shared by the footer picker and the Settings add form: the
-    /// in-memory selection plus the write.
+    /// The one workspace-switch path, shared by the editor toolbar's workspace picker and the
+    /// Settings add form: the in-memory selection plus the write.
     fn switch_workspace(
         &mut self,
         name: &str,
@@ -2050,8 +2019,8 @@ impl Dashboard {
         Task::batch([home_task, surfaces])
     }
 
-    /// Push the resolved workspace to the editor, footer git status and change/diff view, leaving a
-    /// page that stops resolving. The editor keeps its tabs and is only pushed a real resolution;
+    /// Push the resolved workspace to the editor, its toolbar's git status and change/diff view,
+    /// leaving a page that stops resolving. The editor keeps its tabs and is only pushed a real resolution;
     /// the other two hold derived state and are cleared.
     fn sync_workspace_surfaces(&mut self) -> Task<Message> {
         let resolved = self
@@ -2274,8 +2243,7 @@ impl Dashboard {
             Page::Automations => self.automations_state.view().map(Message::Automations),
             Page::Editor => self
                 .editor_state
-                .view(self.overlay_modal_open())
-                .map(Message::Editor),
+                .view(self.overlay_modal_open(), self.editor_toolbar()),
             Page::Settings => self
                 .settings_state
                 .view(self.workspaces_error.as_deref())
@@ -2287,11 +2255,6 @@ impl Dashboard {
                 &self.running_jobs,
             ),
         };
-
-        let body: Element<'_, Message> = column![content, self.footer_bar()]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
 
         // Keep the Stack widget type stable across toast transitions: a type tag change makes Iced
         // destroy the whole widget tree.
@@ -2324,8 +2287,7 @@ impl Dashboard {
                 .width(Length::Fill)
                 .align_x(Alignment::Center)
                 .padding(iced::Padding {
-                    // Clears the footer bar, which is always there.
-                    bottom: FOOTER_HEIGHT + theme::SPACE_2,
+                    bottom: theme::SPACE_2,
                     ..Default::default()
                 })
                 .align_bottom(Length::Fill)
@@ -2355,12 +2317,15 @@ impl Dashboard {
 
         let update_overlay: Element<'_, Message> = self.render_update_confirm();
 
-        let mut window =
-            iced::widget::stack![body, diff_overlay, branch_overlay, update_overlay, overlay];
-        // The corner control is the window's last layer, floating over the page.
-        if let Some(corner) = Self::floating_corner_control(self.page) {
-            window = window.push(corner);
-        }
+        let mut window = iced::widget::stack![
+            content,
+            diff_overlay,
+            branch_overlay,
+            update_overlay,
+            overlay
+        ];
+        // The corner group is the window's last layer, floating over the page.
+        window = window.push(self.floating_corner_group());
         window.into()
     }
 }
@@ -2659,7 +2624,7 @@ impl Dashboard {
                 }
                 _ => iced::Subscription::none(),
             },
-            // Local git footer refresh, event-driven, when workspace files change.
+            // Local git toolbar refresh, event-driven, when workspace files change.
             iced::Subscription::run(git_file_changes_subscription),
             // Pipeline auto-commits are ref-only changes the watcher misses.
             iced::Subscription::run(git_commit_subscription),
@@ -2919,106 +2884,9 @@ pub(crate) enum WindowAction {
     Close,
 }
 
-/// One footer entry: the element it draws and the width it takes; iced measures nothing for us.
-struct FooterEntry<'a> {
-    width: f32,
-    element: Element<'a, Message>,
-}
-
-/// The footer's entries at one render, in the order [`footer_plan`] gives them up.
-struct FooterParts<'a> {
-    /// The entries that are never dropped: Settings, the update entry, and the failure pill.
-    head: Vec<FooterEntry<'a>>,
-    /// The workspace picker's own width, or `None` when there is no picker.
-    picker: Option<f32>,
-    /// The pipeline's two switches: kept while space allows.
-    toggles: Vec<FooterEntry<'a>>,
-    /// The git block: the first to give way.
-    git: Option<FooterEntry<'a>>,
-    /// The voice status: gives way with the git block.
-    voice: Option<FooterEntry<'a>>,
-    /// The running-role badges: never dropped.
-    agents: Vec<FooterEntry<'a>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct FooterPlan {
-    /// The workspace picker's control width, shortened only when nothing else is left to give.
-    picker: Option<f32>,
-    toggles: bool,
-    git: bool,
-    voice: bool,
-}
-
-impl FooterParts<'_> {
-    /// The footer's width under `plan`: side padding, the entries it keeps and their spacings.
-    fn width(&self, plan: &FooterPlan) -> f32 {
-        let mut left: Vec<f32> = self.head.iter().map(|entry| entry.width).collect();
-        if let Some(picker) = plan.picker {
-            left.push(picker);
-        }
-        if plan.toggles {
-            left.extend(self.toggles.iter().map(|entry| entry.width));
-        }
-        if plan.git {
-            left.extend(self.git.iter().map(|entry| entry.width));
-        }
-        let voice: f32 = if plan.voice {
-            self.voice.iter().map(|entry| entry.width).sum()
-        } else {
-            0.0
-        };
-        FOOTER_SIDE_PADDING * 2.0
-            + widgets::row_width(left, FOOTER_ENTRY_GAP)
-            + voice
-            + widgets::row_width(
-                self.agents.iter().map(|entry| entry.width),
-                FOOTER_AGENT_GAP,
-            )
-    }
-}
-
-/// What the footer draws at `width` px, giving way in order: the git block and voice status, then
-/// the pipeline switches, then the picker's own label. The protected entries are never dropped.
-fn footer_plan(parts: &FooterParts<'_>, width: f32) -> FooterPlan {
-    let mut plan = FooterPlan {
-        picker: parts.picker,
-        toggles: !parts.toggles.is_empty(),
-        git: parts.git.is_some(),
-        voice: parts.voice.is_some(),
-    };
-    if parts.width(&plan) <= width {
-        return plan;
-    }
-    plan.git = false;
-    if parts.width(&plan) <= width {
-        return plan;
-    }
-    plan.voice = false;
-    if parts.width(&plan) <= width {
-        return plan;
-    }
-    plan.toggles = false;
-    if parts.width(&plan) <= width {
-        return plan;
-    }
-    // Nothing else is left to give: the picker takes what the protected entries leave, the gap
-    // before it included.
-    let rest = parts.width(&FooterPlan {
-        picker: Some(0.0),
-        ..plan
-    });
-    let available = (width - rest).max(0.0);
-    // The picker never disappears: below its minimum footprint it keeps it and shortens the label.
-    plan.picker = plan
-        .picker
-        .map(|natural| natural.min(available.max(WORKSPACE_PICKER_WIDTH)));
-    plan
-}
-
 impl Dashboard {
-    /// A view with no footer — the splash, a failed boot, the provider picker — with the window's
-    /// chrome above it.
+    /// A bare view — the splash, a failed boot, the provider picker — with the window's chrome
+    /// above it.
     fn window_chrome(view: Element<'_, Message>, draggable: bool) -> Element<'_, Message> {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -3038,23 +2906,43 @@ impl Dashboard {
         }
     }
 
-    /// The control floating in the window's top-left corner: the back button on every page but the
-    /// chat, the hide control on it.
-    #[cfg_attr(
-        any(target_os = "macos", target_os = "windows"),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "the chat has a hide control wherever the platform has one"
-        )
-    )]
-    fn floating_corner_control(page: Page) -> Option<Element<'static, Message>> {
-        if page != Page::Home {
-            return Some(Self::floating_back_control());
+    /// The floating group in the window's top-left corner: the hide control on the chat where the
+    /// title bar is hidden, the back button on every other page, then Settings, the update entry,
+    /// the running-agent badges and the voice status. Where the platform has no title bar, the
+    /// group's empty space and gaps drag the window; its entries claim their own presses.
+    fn floating_corner_group(&self) -> Element<'_, Message> {
+        let mut entries: Vec<Element<'_, Message>> = Vec::new();
+        match self.page {
+            Page::Home => {
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                entries.push(Self::floating_window_control());
+            }
+            _ => entries.push(Self::floating_back_control()),
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        return None;
+        entries.push(self.settings_entry());
+        if let Some(update) = Self::update_entry() {
+            entries.push(update);
+        }
+        entries.extend(Self::agent_entries());
+        if let Some(voice) = Self::voice_entry() {
+            entries.push(voice);
+        }
+        let group = container(
+            Row::with_children(entries)
+                .spacing(theme::SPACE_2)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Shrink)
+        .height(Length::Fixed(WINDOW_CONTROL_HEIGHT))
+        .align_y(Alignment::Center)
+        .padding(iced::Padding::default().right(theme::PAD_6))
+        .style(theme::window_control_surface);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        Some(Self::floating_window_control())
+        return mouse_area(group)
+            .on_press(Message::WindowAction(WindowAction::Drag))
+            .into();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        group.into()
     }
 
     /// The window's hide control, over the chat's top-left corner where the title bar is hidden:
@@ -3124,59 +3012,30 @@ impl Dashboard {
         .into()
     }
 
-    fn footer_toggle_entries(&self) -> Vec<FooterEntry<'static>> {
-        if self.resolved_workspace().is_none() {
-            return Vec::new();
+    /// The editor's toolbar, above the file tree: the workspace picker and, when a workspace path
+    /// resolves, the git branch, sync and diff-stats controls. The picker is always drawn, even
+    /// with no options, and capped to the tree panel's minimum width so a long name cannot widen
+    /// the left column.
+    fn editor_toolbar(&self) -> Element<'_, Message> {
+        let options = managed_workspace_options(&self.workspaces);
+        let max_width = widgets::TREE_MIN_WIDTH - 2.0 * theme::PAD_6;
+        let width = workspace_picker_width(&options).min(max_width);
+        let mut entries: Vec<Element<'_, Message>> =
+            vec![self.render_workspace_picker(&options, width)];
+        if self.git_state.has_filesystem_path() {
+            entries.extend(self.git_branch_entry());
+            entries.extend(self.git_sync_entry());
+            entries.extend(self.git_diff_stats_entry());
         }
-        let maintainer_enabled = self.maintenance_enabled();
-        let maintainer = Self::footer_entry(
-            theme::role_icon(&Role::Maintainer),
-            if maintainer_enabled {
-                theme::ACCENT
-            } else {
-                theme::TEXT_MUTED
-            },
-            if maintainer_enabled {
-                "stop maintenance"
-            } else {
-                "start maintenance"
-            },
-            Some(Message::Toggle(ToggleKind::Maintenance)),
-        );
-        let paused = self.paused();
-        let pause = Self::footer_entry(
-            if paused {
-                lucide::play::<iced::Theme, iced::Renderer>()
-            } else {
-                lucide::pause::<iced::Theme, iced::Renderer>()
-            },
-            if paused {
-                theme::ACCENT
-            } else {
-                theme::TEXT_MUTED
-            },
-            if paused {
-                "Resume pipeline"
-            } else {
-                "Pause pipeline"
-            },
-            Some(Message::Toggle(ToggleKind::Pause)),
-        );
-        vec![maintainer, pause]
+        Row::with_children(entries)
+            .spacing(theme::SPACE_6)
+            .align_y(Alignment::Center)
+            .wrap()
+            .into()
     }
 
-    /// The failure the footer picker shows in place of its dropdown: a failed read with nothing to
-    /// pick.
-    fn picker_failure<'a>(&'a self, options: &[widgets::PickOption]) -> Option<&'a str> {
-        if options.is_empty() {
-            self.workspaces_error.as_deref()
-        } else {
-            None
-        }
-    }
-
-    /// Footer workspace picker: managed workspaces only, persisted by [`Self::select_workspace`].
-    /// Offered even for a single workspace, since this is the only place one is chosen.
+    /// Workspace picker: managed workspaces only, persisted by [`Self::select_workspace`]. Offered
+    /// even for a single workspace, since this is the only place one is chosen.
     fn render_workspace_picker(
         &self,
         options: &[widgets::PickOption],
@@ -3246,33 +3105,30 @@ impl Dashboard {
         )
     }
 
-    fn footer_entry(
+    fn corner_entry(
         glyph: iced::widget::Text<'static, iced::Theme, iced::Renderer>,
         color: iced::Color,
         label: impl Into<Cow<'static, str>>,
         on_press: Option<Message>,
-    ) -> FooterEntry<'static> {
-        FooterEntry {
-            width: theme::TEXT_24 + theme::PAD_3 * 2.0,
-            element: widgets::icon_tooltip_button(
-                glyph.size(theme::TEXT_24).color(color),
-                label,
-                on_press,
-                theme::PAD_3,
-                theme::button_text,
-                tooltip::Position::Top,
-            ),
-        }
+    ) -> Element<'static, Message> {
+        widgets::icon_tooltip_button(
+            glyph.size(theme::TEXT_24).color(color),
+            label,
+            on_press,
+            theme::PAD_3,
+            theme::button_text,
+            tooltip::Position::Bottom,
+        )
     }
 
     /// The Settings entry — the page's only way in — accent-coloured while it shows.
-    fn footer_settings_entry(&self) -> FooterEntry<'static> {
+    fn settings_entry(&self) -> Element<'static, Message> {
         let color = if self.page == Page::Settings {
             theme::ACCENT
         } else {
             theme::TEXT_MUTED
         };
-        Self::footer_entry(
+        Self::corner_entry(
             lucide::settings::<iced::Theme, iced::Renderer>(),
             color,
             "Settings",
@@ -3282,7 +3138,7 @@ impl Dashboard {
 
     /// The self-update entry: the refresh glyph, its tooltip and its press, or `None` when no
     /// update is offered; visibility comes from the shared cache, with no platform gate.
-    fn footer_update_entry() -> Option<FooterEntry<'static>> {
+    fn update_entry() -> Option<Element<'static, Message>> {
         let availability = crate::self_update::update_availability();
         // Shown while an update is in flight even if `available` was transiently clobbered, so
         // "Updating…" is never hidden mid-update.
@@ -3298,7 +3154,7 @@ impl Dashboard {
             };
             (theme::ACCENT, tooltip, Some(Message::UpdateBot))
         };
-        Some(Self::footer_entry(
+        Some(Self::corner_entry(
             lucide::refresh_cw::<iced::Theme, iced::Renderer>(),
             color,
             tooltip,
@@ -3306,24 +3162,9 @@ impl Dashboard {
         ))
     }
 
-    fn git_divider_entry() -> FooterEntry<'static> {
-        FooterEntry {
-            width: 1.0,
-            element: rule::vertical(1)
-                .style(|_: &iced::Theme| rule::Style {
-                    color: theme::TEXT_MUTED,
-                    radius: 0.0.into(),
-                    fill_mode: rule::FillMode::Padded(8),
-                    snap: true,
-                })
-                .into(),
-        }
-    }
-
-    fn git_branch_entry(&self) -> Option<FooterEntry<'_>> {
+    fn git_branch_entry(&self) -> Option<Element<'_, Message>> {
         let b = self.git_state.current_branch()?;
         let truncated = crate::util::truncate(b, 20);
-        let label_width = widgets::mono_text_width(truncated.chars().count(), theme::TEXT_16);
         let branch_content = row![
             lucide::git_branch::<iced::Theme, iced::Renderer>()
                 .size(theme::TEXT_24)
@@ -3332,41 +3173,33 @@ impl Dashboard {
         ]
         .spacing(theme::SPACE_6)
         .align_y(Alignment::Center);
-        Some(FooterEntry {
-            width: theme::TEXT_24 + theme::SPACE_6 + label_width + theme::PAD_3 * 2.0,
-            element: widgets::icon_tooltip_button(
-                branch_content,
-                "active branch",
-                Some(Message::Git(git::GitMessage::OpenModal)),
-                theme::PAD_3,
-                theme::button_text,
-                tooltip::Position::Top,
-            ),
-        })
+        Some(widgets::icon_tooltip_button(
+            branch_content,
+            "active branch",
+            Some(Message::Git(git::GitMessage::OpenModal)),
+            theme::PAD_3,
+            theme::button_text,
+            tooltip::Position::Top,
+        ))
     }
 
     fn sync_metric_entry(
         icon: iced::widget::text::Text<'_, iced::Theme, iced::Renderer>,
         count: usize,
-    ) -> FooterEntry<'_> {
+    ) -> Element<'_, Message> {
         let digits = count.to_string();
-        FooterEntry {
-            width: theme::TEXT_16
-                + theme::SPACE_2
-                + widgets::mono_text_width(digits.chars().count(), theme::TEXT_16),
-            element: Row::with_children(vec![
-                icon.size(theme::TEXT_16)
-                    .color(theme::TEXT_SECONDARY)
-                    .into(),
-                text(digits)
-                    .size(theme::TEXT_16)
-                    .color(theme::TEXT_SECONDARY)
-                    .into(),
-            ])
-            .spacing(theme::SPACE_2)
-            .align_y(Alignment::Center)
-            .into(),
-        }
+        Row::with_children(vec![
+            icon.size(theme::TEXT_16)
+                .color(theme::TEXT_SECONDARY)
+                .into(),
+            text(digits)
+                .size(theme::TEXT_16)
+                .color(theme::TEXT_SECONDARY)
+                .into(),
+        ])
+        .spacing(theme::SPACE_2)
+        .align_y(Alignment::Center)
+        .into()
     }
 
     /// The git sync control: the commits a push would carry (destination in the tooltip) and the
@@ -3374,7 +3207,7 @@ impl Dashboard {
     ///
     /// Shown whenever there is anything to push or pull, and whenever no remote can take the
     /// branch.
-    fn git_sync_entry(&self) -> Option<FooterEntry<'_>> {
+    fn git_sync_entry(&self) -> Option<Element<'_, Message>> {
         let state = self.git_state.remote_state()?;
         if !state.has_sync_work() {
             return None;
@@ -3384,33 +3217,24 @@ impl Dashboard {
             GitPushDestination::Target(target) if target.publishes()
         );
         let parts = Self::git_sync_parts(state, publish);
-        Some(FooterEntry {
-            width: widgets::row_width(parts.iter().map(|entry| entry.width), theme::SPACE_2)
-                + theme::PAD_3 * 2.0,
-            element: widgets::icon_tooltip_button(
-                Row::with_children(
-                    parts
-                        .into_iter()
-                        .map(|entry| entry.element)
-                        .collect::<Vec<_>>(),
-                )
+        Some(widgets::icon_tooltip_button(
+            Row::with_children(parts)
                 .spacing(theme::SPACE_2)
                 .align_y(Alignment::Center),
-                Self::git_sync_tooltip(state, publish),
-                if self.git_state.is_syncing() {
-                    None
-                } else {
-                    Some(Message::Git(git::GitMessage::Sync))
-                },
-                theme::PAD_3,
-                theme::button_text,
-                tooltip::Position::Top,
-            ),
-        })
+            Self::git_sync_tooltip(state, publish),
+            if self.git_state.is_syncing() {
+                None
+            } else {
+                Some(Message::Git(git::GitMessage::Sync))
+            },
+            theme::PAD_3,
+            theme::button_text,
+            tooltip::Position::Top,
+        ))
     }
 
-    fn git_sync_parts(state: &GitRemoteState, publish: bool) -> Vec<FooterEntry<'_>> {
-        let mut parts: Vec<FooterEntry<'_>> = Vec::new();
+    fn git_sync_parts(state: &GitRemoteState, publish: bool) -> Vec<Element<'static, Message>> {
+        let mut parts: Vec<Element<'static, Message>> = Vec::new();
         match &state.push {
             GitPushDestination::Target(target) if target.commits > 0 => {
                 let icon = if publish {
@@ -3421,20 +3245,18 @@ impl Dashboard {
                 parts.push(Self::sync_metric_entry(icon, target.commits));
             }
             GitPushDestination::Nowhere { .. } => {
-                parts.push(FooterEntry {
-                    width: theme::TEXT_16,
-                    element: lucide::triangle_alert::<iced::Theme, iced::Renderer>()
+                parts.push(
+                    lucide::triangle_alert::<iced::Theme, iced::Renderer>()
                         .size(theme::TEXT_16)
                         .color(theme::STATUS_WARNING)
                         .into(),
-                });
-                parts.push(FooterEntry {
-                    width: widgets::mono_text_width("nowhere to push".len(), theme::TEXT_16),
-                    element: text("nowhere to push")
+                );
+                parts.push(
+                    text("nowhere to push")
                         .size(theme::TEXT_16)
                         .color(theme::TEXT_SECONDARY)
                         .into(),
-                });
+                );
             }
             GitPushDestination::Target(_) => {}
         }
@@ -3442,10 +3264,7 @@ impl Dashboard {
         // lead.
         if state.behind > 0 && !publish {
             if !parts.is_empty() {
-                parts.push(FooterEntry {
-                    width: theme::SPACE_8,
-                    element: Space::new().width(theme::SPACE_8).into(),
-                });
+                parts.push(Space::new().width(theme::SPACE_8).into());
             }
             parts.push(Self::sync_metric_entry(
                 lucide::arrow_down::<iced::Theme, iced::Renderer>(),
@@ -3500,53 +3319,27 @@ impl Dashboard {
         }
     }
 
-    fn git_diff_stats_entry(&self) -> Option<FooterEntry<'_>> {
+    fn git_diff_stats_entry(&self) -> Option<Element<'_, Message>> {
         let stats = self.git_state.diff_stats()?;
         let tooltip_text: Cow<'static, str> = stats.omitted_note().map_or_else(
             || Cow::Borrowed("uncommitted changes"),
             |note| Cow::Owned(format!("uncommitted changes \u{2014} {note}")),
         );
-        let (content, content_width) = widgets::git_footer_stats::<Message>(
+        let content = widgets::git_diff_stats::<Message>(
             stats.added,
             stats.removed,
             stats.huge_binary_file_count,
             stats.omitted_file_count,
             GIT_STATS_TEXT_SIZE,
         )?;
-        Some(FooterEntry {
-            width: content_width + theme::PAD_3 * 2.0,
-            element: widgets::icon_tooltip_button(
-                content,
-                tooltip_text,
-                Some(Message::OpenDiffModal(None)),
-                theme::PAD_3,
-                theme::button_text,
-                tooltip::Position::Top,
-            ),
-        })
-    }
-
-    /// The git block: divider, branch, sync, diff stats. `None` while nothing is resolved.
-    fn footer_git_entry(&self) -> Option<FooterEntry<'_>> {
-        if !self.git_state.has_filesystem_path() {
-            return None;
-        }
-        let mut entries: Vec<FooterEntry<'_>> = vec![Self::git_divider_entry()];
-        entries.extend(self.git_branch_entry());
-        entries.extend(self.git_sync_entry());
-        entries.extend(self.git_diff_stats_entry());
-        Some(FooterEntry {
-            width: widgets::row_width(entries.iter().map(|entry| entry.width), theme::SPACE_6),
-            element: Row::with_children(
-                entries
-                    .into_iter()
-                    .map(|entry| entry.element)
-                    .collect::<Vec<_>>(),
-            )
-            .spacing(theme::SPACE_6)
-            .align_y(Alignment::Center)
-            .into(),
-        })
+        Some(widgets::icon_tooltip_button(
+            content,
+            tooltip_text,
+            Some(Message::OpenDiffModal(None)),
+            theme::PAD_3,
+            theme::button_text,
+            tooltip::Position::Top,
+        ))
     }
 
     fn running_roles() -> Vec<(Role, usize)> {
@@ -3561,40 +3354,30 @@ impl Dashboard {
             .collect()
     }
 
-    /// One role's badge: its icon in its badge colour, `×N` once more than one agent runs, and its
-    /// width.
-    fn running_role_indicator(role: Role, count: usize) -> FooterEntry<'static> {
+    /// One role's badge: its icon in its badge colour, `×N` once more than one agent runs.
+    fn running_role_indicator(role: Role, count: usize) -> Element<'static, Message> {
         let (color, _bg) = theme::role_badge_color_for(&role);
         let icon = theme::role_icon(&role).size(theme::TEXT_24).color(color);
-        let (content, width): (Element<'static, Message>, f32) = if count > 1 {
+        let content: Element<'static, Message> = if count > 1 {
             let count_label = format!("×{count}");
-            let width = theme::TEXT_24
-                + theme::SPACE_3
-                + widgets::mono_text_width(count_label.chars().count(), theme::TEXT_14);
-            (
-                row![icon, text(count_label).size(theme::TEXT_14).color(color)]
-                    .spacing(theme::SPACE_3)
-                    .align_y(Alignment::Center)
-                    .into(),
-                width,
-            )
+            row![icon, text(count_label).size(theme::TEXT_14).color(color)]
+                .spacing(theme::SPACE_3)
+                .align_y(Alignment::Center)
+                .into()
         } else {
-            (icon.into(), theme::TEXT_24)
+            icon.into()
         };
-        FooterEntry {
-            width: width + theme::PAD_3 * 2.0,
-            element: widgets::icon_tooltip_button(
-                container(content).padding([0.0, theme::PAD_3]),
-                role.display_label(),
-                Some(Message::Navigation(Page::RunningAgents)),
-                0,
-                theme::button_text,
-                tooltip::Position::Top,
-            ),
-        }
+        widgets::icon_tooltip_button(
+            container(content).padding([0.0, theme::PAD_3]),
+            role.display_label(),
+            Some(Message::Navigation(Page::RunningAgents)),
+            0,
+            theme::button_text,
+            tooltip::Position::Bottom,
+        )
     }
 
-    fn footer_agent_entries() -> Vec<FooterEntry<'static>> {
+    fn agent_entries() -> Vec<Element<'static, Message>> {
         Self::running_roles()
             .into_iter()
             .map(|(role, count)| Self::running_role_indicator(role, count))
@@ -3631,18 +3414,14 @@ impl Dashboard {
         })
     }
 
-    /// The footer's compact voice status: the glyph and its wording, `None` when nothing to report.
-    fn footer_voice_entry() -> Option<FooterEntry<'static>> {
+    /// The compact voice status: the glyph and its wording, `None` when nothing to report.
+    fn voice_entry() -> Option<Element<'static, Message>> {
         let status = crate::audio::voice::get_status();
         let label = Self::voice_status_label(&status)?;
-        // A label can carry a glyph the mono advance does not predict (the ✅ of an enrolled
-        // listener), so the measurement carries one text size of slack.
-        let label_width =
-            widgets::mono_text_width(label.chars().count(), theme::TEXT_12) + theme::TEXT_12;
-        Some(FooterEntry {
-            width: theme::PAD_12 * 2.0 + theme::TEXT_12 + theme::SPACE_3 + label_width,
-            element: footer_status_label(label, Some(Self::voice_status_icon(&status))),
-        })
+        Some(voice_status_badge(
+            label,
+            Some(Self::voice_status_icon(&status)),
+        ))
     }
 
     fn voice_status_icon(
@@ -3654,116 +3433,9 @@ impl Dashboard {
             lucide::ear::<iced::Theme, iced::Renderer>()
         }
     }
-
-    fn footer_parts(&self, options: &[widgets::PickOption]) -> FooterParts<'_> {
-        let mut head = vec![self.footer_settings_entry()];
-        if let Some(update) = Self::footer_update_entry() {
-            head.push(update);
-        }
-        let picker = match self.picker_failure(options) {
-            Some(err) => {
-                head.push(Self::footer_failure_pill(err));
-                None
-            }
-            None => (!options.is_empty()).then(|| workspace_picker_width(options)),
-        };
-        FooterParts {
-            head,
-            picker,
-            toggles: self.footer_toggle_entries(),
-            git: self.footer_git_entry(),
-            voice: Self::footer_voice_entry(),
-            agents: Self::footer_agent_entries(),
-        }
-    }
-
-    /// The workspace picker's footer stand-in when its read failed: a pill that never shortens.
-    fn footer_failure_pill(err: &str) -> FooterEntry<'_> {
-        FooterEntry {
-            width: WORKSPACE_PICKER_WIDTH,
-            element: widgets::tooltip_hint(
-                container(
-                    text("Workspaces unavailable")
-                        .size(theme::TEXT_14)
-                        .color(theme::STATUS_ERROR),
-                )
-                .width(Length::Fixed(WORKSPACE_PICKER_WIDTH))
-                .padding(WORKSPACE_PICKER_PADDING)
-                .style(theme::pill_style(theme::STATUS_ERROR.scale_alpha(0.08))),
-                err,
-            ),
-        }
-    }
-
-    /// The footer bar: shown with the chat and with every page, and the window's drag surface.
-    fn footer_bar(&self) -> Element<'_, Message> {
-        let footer = iced::widget::responsive(move |size| self.footer_view(size.width))
-            .height(Length::Fixed(FOOTER_HEIGHT));
-        // The bar's own empty space drags the window: a press one of its entries claims never
-        // reaches the area.
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        return mouse_area(footer)
-            .on_press(Message::WindowAction(WindowAction::Drag))
-            .into();
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        footer.into()
-    }
-
-    /// The footer at `width` px: Settings and the update entry, the picker, the two switches, the
-    /// git block, the voice status, the indicators.
-    fn footer_view(&self, width: f32) -> Element<'_, Message> {
-        let options = managed_workspace_options(&self.workspaces);
-        let parts = self.footer_parts(&options);
-        let plan = footer_plan(&parts, width);
-
-        let mut left: Vec<Element<'_, Message>> =
-            parts.head.into_iter().map(|entry| entry.element).collect();
-        if let Some(picker) = plan.picker {
-            left.push(self.render_workspace_picker(&options, picker));
-        }
-        if plan.toggles {
-            left.extend(parts.toggles.into_iter().map(|entry| entry.element));
-        }
-        if plan.git {
-            left.extend(parts.git.into_iter().map(|entry| entry.element));
-        }
-        // The voice status sits beside the left row: it carries its own side padding.
-        let voice: Element<'_, Message> = match parts.voice {
-            Some(entry) if plan.voice => entry.element,
-            _ => Space::new().width(0).into(),
-        };
-        let agents: Element<'_, Message> = Row::with_children(
-            parts
-                .agents
-                .into_iter()
-                .map(|entry| entry.element)
-                .collect::<Vec<_>>(),
-        )
-        .spacing(FOOTER_AGENT_GAP)
-        .align_y(Alignment::Center)
-        .into();
-
-        let footer_row = row![
-            Row::with_children(left)
-                .spacing(FOOTER_ENTRY_GAP)
-                .align_y(Alignment::Center),
-            voice,
-            Space::new().width(Length::Fill),
-            agents
-        ]
-        .align_y(Alignment::Center)
-        .padding([theme::PAD_3, FOOTER_SIDE_PADDING]);
-
-        container(footer_row)
-            .align_y(Alignment::Center)
-            .height(Length::Fixed(FOOTER_HEIGHT))
-            .width(Length::Fill)
-            .style(theme::surface_container_style)
-            .into()
-    }
 }
 
-fn footer_status_label(
+fn voice_status_badge(
     label: String,
     icon: Option<iced::widget::text::Text<'static, iced::Theme, iced::Renderer>>,
 ) -> Element<'static, Message> {
@@ -4014,16 +3686,16 @@ async fn read_active_workspace() -> Option<String> {
     crate::users::resolve_selected_workspace_name(crate::users::ADMIN_USER_NAME).await
 }
 
-/// The footer picker's floor width, and the whole width of the failure pill.
+/// The workspace picker's floor width.
 const WORKSPACE_PICKER_WIDTH: f32 = 140.0;
 
-/// The footer picker's text size, pinned because the width is measured at it.
+/// The workspace picker's text size, pinned because the width is measured at it.
 const WORKSPACE_PICKER_TEXT_SIZE: f32 = theme::TEXT_16;
 
-/// The footer picker's padding; the width is measured against the horizontal rung.
+/// The workspace picker's padding; the width is measured against the horizontal rung.
 const WORKSPACE_PICKER_PADDING: [f32; 2] = [theme::PAD_4, theme::PAD_8];
 
-/// The width the footer picker takes for `options`: the widest name decides it, so the selected
+/// The width the workspace picker takes for `options`: the widest name decides it, so the selected
 /// name neither wraps nor spills.
 #[must_use]
 fn workspace_picker_width(options: &[widgets::PickOption]) -> f32 {
@@ -4037,7 +3709,7 @@ fn workspace_picker_width(options: &[widgets::PickOption]) -> f32 {
     (label + handle_and_padding).max(WORKSPACE_PICKER_WIDTH)
 }
 
-/// The footer picker's options from the managed-workspace map, sorted by name.
+/// The workspace picker's options from the managed-workspace map, sorted by name.
 #[must_use]
 fn managed_workspace_options(map: &HashMap<String, Workspace>) -> Vec<widgets::PickOption> {
     let mut values: Vec<&Workspace> = map
@@ -4656,7 +4328,7 @@ mod tests {
             assert_eq!(
                 Some(restored_name.as_str()),
                 crate::users::fallback_workspace_name(map.keys().map(String::as_str)),
-                "the pick is the first project in the footer switcher's order"
+                "the pick is the first project in the workspace picker's order"
             );
             assert!(remember);
         })

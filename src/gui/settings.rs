@@ -193,6 +193,9 @@ pub enum SettingsMessage {
         result: Result<(), String>,
     },
     WorkspaceMsg(workspaces::WorkspacesMessage),
+    /// A workspace-settings switch's new value: applied by the dashboard for the modal's own
+    /// workspace, outside the modal's draft model.
+    ToggleWorkspaceState(super::ToggleKind, String, bool),
     ToggleAddWorkspaceModal,
     AddWorkspaceName(EditorAction),
     AddWorkspacePath(EditorAction),
@@ -752,6 +755,8 @@ impl SettingsState {
     #[expect(clippy::too_many_lines)]
     pub fn update(&mut self, msg: SettingsMessage) -> Task<SettingsMessage> {
         match msg {
+            // Handled by the dashboard before it reaches the page.
+            SettingsMessage::ToggleWorkspaceState(..) => Task::none(),
             SettingsMessage::ConfigField { key, value } => {
                 let _ = self.config.set_string_field(key, &value);
                 // A model change re-keys the routing rows: sync the routing editors before the next
@@ -2269,8 +2274,42 @@ impl SettingsState {
         None
     }
 
-    fn settings_dialog(editor: &workspaces::WorkspaceSettings) -> Element<'_, SettingsMessage> {
+    fn settings_dialog<'a>(
+        editor: &'a workspaces::WorkspaceSettings,
+        workspace: Option<&'a Workspace>,
+    ) -> Element<'a, SettingsMessage> {
+        let paused = workspace.is_some_and(|w| w.paused);
+        let maintenance_enabled = workspace.is_some_and(|w| w.maintenance_enabled);
+        let name = editor.workspace.clone();
+        let maintenance_toggle = toggler(maintenance_enabled)
+            .style(theme::toggler_style)
+            .on_toggle({
+                let name = name.clone();
+                move |on| {
+                    SettingsMessage::ToggleWorkspaceState(
+                        super::ToggleKind::Maintenance,
+                        name.clone(),
+                        on,
+                    )
+                }
+            });
+        let pause_toggle = toggler(paused)
+            .style(theme::toggler_style)
+            .on_toggle(move |on| {
+                SettingsMessage::ToggleWorkspaceState(super::ToggleKind::Pause, name.clone(), on)
+            });
         let body = column![
+            field_row(
+                "Maintainer",
+                maintenance_toggle.into(),
+                Some("Runs the background maintainer"),
+            ),
+            field_row(
+                "Pause pipeline",
+                pause_toggle.into(),
+                Some("Freezes the pipeline until resumed"),
+            ),
+            Space::new().height(8),
             row![
                 theme::workspace_diagnostics_icon()
                     .size(theme::TEXT_14)
@@ -2604,8 +2643,13 @@ impl SettingsState {
                 0.5,
             )
         } else if let Some(editor) = self.workspaces_state.settings.as_ref() {
+            let workspace = self
+                .workspaces_state
+                .workspaces
+                .iter()
+                .find(|w| w.name == editor.workspace);
             widgets::modal_backdrop(
-                Self::settings_dialog(editor),
+                Self::settings_dialog(editor, workspace),
                 SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::SettingsDismiss),
                 0.5,
             )

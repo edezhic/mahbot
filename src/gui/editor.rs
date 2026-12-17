@@ -3763,11 +3763,29 @@ impl EditorState {
 
     /// Render the editor; only ever reached for a resolved workspace.
     #[must_use]
-    pub fn view(&self, dashboard_modal_open: bool) -> Element<'_, EditorMessage> {
-        let tree_panel = self.build_tree_panel();
+    pub fn view<'a>(
+        &'a self,
+        dashboard_modal_open: bool,
+        toolbar: Element<'a, super::Message>,
+    ) -> Element<'a, super::Message> {
+        let (tree_panel, panel_width) = self.build_tree_panel();
         let editor_panel = self.build_editor_panel(dashboard_modal_open);
 
-        let split = row![tree_panel, editor_panel]
+        let toolbar: Element<'_, super::Message> = container(toolbar)
+            .width(Length::Fixed(panel_width))
+            .padding(iced::Padding {
+                top: super::WINDOW_CONTROL_HEIGHT + theme::SPACE_6,
+                right: theme::PAD_6,
+                bottom: theme::PAD_6,
+                left: theme::PAD_6,
+            })
+            .into();
+
+        let left_panel = column![toolbar, tree_panel.map(super::Message::Editor)]
+            .width(Length::Fixed(panel_width))
+            .height(Length::Fill);
+
+        let split = row![left_panel, editor_panel.map(super::Message::Editor)]
             .spacing(0)
             .width(Length::Fill)
             .height(Length::Fill);
@@ -3834,10 +3852,10 @@ impl EditorState {
             Some(ModalKind::GotoLine | ModalKind::Rename(_)) | None => placeholder,
         };
 
-        iced::widget::stack([body.into(), overlay]).into()
+        iced::widget::stack([body.into(), overlay.map(super::Message::Editor)]).into()
     }
 
-    fn build_tree_panel(&self) -> Element<'_, EditorMessage> {
+    fn build_tree_panel(&self) -> (Element<'_, EditorMessage>, f32) {
         let elements: Vec<Element<'_, EditorMessage>> = self
             .file_tree
             .nodes
@@ -3883,6 +3901,7 @@ impl EditorState {
                 }
             },
         );
+        let panel_width = widgets::tree_panel_width(&self.file_tree, &row_widths);
         let panel = widgets::build_tree_panel(
             &self.file_tree,
             elements,
@@ -3894,7 +3913,7 @@ impl EditorState {
             },
         );
 
-        ContextMenu::new(
+        let panel: Element<'_, EditorMessage> = ContextMenu::new(
             panel,
             vec![
                 MenuItem::new(
@@ -3907,7 +3926,8 @@ impl EditorState {
                 ),
             ],
         )
-        .into()
+        .into();
+        (panel, panel_width)
     }
 
     /// The most interesting child git status (Modified > Added); only meaningful for an expanded

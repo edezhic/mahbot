@@ -240,11 +240,10 @@ pub const PAD_10: f32 = 10.0;
 pub const PAD_12: f32 = 12.0;
 pub const PAD_14: f32 = 14.0;
 pub const PAD_16: f32 = 16.0;
-pub const PAD_18: f32 = 18.0;
 pub const PAD_24: f32 = 24.0;
 /// The radius the platform rounds a window's own corners with: macOS 10 pt, Windows 11 8 px
 /// (Windows 10 ignores the request). The chrome insets itself clear of it, and the floating corner
-/// control rounds its opposite corner with it.
+/// group's surface rounds its opposite corner with it.
 pub const WINDOW_CORNER_RADIUS: f32 = if cfg!(target_os = "macos") { 10.0 } else { 8.0 };
 pub const PAGE_PADDING: f32 = PAD_24;
 
@@ -711,10 +710,23 @@ pub fn button_text(
     button_text_style(status, TEXT_PRIMARY)
 }
 
-/// The floating corner control — the chat's hide control, the back button elsewhere. The platform
-/// rounds the window's own corner over its top-left, so the control's surface rounds the opposite
-/// corner with the same radius, and it stays opaque in every state: a translucent one would take
-/// the page's colour under the pointer.
+/// The floating corner group's surface: opaque [`BG_SURFACE`] rounding its bottom-right corner
+/// with the platform's window radius (the platform rounds the window's own top-left corner over
+/// it).
+#[must_use]
+pub fn window_control_surface(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_SURFACE)),
+        border: iced::Border {
+            radius: iced::border::radius(0.0).bottom_right(WINDOW_CORNER_RADIUS),
+            ..iced::Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// An entry inside [`window_control_surface`]: transparent at rest so the group's surface shows
+/// through, [`BG_ELEVATED`] while hovered or pressed, with no radius of its own.
 #[must_use]
 pub fn window_control_button(
     theme: &iced::Theme,
@@ -725,12 +737,9 @@ pub fn window_control_button(
         iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed => {
             BG_ELEVATED
         }
-        _ => BG_SURFACE,
+        _ => Color::TRANSPARENT,
     }));
-    style.border = iced::Border {
-        radius: iced::border::radius(0.0).bottom_right(WINDOW_CORNER_RADIUS),
-        ..iced::Border::default()
-    };
+    style.border = iced::Border::default();
     style
 }
 
@@ -894,7 +903,7 @@ pub fn base_container_style(_theme: &iced::Theme) -> container::Style {
     container_style(BG_BASE, 0.0, 0.0, Color::TRANSPARENT)
 }
 
-/// Style for surface-only containers with no border — panels, tab bars, filter bars, the footer.
+/// Style for surface-only containers with no border — panels, tab bars, filter bars.
 #[must_use]
 pub fn surface_container_style(_theme: &iced::Theme) -> container::Style {
     container_style(BG_SURFACE, 0.0, 0.0, Color::TRANSPARENT)

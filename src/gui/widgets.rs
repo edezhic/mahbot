@@ -683,62 +683,50 @@ pub fn chat_composer<'a, M: Clone + 'a>(
 /// Render formatted diff stats (+X/−Y), a [`Row`] of the non-zero sides separated by `/`.
 #[must_use]
 pub fn diff_stats_row<'a, Message: 'a>(added: i64, removed: i64, size: f32) -> Row<'a, Message> {
-    diff_stats_row_with_width(added, removed, size).0
-}
-
-fn diff_stats_row_with_width<'a, Message: 'a>(
-    added: i64,
-    removed: i64,
-    size: f32,
-) -> (Row<'a, Message>, f32) {
     let mut parts: Vec<Element<'a, Message>> = Vec::new();
-    let mut width = 0.0;
     if added > 0 {
-        let label = format!("+{added}");
-        width += mono_text_width(label.chars().count(), size);
-        parts.push(text(label).size(size).color(theme::STATUS_SUCCESS).into());
+        parts.push(
+            text(format!("+{added}"))
+                .size(size)
+                .color(theme::STATUS_SUCCESS)
+                .into(),
+        );
     }
     if added > 0 && removed > 0 {
-        width += mono_text_width(1, size);
         parts.push(text("/").size(size).color(theme::TEXT_MUTED).into());
     }
     if removed > 0 {
-        let label = format!("\u{2212}{removed}");
-        width += mono_text_width(label.chars().count(), size);
-        parts.push(text(label).size(size).color(theme::STATUS_ERROR).into());
+        parts.push(
+            text(format!("\u{2212}{removed}"))
+                .size(size)
+                .color(theme::STATUS_ERROR)
+                .into(),
+        );
     }
-    (
-        Row::with_children(parts)
-            .spacing(0)
-            .align_y(Alignment::Center),
-        width,
-    )
+    Row::with_children(parts)
+        .spacing(0)
+        .align_y(Alignment::Center)
 }
 
-/// The git footer diff-stats content with its width; `None` when there is nothing to show. The
-/// file count and the "left out" warning show even at zero line counts, so no file is dropped
-/// silently.
+/// The git diff-stats content; `None` when there is nothing to show. The file count and the "left
+/// out" warning show even at zero line counts, so no file is dropped silently.
 #[must_use]
-pub fn git_footer_stats<'a, Message: 'a>(
+pub fn git_diff_stats<'a, Message: 'a>(
     added: i64,
     removed: i64,
     huge_binary_file_count: usize,
     omitted_file_count: usize,
     size: f32,
-) -> Option<(Row<'a, Message>, f32)> {
+) -> Option<Row<'a, Message>> {
     if added == 0 && removed == 0 && huge_binary_file_count == 0 && omitted_file_count == 0 {
         return None;
     }
     let mut parts: Vec<Element<'a, Message>> = Vec::new();
-    let mut widths: Vec<f32> = Vec::new();
     if added != 0 || removed != 0 {
-        let (row, width) = diff_stats_row_with_width(added, removed, size);
-        parts.push(row.into());
-        widths.push(width);
+        parts.push(diff_stats_row(added, removed, size).into());
     }
     if huge_binary_file_count > 0 {
         let label = format!("{huge_binary_file_count} files");
-        widths.extend([size, mono_text_width(label.chars().count(), size)]);
         parts.push(
             lucide::files::<iced::Theme, iced::Renderer>()
                 .size(size)
@@ -749,7 +737,6 @@ pub fn git_footer_stats<'a, Message: 'a>(
     }
     if omitted_file_count > 0 {
         let label = format!("{omitted_file_count} left out");
-        widths.extend([size, mono_text_width(label.chars().count(), size)]);
         parts.push(
             lucide::triangle_alert::<iced::Theme, iced::Renderer>()
                 .size(size)
@@ -758,13 +745,11 @@ pub fn git_footer_stats<'a, Message: 'a>(
         );
         parts.push(text(label).size(size).color(theme::STATUS_WARNING).into());
     }
-    let width = row_width(widths.iter().copied(), theme::SPACE_3);
-    Some((
+    Some(
         Row::with_children(parts)
             .spacing(theme::SPACE_3)
             .align_y(Alignment::Center),
-        width,
-    ))
+    )
 }
 
 pub async fn debounce_sleep(ms: u64, generation: u64) -> u64 {
@@ -1004,27 +989,11 @@ const JETBRAINS_MONO_ADVANCE: f32 = 0.6;
 const LUCIDE_ADVANCE: f32 = 1.0;
 
 /// Width in px of `chars` glyphs of JetBrains Mono at `size` px — exact for every glyph the tree
-/// renders (see [`JETBRAINS_MONO_ADVANCE`]); the footer's picker sizes itself with it too.
+/// renders (see [`JETBRAINS_MONO_ADVANCE`]); the workspace picker sizes itself with it too.
 #[must_use]
 #[expect(clippy::cast_precision_loss)] // usize glyph count → px width
 pub(crate) fn mono_text_width(chars: usize, size: f32) -> f32 {
     chars as f32 * size * JETBRAINS_MONO_ADVANCE
-}
-
-/// Width in px of `widths` with `spacing` between neighbours — the sum both the footer's width
-/// plan and the rows it measures use, so the two cannot drift.
-#[must_use]
-pub(crate) fn row_width(widths: impl IntoIterator<Item = f32>, spacing: f32) -> f32 {
-    let mut total = 0.0;
-    let mut first = true;
-    for width in widths {
-        if !first {
-            total += spacing;
-        }
-        first = false;
-        total += width;
-    }
-    total
 }
 
 /// Natural content width of a tree row, excluding the scrollable wrapper's inset.
@@ -1088,7 +1057,7 @@ pub fn collect_tree_row_widths(
 /// the first scroll) plus the wrapper's inset, clamped to [`TREE_MIN_WIDTH`]..=[`TREE_MAX_WIDTH`].
 #[must_use]
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // viewport px → row index
-fn tree_panel_width(file_tree: &FileTree, row_widths: &[f32]) -> f32 {
+pub(crate) fn tree_panel_width(file_tree: &FileTree, row_widths: &[f32]) -> f32 {
     let widest = match file_tree.viewport_h {
         Some(viewport_h) if viewport_h > 0.0 => {
             let row_h = ESTIMATED_TREE_ROW_HEIGHT;
