@@ -2,7 +2,8 @@
 //! custom role (a continuous one included), a workspace's Manager and another account's guest.
 //!
 //! Six actions. `dispatch` starts or continues a conversation with a named agent; `message` puts a
-//! note into an agent at its next step, starting a branch that is not running; `research` runs a
+//! note into an agent — at a running turn's next round boundary, or as a new turn — starting a
+//! branch that is not running; `research` runs a
 //! research round without a cancel action (ending a round is `stop`); `list` shows every
 //! active agent and dispatched job with its latest action; `stop` ends a branch, a research round or
 //! a dispatched job cooperatively, withdrawing a report only when the caller names the record by its
@@ -1247,8 +1248,9 @@ impl AgentsTool {
         Ok(line)
     }
 
-    /// `message` — a note into an agent that already exists, injected at its next step; a branch
-    /// that is not running starts with the note as its first step.
+    /// `message` — a note into an agent that already exists, injected at a running turn's next
+    /// round boundary or starting a new turn; a branch that is not running starts with the note as
+    /// its first step.
     async fn message(&self, ws: &Workspace, args: &Value) -> Result<String> {
         let note = crate::tools::get_dispatch_message(args)?;
         let sender = self.sender();
@@ -1276,13 +1278,17 @@ impl AgentsTool {
         };
         self.require_owned(&agent_id).await?;
         let address = crate::address::AgentAddress::parse(&agent_id);
-        // Injected at the agent's next step, exactly as a ticket comment is: the queue a running
-        // conversation drains before each model call. The branch managed-workspace rule is checked
-        // against the same live handle that takes the note.
+        // Injected at the agent's next round boundary, exactly as a ticket comment is: the queue a
+        // running conversation drains before each model call. The branch managed-workspace rule is
+        // checked against the same live handle that takes the note.
         let allow_managed = crate::launch::in_pipeline_stage().then_some(ws);
         if crate::agent::message_router::route_note(&agent_id, &sender, note, allow_managed).await?
         {
-            return Ok(format!("Note delivered to `{agent_id}` at its next step."));
+            return Ok(format!(
+                "Note delivered to `{agent_id}` — it joins a running turn at its next round \
+                 boundary, before its next model call, if that turn can absorb messages; otherwise \
+                 it starts a new turn after the current one ends."
+            ));
         }
         let framed = crate::agent::format_note_message(&sender, note);
         match address {
@@ -1320,7 +1326,7 @@ impl AgentsTool {
                      cannot reach it"
                 );
                 Ok(format!(
-                    "Note queued for `{agent_id}` — it runs as its next turn."
+                    "Note queued for `{agent_id}` — it starts a new turn in that conversation."
                 ))
             }
         }
@@ -1501,7 +1507,7 @@ impl Tool for AgentsTool {
             json!({
                 "type": "string",
                 "enum": self.actions(),
-                "description": "`dispatch` starts or continues a conversation; `message` puts a note into an agent at its next step; `research` runs a research round; `list` shows every active agent and job; `stop` ends a branch, a round or a job at its next round boundary; `result` reads a branch's or a job's state and answer."
+                "description": "`dispatch` starts or continues a conversation; `message` puts a note into an agent at a running turn's next round boundary or as a new turn; `research` runs a research round; `list` shows every active agent and job; `stop` ends a branch, a round or a job at its next round boundary; `result` reads a branch's or a job's state and answer."
             }),
         );
         let carries_text = self.actions.iter().any(|action| {
@@ -1904,6 +1910,7 @@ mod tests {
             .await
             .expect("save the branch launch");
         let envelope = crate::agent::message_router::AgentJob {
+            legacy_urgent: false,
             content: "do the thing".to_string(),
             workspace_name: "agents_ws".to_string(),
             user_name: "owner".to_string(),
@@ -1916,7 +1923,6 @@ mod tests {
             originating_workspace: None,
             launch_id: branch_launch.id.clone(),
             launch_own: true,
-            urgent: false,
         };
         let params = crate::jobs::pending_job_params(
             "agents_launched_not_run",
@@ -2184,6 +2190,7 @@ mod tests {
     /// once its `jobs` row is gone.
     async fn queue_result(id: &str, target: &str, kind: crate::agent::message_router::MessageKind) {
         let envelope = crate::agent::message_router::AgentJob {
+            legacy_urgent: false,
             content: "the round's findings".to_string(),
             workspace_name: "agents_ws".to_string(),
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
@@ -2196,7 +2203,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            urgent: false,
         };
         let params =
             crate::jobs::pending_job_params(id, &envelope, target, None, &crate::db::now())
@@ -2402,7 +2408,7 @@ mod tests {
 
         let delivered = delivered.expect("the note is delivered");
         assert!(
-            delivered.contains("at its next step"),
+            delivered.contains("next round boundary"),
             "the running branch takes the note where it works: {delivered}"
         );
         let note = note.expect("the branch's own inbox got the note");
@@ -2500,7 +2506,7 @@ mod tests {
             .await
             .expect("a stage may note a branch in its own managed workspace");
         assert!(
-            delivered.contains("at its next step"),
+            delivered.contains("next round boundary"),
             "the stage's note is delivered: {delivered}"
         );
         let note = inbox
@@ -2539,7 +2545,7 @@ mod tests {
             .await
             .expect("the Manager route stays open");
         assert!(
-            delivered.contains("at its next step"),
+            delivered.contains("next round boundary"),
             "the Manager's note is delivered: {delivered}"
         );
         let note = inbox

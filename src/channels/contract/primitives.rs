@@ -189,23 +189,6 @@ pub fn image_format_native_label(fmt: image::ImageFormat) -> Option<&'static str
     }
 }
 
-/// A leading `!`, after any spaces, tabs and blank lines, marks the message urgent and is consumed
-/// with that whitespace; every other message comes back as written.
-///
-/// Read on the typed text alone — never a caption or a forward prefix — so no product-added text
-/// can change urgency. There is no escape: an ordinary message opening with the mark loses its `!`.
-#[must_use]
-pub fn take_urgent(typed: &str) -> (std::borrow::Cow<'_, str>, bool) {
-    let rest = typed.trim_start();
-    match rest.strip_prefix('!') {
-        Some(marked) => (
-            std::borrow::Cow::Owned(marked.trim_start().to_string()),
-            true,
-        ),
-        None => (std::borrow::Cow::Borrowed(typed), false),
-    }
-}
-
 /// Truncation appends "…", which counts against the cap; `max_chars == 0` yields empty.
 #[must_use]
 pub fn truncate(input: &str, max_chars: usize) -> String {
@@ -345,26 +328,6 @@ pub fn normalize_reply_text(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn take_urgent_reads_only_the_leading_mark() {
-        let bare_spaces = "   \t\n  !foo";
-        let multi_line = "\n\t  !foo";
-        for (typed, expected, urgent) in [
-            ("!foo", "foo", true),
-            (bare_spaces, "foo", true),
-            ("foo", "foo", false),
-            ("foo!bar", "foo!bar", false),
-            ("!foo !bar", "foo !bar", true),
-            ("!", "", true),
-            (multi_line, "foo", true),
-        ] {
-            let (text, got) = take_urgent(typed);
-            let text: &str = text.as_ref();
-            assert_eq!(text, expected, "typed {typed:?}");
-            assert_eq!(got, urgent, "typed {typed:?}");
-        }
-    }
 
     #[test]
     fn strips_only_the_verbatim_prefix() {

@@ -1808,8 +1808,8 @@ struct LegacyAgentJob {
     custom_role: Option<LegacyLaunch>,
     #[serde(default)]
     reply_to_custom: Option<LegacyAsker>,
-    #[serde(default)]
-    urgent: bool,
+    #[serde(default, rename = "urgent")]
+    _urgent: bool,
     #[serde(default)]
     extract: Option<crate::extract::Extract>,
     #[serde(default)]
@@ -1960,7 +1960,6 @@ fn migrated_agent_job(
     job.pause_notice_id.clone_from(&legacy.pause_notice_id);
     job.originating_workspace
         .clone_from(&legacy.originating_workspace);
-    job.urgent = legacy.urgent;
     job
 }
 

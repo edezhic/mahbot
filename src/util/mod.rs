@@ -44,7 +44,7 @@ pub(crate) use crate::channels::contract::{
     RECORDED_PATH_MAX_CHARS, canonical_or_self, caseless_name_key, escape_html, extension_of,
     file_name_or_path, has_extension, image_format_native_label, is_http_url, is_video_extension,
     name_stem, neutralized_name, none_if_empty, normalize_reply_text, strip_verbatim_prefix,
-    take_urgent, truncate_bytes, video_extension, video_mime_type, with_block_in_place,
+    truncate_bytes, video_extension, video_mime_type, with_block_in_place,
 };
 use crate::channels::contract::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 pub use crate::channels::contract::{UnwrapPoison, truncate};

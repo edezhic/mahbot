@@ -627,15 +627,6 @@ pub(crate) struct ToolCallRecord {
     pub error_message: Option<String>,
 }
 
-/// The per-turn state the consumer loop and the post-delivery summarization gate read.
-#[derive(Default)]
-pub(crate) struct TurnState {
-    /// The turn settled previously dangling tool results — the trail a resume is recovered from.
-    pub(crate) settled_tool_results: bool,
-    /// An urgent message cut the turn: nothing is delivered — no chat row, no channel message.
-    pub(crate) interrupted: bool,
-}
-
 /// How a failed agent run was classified at failure time, so a later process-global stop cannot
 /// reclassify it.
 #[derive(Clone, Copy)]
@@ -657,8 +648,8 @@ pub struct Agent {
     chrome_sessions: std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
     /// Cached tool specs — computed once from `tools` at construction time.
     pub(crate) tool_specs: Vec<ToolSpec>,
-    /// Everything that can stop this run — the cancel, the interrupt and the workspace pause —
-    /// owned here and shared with the registry. See [`crate::stop::Stop`].
+    /// Everything that can stop this run — the cancel and the workspace pause — owned here and
+    /// shared with the registry. See [`crate::stop::Stop`].
     pub(crate) stop: Arc<crate::stop::Stop>,
     /// What this invocation works for: the one descriptor the session, prompt, registry card, log
     /// columns and tool attribution read.
@@ -703,8 +694,22 @@ pub struct Agent {
     /// Whether this turn's user message was recorded. The personal-workspace change report rides
     /// that message, so a turn that recorded none must not advance the folder's baseline.
     pub(crate) turn_recorded: bool,
-    /// Per-turn state the consumer loop and the post-delivery gate read — see [`TurnState`].
-    pub(crate) turn_state: TurnState,
+    /// The turn settled previously dangling tool results — the trail a resume is recovered from.
+    pub(crate) settled_tool_results: bool,
+    /// The consumer loop's sink for an answer delivered mid-turn, before the turn continues with
+    /// messages that arrived while it was being generated.
+    pub(crate) answer_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::agent::message_router::TurnAnswer>>,
+    /// Every pending-envelope record this turn drained mid-turn (all of them, for confirmation).
+    pub(crate) turn_records: Vec<crate::agent::message_router::TurnRecord>,
+    /// The drained records not yet covered by a delivered answer.
+    pub(crate) unanswered_records: Vec<crate::agent::message_router::TurnRecord>,
+    /// The first answer of a direct (sinkless) turn that continued for pending messages, returned
+    /// when the turn finally ends so the generated answer is not discarded.
+    pub(crate) retained_answer: Option<String>,
+    /// Workspace roots of the messages this turn drained itself (notes, ticket comments, awaited
+    /// results), so their media markers resolve from their own origins.
+    pub(crate) file_roots: Vec<std::path::PathBuf>,
     /// Background shell sessions (Full shell roles only), force-killed on teardown ([`Drop`]).
     background_sessions: std::sync::Arc<crate::tools::shell::BackgroundSessions>,
 }

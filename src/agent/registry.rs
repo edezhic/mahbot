@@ -187,15 +187,6 @@ impl AgentRegistry {
         (generation, transcript)
     }
 
-    /// Cut the turn an urgent user message interrupted. Not a cancellation: the token is the turn's
-    /// own, so the run settles its in-flight tool calls and finalizes its session.
-    pub fn interrupt(&self, agent_id: &str) {
-        let map = self.inner.lock().unwrap_poison();
-        if let Some(run) = map.get(agent_id).and_then(|entry| entry.live.as_ref()) {
-            run.stop.fire(crate::stop::StopReason::Interrupted);
-        }
-    }
-
     /// Register a live activity label on a running agent's card. The returned guard clears it on
     /// drop, generation-gated both ways, so a stale guard cannot touch a replacement agent.
     pub(crate) fn activity_started(
@@ -754,39 +745,6 @@ mod tests {
         );
         AGENT_REGISTRY.deregister(&b1, gen_b);
         let _ = (gen_a1, gen_a2);
-    }
-
-    #[test]
-    fn interrupt_fires_the_turns_own_token_and_nothing_else() {
-        let agent_id = format!("interrupt_token_{}", crate::generate_suffix());
-        let ws = crate::Workspace {
-            name: agent_id.clone(),
-            path: "/tmp/ws_interrupt".to_string(),
-            ..Default::default()
-        };
-        let stop = std::sync::Arc::new(crate::stop::Stop::default());
-        let (generation, _) = AGENT_REGISTRY.register(
-            agent_id.clone(),
-            "assistant".to_string(),
-            None,
-            &ws,
-            std::sync::Arc::clone(&stop),
-            WorkUnit::Turn,
-            None,
-        );
-
-        AGENT_REGISTRY.interrupt(&agent_id);
-        assert!(
-            stop.is_fired(crate::stop::StopReason::Interrupted),
-            "the running turn is cut"
-        );
-        assert!(
-            !stop.is_fired(crate::stop::StopReason::Cancelled),
-            "a cut is not a cancellation of the agent"
-        );
-
-        AGENT_REGISTRY.deregister(&agent_id, generation);
-        AGENT_REGISTRY.interrupt(&agent_id);
     }
 
     fn register_in(

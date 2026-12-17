@@ -2,9 +2,10 @@
 //! investigation, [`super::research`]).
 //!
 //! Dispatch-only and always asynchronous: analysts are read-only, and every call returns an
-//! acknowledgement while its result arrives later as an `<analyze-tool-result>` message in the
-//! dispatching session. A session that waits for its rounds holds its answer until they arrive.
-//! There is no cancel action: a round is ended through the `agents` tool's `stop`.
+//! acknowledgement while its result is injected into the dispatching session at the next round
+//! boundary if its turn is still running — a later result starts a new turn, while a ticket stage
+//! or the maintainer holds its turn open for it — as an `<analyze-tool-result>` message. There is
+//! no cancel action: a round is ended through the `agents` tool's `stop`.
 //!
 //! A holder with both depths declares `depth`; a fixed-depth holder does not. The Engineer,
 //! Manager, Maintainer and a guest Assistant run `quick`; the admin Assistant runs both and alone
@@ -193,8 +194,12 @@ impl AnalyzeTool {
                     ""
                 };
                 Ok(format!(
-                    "Analysis dispatched (job {job_id}). The consolidated answer follows as an \
-                     <analyze-tool-result> message in a later turn.{stop_hint}"
+                    "Analysis dispatched (job {job_id}). The consolidated answer is injected into \
+                     your running session at your next round boundary, before your next model \
+                     call, if your \
+                     turn is still running when it arrives — a later result starts a new turn, \
+                     while a ticket stage or the maintainer holds its turn open for it — as an \
+                     <analyze-tool-result> message.{stop_hint}"
                 ))
             }
             AnalyzeDepth::Deep => {

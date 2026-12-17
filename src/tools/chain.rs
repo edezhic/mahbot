@@ -937,6 +937,7 @@ mod tests {
     #[test]
     fn an_unknown_field_makes_a_record_unreadable() {
         let job = crate::agent::message_router::AgentJob {
+            legacy_urgent: false,
             content: "draft it".to_string(),
             workspace_name: "ws".to_string(),
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
@@ -949,7 +950,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            urgent: false,
         };
         let mut value = serde_json::to_value(&job).expect("an envelope serializes");
         value["unknown"] = json!(1);
@@ -1230,6 +1230,7 @@ mod tests {
                 .await
                 .expect("save the queued step's launch");
             let job = crate::agent::message_router::AgentJob {
+                legacy_urgent: false,
                 content: "queued".to_string(),
                 workspace_name: ws.name.clone(),
                 user_name: chain.user.clone(),
@@ -1242,7 +1243,6 @@ mod tests {
                 originating_workspace: None,
                 launch_id: launch.id.clone(),
                 launch_own: true,
-                urgent: false,
             };
             let params = crate::jobs::pending_job_params(
                 &record,
@@ -1389,6 +1389,7 @@ mod tests {
             "a chain nothing was written for is not in flight"
         );
         let job = crate::agent::message_router::AgentJob {
+            legacy_urgent: false,
             content: "queued".to_string(),
             workspace_name: ws.name.clone(),
             user_name: chain.user.clone(),
@@ -1401,7 +1402,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            urgent: false,
         };
         let target =
             crate::jobs::delivery_asker(None, None, &job.user_name, job.role, &job.workspace_name);

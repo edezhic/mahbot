@@ -1,6 +1,6 @@
-//! The stop signals of a run and the one place they are fired: the per-run cancel, the urgent
-//! interrupt and the workspace pause are one [`Stop`]; drain and shutdown are process facts read
-//! from [`crate::shutdown`], never duplicated.
+//! The stop signals of a run and the one place they are fired: the per-run cancel and the
+//! workspace pause are one [`Stop`]; drain and shutdown are process facts read from
+//! [`crate::shutdown`], never duplicated.
 //!
 //! The registry holds every live run's [`Stop`], for the rounds that are not an [`crate::Agent`]
 //! and have no stop to hand to an outside caller.
@@ -20,8 +20,6 @@ use crate::util::UnwrapPoison;
 /// checked in their own order, so variants rank nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StopReason {
-    /// An urgent message cut the request; the turn ends and the run continues.
-    Interrupted,
     /// A deliberate cancel: the GUI's stop, a re-dispatch, a phase transition.
     Cancelled,
     /// A workspace pause: stops at the next round boundary, re-driven on unpause.
@@ -49,19 +47,11 @@ impl StopReason {
     #[must_use]
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Interrupted => "interrupted",
             Self::Cancelled => "internal_cancel",
             Self::Paused => "pause",
             Self::Drain => "drain",
             Self::Shutdown => "shutdown",
         }
-    }
-
-    /// Whether this stop aborts the run: an interrupt ends the turn and the run carries on, every
-    /// other reason is a stop.
-    #[must_use]
-    pub(crate) const fn is_aborting(self) -> bool {
-        !matches!(self, Self::Interrupted)
     }
 }
 
@@ -71,7 +61,6 @@ impl StopReason {
 #[derive(Default)]
 pub(crate) struct Stop {
     cancel: CancellationToken,
-    interrupt: CancellationToken,
     pause_requested: AtomicBool,
     /// The record of having obeyed the pause, which an unpause must not erase.
     pause_obeyed: AtomicBool,
@@ -82,7 +71,6 @@ impl Stop {
     /// process's to fire; asking here changes nothing.
     pub(crate) fn fire(&self, reason: StopReason) -> bool {
         let token = match reason {
-            StopReason::Interrupted => &self.interrupt,
             StopReason::Cancelled => &self.cancel,
             StopReason::Paused => return !self.pause_requested.swap(true, Ordering::SeqCst),
             StopReason::Drain | StopReason::Shutdown => return false,
@@ -97,7 +85,6 @@ impl Stop {
     #[must_use]
     pub(crate) fn is_fired(&self, reason: StopReason) -> bool {
         match reason {
-            StopReason::Interrupted => self.interrupt.is_cancelled(),
             StopReason::Cancelled => self.cancel.is_cancelled(),
             StopReason::Paused => self.pause_obeyed.load(Ordering::SeqCst),
             StopReason::Drain => crate::shutdown::is_draining(),
@@ -120,15 +107,6 @@ impl Stop {
             self.is_fired(StopReason::Cancelled)
                 .then_some(StopReason::Cancelled)
         })
-        .or_else(|| {
-            self.is_fired(StopReason::Interrupted)
-                .then_some(StopReason::Interrupted)
-        })
-    }
-
-    #[must_use]
-    pub(crate) fn interrupt_token(&self) -> CancellationToken {
-        self.interrupt.clone()
     }
 
     #[must_use]

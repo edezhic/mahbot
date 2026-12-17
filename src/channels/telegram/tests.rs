@@ -880,13 +880,12 @@ async fn an_article_formatted_message_is_read_as_text() {
         msg.attachment_dirs.is_empty(),
         "an article's picture is no file"
     );
-    assert!(!msg.urgent);
 }
 
 #[tokio::test]
 async fn an_article_is_never_control_input() {
     let ch = test_channel().await;
-    for first_line in ["/clear", "__act__set_model|x", "!urgent"] {
+    for first_line in ["/clear", "__act__set_model|x", "!hello"] {
         let update = test_update(&[(
             "message",
             serde_json::json!({
@@ -901,10 +900,6 @@ async fn an_article_is_never_control_input() {
         assert_eq!(
             msg.content, first_line,
             "the article's body must survive intact"
-        );
-        assert!(
-            !msg.urgent,
-            "an article's leading mark is not an urgent mark"
         );
         assert!(
             control_input(&msg).is_none(),
@@ -1499,58 +1494,25 @@ fn album_members_merge_into_one_message() {
     assert_eq!(album.intake, vec![7, 8]);
 }
 
-/// A message that is nothing but the urgent mark stays control input: it is delivered so the cut
-/// happens, and it is never reported as content the product could not read.
+/// A leading `!` is ordinary text: it is preserved in `content` and never stripped.
 #[tokio::test]
-async fn a_lone_urgent_mark_is_control_input_not_unreadable_content() {
+async fn a_leading_exclamation_mark_is_ordinary_text() {
     let ch = test_channel().await;
-    let update = test_update(&[(
-        "message",
-        serde_json::json!({
-            "message_id": 46,
-            "text": "!",
-            "from": { "id": 555, "username": "alice" },
-            "chat": { "id": -100_200_300 }
-        }),
-    )]);
+    for text in ["!", "!hello", "!/clear"] {
+        let update = test_update(&[(
+            "message",
+            serde_json::json!({
+                "message_id": 46,
+                "text": text,
+                "from": { "id": 555, "username": "alice" },
+                "chat": { "id": -100_200_300 }
+            }),
+        )]);
 
-    let msg = parsed_message(&ch, &update).await;
-    assert!(msg.urgent, "the cut must still happen");
-    assert_eq!(msg.content, "");
-    assert!(!msg.rich);
-}
-
-#[test]
-fn a_caption_carries_the_mark_and_the_album_keeps_it() {
-    let attachment = |caption: &str| {
-        TelegramChannel::build_attachment(
-            &serde_json::json!({ "file_id": "x" }),
-            &serde_json::json!({ "caption": caption }),
-            IncomingAttachmentKind::Photo,
-        )
-        .expect("a photo attachment")
-    };
-
-    let marked = attachment("!\tsee this");
-    assert_eq!(marked.caption.as_deref(), Some("see this"));
-    assert!(marked.urgent);
-
-    let plain = attachment("see this");
-    assert_eq!(plain.caption.as_deref(), Some("see this"));
-    assert!(!plain.urgent);
-
-    let mut urgent = ChannelMessage::new("", "", "b");
-    urgent.urgent = true;
-    let album = merge_album_member(Some(ChannelMessage::new("", "", "a")), urgent);
-    assert_eq!(album.content, "a\nb");
-    assert!(album.urgent);
-
-    let album = merge_album_member(
-        Some(ChannelMessage::new("", "", "a")),
-        ChannelMessage::new("", "", "b"),
-    );
-    assert_eq!(album.content, "a\nb");
-    assert!(!album.urgent);
+        let msg = parsed_message(&ch, &update).await;
+        assert_eq!(msg.content, text);
+        assert!(!msg.rich);
+    }
 }
 
 async fn parsed_message(ch: &TelegramChannel, update: &serde_json::Value) -> ChannelMessage {
@@ -3720,8 +3682,7 @@ async fn a_model_picker_is_refused_without_its_tool() {
 
 /// The channel answers its own control plane through the interface: a command is handled and
 /// awaited, a button action is handled in a task of its own, and everything else — ordinary
-/// content, a command that opened with the urgent mark, a rich message, a bare button press — is
-/// left to the agent.
+/// content, a rich message, a bare button press — is left to the agent.
 #[tokio::test]
 async fn the_channel_answers_only_its_own_control_input() {
     let operations = Arc::new(RecordingOperations::answering("the product's answer"));
@@ -3761,13 +3722,11 @@ async fn the_channel_answers_only_its_own_control_input() {
     })
     .await;
 
-    let mut urgent = telegram_msg("alice", "/clear");
-    urgent.urgent = true;
     let mut rich = telegram_msg("alice", "/clear");
     rich.rich = true;
     let mut press = telegram_msg("alice", "anything");
     press.origin = Some(MessageOrigin::conversation("chat").interaction("1"));
-    for message in [urgent, rich, press, telegram_msg("alice", "hello")] {
+    for message in [rich, press, telegram_msg("alice", "hello")] {
         assert!(
             !channel.handle_control(&message).await,
             "{:?} is not control input and must reach the agent",

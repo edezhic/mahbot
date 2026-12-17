@@ -340,6 +340,7 @@ mod tests {
                 // hand-written copy.
                 crate::agent::message_router::persist_pending(
                     &crate::agent::message_router::AgentJob {
+                        legacy_urgent: false,
                         content: "report".to_string(),
                         workspace_name: "ws".to_string(),
                         user_name: "u".to_string(),
@@ -352,7 +353,6 @@ mod tests {
                         originating_workspace: None,
                         launch_id: None,
                         launch_own: false,
-                        urgent: false,
                     },
                     id.to_string(),
                     "ws",

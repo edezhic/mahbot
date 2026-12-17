@@ -9,6 +9,7 @@ use std::time::Instant;
 use anyhow::Context;
 use tracing::Instrument;
 
+use crate::agent::message_router::TurnRecord;
 use crate::providers::reasoning::assistant_replay_payload;
 use crate::session::Session;
 use crate::stop::StopReason;
@@ -184,25 +185,6 @@ const RETRY_EXHAUSTION_MARKER: &str = "exhausted retry budget";
 /// Attempts for the summarization call when the model answers with a tool call instead of a summary
 /// — re-sent verbatim, so attempts stay byte-identical and the call is never executed.
 const SUMMARIZE_ATTEMPTS: u32 = 3;
-
-/// The interrupted turn's whole entry in the session — the only place the interruption is recorded.
-const URGENT_INTERRUPT_ENTRY: &str = "interrupted by the user";
-
-/// The result a call the urgent interrupt cut is settled with: an ordinary tool result — not a
-/// failure — claiming no knowledge of the call's effect.
-fn interrupted_outcome() -> ToolExecutionOutcome {
-    ToolExecutionOutcome {
-        output: crate::prompt::load_prompt("tool_interrupted.md")
-            .trim()
-            .to_string(),
-        success: true,
-        image_payloads: Vec::new(),
-        text_is_content: false,
-        preserve_text: false,
-        suspended: false,
-        ends_turn: false,
-    }
-}
 
 /// Boxed future returned by [`Agent::complete_pending_tool_calls`]: naming the box breaks the async
 /// opaque-type Send cycle between `agent` and `tools::analyze`.
@@ -493,6 +475,11 @@ impl Agent {
             channel,
             incoming_rx: None,
             note_inbox: None,
+            answer_tx: None,
+            turn_records: Vec::new(),
+            unanswered_records: Vec::new(),
+            retained_answer: None,
+            file_roots: Vec::new(),
             provider: crate::providers::selection::ProviderSelection::default(),
             round_ts: None,
             first_call_notify: None,
@@ -502,7 +489,7 @@ impl Agent {
             run_failure: None,
             sleep_ended: false,
             turn_recorded: false,
-            turn_state: crate::TurnState::default(),
+            settled_tool_results: false,
             background_sessions: std::sync::Arc::new(
                 crate::tools::shell::BackgroundSessions::default(),
             ),
@@ -562,7 +549,7 @@ fn settle_instead_of_rerun(name: &str, args: &serde_json::Value) -> Option<Strin
 
 /// Render a board ticket comment as a user-visible message, shared by live delivery and the resume
 /// catch-up.
-fn format_comment_message(user_name: &str, content: &str) -> String {
+pub(crate) fn format_comment_message(user_name: &str, content: &str) -> String {
     format!("[Comment from {user_name} on ticket]: {content}")
 }
 
@@ -671,7 +658,7 @@ impl Agent {
     /// cooperative workspace-pause freeze. Never reported as a failure.
     #[must_use]
     pub fn cut_short(&self) -> bool {
-        self.stop().is_some_and(StopReason::is_aborting)
+        self.stop().is_some()
     }
 
     /// The run's stop reason, read from [`crate::stop::Stop`] — the one precedence order, with the
@@ -695,9 +682,7 @@ impl Agent {
             Some(StopReason::Shutdown | StopReason::Drain) => "service shutting down".to_string(),
             Some(StopReason::Cancelled) => "agent cancelled".to_string(),
             Some(StopReason::Paused) => PAUSED_REASON.to_string(),
-            Some(StopReason::Interrupted) | None => {
-                self.failure.clone().unwrap_or_else(|| fallback.to_string())
-            }
+            None => self.failure.clone().unwrap_or_else(|| fallback.to_string()),
         }
     }
 
@@ -837,7 +822,7 @@ impl Agent {
 
         // Universal resume-completion: settle the last tool-call frame's result-less calls BEFORE
         // any LLM call, ungated — drain mid-call, hard crash and stage re-drive all converge here.
-        self.turn_state.settled_tool_results = if crate::shutdown::aborting() {
+        self.settled_tool_results = if crate::shutdown::aborting() {
             false
         } else {
             self.complete_pending_tool_calls().await?
@@ -884,7 +869,7 @@ impl Agent {
         // that just settled dangling results — the pre-crash trail must survive (do NOT infer
         // resume from an empty message), and compacting right after settling would drop the settled
         // result.
-        if !resume && !self.turn_state.settled_tool_results {
+        if !resume && !self.settled_tool_results {
             self.maybe_summarize(turn_start).await;
         }
 
@@ -1037,12 +1022,6 @@ impl Agent {
             // Shutdown/drain: checked at round top, after the previous group's commit, so the
             // current group completes and no new LLM call starts.
             Self::bail_on_shutdown()?;
-            // Urgent-message interrupt: not a cancellation — the turn ends here, every result
-            // already committed, with the phrase as its only session entry. Checked after
-            // shutdown/drain (their priority is unchanged) and before another model call.
-            if self.stop.is_fired(StopReason::Interrupted) {
-                return Ok(self.end_interrupted_turn());
-            }
             if tool_rounds >= MAX_TOOL_ROUNDS {
                 anyhow::bail!(
                     "Agent exceeded maximum of {MAX_TOOL_ROUNDS} tool rounds \
@@ -1051,18 +1030,13 @@ impl Agent {
             }
 
             // Messages arrive as user messages with a descriptive prefix, so the model understands
-            // their source.
+            // their source. Awaited results are injected at the same round boundary.
             self.drain_incoming_messages().await;
+            self.drain_awaited_results().await?;
 
             // Leader-stagger signal: fired after the FIRST LLM call completes, success or failure —
-            // fail-open; Notify's stored permit covers a fire-before-wait race. Raced against the
-            // urgent interrupt: cutting a request means dropping it.
-            let interrupt = self.stop.interrupt_token();
-            let llm_result = tokio::select! {
-                biased;
-                () = interrupt.cancelled() => return Ok(self.end_interrupted_turn()),
-                result = self.llm_call() => result,
-            };
+            // fail-open; Notify's stored permit covers a fire-before-wait race.
+            let llm_result = self.llm_call().await;
             if tool_rounds == 0
                 && let Some(notify) = &self.first_call_notify
             {
@@ -1096,7 +1070,10 @@ impl Agent {
 
             if tool_calls.is_empty() {
                 self.session.push_assistant(history_content);
-                return Ok(display_text);
+                if let Some(answer) = self.finish_boundary(display_text).await? {
+                    return Ok(answer);
+                }
+                continue;
             }
 
             // EMISSION-TIME DURABILITY: the assistant frame and its tool calls are committed BEFORE
@@ -1116,14 +1093,6 @@ impl Agent {
                 .flatten();
             let all_outcomes = self.execute_tool_round(&tool_calls, sleep_rejection).await;
 
-            // A call the interrupt cut (`None`) is settled with the fixed synthetic result, in its
-            // own place, so every call ends with a result contiguous with it.
-            let cut = all_outcomes.iter().any(Option::is_none);
-            let all_outcomes: Vec<ToolExecutionOutcome> = all_outcomes
-                .into_iter()
-                .map(|outcome| outcome.unwrap_or_else(interrupted_outcome))
-                .collect();
-
             let sleep_ended = all_outcomes.iter().any(|o| o.success && o.ends_turn);
 
             self.commit_tool_results(&tool_calls, all_outcomes).await?;
@@ -1131,6 +1100,14 @@ impl Agent {
             // Sleep stop: a successful `sleep` ends the run gracefully AFTER this round — every
             // result above is committed.
             if sleep_ended {
+                // A waiting session still owes its outstanding rounds: sleep ends the turn only
+                // once the barrier has settled (a result or message that arrived continues it).
+                if self.waits_for_rounds()
+                    && (self.await_rounds().await? || self.drain_incoming_messages().await)
+                {
+                    tool_rounds += 1;
+                    continue;
+                }
                 self.sleep_ended = true;
                 if let Err(e) = crate::session::store()
                     .set_sleep_ended(&self.agent_id, true)
@@ -1145,58 +1122,103 @@ impl Agent {
                 return Ok(String::new());
             }
 
-            // The cut round's results are committed, so the interruption ends the turn here instead
-            // of another round.
-            if cut || self.stop.is_fired(StopReason::Interrupted) {
-                return Ok(self.end_interrupted_turn());
-            }
-
             tool_rounds += 1;
         }
     }
 
-    /// End this turn on an urgent-message interrupt: record the phrase as the session entry and
-    /// hand back an empty reply. [`TurnState::interrupted`] keeps the router from delivering
-    /// anything, and the interrupted answer is abandoned.
-    fn end_interrupted_turn(&mut self) -> String {
-        self.session
-            .push_assistant(URGENT_INTERRUPT_ENTRY.to_string());
-        self.turn_state.interrupted = true;
-        String::new()
+    /// The finish boundary: an awaited session waits for its outstanding rounds, and an answer
+    /// with messages pending is delivered while the turn continues in the same session. An empty
+    /// message is skipped without forcing another model call.
+    async fn finish_boundary(&mut self, display_text: String) -> anyhow::Result<Option<String>> {
+        let waited = self.waits_for_rounds() && self.await_rounds().await?;
+        if !waited && self.is_cancelled() {
+            // The turn is ending on cancel: leave pending messages for the next turn instead of
+            // injecting them into a doomed turn.
+            return Ok(Some(self.retained_answer.take().unwrap_or(display_text)));
+        }
+        if !waited && self.stop.pause_requested() {
+            // Obey the freeze at this boundary: messages not injected into the turn stay queued
+            // for replay (only non-durable notes are kept in the session); messages already
+            // injected are settled and confirmed with the generated answer.
+            self.stop.obey_pause();
+            self.preserve_pending_messages().await;
+            let answer_records = std::mem::take(&mut self.unanswered_records);
+            if self.answer_tx.is_some() {
+                self.deliver_or_retain_answer(display_text, answer_records);
+            } else {
+                crate::agent::message_router::settle_paused_records(&answer_records, &display_text)
+                    .await;
+            }
+            let workspace = crate::launch::pause_name(&self.workspace)
+                .await
+                .unwrap_or_else(|_| self.workspace.name.clone());
+            return Err(anyhow::Error::new(crate::launch::WorkspacePaused {
+                workspace,
+            }));
+        }
+        // Take the answered records before draining: a message that arrived during this model
+        // call is answered by the next call, not this one.
+        let answer_records = std::mem::take(&mut self.unanswered_records);
+        let continued = waited || self.drain_incoming_messages().await;
+        if !continued {
+            self.restore_unanswered_records(answer_records);
+            return Ok(Some(self.retained_answer.take().unwrap_or(display_text)));
+        }
+        self.deliver_or_retain_answer(display_text, answer_records);
+        Ok(None)
     }
 
-    /// Execute a batch of tool calls: every call starts at the same time and each is raced on its
-    /// own interrupt. Outcomes stay one-to-one with `tool_calls`; `None` is a call the urgent
-    /// interrupt cut.
-    async fn execute_tool_group(
-        &self,
-        tool_calls: &[ToolCall],
-    ) -> Vec<Option<ToolExecutionOutcome>> {
+    /// Hand the answer generated while the turn continues to its sink, or keep it as a sinkless
+    /// turn's result. A failed send keeps both the answer and its records for the final answer.
+    fn deliver_or_retain_answer(&mut self, display_text: String, records: Vec<TurnRecord>) {
+        if let Some(tx) = self.answer_tx.clone() {
+            if let Err(e) = tx.send(crate::agent::message_router::TurnAnswer {
+                text: display_text,
+                records,
+                file_roots: self.file_roots.clone(),
+            }) {
+                let answer = e.0;
+                tracing::warn!(
+                    agent_id = %self.agent_id,
+                    "Answer receiver gone — keeping the answer and its records for the final answer",
+                );
+                self.restore_unanswered_records(answer.records);
+                self.retained_answer.get_or_insert(answer.text);
+            }
+        } else {
+            // A direct (sinkless) run has no intermediate delivery channel: the answer it
+            // generated before the pending messages arrived stays the round's result.
+            self.restore_unanswered_records(records);
+            self.retained_answer.get_or_insert(display_text);
+        }
+    }
+
+    /// Restore records answered later, ahead of any records a mid-turn drain added after them.
+    fn restore_unanswered_records(&mut self, mut records: Vec<TurnRecord>) {
+        records.append(&mut self.unanswered_records);
+        self.unanswered_records = records;
+    }
+
+    /// Whether this turn absorbs conversational messages at its round boundaries. A contract-bearing
+    /// launch runs alone: messages arriving during it wait for its end.
+    fn absorbs_messages(&self) -> bool {
+        !crate::agent::message_router::is_contract_launch(
+            self.session.launch.as_ref(),
+            self.session.launch_own,
+        )
+    }
+
+    /// Execute a batch of tool calls: every call starts at the same time.
+    async fn execute_tool_group(&self, tool_calls: &[ToolCall]) -> Vec<ToolExecutionOutcome> {
         self.in_tool_context(async {
-            futures_util::future::join_all(tool_calls.iter().map(|call| {
-                self.race_interrupt(self.execute_tool(&call.name, call.arguments.clone()))
-            }))
+            futures_util::future::join_all(
+                tool_calls
+                    .iter()
+                    .map(|call| self.execute_tool(&call.name, call.arguments.clone())),
+            )
             .await
         })
         .await
-    }
-
-    /// Run one tool call against the urgent interrupt: `None` when the cut came first, which drops
-    /// the call and its whole process tree. Biased on the call, so one completing in the same
-    /// instant keeps its result.
-    async fn race_interrupt<F>(&self, call: F) -> Option<ToolExecutionOutcome>
-    where
-        F: std::future::Future<Output = ToolExecutionOutcome>,
-    {
-        if self.stop.is_fired(StopReason::Interrupted) {
-            return None;
-        }
-        let interrupt = self.stop.interrupt_token();
-        tokio::select! {
-            biased;
-            outcome = call => Some(outcome),
-            () = interrupt.cancelled() => None,
-        }
     }
 
     /// Execute one tool round under the sleep-delivery guard: with a rejection active, every
@@ -1206,7 +1228,7 @@ impl Agent {
         &self,
         tool_calls: &[ToolCall],
         sleep_rejection: Option<&'static str>,
-    ) -> Vec<Option<ToolExecutionOutcome>> {
+    ) -> Vec<ToolExecutionOutcome> {
         let Some(reason) = sleep_rejection else {
             return self.execute_tool_group(tool_calls).await;
         };
@@ -1227,7 +1249,7 @@ impl Agent {
             .collect();
         let mut sibling_outcomes = self.execute_tool_group(&sibling_calls).await.into_iter();
 
-        let mut outcomes: Vec<Option<ToolExecutionOutcome>> = Vec::with_capacity(tool_calls.len());
+        let mut outcomes: Vec<ToolExecutionOutcome> = Vec::with_capacity(tool_calls.len());
         for call in tool_calls {
             if call.name == "sleep" {
                 self.push_tool_call_record(
@@ -1237,9 +1259,7 @@ impl Agent {
                     false,
                     Some(reason.to_string()),
                 );
-                outcomes.push(Some(
-                    Self::failure_outcome(&call.name, &call.arguments, reason).0,
-                ));
+                outcomes.push(Self::failure_outcome(&call.name, &call.arguments, reason).0);
             } else {
                 outcomes.push(
                     sibling_outcomes
@@ -1820,35 +1840,23 @@ impl Agent {
         Ok(())
     }
 
-    /// Drain the messages routed into this run — ticket comments from its inbox, and the notes the
-    /// router pushed for it — into the session history, at the start of each tool round before the
-    /// LLM call. Persisted AND pushed to memory so they survive a crash.
-    async fn drain_incoming_messages(&mut self) {
-        let mut messages = Vec::new();
-        // A note the router pushed into this conversation's inbox: injected here, at the next step,
-        // in arrival order.
+    /// Drain the conversational messages routed into this run — notes, ticket comments, user
+    /// follow-ups and other handovers — into the session history, at the start of each tool round
+    /// before the LLM call. Persisted AND pushed to memory so they survive a crash. Returns
+    /// whether any message was injected.
+    async fn drain_incoming_messages(&mut self) -> bool {
+        if !self.absorbs_messages() {
+            return false;
+        }
+        let mut jobs: Vec<crate::agent::message_router::AgentJob> = Vec::new();
         if let Some(inbox) = &self.note_inbox {
-            let pending: Vec<crate::agent::message_router::AgentJob> =
-                std::mem::take(&mut *inbox.pending.lock().unwrap_poison());
-            messages.extend(
-                pending
-                    .into_iter()
-                    .map(|job| crate::session::user_msg_with_ts(&job.content, None)),
-            );
+            let pending = std::mem::take(&mut *inbox.pending.lock().unwrap_poison());
+            jobs.extend(pending);
         }
         if let Some(rx) = &mut self.incoming_rx {
             loop {
                 match rx.try_recv() {
-                    Ok(job) => {
-                        // A note is already framed as a note from its sender by the router.
-                        let content = match job.kind {
-                            crate::agent::message_router::MessageKind::TicketComment => {
-                                format_comment_message(&job.user_name, &job.content)
-                            }
-                            _ => job.content,
-                        };
-                        messages.push(crate::session::user_msg_with_ts(&content, None));
-                    }
+                    Ok(job) => jobs.push(job),
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                         self.incoming_rx = None;
@@ -1857,13 +1865,161 @@ impl Agent {
                 }
             }
         }
-
-        if messages.is_empty() {
-            return;
+        if jobs.is_empty() {
+            return false;
         }
 
-        // Fail-open: the comment is already in the board DB, so log and continue.
+        let mut messages = Vec::with_capacity(jobs.len());
+        for job in &jobs {
+            let content = crate::agent::message_router::incoming_content(job).await;
+            if content.trim().is_empty() {
+                tracing::warn!(
+                    agent_id = %self.agent_id,
+                    pending_job = ?job.pending_job_id,
+                    kind = ?job.kind,
+                    "Empty incoming message skipped — settling and confirming its pending row",
+                );
+                crate::jobs::settle_dropped(
+                    job.pending_job_id.as_deref(),
+                    "the message carries no content",
+                )
+                .await;
+                crate::agent::message_router::confirm_pending_delivery(job).await;
+                continue;
+            }
+            self.remember_file_roots(job).await;
+            let mut message = crate::session::user_msg_with_ts(&content, None);
+            message.pending_job_id.clone_from(&job.pending_job_id);
+            messages.push(message);
+            if let Some(record) = crate::agent::message_router::TurnRecord::of(job) {
+                self.turn_records.push(record.clone());
+                self.unanswered_records.push(record);
+            }
+        }
+        if messages.is_empty() {
+            return false;
+        }
+
+        // Fail-open: the message is already durable in its own store, so log and continue.
         self.persist_messages_fail_open(&messages).await;
+        true
+    }
+
+    /// Keep the non-durable messages a paused turn could otherwise lose: they have no pending row
+    /// to replay, so they are persisted into the session while durable envelopes stay queued for
+    /// replay (never both persisted and replayed).
+    async fn preserve_pending_messages(&mut self) {
+        let mut jobs = Vec::new();
+        if let Some(inbox) = &self.note_inbox {
+            jobs.extend(std::mem::take(&mut *inbox.pending.lock().unwrap_poison()));
+        }
+        if let Some(rx) = &mut self.incoming_rx {
+            while let Ok(job) = rx.try_recv() {
+                jobs.push(job);
+            }
+        }
+        let mut messages = Vec::new();
+        for job in &jobs {
+            if job.pending_job_id.is_some() {
+                continue;
+            }
+            let content = crate::agent::message_router::incoming_content(job).await;
+            if content.trim().is_empty() {
+                continue;
+            }
+            self.remember_file_roots(job).await;
+            messages.push(crate::session::user_msg_with_ts(&content, None));
+        }
+        if !messages.is_empty() {
+            self.persist_messages_fail_open(&messages).await;
+        }
+    }
+
+    async fn remember_file_roots(&mut self, job: &crate::agent::message_router::AgentJob) {
+        crate::agent::message_router::add_job_roots(&mut self.file_roots, job).await;
+    }
+
+    /// Inject the durable results a waiting session's rounds and dispatches produced into the
+    /// session, at the same round boundary as every other incoming message. A result already in
+    /// the conversation is settled, never injected twice.
+    pub(crate) async fn drain_awaited_results(&mut self) -> anyhow::Result<()> {
+        if !self.waits_for_rounds() {
+            return Ok(());
+        }
+        // A ticket that left its phase ends the stage, and an unreadable board keeps waiting:
+        // its queued results are not delivered.
+        if let Some(ticket) = self.work.ticket()
+            && crate::pipeline::ticket_left_phase(&ticket.id, ticket.phase).await != Some(false)
+        {
+            return Ok(());
+        }
+        self.inject_awaited_results().await?;
+        Ok(())
+    }
+
+    /// The awaited-result injection once the caller has already verified the ticket is still in
+    /// its phase.
+    async fn inject_awaited_results(&mut self) -> anyhow::Result<bool> {
+        let pending = match crate::jobs::pending_result_jobs(&self.agent_id).await {
+            Ok(pending) => pending,
+            Err(e) => {
+                tracing::warn!(
+                    agent_id = %self.agent_id,
+                    error = %e,
+                    "Failed to read a waiting session's queued results — continuing without them",
+                );
+                return Ok(false);
+            }
+        };
+        self.inject_awaited_results_from(pending).await
+    }
+
+    /// Inject the queued results a poll already read.
+    async fn inject_awaited_results_from(
+        &mut self,
+        pending: Vec<(String, crate::agent::message_router::AgentJob)>,
+    ) -> anyhow::Result<bool> {
+        let mut messages = Vec::new();
+        let mut appended_ids = Vec::new();
+        for (id, job) in pending {
+            let already = self
+                .session
+                .history()
+                .iter()
+                .any(|message| message.pending_job_id.as_deref() == Some(id.as_str()))
+                || crate::jobs::queued_result_appended(&self.agent_id, &id).await;
+            if already {
+                self.settle_result_row(&id).await;
+                continue;
+            }
+            self.remember_file_roots(&job).await;
+            let mut message = crate::session::user_msg_with_ts(&job.content, None);
+            message.pending_job_id = Some(id.clone());
+            messages.push(message);
+            appended_ids.push(id);
+        }
+        if messages.is_empty() {
+            return Ok(false);
+        }
+        // Strict persistence: a failure ends the awaited turn (its stage cleanup then discards the
+        // queued rows) rather than settling a message that was never stored.
+        self.session
+            .persist_messages(&self.agent_id, &messages)
+            .await?;
+        for id in appended_ids {
+            self.settle_result_row(&id).await;
+        }
+        Ok(true)
+    }
+
+    async fn settle_result_row(&self, id: &str) {
+        if let Err(e) = crate::jobs::settle_delivered_result(id).await {
+            tracing::warn!(
+                pending_job = %id,
+                error = %e,
+                "Failed to settle a delivered result — it stays for the next reclaim",
+            );
+        }
     }
 
     /// Persist fail-open: on failure they still reach the memory and the tail.
@@ -2126,7 +2282,7 @@ impl Agent {
     /// skips.
     pub(crate) async fn maybe_summarize_after_delivery(&mut self) {
         if !self.role.is_long_lived_chat()
-            || self.turn_state.settled_tool_results
+            || self.settled_tool_results
             || self.is_cancelled()
             || crate::shutdown::aborting()
         {
@@ -2407,11 +2563,13 @@ pub(crate) async fn run_agent(
         resume,
         round,
         run,
+        None,
     )
     .await
 }
 
-/// [`run_agent`] carrying the pending-envelope identity behind each turn message.
+/// [`run_agent`] carrying the pending-envelope identity behind each turn message and the
+/// consumer loop's sink for answers delivered before the turn continues.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn run_agent_with_sources(
     agent_id: String,
@@ -2428,6 +2586,7 @@ pub(crate) async fn run_agent_with_sources(
     resume: bool,
     round: Option<RoundOpts>,
     run: Option<RunAs>,
+    answer_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::agent::message_router::TurnAnswer>>,
 ) -> (Agent, Option<String>) {
     // Unregister from the message router on EVERY exit path, a mid-work panic included — a leaked
     // entry keeps routing comments to a dead agent.
@@ -2452,6 +2611,7 @@ pub(crate) async fn run_agent_with_sources(
     let mut agent = Agent::new(agent_id, role, ws, work, user_name, channel, account, run);
     agent.incoming_rx = incoming_rx;
     agent.note_inbox = note_inbox;
+    agent.answer_tx = answer_tx;
     if let Some(round) = round {
         agent.round_ts = Some(round.round_ts);
         agent.first_call_notify = round.first_call_notify;
@@ -2497,10 +2657,7 @@ pub(crate) async fn run_agent_with_sources(
                 );
             }
             let classification = failure_classification(&agent, Some(&e));
-            // Only a stop that ABORTS the run is cooperative. An urgent interrupt ends the turn and
-            // leaves the run to carry on, so a turn that errored after one failed like any other.
-            let stopped = agent.stop().is_some_and(StopReason::is_aborting)
-                || crate::launch::is_cooperative_end(&e);
+            let stopped = agent.stop().is_some() || crate::launch::is_cooperative_end(&e);
             agent.run_failure = (!stopped).then_some(crate::RunFailure::Technical);
             run_end.ended(classification);
             let error_chain = crate::util::failure_detail(&format!("{e:#}"), "agent failure log");
@@ -2585,11 +2742,9 @@ pub(crate) fn failure_class_from_error(
 /// [`Agent::stop`] — one derivation, one precedence — and only a run nothing stopped is classified
 /// by its error. The global shutdown token fires on any stop request and on a completed drain, so
 /// it must never be mislabeled an internal cancel. Whether the run counts as a technical failure is
-/// [`Agent::stop`]'s answer, never a label comparison — and only a stop that ABORTS the run names
-/// the ending: an interrupt ended a turn, not the run, so a turn that then failed is classified by
-/// its own error.
+/// [`Agent::stop`]'s answer, never a label comparison.
 fn failure_classification(agent: &Agent, error: Option<&anyhow::Error>) -> &'static str {
-    if let Some(stop) = agent.stop().filter(|stop| stop.is_aborting()) {
+    if let Some(stop) = agent.stop() {
         stop.label()
     } else if let Some(class) = error.and_then(failure_class_from_error) {
         class.label()
@@ -2732,6 +2887,11 @@ mod tests {
             channel: String::new(),
             incoming_rx: None,
             note_inbox: None,
+            answer_tx: None,
+            turn_records: Vec::new(),
+            unanswered_records: Vec::new(),
+            retained_answer: None,
+            file_roots: Vec::new(),
             provider: crate::providers::selection::ProviderSelection::default(),
             round_ts: None,
             first_call_notify: None,
@@ -2741,7 +2901,7 @@ mod tests {
             run_failure: None,
             sleep_ended: false,
             turn_recorded: false,
-            turn_state: crate::TurnState::default(),
+            settled_tool_results: false,
             background_sessions: std::sync::Arc::new(
                 crate::tools::shell::BackgroundSessions::default(),
             ),
@@ -2813,29 +2973,6 @@ mod tests {
         assert_eq!(
             failure_classification(&internally_cancelled, None),
             "internal_cancel"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial(drain)] // serializes the process-global drain flag
-    fn an_interrupted_turn_that_then_failed_is_a_failure() {
-        crate::shutdown::drain_clear();
-        let agent = make_agent(vec![]);
-        agent.stop.fire(StopReason::Interrupted);
-        let err = anyhow::anyhow!("tool panicked");
-        assert_eq!(
-            failure_classification(&agent, Some(&err)),
-            "runtime",
-            "the turn was cut, then the run failed: the error names the ending"
-        );
-        assert_eq!(
-            agent.stop(),
-            Some(StopReason::Interrupted),
-            "the cut is still the turn's own record"
-        );
-        assert!(
-            !agent.cut_short(),
-            "an interrupt ends a turn and leaves the run to carry on"
         );
     }
 
@@ -3021,6 +3158,7 @@ mod tests {
             agent.agent_id = agent_id.into();
 
             let job = crate::agent::message_router::AgentJob {
+                legacy_urgent: false,
                 content: content.to_string(),
                 workspace_name: "test_ws".to_string(),
                 user_name: user_name.to_string(),
@@ -3033,7 +3171,6 @@ mod tests {
                 originating_workspace: None,
                 launch_id: None,
                 launch_own: false,
-                urgent: false,
             };
             let _ = tx.send(job);
 
@@ -3062,10 +3199,10 @@ mod tests {
         }
     }
 
-    /// A note the router pushed into the running turn's buffer is injected at the next step,
-    /// exactly like a ticket comment, and the buffer is left empty for the round after.
+    /// A note the router pushed into the running turn's buffer is injected at the next round
+    /// boundary, exactly like a ticket comment, and the buffer is left empty for the round after.
     #[tokio::test]
-    async fn test_drain_injects_a_buffered_note_at_the_next_step() {
+    async fn test_drain_injects_a_buffered_note_at_the_next_round_boundary() {
         crate::util::test::init_management_test_stores().await;
         let mut agent = make_agent(vec![]);
         agent.agent_id = "_test_buffered_note".into();
@@ -3075,6 +3212,7 @@ mod tests {
             .lock()
             .unwrap_poison()
             .push(crate::agent::message_router::AgentJob {
+                legacy_urgent: false,
                 content: crate::agent::format_note_message("analyst", "the ticket was re-scoped"),
                 workspace_name: "test_ws".to_string(),
                 user_name: String::new(),
@@ -3087,7 +3225,6 @@ mod tests {
                 originating_workspace: None,
                 launch_id: None,
                 launch_own: false,
-                urgent: false,
             });
         agent.note_inbox = Some(std::sync::Arc::clone(&inbox));
 
@@ -3103,6 +3240,55 @@ mod tests {
         assert!(
             inbox.pending.lock().unwrap_poison().is_empty(),
             "the inbox is drained by the round that read it"
+        );
+    }
+
+    /// A contract-bearing turn runs alone: a note arriving while it runs waits for its end.
+    #[tokio::test]
+    async fn an_asker_contract_branch_launch_absorbs_no_message() {
+        crate::util::test::init_management_test_stores().await;
+        let mut agent = make_agent(vec![]);
+        let mut launch = crate::util::test::launch(crate::Role::Worker, "worker_branch");
+        launch.identifier = Some("worker_branch".to_string());
+        launch.reply_to = Some(Box::new(crate::agent::message_router::Asker::of(
+            &crate::util::test::launch(crate::Role::Manager, "manager_ws"),
+            "test_ws",
+        )));
+        agent.session.launch = Some(launch);
+        agent.session.launch_own = true;
+        let inbox = std::sync::Arc::new(crate::agent::message_router::NoteInbox::default());
+        inbox
+            .pending
+            .lock()
+            .unwrap_poison()
+            .push(crate::agent::message_router::AgentJob {
+                legacy_urgent: false,
+                content: crate::agent::format_note_message("analyst", "wait for the next turn"),
+                workspace_name: "test_ws".to_string(),
+                user_name: String::new(),
+                channel: String::new(),
+                kind: crate::agent::message_router::MessageKind::AgentNote,
+                role: crate::Role::Worker,
+                reply_target: None,
+                pending_job_id: None,
+                pause_notice_id: None,
+                originating_workspace: None,
+                launch_id: None,
+                launch_own: false,
+            });
+        agent.note_inbox = Some(std::sync::Arc::clone(&inbox));
+
+        assert!(
+            !agent.drain_incoming_messages().await,
+            "a contract turn absorbs no pending message"
+        );
+        assert!(
+            agent.session.history().is_empty(),
+            "nothing is injected into a contract turn"
+        );
+        assert!(
+            !inbox.pending.lock().unwrap_poison().is_empty(),
+            "the note stays for the turn after it"
         );
     }
 
@@ -3690,7 +3876,7 @@ mod tests {
 
         // A settled turn is resume-like: the window would drop the just-settled result.
         let mut settled = over_threshold(crate::Role::Assistant);
-        settled.turn_state.settled_tool_results = true;
+        settled.settled_tool_results = true;
         settled.maybe_summarize_after_delivery().await;
 
         // A cancelled run never spends a summarization call on itself.
@@ -4392,120 +4578,6 @@ mod tests {
         chrome_release::clear_pending_releases();
     }
 
-    struct UrgentTestTool {
-        tool_name: &'static str,
-        result: String,
-        started: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    }
-
-    #[async_trait]
-    impl Tool for UrgentTestTool {
-        fn name(&self) -> &'static str {
-            self.tool_name
-        }
-
-        fn description(&self) -> String {
-            "test".into()
-        }
-
-        fn parameters_schema(&self) -> serde_json::Value {
-            serde_json::json!({})
-        }
-
-        async fn execute(
-            &self,
-            _ws: &crate::Workspace,
-            _args: serde_json::Value,
-        ) -> anyhow::Result<String> {
-            match &self.started {
-                Some(started) => {
-                    started.store(true, std::sync::atomic::Ordering::SeqCst);
-                    std::future::pending().await
-                }
-                None => Ok(self.result.clone()),
-            }
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn urgent_interrupt_records_the_phrase_and_returns_no_reply() {
-        crate::util::test::init_test_stores().await;
-        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let fake = std::sync::Arc::new(FakeProvider::new().ok_text_and_tool_calls(
-            "",
-            &[
-                ("quick", serde_json::json!({})),
-                ("hang", serde_json::json!({})),
-            ],
-        ));
-        let _provider_guard = install_fake_provider(fake);
-        let mut agent = make_agent_with_role(
-            vec![
-                Box::new(UrgentTestTool {
-                    tool_name: "quick",
-                    result: "the sibling's own result".into(),
-                    started: None,
-                }),
-                Box::new(UrgentTestTool {
-                    tool_name: "hang",
-                    result: String::new(),
-                    started: Some(std::sync::Arc::clone(&started)),
-                }),
-            ],
-            crate::Role::Engineer,
-        );
-        agent.agent_id = "e2e_urgent_interrupt".to_string();
-        let interrupt = agent.stop.interrupt_token();
-        let turn = tokio::spawn(async move {
-            let answer = agent.work(&["do two things"], false).await;
-            (agent, answer)
-        });
-        while !started.load(std::sync::atomic::Ordering::SeqCst) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        interrupt.cancel();
-
-        let (agent, answer) = turn.await.expect("the turn task must not panic");
-        assert_eq!(
-            answer.expect("an interrupted turn is not a failure"),
-            "",
-            "the turn hands back no reply: nothing is delivered"
-        );
-        assert!(
-            agent.turn_state.interrupted,
-            "the router must skip delivery for this turn"
-        );
-        assert!(!agent.is_cancelled(), "the interrupt is not a cancellation");
-
-        let history = agent.session.history().to_vec();
-        let results: Vec<String> = history
-            .iter()
-            .filter(|message| message.role == crate::ChatRole::Tool)
-            .map(|message| {
-                let payload: serde_json::Value =
-                    serde_json::from_str(&message.content).expect("tool result is JSON");
-                crate::util::json::get_str(&payload, "content")
-                    .expect("tool result has content")
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(results.len(), 2, "every call of the cut round has a result");
-        assert_eq!(
-            results[0], "the sibling's own result",
-            "a call that had already returned keeps its real result"
-        );
-        assert_eq!(
-            history.last().map(|message| message.content.as_str()),
-            Some("interrupted by the user"),
-            "the phrase is the session's whole record of the interruption"
-        );
-        assert!(
-            agent.session.pending_tool_frame().is_none(),
-            "no call is left dangling for a later turn to replay"
-        );
-    }
-
     async fn seed_launched_round(session: &str, job_id: &str) {
         crate::jobs::spawn_job(
             &crate::session::store().conn,
@@ -4557,21 +4629,11 @@ mod tests {
     #[serial_test::serial(provider, drain)]
     async fn a_waiting_session_answers_with_the_result_it_waited_for() {
         crate::util::test::init_test_stores().await;
-        let fake = std::sync::Arc::new(
-            FakeProvider::new()
-                .ok("first answer")
-                .ok("second answer")
-                .ok("third answer")
-                .ok("fourth answer"),
-        );
+        let fake = std::sync::Arc::new(FakeProvider::new().ok("first answer").ok("second answer"));
         let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
         for (session, job_id, expected) in [
-            (
-                "ticket_waits_1_engineer",
-                "waited_result_1",
-                "second answer",
-            ),
-            ("maintainer_waits_ws", "waited_result_2", "fourth answer"),
+            ("ticket_waits_1_engineer", "waited_result_1", "first answer"),
+            ("maintainer_waits_ws", "waited_result_2", "second answer"),
         ] {
             queue_result(session, job_id, "the round's findings").await;
 
@@ -4588,7 +4650,15 @@ mod tests {
 
             assert_eq!(
                 answer, expected,
-                "{session}: the delivered result's turn is the run's answer"
+                "{session}: the queued result is injected before the model call"
+            );
+            assert!(
+                agent
+                    .session
+                    .history()
+                    .iter()
+                    .any(|message| message.content.contains("the round's findings")),
+                "{session}: the result is in the conversation the model answered"
             );
             assert!(
                 !pending_row_exists(job_id).await,
@@ -4597,17 +4667,17 @@ mod tests {
         }
         assert_eq!(
             fake.request_fingerprints.lock().unwrap().len(),
-            4,
-            "each session's first turn and its delivered one called the model"
+            2,
+            "each session's queued result is injected into its single turn"
         );
     }
 
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
-    async fn an_answer_is_withheld_while_a_launched_round_is_outstanding() {
+    async fn a_queued_result_is_injected_before_the_answer_closes() {
         crate::util::test::init_test_stores().await;
         let session = "ticket_withholds_1_engineer";
-        let fake = std::sync::Arc::new(FakeProvider::new().ok("first answer").ok("second answer"));
+        let fake = std::sync::Arc::new(FakeProvider::new().ok("first answer"));
         let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
         seed_launched_round(session, "outstanding_round").await;
         queue_result(session, "outstanding_round", "the round's findings").await;
@@ -4620,12 +4690,50 @@ mod tests {
         let first = agent.work(&["answer me"], false).await;
         let answer = agent.run_with_rounds(first).await;
 
+        assert_eq!(answer.expect("the wait ends in an answer"), "first answer");
+        assert_eq!(
+            fake.request_fingerprints.lock().unwrap().len(),
+            1,
+            "the result is injected before the turn's only model call"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_finishing_turn_waits_for_an_outstanding_round_and_continues_with_its_result() {
+        crate::util::test::init_test_stores().await;
+        let session = "ticket_outstanding_1_engineer";
+        let fake = std::sync::Arc::new(FakeProvider::new().ok("first answer").ok("second answer"));
+        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
+        seed_launched_round(session, "still_running").await;
+        let session_for_task = session.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            queue_result(&session_for_task, "still_running", "the round's findings").await;
+        });
+
+        let mut agent = make_agent_on(
+            vec![],
+            session,
+            crate::workspace::test_ws("/tmp/test_ws_dispatch_wait_outstanding"),
+        );
+        let first = agent.work(&["answer me"], false).await;
+        let answer = agent.run_with_rounds(first).await;
+
         assert_eq!(
             answer.expect("the wait ends in an answer"),
-            "second answer",
-            "the answer is the delivered turn's, never the withheld one"
+            "first answer",
+            "the answer generated before the pending result stays the sinkless stage's round result"
         );
-        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 2);
+        assert_eq!(
+            fake.request_fingerprints.lock().unwrap().len(),
+            2,
+            "the result continues the same turn with another model call"
+        );
+        assert!(
+            !pending_row_exists("still_running").await,
+            "the consumed result's row is settled"
+        );
     }
 
     #[tokio::test]
@@ -4633,7 +4741,7 @@ mod tests {
     async fn a_result_already_in_the_conversation_is_not_injected_twice() {
         crate::util::test::init_test_stores().await;
         let session = "ticket_appended_1_engineer";
-        let fake = std::sync::Arc::new(FakeProvider::new());
+        let fake = std::sync::Arc::new(FakeProvider::new().ok("first answer"));
         let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
         queue_result(session, "appended_round", "the round's findings").await;
         crate::util::test::seed_session_row_with_identity(
@@ -4658,15 +4766,17 @@ mod tests {
             session,
             crate::workspace::test_ws("/tmp/test_ws_dispatch_wait_appended"),
         );
+        let first = agent.work(&["answer me"], false).await;
         let answer = agent
-            .run_with_rounds(Ok("first answer".to_string()))
+            .run_with_rounds(first)
             .await
             .expect("the settled result closes the run with the answer it already had");
 
         assert_eq!(answer, "first answer");
-        assert!(
-            fake.request_fingerprints.lock().unwrap().is_empty(),
-            "the result is never handed to a turn a second time"
+        assert_eq!(
+            fake.request_fingerprints.lock().unwrap().len(),
+            1,
+            "the result is never handed to the model a second time"
         );
         assert!(
             !pending_row_exists("appended_round").await,
@@ -4678,6 +4788,14 @@ mod tests {
     #[serial_test::serial(provider, drain)]
     async fn a_finished_stage_drains_its_inbox_before_closing() {
         crate::util::test::init_test_stores().await;
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let fake = std::sync::Arc::new(
+            FakeProvider::new()
+                .ok("first answer")
+                .ok("second answer")
+                .hold_call(1, std::sync::Arc::clone(&gate)),
+        );
+        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut agent = make_agent_on(
             vec![],
@@ -4685,35 +4803,291 @@ mod tests {
             crate::workspace::test_ws("/tmp/test_ws_dispatch_wait_inbox"),
         );
         agent.incoming_rx = Some(rx);
-        tx.send(crate::agent::message_router::AgentJob {
-            content: "a report for the stage inbox".to_string(),
-            workspace_name: "test_ws".to_string(),
-            user_name: String::new(),
-            channel: String::new(),
-            kind: crate::agent::message_router::MessageKind::CustomRoleNotify,
-            role: crate::Role::Custom,
-            reply_target: None,
-            pending_job_id: None,
-            pause_notice_id: None,
-            originating_workspace: None,
-            launch_id: None,
-            launch_own: false,
-            urgent: false,
-        })
-        .unwrap();
+        let fake_for_sender = fake.clone();
+        let sender = tokio::spawn(async move {
+            for _ in 0..500 {
+                if !fake_for_sender
+                    .request_fingerprints
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tx.send(crate::agent::message_router::AgentJob {
+                legacy_urgent: false,
+                content: "a report for the stage inbox".to_string(),
+                workspace_name: "test_ws".to_string(),
+                user_name: String::new(),
+                channel: String::new(),
+                kind: crate::agent::message_router::MessageKind::CustomRoleNotify,
+                role: crate::Role::Custom,
+                reply_target: None,
+                pending_job_id: None,
+                pause_notice_id: None,
+                originating_workspace: None,
+                launch_id: None,
+                launch_own: false,
+            })
+            .unwrap();
+            gate.notify_one();
+        });
 
-        let answer = agent
-            .run_with_rounds(Ok("the stage's answer".to_string()))
-            .await
-            .expect("the wait ends");
-        assert_eq!(answer, "the stage's answer");
+        let first = agent.work(&["answer me"], false).await;
+        let answer = agent.run_with_rounds(first).await.expect("the wait ends");
+        sender.await.expect("the sender finished");
+        assert_eq!(
+            answer, "first answer",
+            "the answer generated before the pending report stays the stage's round result"
+        );
         assert!(
             agent
                 .session
                 .history()
                 .iter()
                 .any(|message| message.content.contains("a report for the stage inbox")),
-            "a report routed to the stage's inbox is drained at Done, never dropped on unregister"
+            "a report arriving during the model call reaches the stage at the finish boundary"
+        );
+        assert_eq!(
+            fake.request_fingerprints.lock().unwrap().len(),
+            2,
+            "the finish-boundary drain continues the same turn with another model call"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_stage_keeps_messages_that_arrived_during_its_turn() {
+        crate::util::test::init_test_stores().await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut agent = make_agent_on(
+            vec![],
+            "ticket_failed_turn_1_engineer",
+            crate::workspace::test_ws("/tmp/test_ws_failed_stage_inbox"),
+        );
+        agent.incoming_rx = Some(rx);
+        tx.send(crate::agent::message_router::AgentJob {
+            legacy_urgent: false,
+            content: "a note during the failed turn".to_string(),
+            workspace_name: "test_ws".to_string(),
+            user_name: String::new(),
+            channel: String::new(),
+            kind: crate::agent::message_router::MessageKind::AgentNote,
+            role: crate::Role::Engineer,
+            reply_target: None,
+            pending_job_id: None,
+            pause_notice_id: None,
+            originating_workspace: None,
+            launch_id: None,
+            launch_own: false,
+        })
+        .expect("queue the message");
+
+        let result = agent
+            .run_with_rounds(Err(anyhow::anyhow!("the turn failed")))
+            .await;
+
+        assert!(result.is_err(), "the failed turn stays failed");
+        assert!(
+            agent
+                .session
+                .history()
+                .iter()
+                .any(|message| message.content.contains("a note during the failed turn")),
+            "a message that arrived during a failed stage turn is persisted for the re-drive"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_content_handover_settles_its_record_as_dropped() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let suffix = crate::generate_suffix();
+        let id = format!("empty_handover_{suffix}");
+        let target = format!("ticket_empty_handover_{suffix}_engineer");
+        let job = crate::agent::message_router::AgentJob::new(
+            "   ",
+            "empty_handover_ws",
+            "admin",
+            "gui",
+            crate::agent::message_router::MessageKind::UserMessage,
+            crate::Role::Assistant,
+        );
+        crate::agent::message_router::persist_pending(&job, id.clone(), &target)
+            .await
+            .expect("persist the handover");
+        crate::jobs::open_handover_record(&id, &job, &target, None)
+            .await
+            .expect("open the handover record");
+        let mut pending = job.clone();
+        pending.pending_job_id = Some(id.clone());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut agent = make_agent_on(
+            vec![],
+            &target,
+            crate::workspace::test_ws("/tmp/test_ws_empty_handover"),
+        );
+        agent.incoming_rx = Some(rx);
+        tx.send(pending).expect("queue the empty handover");
+
+        assert!(
+            !agent.drain_incoming_messages().await,
+            "an empty message is not injected"
+        );
+        assert!(
+            agent.session.history().is_empty(),
+            "no empty user message reaches the session"
+        );
+        assert!(
+            !crate::util::test::pending_row_exists(&id).await,
+            "the skipped handover's pending row is confirmed"
+        );
+        let (status, reason, _) = crate::util::test::record_row(&id)
+            .await
+            .expect("the handover record stands");
+        assert_eq!(status, crate::outcome::Outcome::Failed.as_str());
+        assert_eq!(
+            reason.as_deref(),
+            Some("the message carries no content"),
+            "the handover record is settled as dropped"
+        );
+        conn.execute("DELETE FROM jobs WHERE id = ?1", crate::db::params![id])
+            .await
+            .expect("clean up the handover record");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_finish_boundary_leaves_messages_queued_and_a_paused_one_keeps_notes() {
+        crate::util::test::init_test_stores().await;
+        let pending_note = || crate::agent::message_router::AgentJob {
+            legacy_urgent: false,
+            content: "pending message".to_string(),
+            workspace_name: "test_ws".to_string(),
+            user_name: String::new(),
+            channel: String::new(),
+            kind: crate::agent::message_router::MessageKind::AgentNote,
+            role: crate::Role::Engineer,
+            reply_target: None,
+            pending_job_id: None,
+            pause_notice_id: None,
+            originating_workspace: None,
+            launch_id: None,
+            launch_own: false,
+        };
+        let mut cancelled = make_agent(vec![]);
+        let cancel_inbox = std::sync::Arc::new(crate::agent::message_router::NoteInbox::default());
+        cancel_inbox
+            .pending
+            .lock()
+            .unwrap_poison()
+            .push(pending_note());
+        cancelled.note_inbox = Some(std::sync::Arc::clone(&cancel_inbox));
+        cancelled.stop.fire(StopReason::Cancelled);
+
+        let answer = cancelled
+            .finish_boundary("answer".to_string())
+            .await
+            .expect("a cancelled finish boundary returns");
+        assert_eq!(
+            answer.as_deref(),
+            Some("answer"),
+            "the generated answer is kept"
+        );
+        assert!(
+            cancelled.session.history().is_empty(),
+            "no message is injected into a cancelled turn"
+        );
+        assert_eq!(
+            cancel_inbox.pending.lock().unwrap_poison().len(),
+            1,
+            "the pending message stays for the next turn"
+        );
+
+        let mut paused = make_agent(vec![]);
+        let pause_inbox = std::sync::Arc::new(crate::agent::message_router::NoteInbox::default());
+        pause_inbox
+            .pending
+            .lock()
+            .unwrap_poison()
+            .push(pending_note());
+        paused.note_inbox = Some(std::sync::Arc::clone(&pause_inbox));
+        paused.stop.fire(StopReason::Paused);
+
+        let err = paused
+            .finish_boundary("answer".to_string())
+            .await
+            .expect_err("a paused finish boundary obeys the freeze");
+        assert!(
+            crate::launch::is_paused(&err),
+            "the turn ends with the workspace-pause stop"
+        );
+        assert!(
+            paused.is_paused_frozen(),
+            "the pause is obeyed at the finish boundary"
+        );
+        assert!(
+            paused
+                .session
+                .history()
+                .iter()
+                .any(|message| message.content.contains("pending message")),
+            "the non-durable note is kept in the session instead of being lost"
+        );
+        assert!(
+            pause_inbox.pending.lock().unwrap_poison().is_empty(),
+            "the kept note is not also left to be consumed while paused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paused_finish_boundary_settles_injected_records_with_its_answer() {
+        crate::util::test::init_management_test_stores().await;
+        let suffix = crate::generate_suffix();
+        let id = format!("paused_record_{suffix}");
+        let target = format!("ticket_paused_record_{suffix}_engineer");
+        let job = crate::agent::message_router::AgentJob::new(
+            "a message already injected into the turn",
+            "paused_record_ws",
+            "admin",
+            "gui",
+            crate::agent::message_router::MessageKind::UserMessage,
+            crate::Role::Assistant,
+        );
+        crate::agent::message_router::persist_pending(&job, id.clone(), &target)
+            .await
+            .expect("persist the handover");
+        crate::jobs::open_handover_record(&id, &job, &target, None)
+            .await
+            .expect("open the handover record");
+        let mut agent = make_agent_on(
+            vec![],
+            &target,
+            crate::workspace::test_ws("/tmp/test_ws_paused_record"),
+        );
+        agent.unanswered_records.push(TurnRecord {
+            pending_job_id: Some(id.clone()),
+            pause_notice_id: None,
+        });
+        agent.stop.fire(StopReason::Paused);
+
+        let err = agent
+            .finish_boundary("paused answer".to_string())
+            .await
+            .expect_err("the paused boundary obeys the freeze");
+        assert!(crate::launch::is_paused(&err));
+        let (status, _, answer) = crate::util::test::record_row(&id)
+            .await
+            .expect("the handover record stands");
+        assert_eq!(
+            status,
+            crate::outcome::Outcome::Done.as_str(),
+            "the generated answer settles the injected record"
+        );
+        assert_eq!(answer.as_deref(), Some("paused answer"));
+        assert!(
+            !crate::util::test::pending_row_exists(&id).await,
+            "the injected record's pending row is confirmed, never replayed on unpause"
         );
     }
 
@@ -4740,12 +5114,15 @@ mod tests {
         seed_launched_round(&session, "ended_round_running").await;
         queue_result(&session, "ended_round_finished", "stale findings").await;
 
+        let fake = std::sync::Arc::new(FakeProvider::new().ok("first answer"));
+        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
         let mut snapshot = crate::util::test::expect_ticket(store, &ticket_id).await;
         snapshot.phase = crate::pipeline::board::TicketPhase::Verification;
         let mut agent = make_agent_on(vec![], &session, ws);
         agent.work = crate::work_unit::WorkUnit::of_ticket(std::sync::Arc::new(snapshot));
 
-        let answer = agent.run_with_rounds(Ok("first answer".to_string())).await;
+        let first = agent.work(&["answer me"], false).await;
+        let answer = agent.run_with_rounds(first).await;
 
         assert!(
             answer.is_err(),
@@ -4763,8 +5140,93 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
+    async fn a_ticket_left_phase_with_only_a_queued_result_still_ends_the_stage() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let store = crate::pipeline::board::store();
+        let ws = crate::util::test::create_test_workspace(
+            "/tmp/test_ws_dispatch_wait_queued_only",
+            "dispatch_wait_queued_only_ws",
+        )
+        .await;
+        let ticket_id = crate::util::test::make_ticket(
+            store,
+            &ws,
+            "QueuedOnly",
+            crate::pipeline::board::TicketPhase::InDevelopment,
+        )
+        .await;
+        let session = crate::jobs::stage_session_id(&ticket_id, crate::Role::Engineer.as_str());
+        queue_result(&session, "queued_only_result", "stale findings").await;
+
+        let fake = std::sync::Arc::new(FakeProvider::new().ok("first answer"));
+        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
+        let mut snapshot = crate::util::test::expect_ticket(store, &ticket_id).await;
+        snapshot.phase = crate::pipeline::board::TicketPhase::Verification;
+        let mut agent = make_agent_on(vec![], &session, ws);
+        agent.work = crate::work_unit::WorkUnit::of_ticket(std::sync::Arc::new(snapshot));
+
+        let first = agent.work(&["answer me"], false).await;
+        let answer = agent.run_with_rounds(first).await;
+
+        assert!(
+            answer.is_err(),
+            "a stage whose ticket left its phase closes no answer even with only a queued result"
+        );
+        assert!(
+            !pending_row_exists("queued_only_result").await,
+            "the ended stage's queued result goes with it"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn sleep_cannot_bypass_a_waiting_sessions_rounds_barrier() {
+        crate::util::test::init_test_stores().await;
+        let session = "ticket_sleep_barrier_1_engineer";
+        let fake = std::sync::Arc::new(
+            FakeProvider::new()
+                .ok_tool_call("sleep")
+                .ok("second answer"),
+        );
+        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
+        seed_launched_round(session, "sleep_round").await;
+        let session_for_task = session.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            queue_result(&session_for_task, "sleep_round", "the round's findings").await;
+        });
+
+        let mut agent = make_agent_with_role(
+            vec![Box::new(crate::tools::SleepTool)],
+            crate::Role::Engineer,
+        );
+        agent.agent_id = session.to_string();
+        agent.workspace = std::sync::Arc::new(crate::workspace::test_ws(
+            "/tmp/test_ws_dispatch_wait_sleep_barrier",
+        ));
+
+        let first = agent.work(&["answer me"], false).await;
+        let answer = agent.run_with_rounds(first).await.expect("the wait ends");
+
+        assert_eq!(
+            answer, "second answer",
+            "sleep waits for the outstanding round and continues with its result"
+        );
+        assert_eq!(
+            fake.request_fingerprints.lock().unwrap().len(),
+            2,
+            "the result continues the turn after the sleep round"
+        );
+        assert!(!agent.sleep_ended, "the turn did not end silently");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
     async fn a_paused_workspace_suspends_the_wait_and_keeps_its_round() {
         crate::util::test::init_management_test_stores().await;
+        let fake = std::sync::Arc::new(FakeProvider::new().ok("first answer"));
+        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
         let ws = crate::util::test::create_test_workspace(
             "/tmp/test_ws_dispatch_wait_paused",
             "dispatch_wait_paused_ws",
@@ -4779,7 +5241,8 @@ mod tests {
             .expect("pause the workspace");
 
         let mut agent = make_agent_on(vec![], session, ws.clone());
-        let answer = agent.run_with_rounds(Ok("first answer".to_string())).await;
+        let first = agent.work(&["answer me"], false).await;
+        let answer = agent.run_with_rounds(first).await;
 
         assert!(
             answer.as_ref().err().is_some_and(crate::launch::is_paused),
@@ -4813,7 +5276,8 @@ mod tests {
             session,
             crate::workspace::test_ws("/tmp/test_ws_dispatch_wait_drained"),
         );
-        let answer = agent.run_with_rounds(Ok("first answer".to_string())).await;
+        let first = agent.work(&["answer me"], false).await;
+        let answer = agent.run_with_rounds(first).await;
         crate::shutdown::drain_clear();
 
         assert!(

@@ -39,8 +39,8 @@ pub use primitives::{
     UnwrapPoison, canonical_or_self, caseless_name_key, decode_html_entities, escape_html,
     extension_of, file_name_or_path, has_extension, image_format_native_label, is_http_url,
     is_line_break, is_video_extension, name_stem, neutralized_name, none_if_empty,
-    normalize_reply_text, push_escaped, strip_verbatim_prefix, take_urgent, truncate,
-    truncate_bytes, video_extension, video_mime_type, with_block_in_place,
+    normalize_reply_text, push_escaped, strip_verbatim_prefix, truncate, truncate_bytes,
+    video_extension, video_mime_type, with_block_in_place,
 };
 
 use async_trait::async_trait;
@@ -124,7 +124,6 @@ impl ReplyReference {
 /// placeholder — never dispatch it. The one shape that legitimately carries an empty `content` is
 /// a collected burst, whose text lives in its [`parts`](Self::parts).
 #[derive(Debug, Clone, Default)]
-#[expect(clippy::struct_excessive_bools)] // independent facts about one message, not states
 #[non_exhaustive]
 pub struct ChannelMessage {
     /// The user's canonical name, resolved from the channel binding at auth time — never derived
@@ -163,9 +162,6 @@ pub struct ChannelMessage {
     pub rich: bool,
     /// `content` leads with a voice transcript; the dispatch log names it without its content.
     pub dictated: bool,
-    /// The user's text opened with the urgent mark, consumed before composing `content`: the
-    /// message cuts a running turn instead of waiting behind it. Only a user-typed surface sets it.
-    pub urgent: bool,
     pub origin: Option<MessageOrigin>,
     /// The ledger entries this message stands for, settled once it reaches the pipeline.
     pub intake: Vec<i64>,

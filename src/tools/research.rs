@@ -436,8 +436,12 @@ pub(crate) async fn dispatch_deep_analysis(
     });
 
     Ok(format!(
-        "Deep analysis dispatched (job {job_id}). A compact answer will arrive in a later turn \
-         when the run completes, with the full detail delivered alongside it."
+        "Deep analysis dispatched (job {job_id}). A compact answer is injected into your running \
+         session at your next round boundary, before your next model call, when the run \
+         completes, if your \
+         turn is still running when it arrives — a later result starts a new turn, while a ticket \
+         stage or the maintainer holds its turn open for it — with the full detail delivered \
+         alongside it."
     ))
 }
 

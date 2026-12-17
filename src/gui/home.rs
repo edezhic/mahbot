@@ -1554,10 +1554,7 @@ impl HomeState {
         let sender = crate::users::ADMIN_USER_NAME.to_string();
 
         let super::attachment::Staged { dirs, markers } = staged;
-        // The urgent mark is read on the typed text, before the dictated part and markers are
-        // composed around it; a transcript never decides urgency.
-        let (typed, urgent) = crate::util::take_urgent(trimmed);
-        let content = compose_content(voice, &markers, &typed);
+        let content = compose_content(voice, &markers, trimmed);
 
         // An optimistic ID lets the page show the user's message at once. A command is read only
         // when it leads the message and is NOT optimistically shown: the control plane answers it
@@ -1597,7 +1594,6 @@ impl HomeState {
         msg.optimistic_id = optimistic_id;
         msg.reply_reference = reply;
         msg.dictated = voice.is_some();
-        msg.urgent = urgent;
 
         // Push to GUI_MESSAGE_TX; a send that never reaches the pipeline gives its staged copy back
         // and the composer what it cleared.

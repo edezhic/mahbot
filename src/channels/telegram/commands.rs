@@ -67,9 +67,8 @@ pub(crate) enum ControlInput {
 /// Which control-plane input a message carries.
 #[must_use]
 pub(crate) fn control_input(msg: &ChannelMessage) -> Option<ControlInput> {
-    // The urgent mark was consumed from `!/clear`, which arrives as `/clear`; a rich message is
-    // never a command.
-    if msg.urgent || msg.rich {
+    // A rich message is never a command.
+    if msg.rich {
         return None;
     }
     if let Some(action) = decode_action(&msg.content) {

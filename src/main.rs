@@ -1258,9 +1258,6 @@ async fn process_channel_message(msg: ChannelMessage) {
     let user_name = msg.user_name.clone();
     let channel = msg.channel.clone();
     let reply_target = msg.reply_target.clone();
-    // The urgency the surface decided when it took the mark off the typed text; the envelope
-    // carries it for every shape.
-    let urgent = msg.urgent;
     let mut parts = if msg.parts.is_empty() {
         vec![msg]
     } else {
@@ -1278,21 +1275,6 @@ async fn process_channel_message(msg: ChannelMessage) {
     for part in &mut parts {
         part.workspace.clone_from(&ws.name);
     }
-
-    // An urgent message cuts the assistant's running turn NOW — on staging, before anything about
-    // the message is understood, so the cut never waits for attachment extraction. The guard is
-    // held until the hand-over.
-    let announcement = if urgent && !mahbot::shutdown::aborting() {
-        mahbot::agent::message_router::announce_urgent(
-            &mahbot::agent::message_router::user_message_agent_id(
-                &user_name,
-                mahbot::Role::Assistant,
-                &ws.name,
-            ),
-        )
-    } else {
-        None
-    };
 
     // The raw typed text, so chat_history stores what the user wrote, not the enriched form.
     let mut originals = Vec::with_capacity(parts.len());
@@ -1364,12 +1346,9 @@ async fn process_channel_message(msg: ChannelMessage) {
         channel,
         mahbot::Role::Assistant,
         Some(reply_target),
-        urgent,
     )
     .await
     {
         tracing::warn!(error = %e, "Failed to route a user message");
     }
-    // The message is queued: the turn cut for it can stop waiting.
-    drop(announcement);
 }

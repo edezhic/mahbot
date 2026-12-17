@@ -26,8 +26,8 @@ use crate::channels::contract::{
     RefusedMarker, RelayMode, ReplyReference, SENDER_HANDLE_UNKNOWN, SendFailure, SendMessage,
     SendOutcome, SenderIdentity, Staging, UnwrapPoison, canonical_or_self, decode_html_entities,
     escape_html, has_extension, is_http_url, is_video_extension, name_stem, neutralized_name,
-    normalize_reply_text, parse_media_marker, push_escaped, strip_verbatim_prefix, take_urgent,
-    truncate, truncate_bytes, video_extension, with_block_in_place,
+    normalize_reply_text, parse_media_marker, push_escaped, strip_verbatim_prefix, truncate,
+    truncate_bytes, video_extension, with_block_in_place,
 };
 use crate::channels::telegram::commands::ACTION_PREFIX;
 use anyhow::Context;
@@ -67,7 +67,6 @@ struct IncomingAttachment {
     caption: Option<String>,
     kind: IncomingAttachmentKind,
     mime_type: Option<String>,
-    urgent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,7 +257,6 @@ enum Event {
 
 struct Reading {
     content: String,
-    urgent: bool,
     article: bool,
 }
 
@@ -279,31 +277,22 @@ fn readable_content(message: &serde_json::Value) -> Option<Reading> {
             } else {
                 text
             };
-            // Read on the typed text, before the forward attribution is composed onto content.
-            let (text, urgent) = take_urgent(text);
-            // A lone urgent mark is control input, so it is delivered as one, never reported
-            // unreadable.
-            if text.trim().is_empty() && !urgent {
-                return None;
-            }
             Some(Reading {
-                content: text.into_owned(),
-                urgent,
+                content: text.to_string(),
                 article: false,
             })
         }
         (Some(text), Some(article)) => Some(Reading {
             content: format!("{text}\n\n{article}"),
-            urgent: false,
             article: true,
         }),
         (None, Some(article)) => Some(Reading {
             content: article,
-            urgent: false,
             article: true,
         }),
         (None, None) => None,
     }
+    .filter(|reading| !reading.content.trim().is_empty())
 }
 
 /// The one message the readings make: the file first, the text after it. `None` when neither
@@ -317,14 +306,12 @@ fn compose_message(
         (reading, Some(mut file)) => {
             if let Some(reading) = reading {
                 file.content = format!("{}\n\n{}", file.content, reading.content);
-                file.urgent |= reading.urgent;
                 file.rich |= reading.article;
             }
             Some(file)
         }
         (Some(reading), None) => {
             let mut msg = ctx.into_channel_message(reading.content, None);
-            msg.urgent = reading.urgent;
             msg.rich = reading.article;
             Some(msg)
         }
@@ -2438,13 +2425,10 @@ impl TelegramChannel {
             .and_then(serde_json::Value::as_str)
             .map(String::from);
         let file_size = sub_obj.get("file_size").and_then(serde_json::Value::as_u64);
-        let (caption, urgent) = match message.get("caption").and_then(serde_json::Value::as_str) {
-            Some(caption) => {
-                let (caption, urgent) = take_urgent(caption);
-                (Some(caption.into_owned()), urgent)
-            }
-            None => (None, false),
-        };
+        let caption = message
+            .get("caption")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from);
         let mime_type = sub_obj
             .get("mime_type")
             .and_then(serde_json::Value::as_str)
@@ -2456,7 +2440,6 @@ impl TelegramChannel {
             caption,
             kind,
             mime_type,
-            urgent,
         })
     }
 
@@ -2563,8 +2546,7 @@ impl TelegramChannel {
             let _ = write!(content, "\n\n{caption}");
         }
 
-        let mut msg = ctx.into_attachment_message(content, staging_dir);
-        msg.urgent = attachment.urgent;
+        let msg = ctx.into_attachment_message(content, staging_dir);
         Ok(Some(msg))
     }
 
@@ -2586,9 +2568,7 @@ impl TelegramChannel {
             reason,
             attachment.caption.as_deref(),
         );
-        let mut msg = self.refuse_with_notice(ctx, &notice, content).await;
-        msg.urgent = attachment.urgent;
-        msg
+        self.refuse_with_notice(ctx, &notice, content).await
     }
 
     async fn refuse_with_notice(
@@ -3742,9 +3722,8 @@ fn merge_album_member(album: Option<ChannelMessage>, member: ChannelMessage) -> 
             album.attachment_dirs.extend(member.attachment_dirs);
             album.intake.extend(member.intake);
             album.forwarded |= member.forwarded;
-            // An album is one message: urgent when any of its members is, an article when any of
-            // them does — so its body is never read as control input.
-            album.urgent |= member.urgent;
+            // An album is one message: an article when any of its members is, so its body is
+            // never read as control input.
             album.rich |= member.rich;
             album
         }

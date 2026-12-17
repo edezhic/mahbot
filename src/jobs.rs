@@ -1227,7 +1227,17 @@ pub(crate) async fn pending_envelope(
 }
 
 /// The results queued for a waiting session, oldest first, as `(row id, content)`.
+#[cfg(test)]
 pub(crate) async fn pending_results(target_agent_id: &str) -> Result<Vec<(String, String)>> {
+    Ok(pending_result_jobs(target_agent_id)
+        .await?
+        .into_iter()
+        .map(|(id, job)| (id, job.content))
+        .collect())
+}
+
+/// The queued result envelopes of a waiting session, oldest first.
+pub(crate) async fn pending_result_jobs(target_agent_id: &str) -> Result<Vec<(String, AgentJob)>> {
     let rows = crate::session::store()
         .conn
         .query(
@@ -1253,7 +1263,7 @@ pub(crate) async fn pending_results(target_agent_id: &str) -> Result<Vec<(String
             }
         };
         if is_awaited_result(&job, target_agent_id) {
-            results.push((row.id, job.content));
+            results.push((row.id, job));
         }
     }
     Ok(results)
@@ -3599,6 +3609,7 @@ mod tests {
         let suffix = crate::generate_suffix();
         let workspace = format!("appended_ws_{suffix}");
         let job = AgentJob {
+            legacy_urgent: false,
             content: "do it".to_string(),
             workspace_name: workspace.clone(),
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
@@ -3611,7 +3622,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            urgent: false,
         };
         let agent_id = crate::agent::message_router::user_message_agent_id(
             crate::users::ADMIN_USER_NAME,
@@ -4379,6 +4389,7 @@ mod tests {
         let conn = &crate::session::store().conn;
         let target = "dropped_handover_agent";
         let job = AgentJob {
+            legacy_urgent: false,
             content: "wait for me".to_string(),
             workspace_name: "dropped_ws".to_string(),
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
@@ -4391,7 +4402,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            urgent: false,
         };
         let id = "dropped_handover";
         let envelope = serde_json::to_string(&job).expect("encode the envelope");
@@ -4887,6 +4897,7 @@ mod tests {
 
     fn handover_job(workspace: &str) -> crate::agent::message_router::AgentJob {
         crate::agent::message_router::AgentJob {
+            legacy_urgent: false,
             content: "draft it".to_string(),
             workspace_name: workspace.to_string(),
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
@@ -4899,7 +4910,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            urgent: false,
         }
     }
 
@@ -6144,6 +6154,7 @@ mod tests {
 
         // An envelope never made durable has no row to ask: it is delivered best-effort.
         let unpersisted = AgentJob {
+            legacy_urgent: false,
             pending_job_id: None,
             ..job
         };
@@ -6490,5 +6501,64 @@ mod tests {
             .await
             .unwrap();
         crate::launch_record::purge_orphans(conn).await.unwrap();
+    }
+
+    #[serial_test::serial(handover_records, drain)]
+    #[tokio::test]
+    async fn a_legacy_urgent_pending_envelope_replays_and_delivers() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let suffix = crate::generate_suffix();
+        let workspace = format!("legacy_urgent_ws_{suffix}");
+        let target = crate::agent::message_router::user_message_agent_id(
+            crate::users::ADMIN_USER_NAME,
+            Role::Engineer,
+            &workspace,
+        );
+        let mut rx = crate::agent::message_router::register_agent(&target);
+        let job = AgentJob::new(
+            "legacy urgent message",
+            &workspace,
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            MessageKind::UserMessage,
+            Role::Engineer,
+        );
+        let mut envelope = serde_json::to_value(&job).expect("encode the envelope");
+        envelope["urgent"] = serde_json::json!(true);
+        let id = format!("legacy_urgent_{suffix}");
+        let now = db::now();
+        conn.execute(
+            PENDING_JOB_INSERT_SQL,
+            crate::db::params![
+                id.as_str(),
+                target.as_str(),
+                Option::<String>::None,
+                Option::<String>::None,
+                envelope.to_string(),
+                now.as_str()
+            ],
+        )
+        .await
+        .expect("seed the legacy envelope");
+
+        let replayed = replay_pending_jobs_scoped(conn, &workspace)
+            .await
+            .expect("the replay runs");
+
+        assert_eq!(replayed, 1, "the legacy envelope is replayed");
+        let received = rx.try_recv().expect("the legacy message is delivered");
+        assert_eq!(received.content, "legacy urgent message");
+        assert_eq!(received.pending_job_id.as_deref(), Some(id.as_str()));
+        assert!(
+            !serde_json::to_string(&received)
+                .expect("encode")
+                .contains("\"urgent\""),
+            "the removed urgent mark is never written again"
+        );
+        crate::agent::message_router::unregister_agent(&target);
+        delete_pending_job(conn, &id)
+            .await
+            .expect("clean up the replayed row");
     }
 }

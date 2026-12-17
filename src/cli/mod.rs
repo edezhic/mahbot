@@ -495,8 +495,8 @@ const AGENTS_DELIVER_FLAG: Flag = Flag {
 const AGENTS_NOTE_FLAG: Flag = Flag {
     arg: "message",
     kind: FlagKind::Value,
-    purpose: "The note to put into the agent at its next step; make it self-contained — the \
-              agent cannot see your conversation (required)",
+    purpose: "The note to put into the agent at its next round boundary, or as a new turn when \
+              idle; make it self-contained — the agent cannot see your conversation (required)",
 };
 
 const AGENTS_AGENT_FLAG: Flag = Flag {
@@ -1054,15 +1054,18 @@ pub(crate) const FAMILIES: &[Family] = &[
         reference: None,
         purpose: "Hand work to any agent — dispatch a message, put a note into a running one, \
                   start a research round, list the active ones, stop one, or read a dispatch's \
-                  result. A dispatch finishes at once: its answer arrives later in your \
-                  assistant's conversation, and its acknowledgement prints the branch name and \
-                  the job id 'mahbot agents result --job-id <id>' reads",
+                  result. A dispatch finishes at once: its answer is injected into your \
+                  assistant's conversation at its next round boundary if its turn is still \
+                  running, or starts a new turn afterwards, and its acknowledgement prints the \
+                  branch name and the job id 'mahbot agents result --job-id <id>' reads",
         surface: Surface::Operations(&[
             Operation {
                 action: Some("dispatch"),
-                purpose: "Hand one message to an agent and finish — the answer arrives later in \
-                          your assistant's conversation, and the acknowledgement prints the branch \
-                          name and the job id 'mahbot agents result --job-id <id>' reads",
+                purpose: "Hand one message to an agent and finish — the answer is injected into \
+                          your assistant's conversation at its next round boundary if its turn is \
+                          still running, or starts a new turn afterwards, and the acknowledgement \
+                          prints the branch name and the job id 'mahbot agents result --job-id \
+                          <id>' reads",
                 flags: &[
                     AGENTS_MESSAGE_FLAG,
                     AGENTS_ADDRESSEE_FLAG,
@@ -1076,8 +1079,9 @@ pub(crate) const FAMILIES: &[Family] = &[
             },
             Operation {
                 action: Some("message"),
-                purpose: "Put a note into an agent at its next step; a branch that is not running \
-                          starts with the note as its first step",
+                purpose: "Put a note into an agent at its next round boundary, or as a new turn \
+                          when idle; a branch that is not running starts with the note as its \
+                          first step",
                 flags: &[AGENTS_NOTE_FLAG, AGENTS_AGENT_FLAG, AGENTS_ROLE_NAME_FLAG],
             },
             Operation {

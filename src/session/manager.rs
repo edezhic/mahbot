@@ -179,8 +179,8 @@ impl Session {
     }
 
     /// Append a turn's messages and session context into the loaded session. A turn answers one
-    /// message, or several when an urgent one cut the previous turn, in arrival order. The per-turn
-    /// blocks ride the FIRST message only. `pending_job_ids` aligns with `messages`; a message
+    /// message, or several, in arrival order. The per-turn blocks ride the FIRST message only.
+    /// `pending_job_ids` aligns with `messages`; a message
     /// persisted on behalf of a pending envelope records that row's id.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn append_turn_messages(

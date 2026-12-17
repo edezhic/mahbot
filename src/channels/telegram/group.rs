@@ -230,7 +230,6 @@ enum Release {
     PartCap,
     CharCap,
     Control,
-    Urgent,
     Stop,
 }
 
@@ -243,7 +242,6 @@ impl Release {
             Self::PartCap => "part_cap",
             Self::CharCap => "char_cap",
             Self::Control => "control",
-            Self::Urgent => "urgent",
             Self::Stop => "stop",
         }
     }
@@ -384,8 +382,7 @@ impl Collector {
 }
 
 /// The single message a burst becomes: the parts in send order plus the addressing, from the newest
-/// part. The record entries move onto the envelope, which is what the hand-over settles; the
-/// envelope is urgent when any part is.
+/// part. The record entries move onto the envelope, which is what the hand-over settles.
 fn group_message(mut parts: Vec<ChannelMessage>) -> ChannelMessage {
     let newest = parts
         .last()
@@ -397,13 +394,11 @@ fn group_message(mut parts: Vec<ChannelMessage>) -> ChannelMessage {
         .iter_mut()
         .flat_map(|part| std::mem::take(&mut part.intake))
         .collect();
-    let urgent = parts.iter().any(|part| part.urgent);
     let rich = parts.iter().any(|part| part.rich);
     let mut message = ChannelMessage::new(user_name, channel, String::new());
     message.reply_target = reply_target;
     message.parts = parts;
     message.rich = rich;
-    message.urgent = urgent;
     message.intake = intake;
     message
 }
@@ -482,8 +477,7 @@ async fn run_collector(
 }
 
 /// Take one part from the listener: control input is never collected — the group open in that chat
-/// goes ahead of it — an urgent message leaves at once with whatever group was open, the rest joins
-/// its sender's burst.
+/// goes ahead of it — the rest joins its sender's burst.
 async fn absorb(
     collector: &mut Collector,
     output: &mpsc::Sender<ChannelMessage>,
@@ -501,19 +495,6 @@ async fn absorb(
             return false;
         }
         return send_to_pipeline(output, intake, msg).await;
-    }
-    // An urgent message never waits: the parts collected before it go out with it.
-    if msg.urgent {
-        let mut released =
-            collector.release_chat(&msg.user_name, &msg.reply_target, Release::Urgent);
-        match released.last_mut() {
-            Some(group) => group.parts.push(Part::new(msg)),
-            None => released.push(Released {
-                parts: vec![Part::new(msg)],
-                release: Release::Urgent,
-            }),
-        }
-        return hand_over_all(output, intake, released).await;
     }
     if let Some(released) = collector.push(msg, Instant::now())
         && !hand_over(output, intake, released).await
@@ -761,48 +742,6 @@ mod tests {
         assert!(group.content.is_empty());
         let command = released(&mut output_rx).await;
         assert_eq!(command.content, "/clear");
-    }
-
-    /// An urgent message never waits for a burst, and is the last of the parts that go out with it.
-    #[tokio::test]
-    async fn collector_hands_an_urgent_message_over_at_once_with_the_open_group() {
-        let (output, mut output_rx) = mpsc::channel(8);
-        let (intake, _store, _dir) = test_intake().await;
-        let mut collector = Collector::default();
-
-        collector.push(part("alice", "chat", "one"), Instant::now());
-        collector.push(part("alice", "chat", "two"), Instant::now());
-        assert!(
-            collector.deadline().is_some(),
-            "the open group is waiting on its window"
-        );
-
-        let mut urgent = part("alice", "chat", "now");
-        urgent.urgent = true;
-        assert!(absorb(&mut collector, &output, &intake, urgent).await);
-
-        let group = output_rx
-            .try_recv()
-            .expect("the urgent message was handed over at once");
-        let contents: Vec<&str> = group
-            .parts
-            .iter()
-            .map(|part| part.content.as_str())
-            .collect();
-        assert_eq!(contents, ["one", "two", "now"]);
-        assert!(group.urgent, "the envelope is urgent when a part is");
-        assert_eq!(collector.deadline(), None, "nothing is left waiting");
-
-        // With no group open, the urgent message is a one-part release, moved rather than wrapped.
-        let mut solo = part("alice", "chat", "solo");
-        solo.urgent = true;
-        assert!(absorb(&mut collector, &output, &intake, solo).await);
-        let group = output_rx
-            .try_recv()
-            .expect("the urgent message is handed over at once");
-        assert!(group.parts.is_empty(), "a one-part release is the message");
-        assert_eq!(group.content, "solo");
-        assert!(group.urgent);
     }
 
     #[tokio::test]

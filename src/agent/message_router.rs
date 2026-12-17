@@ -59,7 +59,8 @@ pub enum MessageKind {
     AgentNote,
 }
 
-/// An unknown field makes the envelope unreadable rather than silently dropped.
+/// The durable handover envelope. An unknown field makes the envelope unreadable rather than
+/// silently dropped; the legacy `urgent` mark older builds persisted is accepted and ignored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentJob {
@@ -89,8 +90,10 @@ pub struct AgentJob {
     /// suppression) or a delegation view of someone else's launch (no chain/extract/suppression).
     #[serde(default)]
     pub launch_own: bool,
-    /// Urgent: it must not wait behind the running turn. Only a user-typed surface sets it.
-    pub urgent: bool,
+    /// The removed `urgent` mark older builds persisted: accepted on read and ignored, never
+    /// written back.
+    #[serde(default, rename = "urgent", skip_serializing)]
+    pub legacy_urgent: bool,
 }
 
 /// The conversation that asked for a forwarded reply: a reference to its launch/address, kept
@@ -122,68 +125,53 @@ impl AgentJob {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            urgent: false,
+            legacy_urgent: false,
         }
     }
 }
 
 static ROUTER: OnceLock<RwLock<HashMap<String, Consumer>>> = OnceLock::new();
 
-/// How long an urgent message may take to reach the queue: generous for its attachments, bounded so
-/// a lost one cannot stall.
-const URGENT_ARRIVAL_SECS: u64 = 600;
-
 struct Consumer {
     jobs: mpsc::UnboundedSender<AgentJob>,
-    urgent: Arc<UrgentArrivals>,
     /// The conversation's note inbox. `None` for a consumer-less registration, whose `jobs` sender
     /// already is that inbox.
     notes: Option<Arc<NoteInbox>>,
 }
 
-/// Notes addressed to a conversation whose turns run under a consumer loop. A running turn drains
-/// [`Self::pending`] before each model call; a note that arrives while no turn runs wakes the loop,
-/// which starts the next turn with it.
+/// Notes and mid-turn messages addressed to a conversation whose turns run under a consumer loop.
+/// A running turn drains [`Self::pending`] before each model call; a message that arrives while no
+/// turn runs wakes the loop, which starts the next turn with it.
 #[derive(Default)]
 pub(crate) struct NoteInbox {
     pub(crate) pending: std::sync::Mutex<Vec<AgentJob>>,
     changed: tokio::sync::Notify,
 }
 
-/// Urgent messages announced for one agent and not yet queued, with the token that ends each wait.
-#[derive(Default)]
-struct UrgentArrivals {
-    announced: std::sync::Mutex<Vec<(tokio::time::Instant, CancellationToken)>>,
-    changed: tokio::sync::Notify,
+/// The pending-envelope identities one injected message carries, for outcome settlement and
+/// confirmation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TurnRecord {
+    pub(crate) pending_job_id: Option<String>,
+    pub(crate) pause_notice_id: Option<String>,
 }
 
-impl UrgentArrivals {
-    /// An urgent message is on its way: cut the running turn and wait.
-    fn announce(&self) -> UrgentAnnouncement {
-        let token = CancellationToken::new();
-        self.announced
-            .lock()
-            .unwrap_poison()
-            .push((tokio::time::Instant::now(), token.clone()));
-        // `notify_waiters`, not `notify_one`: only a consumer with a turn running is cut.
-        self.changed.notify_waiters();
-        UrgentAnnouncement(token)
-    }
-
-    /// The announcements outstanding now; taking them means none is waited for twice.
-    fn take(&self) -> Vec<(tokio::time::Instant, CancellationToken)> {
-        std::mem::take(&mut *self.announced.lock().unwrap_poison())
+impl TurnRecord {
+    pub(crate) fn of(job: &AgentJob) -> Option<Self> {
+        (job.pending_job_id.is_some() || job.pause_notice_id.is_some()).then(|| Self {
+            pending_job_id: job.pending_job_id.clone(),
+            pause_notice_id: job.pause_notice_id.clone(),
+        })
     }
 }
 
-/// An urgent announcement owned by the task staging it: dropping it ends the wait.
-#[must_use]
-pub struct UrgentAnnouncement(CancellationToken);
-
-impl Drop for UrgentAnnouncement {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
+/// An answer the agent delivered mid-turn, before continuing with messages that arrived while it
+/// was generated: the consumer loop delivers it and settles the records it answered.
+#[derive(Debug)]
+pub(crate) struct TurnAnswer {
+    pub(crate) text: String,
+    pub(crate) records: Vec<TurnRecord>,
+    pub(crate) file_roots: Vec<std::path::PathBuf>,
 }
 
 /// Initialise the global table; consumers spawn lazily on first [`route`].
@@ -192,16 +180,6 @@ pub fn init_global() -> anyhow::Result<()> {
         .set(RwLock::new(HashMap::new()))
         .map_err(|_| anyhow::anyhow!("ROUTER already initialised"))?;
     Ok(())
-}
-
-/// Cut the turn `agent_id` runs now, before the urgent message is understood. `None` with no
-/// consumer.
-#[must_use]
-pub fn announce_urgent(agent_id: &str) -> Option<UrgentAnnouncement> {
-    let table = ROUTER.get()?.read().unwrap_poison();
-    table
-        .get(agent_id)
-        .map(|consumer| consumer.urgent.announce())
 }
 
 /// Route a job to `agent_id`'s consumer, spawning one under a write lock (double-checked) when it
@@ -237,9 +215,7 @@ pub fn route(agent_id: &str, job: AgentJob) -> bool {
     }
 
     let (tx, rx) = mpsc::unbounded_channel::<AgentJob>();
-    let urgent = Arc::new(UrgentArrivals::default());
     let inbox = Arc::new(NoteInbox::default());
-    let urgent_for_consumer = Arc::clone(&urgent);
     let inbox_for_consumer = Arc::clone(&inbox);
     let agent_id_for_consumer = agent_id.to_string();
     let agent_id_for_cleanup = agent_id_for_consumer.clone();
@@ -250,7 +226,6 @@ pub fn route(agent_id: &str, job: AgentJob) -> bool {
         agent_id.to_string(),
         Consumer {
             jobs: tx.clone(),
-            urgent,
             notes: Some(Arc::clone(&inbox)),
         },
     );
@@ -262,7 +237,6 @@ pub fn route(agent_id: &str, job: AgentJob) -> bool {
         let result = std::panic::AssertUnwindSafe(consumer_loop(
             agent_id_for_consumer,
             rx,
-            urgent_for_consumer,
             inbox_for_consumer,
         ))
         .catch_unwind()
@@ -295,7 +269,7 @@ pub fn route(agent_id: &str, job: AgentJob) -> bool {
 }
 
 /// The `UserMessage` envelope every owner-side producer builds; fields such a message never
-/// carries stay at their defaults, `urgent` included.
+/// carries stay at their defaults.
 fn user_message_job(
     content: String,
     workspace_name: String,
@@ -316,7 +290,7 @@ fn user_message_job(
     job
 }
 
-/// The agent ID [`route_user_message`] computes, for [`announce_urgent`].
+/// The agent ID [`route_user_message`] computes.
 #[must_use]
 pub fn user_message_agent_id(user_name: &str, role: Role, workspace_name: &str) -> String {
     // The same normalization `route_user_message` applies, so both name one agent.
@@ -325,7 +299,7 @@ pub fn user_message_agent_id(user_name: &str, role: Role, workspace_name: &str) 
 }
 
 /// Route a user message to `role`'s agent in a workspace, resolving the ID as
-/// [`user_message_agent_id`] does. `urgent` cuts the running turn and brings what waits with it.
+/// [`user_message_agent_id`] does.
 ///
 /// Manager-bound messages are persisted BEFORE routing (a crash between the two replays the row at
 /// boot); non-Manager ones are covered only by the dead-session poller. During a drain the message
@@ -337,7 +311,6 @@ pub async fn route_user_message(
     channel: String,
     role: Role,
     reply_target: Option<String>,
-    urgent: bool,
 ) -> anyhow::Result<()> {
     // Invariant: the routed identity is never empty (an admin is always seeded) and is normalized
     // once, so key and payload name the same person.
@@ -346,7 +319,7 @@ pub async fn route_user_message(
     let agent_id =
         crate::address::AgentAddress::routed(&user_name, role.as_str(), &workspace_name).id();
 
-    let mut job = user_message_job(
+    let job = user_message_job(
         content,
         workspace_name,
         user_name,
@@ -354,7 +327,6 @@ pub async fn route_user_message(
         role,
         reply_target,
     );
-    job.urgent = urgent;
 
     if job.role == Role::Manager {
         let launch = handover_launch(&job, &agent_id, None);
@@ -720,7 +692,6 @@ pub fn register_agent(agent_id: &str) -> mpsc::UnboundedReceiver<AgentJob> {
         agent_id.to_string(),
         Consumer {
             jobs: tx.clone(),
-            urgent: Arc::new(UrgentArrivals::default()),
             notes: None,
         },
     );
@@ -915,14 +886,17 @@ pub async fn queue_note(
 /// each carrying the last turn's envelope — its role, folder, account, channel and launch reference —
 /// so a note to a branch runs as that branch instead of an anonymous turn. A note references that
 /// launch as a delegation view (`launch_own` stays false), so chain, extraction and suppression
-/// remain with the launch's own outbox envelope.
+/// remain with the launch's own outbox envelope. A note left in the inbox when its turn ended is
+/// reshaped; every other message keeps its own envelope.
 fn adopt_notes(
     inbox: &NoteInbox,
     shape: Option<&AgentJob>,
     waiting: &mut std::collections::VecDeque<AgentJob>,
 ) {
     for mut note in std::mem::take(&mut *inbox.pending.lock().unwrap_poison()) {
-        if let Some(turn) = shape {
+        if note.kind == MessageKind::AgentNote
+            && let Some(turn) = shape
+        {
             note.role = turn.role;
             note.workspace_name.clone_from(&turn.workspace_name);
             note.user_name.clone_from(&turn.user_name);
@@ -939,93 +913,297 @@ async fn note_arrived(inbox: &NoteInbox) {
     inbox.changed.notified().await;
 }
 
-// The turn a queue forms: everything waiting up to and including the first urgent message, answered
-// with it last — else the one job at the front.
-fn take_turn_batch(waiting: &mut std::collections::VecDeque<AgentJob>) -> Vec<AgentJob> {
-    match waiting.iter().position(|job| job.urgent) {
-        Some(at) => waiting.drain(..=at).collect(),
-        None => waiting.drain(..1).collect(),
-    }
-}
-
 /// One validated job with the launch record its turn resolves to, when it has one.
 struct ResolvedJob {
     job: AgentJob,
     launch: Option<crate::Launch>,
 }
 
-impl ResolvedJob {
-    fn suppressed(&self) -> bool {
-        self.launch.as_ref().is_some_and(|launch| launch.suppressed)
+/// Whether a turn owns an execution contract — a chain step, an extract schema, a suppressed
+/// launch, or a launch that answers its own asker — and so runs as a single-job turn that absorbs
+/// nothing. Only a turn that owns its launch can carry such a contract: a delegation-view reference
+/// never does. An own launch whose record could not be resolved stays a turn of its own.
+pub(crate) fn is_contract_launch(launch: Option<&crate::Launch>, launch_own: bool) -> bool {
+    if !launch_own {
+        return false;
     }
+    launch.is_none_or(|launch| {
+        launch.chain.is_some()
+            || launch.extract.is_some()
+            || launch.suppressed
+            || launch.reply_to.is_some()
+    })
 }
 
-/// Split a validated batch by its delivery choice: what this turn answers, and what waits for a
-/// turn of its own. The turn's own choice is the last item's.
-fn split_by_delivery(queued: Vec<ResolvedJob>, turn: bool) -> (Vec<ResolvedJob>, Vec<ResolvedJob>) {
-    queued
-        .into_iter()
-        .partition(|item| item.suppressed() == turn)
+/// Whether a job's own content is non-empty and not whitespace-only.
+fn has_message_content(job: &AgentJob) -> bool {
+    !job.content.trim().is_empty()
 }
 
-// Hold the turn about to start for the urgent messages announced before it: their cut was taken at
-// staging, so they are still on their way and must be answered last. Bounded, and ended at once by
-// a shutdown or drain.
-async fn hold_for_urgent(
-    waiting: &mut std::collections::VecDeque<AgentJob>,
-    urgent: &UrgentArrivals,
-    rx: &mut mpsc::UnboundedReceiver<AgentJob>,
-    shutdown: &CancellationToken,
-    agent_id: &str,
-    hold: std::time::Duration,
-) -> bool {
-    // Only what was announced before this turn started is waited for; a later one either lands in
-    // this turn's queue or cuts the turn after the wait.
-    let awaiting = urgent.take();
-    let Some(deadline) = awaiting
-        .iter()
-        .map(|(announced, _)| *announced + hold)
-        .min()
-    else {
-        return true;
-    };
-    loop {
-        let settled = async {
-            for (_, token) in &awaiting {
-                token.cancelled().await;
-            }
-        };
-        let pulled = tokio::select! {
-            pulled = tokio::time::timeout_at(deadline, rx.recv()) => pulled,
-            () = settled => break,
-            () = shutdown.cancelled() => return false,
-            () = crate::shutdown::drain_wait() => return false,
-        };
-        match pulled {
-            Ok(Some(job)) => {
-                waiting.push_back(job);
-                // A queue that never empties must not postpone the turn past the window: the
-                // deadline is checked here because `timeout_at` polls the receive first.
-                if tokio::time::Instant::now() >= deadline {
-                    break;
-                }
-            }
-            Ok(None) => return true,
-            Err(_) => {
-                if awaiting.iter().any(|(_, token)| !token.is_cancelled()) {
-                    warn!(
-                        agent_id = %agent_id,
-                        "Message router: announced urgent message never arrived — answering what is queued",
-                    );
-                }
-                break;
+/// Whether a job joins a running conversational turn at the nearest round boundary. A service job
+/// and a job whose own launch carries a turn contract keep their own turn; a delegation-view launch
+/// reference, a bare handover and a surface launch handover do not.
+fn is_conversational(job: &AgentJob, launch: Option<&crate::Launch>) -> bool {
+    job.kind != MessageKind::RecoveryRetry
+        && has_message_content(job)
+        && !is_contract_launch(launch, job.launch_own)
+}
+
+/// The content an incoming message is injected with: a ticket comment is framed, a Manager
+/// user/agent message carries the drained chronicle of its own workspace, everything else is
+/// already framed by its producer.
+pub(crate) async fn incoming_content(job: &AgentJob) -> String {
+    // A ticket comment's role is the commenter's, not the receiver's: frame it before any role
+    // match can mistake it for the receiving agent's own message.
+    if job.kind == MessageKind::TicketComment {
+        return crate::agent::format_comment_message(&job.user_name, &job.content);
+    }
+    if job.role == Role::Manager
+        && matches!(
+            job.kind,
+            MessageKind::UserMessage | MessageKind::AgentMessage
+        )
+    {
+        // Flush the CDC drainer so a transition committed moments ago is materialized before
+        // the manager reads it.
+        if let Err(e) = crate::db::cdc::drain_once(&crate::pipeline::board::store().conn).await {
+            tracing::warn!(error = %e, "CDC flush before Manager user message failed");
+        }
+        let drained = crate::pipeline::chronicle::drain(&job.workspace_name).await;
+        if !drained.is_empty() {
+            return format!("{drained}\n{content}", content = job.content);
+        }
+    }
+    job.content.clone()
+}
+
+/// The workspace roots of every message a turn carries: each message resolves its relative
+/// `[IMAGE:]`/`[AUDIO:]`/`[VIDEO:]` markers and confines `[FILE:]` to its own workspace and the
+/// workspace its content originated in, never to the turn envelope's alone.
+#[derive(Default)]
+struct TurnFileRoots {
+    roots: Vec<std::path::PathBuf>,
+}
+
+impl TurnFileRoots {
+    fn add(&mut self, path: &str) {
+        self.add_path(std::path::PathBuf::from(path));
+    }
+
+    fn add_path(&mut self, path: std::path::PathBuf) {
+        if !self.roots.contains(&path) {
+            self.roots.push(path);
+        }
+    }
+
+    fn extend_paths(&mut self, paths: &[std::path::PathBuf]) {
+        for path in paths {
+            if !self.roots.contains(path) {
+                self.roots.push(path.clone());
             }
         }
     }
-    while let Ok(job) = rx.try_recv() {
-        waiting.push_back(job);
+
+    async fn add_workspace(&mut self, workspace_name: &str) {
+        if let Some(path) = resolve_workspace_root(workspace_name).await {
+            self.add_path(path);
+        }
     }
-    true
+
+    async fn add_job(&mut self, job: &AgentJob) {
+        add_job_roots(&mut self.roots, job).await;
+    }
+}
+
+/// Extend `roots` with the workspace and originating workspace of one message.
+pub(crate) async fn add_job_roots(roots: &mut Vec<std::path::PathBuf>, job: &AgentJob) {
+    for name in std::iter::once(job.workspace_name.as_str()).chain(
+        job.originating_workspace
+            .as_deref()
+            .filter(|origin| *origin != job.workspace_name),
+    ) {
+        if let Some(path) = resolve_workspace_root(name).await
+            && !roots.contains(&path)
+        {
+            roots.push(path);
+        }
+    }
+}
+
+async fn resolve_workspace_root(workspace_name: &str) -> Option<std::path::PathBuf> {
+    match crate::users::resolve_workspace(workspace_name).await {
+        Ok(Some(ws)) => Some(std::path::PathBuf::from(ws.path)),
+        Ok(None) => {
+            debug!(
+                workspace = %workspace_name,
+                "Message router: workspace not found — marker root skipped",
+            );
+            None
+        }
+        Err(e) => {
+            debug!(
+                workspace = %workspace_name,
+                error = %e,
+                "Message router: workspace lookup failed — marker root skipped",
+            );
+            None
+        }
+    }
+}
+
+/// The outcome of validating one job before its turn or its mid-turn injection.
+enum Validated {
+    Valid(Box<ResolvedJob>),
+    /// Refused, withdrawn or unreadable: already settled and confirmed, drop it.
+    Discard,
+    /// A transient launch-record read fault: keep the job for a later retry.
+    Retry(Box<AgentJob>),
+}
+
+/// Execution-time normalization every job goes through before it runs or joins a turn; a refused
+/// job is settled and confirmed here, so it can never take the rest of the batch.
+#[expect(clippy::too_many_lines)]
+async fn validate_job(agent_id: &str, mut item: AgentJob) -> Validated {
+    // A report whose record was stopped after it was routed is withdrawn: the durable row is the
+    // authority, and `stop` deleted it, so this copy must not arrive.
+    if !crate::jobs::envelope_wanted(&item).await {
+        info!(
+            agent_id = %agent_id,
+            pending_job = ?item.pending_job_id,
+            "Message router: the envelope was withdrawn — discarding",
+        );
+        confirm_pending_delivery(&item).await;
+        return Validated::Discard;
+    }
+    // TicketComment jobs NEVER reach the consumer loop — `try_route()` delivers them to agents
+    // draining in `llm_loop`.
+    if item.kind == MessageKind::TicketComment {
+        warn!(
+            agent_id = %agent_id,
+            "Consumer loop received TicketComment — was try_route() used instead of route()? Discarding",
+        );
+        confirm_pending_delivery(&item).await;
+        return Validated::Discard;
+    }
+
+    let launch = match resolve_launch_for_job(agent_id, &item).await {
+        Ok(launch) => launch,
+        Err(e) if crate::launch_record::is_corrupt_error(&e) => {
+            // An unreadable stored row can never resolve: refuse this item alone instead of
+            // wedging the conversation and starving every later queued message.
+            warn!(
+                agent_id = %agent_id,
+                pending_job = ?item.pending_job_id,
+                error = %e,
+                "Message router: unreadable launch record — dropping the job",
+            );
+            crate::jobs::settle_dropped(
+                item.pending_job_id.as_deref(),
+                "its launch record is unreadable",
+            )
+            .await;
+            confirm_pending_delivery(&item).await;
+            return Validated::Discard;
+        }
+        Err(e) => {
+            warn!(
+                agent_id = %agent_id,
+                pending_job = ?item.pending_job_id,
+                error = %e,
+                "Message router: could not resolve a job's launch — keeping the job queued",
+            );
+            return Validated::Retry(Box::new(item));
+        }
+    };
+    // An internal custom-role stage is not a durable launch: its reply runs as the shipped base
+    // role named by the stage address pin, never a live-role lookup.
+    if launch.is_none()
+        && item.role == Role::Custom
+        && let Some(stage_role) = crate::address::AgentAddress::parse(agent_id)
+            .and_then(|address| address.ticket_staffed_role())
+    {
+        item.role = stage_role;
+    }
+    // A launch and the role are one fact: derive the role from the launch FIRST, so a job cannot
+    // smuggle a launch past the guards.
+    item.role = item.role.for_launch(launch.as_ref());
+
+    // Execution-time invariant: pinned roles (Assistant) never run outside the user's personal
+    // workspace; empty-user envelopes are refused.
+    let Some(pinned_ws) =
+        crate::users::enforce_personal_pinning(item.role, &item.workspace_name, &item.user_name)
+    else {
+        error!(
+            agent_id = %agent_id,
+            role = %item.role.as_str(),
+            workspace = %item.workspace_name,
+            "Message router: pinned role with empty user — refusing to run unpinned, skipping job"
+        );
+        crate::jobs::settle_dropped(
+            item.pending_job_id.as_deref(),
+            "the handover names no user it could run as",
+        )
+        .await;
+        confirm_pending_delivery(&item).await;
+        return Validated::Discard;
+    };
+    item.workspace_name = pinned_ws;
+
+    // A custom-role job is meaningless without its launch, and a branch whose record was since
+    // deleted must never resume with a definition that is gone. Both are refused here.
+    let worker_branch_expected =
+        item.launch_id.is_some() || crate::address::is_launch_branch_id(agent_id);
+    if item.role == Role::Custom || (item.role == Role::Worker && worker_branch_expected) {
+        let refusal = match launch.as_ref() {
+            None => Some(if item.role == Role::Custom {
+                "the job carries no custom-role launch"
+            } else {
+                "the job carries no worker-branch launch"
+            }),
+            Some(launch) if item.role == Role::Custom => {
+                match crate::custom_role::get(&launch.name).await {
+                    Ok(Some(_)) => None,
+                    Ok(None) => Some("the custom role no longer exists"),
+                    Err(e) => {
+                        // A transient read failure is not a verdict: run the turn and let the error
+                        // surface later.
+                        warn!(
+                            agent_id = %agent_id,
+                            role = %launch.name,
+                            error = %e,
+                            "Message router: custom role lookup failed — running the turn anyway",
+                        );
+                        None
+                    }
+                }
+            }
+            Some(_) => None,
+        };
+        if let Some(refusal) = refusal {
+            warn!(
+                agent_id = %agent_id,
+                reason = %refusal,
+                "Message router: refusing a branch job",
+            );
+            // A chain step that cannot run stops its chain — never a silent drop: the chain's
+            // failure IS the delivery, and `chain::fail` drops its rows, this job's envelope
+            // included.
+            if let Some(chain) = launch.as_ref().and_then(|l| l.chain.as_deref()) {
+                crate::tools::chain::fail(chain, refusal).await;
+                return Validated::Discard;
+            }
+            crate::jobs::settle_dropped(item.pending_job_id.as_deref(), refusal).await;
+            confirm_pending_delivery(&item).await;
+            return Validated::Discard;
+        }
+    }
+    if let Some(chain) = launch.as_ref().and_then(|l| l.chain.as_deref())
+        && crate::jobs::chain_stopped(&chain.id).await != Some(false)
+    {
+        confirm_pending_delivery(&item).await;
+        return Validated::Discard;
+    }
+    Validated::Valid(Box::new(ResolvedJob { job: item, launch }))
 }
 
 /// What a consumer loop waiting on an empty queue gets next.
@@ -1100,17 +1278,25 @@ async fn resolve_launch_for_job(
     Ok(launch)
 }
 
-/// The consumer task for one agent: one turn at a time in queue order, an urgent message cutting
-/// the running turn and answered by the next one.
+/// Aborts the turn task if the consumer that owns it unwinds, so an orphaned turn never races a
+/// retry under the same agent id.
+struct TurnAbortGuard(tokio::task::AbortHandle);
+
+impl Drop for TurnAbortGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The consumer task for one agent: one turn at a time in queue order. Conversational messages
+/// join the running turn at its nearest round boundary; a contract-bearing launch runs alone.
 #[expect(clippy::too_many_lines)]
 async fn consumer_loop(
     agent_id: String,
     mut rx: mpsc::UnboundedReceiver<AgentJob>,
-    urgent: Arc<UrgentArrivals>,
     inbox: Arc<NoteInbox>,
 ) {
     let shutdown = crate::shutdown::shutdown_token();
-    let urgent_hold = std::time::Duration::from_secs(URGENT_ARRIVAL_SECS);
     let mut waiting: std::collections::VecDeque<AgentJob> = std::collections::VecDeque::new();
     // The last turn's envelope: a note that outlived its turn runs as the next turn of the SAME
     // conversation — its branch, folder and account — never as an anonymous one.
@@ -1147,185 +1333,35 @@ async fn consumer_loop(
         while let Ok(job) = rx.try_recv() {
             waiting.push_back(job);
         }
-        // An announced urgent message is still being staged: wait for the message itself and answer
-        // it last. A shutdown or drain ends this loop.
-        if !hold_for_urgent(
-            &mut waiting,
-            &urgent,
-            &mut rx,
-            &shutdown,
-            agent_id.as_str(),
-            urgent_hold,
-        )
-        .await
-            || crate::shutdown::aborting()
-        {
-            info!(agent_id = %agent_id, "Message router: draining — no new jobs pulled");
-            break;
-        }
-        // The batch ends with the first urgent message it holds — taken last; what is behind it is
-        // a later arrival with its own turn.
-        let batch = take_turn_batch(&mut waiting);
 
-        // Execution-time normalization every job of the batch goes through; a refused job is
-        // confirmed and dropped, so it cannot take the rest of the batch.
-        let mut validated: Vec<ResolvedJob> = Vec::with_capacity(batch.len());
-        let mut batch = batch.into_iter();
+        // Validate the leading jobs to form this turn: a contract-bearing or service job runs
+        // alone, while conversational jobs of any envelope batch in arrival order.
+        let mut validated: Vec<ResolvedJob> = Vec::new();
         let mut requeued = false;
-        while let Some(mut item) = batch.next() {
-            // A report whose record was stopped after it was routed is withdrawn: the durable row is
-            // the authority, and `stop` deleted it, so this copy must not arrive.
-            if !crate::jobs::envelope_wanted(&item).await {
-                info!(
-                    agent_id = %agent_id,
-                    pending_job = ?item.pending_job_id,
-                    "Message router: the envelope was withdrawn — discarding",
-                );
-                confirm_pending_delivery(&item).await;
-                continue;
-            }
-            // TicketComment jobs NEVER reach the consumer loop — `try_route()` delivers them to
-            // agents draining in `llm_loop`.
-            if item.kind == MessageKind::TicketComment {
-                warn!(
-                    agent_id = %agent_id,
-                    "Consumer loop received TicketComment — was try_route() used instead of route()? Discarding",
-                );
-                confirm_pending_delivery(&item).await;
-                continue;
-            }
-
-            let launch = match resolve_launch_for_job(&agent_id, &item).await {
-                Ok(launch) => launch,
-                Err(e) if crate::launch_record::is_corrupt_error(&e) => {
-                    // An unreadable stored row can never resolve: refuse this item alone instead
-                    // of wedging the conversation and starving every later queued message.
-                    warn!(
-                        agent_id = %agent_id,
-                        pending_job = ?item.pending_job_id,
-                        error = %e,
-                        "Message router: unreadable launch record — dropping the job",
-                    );
-                    crate::jobs::settle_dropped(
-                        item.pending_job_id.as_deref(),
-                        "its launch record is unreadable",
-                    )
-                    .await;
-                    confirm_pending_delivery(&item).await;
-                    continue;
-                }
-                Err(e) => {
-                    // A read fault is not a verdict: requeue the whole batch in its original order
-                    // and retry with backoff so the durable row is retried later.
-                    warn!(
-                        agent_id = %agent_id,
-                        pending_job = ?item.pending_job_id,
-                        error = %e,
-                        "Message router: could not resolve a job's launch — keeping the job queued",
-                    );
-                    let mut retry_jobs: Vec<AgentJob> =
-                        validated.drain(..).map(|resolved| resolved.job).collect();
-                    retry_jobs.push(item);
-                    retry_jobs.extend(batch);
-                    for retry in retry_jobs.into_iter().rev() {
-                        waiting.push_front(retry);
+        while let Some(item) = waiting.pop_front() {
+            match validate_job(&agent_id, item).await {
+                Validated::Discard => {}
+                Validated::Retry(item) => {
+                    waiting.push_front(*item);
+                    for resolved in validated.drain(..).rev() {
+                        waiting.push_front(resolved.job);
                     }
                     requeued = true;
                     break;
                 }
-            };
-            // An internal custom-role stage is not a durable launch: its reply runs as the shipped
-            // base role named by the stage address pin, never a live-role lookup.
-            if launch.is_none()
-                && item.role == Role::Custom
-                && let Some(stage_role) = crate::address::AgentAddress::parse(&agent_id)
-                    .and_then(|address| address.ticket_staffed_role())
-            {
-                item.role = stage_role;
-            }
-            // A launch and the role are one fact: derive the role from the launch FIRST, so a job
-            // cannot smuggle a launch past the guards.
-            item.role = item.role.for_launch(launch.as_ref());
-
-            // Execution-time invariant: pinned roles (Assistant) never run outside the user's
-            // personal workspace; empty-user envelopes are refused.
-            let Some(pinned_ws) = crate::users::enforce_personal_pinning(
-                item.role,
-                &item.workspace_name,
-                &item.user_name,
-            ) else {
-                error!(
-                    agent_id = %agent_id,
-                    role = %item.role.as_str(),
-                    workspace = %item.workspace_name,
-                    "Message router: pinned role with empty user — refusing to run unpinned, skipping job"
-                );
-                crate::jobs::settle_dropped(
-                    item.pending_job_id.as_deref(),
-                    "the handover names no user it could run as",
-                )
-                .await;
-                confirm_pending_delivery(&item).await;
-                continue;
-            };
-            item.workspace_name = pinned_ws;
-
-            // A custom-role job is meaningless without its launch, and a branch whose record was
-            // since deleted must never resume with a definition that is gone. Both are refused
-            // here.
-            let worker_branch_expected =
-                item.launch_id.is_some() || crate::address::is_launch_branch_id(&agent_id);
-            if item.role == Role::Custom || (item.role == Role::Worker && worker_branch_expected) {
-                let refusal = match launch.as_ref() {
-                    None => Some(if item.role == Role::Custom {
-                        "the job carries no custom-role launch"
-                    } else {
-                        "the job carries no worker-branch launch"
-                    }),
-                    Some(launch) if item.role == Role::Custom => {
-                        match crate::custom_role::get(&launch.name).await {
-                            Ok(Some(_)) => None,
-                            Ok(None) => Some("the custom role no longer exists"),
-                            Err(e) => {
-                                // A transient read failure is not a verdict: run the turn and let
-                                // the error surface later.
-                                warn!(
-                                    agent_id = %agent_id,
-                                    role = %launch.name,
-                                    error = %e,
-                                    "Message router: custom role lookup failed — running the turn anyway",
-                                );
-                                None
-                            }
-                        }
+                Validated::Valid(resolved) => {
+                    let resolved = *resolved;
+                    let conversational = is_conversational(&resolved.job, resolved.launch.as_ref());
+                    if !validated.is_empty() && !conversational {
+                        waiting.push_front(resolved.job);
+                        break;
                     }
-                    Some(_) => None,
-                };
-                if let Some(refusal) = refusal {
-                    warn!(
-                        agent_id = %agent_id,
-                        reason = %refusal,
-                        "Message router: refusing a branch job",
-                    );
-                    // A chain step that cannot run stops its chain — never a silent drop: the
-                    // chain's failure IS the delivery, and `chain::fail` drops its rows, this job's
-                    // envelope included.
-                    if let Some(chain) = launch.as_ref().and_then(|l| l.chain.as_deref()) {
-                        crate::tools::chain::fail(chain, refusal).await;
-                        continue;
+                    validated.push(resolved);
+                    if !conversational {
+                        break;
                     }
-                    crate::jobs::settle_dropped(item.pending_job_id.as_deref(), refusal).await;
-                    confirm_pending_delivery(&item).await;
-                    continue;
                 }
             }
-            if let Some(chain) = launch.as_ref().and_then(|l| l.chain.as_deref())
-                && crate::jobs::chain_stopped(&chain.id).await != Some(false)
-            {
-                confirm_pending_delivery(&item).await;
-                continue;
-            }
-            validated.push(ResolvedJob { job: item, launch });
         }
         if requeued {
             // The batch was requeued for a transient read: back off instead of spinning, keeping
@@ -1339,8 +1375,8 @@ async fn consumer_loop(
             continue;
         }
         resolve_backoff_ms = 250;
-        // The turn's identity — surface, user, channel, reply target — is the last item's: the
-        // urgent message is what the turn answers.
+        // The answer's destination — surface, user, channel, reply target — is the last item's;
+        // every message keeps its own origin for framing and file roots.
         let Some(ResolvedJob {
             job,
             launch: turn_launch,
@@ -1349,14 +1385,8 @@ async fn consumer_loop(
             continue;
         };
         shape = Some(job.clone());
-        // One turn answers its whole batch with one answer, so a suppressed handover never rides a
-        // turn that exists for another reason: a mixed batch is answered in two turns, the others
-        // going back to the front of the queue, in order, for a turn of their own.
         let suppressed = turn_launch.as_ref().is_some_and(|l| l.suppressed);
-        let (queued, deferred) = split_by_delivery(validated, suppressed);
-        for item in deferred.into_iter().rev() {
-            waiting.push_front(item.job);
-        }
+        let queued = validated;
 
         debug!(
             agent_id = %agent_id,
@@ -1400,25 +1430,18 @@ async fn consumer_loop(
             }
         };
 
-        // The job's own workspace, plus the one relayed content originated in when it differs:
-        // relative `[IMAGE:]`/`[AUDIO:]`/`[VIDEO:]` targets resolve there and `[FILE:]` is confined
-        // there.
-        let mut file_roots = vec![std::path::PathBuf::from(&ws.path)];
+        // Every message's own workspace, plus the one its relayed content originated in when it
+        // differs: relative `[IMAGE:]`/`[AUDIO:]`/`[VIDEO:]` targets resolve there and `[FILE:]`
+        // is confined there. Mid-turn messages extend this set as they arrive.
+        let mut file_roots = TurnFileRoots::default();
+        file_roots.add(&ws.path);
         if let Some(origin) = job.originating_workspace.as_deref()
             && origin != job.workspace_name
         {
-            match crate::users::resolve_workspace(origin).await {
-                Ok(Some(origin_ws)) => file_roots.push(std::path::PathBuf::from(&origin_ws.path)),
-                Ok(None) => debug!(
-                    workspace = %origin,
-                    "Message router: originating workspace not found — marker roots narrowed",
-                ),
-                Err(e) => debug!(
-                    workspace = %origin,
-                    error = %e,
-                    "Message router: originating workspace lookup failed — marker roots narrowed",
-                ),
-            }
+            file_roots.add_workspace(origin).await;
+        }
+        for item in &queued {
+            file_roots.add_job(&item.job).await;
         }
 
         let role = job.role;
@@ -1438,90 +1461,156 @@ async fn consumer_loop(
         let typing_tasks = setup_typing(&users).await;
         broadcast_typing(&users, &job.workspace_name, true);
 
-        // Each item the turn answers becomes its own message, in queue order; the urgent one is
-        // last.
-        let message = match (role, job.kind) {
-            (Role::Manager, MessageKind::UserMessage | MessageKind::AgentMessage) => {
-                // Flush the CDC drainer so a transition committed moments ago is materialized
-                // before the manager reads it.
-                if let Err(e) =
-                    crate::db::cdc::drain_once(&crate::pipeline::board::store().conn).await
-                {
-                    tracing::warn!(error = %e, "CDC flush before Manager user message failed");
-                }
-                let drained = crate::pipeline::chronicle::drain(&job.workspace_name).await;
-                if drained.is_empty() {
-                    job.content.clone()
-                } else {
-                    format!("{drained}\n{content}", content = job.content)
-                }
-            }
-            // A note is already framed as a note from its sender by [`route_note`].
-            _ => job.content.clone(),
-        };
-        let mut messages: Vec<String> =
-            queued.iter().map(|item| item.job.content.clone()).collect();
-        messages.push(message);
+        // Each item the turn answers becomes its own message, in queue order.
+        let mut messages: Vec<String> = Vec::with_capacity(queued.len() + 1);
+        for item in &queued {
+            messages.push(incoming_content(&item.job).await);
+        }
+        messages.push(incoming_content(&job).await);
 
         // The admin gets the Assistant's widened toolset and role prompt; everyone else the guest
         // Assistant. A branch launch is one Running Agents group; a built-in turn stays plain.
         let work = turn_work(turn_launch.as_ref());
-        // The turn answers every message of the batch. Two things cut it: an announcement (taken at
-        // staging) and an urgent job handed straight to the queue. Each message keeps the durable
-        // pending-envelope identity it arrived under.
-        let message_refs: Vec<&str> = messages.iter().map(String::as_str).collect();
         let mut pending_job_ids: Vec<Option<&str>> = queued
             .iter()
             .map(|item| item.job.pending_job_id.as_deref())
             .collect();
         pending_job_ids.push(job.pending_job_id.as_deref());
+        let initial_records: Vec<TurnRecord> = queued
+            .iter()
+            .map(|item| &item.job)
+            .chain(std::iter::once(&job))
+            .filter_map(TurnRecord::of)
+            .collect();
+        let mut pending_initial_records = initial_records.clone();
+        let (answer_tx, mut answer_rx) = mpsc::unbounded_channel::<TurnAnswer>();
         let mut queue_open = true;
         let answer_work = (work != WorkUnit::Turn).then(|| work.clone());
-        let mut turn = std::pin::pin!(crate::agent::run_agent_with_sources(
-            agent_id.clone(),
-            role,
-            &ws,
-            work,
-            &message_refs,
-            &pending_job_ids,
-            job.user_name.clone(),
-            job.channel.clone(),
-            None,
-            false,
-            None,
-            turn_launch
-                .clone()
-                .map(|launch| crate::agent::RunAs::Launch {
+        let turn_messages = messages;
+        let turn_pending: Vec<Option<String>> = pending_job_ids
+            .iter()
+            .map(|id| id.map(str::to_string))
+            .collect();
+        let turn_ws = ws.clone();
+        let spawn_launch = turn_launch.clone();
+        let turn_agent_id = agent_id.clone();
+        let turn_user = job.user_name.clone();
+        let turn_channel = job.channel.clone();
+        let advances_pointer = job.launch_own;
+        // The turn runs on its own task: the select handlers below touch the same stores, and in
+        // one task the turn's open writer transaction would deadlock or refuse their reads. The
+        // guard aborts it if the consumer unwinds, so no orphaned turn can race a retry.
+        let mut turn = tokio::spawn(async move {
+            let message_refs: Vec<&str> = turn_messages.iter().map(String::as_str).collect();
+            let pending_ids: Vec<Option<&str>> =
+                turn_pending.iter().map(Option::as_deref).collect();
+            crate::agent::run_agent_with_sources(
+                turn_agent_id,
+                role,
+                &turn_ws,
+                work,
+                &message_refs,
+                &pending_ids,
+                turn_user,
+                turn_channel,
+                None,
+                false,
+                None,
+                spawn_launch.map(|launch| crate::agent::RunAs::Launch {
                     launch,
-                    advances_pointer: job.launch_own,
+                    advances_pointer,
                 }),
-        ));
-        // `interrupt` is a no-op when the run has concluded or not registered itself yet; the
-        // message is answered by the next turn.
-        let (mut agent, response) = loop {
+                Some(answer_tx),
+            )
+            .await
+        });
+        let _turn_abort = TurnAbortGuard(turn.abort_handle());
+        let delivery = TurnDelivery {
+            agent_id: &agent_id,
+            job: &job,
+            role,
+            turn_launch: turn_launch.as_ref(),
+            users: &users,
+            ws_path: &ws.path,
+            queued: &queued,
+        };
+        let contract_turn = is_contract_launch(turn_launch.as_ref(), job.launch_own);
+        let mut intermediate_kept: Vec<String> = Vec::new();
+        let mut answered = false;
+        let joined = loop {
             tokio::select! {
                 done = &mut turn => break done,
+                Some(answer) = answer_rx.recv() => {
+                    deliver_intermediate(
+                        &delivery,
+                        answer,
+                        &mut pending_initial_records,
+                        &mut file_roots,
+                        &mut intermediate_kept,
+                    )
+                    .await;
+                    answered = true;
+                }
                 pulled = rx.recv(), if queue_open => match pulled {
                     Some(next) => {
-                        let urgent_job = next.urgent;
-                        waiting.push_back(next);
-                        if urgent_job && !crate::shutdown::aborting() {
-                            crate::agent::registry::AGENT_REGISTRY.interrupt(&agent_id);
+                        if contract_turn {
+                            waiting.push_back(next);
+                        } else {
+                            handle_mid_turn_job(
+                                &agent_id,
+                                &mut file_roots,
+                                &inbox,
+                                &mut waiting,
+                                next,
+                            )
+                            .await;
                         }
                     }
                     None => queue_open = false,
                 },
-                () = urgent.changed.notified(), if !crate::shutdown::aborting() => {
-                    crate::agent::registry::AGENT_REGISTRY.interrupt(&agent_id);
-                },
             }
         };
-
-        for (cancel, handle) in typing_tasks {
-            cancel.cancel();
-            stop_typing(handle).await;
+        let (mut agent, response) = match joined {
+            Ok(pair) => pair,
+            Err(e) if e.is_panic() => {
+                stop_typing_tasks(typing_tasks).await;
+                broadcast_typing(&users, &job.workspace_name, false);
+                std::panic::resume_unwind(e.into_panic())
+            }
+            Err(e) => {
+                warn!(agent_id = %agent_id, error = %e, "Message router: turn task ended unexpectedly");
+                stop_typing_tasks(typing_tasks).await;
+                broadcast_typing(&users, &job.workspace_name, false);
+                continue;
+            }
+        };
+        // Roots of every message the turn drained itself (notes, ticket comments, awaited results).
+        file_roots.extend_paths(&agent.file_roots);
+        // Answers sent just before the turn finished still go out before its final one.
+        while let Ok(answer) = answer_rx.try_recv() {
+            deliver_intermediate(
+                &delivery,
+                answer,
+                &mut pending_initial_records,
+                &mut file_roots,
+                &mut intermediate_kept,
+            )
+            .await;
+            answered = true;
         }
+
+        stop_typing_tasks(typing_tasks).await;
         broadcast_typing(&users, &job.workspace_name, false);
+
+        // The records this turn's messages carry: the batch it started with plus every message it
+        // drained mid-turn.
+        let all_records: Vec<TurnRecord> = initial_records
+            .iter()
+            .cloned()
+            .chain(agent.turn_records.iter().cloned())
+            .collect();
+        let mut remaining_records: Vec<TurnRecord> = std::mem::take(&mut pending_initial_records);
+        remaining_records.append(&mut agent.unanswered_records);
 
         // A chain step's answer goes on to the next step, or comes back as the chain's final
         // answer. A turn that produced no answer is a failure inside a chain. A deliberate stop
@@ -1537,8 +1626,7 @@ async fn consumer_loop(
             // A drain keeps the step's record for the next boot: the chain must not die with
             // neither an advance nor a failure.
             if !crate::shutdown::aborting() {
-                confirm_pending_delivery(&job).await;
-                confirm_turn_delivery(&queued, &[]).await;
+                confirm_records_delivery(&all_records, &intermediate_kept).await;
             }
             agent.maybe_summarize_after_delivery().await;
             continue;
@@ -1549,12 +1637,12 @@ async fn consumer_loop(
             // record stay, and nothing is reported as a failure. Resuming the workspace answers it
             // — no restart, no recovery poller.
             if agent.is_paused_frozen() {
-                if job.kind == MessageKind::UserMessage {
+                if !answered && job.kind == MessageKind::UserMessage {
                     deliver_unregistered_user_response(
                         crate::prompt::load_prompt("paused_turn.md").trim(),
                         &job,
                         &role,
-                        &file_roots,
+                        &file_roots.roots,
                     )
                     .await;
                 }
@@ -1565,11 +1653,11 @@ async fn consumer_loop(
             // notice. One still queued when a drain stops the consumer keeps `running` and boot
             // replay completes it.
             let reason = agent.failure_reason("the turn ended without an answer");
-            fail_turn_outcomes(&agent, &job, &queued, &reason).await;
+            fail_turn_outcomes(&agent, &job, &remaining_records, &reason).await;
             // A custom role's failure produces no answer: deliver the durable notice to the admin's
             // Assistant — never the emoji, never anything to the owner. A worker branch's failure
             // goes into the asking conversation.
-            let mut kept_launches = Vec::new();
+            let mut kept_launches = intermediate_kept;
             if !suppressed {
                 if role == Role::Custom {
                     if !agent.cut_short()
@@ -1591,15 +1679,17 @@ async fn consumer_loop(
                     .filter(|launch| launch.role == Role::Worker)
                 {
                     if !agent.cut_short() {
-                        kept_launches = route_worker_branch_reports(
-                            &agent_id,
-                            &worker_failure_text(),
-                            launch,
-                            &ws.path,
-                            &job,
-                            &queued,
-                        )
-                        .await;
+                        kept_launches.extend(
+                            route_worker_branch_reports(
+                                &agent_id,
+                                &worker_failure_text(),
+                                launch,
+                                &ws.path,
+                                &job,
+                                &queued,
+                            )
+                            .await,
+                        );
                     }
                 }
                 // The emoji only for a `UserMessage` job whose agent truly failed; internal kinds
@@ -1609,36 +1699,21 @@ async fn consumer_loop(
                         AGENT_FAILURE_EMOJI,
                         &job,
                         &role,
-                        &file_roots,
+                        &file_roots.roots,
                     )
                     .await;
                 }
             }
-            confirm_pending_delivery_except(&job, &kept_launches).await;
-            confirm_turn_delivery(&queued, &kept_launches).await;
+            confirm_records_delivery(&all_records, &kept_launches).await;
             continue;
         };
 
-        // A turn that delivers nothing: a sleep ended it deliberately, or an urgent message cut it
-        // — the channels get nothing, but the at-least-once boundary is still confirmed.
-        if agent.sleep_ended || agent.turn_state.interrupted {
-            // A sleep ended the turn deliberately: nothing to report is `done_no_answer`, not a
-            // failure. An urgent message cut it instead, and the answer it was writing is
-            // abandoned.
-            if agent.sleep_ended {
-                finish_turn_outcomes(&agent_id, &job, &queued, "").await;
-                confirm_pause_notices(&job, &queued).await;
-            } else {
-                fail_turn_outcomes(
-                    &agent,
-                    &job,
-                    &queued,
-                    "the turn was cut short before it answered",
-                )
-                .await;
-            }
-            confirm_turn_delivery(&queued, &[]).await;
-            confirm_pending_delivery(&job).await;
+        // A turn that delivers nothing: a sleep ended it deliberately — the channels get nothing,
+        // but the at-least-once boundary is still confirmed.
+        if agent.sleep_ended {
+            settle_answer_outcome(&agent_id, &job, &remaining_records, "").await;
+            confirm_pause_notices_records(&remaining_records).await;
+            confirm_records_delivery(&all_records, &intermediate_kept).await;
             continue;
         }
 
@@ -1657,111 +1732,214 @@ async fn consumer_loop(
             fail_turn_outcomes(
                 &agent,
                 &job,
-                &queued,
+                &remaining_records,
                 &agent.failure_reason("the turn ended without an answer"),
             )
             .await;
-            confirm_turn_delivery(&queued, &[]).await;
-            confirm_pending_delivery(&job).await;
+            confirm_records_delivery(&all_records, &intermediate_kept).await;
             continue;
         };
 
         // The answer is final and unwrapped here, so the record and the conversation carry the same
         // text.
-        finish_turn_outcomes(&agent_id, &job, &queued, &response).await;
-        confirm_pause_notices(&job, &queued).await;
-
         // Manager: a durable `<manager-message>` into the admin's Assistant or back into the asking
         // branch. Custom role: `<custom-role-message>`. Worker branch: `<worker-report>`.
-        let mut kept_launches = Vec::new();
-        if !suppressed {
-            match role {
-                Role::Manager => {
-                    let asker = match turn_launch.as_ref().and_then(|l| l.reply_to.as_deref()) {
-                        Some(asker) if asker_alive(asker).await => Some(asker.clone()),
-                        _ => None,
-                    };
-                    match asker {
-                        Some(reply) => {
-                            route_manager_reply_to_custom(
-                                &response,
-                                &job.workspace_name,
-                                &reply,
-                                job.pending_job_id.as_deref(),
-                            )
-                            .await;
-                        }
-                        None => {
-                            route_manager_notify(
-                                &response,
-                                &job.workspace_name,
-                                job.pending_job_id.as_deref(),
-                            )
-                            .await;
-                        }
+        let mut kept_launches = intermediate_kept;
+        kept_launches.extend(
+            delivery
+                .deliver_answer(&response, &remaining_records, true, &file_roots.roots)
+                .await,
+        );
+        // The schema a step asked for is spent the moment its answer is delivered.
+        clear_spent_schema(turn_launch.as_ref(), &queued).await;
+        confirm_records_delivery(&all_records, &kept_launches).await;
+
+        // A long-lived chat role's session over a summary trigger compacts here, after this reply
+        // is delivered and its pending row confirmed, in the pause before the user's next message.
+        agent.maybe_summarize_after_delivery().await;
+    }
+}
+
+/// The delivery context one turn's answers share: its envelope, role, launch and users.
+struct TurnDelivery<'a> {
+    agent_id: &'a str,
+    job: &'a AgentJob,
+    role: Role,
+    turn_launch: Option<&'a crate::Launch>,
+    users: &'a [UserRecord],
+    ws_path: &'a str,
+    queued: &'a [ResolvedJob],
+}
+
+impl TurnDelivery<'_> {
+    /// Deliver one answer through the turn's own envelope; returns launch records whose report
+    /// could not be persisted. The final answer of a worker branch reports under every launch the
+    /// turn answers, an intermediate one under its own record. A suppressed launch delivers
+    /// nothing.
+    async fn deliver(
+        &self,
+        answer: &str,
+        record: Option<&str>,
+        final_answer: bool,
+        file_roots: &[std::path::PathBuf],
+    ) -> Vec<String> {
+        if self.turn_launch.is_some_and(|launch| launch.suppressed) {
+            return Vec::new();
+        }
+        let mut kept = Vec::new();
+        match self.role {
+            Role::Manager => {
+                let asker = match self.turn_launch.and_then(|l| l.reply_to.as_deref()) {
+                    Some(asker) if asker_alive(asker).await => Some(asker.clone()),
+                    _ => None,
+                };
+                match asker {
+                    Some(reply) => {
+                        route_manager_reply_to_custom(
+                            answer,
+                            &self.job.workspace_name,
+                            &reply,
+                            record,
+                        )
+                        .await;
                     }
+                    None => route_manager_notify(answer, &self.job.workspace_name, record).await,
                 }
-                Role::Custom => {
-                    if let Some(launch) = turn_launch.as_ref() {
-                        let asker = asker_of(launch).await;
-                        if !response.is_empty() {
-                            route_custom_role_message(
-                                &response,
-                                &launch.name,
-                                &job.workspace_name,
-                                launch.identifier.as_deref(),
-                                asker.as_ref(),
-                                job.pending_job_id.as_deref(),
-                            )
-                            .await;
-                        }
-                    }
-                }
-                // A Worker job reaches the consumer loop only as a worker branch, so the launch is
-                // always there.
-                Role::Worker => {
-                    if let Some(launch) = turn_launch
-                        .as_ref()
-                        .filter(|launch| launch.role == Role::Worker)
-                    {
-                        if !response.is_empty() {
-                            kept_launches = route_worker_branch_reports(
-                                &agent_id, &response, launch, &ws.path, &job, &queued,
-                            )
-                            .await;
-                        }
-                    } else {
-                        error!(
-                            agent_id = %agent_id,
-                            "Message router: worker job carries no worker-branch launch — report dropped",
-                        );
-                    }
-                }
-                _ => {
-                    if users.is_empty() {
-                        deliver_unregistered_user_response(&response, &job, &role, &file_roots)
-                            .await;
-                    } else {
-                        deliver_single_user_response(
-                            &response,
-                            &users[0],
-                            &job,
-                            &role,
-                            &file_roots,
+            }
+            Role::Custom => {
+                if let Some(launch) = self.turn_launch {
+                    let asker = asker_of(launch).await;
+                    if !answer.is_empty() {
+                        route_custom_role_message(
+                            answer,
+                            &launch.name,
+                            &self.job.workspace_name,
+                            launch.identifier.as_deref(),
+                            asker.as_ref(),
+                            record,
                         )
                         .await;
                     }
                 }
             }
+            Role::Worker => {
+                if let Some(launch) = self.turn_launch.filter(|l| l.role == Role::Worker) {
+                    if !answer.is_empty() {
+                        if final_answer {
+                            kept.extend(
+                                route_worker_branch_reports(
+                                    self.agent_id,
+                                    answer,
+                                    launch,
+                                    self.ws_path,
+                                    self.job,
+                                    self.queued,
+                                )
+                                .await,
+                            );
+                        } else if !route_worker_branch_message(answer, launch, self.ws_path, record)
+                            .await
+                            && let Some(record) = record
+                        {
+                            kept.push(record.to_string());
+                        }
+                    }
+                } else {
+                    error!(
+                        agent_id = %self.agent_id,
+                        "Message router: worker job carries no worker-branch launch — report dropped",
+                    );
+                }
+            }
+            _ => {
+                if self.users.is_empty() {
+                    deliver_unregistered_user_response(answer, self.job, &self.role, file_roots)
+                        .await;
+                } else {
+                    deliver_single_user_response(
+                        answer,
+                        &self.users[0],
+                        self.job,
+                        &self.role,
+                        file_roots,
+                    )
+                    .await;
+                }
+            }
         }
-        // The schema a step asked for is spent the moment its answer is delivered.
-        clear_spent_schema(turn_launch.as_ref(), &queued).await;
-        confirm_turn_delivery(&queued, &kept_launches).await;
-        confirm_pending_delivery_except(&job, &kept_launches).await;
+        kept
+    }
 
-        // A long-lived chat role's session over a summary trigger compacts here, after this reply
-        // is delivered and its pending row confirmed, in the pause before the user's next message.
-        agent.maybe_summarize_after_delivery().await;
+    /// Settle the records one answer covers, deliver it through the turn's envelope, and confirm
+    /// the covered pending rows.
+    async fn deliver_answer(
+        &self,
+        answer: &str,
+        records: &[TurnRecord],
+        final_answer: bool,
+        file_roots: &[std::path::PathBuf],
+    ) -> Vec<String> {
+        settle_answer_outcome(self.agent_id, self.job, records, answer).await;
+        confirm_pause_notices_records(records).await;
+        let record = records
+            .iter()
+            .rev()
+            .find_map(|record| record.pending_job_id.as_deref());
+        let kept = self.deliver(answer, record, final_answer, file_roots).await;
+        confirm_records_delivery(records, &kept).await;
+        kept
+    }
+}
+
+/// Deliver one answer the turn produced before continuing, extending the turn's file roots and
+/// settling/confirming every record that answer covers.
+async fn deliver_intermediate(
+    delivery: &TurnDelivery<'_>,
+    answer: TurnAnswer,
+    pending_initial_records: &mut Vec<TurnRecord>,
+    file_roots: &mut TurnFileRoots,
+    intermediate_kept: &mut Vec<String>,
+) {
+    file_roots.extend_paths(&answer.file_roots);
+    let mut records = std::mem::take(pending_initial_records);
+    records.extend(answer.records);
+    intermediate_kept.extend(
+        delivery
+            .deliver_answer(&answer.text, &records, false, &file_roots.roots)
+            .await,
+    );
+}
+
+/// Stop every typing indicator task a turn started.
+async fn stop_typing_tasks(tasks: Vec<(CancellationToken, tokio::task::JoinHandle<()>)>) {
+    for (cancel, handle) in tasks {
+        cancel.cancel();
+        stop_typing(handle).await;
+    }
+}
+
+/// Validate a message that arrived while a turn was running and either inject it into that turn's
+/// inbox (extending the turn's file roots) or queue it for a turn of its own.
+async fn handle_mid_turn_job(
+    agent_id: &str,
+    file_roots: &mut TurnFileRoots,
+    inbox: &NoteInbox,
+    waiting: &mut std::collections::VecDeque<AgentJob>,
+    job: AgentJob,
+) {
+    match validate_job(agent_id, job).await {
+        Validated::Discard => {}
+        Validated::Retry(job) => waiting.push_back(*job),
+        Validated::Valid(resolved) => {
+            let resolved = *resolved;
+            if is_conversational(&resolved.job, resolved.launch.as_ref()) {
+                file_roots.add_job(&resolved.job).await;
+                inbox.pending.lock().unwrap_poison().push(resolved.job);
+                inbox.changed.notify_one();
+            } else {
+                waiting.push_back(resolved.job);
+            }
+        }
     }
 }
 
@@ -1828,15 +2006,12 @@ pub(crate) fn worker_failure_text() -> String {
 
 // A workspace-stop notice is consumed ONLY by a turn that ran to completion, whether or not the
 // Manager said anything. A failed or cut-short turn leaves the row to the delivery loop.
-async fn confirm_pause_notices(job: &AgentJob, queued: &[ResolvedJob]) {
-    for item in queued
+async fn confirm_pause_notices_records(records: &[TurnRecord]) {
+    for id in records
         .iter()
-        .map(|item| &item.job)
-        .chain(std::iter::once(job))
+        .filter_map(|record| record.pause_notice_id.as_deref())
     {
-        if let Some(id) = item.pause_notice_id.as_deref() {
-            crate::pipeline::notice::confirm_delivered(id).await;
-        }
+        crate::pipeline::notice::confirm_delivered(id).await;
     }
 }
 
@@ -1844,14 +2019,14 @@ async fn confirm_pause_notices(job: &AgentJob, queued: &[ResolvedJob]) {
 // the refusal paths. One sync retry, then log-and-continue: a duplicate re-delivery at next boot is
 // accepted. A built-in role's workspace-not-found row is never confirmed, so it re-routes and skips
 // at every boot until the workspace returns.
-async fn confirm_pending_delivery(job: &AgentJob) {
-    confirm_pending_delivery_except(job, &[]).await;
-}
-
-async fn confirm_pending_delivery_except(job: &AgentJob, kept_launches: &[String]) {
+pub(crate) async fn confirm_pending_delivery(job: &AgentJob) {
     let Some(id) = job.pending_job_id.as_deref() else {
         return;
     };
+    confirm_pending_id(id, &[]).await;
+}
+
+async fn confirm_pending_id(id: &str, kept_launches: &[String]) {
     if kept_launches.iter().any(|record| record == id) {
         return;
     }
@@ -1876,31 +2051,31 @@ async fn confirm_pending_delivery_except(job: &AgentJob, kept_launches: &[String
     }
 }
 
-/// Confirm the turn's earlier items too: each carries its own durable pending row.
-async fn confirm_turn_delivery(queued: &[ResolvedJob], kept_launches: &[String]) {
-    for item in queued {
-        confirm_pending_delivery_except(&item.job, kept_launches).await;
+/// Confirm every message the turn carried: each carries its own durable pending row.
+async fn confirm_records_delivery(records: &[TurnRecord], kept_launches: &[String]) {
+    for id in records
+        .iter()
+        .filter_map(|record| record.pending_job_id.as_deref())
+    {
+        confirm_pending_id(id, kept_launches).await;
     }
 }
 
-/// The command-line handovers a turn answered: its own job and those of the messages it carried.
-/// One turn answers them all, so each record is settled with the same outcome and text — the bare
-/// answer, after extraction and before the envelope its recipient's conversation receives.
-fn turn_record_ids<'a>(job: &'a AgentJob, queued: &'a [ResolvedJob]) -> Vec<&'a str> {
-    queued
-        .iter()
-        .map(|item| &item.job)
-        .chain(std::iter::once(job))
-        .filter_map(|item| item.pending_job_id.as_deref())
-        .collect()
+/// Settle the records whose messages were injected into a turn that is ending on pause: the
+/// generated answer covers them, so they are settled and their pending rows confirmed rather than
+/// replayed on unpause.
+pub(crate) async fn settle_paused_records(records: &[TurnRecord], answer: &str) {
+    settle_answer_records(records, answer).await;
+    confirm_pause_notices_records(records).await;
+    confirm_records_delivery(records, &[]).await;
 }
 
-/// Complete the records of the handovers this turn answered. A recovery retry, which knows only its
-/// own agent id, settles by the conversation as well.
-async fn finish_turn_outcomes(
+/// Settle the records one delivered answer answered. A recovery retry, which knows only its own
+/// agent id, settles by the conversation as well.
+async fn settle_answer_outcome(
     agent_id: &str,
     job: &AgentJob,
-    queued: &[ResolvedJob],
+    records: &[TurnRecord],
     answer: &str,
 ) {
     let state = if answer.trim().is_empty() {
@@ -1908,12 +2083,25 @@ async fn finish_turn_outcomes(
     } else {
         Outcome::Done
     };
-    let answer = (state == Outcome::Done).then_some(answer);
+    let outcome_answer = (state == Outcome::Done).then_some(answer);
     if job.kind == MessageKind::RecoveryRetry {
-        crate::jobs::settle_conversation(agent_id, state, None, answer).await;
+        crate::jobs::settle_conversation(agent_id, state, None, outcome_answer).await;
     }
-    for id in turn_record_ids(job, queued) {
-        crate::jobs::settle_record_answered(id, state, answer).await;
+    settle_answer_records(records, answer).await;
+}
+
+async fn settle_answer_records(records: &[TurnRecord], answer: &str) {
+    let state = if answer.trim().is_empty() {
+        Outcome::Empty
+    } else {
+        Outcome::Done
+    };
+    let outcome_answer = (state == Outcome::Done).then_some(answer);
+    for id in records
+        .iter()
+        .filter_map(|record| record.pending_job_id.as_deref())
+    {
+        crate::jobs::settle_record_answered(id, state, outcome_answer).await;
     }
 }
 
@@ -1922,7 +2110,7 @@ async fn finish_turn_outcomes(
 async fn fail_turn_outcomes(
     agent: &crate::Agent,
     job: &AgentJob,
-    queued: &[ResolvedJob],
+    records: &[TurnRecord],
     reason: &str,
 ) {
     let state = if agent.cut_short() {
@@ -1933,7 +2121,10 @@ async fn fail_turn_outcomes(
     if job.kind == MessageKind::RecoveryRetry {
         crate::jobs::settle_conversation(&agent.agent_id, state, Some(reason), None).await;
     }
-    for id in turn_record_ids(job, queued) {
+    for id in records
+        .iter()
+        .filter_map(|record| record.pending_job_id.as_deref())
+    {
         crate::jobs::settle_record(id, state, Some(reason)).await;
     }
 }
@@ -2831,239 +3022,9 @@ mod tests {
     use crate::tools::custom::AccountTools;
     use std::sync::Arc;
 
-    #[test]
-    fn a_turn_ends_with_its_urgent_message_and_leaves_later_arrivals() {
-        let job = |content: &str, urgent: bool| {
-            let mut job = make_job(Role::Assistant, "ws", "alice", "gui");
-            job.content = content.to_string();
-            job.urgent = urgent;
-            job
-        };
-        let contents = |batch: &[AgentJob]| -> Vec<String> {
-            batch.iter().map(|job| job.content.clone()).collect()
-        };
-
-        let mut waiting: std::collections::VecDeque<_> =
-            [job("one", false), job("two", false)].into();
-        assert_eq!(contents(&take_turn_batch(&mut waiting)), ["one"]);
-        assert_eq!(waiting.len(), 1, "the rest keeps its turn");
-
-        let mut waiting: std::collections::VecDeque<_> = [
-            job("one", false),
-            job("two", false),
-            job("urgent", true),
-            job("later", false),
-        ]
-        .into();
-        let batch = take_turn_batch(&mut waiting);
-        assert_eq!(contents(&batch), ["one", "two", "urgent"]);
-        assert_eq!(waiting.len(), 1, "a later arrival is not pulled forward");
-
-        let mut waiting: std::collections::VecDeque<_> = [job("urgent", true)].into();
-        assert_eq!(contents(&take_turn_batch(&mut waiting)), ["urgent"]);
-        assert!(waiting.is_empty());
-
-        let mut waiting: std::collections::VecDeque<_> = [
-            job("urgent-a", true),
-            job("urgent-b", true),
-            job("later", false),
-        ]
-        .into();
-        assert_eq!(contents(&take_turn_batch(&mut waiting)), ["urgent-a"]);
-        assert_eq!(contents(&take_turn_batch(&mut waiting)), ["urgent-b"]);
-        assert_eq!(contents(&take_turn_batch(&mut waiting)), ["later"]);
-    }
-
-    #[test]
-    fn a_batch_is_split_by_its_delivery_choice() {
-        let job = |content: &str, suppressed: bool| {
-            let mut job = make_job(Role::Assistant, "ws", "alice", "gui");
-            job.content = content.to_string();
-            let mut launch = crate::util::test::launch(Role::Assistant, "agent");
-            launch.suppressed = suppressed;
-            ResolvedJob {
-                job,
-                launch: Some(launch),
-            }
-        };
-        let contents = |batch: &[ResolvedJob]| -> Vec<String> {
-            batch.iter().map(|item| item.job.content.clone()).collect()
-        };
-
-        let (answered, deferred) =
-            split_by_delivery(vec![job("quiet", true), job("loud", false)], false);
-        assert_eq!(contents(&answered), ["loud"]);
-        assert_eq!(
-            contents(&deferred),
-            ["quiet"],
-            "the suppressed handover gets its own turn, where nothing is delivered"
-        );
-
-        let (answered, deferred) =
-            split_by_delivery(vec![job("loud", false), job("quiet", true)], true);
-        assert_eq!(contents(&answered), ["quiet"]);
-        assert_eq!(contents(&deferred), ["loud"]);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(drain)] // the hold observes the process-global drain flag
-    async fn a_pending_announcement_holds_the_turn_for_its_message() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let urgent = UrgentArrivals::default();
-        let announcement = urgent.announce();
-        let sender = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            let _ = tx.send(job_with_content("ordinary", false));
-            let _ = tx.send(job_with_content("urgent", true));
-            drop(announcement);
-        });
-
-        let mut waiting = std::collections::VecDeque::new();
-        let kept = hold_for_urgent(
-            &mut waiting,
-            &urgent,
-            &mut rx,
-            &CancellationToken::new(),
-            "test",
-            std::time::Duration::from_secs(30),
-        )
-        .await;
-        sender.await.expect("the sender must not panic");
-
-        assert!(kept, "the hold ended on its own message, not on a stop");
-        let contents: Vec<&str> = waiting.iter().map(|job| job.content.as_str()).collect();
-        assert_eq!(contents, ["ordinary", "urgent"]);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(drain)] // the hold observes the process-global drain flag
-    async fn an_announcement_that_never_arrives_is_given_up() {
-        let (_tx, mut rx) = mpsc::unbounded_channel();
-        let urgent = UrgentArrivals::default();
-        let shutdown = CancellationToken::new();
-        let hold = std::time::Duration::from_millis(50);
-        let mut waiting = std::collections::VecDeque::new();
-
-        let _lost = urgent.announce();
-        let started = std::time::Instant::now();
-        assert!(hold_for_urgent(&mut waiting, &urgent, &mut rx, &shutdown, "test", hold).await);
-        assert!(
-            started.elapsed() >= hold,
-            "the announced message had its whole window"
-        );
-        assert!(waiting.is_empty());
-        assert!(
-            urgent.take().is_empty(),
-            "the wait gave the announcement up"
-        );
-
-        let gone = urgent.announce();
-        drop(gone);
-        let started = std::time::Instant::now();
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                hold_for_urgent(
-                    &mut waiting,
-                    &urgent,
-                    &mut rx,
-                    &shutdown,
-                    "test",
-                    std::time::Duration::from_secs(600)
-                )
-            )
-            .await
-            .expect("a hand-over that will never arrive must not hold the queue")
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "a hand-over that will never arrive must not hold the queue"
-        );
-        assert!(urgent.take().is_empty(), "and nothing is left outstanding");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(drain)]
-    async fn a_drain_ends_the_urgent_hold() {
-        let (_tx, mut rx) = mpsc::unbounded_channel();
-        let urgent = UrgentArrivals::default();
-        let _announcement = urgent.announce();
-        let mut waiting = std::collections::VecDeque::new();
-
-        let _drain = crate::util::test::DrainGuard::begin();
-        let kept = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            hold_for_urgent(
-                &mut waiting,
-                &urgent,
-                &mut rx,
-                &CancellationToken::new(),
-                "test",
-                std::time::Duration::from_secs(600),
-            ),
-        )
-        .await
-        .expect("a drain ends the hold");
-        crate::shutdown::drain_clear();
-
-        assert!(!kept, "a drain stops the consumer, so nothing holds it");
-    }
-
-    #[tokio::test]
-    async fn announce_urgent_reaches_the_addressed_consumer() {
-        let _ = init_global();
-        let agent_id = format!("_test_announce_{}", crate::generate_suffix());
-        let _rx = register_agent(&agent_id);
-        let other = format!("_test_announce_other_{}", crate::generate_suffix());
-        let _other_rx = register_agent(&other);
-
-        let announcement = announce_urgent(&agent_id).expect("the consumer is running");
-
-        let arrivals = |id: &str| -> Arc<UrgentArrivals> {
-            Arc::clone(
-                &ROUTER
-                    .get()
-                    .expect("router initialised")
-                    .read()
-                    .unwrap_poison()
-                    .get(id)
-                    .expect("consumer registered")
-                    .urgent,
-            )
-        };
-        assert_eq!(
-            arrivals(&agent_id).take().len(),
-            1,
-            "the addressed consumer waits for the message"
-        );
-        assert!(
-            arrivals(&other).take().is_empty(),
-            "another agent's consumer is untouched"
-        );
-
-        assert!(
-            announce_urgent(&format!(
-                "_test_announce_absent_{}",
-                crate::generate_suffix()
-            ))
-            .is_none()
-        );
-
-        drop(announcement);
-        unregister_agent(&agent_id);
-        unregister_agent(&other);
-    }
-
-    fn job_with_content(content: &str, urgent: bool) -> AgentJob {
-        AgentJob {
-            content: content.to_string(),
-            urgent,
-            ..make_job(Role::Assistant, "ws", "alice", "gui")
-        }
-    }
-
     fn make_job(role: Role, workspace: &str, user: &str, channel: &str) -> AgentJob {
         AgentJob {
+            legacy_urgent: false,
             content: String::new(),
             workspace_name: workspace.to_string(),
             user_name: user.to_string(),
@@ -3076,7 +3037,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            urgent: false,
         }
     }
 
@@ -3109,11 +3069,11 @@ mod tests {
         let mut failed = make_job(Role::Manager, "notice_ws", "system", "");
         failed.pause_notice_id = Some("kept_after_failure".to_string());
 
-        let carried = ResolvedJob {
-            job: carried,
-            launch: None,
-        };
-        confirm_pause_notices(&job, std::slice::from_ref(&carried)).await;
+        let records: Vec<TurnRecord> = [carried, job.clone()]
+            .iter()
+            .filter_map(TurnRecord::of)
+            .collect();
+        confirm_pause_notices_records(&records).await;
 
         assert!(
             !still_there("consumed_turn").await,
@@ -3158,9 +3118,9 @@ mod tests {
                 .await
                 .expect("the handover's record row");
         }
-        let batch: Vec<ResolvedJob> = vec![carried, schema_asking, stranger]
+        let batch: Vec<TurnRecord> = [carried, schema_asking, stranger, job.clone()]
             .into_iter()
-            .map(|job| ResolvedJob { job, launch: None })
+            .filter_map(|job| TurnRecord::of(&job))
             .collect();
         // The turn answered, so the conversation holds the answer the records report.
         crate::util::test::seed_session_row(
@@ -3171,7 +3131,7 @@ mod tests {
         )
         .await;
 
-        finish_turn_outcomes(&target, &job, &batch, "the answer").await;
+        settle_answer_outcome(&target, &job, &batch, "the answer").await;
         for id in settled {
             let (status, _, _) = crate::util::test::record_row(id)
                 .await
@@ -3189,7 +3149,7 @@ mod tests {
                 .await
                 .expect("re-arm the record row");
         }
-        finish_turn_outcomes(&target, &job, &batch, "  \n").await;
+        settle_answer_outcome(&target, &job, &batch, "  \n").await;
         for id in settled {
             let (status, _, _) = crate::util::test::record_row(id)
                 .await
@@ -3253,7 +3213,7 @@ mod tests {
             .await
             .expect("the handover's record row");
 
-        finish_turn_outcomes(&target, &job, &[], "the recovered answer").await;
+        settle_answer_outcome(&target, &job, &[], "the recovered answer").await;
 
         let (status, _, answer) = crate::util::test::record_row("recovered_turn_job")
             .await
@@ -3691,7 +3651,6 @@ mod tests {
             id.to_string(),
             Consumer {
                 jobs: dummy_tx,
-                urgent: Arc::new(UrgentArrivals::default()),
                 notes: None,
             },
         );
@@ -3775,6 +3734,7 @@ mod tests {
         let user = resolve_single_user("admin").await.unwrap();
 
         let job = AgentJob {
+            legacy_urgent: false,
             content: "hello".to_string(),
             workspace_name: "default".to_string(),
             user_name: "admin".to_string(),
@@ -3787,7 +3747,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            urgent: false,
         };
 
         deliver_single_user_response(
@@ -4245,7 +4204,6 @@ mod tests {
                 agent_id.clone(),
                 Consumer {
                     jobs: tx,
-                    urgent: Arc::new(UrgentArrivals::default()),
                     notes: Some(Arc::clone(&inbox)),
                 },
             );
@@ -4307,7 +4265,6 @@ mod tests {
                 agent_id.clone(),
                 Consumer {
                     jobs: tx,
-                    urgent: Arc::new(UrgentArrivals::default()),
                     notes: Some(Arc::clone(&inbox)),
                 },
             );
@@ -4335,7 +4292,7 @@ mod tests {
         );
         assert!(
             rx.try_recv().is_err(),
-            "a note is injected at the next step, never queued as a turn"
+            "a note is injected at the next round boundary, never queued as a turn"
         );
 
         unregister_agent(&agent_id);
@@ -4381,18 +4338,13 @@ mod tests {
         setup_response_test_infra().await;
         let target =
             crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME.to_owned()).id();
+        let suffix = crate::generate_suffix();
+        let workspace = format!("team_ws_{suffix}");
+        let response = format!("FULL RESPONSE BODY — must survive verbatim §1 ✓ {suffix}");
+        let record = format!("manager_record_{suffix}");
 
-        // Snapshot existing rows so cleanup removes ONLY rows this test created.
-        let before: HashSet<String> = crate::jobs::list_pending_jobs(&crate::session::store().conn)
-            .await
-            .expect("list pending")
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-
-        route_manager_notify("", "team_ws", None).await;
-        let response = "FULL RESPONSE BODY — must survive verbatim §1 ✓";
-        route_manager_notify(response, "team_ws", None).await;
+        route_manager_notify("", &workspace, None).await;
+        route_manager_notify(&response, &workspace, None).await;
 
         let conn = &crate::session::store().conn;
         let pending = crate::jobs::list_pending_jobs(conn)
@@ -4402,7 +4354,11 @@ mod tests {
         // so a bare count for the target session would include other tests' rows.
         let matching: Vec<_> = pending
             .iter()
-            .filter(|r| r.target_agent_id == target && !before.contains(&r.id))
+            .filter(|r| {
+                r.target_agent_id == target
+                    && r.envelope.contains(&suffix)
+                    && r.envelope.contains(&response)
+            })
             .collect();
         assert_eq!(
             matching.len(),
@@ -4419,36 +4375,36 @@ mod tests {
         assert_eq!(deserialized.user_name, crate::users::ADMIN_USER_NAME);
         assert_eq!(
             deserialized.originating_workspace.as_deref(),
-            Some("team_ws"),
+            Some(workspace.as_str()),
             "the relayed job must name the source workspace so its [FILE:...] \
              markers stay authorized"
         );
         assert!(
             deserialized
                 .content
-                .contains("<manager-message workspace=\"team_ws\">")
-                && deserialized.content.contains(response),
+                .contains(&format!("<manager-message workspace=\"{workspace}\">"))
+                && deserialized.content.contains(&response),
             "envelope must carry the source workspace and the FULL response: {}",
             deserialized.content
         );
 
         // A Manager that answered a record files its message under that record, so the id the
         // caller was given is the id `stop` withdraws the message by.
-        route_manager_notify(response, "team_ws", Some("manager_record")).await;
+        route_manager_notify(&response, &workspace, Some(&record)).await;
         assert!(
-            crate::jobs::pending_envelope(conn, &crate::jobs::report_id("manager_record"))
+            crate::jobs::pending_envelope(conn, &crate::jobs::report_id(&record))
                 .await
                 .expect("read the queued report")
                 .is_some(),
             "the manager message waits under the record it reports on"
         );
 
-        for row in pending.iter().filter(|r| !before.contains(&r.id)) {
+        for row in pending.iter().filter(|r| r.envelope.contains(&suffix)) {
             crate::jobs::delete_pending_job(conn, &row.id)
                 .await
                 .expect("delete pending row");
         }
-        crate::jobs::delete_pending_job(conn, &crate::jobs::report_id("manager_record"))
+        crate::jobs::delete_pending_job(conn, &crate::jobs::report_id(&record))
             .await
             .expect("delete the record's report");
     }
@@ -4466,6 +4422,7 @@ mod tests {
         crate::channels::channel_registry().register(Arc::new(spy) as Arc<dyn Channel>);
 
         let job = AgentJob {
+            legacy_urgent: false,
             content: "hello from unregistered user".to_string(),
             workspace_name: "default".to_string(),
             user_name: "unregistered_alice".to_string(),
@@ -4478,7 +4435,6 @@ mod tests {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
-            urgent: false,
         };
 
         deliver_unregistered_user_response(
@@ -4856,7 +4812,14 @@ mod tests {
             inbox.try_recv().is_err(),
             "an unpersisted awaited report is never routed"
         );
-        confirm_pending_delivery_except(&launch_job, &kept).await;
+        confirm_pending_id(
+            launch_job
+                .pending_job_id
+                .as_deref()
+                .expect("the job's record"),
+            &kept,
+        )
+        .await;
         assert!(
             crate::jobs::pending_worker_launch(record)
                 .await
@@ -5044,6 +5007,849 @@ mod tests {
                 crate::work_unit::WorkUnit::Chain { .. }
             ),
             "a chain step stays a chain group"
+        );
+    }
+
+    #[test]
+    fn conversational_messages_and_contract_launches_are_classified() {
+        let job = |kind: MessageKind, content: &str| {
+            let mut job = make_job(Role::Worker, "ws", "admin", "gui");
+            job.kind = kind;
+            job.content = content.to_string();
+            job
+        };
+        let plain = job(MessageKind::UserMessage, "hello");
+        assert!(is_conversational(&plain, None));
+        let mut launched = plain.clone();
+        launched.launch_id = Some("launch_handover".to_string());
+        assert!(
+            is_conversational(&launched, None),
+            "a delegation-view launch reference does not own a turn contract"
+        );
+        let mut owned = plain.clone();
+        owned.launch_own = true;
+        assert!(
+            !is_conversational(&owned, None),
+            "a job carrying its own unresolved launch never shares a turn"
+        );
+        let skeleton = crate::util::test::launch(Role::Manager, "manager_ws");
+        assert!(
+            is_conversational(&owned, Some(&skeleton)),
+            "a bare Manager message handover joins a turn"
+        );
+        let mut surface = crate::util::test::launch(Role::Worker, "worker_branch");
+        surface.identifier = Some("worker_branch".to_string());
+        assert!(
+            is_conversational(&owned, Some(&surface)),
+            "a surface launch handover joins a running branch turn"
+        );
+        let mut branch = crate::util::test::launch(Role::Worker, "worker_branch");
+        branch.identifier = Some("worker_branch".to_string());
+        branch.reply_to = Some(Box::new(crate::Asker::of(
+            &crate::util::test::launch(Role::Manager, "manager_ws"),
+            "ws",
+        )));
+        assert!(
+            !is_conversational(&owned, Some(&branch)),
+            "an asker-contract branch launch runs as its own single-job turn"
+        );
+        assert!(
+            is_conversational(&plain, Some(&branch)),
+            "a branch-routed delegation view joins the running branch turn"
+        );
+        let mut asker = crate::util::test::launch(Role::Manager, "manager_ws");
+        asker.reply_to = Some(Box::new(crate::Asker::of(
+            &crate::util::test::launch(Role::Worker, "worker_ws"),
+            "ws",
+        )));
+        assert!(
+            !is_conversational(&owned, Some(&asker)),
+            "an anonymous handover with its own asker is contract-bearing"
+        );
+        assert!(
+            is_conversational(&plain, Some(&asker)),
+            "a delegation view keeps its branch's reply route, not a turn contract"
+        );
+        let mut launch = crate::util::test::launch(Role::Worker, "worker_branch");
+        launch.suppressed = true;
+        assert!(!is_conversational(&owned, Some(&launch)));
+        launch.suppressed = false;
+        launch.extract =
+            Some(crate::extract::Extract::from_text(r#"{"type":"object"}"#).expect("a schema"));
+        assert!(!is_conversational(&owned, Some(&launch)));
+        assert!(!is_conversational(
+            &job(MessageKind::RecoveryRetry, ""),
+            None
+        ));
+        assert!(!is_conversational(&job(MessageKind::UserMessage, ""), None));
+        assert!(
+            !is_conversational(&job(MessageKind::UserMessage, "  \n\t"), None),
+            "a whitespace-only message is not injected as an empty user message"
+        );
+        assert!(is_conversational(
+            &job(MessageKind::AnalyzeToolResult, "findings"),
+            None
+        ));
+        assert!(is_conversational(
+            &job(MessageKind::TicketNotify, "moved"),
+            None
+        ));
+        assert!(is_conversational(
+            &job(MessageKind::GuestReport, "report"),
+            None
+        ));
+        assert!(is_conversational(
+            &job(MessageKind::ManagerNotify, "notified"),
+            None
+        ));
+        assert!(is_conversational(
+            &job(MessageKind::CustomRoleNotify, "role answered"),
+            None
+        ));
+        assert!(is_conversational(
+            &job(MessageKind::ImplementResult, "worker done"),
+            None
+        ));
+    }
+
+    async fn chat_history_has(workspace: &str, content: &str) -> bool {
+        crate::channels::chat_history::store()
+            .conn
+            .query_optional(
+                "SELECT 1 FROM chat_history WHERE workspace = ?1 AND content = ?2 LIMIT 1",
+                crate::db::params![workspace, content],
+                |_| Ok::<(), anyhow::Error>(()),
+            )
+            .await
+            .expect("read the chat history")
+            .is_some()
+    }
+
+    fn inbox_pending_len(agent_id: &str) -> usize {
+        ROUTER
+            .get()
+            .expect("router initialised")
+            .read()
+            .unwrap_poison()
+            .get(agent_id)
+            .and_then(|consumer| consumer.notes.as_ref())
+            .map_or(0, |inbox| inbox.pending.lock().unwrap_poison().len())
+    }
+
+    async fn wait_for_inbox(agent_id: &str, expected: usize) {
+        for _ in 0..500 {
+            if inbox_pending_len(agent_id) >= expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "expected {expected} pending inbox messages, got {}",
+            inbox_pending_len(agent_id)
+        );
+    }
+
+    async fn wait_for_requests(fake: &crate::util::test::FakeProvider, count: usize) {
+        for _ in 0..500 {
+            if fake.request_fingerprints.lock().unwrap().len() >= count {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("expected {count} model requests");
+    }
+
+    /// A real user-surface turn absorbs real result and notify envelopes of other envelopes at
+    /// the next round boundary, and every absorbed message keeps its own file roots.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_user_turn_absorbs_real_result_and_notify_envelopes_mid_turn() {
+        const SPY: &str = "__test_real_envelopes_spy";
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let _ = init_global();
+        let registry = crate::channels::CHANNEL_REGISTRY
+            .get_or_init(crate::channels::ChannelRegistry::default);
+        let (spy, sent) = crate::util::test::SpyChannel::new(SPY);
+        registry.register(Arc::new(spy) as Arc<dyn crate::channels::Channel>);
+        crate::users::USER_STORE
+            .get()
+            .expect("user store")
+            .bind_channel("admin", SPY, "admin")
+            .await
+            .expect("bind the spy channel");
+        let suffix = crate::generate_suffix();
+        let first_answer = format!("first answer {suffix}");
+        let second_answer = format!("second answer {suffix}");
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fake = Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok(&first_answer)
+                .ok(&second_answer)
+                .hold_call(1, Arc::clone(&gate)),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let source_name = format!("real_env_source_{suffix}");
+        let source_ws = crate::util::test::create_test_workspace(
+            &crate::util::test::test_root()
+                .join(&source_name)
+                .to_string_lossy(),
+            &source_name,
+        )
+        .await;
+        let admin_id = admin_assistant_id();
+        let admin_ws = "personal:admin";
+        // Clear a stale registration an earlier test may have left behind.
+        unregister_agent(&admin_id);
+        route_user_message(
+            "first question".to_string(),
+            admin_ws.to_string(),
+            "admin".to_string(),
+            "telegram".to_string(),
+            Role::Assistant,
+            Some("tg_chat_1".to_string()),
+        )
+        .await
+        .expect("route the user-surface turn");
+        wait_for_requests(&fake, 1).await;
+
+        let result_job_id = format!("real_result_{suffix}");
+        crate::jobs::spawn_job(
+            &crate::session::store().conn,
+            &result_job_id,
+            "analyst task",
+            admin_ws,
+            "admin",
+            "gui",
+            Role::Assistant,
+            &[crate::jobs::NewAgent {
+                agent_id: format!("{result_job_id}_analyst"),
+                kind: crate::jobs::AgentKind::Analyst,
+                idx: Some(0),
+                task: "analyst task".to_string(),
+            }],
+            &crate::jobs::SpawnChild::Analyze,
+            crate::jobs::Dispatch {
+                target: Some(admin_id.as_str()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed the analyst round");
+        let result = crate::jobs::complete_durable_job(
+            &result_job_id,
+            format!("analyst findings {suffix}"),
+            MessageKind::AnalyzeToolResult,
+            Role::Assistant,
+            "admin",
+            "gui",
+            admin_ws,
+            None,
+            Some(admin_id.as_str()),
+        )
+        .await;
+        assert!(
+            result.pending_job_id.is_some(),
+            "the analyst result is queued durably"
+        );
+        crate::jobs::deliver_result(result, &admin_id).await;
+
+        route_manager_notify(&format!("manager findings {suffix}"), &source_ws.name, None).await;
+        route_custom_role_message(
+            &format!("custom findings {suffix}"),
+            "writer",
+            &source_ws.name,
+            None,
+            None,
+            None,
+        )
+        .await;
+        route_user_message(
+            format!("cross-surface follow-up {suffix}"),
+            admin_ws.to_string(),
+            "admin".to_string(),
+            "cli".to_string(),
+            Role::Assistant,
+            Some("cli_target".to_string()),
+        )
+        .await
+        .expect("route the cross-surface follow-up");
+        let mut delegation_launch = crate::util::test::launch(Role::Assistant, &admin_id);
+        delegation_launch.id = Some(format!("delegation_launch_{suffix}"));
+        delegation_launch.reply_to = Some(Box::new(Asker {
+            launch_id: None,
+            agent_id: admin_id.clone(),
+            role: Role::Assistant,
+            name: String::new(),
+            identifier: None,
+            workspace: admin_ws.to_string(),
+        }));
+        let tx = crate::session::store()
+            .conn
+            .begin_tx()
+            .await
+            .expect("begin the delegation launch write");
+        crate::launch_record::save_tx(&tx, &delegation_launch)
+            .await
+            .expect("save the delegation launch");
+        tx.commit().await.expect("commit the delegation launch");
+        let mut delegation_result = user_message_job(
+            format!("delegation view result {suffix}"),
+            admin_ws.to_string(),
+            "admin".to_string(),
+            "gui".to_string(),
+            Role::Assistant,
+            None,
+        );
+        delegation_result.launch_id = delegation_launch.id.clone();
+        delegation_result.launch_own = false;
+        route(&admin_id, delegation_result);
+        let handover_id = format!("real_handover_{suffix}");
+        let mut handover = user_message_job(
+            format!("recorded follow-up {suffix}"),
+            admin_ws.to_string(),
+            "admin".to_string(),
+            "telegram".to_string(),
+            Role::Assistant,
+            Some("tg_chat_1".to_string()),
+        );
+        handover.pending_job_id = Some(handover_id.clone());
+        persist_pending(&handover, handover_id.clone(), &admin_id)
+            .await
+            .expect("persist the handover envelope");
+        crate::jobs::open_handover_record(&handover_id, &handover, &admin_id, None)
+            .await
+            .expect("open the handover record");
+        assert!(
+            route(&admin_id, handover),
+            "the handover record's message routes to the running turn"
+        );
+
+        wait_for_inbox(&admin_id, 6).await;
+        gate.notify_one();
+
+        let mut delivered = (false, false);
+        for _ in 0..500 {
+            delivered = (
+                chat_history_has(admin_ws, &first_answer).await,
+                chat_history_has(admin_ws, &second_answer).await,
+            );
+            if delivered.0 && delivered.1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            delivered,
+            (true, true),
+            "the turn delivers the answer it had and continues with the absorbed messages"
+        );
+        let messages = fake.request_messages.lock().unwrap().clone();
+        assert_eq!(
+            messages.len(),
+            2,
+            "one continuation call carries every absorbed message"
+        );
+        let second = &messages[1];
+        assert!(
+            second.contains("analyst findings"),
+            "the analyst result joins the running turn: {second}"
+        );
+        assert!(
+            second.contains("manager findings"),
+            "the manager notify joins the running turn: {second}"
+        );
+        assert!(
+            second.contains("custom findings"),
+            "the custom-role notify joins the running turn: {second}"
+        );
+        assert!(
+            second.contains("cross-surface follow-up"),
+            "the cross-surface follow-up joins the running turn: {second}"
+        );
+        assert!(
+            second.contains("delegation view result"),
+            "a delegation-view result joins the running turn: {second}"
+        );
+        assert!(
+            second.contains("recorded follow-up"),
+            "the handover record's message joins the running turn: {second}"
+        );
+        let mut confirmed = false;
+        for _ in 0..500 {
+            if !crate::util::test::pending_row_exists(&result_job_id).await
+                && !crate::util::test::pending_row_exists(&handover_id).await
+            {
+                confirmed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            confirmed,
+            "the delivered result's and the handover's pending rows are confirmed"
+        );
+        let (status, _, answer) = crate::util::test::record_row(&handover_id)
+            .await
+            .expect("the handover record stands");
+        assert_eq!(status, crate::outcome::Outcome::Done.as_str());
+        assert_eq!(
+            answer.as_deref(),
+            Some(second_answer.as_str()),
+            "the answer that covered the mid-turn message settles its record"
+        );
+
+        let admin_path = std::path::PathBuf::from(
+            crate::users::resolve_workspace(admin_ws)
+                .await
+                .expect("resolve the admin workspace")
+                .expect("the personal workspace")
+                .path,
+        );
+        let source_path = std::path::PathBuf::from(&source_ws.path);
+        let sent = sent.lock().unwrap_poison();
+        let answer = sent
+            .iter()
+            .find(|m| m.content.contains(&second_answer))
+            .expect("the final answer is sent to the user's channel");
+        assert!(
+            answer.file_roots.contains(&admin_path),
+            "the turn's own workspace root is present: {:?}",
+            answer.file_roots
+        );
+        assert!(
+            answer.file_roots.contains(&source_path),
+            "the absorbed message's originating workspace root is present: {:?}",
+            answer.file_roots
+        );
+
+        unregister_agent(&admin_id);
+        crate::jobs::delete_round_rows(&crate::session::store().conn, &result_job_id)
+            .await
+            .expect("clean up the result record");
+        crate::jobs::delete_round_rows(&crate::session::store().conn, &handover_id)
+            .await
+            .expect("clean up the handover record");
+        let conn = &crate::session::store().conn;
+        for row in crate::jobs::list_pending_jobs(conn)
+            .await
+            .expect("list pending")
+            .into_iter()
+            .filter(|r| r.id.contains(&suffix) || r.envelope.contains(&suffix))
+        {
+            crate::jobs::delete_pending_job(conn, &row.id)
+                .await
+                .expect("clean up the pending row");
+        }
+        let _ = crate::users::USER_STORE
+            .get()
+            .expect("user store")
+            .unbind_channel("admin", SPY, "admin")
+            .await;
+    }
+
+    /// A user message handed to a running custom-role branch joins its turn at the next round
+    /// boundary, exactly as a note or result does.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_user_message_joins_a_running_custom_role_branch_mid_turn() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let _ = init_global();
+        let _ = crate::channels::CHANNEL_REGISTRY
+            .get_or_init(crate::channels::ChannelRegistry::default);
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let suffix = crate::generate_suffix();
+        let role_name = format!("branch_role_{suffix}");
+        crate::custom_role::create(
+            &role_name,
+            "answer briefly",
+            &[],
+            crate::custom_role::CustomRoleBehavior::Continuous,
+        )
+        .await
+        .expect("create the custom role");
+        let first_answer = format!("first branch answer {suffix}");
+        let second_answer = format!("second branch answer {suffix}");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fake = Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok(&first_answer)
+                .ok(&second_answer)
+                .hold_call(1, Arc::clone(&gate)),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let ws_name = format!("custom_branch_turn_{suffix}");
+        let ws = crate::util::test::create_test_workspace(
+            &crate::util::test::test_root()
+                .join(&ws_name)
+                .to_string_lossy(),
+            &ws_name,
+        )
+        .await;
+        let branch = crate::address::AgentAddress::custom_role(&role_name, Some("draft")).id();
+        let admin_id = admin_assistant_id();
+        let mut admin_rx = register_agent(&admin_id);
+        let launch = || {
+            let mut launch = crate::util::test::launch(Role::Custom, &branch);
+            launch.name.clone_from(&role_name);
+            launch.identifier = Some("draft".to_string());
+            launch.prompt = "answer briefly".to_string();
+            launch.workspace_name.clone_from(&ws.name);
+            launch.user_name = crate::users::ADMIN_USER_NAME.to_string();
+            launch.channel = "gui".to_string();
+            launch
+        };
+        let first = AgentJob::new(
+            format!("first branch message {suffix}"),
+            ws.name.clone(),
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            MessageKind::UserMessage,
+            Role::Custom,
+        );
+        hand_over_with_launch(launch(), first, &branch, "test custom branch")
+            .await
+            .expect("hand over the first branch message");
+        wait_for_requests(&fake, 1).await;
+        let second = AgentJob::new(
+            format!("second branch message {suffix}"),
+            ws.name.clone(),
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            MessageKind::UserMessage,
+            Role::Custom,
+        );
+        hand_over_with_launch(launch(), second, &branch, "test custom branch follow-up")
+            .await
+            .expect("hand over the second branch message");
+        wait_for_inbox(&branch, 1).await;
+        gate.notify_one();
+        wait_for_requests(&fake, 2).await;
+        let messages = fake.request_messages.lock().unwrap().clone();
+        assert_eq!(
+            messages.len(),
+            2,
+            "the surface launch handover joins the running branch turn"
+        );
+        assert!(
+            messages[1].contains("second branch message"),
+            "the branch turn continues with the user message: {}",
+            messages[1]
+        );
+        let _ = admin_rx.try_recv();
+        unregister_agent(&branch);
+        unregister_agent(&admin_id);
+        let conn = &crate::session::store().conn;
+        for row in crate::jobs::list_pending_jobs(conn)
+            .await
+            .expect("list pending")
+            .into_iter()
+            .filter(|r| r.envelope.contains(&suffix))
+        {
+            crate::jobs::delete_pending_job(conn, &row.id)
+                .await
+                .expect("clean up the pending row");
+        }
+    }
+
+    /// A Manager's real user turn absorbs a real ticket notification at its next round boundary.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_manager_turn_absorbs_a_real_ticket_notify_mid_turn() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let _ = init_global();
+        let _ = crate::channels::CHANNEL_REGISTRY
+            .get_or_init(crate::channels::ChannelRegistry::default);
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let suffix = crate::generate_suffix();
+        let first_answer = format!("first answer {suffix}");
+        let second_answer = format!("second answer {suffix}");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fake = Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok(&first_answer)
+                .ok(&second_answer)
+                .hold_call(1, Arc::clone(&gate)),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let ws_name = format!("real_env_manager_{suffix}");
+        let ws = crate::util::test::create_test_workspace(
+            &crate::util::test::test_root()
+                .join(&ws_name)
+                .to_string_lossy(),
+            &ws_name,
+        )
+        .await;
+        let manager_id = crate::address::AgentAddress::manager(ws.name.clone()).id();
+        let admin_id = admin_assistant_id();
+        let mut admin_rx = register_agent(&admin_id);
+        route_user_message(
+            format!("manager question {suffix}"),
+            ws.name.clone(),
+            "admin".to_string(),
+            "telegram".to_string(),
+            Role::Manager,
+            Some("tg_manager_1".to_string()),
+        )
+        .await
+        .expect("route the manager turn");
+        wait_for_requests(&fake, 1).await;
+        stamp_and_route(
+            AgentJob::new(
+                format!("ticket moved {suffix}"),
+                ws.name.clone(),
+                String::new(),
+                String::new(),
+                MessageKind::TicketNotify,
+                Role::Manager,
+            ),
+            &manager_id,
+            "ticket-notify",
+        )
+        .await;
+        route_user_message(
+            format!("manager follow-up {suffix}"),
+            ws.name.clone(),
+            "admin".to_string(),
+            "telegram".to_string(),
+            Role::Manager,
+            Some("tg_manager_2".to_string()),
+        )
+        .await
+        .expect("route the manager follow-up");
+        wait_for_inbox(&manager_id, 2).await;
+        gate.notify_one();
+
+        let mut notified = Vec::new();
+        for _ in 0..2 {
+            let job = tokio::time::timeout(std::time::Duration::from_secs(2), admin_rx.recv())
+                .await
+                .expect("a manager notification arrives")
+                .expect("the notification envelope");
+            notified.push(job.content);
+        }
+        assert!(
+            notified
+                .iter()
+                .any(|content| content.contains("second answer")),
+            "the manager's final answer is delivered: {notified:?}"
+        );
+        let messages = fake.request_messages.lock().unwrap().clone();
+        assert_eq!(
+            messages.len(),
+            2,
+            "the ticket notify and follow-up continue the running manager turn"
+        );
+        assert!(
+            messages[1].contains("ticket moved"),
+            "the ticket notify joins the manager turn: {}",
+            messages[1]
+        );
+        assert!(
+            messages[1].contains("manager follow-up"),
+            "the manager user follow-up joins its running turn: {}",
+            messages[1]
+        );
+
+        unregister_agent(&manager_id);
+        unregister_agent(&admin_id);
+        let conn = &crate::session::store().conn;
+        for row in crate::jobs::list_pending_jobs(conn)
+            .await
+            .expect("list pending")
+            .into_iter()
+            .filter(|r| r.id.contains(&suffix) || r.envelope.contains(&suffix))
+        {
+            crate::jobs::delete_pending_job(conn, &row.id)
+                .await
+                .expect("clean up the pending row");
+        }
+    }
+
+    /// A contract-bearing launch stays its own single-job turn and absorbs no conversational
+    /// message while it runs; the message waits for its own turn.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_contract_launch_stays_its_own_turn_and_absorbs_nothing() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let _ = init_global();
+        let _ = crate::channels::CHANNEL_REGISTRY
+            .get_or_init(crate::channels::ChannelRegistry::default);
+        let suffix = crate::generate_suffix();
+        let first_answer = format!("first answer {suffix}");
+        let contract_answer = format!("contract answer {suffix}");
+        let follow_up_answer = format!("follow-up answer {suffix}");
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fake = Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok(&first_answer)
+                .ok(&contract_answer)
+                .ok(&follow_up_answer)
+                .hold_call(2, Arc::clone(&gate)),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let admin_id = admin_assistant_id();
+        let admin_ws = "personal:admin";
+        // Clear a stale registration an earlier test may have left behind.
+        unregister_agent(&admin_id);
+        route_user_message(
+            "first question".to_string(),
+            admin_ws.to_string(),
+            "admin".to_string(),
+            "telegram".to_string(),
+            Role::Assistant,
+            Some("tg_chat_1".to_string()),
+        )
+        .await
+        .expect("route the first turn");
+        for _ in 0..500 {
+            if chat_history_has(admin_ws, &first_answer).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            chat_history_has(admin_ws, &first_answer).await,
+            "the first turn completes before the contract job"
+        );
+
+        let mut launch = crate::util::test::launch(Role::Assistant, &admin_id);
+        launch.reply_to = Some(Box::new(Asker {
+            launch_id: None,
+            agent_id: admin_id.clone(),
+            role: Role::Assistant,
+            name: String::new(),
+            identifier: None,
+            workspace: admin_ws.to_string(),
+        }));
+        launch.workspace_name = admin_ws.to_string();
+        launch.user_name = "admin".to_string();
+        launch.channel = "telegram".to_string();
+        let launch_id = crate::util::test::save_test_launch_on_branch(&mut launch, &admin_id).await;
+        let mut contract = user_message_job(
+            "contract message".to_string(),
+            admin_ws.to_string(),
+            "admin".to_string(),
+            "telegram".to_string(),
+            Role::Assistant,
+            Some("tg_chat_1".to_string()),
+        );
+        contract.launch_id = Some(launch_id);
+        contract.launch_own = true;
+        route(&admin_id, contract);
+        wait_for_requests(&fake, 2).await;
+        route_user_message(
+            "follow-up while contract runs".to_string(),
+            admin_ws.to_string(),
+            "admin".to_string(),
+            "telegram".to_string(),
+            Role::Assistant,
+            Some("tg_chat_1".to_string()),
+        )
+        .await
+        .expect("route the follow-up");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            inbox_pending_len(&admin_id),
+            0,
+            "a contract-bearing turn absorbs no message into its inbox"
+        );
+        gate.notify_one();
+        for _ in 0..500 {
+            if chat_history_has(admin_ws, &follow_up_answer).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            chat_history_has(admin_ws, &contract_answer).await,
+            "the contract turn delivers its own answer"
+        );
+        assert!(
+            chat_history_has(admin_ws, &follow_up_answer).await,
+            "the follow-up waits and runs as its own turn"
+        );
+        let messages = fake.request_messages.lock().unwrap().clone();
+        assert_eq!(
+            messages.len(),
+            3,
+            "the contract turn and the follow-up each made their own model call"
+        );
+        assert!(messages[1].contains("contract message"));
+        assert!(messages[2].contains("follow-up while contract runs"));
+        unregister_agent(&admin_id);
+    }
+
+    #[test]
+    fn a_legacy_urgent_envelope_is_read_and_never_written_again() {
+        let job = make_job(Role::Assistant, "ws", "alice", "gui");
+        let mut legacy = serde_json::to_value(&job).expect("encode");
+        legacy["urgent"] = serde_json::json!(true);
+        let parsed: AgentJob = serde_json::from_value(legacy).expect("legacy urgent mark accepted");
+        assert_eq!(parsed.content, job.content);
+        assert!(
+            !serde_json::to_string(&job)
+                .expect("encode")
+                .contains("urgent"),
+            "the removed urgent mark is never written again"
+        );
+        let mut unknown = serde_json::to_value(&job).expect("encode");
+        unknown["not_a_field"] = serde_json::json!(1);
+        assert!(
+            serde_json::from_value::<AgentJob>(unknown).is_err(),
+            "unknown fields stay refused"
+        );
+    }
+
+    /// A Manager user message's injected content still carries its own workspace's drained chronicle
+    /// ahead of the message.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_manager_message_content_prepends_its_workspace_chronicle() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let ws = format!("manager_chronicle_{}", crate::generate_suffix());
+        assert!(
+            crate::pipeline::chronicle::drain(&ws).await.is_empty(),
+            "the first drain seeds the workspace cursor"
+        );
+        crate::session::store()
+            .conn
+            .execute(
+                "INSERT INTO ticket_chronicle (ticket_id, workspace_name, source_phase, \
+                 target_phase, at, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                crate::db::params![
+                    "t1",
+                    ws.as_str(),
+                    "in_development",
+                    "verification",
+                    crate::db::now(),
+                    "engineer"
+                ],
+            )
+            .await
+            .expect("insert a chronicle row");
+        let mut job = make_job(Role::Manager, &ws, "", "gui");
+        job.content = "what happened?".to_string();
+
+        let content = incoming_content(&job).await;
+
+        assert!(
+            content.starts_with("<ticket-updates>"),
+            "the chronicle block is prepended: {content}"
+        );
+        assert!(
+            content.ends_with("what happened?"),
+            "the Manager's own message follows the block: {content}"
         );
     }
 }
